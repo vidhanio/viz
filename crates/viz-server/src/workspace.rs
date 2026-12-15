@@ -16,6 +16,7 @@ mod capture;
 mod columns;
 pub(crate) mod db;
 mod delegations;
+mod delivery;
 mod drafts;
 mod entry_store;
 pub(crate) mod files;

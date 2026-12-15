@@ -22,28 +22,23 @@ use super::{
     },
 };
 use crate::{
-    Client, Error, LiveTurn, ObservedUpdate, Output, Protocol, StoredAttachment, Transcript,
+    Client, Error, FrozenPrompt, LiveTurn, ObservedUpdate, Output, Protocol, Transcript,
     error::Result,
     failure::PromptProgress,
-    prompt::build_prompt,
     schema::{
-        self, ContentBlock, IdempotencyKey, IdleStateUpdate, PromptRequest, PromptResponse,
-        ReplayFrom, ReplayFromStart, ResumeSessionRequest, UsageUpdate,
+        self, IdempotencyKey, IdleStateUpdate, PromptRequest, PromptResponse, ReplayFrom,
+        ReplayFromStart, ResumeSessionRequest, UsageUpdate,
     },
     v1::quiet::{Expired, Quiet},
 };
 
 /// One prompt turn's input.
 #[derive(Debug)]
-pub struct Prompt<'a> {
-    pub prompt: &'a viz_protocol::Prompt,
-    /// What the session has not seen, sent ahead of the prompt: earlier
-    /// history, or a bot's files.
-    pub context: Option<&'a str>,
-    pub cwd: &'a std::path::Path,
+pub struct Prompt {
+    /// The exact blocks the harness receives, frozen at claim time.
+    pub message: FrozenPrompt,
     /// The live turn's identity; text run keys extend it.
     pub turn: String,
-    pub attachments: &'a [StoredAttachment],
     /// Cancelling sends `session/cancel` at once; the turn then ends
     /// `cancelled`.
     pub cancel: CancellationToken,
@@ -53,7 +48,7 @@ pub struct Prompt<'a> {
     pub steer: CancellationToken,
     /// An earlier prompt a crash may have left undelivered, which this turn
     /// sends again first. See [`Retry`].
-    pub retry: Option<Retry<'a>>,
+    pub retry: Option<Retry>,
 }
 
 /// A prompt interrupted by a crash, retried before the turn's own prompt.
@@ -65,11 +60,11 @@ pub struct Prompt<'a> {
 /// (a continuation) instead; otherwise the retried prompt is the turn. On
 /// v1, which cannot tell, the turn sends only its own prompt.
 #[derive(Debug)]
-pub struct Retry<'a> {
+pub struct Retry {
     /// The interrupted turn's identity, its prompt's idempotency key.
     pub turn: String,
-    pub prompt: &'a viz_protocol::Prompt,
-    pub attachments: &'a [StoredAttachment],
+    /// The exact blocks it was sent as, frozen in its delivery.
+    pub message: FrozenPrompt,
 }
 
 /// How a turn ended.
@@ -83,6 +78,13 @@ pub struct Outcome {
     pub usage: Option<TurnUsage>,
 }
 
+/// The turn a prompt was sent for.
+struct TurnContext<'a> {
+    turn: &'a str,
+    cancel: &'a CancellationToken,
+    steer: &'a CancellationToken,
+}
+
 /// A turn's result and the final transcript output that belongs with it.
 #[derive(Debug)]
 pub struct Finished {
@@ -91,6 +93,21 @@ pub struct Finished {
     /// Entries and session state to commit with the outcome in one writer
     /// transaction.
     pub output: FinalOutput,
+    /// Which prompt this turn actually delivered: set by acceptance, emitted
+    /// output, or confirmed completion; `None` for an autonomous `Follow` turn
+    /// or a prompt that was unsent or rejected without accepting or emitting.
+    pub delivered: Option<DeliveredPrompt>,
+}
+
+/// Which prompt a prompted turn sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveredPrompt {
+    /// The run's own prompt (including a continuation that followed a
+    /// deduplicated replay).
+    Own,
+    /// A retried interrupted prompt, whose completion skipped the run's own
+    /// continuation.
+    Replay,
 }
 
 /// The output of a turn its caller has not acknowledged committing.
@@ -119,6 +136,9 @@ pub struct OutputBatch {
     /// The message a v2 harness accepted the turn's prompt as, once it has.
     /// A v1 harness never confirms a prompt, so its turns carry none.
     pub accepted: Option<String>,
+    /// Which prompt the batch came from: the run's own, a retried one, or
+    /// `None` for an autonomous follow turn.
+    pub delivered: Option<DeliveredPrompt>,
 }
 
 /// Where a turn sends its output: commits a copy of each batch, with the live
@@ -170,13 +190,14 @@ impl<'a, P: Publish> Outbox<'a, P> {
     }
 
     /// Numbers what `batch` carries as the turn's next batch.
-    fn seal(&mut self, batch: Batch) {
+    fn seal(&mut self, batch: Batch, delivered: Option<DeliveredPrompt>) {
         self.produced += 1;
         self.unacknowledged.push_back(OutputBatch {
             number: self.produced,
             entries: batch.entries,
             snapshot: batch.snapshot,
             accepted: batch.accepted,
+            delivered,
         });
     }
 
@@ -219,11 +240,17 @@ pub struct Follow {
 }
 
 /// How [`Session::run_turn`] ended, with what the end of the turn produced.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one turned outcome reports cancellation, session updates, and emitted output independently"
+)]
 struct Ran<E> {
     ended: Result<E>,
     /// `session/cancel` was sent.
     cancelling: bool,
     saw_update: bool,
+    /// Output entries or live prose were produced during this attempt.
+    emitted: bool,
 }
 
 #[expect(
@@ -243,11 +270,7 @@ impl Session {
     /// When the turn could not begin. A turn that began returns failures in
     /// [`Finished::outcome`] with its final output, so it can be settled; the
     /// session is then no longer alive.
-    pub async fn prompt<P: Publish>(
-        &mut self,
-        input: Prompt<'_>,
-        mut publish: P,
-    ) -> Result<Finished> {
+    pub async fn prompt<P: Publish>(&mut self, input: Prompt, mut publish: P) -> Result<Finished> {
         if !self.is_alive() {
             return Err(Error::Closed(
                 "the session cannot take another turn".to_owned(),
@@ -256,65 +279,119 @@ impl Session {
         if input.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        // The first message sent leads with the preamble: the retry when
-        // there is one, else the prompt. Neither repeats it.
-        let mut preamble = self.preamble(input.context);
-        let retry = match (&input.retry, self.agent.protocol()) {
-            (Some(retry), Protocol::V2) => Some(Attempt {
-                key: retry.turn.clone(),
-                blocks: self
-                    .blocks(retry.prompt, input.cwd, retry.attachments, preamble.take())
-                    .await?,
+        let Prompt {
+            message,
+            turn,
+            cancel,
+            steer,
+            retry,
+        } = input;
+        let retry = match retry {
+            Some(retry) if self.agent.protocol() == Protocol::V2 => Some(Attempt {
+                key: retry.turn,
+                blocks: retry.message,
             }),
-            (Some(_), Protocol::V1) | (None, Protocol::V1 | Protocol::V2) => None,
+            Some(_) | None => None,
         };
-        let blocks = self
-            .blocks(input.prompt, input.cwd, input.attachments, preamble)
-            .await?;
-        if input.cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        self.begin_turn();
         let own = Attempt {
-            key: input.turn.clone(),
-            blocks,
+            key: turn.clone(),
+            blocks: message,
         };
-        // The output a delivered retry published belongs to the turn, so
-        // both prompts share its batches.
+        self.begin_turn();
+        // The output a delivered retry published belongs to the turn, so both
+        // prompts share its batches.
+        let ctx = TurnContext {
+            turn: &turn,
+            cancel: &cancel,
+            steer: &steer,
+        };
         let mut outbox = Outbox::new(&mut publish);
-        let retried = match retry {
-            Some(retry) => self.retry(&input, retry, &mut outbox).await,
-            None => Turned::Continue,
-        };
-        let (outcome, settled) = match retried {
-            Turned::Finished(outcome, settled) => (outcome, settled),
-            Turned::Continue => match self.prompt_turn(&input, own, None, &mut outbox).await {
-                Turned::Finished(outcome, settled) => (outcome, settled),
+        let (outcome, settled, delivered) = self.prompted(&ctx, own, retry, &mut outbox).await;
+        self.settle_turn(settled);
+        Ok(Finished {
+            outcome,
+            output: outbox.into_output(&self.id),
+            delivered,
+        })
+    }
+
+    /// Runs the turn's retried prompt first on v2, or its own prompt when no
+    /// retry runs or the retried prompt was already delivered.
+    async fn prompted<P: Publish>(
+        &mut self,
+        ctx: &TurnContext<'_>,
+        own: Attempt,
+        retry: Option<Attempt>,
+        outbox: &mut Outbox<'_, P>,
+    ) -> (Result<Outcome>, bool, Option<DeliveredPrompt>) {
+        let Some(retry) = retry else {
+            let run = PromptRun {
+                attempt: own,
+                replayed: None,
+                delivered: DeliveredPrompt::Own,
+            };
+            return match self.prompt_turn(ctx, run, outbox).await {
+                Turned::Finished {
+                    outcome,
+                    settled,
+                    delivered,
+                } => (outcome, settled, delivered),
                 Turned::Continue => (
                     Err(Error::Closed(
                         "the harness answered a new prompt with an old message".to_owned(),
                     )),
                     false,
+                    None,
                 ),
-            },
+            };
         };
-        self.settle_turn(settled);
-        Ok(Finished {
-            outcome,
-            output: outbox.into_output(&self.id),
-        })
+        match self.retry(ctx, retry, outbox).await {
+            Turned::Finished {
+                outcome,
+                settled,
+                delivered,
+            } => (outcome, settled, delivered),
+            Turned::Continue => {
+                let run = PromptRun {
+                    attempt: own,
+                    replayed: None,
+                    delivered: DeliveredPrompt::Own,
+                };
+                match self.prompt_turn(ctx, run, outbox).await {
+                    Turned::Finished {
+                        outcome,
+                        settled,
+                        delivered,
+                    } => (outcome, settled, delivered),
+                    Turned::Continue => (
+                        Err(Error::Closed(
+                            "the harness answered a new prompt with an old message".to_owned(),
+                        )),
+                        false,
+                        None,
+                    ),
+                }
+            }
+        }
     }
 
     /// Retries an interrupted prompt under its own key, after learning from
     /// a replay which messages the harness already holds.
     async fn retry<P: Publish>(
         &mut self,
-        input: &Prompt<'_>,
+        ctx: &TurnContext<'_>,
         retry: Attempt,
         outbox: &mut Outbox<'_, P>,
     ) -> Turned {
         match self.replayed().await {
-            Ok(replayed) => self.prompt_turn(input, retry, Some(replayed), outbox).await,
+            Ok(replayed) => {
+                let run = PromptRun {
+                    attempt: retry,
+                    replayed: Some(replayed),
+                    delivered: DeliveredPrompt::Replay,
+                };
+                self.prompt_turn(ctx, run, outbox).await
+            }
             Err(error) => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
@@ -325,38 +402,6 @@ impl Session {
         }
     }
 
-    /// What leads the first message of a turn: any instructions not yet
-    /// sent, and `context`.
-    fn preamble(&self, context: Option<&str>) -> Option<String> {
-        let mut preamble = String::new();
-        for text in [self.instructions(), context].into_iter().flatten() {
-            preamble.push_str(text.trim_end());
-            preamble.push_str("\n\n");
-        }
-        (!preamble.is_empty()).then_some(preamble)
-    }
-
-    /// A prompt's content blocks, led by `preamble`.
-    async fn blocks(
-        &self,
-        prompt: &viz_protocol::Prompt,
-        cwd: &std::path::Path,
-        attachments: &[StoredAttachment],
-        preamble: Option<String>,
-    ) -> Result<Vec<ContentBlock>> {
-        let mut blocks = build_prompt(prompt, cwd, attachments, self.agent.capabilities()).await?;
-        if let Some(preamble) = preamble {
-            match blocks.first_mut() {
-                Some(ContentBlock::Text(text)) => text.text.insert_str(0, &preamble),
-                _ => blocks.insert(0, ContentBlock::from(preamble)),
-            }
-        }
-        Ok(blocks)
-    }
-
-    /// Replays the session's history from the start and returns the ids of
-    /// the user messages the harness holds. The replayed updates are not
-    /// folded: the transcript already has them.
     async fn replayed(&self) -> Result<HashSet<String>> {
         let (done, ids) = oneshot::channel();
         self.agent
@@ -403,6 +448,7 @@ impl Session {
                 return Finished {
                     outcome: Err(error),
                     output: outbox.into_output(&self.id),
+                    delivered: None,
                 };
             }
         };
@@ -412,7 +458,7 @@ impl Session {
         };
         let turn = Turn::new(end, Instant::now(), !pending.is_empty());
         let mut transcript = Transcript::new(input.turn).with_usage(usage);
-        let output = TurnOutput::new(&mut transcript, pending, &input.cancel, &mut outbox);
+        let output = TurnOutput::new(&mut transcript, pending, &input.cancel, &mut outbox, None);
         let ran = self.run_turn(turn, output, &input.steer).await;
         let stop_reason = match ran.ended {
             Ok(FollowEnd::Settled) => Ok(StopReason::EndTurn),
@@ -434,6 +480,7 @@ impl Session {
         Finished {
             outcome,
             output: outbox.into_output(&self.id),
+            delivered: None,
         }
     }
 
@@ -453,7 +500,8 @@ impl Session {
         let key = IdempotencyKey::new(attempt.key).ok();
         let transcript = Transcript::new(turn).with_usage(usage);
         let (written, queued) = oneshot::channel();
-        let request = PromptRequest::new(self.id.clone(), attempt.blocks).idempotency_key(key);
+        let request =
+            PromptRequest::new(self.id.clone(), attempt.blocks.into_blocks()).idempotency_key(key);
         let accepted = self.agent.prompt_request(request, written);
         let response = Box::pin(prompt_end(accepted, idle, replayed));
         Ok(StartedPrompt {
@@ -467,24 +515,38 @@ impl Session {
     /// Runs one prompt of a turn. With `replayed`, a prompt the harness
     /// answers with one of those messages was delivered before and ends at
     /// once as [`Turned::Continue`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one prompt turn sends its attempt, drives output, and settles the prompt result"
+    )]
     async fn prompt_turn<P: Publish>(
         &mut self,
-        input: &Prompt<'_>,
-        attempt: Attempt,
-        replayed: Option<HashSet<String>>,
+        ctx: &TurnContext<'_>,
+        run: PromptRun,
         outbox: &mut Outbox<'_, P>,
     ) -> Turned {
+        let PromptRun {
+            attempt,
+            replayed,
+            delivered,
+        } = run;
         let mut guard = ActivePrompt {
             agent: &self.agent,
             id: &self.id,
             settled: false,
         };
         let started = match self
-            .start_prompt(input.turn.clone(), attempt, replayed)
+            .start_prompt(ctx.turn.to_owned(), attempt, replayed)
             .await
         {
             Ok(started) => started,
-            Err(error) => return Turned::Finished(Err(error), false),
+            Err(error) => {
+                return Turned::Finished {
+                    outcome: Err(error),
+                    settled: false,
+                    delivered: None,
+                };
+            }
         };
         let StartedPrompt {
             mut transcript,
@@ -496,28 +558,40 @@ impl Session {
             ended,
             cancelling,
             saw_update,
+            emitted,
         } = self
             .run_turn(
                 turn,
-                TurnOutput::new(&mut transcript, pending, &input.cancel, outbox),
-                &input.steer,
+                TurnOutput::new(
+                    &mut transcript,
+                    pending,
+                    ctx.cancel,
+                    outbox,
+                    Some(delivered),
+                ),
+                ctx.steer,
             )
             .await;
         let result = match ended {
-            Ok(PromptReply::Ended(end)) => end,
+            Ok(PromptReply::Ended(end)) => *end,
             Ok(PromptReply::Delivered) => {
                 guard.settled = true;
                 drop(guard);
                 return match self.end_prompt().await {
                     Ok(_) => Turned::Continue,
-                    Err(error) => Turned::Finished(Err(error), false),
+                    Err(error) => Turned::Finished {
+                        outcome: Err(error),
+                        settled: false,
+                        delivered: Some(delivered),
+                    },
                 };
             }
             Err(error) => PromptEnd::Unaccepted(error),
         };
         guard.settled = result.settled();
         drop(guard);
-        self.note_prompt_activity(saw_update || matches!(result, PromptEnd::Idle(_)));
+        self.note_prompt_activity(saw_update || matches!(result, PromptEnd::Idle { .. }));
+        let delivered = delivered_evidence(&result, emitted).then_some(delivered);
         let (outcome, settled) = self
             .finish_prompt(PromptFinish {
                 result,
@@ -526,7 +600,11 @@ impl Session {
                 queued,
             })
             .await;
-        Turned::Finished(outcome, settled)
+        Turned::Finished {
+            outcome,
+            settled,
+            delivered,
+        }
     }
 
     async fn finish_prompt(&self, finish: PromptFinish<'_>) -> (Result<Outcome>, bool) {
@@ -544,11 +622,11 @@ impl Session {
         let answer = transcript.answer().to_owned();
         let prose = transcript.last_prose().to_owned();
         let (error, progress) = match result {
-            PromptEnd::Idle(idle) => {
+            PromptEnd::Idle { idle, .. } => {
                 return (idle_outcome(idle, answer, &prose, usage), settled);
             }
             PromptEnd::Rejected(error) => (error, PromptProgress::Rejected),
-            PromptEnd::Lost(error) => (error, PromptProgress::Accepted),
+            PromptEnd::Lost { error, .. } => (error, PromptProgress::Accepted),
             PromptEnd::Unaccepted(error) => {
                 let progress = if queued.try_recv().is_ok() {
                     PromptProgress::Sent
@@ -661,6 +739,8 @@ impl Session {
             reopened,
             mut saw_update,
             outbox,
+            delivered,
+            mut emitted,
             ..
         } = output;
         let finished = async {
@@ -672,13 +752,17 @@ impl Session {
             self.prepare(entries, None, reopened).await
         };
         match finished.await {
-            Ok(batch) => outbox.seal(batch),
+            Ok(batch) => {
+                emitted |= batch.contents_emitted();
+                outbox.seal(batch, delivered);
+            }
             Err(error) => ended = Err(error),
         }
         Ran {
             ended,
             cancelling,
             saw_update,
+            emitted,
         }
     }
 
@@ -708,8 +792,9 @@ impl Session {
         output.reopened = mem::take(&mut batch.reopened);
         let foreground = batch.foreground;
         if had_pending || batch.snapshot.is_some() || batch.accepted.is_some() {
+            output.emitted |= batch.contents_emitted();
             let live = batch.live.take();
-            output.outbox.seal(batch);
+            output.outbox.seal(batch, output.delivered);
             self.publish_during_turn(output.outbox.flush(live), output.cancel, turn)
                 .await?;
         }
@@ -840,14 +925,19 @@ struct PromptFinish<'a> {
 
 /// How a prompt's turn ended.
 enum PromptEnd {
-    /// The harness accepted the prompt and went idle.
-    Idle(IdleStateUpdate),
+    /// The prompt ended at the harness's idle report; `accepted` says whether
+    /// the harness confirmed the prompt with a v2 response.
+    Idle {
+        idle: IdleStateUpdate,
+        accepted: bool,
+    },
     /// The harness refused the prompt before inserting it.
     Rejected(Error),
     /// The prompt failed before the harness accepted it.
     Unaccepted(Error),
-    /// The harness accepted the prompt, then the session failed.
-    Lost(Error),
+    /// The prompt request was answered, then the session failed; `accepted` is
+    /// whether that answer was a v2 acceptance.
+    Lost { error: Error, accepted: bool },
 }
 
 /// What the harness made of a prompt.
@@ -855,19 +945,32 @@ enum PromptReply {
     /// It answered a retried prompt with a message it already held: the
     /// prompt ran before, and nothing more comes of it.
     Delivered,
-    Ended(PromptEnd),
+    Ended(Box<PromptEnd>),
 }
 
-/// One prompt to send: its idempotency key and content.
+/// One prompt to send: its idempotency key and frozen content.
 struct Attempt {
     key: String,
-    blocks: Vec<ContentBlock>,
+    blocks: FrozenPrompt,
+}
+
+/// The prompt a turn sends, what the harness already holds, and which
+/// message it is.
+struct PromptRun {
+    attempt: Attempt,
+    replayed: Option<HashSet<String>>,
+    delivered: DeliveredPrompt,
 }
 
 /// How one prompt of a turn went.
 enum Turned {
-    /// The turn is over with this outcome, and whether its prompt settled.
-    Finished(Result<Outcome>, bool),
+    /// The turn is over with this outcome, whether its prompt settled, and
+    /// which prompt actually delivered.
+    Finished {
+        outcome: Result<Outcome>,
+        settled: bool,
+        delivered: Option<DeliveredPrompt>,
+    },
     /// The turn goes on to its own prompt: the retried one was delivered
     /// before, or could not be retried.
     Continue,
@@ -897,6 +1000,10 @@ struct TurnOutput<'a, 'p, P> {
     saw_update: bool,
     cancel: &'a CancellationToken,
     outbox: &'a mut Outbox<'p, P>,
+    /// Which prompt produced this output, if it came from one.
+    delivered: Option<DeliveredPrompt>,
+    /// Output entries or live prose were produced during this attempt.
+    emitted: bool,
 }
 
 impl<'a, 'p, P> TurnOutput<'a, 'p, P> {
@@ -905,6 +1012,7 @@ impl<'a, 'p, P> TurnOutput<'a, 'p, P> {
         pending: Vec<ObservedUpdate>,
         cancel: &'a CancellationToken,
         outbox: &'a mut Outbox<'p, P>,
+        delivered: Option<DeliveredPrompt>,
     ) -> Self {
         Self {
             transcript,
@@ -913,6 +1021,8 @@ impl<'a, 'p, P> TurnOutput<'a, 'p, P> {
             saw_update: false,
             cancel,
             outbox,
+            delivered,
+            emitted: false,
         }
     }
 }
@@ -928,9 +1038,22 @@ impl Drop for ActivePrompt<'_> {
 impl PromptEnd {
     const fn settled(&self) -> bool {
         match self {
-            Self::Idle(_) | Self::Rejected(_) => true,
-            Self::Unaccepted(_) | Self::Lost(_) => false,
+            Self::Idle { .. } | Self::Rejected(_) => true,
+            Self::Unaccepted(_) | Self::Lost { .. } => false,
         }
+    }
+}
+
+/// Whether the prompt actually reached execution: accepted by a v2 harness,
+/// emitted output, or completed at idle without an error. A prompt rejected or
+/// unsent with nothing emitted never consumes its frozen context.
+const fn delivered_evidence(result: &PromptEnd, emitted: bool) -> bool {
+    match result {
+        PromptEnd::Idle { idle, accepted } => {
+            *accepted || emitted || !matches!(idle.stop_reason, Some(schema::StopReason::Error(_)))
+        }
+        PromptEnd::Lost { accepted, .. } => *accepted || emitted,
+        PromptEnd::Rejected(_) | PromptEnd::Unaccepted(_) => emitted,
     }
 }
 
@@ -941,7 +1064,7 @@ async fn prompt_end(
     idle: oneshot::Receiver<IdleStateUpdate>,
     replayed: Option<HashSet<String>>,
 ) -> PromptReply {
-    PromptReply::Ended(match accepted.await {
+    let end = match accepted.await {
         Ok(Some(response))
             if replayed
                 .as_ref()
@@ -949,14 +1072,8 @@ async fn prompt_end(
         {
             return PromptReply::Delivered;
         }
-        Ok(_) => idle.await.map_or_else(
-            |_| {
-                PromptEnd::Lost(Error::Closed(
-                    "the harness stopped reporting the prompt's turn".to_owned(),
-                ))
-            },
-            PromptEnd::Idle,
-        ),
+        Ok(Some(_)) => idle_or_lost(idle, true).await,
+        Ok(None) => idle_or_lost(idle, false).await,
         Err(error @ Error::Protocol { .. }) => PromptEnd::Rejected(error),
         Err(
             error @ (Error::Spawn { .. }
@@ -978,7 +1095,20 @@ async fn prompt_end(
             | Error::CancelTimeout
             | Error::Publish(_)),
         ) => PromptEnd::Unaccepted(error),
-    })
+    };
+    PromptReply::Ended(Box::new(end))
+}
+
+/// Waits for the idle report of a prompt whose request resolved, turning a
+/// closed idle channel into [`PromptEnd::Lost`].
+async fn idle_or_lost(idle: oneshot::Receiver<IdleStateUpdate>, accepted: bool) -> PromptEnd {
+    idle.await.map_or_else(
+        |_| PromptEnd::Lost {
+            error: Error::Closed("the harness stopped reporting the prompt's turn".to_owned()),
+            accepted,
+        },
+        |idle| PromptEnd::Idle { idle, accepted },
+    )
 }
 
 async fn wait_until(deadline: Option<Instant>) {

@@ -906,7 +906,7 @@ impl Workspace {
                 {
                     return Ok(None);
                 }
-                let watched = tx.is_watched(thread);
+                let watched = runs::Watched::of(tx.is_watched(thread));
                 let request = insert_request(tx, thread, run, body).await?;
                 threads::touch(tx, thread, |current| threads::on_request(current, watched)).await?;
                 Ok(Some(request.id))
@@ -993,10 +993,11 @@ impl Workspace {
         input: AnswerRequest,
         by: AnsweredBy,
         from: Option<String>,
+        authority: Option<crate::rpc::AgentAuthority>,
     ) -> Result<AnsweredRequest, Error> {
         let workspace = Arc::clone(self);
         self.jobs
-            .spawn(async move { workspace.apply_answer(input, by, from).await })
+            .spawn(async move { workspace.apply_answer(input, by, from, authority).await })
             .await
             .map_err(Error::worker("answer"))?
     }
@@ -1006,6 +1007,7 @@ impl Workspace {
         input: AnswerRequest,
         by: AnsweredBy,
         from: Option<String>,
+        authority: Option<crate::rpc::AgentAuthority>,
     ) -> Result<AnsweredRequest, Error> {
         let AnswerRequest {
             thread,
@@ -1016,6 +1018,9 @@ impl Workspace {
         let request = self
             .db
             .write(async move |tx| {
+                if let Some(authority) = authority {
+                    authority.authorize(tx).await?;
+                }
                 let mut request = read_request(tx, thread, id).await?.ok_or_else(|| {
                     Error::not_found(format!("no request {id} in thread {thread}"))
                 })?;

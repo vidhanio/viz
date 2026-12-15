@@ -11,7 +11,7 @@ use sqlx::SqliteConnection;
 use viz_protocol::{BotHandle, Prompt, Reminder, ReminderId, ReminderState, RunId};
 
 use super::super::{StoredId as _, Workspace, runs};
-use crate::error::Error;
+use crate::{error::Error, rpc::AgentAuthority};
 
 /// The most a reminder's text holds, in bytes.
 const TEXT_BYTES: usize = 4096;
@@ -66,6 +66,7 @@ impl Workspace {
         bot: BotHandle,
         at: Timestamp,
         text: String,
+        authority: AgentAuthority,
     ) -> Result<Reminder, Error> {
         self.bots.declared(&bot)?;
         let text = text.trim().to_owned();
@@ -84,6 +85,7 @@ impl Workspace {
         let row = reminder.clone();
         self.db
             .write(async move |tx| {
+                authority.authorize(tx).await?;
                 let id = row.id.stored();
                 let bot = row.bot.as_str();
                 let due = row.due.as_millisecond();
@@ -108,9 +110,13 @@ impl Workspace {
         &self,
         reminder: ReminderId,
         bot: Option<BotHandle>,
+        authority: Option<AgentAuthority>,
     ) -> Result<Reminder, Error> {
         self.db
             .write(async move |tx| {
+                if let Some(authority) = authority {
+                    authority.authorize(tx).await?;
+                }
                 let row = Row::read(tx, reminder)
                     .await?
                     .filter(|row| bot.as_ref().is_none_or(|bot| bot.as_str() == row.bot))

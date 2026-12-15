@@ -11,13 +11,13 @@ use std::fmt::Write as _;
 use sqlx::SqliteConnection;
 use tokio::sync::oneshot;
 use viz_platform::{ChannelId, Command, MessageId, Reaction, ReactionChange, Reactor, SendError};
-use viz_protocol::{BotHandle, MessageRef, RunId};
+use viz_protocol::{BotHandle, EntryId, MessageRef, RunId};
 
 use super::{
-    super::{StoredId as _, Workspace},
+    super::{StoredId as _, Workspace, delivery::ToldReaction},
     outbox::{Current, connected},
 };
-use crate::error::Error;
+use crate::{error::Error, rpc::AgentAuthority};
 
 /// The longest emoji a reaction holds, in bytes: Discord's custom emoji
 /// are written `<:name:id>`.
@@ -35,6 +35,7 @@ impl Workspace {
         bot: BotHandle,
         message: Option<MessageRef>,
         emoji: String,
+        authority: AgentAuthority,
     ) -> Result<(), Error> {
         let emoji = emoji.trim().to_owned();
         if emoji.is_empty() || emoji.len() > EMOJI_BYTES || emoji.contains(char::is_whitespace) {
@@ -44,6 +45,7 @@ impl Workspace {
         }
         self.db
             .write(async move |tx| {
+                authority.authorize(tx).await?;
                 let entry = addressed(tx, &bot, message).await?.entry;
                 let added = sqlx::query!(
                     "INSERT INTO reactions (entry, author, emoji) VALUES (?1, 'bot', ?2)
@@ -252,15 +254,16 @@ pub(super) enum Applied {
     Unanswered,
 }
 
-/// Tells `run` of the owner's reactions in its home it has not been told
-/// of, marking them told by it.
-pub(in crate::workspace) async fn tell(
+/// The owner's reactions in `run`'s home it has not been told of, and the
+/// keys of those it names in its context.
+pub(in crate::workspace) async fn read(
     db: &mut SqliteConnection,
     run: RunId,
-) -> Result<Option<String>, Error> {
+) -> Result<(Option<String>, Vec<ToldReaction>), Error> {
     let run_key = run.stored();
     let untold = sqlx::query!(
-        "SELECT x.emoji, e.seq, (SELECT answer FROM runs WHERE end_entry = x.entry) AS answer
+        "SELECT x.entry AS entry, x.emoji, e.seq,
+            (SELECT answer FROM runs WHERE end_entry = x.entry) AS answer
          FROM reactions x JOIN entries e ON e.id = x.entry
          WHERE e.thread = (SELECT thread FROM runs WHERE id = ?1)
            AND x.author = 'owner' AND x.told IS NULL
@@ -270,20 +273,16 @@ pub(in crate::workspace) async fn tell(
     .fetch_all(&mut *db)
     .await?;
     if untold.is_empty() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
-    sqlx::query!(
-        "UPDATE reactions SET told = ?1
-         WHERE author = 'owner' AND told IS NULL
-           AND entry IN (SELECT id FROM entries
-                         WHERE thread = (SELECT thread FROM runs WHERE id = ?1))",
-        run_key
-    )
-    .execute(&mut *db)
-    .await?;
     let mut told = "Since your last run:".to_owned();
+    let mut reactions = Vec::with_capacity(untold.len());
     for reaction in untold {
         let seq = u64::try_from(reaction.seq).map_err(Error::corrupt)?;
+        reactions.push(ToldReaction {
+            entry: EntryId::from_stored(&reaction.entry)?,
+            emoji: reaction.emoji.clone(),
+        });
         match reaction.answer {
             Some(answer) => {
                 let quoted: String = answer.chars().take(QUOTED_CHARS).collect();
@@ -308,5 +307,29 @@ pub(in crate::workspace) async fn tell(
         }
         .map_err(Error::corrupt)?;
     }
-    Ok(Some(told))
+    Ok((Some(told), reactions))
+}
+
+/// Marks the owner reactions in `reactions` told by `run`, leaving any already
+/// told or added later alone.
+pub(in crate::workspace) async fn mark_told(
+    db: &mut SqliteConnection,
+    run: RunId,
+    reactions: &[ToldReaction],
+) -> Result<(), Error> {
+    let run_key = run.stored();
+    for reaction in reactions {
+        let entry_key = reaction.entry.stored();
+        let emoji = reaction.emoji.as_str();
+        sqlx::query!(
+            "UPDATE reactions SET told = ?1
+             WHERE entry = ?2 AND author = 'owner' AND emoji = ?3 AND told IS NULL",
+            run_key,
+            entry_key,
+            emoji,
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
 }

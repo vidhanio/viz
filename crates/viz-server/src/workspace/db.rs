@@ -675,19 +675,42 @@ mod schema_tests {
         end_entry: Option<Vec<u8>>,
         error: Option<&str>,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO runs \
-             (id, thread, kind, status, prompt_text, end_entry, error) \
-             VALUES (?, ?, 'prompt', ?, 'schema test', ?, ?)",
-        )
-        .bind([id; 16].to_vec())
-        .bind([1_u8; 16].to_vec())
-        .bind(status)
-        .bind(end_entry)
-        .bind(error)
-        .execute(pool)
-        .await
-        .map(|_| ())
+        if status == "running" {
+            let segment: Vec<u8> = sqlx::query_scalar(
+                "SELECT id FROM segments WHERE thread = ?1 AND closed_at IS NULL",
+            )
+            .bind([1_u8; 16].to_vec())
+            .fetch_one(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO runs \
+                 (id, thread, kind, status, prompt_text, end_entry, error, prompt_entry,
+                  segment, delivery) \
+                 VALUES (?, ?, 'prompt', 'running', 'schema test', NULL, NULL,
+                         X'05050505050505050505050505050505', ?,
+                         '{\"message\":{\"turn\":\"ent_1\",\"blocks\":[],\"prompt\":{}}}')",
+            )
+            .bind([id; 16].to_vec())
+            .bind([1_u8; 16].to_vec())
+            .bind(segment)
+            .execute(pool)
+            .await
+            .map(|_| ())
+        } else {
+            sqlx::query(
+                "INSERT INTO runs \
+                 (id, thread, kind, status, prompt_text, end_entry, error) \
+                 VALUES (?, ?, 'prompt', ?, 'schema test', ?, ?)",
+            )
+            .bind([id; 16].to_vec())
+            .bind([1_u8; 16].to_vec())
+            .bind(status)
+            .bind(end_entry)
+            .bind(error)
+            .execute(pool)
+            .await
+            .map(|_| ())
+        }
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ use super::{
     super::{StoredId as _, Workspace, entry_store, transcript::PreparedEntry},
     reactions::{Addressed, addressed},
 };
-use crate::error::Error;
+use crate::{error::Error, rpc::AgentAuthority};
 
 /// The longest reply, in bytes.
 const REPLY_BYTES: usize = 16 * 1024;
@@ -28,6 +28,7 @@ impl Workspace {
         bot: BotHandle,
         message: Option<MessageRef>,
         text: String,
+        authority: AgentAuthority,
     ) -> Result<(), Error> {
         let text = text.trim().to_owned();
         if text.is_empty() || text.len() > REPLY_BYTES {
@@ -37,6 +38,7 @@ impl Workspace {
         }
         self.db
             .write(async move |tx| {
+                authority.authorize(tx).await?;
                 let Addressed { home, entry: to } = addressed(tx, &bot, message).await?;
                 let reply = EntryData::Reply {
                     to: EntryId::from_stored(&to)?,

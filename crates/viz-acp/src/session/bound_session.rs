@@ -11,7 +11,8 @@ use viz_protocol::{
 
 use super::normalizer::{SessionCommand, SessionSink};
 use crate::{
-    Client, ClientEvents, Error, HarnessConfig, Harnesses, OpenSession, SessionSetup, Work,
+    Client, ClientEvents, Error, FrozenPrompt, HarnessConfig, Harnesses, OpenSession, SessionSetup,
+    StoredAttachment, Work,
     client::{SessionOrigin, Startup},
     connection::{Connection, UpdateSink},
     error::Result,
@@ -195,8 +196,23 @@ impl Session {
     }
 
     /// Fallback system instructions still owed to the harness's first prompt.
-    pub(super) fn instructions(&self) -> Option<&str> {
+    #[must_use]
+    pub fn pending_instructions(&self) -> Option<&str> {
         self.instructions.as_deref()
+    }
+
+    /// Renders `prompt` and its attachments into the frozen blocks this
+    /// session can take, reading workspace files and media now.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid attachment path or unreadable input.
+    pub async fn render_prompt(
+        &self,
+        prompt: &viz_protocol::Prompt,
+        cwd: &std::path::Path,
+        attachments: &[StoredAttachment],
+    ) -> Result<FrozenPrompt> {
+        FrozenPrompt::render(prompt, cwd, attachments, self.agent.capabilities()).await
     }
 
     /// Tells the harness the session is done here, when it supports closing,

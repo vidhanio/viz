@@ -57,10 +57,10 @@ pub use local_io::TerminalAccess;
 pub use mcp::{ToolFailure, ToolHost, ToolMessage, ToolServer};
 pub use options::{Capabilities, Catalog, Desired, HarnessConfig, Selection, catalog, refresh};
 pub use process::Harnesses;
-pub use prompt::StoredAttachment;
+pub use prompt::{FrozenPrompt, StoredAttachment};
 pub use session::{
-    FinalOutput, Finished, Follow, Outcome, OutputBatch, Prompt, Publish, Retry, Session,
-    SessionControl, SessionLaunch, SessionSnapshot,
+    DeliveredPrompt, FinalOutput, Finished, Follow, Outcome, OutputBatch, Prompt, Publish, Retry,
+    Session, SessionControl, SessionLaunch, SessionSnapshot,
 };
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};

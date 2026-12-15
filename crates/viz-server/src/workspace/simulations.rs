@@ -24,6 +24,7 @@ use std::{
 };
 
 use tokio::sync::Barrier;
+use viz_acp::FrozenPrompt;
 use viz_protocol::{
     CancelDelivery, DeleteDraft, DeliveryCancelled, Draft, DraftId, DraftWritten, IdempotencyKey,
     LaunchIdentity, LaunchThread, Launched, OptionChange, OptionValue, Prompt, RunId, RunStatus,
@@ -31,7 +32,13 @@ use viz_protocol::{
 };
 
 use super::{
-    Change, StoredId, Work, Workspace, blobs, reconcile, reservations::Gated, runs, threads,
+    Change, StoredId, Work, Workspace, blobs,
+    delivery::{ClaimInput, Draft as ClaimDraft},
+    reconcile,
+    reservations::Gated,
+    runs,
+    segments::OpenSegment,
+    threads,
 };
 use crate::{
     config::{Config, HarnessConfig},
@@ -258,21 +265,59 @@ impl Sim {
             .write(async move |tx| {
                 let run_key = run.stored();
                 let thread_key = thread.stored();
-                sqlx::query!(
-                    "INSERT INTO runs (id, thread, kind, status, prompt_text)
-                     VALUES (?1, ?2, 'prompt', ?3, ?4)",
-                    run_key,
-                    thread_key,
-                    status,
-                    text,
-                )
-                .execute(&mut **tx)
-                .await?;
+                if status == "running" {
+                    let segment = OpenSegment::current(tx, thread).await?;
+                    let segment_id = segment.stored();
+                    let delivery = serde_json::json!({
+                        "message": {
+                            "turn": "ent_00000000-0000-0000-0000-000000000001",
+                            "blocks": [{"type": "text", "text": text}],
+                            "prompt": {"text": text, "refs": []},
+                            "bot": null,
+                            "reactions": [],
+                        },
+                        "replay": null,
+                    })
+                    .to_string();
+                    sqlx::query!(
+                        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry,
+                                          segment, delivery)
+                         VALUES (?1, ?2, 'prompt', 'running', ?3, ?4, ?5, ?6)",
+                        run_key,
+                        thread_key,
+                        text,
+                        [7_u8; 16].as_slice(),
+                        segment_id,
+                        delivery,
+                    )
+                    .execute(&mut **tx)
+                    .await?;
+                } else {
+                    sqlx::query!(
+                        "INSERT INTO runs (id, thread, kind, status, prompt_text)
+                         VALUES (?1, ?2, 'prompt', ?3, ?4)",
+                        run_key,
+                        thread_key,
+                        status,
+                        text,
+                    )
+                    .execute(&mut **tx)
+                    .await?;
+                }
                 Ok(())
             })
             .await
             .expect("seed run");
         run
+    }
+
+    async fn running_attempt(&self, run: RunId) -> runs::BoundAttempt {
+        self.ws
+            .db
+            .read(async move |db| runs::BoundAttempt::running(db, run).await)
+            .await
+            .expect("read attempt")
+            .expect("running attempt")
     }
 
     async fn run_count(&self, thread: ThreadId) -> i64 {
@@ -1156,16 +1201,32 @@ async fn recovery_stops_after_three_silent_interruptions() {
             panic!("a prompt run was expected at the head");
         };
         let head = head.stage(&sim.ws.blobs).await.expect("stage");
+        if attempt > 1 {
+            assert_eq!(head.prompt(), &Prompt::new(runs::RESUME_PROMPT));
+        }
         let claimed = sim
             .ws
             .db
-            .write(async move |tx| head.start(tx, thread).await)
+            .write(async move |tx| {
+                let segment = OpenSegment::current(tx, thread).await?;
+                head.claim(
+                    tx,
+                    thread,
+                    segment,
+                    ClaimInput {
+                        briefing: None,
+                        draft: ClaimDraft {
+                            instructions: None,
+                            message: FrozenPrompt::default(),
+                        },
+                    },
+                )
+                .await
+            })
             .await
             .expect("start")
             .expect("claimed");
-        if attempt > 1 {
-            assert_eq!(claimed.prompt, Prompt::new(runs::RESUME_PROMPT));
-        }
+        drop(claimed);
         if attempt == 3 {
             sim.ws
                 .db

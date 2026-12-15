@@ -31,7 +31,7 @@ mod tool;
 mod transcript;
 mod uri;
 
-pub use binding::{InvalidBinding, ThreadBinding};
+pub use binding::{InvalidBinding, SegmentBinding};
 pub use bots::{
     Bot, BotCommit, BotDefinition, BotDescriptor, BotHistory, BotHome, BotSchedule, BotSettings,
     CancelReminder, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamSettings,
@@ -71,7 +71,7 @@ pub use history::{
 };
 pub use ids::{
     BlobDigest, BotHandle, DraftId, DreamId, EntryId, EnvironmentId, HarnessRequestId, HostId,
-    IdParseError, IdempotencyKey, InvalidKey, ProjectId, ReminderId, RunId, ThreadId,
+    IdParseError, IdempotencyKey, InvalidKey, ProjectId, ReminderId, RunId, SegmentId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,
@@ -112,7 +112,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 58;
+pub const PROTOCOL_VERSION: u32 = 59;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -348,9 +348,10 @@ pub enum Caller {
     Operator,
     /// Another viz server.
     Peer(PeerHello),
-    /// A thread's agent reaching its tools through `viz mcp`. Once the
-    /// handshake succeeds, the connection carries newline-delimited MCP.
-    Thread(ThreadBinding),
+    /// A thread's agent reaching its tools through `viz mcp`, bound to the
+    /// segment its session runs in. Once the handshake succeeds, the
+    /// connection carries newline-delimited MCP.
+    Thread(SegmentBinding),
     /// Another viz server opening its one link here. Once the handshake
     /// succeeds, the connection carries the link's sessions, each opened by
     /// that server and starting with a handshake of its own.

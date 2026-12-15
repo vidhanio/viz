@@ -10,9 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::SqliteConnection;
 use viz_protocol::{
-    Body, Compaction, ContentBlock, ContentKind, EntryAnchor, EntryData, EntryId, LiveTurn, Media,
-    Plan, PlanContent, Segment, SessionMessageRecord, ThreadId, ToolCall, ToolContent, ToolDiff,
-    TranscriptEntry, limits, starts_turn,
+    BlobDigest, Body, Compaction, ContentBlock, ContentKind, EntryAnchor, EntryData, EntryId,
+    LiveTurn, Media, Plan, PlanContent, Segment, SessionMessageRecord, ThreadId, ToolCall,
+    ToolContent, ToolDiff, TranscriptEntry, limits, starts_turn,
 };
 use viz_transcript::Seed;
 
@@ -43,19 +43,21 @@ const fn kind(data: &NewEntry) -> &'static str {
 
 /// An entry's spilled payload blob digest and validated byte length.
 struct SpilledPayload {
-    id: viz_protocol::BlobDigest,
+    id: BlobDigest,
     bytes: i64,
 }
 
-/// An entry's stored form, with its spilled payload blob already committed.
+/// An entry's stored form, with its id reserved and spilled payload blob
+/// already committed.
 pub(in crate::workspace) struct PreparedEntry {
+    id: EntryId,
     data: String,
     kind: &'static str,
     tool_call: Option<String>,
     search_text: Option<String>,
     payload: Option<SpilledPayload>,
     /// The blobs the full entry names, for `blob_refs`.
-    blobs: Vec<viz_protocol::BlobDigest>,
+    blobs: Vec<BlobDigest>,
 }
 
 impl PreparedEntry {
@@ -75,6 +77,7 @@ impl PreparedEntry {
             | NewEntry::Reply { .. } => None,
         };
         Ok(Self {
+            id: EntryId::new(),
             data: entry_store::encode(data)?,
             kind: kind(data),
             tool_call,
@@ -82,6 +85,11 @@ impl PreparedEntry {
             payload: None,
             blobs: entry_store::blobs(data),
         })
+    }
+
+    /// The id this entry will be stored under.
+    pub(in crate::workspace) const fn id(&self) -> EntryId {
+        self.id
     }
 
     pub(in crate::workspace) async fn stage(
@@ -120,7 +128,7 @@ impl PreparedEntry {
         thread: ThreadId,
         session: Option<&str>,
     ) -> Result<EntryId, Error> {
-        let id = EntryId::new();
+        let id = self.id;
         let id_key = id.stored();
         let thread_key = thread.stored();
         let blob = self.payload_id();
@@ -185,15 +193,93 @@ impl PreparedEntry {
     }
 }
 
+/// Remaps a cloned entry's stored JSON: a compaction's covered entry follows
+/// the cloned entry ids, and disappears when its target is outside the slice.
+/// Also reports whether a spilled compaction payload must be rewritten too.
+fn clone_entry_data(
+    data: String,
+    map: &HashMap<EntryId, EntryId>,
+) -> Result<(String, bool), Error> {
+    match entry_store::decode(data.as_bytes())? {
+        EntryData::Transcript(mut entry) if matches!(entry.body, Body::Compaction(_)) => {
+            let remapped = match &mut entry.body {
+                Body::Compaction(compaction) if compaction.covered_through.is_some() => {
+                    compaction.covered_through = compaction
+                        .covered_through
+                        .and_then(|covered| map.get(&covered).copied());
+                    true
+                }
+                Body::Compaction(_)
+                | Body::Thought(_)
+                | Body::Media(_)
+                | Body::Text(_)
+                | Body::Tool(_)
+                | Body::Plan(_)
+                | Body::SessionMessage(_) => false,
+            };
+            Ok((
+                entry_store::encode(&EntryData::Transcript(entry))?,
+                remapped,
+            ))
+        }
+        EntryData::Transcript(_)
+        | EntryData::Prompt { .. }
+        | EntryData::ToolUpdate { .. }
+        | EntryData::Run(_)
+        | EntryData::Continued
+        | EntryData::Resumed
+        | EntryData::TaskResult { .. }
+        | EntryData::Reply { .. } => Ok((data, false)),
+    }
+}
+
+/// Rewrites a spilled compaction payload with its cloned covered entry id,
+/// returning the new blob digest and byte length.
+async fn rewrite_compaction_payload(
+    db: &mut SqliteConnection,
+    blobs: &BlobStore,
+    old: &str,
+    old_bytes: i64,
+    map: &HashMap<EntryId, EntryId>,
+) -> Result<(String, i64), Error> {
+    let old = BlobDigest::try_from(old.to_owned()).map_err(Error::corrupt)?;
+    let size = u64::try_from(old_bytes).map_err(Error::corrupt)?;
+    let bytes = blobs.open_file(&old)?.read(size).await?;
+    let EntryData::Transcript(mut entry) = entry_store::decode(&bytes)? else {
+        return Err(Error::corrupt(
+            "a spilled compaction payload did not decode to a transcript entry",
+        ));
+    };
+    let Body::Compaction(compaction) = &mut entry.body else {
+        return Err(Error::corrupt(
+            "a spilled compaction payload does not hold a compaction",
+        ));
+    };
+    compaction.covered_through = compaction
+        .covered_through
+        .and_then(|covered| map.get(&covered).copied());
+    let encoded = entry_store::encode(&EntryData::Transcript(entry))?;
+    let stored = blobs
+        .put_in(db, encoded.into_bytes(), "application/json")
+        .await?;
+    let size = i64::try_from(stored.size).map_err(Error::corrupt)?;
+    Ok((stored.id.as_str().to_owned(), size))
+}
+
 /// Clones all visible entries of `source` into `dest`, preserving order, blob
 /// references, spilled payload references, and full-text search index entries.
 /// Returns a map from source `EntryId` to newly allocated destination
 /// `EntryId`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "cloning a thread walks its entries in order, copying ids, payloads, blob refs, and search text"
+)]
 pub(in crate::workspace) async fn clone_entries(
     db: &mut SqliteConnection,
     source: ThreadId,
     dest: ThreadId,
     session_id: Option<&str>,
+    blobs: &BlobStore,
 ) -> Result<HashMap<EntryId, EntryId>, Error> {
     let source_key = source.stored();
     let dest_key = dest.stored();
@@ -212,6 +298,21 @@ pub(in crate::workspace) async fn clone_entries(
         let new_id = EntryId::new();
         let new_key = new_id.stored();
         let tool_session = row.tool_session.as_ref().and(session_id);
+        let (data, spilled_compaction) = clone_entry_data(row.data, &map)?;
+        let (payload_blob, payload_bytes) = match (&row.payload_blob, row.payload_bytes) {
+            (Some(blob), Some(bytes)) if spilled_compaction => {
+                let (blob, bytes) =
+                    rewrite_compaction_payload(db, blobs, blob, bytes, &map).await?;
+                (Some(blob), Some(bytes))
+            }
+            (Some(blob), Some(bytes)) => (Some(blob.clone()), Some(bytes)),
+            (None, None) => (None, None),
+            _ => {
+                return Err(Error::corrupt(
+                    "incomplete transcript payload reference while cloning",
+                ));
+            }
+        };
         let new_seq = sqlx::query_scalar!(
             "INSERT INTO entries (id, thread, tool_session, data, rev, kind, tool_call,
                 payload_blob, payload_bytes)
@@ -220,24 +321,34 @@ pub(in crate::workspace) async fn clone_entries(
             new_key,
             dest_key,
             tool_session,
-            row.data,
+            data,
             row.rev,
             row.kind,
             row.tool_call,
-            row.payload_blob,
-            row.payload_bytes,
+            payload_blob,
+            payload_bytes,
         )
         .fetch_one(&mut *db)
         .await?;
         sqlx::query!(
             "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
              SELECT owner_kind, ?2, digest FROM blob_refs
-             WHERE owner_kind IN ('entry', 'payload') AND owner_id = ?1",
+             WHERE owner_kind = 'entry' AND owner_id = ?1",
             row.id,
             new_key,
         )
         .execute(&mut *db)
         .await?;
+        if let Some(blob) = &payload_blob {
+            sqlx::query!(
+                "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
+                 VALUES ('payload', ?1, ?2)",
+                new_key,
+                blob,
+            )
+            .execute(&mut *db)
+            .await?;
+        }
         if let Some(text) = sqlx::query_scalar!(
             "SELECT text AS \"text!: String\" FROM search_entries WHERE rowid = ?1",
             row.seq,
@@ -256,7 +367,7 @@ pub(in crate::workspace) async fn clone_entries(
 /// its revision.
 pub(super) struct EntryPayload {
     pub(super) data: String,
-    pub(super) blob: Option<viz_protocol::BlobDigest>,
+    pub(super) blob: Option<BlobDigest>,
     pub(super) size: Option<u64>,
     pub(super) rev: u64,
 }
@@ -307,7 +418,7 @@ pub(super) async fn entry_payload(
             data: row.data,
             blob: row
                 .payload_blob
-                .map(viz_protocol::BlobDigest::try_from)
+                .map(BlobDigest::try_from)
                 .transpose()
                 .map_err(Error::corrupt)?,
             size: row
@@ -487,7 +598,7 @@ async fn stored_tool(
                         data: row.data,
                         blob: row
                             .payload_blob
-                            .map(viz_protocol::BlobDigest::try_from)
+                            .map(BlobDigest::try_from)
                             .transpose()
                             .map_err(Error::corrupt)?,
                         size: row
@@ -1271,6 +1382,7 @@ fn minimal_body(body: &Body) -> Body {
             id: truncate_owned(&compaction.id, 256),
             status: compaction.status,
             summary: String::new(),
+            covered_through: compaction.covered_through,
             error: None,
             tokens_before: compaction.tokens_before,
             tokens_after: compaction.tokens_after,

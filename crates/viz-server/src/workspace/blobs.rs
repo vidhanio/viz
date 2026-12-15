@@ -26,7 +26,7 @@ use viz_protocol::{
 use super::{
     db::Database,
     files::{FileError, RegularFile, ensure_private_dir, sync_dir},
-    reservations::Reservations,
+    reservations::{Reservation, Reservations},
 };
 use crate::{
     acp::Output,
@@ -146,19 +146,63 @@ impl BlobStore {
     /// Staging happens first, outside any reservation; publication then runs
     /// to completion on its own task even if the caller stops waiting.
     pub(super) async fn put(&self, bytes: Vec<u8>, mime: &str) -> Result<StoredBlob, Error> {
-        let id = BlobDigest::of_bytes(&bytes);
+        let (blob, staged) = self.write_staged(bytes).await?;
+        let blobs = self.clone();
+        let mime = mime.to_owned();
+        tokio::spawn(async move { blobs.publish(staged, blob, mime).await })
+            .await
+            .map_err(Error::worker("blob publisher"))?
+    }
+
+    /// Writes `bytes` to its content-addressed digest path and records (or
+    /// refreshes `created_at` on) its `blobs` row inside the caller's
+    /// transaction, holding the path reservation until that row is written.
+    pub(super) async fn put_in(
+        &self,
+        db: &mut SqliteConnection,
+        bytes: Vec<u8>,
+        mime: &str,
+    ) -> Result<StoredBlob, Error> {
+        let (blob, staged) = self.write_staged(bytes).await?;
+        let (blob, ownership) = self.publish_staged(staged, blob).await?;
+        Self::record_blob(db, &blob, mime).await?;
+        drop(ownership);
+        Ok(blob)
+    }
+
+    async fn write_staged(&self, bytes: Vec<u8>) -> Result<(StoredBlob, StagedUpload), Error> {
         let size = bytes.len() as u64;
+        if i64::try_from(size).is_err() {
+            return Err(too_large());
+        }
+        let blob = StoredBlob {
+            id: BlobDigest::of_bytes(&bytes),
+            size,
+        };
         let temp_path = self.root.join("uploads").join(Uuid::new_v4().to_string());
         let staged = tokio::task::spawn_blocking(move || StagedUpload::write(temp_path, &bytes))
             .await
             .map_err(Error::worker("blob writer"))?
             .map_err(Error::storage("writing a blob"))?;
-        let blobs = self.clone();
-        let blob = StoredBlob { id, size };
-        let mime = mime.to_owned();
-        tokio::spawn(async move { blobs.publish(staged, blob, mime).await })
+        Ok((blob, staged))
+    }
+
+    /// Renames a staged upload into place while owning the digest's canonical
+    /// path, so collection cannot unlink the file before the row naming it is
+    /// written.
+    async fn publish_staged(
+        &self,
+        staged: StagedUpload,
+        blob: StoredBlob,
+    ) -> Result<(StoredBlob, Reservation), Error> {
+        let final_path = blob_path(&self.root, &blob.id);
+        let ownership = self.reservations.acquire(final_path.clone()).await?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || staged.publish(&root, &final_path))
             .await
-            .map_err(Error::worker("blob publisher"))?
+            .map_err(Error::worker("blob writer"))?
+            .map_err(Error::storage("writing a blob"))?;
+        Ok((blob, ownership))
     }
 
     /// Renames a staged upload into place and upserts its row while owning
@@ -170,35 +214,36 @@ impl BlobStore {
         blob: StoredBlob,
         mime: String,
     ) -> Result<StoredBlob, Error> {
-        let Ok(stored_size) = i64::try_from(blob.size) else {
-            return Err(too_large());
-        };
-        let final_path = blob_path(&self.root, &blob.id);
-        let ownership = self.reservations.acquire(final_path.clone()).await?;
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || staged.publish(&root, &final_path))
-            .await
-            .map_err(Error::worker("blob writer"))?
-            .map_err(Error::storage("writing a blob"))?;
-        let blob_id = blob.id.as_str().to_owned();
-        let created_at = super::now();
+        let (blob, ownership) = self.publish_staged(staged, blob).await?;
+        let row_blob = blob.clone();
         self.db
-            .write(async move |tx| {
-                sqlx::query!(
-                    "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (id) DO UPDATE SET created_at = excluded.created_at",
-                    blob_id,
-                    stored_size,
-                    mime,
-                    created_at,
-                )
-                .execute(&mut **tx)
-                .await?;
-                Ok(())
-            })
+            .write(async move |tx| Self::record_blob(tx, &row_blob, &mime).await)
             .await?;
         drop(ownership);
         Ok(blob)
+    }
+
+    async fn record_blob(
+        db: &mut SqliteConnection,
+        blob: &StoredBlob,
+        mime: &str,
+    ) -> Result<(), Error> {
+        let Ok(stored_size) = i64::try_from(blob.size) else {
+            return Err(too_large());
+        };
+        let blob_id = blob.id.as_str();
+        let created_at = super::now();
+        sqlx::query!(
+            "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET created_at = excluded.created_at",
+            blob_id,
+            stored_size,
+            mime,
+            created_at,
+        )
+        .execute(&mut *db)
+        .await?;
+        Ok(())
     }
 
     pub(super) fn open_file(&self, id: &BlobDigest) -> Result<BlobFile, Error> {
@@ -379,6 +424,9 @@ impl BlobFile {
         let dest_path = dest_dir.join(dest_name);
         tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
             ensure_private_dir(&dest_dir)?;
+            if dest_path.is_file() {
+                return Ok(dest_path);
+            }
             let mut file = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)

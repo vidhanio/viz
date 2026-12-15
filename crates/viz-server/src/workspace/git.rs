@@ -1140,7 +1140,7 @@ impl Workspace {
                 .await?;
                 // The session stays behind; the next one opens in the new
                 // directory and is seeded with the history.
-                segments::end(tx, thread).await?;
+                segments::OpenSegment::end(tx, thread).await?;
                 runs::ControlRun::open(tx, thread).await?;
                 threads::save_session(tx, thread, &session).await?;
                 Ok(())

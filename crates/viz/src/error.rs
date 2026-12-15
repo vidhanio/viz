@@ -31,7 +31,7 @@ pub enum Error {
     #[error("reading {0}")]
     Read(&'static str, #[source] io::Error),
     /// `viz mcp` runs only as a harness viz started runs it.
-    #[error("viz mcp needs the thread binding viz gives the harnesses it runs")]
+    #[error("viz mcp needs the segment binding viz gives the harnesses it runs")]
     NoBinding,
     #[error("checking {path}")]
     Check {

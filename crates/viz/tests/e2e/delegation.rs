@@ -1,4 +1,4 @@
-//! MCP tools, thread bindings, subagents, remote delegation, lost-launch-reply
+//! MCP tools, segment bindings, subagents, remote delegation, lost-launch-reply
 //! cancellation, and delivery fencing.
 
 #![expect(
@@ -26,8 +26,8 @@ async fn delegation_through_the_tools_is_read_not_pushed() -> Result<()> {
     Ok(())
 }
 
-/// A thread's binding lapses with the server that minted it: after a
-/// restart `viz mcp` refuses it, and the thread's reopened session is
+/// A session's segment binding lapses with the server that minted it: after
+/// a restart `viz mcp` refuses it, and the thread's reopened session is
 /// declared a fresh binding whose tools answer.
 #[tokio::test]
 async fn a_binding_lapses_with_its_server() -> Result<()> {
@@ -52,7 +52,7 @@ async fn a_binding_lapses_with_its_server() -> Result<()> {
         ensure!(fresh != minted, "the restarted server reused the binding");
         let (status, _, refusal) = daemon.mcp(&minted).await?;
         ensure!(
-            !status.success() && refusal.contains("invalid thread binding"),
+            !status.success() && refusal.contains("invalid segment binding"),
             "viz mcp accepted a binding from before the restart: {status} {refusal}"
         );
         let (status, reply, report) = daemon.mcp(&fresh).await?;
@@ -68,6 +68,156 @@ async fn a_binding_lapses_with_its_server() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("binding rotation test timed out")?
+}
+
+/// A segment's tools lapse as soon as its segment closes: switching harnesses
+/// opens a new segment with a new binding, `viz mcp` refuses the old segment's
+/// binding straight away, and the new binding's tools answer.
+#[tokio::test]
+async fn a_segment_binding_lapses_when_its_segment_closes() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let answer = complete(&client, thread, "binding").await?;
+        let first = answer
+            .strip_prefix("echo: ")
+            .with_context(|| format!("unexpected binding answer: {answer:?}"))?
+            .to_owned();
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: Some("other".to_owned()),
+                changes: Vec::new(),
+            })
+            .await?;
+        // The new segment's first prompt carries its handoff seed; the next
+        // one reaches the fixture's command untouched.
+        complete(&client, thread, "hello").await?;
+        let answer = complete(&client, thread, "binding").await?;
+        let second = answer
+            .strip_prefix("echo: ")
+            .with_context(|| format!("unexpected binding answer: {answer:?}"))?
+            .to_owned();
+        ensure!(
+            first != second
+                && first.split_once(':').map(|(segment, _)| segment)
+                    != second.split_once(':').map(|(segment, _)| segment),
+            "a harness switch reused the segment binding {first}"
+        );
+
+        let (status, _, refusal) = daemon.mcp(&first).await?;
+        ensure!(
+            !status.success() && refusal.contains("revoked segment binding"),
+            "viz mcp accepted the closed segment's binding: {status} {refusal}"
+        );
+        let (status, reply, report) = daemon.mcp(&second).await?;
+        let reply: serde_json::Value = serde_json::from_str(&reply).with_context(|| {
+            format!("viz mcp did not answer the new binding: {status} {report}")
+        })?;
+        ensure!(
+            reply["result"]["isError"] == false,
+            "the new binding's tools failed: {reply}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("segment binding rotation test timed out")?
+}
+
+/// An already-connected `viz mcp` relay loses its authority as soon as the
+/// tool's turn ends or its segment closes: later mutating calls are refused
+/// and commit nothing.
+#[tokio::test]
+async fn a_connected_mcp_relay_loses_authority_at_turn_end_and_segment_close() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    daemon.declare(
+        "[bots.keeper]\nname = \"Keeper\"\n\n[bots.keeper.dream]\nafter_idle = \"never\"\n",
+    )?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        let answer = complete(&client, home, "binding").await?;
+        let binding = answer
+            .strip_prefix("echo: ")
+            .with_context(|| format!("unexpected binding answer: {answer:?}"))?
+            .to_owned();
+        let release = daemon.root.path().join("relay-release");
+        let run = send(&client, home, &format!("hold {}", release.display())).await?;
+        wait_file(&release.with_extension("started")).await?;
+
+        let soon = |millis: i64| -> String {
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_millis(millis)).to_string()
+        };
+        let mut relay = daemon.mcp_relay(&binding)?;
+        let set = relay
+            .tool(
+                "remind",
+                json!({ "at": soon(3_600_000), "text": "while running" }),
+            )
+            .await?;
+        ensure!(
+            set.get("error").is_none() && set["result"]["isError"] == false,
+            "a mutating tool call during the turn failed: {set}"
+        );
+        fs::write(&release, "")?;
+        wait_answer(&client, home, run).await?;
+
+        let after_turn = relay
+            .tool(
+                "remind",
+                json!({ "at": soon(3_600_000), "text": "after the turn" }),
+            )
+            .await?;
+        ensure!(
+            after_turn["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("acts for a turn")),
+            "the relay still ran a mutating tool after the turn ended: {after_turn}"
+        );
+
+        client
+            .request(&ConfigureThread {
+                thread: home,
+                harness: Some("other".to_owned()),
+                changes: Vec::new(),
+            })
+            .await?;
+        let after_close = relay
+            .tool(
+                "remind",
+                json!({ "at": soon(3_600_000), "text": "after the switch" }),
+            )
+            .await?;
+        ensure!(
+            after_close["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("revoked segment binding")),
+            "the relay still ran a mutating tool after its segment closed: {after_close}"
+        );
+        relay.finish().await?;
+        let (_, listed) = daemon
+            .cli_json(&["bot", "reminders", "--json", "keeper"])
+            .await?;
+        ensure!(
+            listed
+                .as_array()
+                .is_some_and(|reminders| reminders.len() == 1),
+            "a revoked mutating call committed a reminder: {listed}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("connected MCP relay revocation test timed out")?
 }
 
 /// A harness that cancels its wait on a subagent that keeps running gets the

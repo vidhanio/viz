@@ -13,6 +13,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
     Caller, HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello,
+    SegmentBinding,
     rpc::{ErrorCode, RequestFrame, RpcError, RpcErrorData},
 };
 use viz_rpc::PeerIdentity;
@@ -236,8 +237,8 @@ impl Server {
             Next::Local(ctx) => {
                 socket::local_session(frames.into_inner(), Arc::clone(self), ctx).await
             }
-            Next::Mcp(ctx) => {
-                Ok(crate::mcp::serve(Arc::clone(self), ctx, frames.into_inner()).await?)
+            Next::Mcp(binding) => {
+                Ok(crate::mcp::serve(Arc::clone(self), binding, frames.into_inner()).await?)
             }
             Next::Link(source) => {
                 self.serve_link(frames.into_inner(), source).await;
@@ -315,20 +316,13 @@ impl Server {
         let ctx = match caller {
             Caller::Operator => CallCtx::operator(Principal::Local),
             Caller::Thread(binding) => {
-                let ctx = if self.workspace.tools.admits(&binding) {
-                    self.workspace.agent(binding.thread).await
-                } else {
-                    Err(Error::invalid("invalid thread binding"))
-                };
-                let ctx = match ctx {
-                    Ok(ctx) => ctx,
-                    Err(error) => {
-                        reply::<Hello, _>(frames, id, Err(error)).await?;
-                        return Ok(Next::Close);
-                    }
-                };
+                // Refused at once when stale; each call checks again.
+                if let Err(error) = self.workspace.agent(&binding).await {
+                    reply::<Hello, _>(frames, id, Err(error)).await?;
+                    return Ok(Next::Close);
+                }
                 self.send_hello(frames, id).await?;
-                return Ok(Next::Mcp(ctx));
+                return Ok(Next::Mcp(binding));
             }
             Caller::Peer(PeerHello { source, delegation })
                 if config::valid_name(&source) && source != self.environment =>
@@ -500,7 +494,8 @@ enum Next {
     /// The handshake was answered with a refusal or a closing reply.
     Close,
     Local(CallCtx),
-    Mcp(CallCtx),
+    /// MCP from a session bound to a segment, checked again on each call.
+    Mcp(SegmentBinding),
     Link(Arc<str>),
     Proxy {
         peer: BufReader<Stream>,

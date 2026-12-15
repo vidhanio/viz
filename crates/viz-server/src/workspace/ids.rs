@@ -3,7 +3,7 @@
 use uuid::Uuid;
 use viz_protocol::{
     DraftId, DreamId, EntryId, EnvironmentId, HarnessRequestId, ProjectId, ReminderId, RunId,
-    ThreadId,
+    SegmentId, ThreadId,
 };
 
 use crate::error::Error;
@@ -39,6 +39,7 @@ stored_ids!(
     EnvironmentId,
     ThreadId,
     RunId,
+    SegmentId,
     EntryId,
     HarnessRequestId,
     ProjectId,

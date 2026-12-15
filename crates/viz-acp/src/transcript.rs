@@ -443,6 +443,9 @@ impl Transcript {
                     id,
                     status: CompactionStatus::InProgress,
                     summary: String::new(),
+                    // The harness cannot know the thread's entries; the
+                    // server records which its turn covered.
+                    covered_through: None,
                     error: None,
                     tokens_before: latest_usage,
                     tokens_after: None,

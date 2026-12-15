@@ -116,16 +116,19 @@ async fn turn(
     let lifetime = CancellationToken::new();
     let gate = sim.dir.path().join("gate");
     let prompt = viz_protocol::Prompt::new(format!("paced {}", gate.display()));
-    let turn = Turn::new(run, &lifetime);
+    let attempt = sim.running_attempt(run).await;
+    let mut turn = Turn::new(run, &lifetime);
+    turn.bind(attempt);
+    let message = session
+        .render_prompt(&prompt, &sim.config.cwd, &[])
+        .await
+        .expect("render prompt");
     let mut offers = Vec::new();
     let finished = session
         .prompt(
             Prompt {
-                prompt: &prompt,
-                context: None,
-                cwd: &sim.config.cwd,
+                message,
                 turn: run.to_string(),
-                attachments: &[],
                 cancel: turn.cancel.clone(),
                 steer: turn.steer.clone(),
                 retry: None,
@@ -146,7 +149,7 @@ async fn turn(
                     }
                     let binding = RunBinding {
                         thread,
-                        run,
+                        attempt,
                         session: &id,
                     };
                     ws.publish(binding, vec![batch], live).await?;

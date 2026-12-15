@@ -9,7 +9,8 @@ mod handlers;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use serde::de::DeserializeOwned;
-use viz_protocol::{Method, flat_operations, limits};
+use sqlx::SqliteConnection;
+use viz_protocol::{Method, RunId, SegmentId, ThreadId, flat_operations, limits};
 
 use crate::{
     error::{Error, RequestError},
@@ -26,12 +27,83 @@ pub(crate) enum Principal {
     Peer(Arc<str>),
     /// A thread's agent, through its MCP tools, by a binding this server
     /// minted.
-    Thread(viz_protocol::ThreadId),
+    Thread(ThreadId),
     /// A bot's agent, in its home thread `home`. It is a thread too.
     Bot {
-        home: viz_protocol::ThreadId,
+        home: ThreadId,
         bot: viz_protocol::BotHandle,
     },
+}
+
+/// How long an agent's tool authority lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tenure {
+    /// While the tool's segment is its thread's open one.
+    Segment,
+    /// Only while a turn also runs in that open segment.
+    Turn,
+}
+
+/// The segment, tenure, and running turn an agent tool carries into its
+/// transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AgentAuthority {
+    pub(crate) thread: ThreadId,
+    pub(crate) segment: SegmentId,
+    pub(crate) tenure: Tenure,
+    /// The turn this call was admitted for; required for `Tenure::Turn`.
+    pub(crate) run: Option<RunId>,
+}
+
+impl AgentAuthority {
+    /// Verifies inside the committing transaction that the segment is still
+    /// its thread's open one and, for turn-scoped tools, that a run still
+    /// executes there.
+    pub(crate) async fn authorize(&self, db: &mut SqliteConnection) -> Result<(), Error> {
+        let thread_bytes = self.thread.as_uuid();
+        let segment_bytes = self.segment.as_uuid();
+        let thread = thread_bytes.as_bytes().as_slice();
+        let segment = segment_bytes.as_bytes().as_slice();
+        let open: i64 = sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM segments
+                            WHERE id = ?1 AND thread = ?2 AND closed_at IS NULL) != 0",
+            segment,
+            thread,
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        if open == 0 {
+            return Err(Error::invalid(format!(
+                "revoked segment binding: {} is no longer its thread's open segment",
+                self.segment
+            )));
+        }
+        if self.tenure == Tenure::Turn {
+            let Some(run) = self.run else {
+                return Err(Error::invalid(
+                    "this tool acts for a turn, and none is running in this session",
+                ));
+            };
+            let run_bytes = run.as_uuid();
+            let run = run_bytes.as_bytes().as_slice();
+            let running: i64 = sqlx::query_scalar!(
+                "SELECT EXISTS (SELECT 1 FROM runs
+                                WHERE id = ?1 AND thread = ?2 AND segment = ?3
+                                  AND status = 'running') != 0",
+                run,
+                thread,
+                segment,
+            )
+            .fetch_one(&mut *db)
+            .await?;
+            if running == 0 {
+                return Err(Error::invalid(
+                    "this tool acts for a turn that is no longer running in this segment",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Authenticated caller context threaded through every RPC dispatch and
@@ -40,6 +112,7 @@ pub(crate) enum Principal {
 pub(crate) struct CallCtx {
     pub(crate) principal: Principal,
     pub(crate) scope: viz_protocol::MethodScope,
+    pub(crate) authority: Option<AgentAuthority>,
 }
 
 impl CallCtx {
@@ -49,31 +122,65 @@ impl CallCtx {
         Self {
             principal,
             scope: viz_protocol::MethodScope::OPERATOR,
+            authority: None,
         }
     }
 
     /// Context for the agent of `thread`, whose home it is when `bot`
     /// names a bot: its tools act as that thread, and a bot's include its
-    /// own.
+    /// own, under `authority`.
     pub(crate) fn agent(
-        thread: viz_protocol::ThreadId,
+        thread: ThreadId,
         bot: Option<viz_protocol::BotHandle>,
+        authority: AgentAuthority,
     ) -> Self {
         use viz_protocol::MethodScope;
         bot.map_or(
             Self {
                 principal: Principal::Thread(thread),
                 scope: MethodScope::THREAD,
+                authority: Some(authority),
             },
             |bot| Self {
                 principal: Principal::Bot { home: thread, bot },
                 scope: MethodScope::THREAD.union(MethodScope::BOT),
+                authority: Some(authority),
             },
         )
     }
 
+    /// This caller with an agent authority attached, for work a delegated
+    /// tool starts locally under the same fence.
+    pub(crate) const fn carrying(mut self, authority: AgentAuthority) -> Self {
+        self.authority = Some(authority);
+        self
+    }
+
+    /// The agent authority this call carries, if it is an agent tool call.
+    pub(crate) const fn agent_authority(&self) -> Option<AgentAuthority> {
+        self.authority
+    }
+
+    /// The agent authority a bot-only call must carry.
+    pub(crate) fn require_agent_authority(&self) -> Result<AgentAuthority, Error> {
+        self.authority
+            .ok_or_else(|| Error::invalid("only a thread's agent can call this"))
+    }
+
+    /// Verifies this call's agent authority inside a write transaction;
+    /// operator and peer calls carry none and are governed by their scope.
+    pub(crate) async fn authorize_agent_write(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<(), Error> {
+        match self.authority {
+            Some(authority) => authority.authorize(db).await,
+            None => Ok(()),
+        }
+    }
+
     /// The thread a call acts as: the caller, when a thread's agent calls.
-    pub(crate) const fn caller_thread(&self) -> Option<viz_protocol::ThreadId> {
+    pub(crate) const fn caller_thread(&self) -> Option<ThreadId> {
         match self.principal {
             Principal::Thread(thread) | Principal::Bot { home: thread, .. } => Some(thread),
             Principal::Local | Principal::Peer(_) => None,
@@ -95,7 +202,7 @@ impl CallCtx {
     }
 
     /// The thread a thread-only call acts as.
-    pub(crate) fn require_thread(&self) -> Result<viz_protocol::ThreadId, Error> {
+    pub(crate) fn require_thread(&self) -> Result<ThreadId, Error> {
         self.caller_thread()
             .ok_or_else(|| Error::invalid("only a thread's agent can call this"))
     }
@@ -106,6 +213,7 @@ impl CallCtx {
         Self {
             principal,
             scope: viz_protocol::MethodScope::PEER,
+            authority: None,
         }
     }
 

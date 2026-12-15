@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PlanEntry, ToolCall};
+use crate::{EntryId, PlanEntry, ToolCall};
 
 /// One part of a turn's output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +59,11 @@ pub struct Compaction {
     pub status: CompactionStatus,
     /// What the harness kept, for the user to read.
     pub summary: String,
+    /// The newest thread entry the summary stands for, when the server knows
+    /// it: the prompt of the turn the session compacted in. Only a completed
+    /// compaction that knows it cuts history short for a handoff seed;
+    /// entries after it, and every entry when it is unknown, are kept.
+    pub covered_through: Option<EntryId>,
     pub error: Option<String>,
     /// Context tokens used before compaction, when reported.
     pub tokens_before: Option<u64>,

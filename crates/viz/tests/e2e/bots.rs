@@ -758,3 +758,100 @@ after_idle = "never""#,
     stop(&mut server).await?;
     result.context("rotation dream test timed out")?
 }
+
+/// A prompt rejected before execution does not consume pending owner
+/// reactions or mark them told; the next successful turn is told of them.
+#[tokio::test]
+async fn a_rejected_prompt_keeps_pending_owner_reactions_for_the_next_turn() -> Result<()> {
+    let daemon = Daemon::v2()?;
+    daemon.declare(
+        "[bots.keeper]\nname = \"Keeper\"\n\n[bots.keeper.dream]\nafter_idle = \"never\"\n",
+    )?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let (_, shown) = daemon
+            .cli_json(&["bot", "show", "--json", "keeper"])
+            .await?;
+        let repo = PathBuf::from(shown["path"].as_str().context("no bot path")?);
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        complete(&client, home, "hello").await?;
+        let entries = all_entries(&client, home).await?;
+        let prompt_entry = entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.data {
+                EntryData::Prompt { .. } => Some(entry.id),
+                EntryData::Transcript(_)
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("no prompt entry to react to")?;
+        let url = format!("sqlite://{}", daemon.database.display());
+        let emoji = "👍";
+        {
+            use sqlx::Connection as _;
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            sqlx::query("INSERT INTO reactions (entry, author, emoji) VALUES (?1, 'owner', ?2)")
+                .bind(prompt_entry.as_uuid().as_bytes().as_slice())
+                .bind(emoji)
+                .execute(&mut db)
+                .await?;
+        }
+
+        let rejected = send(&client, home, "reject-before-run").await?;
+        wait_failed(&client, home, rejected).await?;
+        let told: Option<Vec<u8>> = {
+            use sqlx::Connection as _;
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            sqlx::query_scalar(
+                "SELECT told FROM reactions
+                 WHERE entry = ?1 AND author = 'owner' AND emoji = ?2",
+            )
+            .bind(prompt_entry.as_uuid().as_bytes().as_slice())
+            .bind(emoji)
+            .fetch_one(&mut db)
+            .await?
+        };
+        ensure!(
+            told.is_none(),
+            "a rejected prompt marked the owner reaction told"
+        );
+
+        complete(&client, home, "after rejection").await?;
+        let told: Option<Vec<u8>> = {
+            use sqlx::Connection as _;
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            sqlx::query_scalar(
+                "SELECT told FROM reactions
+                 WHERE entry = ?1 AND author = 'owner' AND emoji = ?2",
+            )
+            .bind(prompt_entry.as_uuid().as_bytes().as_slice())
+            .bind(emoji)
+            .fetch_one(&mut db)
+            .await?
+        };
+        ensure!(
+            told.is_some(),
+            "the next successful turn did not mark the reaction told"
+        );
+        let blocks = Daemon::v2_blocks(&repo)?;
+        let last = blocks.last().context("no executed prompt blocks logged")?;
+        let text = last["blocks"].to_string();
+        ensure!(
+            text.contains("Your owner reacted") && text.contains(emoji),
+            "the next successful turn was not told the pending reaction: {text}"
+        );
+        anyhow::Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("owner reaction rejection test timed out")?
+}

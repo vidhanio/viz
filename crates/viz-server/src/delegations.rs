@@ -31,7 +31,7 @@ use viz_protocol::{
 use crate::{
     environments::{LinkState, Peers},
     error::Error,
-    rpc::{CallCtx, Principal},
+    rpc::{AgentAuthority, CallCtx, Principal},
     workspace::{
         Change, DelegatedRun, Delegation, Dispatch, Outcome, Target, TaskState, Work, Workspace,
         threads,
@@ -53,6 +53,7 @@ pub(crate) struct DispatchRequest {
     request_id: Option<String>,
     title: String,
     delegation: Delegation,
+    authority: Option<AgentAuthority>,
     reply: oneshot::Sender<Result<ChildThread, Error>>,
 }
 
@@ -287,6 +288,7 @@ impl Delegations {
         self: &Arc<Self>,
         parent: ThreadId,
         input: SpawnChild,
+        authority: Option<AgentAuthority>,
     ) -> Result<ChildThread, Error> {
         let environment = input
             .environment
@@ -305,7 +307,7 @@ impl Delegations {
                 thinking: input.thinking,
             },
         };
-        self.delegate(parent, delegation, input.title, input.request_id)
+        self.delegate(parent, delegation, input.title, input.request_id, authority)
             .await
     }
 
@@ -314,24 +316,30 @@ impl Delegations {
         self: &Arc<Self>,
         parent: ThreadId,
         input: SendChild,
+        authority: Option<AgentAuthority>,
     ) -> Result<ChildThread, Error> {
         let delegation = Delegation {
             text: input.text,
             target: Target::FollowUp(input.thread),
         };
-        self.delegate(parent, delegation, input.title, input.request_id)
+        self.delegate(parent, delegation, input.title, input.request_id, authority)
             .await
     }
 
     /// Delegates a task from `parent`. The first delivery happens here, so a
     /// task its environment refuses outright fails this call and is not
     /// recorded; one that cannot reach its environment yet is retried.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a dispatch carries its route, label, idempotency, and agent authority"
+    )]
     async fn delegate(
         self: &Arc<Self>,
         parent: ThreadId,
         delegation: Delegation,
         title: Option<String>,
         request_id: Option<IdempotencyKey>,
+        authority: Option<AgentAuthority>,
     ) -> Result<ChildThread, Error> {
         if delegation.text.trim().is_empty() {
             return Err(Error::invalid("a task needs text"));
@@ -347,6 +355,7 @@ impl Delegations {
             request_id: request_id.map(|key| key.as_str().to_owned()),
             title,
             delegation,
+            authority,
             reply,
         };
         if self.dispatch.send(request).is_err() {
@@ -361,9 +370,10 @@ impl Delegations {
         self: &Arc<Self>,
         delivery: DelegatedRun,
         input: Delegation,
+        authority: Option<AgentAuthority>,
     ) -> Result<ChildThread, Error> {
         let id = delivery.id;
-        let started = match self.launch(&delivery, &input).await {
+        let started = match self.launch(&delivery, &input, authority).await {
             Ok(Some(launched)) => self.workspace.delegation_started(id, launched).await,
             Ok(None) => Ok(()),
             Err(error) if error.rejected() => {
@@ -389,13 +399,18 @@ impl Delegations {
         self: &Arc<Self>,
         id: ThreadId,
         parent: Option<ThreadId>,
+        authority: Option<AgentAuthority>,
     ) -> Result<ChildThread, Error> {
-        let task = self.workspace.cancel_child(id, parent).await?;
+        let task = self.workspace.cancel_child(id, parent, authority).await?;
         Ok(self.wire(&task))
     }
 
     /// Records and drives tasks. It subscribes before its first scan, and a
     /// commit naming a task without a driver, or missed changes, scan again.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one supervisor loop reads dispatch, driver, settle, and close transitions together"
+    )]
     async fn supervise(self: Arc<Self>, mut inbox: mpsc::UnboundedReceiver<DispatchRequest>) {
         let mut changes = self.workspace.subscribe();
         let mut active = HashSet::new();
@@ -406,10 +421,17 @@ impl Delegations {
             tokio::select! {
                 () = self.shutdown.cancelled() => break,
                 Some(request) = inbox.recv() => {
-                    let DispatchRequest { parent, request_id, title, delegation, reply } = request;
+                    let DispatchRequest {
+                        parent,
+                        request_id,
+                        title,
+                        delegation,
+                        authority,
+                        reply,
+                    } = request;
                     match self
                         .workspace
-                        .record_delegation(parent, request_id, title, delegation)
+                        .record_delegation(parent, request_id, title, delegation, authority)
                         .await
                     {
                         Ok(crate::workspace::RecordedDelegation::New { task, input }) => {
@@ -417,7 +439,7 @@ impl Delegations {
                             active.insert(id);
                             let service = Arc::clone(&self);
                             drivers.spawn(async move {
-                                let started = service.begin(task, input).await;
+                                let started = service.begin(task, input, authority).await;
                                 drop(reply.send(started));
                                 service.drive(id).await;
                                 id
@@ -575,7 +597,7 @@ impl Delegations {
                 },
             };
         }
-        match self.launch(task, input).await {
+        match self.launch(task, input, None).await {
             Ok(Some(child)) => self.workspace.delegation_started(task.id, child).await,
             Ok(None) => Ok(()),
             Err(error) if error.rejected() => {
@@ -639,11 +661,12 @@ impl Delegations {
         &self,
         task: &DelegatedRun,
         input: &Delegation,
+        authority: Option<AgentAuthority>,
     ) -> Result<Option<Launched>, Error> {
         let prompt = Prompt::new(input.text.clone());
         let key = task.delivery_key()?;
         match &input.target {
-            Target::FollowUp(child) => self.follow_up(task, *child, prompt, key).await,
+            Target::FollowUp(child) => self.follow_up(task, *child, prompt, key, authority).await,
             Target::Spawn {
                 placement,
                 worktree,
@@ -667,17 +690,22 @@ impl Delegations {
                     thinking: thinking.clone(),
                     ..LaunchThread::default()
                 };
-                self.launch_spawn(task, launch).await
+                self.launch_spawn(task, launch, authority).await
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a follow-up carries its task, target, frozen prompt, key, and authority"
+    )]
     async fn follow_up(
         &self,
         task: &DelegatedRun,
         child: ThreadId,
         prompt: Prompt,
         key: IdempotencyKey,
+        authority: Option<AgentAuthority>,
     ) -> Result<Option<Launched>, Error> {
         let send = SendInput {
             thread: child,
@@ -690,11 +718,11 @@ impl Delegations {
                 return Ok(None);
             }
             self.workspace.require_child(task.parent, child).await?;
-            Some(
-                self.workspace
-                    .send(&CallCtx::operator(Principal::Local), send)
-                    .await?,
-            )
+            let ctx = authority.map_or_else(
+                || CallCtx::operator(Principal::Local),
+                |authority| CallCtx::operator(Principal::Local).carrying(authority),
+            );
+            Some(self.workspace.send(&ctx, send).await?)
         } else {
             self.peers
                 .call_prepared(&task.environment, &send, Duration::ZERO, prepare())
@@ -710,16 +738,18 @@ impl Delegations {
         &self,
         task: &DelegatedRun,
         launch: LaunchThread,
+        authority: Option<AgentAuthority>,
     ) -> Result<Option<Launched>, Error> {
         let prepare = || self.workspace.begin_delivery(task.id);
         if task.environment == self.peers.local {
             if !prepare().await? {
                 return Ok(None);
             }
-            self.workspace
-                .launch(CallCtx::operator(Principal::Local), launch)
-                .await
-                .map(Some)
+            let ctx = authority.map_or_else(
+                || CallCtx::operator(Principal::Local),
+                |authority| CallCtx::operator(Principal::Local).carrying(authority),
+            );
+            self.workspace.launch(ctx, launch).await.map(Some)
         } else {
             self.peers
                 .call_prepared(&task.environment, &launch, Duration::ZERO, prepare())
@@ -966,6 +996,7 @@ impl Delegations {
         &self,
         parent: ThreadId,
         input: AnswerChild,
+        authority: Option<AgentAuthority>,
     ) -> Result<AnsweredRequest, Error> {
         let (task, thread) = self.child(Some(parent), input.thread, None).await?;
         let answer = AnswerRequest {
@@ -976,9 +1007,15 @@ impl Delegations {
         };
         if task.environment == self.peers.local {
             self.workspace
-                .answer(answer, AnsweredBy::Agent(task.parent), None)
+                .answer(answer, AnsweredBy::Agent(task.parent), None, authority)
                 .await
         } else {
+            if let Some(authority) = authority {
+                self.workspace
+                    .db
+                    .read(async move |db| authority.authorize(db).await)
+                    .await?;
+            }
             self.peers
                 .call(&task.environment, &answer, Duration::ZERO)
                 .await

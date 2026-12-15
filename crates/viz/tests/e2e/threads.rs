@@ -628,6 +628,183 @@ async fn a_continued_thread_seeds_its_next_session_once() -> Result<()> {
     result.context("continued seed test timed out")?
 }
 
+/// A handoff seed stops at a completed compaction's `covered_through`, keeping
+/// what happened after the covered entry, and when the cutoff is unknown it
+/// keeps every earlier entry instead of silently dropping them.
+#[tokio::test]
+async fn handoff_seed_honors_compaction_covered_through() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let mut histories = Vec::new();
+        for _ in 0..2 {
+            let thread = client.request(&LaunchThread::default()).await?.thread;
+            let mut prompts = BTreeMap::new();
+            for text in ["alpha", "beta", "compact"] {
+                let answer = complete(&client, thread, text).await?;
+                ensure!(
+                    answer.ends_with(text),
+                    "unexpected answer for {text}: {answer:?}"
+                );
+                let entries = all_entries(&client, thread).await?;
+                let id = entries
+                    .iter()
+                    .find_map(|entry| match &entry.data {
+                        EntryData::Prompt { prompt, .. } if prompt.text == text => Some(entry.id),
+                        EntryData::Prompt { .. }
+                        | EntryData::Transcript(_)
+                        | EntryData::ToolUpdate { .. }
+                        | EntryData::Run(_)
+                        | EntryData::Continued
+                        | EntryData::Resumed
+                        | EntryData::TaskResult { .. }
+                        | EntryData::Reply { .. } => None,
+                    })
+                    .with_context(|| format!("no prompt entry for {text}"))?;
+                prompts.insert(text, id);
+            }
+            let entries = all_entries(&client, thread).await?;
+            let (compaction_id, compaction) = entries
+                .iter()
+                .find_map(|entry| match &entry.data {
+                    EntryData::Transcript(TranscriptEntry {
+                        body: Body::Compaction(compaction),
+                        ..
+                    }) => Some((entry.id, compaction)),
+                    EntryData::Transcript(_)
+                    | EntryData::Prompt { .. }
+                    | EntryData::ToolUpdate { .. }
+                    | EntryData::Run(_)
+                    | EntryData::Continued
+                    | EntryData::Resumed
+                    | EntryData::TaskResult { .. }
+                    | EntryData::Reply { .. } => None,
+                })
+                .context("the compact turn left no compaction entry")?;
+            ensure!(
+                compaction.status == viz_client::protocol::CompactionStatus::Completed
+                    && compaction.summary == "kept the gist",
+                "the compaction did not settle: {compaction:?}"
+            );
+            ensure!(
+                compaction.covered_through == prompts.get("compact").copied(),
+                "the compaction covered {:?} rather than its turn's prompt {:?}",
+                compaction.covered_through,
+                prompts.get("compact")
+            );
+            histories.push((
+                thread,
+                prompts["alpha"],
+                prompts["beta"],
+                prompts["compact"],
+                compaction_id,
+            ));
+        }
+        let [known, unknown] = histories.as_slice() else {
+            bail!("expected two histories");
+        };
+        let (known_thread, known_alpha, known_beta, known_compact, known_compaction) = *known;
+        let (unknown_thread, unknown_alpha, unknown_beta, unknown_compact, unknown_compaction) =
+            *unknown;
+
+        drop(client);
+        stop(&mut server).await?;
+        {
+            use sqlx::Connection as _;
+            let url = format!("sqlite://{}", daemon.database.display());
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            let updated = sqlx::query(
+                "UPDATE entries
+                    SET data = json_set(data, '$.transcript.body.compaction.covered_through', NULL)
+                  WHERE id = ?1",
+            )
+            .bind(unknown_compaction.as_uuid().as_bytes().as_slice())
+            .execute(&mut db)
+            .await?;
+            ensure!(
+                updated.rows_affected() == 1,
+                "the compaction entry was not updated"
+            );
+        }
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let entries = all_entries(&client, unknown_thread).await?;
+        let cleared = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Compaction(compaction),
+                    ..
+                }) if entry.id == unknown_compaction => Some(compaction.covered_through),
+                EntryData::Transcript(_)
+                | EntryData::Prompt { .. }
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the unknown compaction disappeared")?;
+        ensure!(
+            cleared.is_none(),
+            "covered_through was not cleared: {cleared:?}"
+        );
+
+        let mut answers = Vec::new();
+        for thread in [known_thread, unknown_thread] {
+            client
+                .request(&ConfigureThread {
+                    thread,
+                    harness: Some("other".to_owned()),
+                    changes: Vec::new(),
+                })
+                .await?;
+            answers.push(complete(&client, thread, "after the switch").await?);
+        }
+        let known_answer = &answers[0];
+        ensure!(
+            known_answer.contains(&format!(
+                "[summary of everything earlier entry={known_compaction}]"
+            )) && known_answer.contains("kept the gist"),
+            "the known cutoff seed did not tell the summary: {known_answer}"
+        );
+        for (what, id) in [
+            ("alpha", known_alpha),
+            ("beta", known_beta),
+            ("compact", known_compact),
+        ] {
+            ensure!(
+                !known_answer.contains(&format!("entry={id}")),
+                "the seed told {what} entry {id} that the compaction covers: {known_answer}"
+            );
+        }
+        let unknown_answer = &answers[1];
+        ensure!(
+            unknown_answer.contains(&format!(
+                "[summary of some earlier history entry={unknown_compaction}]"
+            )) && unknown_answer.contains("kept the gist"),
+            "the unknown cutoff seed did not tell the summary: {unknown_answer}"
+        );
+        for (what, id) in [
+            ("alpha", unknown_alpha),
+            ("beta", unknown_beta),
+            ("compact", unknown_compact),
+        ] {
+            ensure!(
+                unknown_answer.contains(&format!("[user entry={id}]")),
+                "the seed silently dropped {what} entry {id} when covered_through was unknown: {unknown_answer}"
+            );
+        }
+        anyhow::Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("handoff seed compaction cutoff test timed out")?
+}
+
 /// A setup failure stays durable across a daemon restart, and an explicit
 /// retry opens the session without waiting for a prompt.
 #[tokio::test]
@@ -3088,6 +3265,121 @@ async fn a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice() ->
     stop(&mut restarted).await
 }
 
+/// A retried v2 prompt replays the delivery frozen when its segment first
+/// sent it: even after the bot's files and the owner profile the next turn is
+/// told of have changed, the retried prompt carries the exact original bytes
+/// while the continuation that follows carries the new context.
+#[tokio::test]
+async fn a_retried_prompt_replays_its_frozen_delivery_envelope() -> Result<()> {
+    let daemon = Daemon::v2()?;
+    daemon.declare(
+        "[bots.keeper]\nname = \"Keeper\"\n\n[bots.keeper.dream]\nafter_idle = \"never\"\n",
+    )?;
+    fs::write(daemon.root.path().join("USER.md"), "Old profile marker.\n")?;
+    let mut server = daemon.spawn()?;
+    let endpoint = daemon.endpoint();
+    let release = daemon.root.path().join("release");
+    let prompt = format!("hold-unanswered {}", release.display());
+    let (repo, home, original) = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, shown) = daemon
+            .cli_json(&["bot", "show", "--json", "keeper"])
+            .await?;
+        let repo = PathBuf::from(shown["path"].as_str().context("no bot path")?);
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        // A completed turn makes the segment's session restorable, so the
+        // restarted server resumes it in the same segment.
+        complete(&client, home, "hello").await?;
+        fs::write(
+            repo.join("SOUL.md"),
+            "You are terse.\nFrozen soul marker.\n",
+        )?;
+        fs::write(
+            daemon.root.path().join("USER.md"),
+            "Frozen profile marker.\n",
+        )?;
+        // The harness inserts the prompt but never confirms it, so viz cannot
+        // know it arrived.
+        send(&client, home, &prompt).await?;
+        wait_file(&release.with_extension("started")).await?;
+        let executed = Daemon::v2_prompts(&repo, "executed")?;
+        ensure!(
+            executed.len() == 2,
+            "the held prompt did not execute once: {executed:?}"
+        );
+        let original = executed[1].clone();
+        ensure!(
+            original.contains("Frozen soul marker.")
+                && original.contains("Frozen profile marker.")
+                && original.contains(&prompt),
+            "the original delivery lacked the bot context: {original:?}"
+        );
+        anyhow::Ok((repo, home, original))
+    })
+    .await
+    .context("starting the held v2 bot prompt timed out")??;
+
+    // Crash mid-turn, then change both the bot's repository and the owner
+    // profile while no server is rendering context.
+    server.kill().await?;
+    server.wait().await?;
+    fs::write(&release, "")?;
+    fs::write(
+        repo.join("SOUL.md"),
+        "You are terse.\nMutated soul marker.\n",
+    )?;
+    fs::write(
+        daemon.root.path().join("USER.md"),
+        "Mutated profile marker.\n",
+    )?;
+
+    let mut restarted = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut restarted, &endpoint).await?;
+        let outcome = client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread: home,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let state = outcome.run.context("the restart queued no run")?.state;
+        ensure!(
+            matches!(
+                &state,
+                RunState::Completed { answer: Some(answer) }
+                    if answer.ends_with("Continue from where you left off.")
+            ),
+            "the retried prompt did not continue: {state:?}"
+        );
+        let executed = Daemon::v2_prompts(&repo, "executed")?;
+        ensure!(
+            executed.len() == 3 && executed[1] == original,
+            "the original prompt's execution changed: {executed:?}"
+        );
+        ensure!(
+            executed[2].contains("Mutated soul marker.")
+                && executed[2].contains("Mutated profile marker.")
+                && !executed[2].contains("Frozen soul marker."),
+            "the continuation did not render the changed bot context: {:?}",
+            executed[2]
+        );
+        let deduplicated = Daemon::v2_prompts(&repo, "deduplicated")?;
+        ensure!(
+            deduplicated == [original.clone()],
+            "the retried prompt was re-rendered instead of replayed from its frozen delivery: {deduplicated:?}"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("a_retried_prompt_replays_its_frozen_delivery_envelope timed out")??;
+    stop(&mut restarted).await
+}
+
 /// One ordered FIFO: a configuration queued behind a running prompt applies
 /// after that prompt and before the next, and a harness switch queued mid-
 /// flight keeps the same exact order. While the configuration waits, the
@@ -3427,4 +3719,567 @@ async fn deleting_a_thread_answers_its_waiting_configuration() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("configuration deletion test timed out")?
+}
+
+/// A retried v2 prompt whose delivery embedded a referenced workspace file
+/// sends the frozen resource bytes after that file changed on disk.
+#[tokio::test]
+async fn a_retried_prompt_sends_frozen_referenced_file_bytes() -> Result<()> {
+    let daemon = Daemon::v2()?;
+    let mut server = daemon.spawn()?;
+    let endpoint = daemon.endpoint();
+    let project = daemon.root.path().join("frozen-files");
+    fs::create_dir(&project)?;
+    fs::write(project.join("note.txt"), "original file bytes")?;
+    let release = daemon.root.path().join("release");
+    let (thread, key, original) = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let project_path = project.to_str().context("utf8 project")?.to_owned();
+        client
+            .request(&CreateProject {
+                path: project_path.clone(),
+                name: Some("frozen-files".into()),
+            })
+            .await?;
+        let launched = client
+            .request(&LaunchThread {
+                placement: Placement::Existing(project_path),
+                prompt: Some(Prompt::new("hello")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+        wait_answer(&client, thread, launched.run.context("no hello run")?).await?;
+        let mut held = Prompt::new(format!("hold-unanswered {}", release.display()));
+        held.append_reference(
+            "note.txt",
+            PromptRef::File {
+                path: "note.txt".into(),
+                directory: false,
+            },
+        );
+        client
+            .request(&SendInput {
+                thread,
+                prompt: Some(held),
+                request_id: None,
+            })
+            .await?;
+        wait_file(&release.with_extension("started")).await?;
+        let blocks = Daemon::v2_blocks(&project)?;
+        let original = blocks
+            .last()
+            .context("the held prompt logged no blocks")?
+            .clone();
+        ensure!(
+            original["deduplicated"] == false
+                && original["blocks"]
+                    .to_string()
+                    .contains("original file bytes"),
+            "the held prompt did not embed the original file: {original}"
+        );
+        let key = original["key"]
+            .as_str()
+            .context("no prompt key")?
+            .to_owned();
+        anyhow::Ok((thread, key, original))
+    })
+    .await
+    .context("starting the held embedded-file prompt timed out")??;
+
+    server.kill().await?;
+    server.wait().await?;
+    fs::write(&release, "")?;
+    fs::write(project.join("note.txt"), "mutated file bytes")?;
+
+    let mut restarted = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut restarted, &endpoint).await?;
+        client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let blocks = Daemon::v2_blocks(&project)?;
+        let deduplicated = blocks
+            .iter()
+            .find(|entry| entry["deduplicated"] == true && entry["key"] == key.as_str())
+            .context("the retried prompt was not deduplicated")?;
+        ensure!(
+            deduplicated["blocks"] == original["blocks"],
+            "the retried blocks were re-rendered instead of replayed: {deduplicated:?} != {original:?}"
+        );
+        ensure!(
+            deduplicated["blocks"]
+                .to_string()
+                .contains("original file bytes")
+                && !deduplicated["blocks"]
+                    .to_string()
+                    .contains("mutated file bytes"),
+            "the retried blocks carried the mutated file: {deduplicated:?}"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("replaying the embedded-file prompt timed out")??;
+    stop(&mut restarted).await
+}
+
+/// When an interrupted prompt's retry actually runs and finishes, the next
+/// run is told the bot-file changes the retried prompt never saw, rather than
+/// silently treating the skipped continuation's briefing as delivered.
+#[tokio::test]
+async fn a_retry_that_finishes_records_what_the_replayed_message_told_the_bot() -> Result<()> {
+    let daemon = Daemon::v2()?;
+    daemon.declare(
+        "[bots.keeper]\nname = \"Keeper\"\n\n[bots.keeper.dream]\nafter_idle = \"never\"\n",
+    )?;
+    let mut server = daemon.spawn()?;
+    let endpoint = daemon.endpoint();
+    let release = daemon.root.path().join("release");
+    let prompt = format!("stall-once-before-insert {}", release.display());
+    let (repo, home) = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, shown) = daemon
+            .cli_json(&["bot", "show", "--json", "keeper"])
+            .await?;
+        let repo = PathBuf::from(shown["path"].as_str().context("no bot path")?);
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        complete(&client, home, "hello").await?;
+        fs::write(repo.join("SOUL.md"), "You are terse.\nFirst change.\n")?;
+        send(&client, home, &prompt).await?;
+        wait_file(&release.with_extension("started")).await?;
+        anyhow::Ok((repo, home))
+    })
+    .await
+    .context("starting the held bot prompt timed out")??;
+
+    server.kill().await?;
+    server.wait().await?;
+    fs::write(&release, "")?;
+    fs::write(repo.join("SOUL.md"), "You are terse.\nSecond change.\n")?;
+
+    let mut restarted = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut restarted, &endpoint).await?;
+        client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread: home,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let executed = Daemon::v2_prompts(&repo, "executed")?;
+        ensure!(
+            executed.len() == 2
+                && executed[1].contains("First change.")
+                && !executed
+                    .iter()
+                    .any(|text| text.contains("Continue from where you left off.")),
+            "the retry did not execute the original prompt or sent its continuation anyway: {executed:?}"
+        );
+        let deduplicated = Daemon::v2_prompts(&repo, "deduplicated")?;
+        ensure!(
+            deduplicated.is_empty(),
+            "the retry was deduplicated instead of executing: {deduplicated:?}"
+        );
+
+        complete(&client, home, "next").await?;
+        let executed = Daemon::v2_prompts(&repo, "executed")?;
+        let next = executed.last().context("the next prompt did not execute")?;
+        ensure!(
+            next.contains("Second change.") && !next.contains("First change."),
+            "the bot's unseen change was suppressed after the retry: {next:?}"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("bot accounting across a retry test timed out")??;
+    stop(&mut restarted).await
+}
+
+/// A blank completed compaction summary never cuts history short: the handoff
+/// seed keeps every earlier entry.
+#[tokio::test]
+async fn empty_compaction_summary_does_not_drop_earlier_history() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let mut ids = Vec::new();
+        for text in ["alpha", "beta", "compact-empty"] {
+            let answer = complete(&client, thread, text).await?;
+            ensure!(
+                answer.ends_with(text),
+                "unexpected answer for {text}: {answer:?}"
+            );
+            let entries = all_entries(&client, thread).await?;
+            let id = entries
+                .iter()
+                .find_map(|entry| match &entry.data {
+                    EntryData::Prompt { prompt, .. } if prompt.text == text => Some(entry.id),
+                    EntryData::Prompt { .. }
+                    | EntryData::Transcript(_)
+                    | EntryData::ToolUpdate { .. }
+                    | EntryData::Run(_)
+                    | EntryData::Continued
+                    | EntryData::Resumed
+                    | EntryData::TaskResult { .. }
+                    | EntryData::Reply { .. } => None,
+                })
+                .with_context(|| format!("no prompt entry for {text}"))?;
+            ids.push(id);
+        }
+        let entries = all_entries(&client, thread).await?;
+        let compaction = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Compaction(compaction),
+                    ..
+                }) => Some(compaction),
+                EntryData::Transcript(_)
+                | EntryData::Prompt { .. }
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the compact-empty turn left no compaction entry")?;
+        ensure!(
+            compaction.status == viz_client::protocol::CompactionStatus::Completed
+                && compaction.summary.trim().is_empty()
+                && compaction.covered_through.is_none(),
+            "the blank compaction held a cutoff: {compaction:?}"
+        );
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: Some("other".to_owned()),
+                changes: Vec::new(),
+            })
+            .await?;
+        let answer = complete(&client, thread, "after empty compaction").await?;
+        for (what, id) in ["alpha", "beta", "compact-empty"].iter().zip(&ids) {
+            ensure!(
+                answer.contains(&format!("[user entry={id}]")),
+                "the seed dropped {what} after the blank compaction summary: {answer}"
+            );
+        }
+        ensure!(
+            !answer.contains("[summary of"),
+            "the seed told a blank compaction summary: {answer}"
+        );
+        anyhow::Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("empty compaction cutoff test timed out")?
+}
+
+/// Forking a thread remaps each cloned compaction's `covered_through` to the
+/// forked entry it covers, never leaving a source-thread entry id behind.
+#[tokio::test]
+async fn forked_compaction_remaps_covered_through() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        for text in ["alpha", "beta", "compact"] {
+            let answer = complete(&client, thread, text).await?;
+            ensure!(answer.ends_with(text), "unexpected answer for {text}: {answer:?}");
+        }
+        let source = all_entries(&client, thread).await?;
+        let (source_prompt, source_covered) = source
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Prompt { prompt, .. } if prompt.text == "compact" => {
+                    source
+                        .iter()
+                        .find_map(|other| match &other.data {
+                            EntryData::Transcript(TranscriptEntry {
+                                body: Body::Compaction(compaction),
+                                ..
+                            }) => Some((entry.id, compaction.covered_through)),
+                            EntryData::Transcript(_)
+                            | EntryData::Prompt { .. }
+                            | EntryData::ToolUpdate { .. }
+                            | EntryData::Run(_)
+                            | EntryData::Continued
+                            | EntryData::Resumed
+                            | EntryData::TaskResult { .. }
+                            | EntryData::Reply { .. } => None,
+                        })
+                        .map(|(_, covered)| (entry.id, covered))
+                }
+                EntryData::Transcript(_)
+                | EntryData::Prompt { .. }
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the source compaction is missing")?;
+        ensure!(
+            source_covered == Some(source_prompt),
+            "the source compaction covered {source_covered:?}, not its prompt {source_prompt}"
+        );
+        let forked = client
+            .request(&viz_client::protocol::ForkThread {
+                thread,
+                title: Some("Forked compaction".into()),
+            })
+            .await?;
+        let entries = all_entries(&client, forked.thread).await?;
+        let forked_prompt = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Prompt { prompt, .. } if prompt.text == "compact" => Some(entry.id),
+                EntryData::Prompt { .. }
+                | EntryData::Transcript(_)
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the forked compaction prompt is missing")?;
+        let covered = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Compaction(compaction),
+                    ..
+                }) => Some(compaction.covered_through),
+                EntryData::Transcript(_)
+                | EntryData::Prompt { .. }
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the forked compaction is missing")?;
+        ensure!(
+            forked_prompt != source_prompt && covered == Some(forked_prompt),
+            "the forked compaction covered {covered:?}, not forked prompt {forked_prompt} (source {source_prompt})"
+        );
+        anyhow::Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("forked compaction remap test timed out")?
+}
+
+/// Entry ids allocate in commit order: a turn's final output sorts before the
+/// run-end entry it settles with.
+#[tokio::test]
+async fn final_output_entries_sort_before_their_run_end() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let answer = complete(&client, thread, "ordered output").await?;
+        ensure!(
+            answer.ends_with("ordered output"),
+            "unexpected answer: {answer:?}"
+        );
+        let entries = all_entries(&client, thread).await?;
+        let end = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Run(_) => Some(entry.id),
+                EntryData::Prompt { .. }
+                | EntryData::Transcript(_)
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the completed turn has no run-end entry")?;
+        let output = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Text(segment),
+                    ..
+                }) if segment.text == answer => Some(entry.id),
+                EntryData::Transcript(_)
+                | EntryData::Prompt { .. }
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the completed turn has no answer entry")?;
+        ensure!(
+            output < end,
+            "final output {output} sorted after its run end {end}"
+        );
+        anyhow::Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("run-end entry ordering test timed out")?
+}
+
+/// Forking a thread remaps the covered entry inside a spilled compaction's
+/// full payload blob, not only its inline projection.
+#[tokio::test]
+async fn forked_spilled_compaction_remaps_its_full_payload() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        for text in ["alpha", "beta", "compact-large"] {
+            let answer = complete(&client, thread, text).await?;
+            ensure!(
+                answer.ends_with(text),
+                "unexpected answer for {text}: {answer:?}"
+            );
+        }
+        let entries = all_entries(&client, thread).await?;
+        let source_prompt = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Prompt { prompt, .. } if prompt.text == "compact-large" => {
+                    Some(entry.id)
+                }
+                EntryData::Prompt { .. }
+                | EntryData::Transcript(_)
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("no source compact-large prompt")?;
+        let source_compaction = entries
+            .iter()
+            .find(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Transcript(TranscriptEntry {
+                        body: Body::Compaction(_),
+                        ..
+                    })
+                )
+            })
+            .context("no source compaction entry")?;
+        ensure!(
+            source_compaction.full.is_some(),
+            "the large compaction did not spill its payload"
+        );
+        let source_full = client
+            .request(&viz_client::protocol::ReadEntry {
+                thread,
+                entry: source_compaction.id,
+                max_bytes: 1_000_000,
+            })
+            .await?;
+        let EntryData::Transcript(TranscriptEntry {
+            body: Body::Compaction(compaction),
+            ..
+        }) = source_full.data
+        else {
+            bail!(
+                "the source full payload is not a compaction: {:?}",
+                source_full.data
+            );
+        };
+        ensure!(
+            compaction.summary.len() == 70_000 && compaction.covered_through == Some(source_prompt),
+            "the source spilled compaction lost its summary or cutoff: len={} covered={:?}",
+            compaction.summary.len(),
+            compaction.covered_through
+        );
+
+        let forked = client
+            .request(&viz_client::protocol::ForkThread {
+                thread,
+                title: Some("Forked large compaction".into()),
+            })
+            .await?;
+        let entries = all_entries(&client, forked.thread).await?;
+        let forked_prompt = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Prompt { prompt, .. } if prompt.text == "compact-large" => {
+                    Some(entry.id)
+                }
+                EntryData::Prompt { .. }
+                | EntryData::Transcript(_)
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("no forked compact-large prompt")?;
+        let forked_compaction = entries
+            .iter()
+            .find(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Transcript(TranscriptEntry {
+                        body: Body::Compaction(_),
+                        ..
+                    })
+                )
+            })
+            .context("no forked compaction entry")?;
+        ensure!(
+            forked_prompt != source_prompt && forked_compaction.full.is_some(),
+            "the forked compaction did not get fresh spilled storage"
+        );
+        let forked_full = client
+            .request(&viz_client::protocol::ReadEntry {
+                thread: forked.thread,
+                entry: forked_compaction.id,
+                max_bytes: 1_000_000,
+            })
+            .await?;
+        let EntryData::Transcript(TranscriptEntry {
+            body: Body::Compaction(compaction),
+            ..
+        }) = forked_full.data
+        else {
+            bail!(
+                "the forked full payload is not a compaction: {:?}",
+                forked_full.data
+            );
+        };
+        ensure!(
+            compaction.summary.len() == 70_000 && compaction.covered_through == Some(forked_prompt),
+            "the forked spilled compaction covered {:?}, not forked prompt {forked_prompt}",
+            compaction.covered_through
+        );
+        anyhow::Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("forked spilled compaction test timed out")?
 }

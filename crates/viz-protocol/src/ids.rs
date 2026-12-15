@@ -176,6 +176,9 @@ ids! {
     ThreadId => "thr_", "thread";
     /// A run id.
     RunId => "run_", "run";
+    /// A thread segment's id: one native harness session the thread
+    /// continued in.
+    SegmentId => "seg_", "segment";
     /// A transcript entry id.
     EntryId => "ent_", "entry";
     /// A harness request's id.

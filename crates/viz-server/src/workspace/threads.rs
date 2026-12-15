@@ -72,6 +72,8 @@ impl Workspace {
             && let Some(source_session_id) = source.session.restorable.as_deref()
         {
             let (_, config) = self.harness(Some(&source.harness))?;
+            // The fork's session gets its tools when it reopens in the
+            // fork's own segment, which does not exist yet.
             let mut setup = self.tools.setup(new_thread, Path::new(&source.cwd));
             setup.additional_directories = source
                 .additional_directories
@@ -120,6 +122,7 @@ impl Workspace {
             Some(title) => (title, true),
             None => (source.title, false),
         };
+        let blobs = self.blobs.clone();
         self.db
             .write(async move |tx| {
                 require_thread(tx, source_id).await?;
@@ -154,10 +157,11 @@ impl Workspace {
                 )
                 .await?;
                 let entry_map =
-                    transcript::clone_entries(tx, source_id, new_thread, native.as_deref()).await?;
+                    transcript::clone_entries(tx, source_id, new_thread, native.as_deref(), &blobs)
+                        .await?;
                 runs::clone_settled_runs(tx, source_id, new_thread, &entry_map).await?;
                 if let Some(native) = &native {
-                    segments::fork_native(tx, new_thread, native).await?;
+                    segments::OpenSegment::fork_native(tx, new_thread, native).await?;
                 }
                 Ok(Launched {
                     thread: new_thread,
@@ -272,6 +276,7 @@ impl Workspace {
         let written = self
             .db
             .write(async move |tx| {
+                request.ctx.authorize_agent_write(tx).await?;
                 if let Some(keyed) = &request.keyed
                     && let Some(found) = keyed.accepted(tx).await?
                 {
@@ -336,8 +341,12 @@ impl Workspace {
             .clone()
             .map(|id| KeyedRequest::send(RequestKey::from_ctx(ctx, id), &args))
             .transpose()?;
+        let authority = ctx.agent_authority();
         self.db
             .write(async move |tx| {
+                if let Some(authority) = authority {
+                    authority.authorize(tx).await?;
+                }
                 if let Some(keyed) = &keyed
                     && let Some(sent) = keyed.accepted(tx).await?
                 {
@@ -1734,17 +1743,17 @@ pub(crate) fn on_agent_activity(current: &Lifecycle) -> Lifecycle {
 /// The agent asked a question: the thread opens and is unread until someone
 /// looks.
 #[must_use]
-pub(crate) fn on_request(current: &Lifecycle, watched: bool) -> Lifecycle {
+pub(in crate::workspace) fn on_request(current: &Lifecycle, watched: runs::Watched) -> Lifecycle {
     let mut next = on_agent_activity(current);
-    next.unread |= !watched;
+    next.unread |= !watched.is_watched();
     next
 }
 
 /// A run ended.
 #[must_use]
-pub(crate) fn on_run_end(current: &Lifecycle, watched: bool) -> Lifecycle {
+pub(in crate::workspace) fn on_run_end(current: &Lifecycle, watched: runs::Watched) -> Lifecycle {
     let mut next = current.clone();
-    next.unread |= !watched;
+    next.unread |= !watched.is_watched();
     next
 }
 

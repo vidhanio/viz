@@ -3,6 +3,7 @@
 use std::{collections::HashSet, path::Path};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
 use url::Url;
 use viz_protocol::{Prompt, PromptAnchor, PromptRef, VizUri};
@@ -21,26 +22,58 @@ use crate::{
 /// `promptCapabilities.embeddedContext`.
 const MAX_EMBEDDED_CONTEXT_BYTES: usize = 256 * 1024;
 
-/// Builds text and resource blocks from the prompt's typed Markdown links.
+/// A prompt rendered into the exact ACP content blocks a session is sent.
 ///
-/// Threads and models stay inline links to their canonical `viz://` URIs,
-/// which the harness can pass back to viz tools, without a resource block the
-/// harness could not fetch.
-///
-/// # Errors
-/// Returns an error for an invalid attachment path or unreadable attachment.
-pub async fn build_prompt(
-    prompt: &Prompt,
-    cwd: &Path,
-    attachments: &[StoredAttachment],
-    capabilities: &Capabilities,
-) -> Result<Vec<ContentBlock>> {
-    let bytes = load_attachments(attachments, capabilities).await?;
-    let (description, resources) = render_text(prompt, cwd, attachments, capabilities).await?;
-    let mut blocks = vec![ContentBlock::Text(TextContent::new(description))];
-    blocks.extend(resources);
-    push_media(&mut blocks, attachments, &bytes, capabilities);
-    Ok(blocks)
+/// The blocks freeze every external input at claim time — including embedded
+/// workspace file text and attachment bytes — so an initial send and its
+/// replay carry identical bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FrozenPrompt(Vec<ContentBlock>);
+
+impl FrozenPrompt {
+    /// Builds text and resource blocks from the prompt's typed Markdown links.
+    ///
+    /// Threads and models stay inline links to their canonical `viz://` URIs,
+    /// which the harness can pass back to viz tools, without a resource block
+    /// the harness could not fetch.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid attachment path or unreadable
+    /// attachment.
+    pub(crate) async fn render(
+        prompt: &Prompt,
+        cwd: &Path,
+        attachments: &[StoredAttachment],
+        capabilities: &Capabilities,
+    ) -> Result<Self> {
+        let bytes = load_attachments(attachments, capabilities).await?;
+        let (description, resources) = render_text(prompt, cwd, attachments, capabilities).await?;
+        let mut blocks = vec![ContentBlock::Text(TextContent::new(description))];
+        blocks.extend(resources);
+        push_media(&mut blocks, attachments, &bytes, capabilities);
+        Ok(Self(blocks))
+    }
+
+    /// Leads this prompt with `instructions` still owed and `context`.
+    pub fn lead(&mut self, instructions: Option<&str>, context: Option<&str>) {
+        let mut preamble = String::new();
+        for text in [instructions, context].into_iter().flatten() {
+            preamble.push_str(text.trim_end());
+            preamble.push_str("\n\n");
+        }
+        if preamble.is_empty() {
+            return;
+        }
+        match self.0.first_mut() {
+            Some(ContentBlock::Text(text)) => text.text.insert_str(0, &preamble),
+            _ => self.0.insert(0, ContentBlock::from(preamble)),
+        }
+    }
+
+    pub(crate) fn into_blocks(self) -> Vec<ContentBlock> {
+        self.0
+    }
 }
 
 async fn render_text(

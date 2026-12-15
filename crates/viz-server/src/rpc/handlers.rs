@@ -100,20 +100,24 @@ impl Handle<PutBlob> for Server {
 impl Handle<CancelChild> for Server {
     async fn handle(&self, ctx: &CallCtx, input: CancelChild) -> Result<ChildThread, Error> {
         self.delegations
-            .cancel(input.thread, ctx.caller_thread())
+            .cancel(input.thread, ctx.caller_thread(), ctx.agent_authority())
             .await
     }
 }
 
 impl Handle<SpawnChild> for Server {
     async fn handle(&self, ctx: &CallCtx, input: SpawnChild) -> Result<ChildThread, Error> {
-        self.delegations.spawn(ctx.require_thread()?, input).await
+        self.delegations
+            .spawn(ctx.require_thread()?, input, ctx.agent_authority())
+            .await
     }
 }
 
 impl Handle<SendChild> for Server {
     async fn handle(&self, ctx: &CallCtx, input: SendChild) -> Result<ChildThread, Error> {
-        self.delegations.send(ctx.require_thread()?, input).await
+        self.delegations
+            .send(ctx.require_thread()?, input, ctx.agent_authority())
+            .await
     }
 }
 
@@ -150,7 +154,9 @@ impl Handle<ReadChildQuestion> for Server {
 
 impl Handle<AnswerChild> for Server {
     async fn handle(&self, ctx: &CallCtx, input: AnswerChild) -> Result<AnsweredRequest, Error> {
-        self.delegations.answer(ctx.require_thread()?, input).await
+        self.delegations
+            .answer(ctx.require_thread()?, input, ctx.agent_authority())
+            .await
     }
 }
 
@@ -483,7 +489,7 @@ impl Handle<AnswerRequest> for Server {
             }
             (None, _) => (viz_protocol::AnsweredBy::User, None),
         };
-        self.workspace.answer(input, by, from).await
+        self.workspace.answer(input, by, from, None).await
     }
 }
 
@@ -578,15 +584,19 @@ impl Handle<RevertBot> for Server {
 impl Handle<SetReminder> for Server {
     async fn handle(&self, ctx: &CallCtx, input: SetReminder) -> Result<Reminder, Error> {
         let bot = ctx.require_bot()?.clone();
-        self.workspace.set_reminder(bot, input.at, input.text).await
+        let authority = ctx.require_agent_authority()?;
+        self.workspace
+            .set_reminder(bot, input.at, input.text, authority)
+            .await
     }
 }
 
 impl Handle<React> for Server {
     async fn handle(&self, ctx: &CallCtx, input: React) -> Result<Empty, Error> {
         let bot = ctx.require_bot()?.clone();
+        let authority = ctx.require_agent_authority()?;
         self.workspace
-            .react(bot, input.message, input.emoji)
+            .react(bot, input.message, input.emoji, authority)
             .await?;
         Ok(Empty {})
     }
@@ -595,7 +605,10 @@ impl Handle<React> for Server {
 impl Handle<Reply> for Server {
     async fn handle(&self, ctx: &CallCtx, input: Reply) -> Result<Empty, Error> {
         let bot = ctx.require_bot()?.clone();
-        self.workspace.reply(bot, input.message, input.text).await?;
+        let authority = ctx.require_agent_authority()?;
+        self.workspace
+            .reply(bot, input.message, input.text, authority)
+            .await?;
         Ok(Empty {})
     }
 }
@@ -603,7 +616,7 @@ impl Handle<Reply> for Server {
 impl Handle<CancelReminder> for Server {
     async fn handle(&self, ctx: &CallCtx, input: CancelReminder) -> Result<Reminder, Error> {
         self.workspace
-            .cancel_reminder(input.reminder, ctx.bot().cloned())
+            .cancel_reminder(input.reminder, ctx.bot().cloned(), ctx.agent_authority())
             .await
     }
 }

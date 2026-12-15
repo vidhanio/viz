@@ -97,6 +97,15 @@ BEGIN
     SELECT RAISE(ABORT, 'a closed segment keeps what it was');
 END;
 
+-- A segment cannot close while a run still executes in it.
+CREATE TRIGGER segments_close_without_running_run
+BEFORE UPDATE OF closed_at ON segments
+WHEN new.closed_at IS NOT NULL
+ AND EXISTS (SELECT 1 FROM runs WHERE segment = old.id AND status = 'running')
+BEGIN
+    SELECT RAISE(ABORT, 'a segment cannot close while a run is running in it');
+END;
+
 -- Additional workspace directories the thread exposes to its harness.
 CREATE TABLE thread_additional_directories (
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -277,12 +286,42 @@ CREATE TABLE runs (
     accepted_session TEXT,
     accepted_message TEXT,
     -- The segment it ran in and the model it ran with (`held_model`, not
-    -- `threads.model`), bound when it starts.
+    -- `threads.model`), bound when it starts. A segment of its own thread,
+    -- and once bound, its only one: the output and settlement of the run
+    -- commit only to the attempt that names it.
     -- A run a fork copied keeps neither.
     segment BLOB,
     model TEXT,
+    -- What the run sent its segment's session, frozen in the transaction
+    -- that bound it there: a JSON object holding the exact prompt message
+    -- (its turn key, frozen content blocks, prompt and what it told of a
+    -- bot), and any interrupted prompt of the same segment it replays first
+    -- under that prompt's own key. A retry replays these bytes; nothing
+    -- re-renders them.
+    delivery TEXT CHECK (delivery IS NULL OR (
+        json_valid(delivery) AND json_type(delivery) IS 'object'
+        AND json_type(delivery, '$.message') IS 'object'
+        AND json_type(delivery, '$.message.turn') IS 'text'
+        AND length(json_extract(delivery, '$.message.turn')) > 0
+        AND json_type(delivery, '$.message.blocks') IS 'array'
+        AND json_type(delivery, '$.message.prompt') IS 'object'
+    )),
+    -- Which frozen message the run's turn actually delivered.
+    delivered_message TEXT CHECK (delivered_message IN ('own', 'replay')),
     CHECK ((accepted_session IS NULL) = (accepted_message IS NULL)),
     CHECK (segment IS NOT NULL OR model IS NULL),
+    CHECK (delivery IS NULL OR segment IS NOT NULL),
+    -- A queued run holds no delivery.
+    CHECK (delivery IS NULL OR status <> 'queued'),
+    -- A bound prompt run always holds its frozen delivery.
+    CHECK (kind IN ('configure', 'switch', 'open', 'unprompted')
+           OR segment IS NULL OR delivery IS NOT NULL),
+    -- A running prompt run has a start entry, its segment, and its delivery.
+    CHECK (kind NOT IN ('prompt', 'resume', 'reminder', 'schedule', 'message')
+           OR status <> 'running'
+           OR (prompt_entry IS NOT NULL AND segment IS NOT NULL AND delivery IS NOT NULL)),
+    -- A running unprompted run is bound to its segment.
+    CHECK (kind <> 'unprompted' OR status <> 'running' OR segment IS NOT NULL),
     FOREIGN KEY (segment, thread) REFERENCES segments(id, thread),
     FOREIGN KEY (retries, thread) REFERENCES runs(id, thread),
     CHECK (retries IS NULL OR kind = 'resume'),
@@ -300,7 +339,7 @@ CREATE TABLE runs (
     CHECK (kind NOT IN ('configure', 'switch', 'open') OR (
         status IN ('queued', 'completed', 'failed', 'cancelled')
         AND prompt_text = '' AND prompt_entry IS NULL AND end_entry IS NULL
-        AND answer IS NULL AND segment IS NULL AND steers IS NULL
+        AND answer IS NULL AND segment IS NULL AND delivery IS NULL AND steers IS NULL
         AND published = 0 AND accepted_message IS NULL AND failure_reason IS NULL
         AND usage_context_used IS NULL AND usage_total_tokens IS NULL
         AND usage_cost_amount IS NULL AND stop_requested_at IS NULL
@@ -381,10 +420,10 @@ END;
 -- an update naming only `rowid` would slip past `UPDATE OF seq`.
 CREATE TRIGGER runs_order_is_fixed
 BEFORE UPDATE ON runs
-WHEN new.seq IS NOT old.seq OR new.priority IS NOT old.priority OR new.kind IS NOT old.kind
-  OR new.configuration IS NOT old.configuration
+WHEN new.id IS NOT old.id OR new.seq IS NOT old.seq OR new.priority IS NOT old.priority
+  OR new.kind IS NOT old.kind OR new.configuration IS NOT old.configuration
 BEGIN
-    SELECT RAISE(ABORT, 'a run keeps its kind, configuration and place in the queue');
+    SELECT RAISE(ABORT, 'a run keeps its id, kind, configuration and place in the queue');
 END;
 
 -- Each configuration change is `{ option: string, value: { select: string }
@@ -405,31 +444,43 @@ BEGIN
     SELECT RAISE(ABORT, 'a configuration change names a text option and one value');
 END;
 
+-- A run's segment, once bound, is the one it ran in.
+CREATE TRIGGER runs_segment_is_fixed
+BEFORE UPDATE OF segment ON runs
+WHEN old.segment IS NOT NULL AND new.segment IS NOT old.segment
+BEGIN
+    SELECT RAISE(ABORT, 'a run keeps the segment it was bound to');
+END;
+
+-- What a run sent is a fact: once frozen, a retry replays it as it was.
+CREATE TRIGGER runs_delivery_is_frozen
+BEFORE UPDATE OF delivery ON runs
+WHEN old.delivery IS NOT NULL AND new.delivery IS NOT old.delivery
+BEGIN
+    SELECT RAISE(ABORT, 'a run keeps the delivery it was sent');
+END;
+
+-- A run freezes its delivery only while it is running.
+CREATE TRIGGER runs_delivery_starts_running
+BEFORE UPDATE OF delivery ON runs
+WHEN old.delivery IS NULL AND new.delivery IS NOT NULL AND new.status <> 'running'
+BEGIN
+    SELECT RAISE(ABORT, 'a run first freezes its delivery while running');
+END;
+
+CREATE TRIGGER runs_delivery_inserted_running
+BEFORE INSERT ON runs
+WHEN new.delivery IS NOT NULL AND new.status <> 'running'
+BEGIN
+    SELECT RAISE(ABORT, 'a run first freezes its delivery while running');
+END;
+
 CREATE TRIGGER runs_terminal_is_final
 BEFORE UPDATE OF status ON runs
 WHEN old.status IN ('completed', 'failed', 'cancelled', 'interrupted')
  AND new.status <> old.status
 BEGIN
     SELECT RAISE(ABORT, 'a terminal run keeps its status');
-END;
-
--- A run's prompt references, in `ref:N` order. An attachment names a stored
--- blob.
--- What a bot's home run was told of the bot: the bot's revision and the
--- digest of the shared USER.md it read, and the exact text sent ahead of
--- its prompt, if any. A retry sends the same bytes; a later run in the
--- segment sends only what changed since the last run the harness took.
-CREATE TABLE run_bot_context (
-    run BLOB PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
-    revision TEXT NOT NULL CHECK (length(revision) BETWEEN 40 AND 64),
-    profile TEXT NOT NULL CHECK (length(profile) = 64),
-    context TEXT CHECK (length(context) BETWEEN 1 AND 65536)
-) STRICT;
-
-CREATE TRIGGER run_bot_context_is_fixed
-BEFORE UPDATE ON run_bot_context
-BEGIN
-    SELECT RAISE(ABORT, 'a run keeps the bot context it was sent');
 END;
 
 -- A bot's reminder to itself, due at `due` (Unix milliseconds). It settles

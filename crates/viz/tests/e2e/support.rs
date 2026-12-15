@@ -89,6 +89,58 @@ pub const EXIT_CONFLICT: i32 = 10;
 
 pub const EXIT_PARTIAL: i32 = 11;
 
+/// A long-lived `viz mcp` relay connected to one daemon.
+pub struct McpRelay {
+    child: Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    next: u64,
+}
+
+impl McpRelay {
+    /// Sends one JSON-RPC request and reads its matching reply.
+    pub async fn request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.next += 1;
+        let id = self.next;
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let stdin = self.stdin.as_mut().context("viz mcp input is closed")?;
+        stdin.write_all(format!("{request}\n").as_bytes()).await?;
+        stdin.flush().await?;
+        loop {
+            let mut line = String::new();
+            let read = self.stdout.read_line(&mut line).await?;
+            ensure!(read > 0, "viz mcp closed before answering {method}");
+            let reply: serde_json::Value = serde_json::from_str(&line)?;
+            if reply.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    /// Calls MCP tool `name` with `arguments`.
+    pub async fn tool(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+        .await
+    }
+
+    /// Closes the relay's input and waits for it to exit.
+    pub async fn finish(mut self) -> Result<std::process::ExitStatus> {
+        drop(self.stdin.take());
+        Ok(self.child.wait().await?)
+    }
+}
+
 /// An isolated viz daemon whose state survives restarts within one test.
 pub struct Daemon {
     pub root: tempfile::TempDir,
@@ -176,6 +228,19 @@ impl Daemon {
     /// `executed`, or `deduplicated` by their idempotency key.
     pub fn v2_prompts(cwd: &Path, log: &str) -> Result<Vec<String>> {
         match fs::read_to_string(cwd.join(format!(".echo-acp-v2-{log}"))) {
+            Ok(log) => log
+                .lines()
+                .map(|line| Ok(serde_json::from_str(line)?))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every prompt the v2 echo harness in `cwd` recorded with its exact
+    /// content blocks, executed or deduplicated, in order.
+    pub fn v2_blocks(cwd: &Path) -> Result<Vec<serde_json::Value>> {
+        match fs::read_to_string(cwd.join(".echo-acp-v2-blocks")) {
             Ok(log) => log
                 .lines()
                 .map(|line| Ok(serde_json::from_str(line)?))
@@ -346,6 +411,33 @@ impl Daemon {
             .await
             .context("waiting for viz mcp")?;
         Ok((output.status, reply, String::from_utf8(output.stderr)?))
+    }
+
+    /// Starts an already-connected `viz mcp` relay with `binding`, for
+    /// several calls on one connection.
+    pub fn mcp_relay(&self, binding: &str) -> Result<McpRelay> {
+        let mut relay = viz_command()
+            .arg("--config")
+            .arg(&self.config)
+            .arg("mcp")
+            .current_dir(self.root.path())
+            .env("HOME", self.root.path())
+            .env("XDG_RUNTIME_DIR", self.root.path())
+            .env("VIZ_BINDING", binding)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("running viz mcp")?;
+        let stdin = relay.stdin.take().context("viz mcp has no stdin")?;
+        let stdout = relay.stdout.take().context("viz mcp has no stdout")?;
+        Ok(McpRelay {
+            child: relay,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            next: 0,
+        })
     }
 
     pub fn command(&self) -> Result<Command> {

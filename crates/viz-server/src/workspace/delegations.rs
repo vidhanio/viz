@@ -5,7 +5,7 @@ use sqlx::SqliteConnection;
 use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId, WorktreeTarget};
 
 use super::{Workspace, columns::PlacementColumns, threads};
-use crate::{error::Error, workspace::StoredId};
+use crate::{error::Error, rpc::AgentAuthority, workspace::StoredId};
 
 /// Where a task goes.
 #[derive(Debug, Clone)]
@@ -498,15 +498,27 @@ async fn delivered_child(
 impl Workspace {
     /// Records a task `parent` delegates, or returns the one an earlier
     /// request with the same id recorded.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recording a delegation needs its parent, request identity, title, task, and authority"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "authority, idempotent replay, target resolution, and the pending row commit atomically"
+    )]
     pub(crate) async fn record_delegation(
         self: &Arc<Self>,
         parent: ThreadId,
         request_id: Option<String>,
         title: String,
         delegation: Delegation,
+        authority: Option<AgentAuthority>,
     ) -> Result<RecordedDelegation, Error> {
         self.db
             .write(async move |tx| {
+                if let Some(authority) = authority {
+                    authority.authorize(tx).await?;
+                }
                 threads::require_thread(tx, parent).await?;
                 if let Some(request) = &request_id
                     && let Some(task) =
@@ -734,9 +746,13 @@ impl Workspace {
         self: &Arc<Self>,
         id: ThreadId,
         parent: Option<ThreadId>,
+        authority: Option<AgentAuthority>,
     ) -> Result<DelegatedRun, Error> {
         self.db
             .write(async move |tx| {
+                if let Some(authority) = authority {
+                    authority.authorize(tx).await?;
+                }
                 let task = read_child(tx, id)
                     .await?
                     .filter(|task| parent.is_none_or(|parent| parent == task.parent))

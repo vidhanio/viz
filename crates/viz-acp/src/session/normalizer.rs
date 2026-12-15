@@ -977,3 +977,15 @@ pub struct Batch {
     pub(super) accepted: Option<String>,
     pub(super) foreground: Foreground,
 }
+
+impl Batch {
+    /// Whether this batch carries emitted transcript entries or live prose,
+    /// as opposed to only a session snapshot or acceptance marker.
+    pub(super) fn contents_emitted(&self) -> bool {
+        !self.entries.is_empty()
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|live| !live.entries.is_empty())
+    }
+}

@@ -1,10 +1,12 @@
 //! Bounded context for continuing a thread in a new harness session.
 //!
 //! A seed is the newest stretch of a thread's history that fits a byte
-//! budget, read newest first. Each entry renders whole or not at all, and a
-//! completed compaction ends the stretch: its summary stands for everything
-//! before it. So whatever did not fit is exactly the history up to one entry,
-//! which the seed names for paging.
+//! budget, read newest first. Each entry renders whole or not at all. A
+//! completed compaction that knows the entry it covers through ends the
+//! stretch there: its summary stands for that entry and everything before
+//! it, while the entries between it and the compaction are still told. A
+//! compaction whose extent is unknown cuts nothing. So whatever did not fit
+//! is exactly the history up to one entry, which the seed names for paging.
 
 use std::{
     borrow::Cow,
@@ -49,6 +51,7 @@ impl Seed {
             room: budget.saturating_sub(fixed + notice(EntryId::from_u128(0)).len()),
             items: Vec::new(),
             updates: HashMap::new(),
+            covered: None,
             end: None,
         }
     }
@@ -66,13 +69,15 @@ pub struct SeedBuilder {
     items: Vec<Item>,
     /// The latest record of each tool call not yet reached, by its entry.
     updates: HashMap<EntryId, Box<ToolCall>>,
+    /// The newest entry a completed compaction already told stands for.
+    covered: Option<EntryId>,
     end: Option<End>,
 }
 
 /// Why a seed takes no more history.
 #[derive(Debug, Clone, Copy)]
 enum End {
-    /// It reached a completed compaction, which covers everything earlier.
+    /// It reached history a completed compaction's summary covers.
     Floor,
     /// This entry did not fit.
     Omitted(EntryId),
@@ -91,29 +96,33 @@ impl SeedBuilder {
             return false;
         }
         let Entry { id, data, .. } = entry;
+        if self.covered.is_some_and(|covered| id <= covered) {
+            self.end = Some(End::Floor);
+            return false;
+        }
         if let EntryData::ToolUpdate { entry, record } = data {
             // Read newest first, the first update seen is the latest.
             self.updates.entry(entry).or_insert(record);
             return true;
         }
-        let floor = is_floor(&data);
-        let Some((role, body)) = item_body(id, &data, &mut self.updates) else {
-            if floor {
-                self.end = Some(End::Floor);
+        if let Some((role, body)) = item_body(id, &data, &mut self.updates) {
+            let text = format!("\n[{role} entry={id}]\n{}\n", quote(&body));
+            if text.len() > self.room {
+                self.end = Some(End::Omitted(id));
+                return false;
             }
-            return self.end.is_none();
-        };
-        let text = format!("\n[{role} entry={id}]\n{}\n", quote(&body));
-        if text.len() > self.room {
-            self.end = Some(End::Omitted(id));
-            return false;
+            self.room -= text.len();
+            self.items.push(Item { id, text });
         }
-        self.room -= text.len();
-        self.items.push(Item { id, text });
-        if floor {
-            self.end = Some(End::Floor);
+        if let EntryData::Transcript(transcript) = &data
+            && let Body::Compaction(compaction) = &transcript.body
+            && compaction.status == CompactionStatus::Completed
+            && !compaction.summary.trim().is_empty()
+            && let Some(covers) = compaction.covered_through
+        {
+            self.covered = Some(self.covered.map_or(covers, |covered| covered.max(covers)));
         }
-        self.end.is_none()
+        true
     }
 
     /// The rendered seed, or none when there was no history to render.
@@ -148,15 +157,6 @@ impl SeedBuilder {
 fn notice(id: EntryId) -> String {
     format!(
         "Earlier entries, through {id}, are omitted; page this thread's history to read them.\n"
-    )
-}
-
-fn is_floor(data: &EntryData) -> bool {
-    matches!(
-        data,
-        EntryData::Transcript(transcript)
-            if matches!(&transcript.body, Body::Compaction(compaction)
-                if compaction.status == CompactionStatus::Completed)
     )
 }
 
@@ -232,7 +232,11 @@ fn item_body<'a>(
                 ("plan", text)
             }
             Body::Compaction(compaction) if compaction.status == CompactionStatus::Completed => (
-                "summary of everything earlier",
+                if compaction.covered_through.is_some() {
+                    "summary of everything earlier"
+                } else {
+                    "summary of some earlier history"
+                },
                 Cow::Borrowed(compaction.summary.as_str()),
             ),
             Body::Thought(_) | Body::Media(_) | Body::Compaction(_) | Body::SessionMessage(_) => {

@@ -7,6 +7,7 @@ use std::{fmt, future::Future, path::PathBuf, sync::Arc};
 use agent_client_protocol::Error;
 use serde_json::Value;
 use tokio::sync::oneshot;
+use viz_protocol::SegmentBinding;
 
 use crate::{
     interaction::Answer,
@@ -18,25 +19,28 @@ use crate::{
     v1::wire,
 };
 
-/// The name a harness knows viz's MCP server by, and its id on the ACP
-/// connection, which carries one thread's sessions.
+/// The name a harness knows viz's MCP server by.
 const NAME: &str = "viz";
 
-/// viz's MCP server for one thread, as a stdio subprocess the harness runs.
+/// viz's MCP server for one session, bound to the segment it runs in.
 #[derive(Clone)]
 pub struct ToolServer {
+    /// `viz mcp`, as a stdio subprocess the harness runs.
     pub command: PathBuf,
     pub args: Vec<String>,
-    /// Holds the thread's binding, so it stays out of argv and logs.
     pub env: Vec<(String, String)>,
+    /// What every call presents: in the subprocess's environment, or as the
+    /// server's id on the ACP connection. It stays out of argv and logs.
+    pub binding: SegmentBinding,
 }
 
-/// Leaves out `env`, which holds the binding.
+/// Leaves out `binding`'s proof.
 impl fmt::Debug for ToolServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolServer")
             .field("command", &self.command)
             .field("args", &self.args)
+            .field("binding", &self.binding)
             .finish_non_exhaustive()
     }
 }
@@ -64,16 +68,26 @@ impl Transport {
 }
 
 impl ToolServer {
+    /// The subprocess's environment: `env` and the binding.
+    fn environment(&self) -> impl Iterator<Item = (&str, String)> {
+        self.env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .chain([(SegmentBinding::ENV, self.binding.to_string())])
+    }
+
     /// The server as a v2 harness is told of it.
     pub(crate) fn declare(&self, transport: Transport) -> McpServer {
         match transport {
-            Transport::Acp => McpServer::Acp(McpServerAcp::new(NAME, McpServerAcpId::new(NAME))),
+            Transport::Acp => McpServer::Acp(McpServerAcp::new(
+                NAME,
+                McpServerAcpId::new(self.binding.to_string()),
+            )),
             Transport::Stdio => McpServer::Stdio(
                 McpServerStdio::new(NAME, &self.command)
                     .args(self.args.clone())
                     .env(
-                        self.env
-                            .iter()
+                        self.environment()
                             .map(|(name, value)| EnvVariable::new(name, value))
                             .collect(),
                     ),
@@ -86,14 +100,13 @@ impl ToolServer {
         match transport {
             Transport::Acp => wire::McpServer::Acp(wire::McpServerAcp::new(
                 NAME,
-                wire::McpServerAcpId::new(NAME),
+                wire::McpServerAcpId::new(self.binding.to_string()),
             )),
             Transport::Stdio => wire::McpServer::Stdio(
                 wire::McpServerStdio::new(NAME, &self.command)
                     .args(self.args.clone())
                     .env(
-                        self.env
-                            .iter()
+                        self.environment()
                             .map(|(name, value)| wire::EnvVariable::new(name, value))
                             .collect(),
                     ),
@@ -107,6 +120,9 @@ impl ToolServer {
 /// it, which closes the reply channel.
 #[derive(Debug)]
 pub struct ToolMessage {
+    /// The server id the harness addressed: the binding of the session it
+    /// was declared to, for the server to check on every call.
+    pub binding: SegmentBinding,
     pub method: String,
     pub params: Value,
     pub reply: oneshot::Sender<Result<Value, ToolFailure>>,
@@ -135,14 +151,15 @@ impl ToolHost {
         &self,
         request: MessageMcpRequest,
     ) -> Result<impl Future<Output = Answer> + Send + 'static, Error> {
-        if &*request.server_id.0 != NAME {
-            return Err(Error::invalid_params().data(format!(
+        let binding = request.server_id.0.parse().map_err(|_invalid| {
+            Error::invalid_params().data(format!(
                 "no MCP server {} on this connection",
                 request.server_id
-            )));
-        }
+            ))
+        })?;
         let (reply, answer) = oneshot::channel();
         (self.0)(ToolMessage {
+            binding,
             method: request.method,
             params: request.params.map_or(Value::Null, Value::Object),
             reply,

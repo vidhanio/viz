@@ -184,8 +184,6 @@ const TABLES: &[(&str, Disposition)] = &[
     ),
     // A run's prompt reaches clients as its entry.
     ("run_prompt_refs", Unobserved),
-    // The thread's task reads it when it sends the run's prompt.
-    ("run_bot_context", Unobserved),
     // A fired one reaches clients as its run's entry.
     ("reminders", Projected(&[("id", Names::Reminder)])),
     // The timer task reads them, and a firing reaches clients as its run's

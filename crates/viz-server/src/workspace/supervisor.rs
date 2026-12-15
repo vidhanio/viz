@@ -20,7 +20,7 @@ use viz_protocol::{
 use super::{
     Change, Work, Workspace,
     requests::Replies,
-    runs::{self, Configuration, ConfigurationRun, ControlRun, Pending, SwitchRun},
+    runs::{self, BoundAttempt, Configuration, ConfigurationRun, ControlRun, Pending, SwitchRun},
     sessions::{self, SessionSlot},
     threads,
 };
@@ -268,6 +268,9 @@ pub(super) struct ThreadInbox {
 
 pub(super) struct Turn {
     pub(super) run: RunId,
+    /// The bound attempt this turn was claimed under: set once, before the
+    /// turn drives any output or settlement.
+    attempt: Option<BoundAttempt>,
     pub(super) cancel: CancellationToken,
     pub(super) steer: CancellationToken,
     pub(super) unresolved: Vec<HarnessRequestId>,
@@ -277,10 +280,24 @@ impl Turn {
     pub(super) fn new(run: RunId, lifetime: &CancellationToken) -> Self {
         Self {
             run,
+            attempt: None,
             cancel: lifetime.child_token(),
             steer: CancellationToken::new(),
             unresolved: Vec::new(),
         }
+    }
+
+    /// Binds this turn to the attempt its run was claimed as.
+    pub(super) fn bind(&mut self, attempt: BoundAttempt) {
+        assert_eq!(attempt.run, self.run, "a turn binds its own run's attempt");
+        let unbound = self.attempt.replace(attempt);
+        assert!(unbound.is_none(), "a turn binds its attempt once");
+    }
+
+    /// The attempt the turn's output and settlement commit to.
+    pub(super) const fn attempt(&self) -> BoundAttempt {
+        self.attempt
+            .expect("a turn is bound before it drives output or settlement")
     }
 }
 
@@ -526,7 +543,7 @@ impl Workspace {
                 requests: Some(requests),
                 notices: Some(notices_tx),
                 terminals: TerminalAccess::Local,
-                tools: Some(ws.tools.host(thread)),
+                tools: Some(ws.tools.host()),
             });
             let mailbox = ThreadInbox {
                 inbox,
@@ -689,7 +706,7 @@ impl Workspace {
                     ready = true;
                     continue;
                 }
-                () = std::future::ready(()), if slot.current.is_none() && retry.at.is_none() => break,
+                () = std::future::ready(()), if slot.bound.is_none() && retry.at.is_none() => break,
             };
             match message {
                 Some(ThreadMsg::Wake) => {
@@ -726,14 +743,17 @@ impl Workspace {
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
     ) {
-        let Some(session) = &slot.current else {
+        let Some(bound) = &slot.bound else {
             return;
         };
-        if session.is_alive() {
+        if bound.session.is_alive() {
             return;
         }
-        session.disconnect().await;
-        match self.continue_idle(thread, mailbox, session).await {
+        bound.session.disconnect().await;
+        let saved = self
+            .continue_idle(thread, mailbox, &bound.session, bound.segment)
+            .await;
+        match saved {
             Ok(()) => slot.close().await,
             Err(error) => {
                 tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
@@ -763,13 +783,15 @@ impl Workspace {
                 }
             }
             ThreadMsg::CancelWork { item, reply } => {
-                let control = slot.current.as_ref().map(viz_acp::Session::control);
+                let control = slot.bound.as_ref().map(|bound| bound.session.control());
                 let result = cancel_work_with_control(control, &item).await;
                 drop(reply.send(result));
             }
             ThreadMsg::Housekeep(binding, command) => {
-                if let Some(session) = &slot.current
-                    && let Err(error) = self.continue_idle(thread, mailbox, session).await
+                if let Some(bound) = &slot.bound
+                    && let Err(error) = self
+                        .continue_idle(thread, mailbox, &bound.session, bound.segment)
+                        .await
                 {
                     tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
                 }
@@ -882,14 +904,18 @@ impl Workspace {
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
     ) -> Result<bool, Error> {
-        if let Some(session) = &slot.current {
-            if !session.is_alive() {
-                session.disconnect().await;
+        let closed = if let Some(bound) = slot.bound.as_mut() {
+            if !bound.session.is_alive() {
+                bound.session.disconnect().await;
             }
-            self.continue_idle(thread, mailbox, session).await?;
-            if !session.is_alive() {
-                slot.close().await;
-            }
+            self.continue_idle(thread, mailbox, &bound.session, bound.segment)
+                .await?;
+            !bound.session.is_alive()
+        } else {
+            false
+        };
+        if closed {
+            slot.close().await;
         }
         if mailbox.lifetime.is_cancelled() {
             return Ok(false);
@@ -906,7 +932,14 @@ impl Workspace {
             self.db
                 .write(async move |tx| {
                     if runs::status(tx, thread, run).await? == Some(RunStatus::Running) {
-                        runs::settle_simple(tx, thread, run, Settlement::orphaned(), false).await?;
+                        BoundAttempt::settle_running(
+                            tx,
+                            thread,
+                            run,
+                            Settlement::orphaned(),
+                            runs::Watched::Unwatched,
+                        )
+                        .await?;
                     }
                     Ok(())
                 })
@@ -924,6 +957,30 @@ impl Workspace {
         }
     }
 
+    /// Fails a queued head cleanly when closing its session or preparing its
+    /// delivery failed before any run transaction claimed it.
+    async fn fail_head(
+        &self,
+        thread: ThreadId,
+        head: runs::PromptHead<runs::StagedStart>,
+        error: &Error,
+        lifetime: &CancellationToken,
+    ) -> Result<bool, Error> {
+        if lifetime.is_cancelled() {
+            return Ok(false);
+        }
+        let failure = runs::RunError::of(error).settlement();
+        let _ = self
+            .db
+            .write(async move |tx| {
+                let watched = runs::Watched::of(tx.is_watched(thread));
+                head.fail_unstarted(tx, thread, failure, watched).await
+            })
+            .await?;
+        Ok(true)
+    }
+
+    /// Claims the queued head and drives its turn until it settles. Returns
     /// Claims the queued head and drives its turn until it settles. Returns
     /// whether a turn ran.
     async fn run_head(
@@ -933,42 +990,53 @@ impl Workspace {
         slot: &mut SessionSlot,
         head: runs::PromptHead,
     ) -> Result<bool, Error> {
-        let Some(claim) = self.claim_head(thread, head, &mailbox.lifetime).await? else {
+        let head = head.stage(&self.blobs).await?;
+        let lifetime = mailbox.lifetime().clone();
+        let bound = match mailbox
+            .drive(
+                self,
+                thread,
+                None,
+                Box::pin(self.session(thread, slot, &lifetime)),
+            )
+            .await
+            .0
+        {
+            Ok(bound) => bound,
+            Err(error) => {
+                return self.fail_head(thread, head, &error, &lifetime).await;
+            }
+        };
+        let preparation = match self.prepare_prompt(thread, &bound, &head).await {
+            Ok(preparation) => preparation,
+            Err(error) => {
+                return self.fail_head(thread, head, &error, &lifetime).await;
+            }
+        };
+        let Some(started) = self
+            .claim_prompt(thread, bound.segment, head, preparation, &lifetime)
+            .await?
+        else {
             return Ok(true);
         };
-        let mut turn = Turn::new(claim.id, &mailbox.lifetime);
+        let attempt = started.attempt;
+        let mut turn = Turn::new(attempt.run, &mailbox.lifetime);
+        turn.bind(attempt);
+        let sessions::Bound { session, saved, .. } = bound;
         let (result, unresolved) = mailbox
             .drive(
                 self,
                 thread,
                 Some(&turn),
-                Box::pin(self.prompt(thread, slot, claim, &turn)),
+                Box::pin(self.run_prompt(thread, session, saved, started, &turn)),
             )
             .await;
         turn.unresolved = unresolved;
         if let Err(error) = self.finish(thread, &turn, result).await {
-            self.abandon(thread, turn.run, &error).await;
+            self.abandon(thread, turn.attempt(), &error).await;
             return Err(error);
         }
         Ok(true)
-    }
-
-    async fn claim_head(
-        self: &Arc<Self>,
-        thread: ThreadId,
-        head: runs::PromptHead,
-        lifetime: &CancellationToken,
-    ) -> Result<Option<runs::Claimed>, Error> {
-        let head = head.stage(&self.blobs).await?;
-        let lifetime = lifetime.clone();
-        self.db
-            .write(async move |tx| {
-                if lifetime.is_cancelled() {
-                    return Ok(None);
-                }
-                head.start(tx, thread).await
-            })
-            .await
     }
 }
 

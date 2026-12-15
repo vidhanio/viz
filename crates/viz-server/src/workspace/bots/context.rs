@@ -3,20 +3,21 @@
 //!
 //! A segment's first run sends all of it. Each later run compares the bot's
 //! revision, and the shared profile's digest, with what the last run the
-//! harness took was sent, and sends again only the parts that changed,
-//! saying so for a part that was removed. Then come the owner's reactions
-//! it has not been told of, and the reference of the message the run
-//! brings. The text a run sends is kept with it, so a retry sends the same
-//! bytes.
+//! harness took in the segment was told, and sends again only the parts
+//! that changed, saying so for a part that was removed. Then come the
+//! owner's reactions it has not been told of, and the reference of the
+//! message the run brings. What a run tells is frozen in its delivery, so a
+//! retry sends the same bytes.
 
 use sqlx::SqliteConnection;
 use tokio_util::sync::CancellationToken;
 use viz_git::Repository;
-use viz_protocol::{BlobDigest, BotHandle, EntryId, MessageRef, RunId};
+use viz_protocol::{BlobDigest, BotHandle, EntryId, MessageRef, RunId, SegmentId, ThreadId};
 
 use super::{
     super::{
         StoredId as _, Workspace,
+        delivery::{Briefed, ToldReaction},
         runs::{self, Origin},
     },
     reactions,
@@ -27,59 +28,35 @@ use crate::error::Error;
 /// to read the rest from its file.
 const PART_BYTES: usize = 16 * 1024;
 
-/// What a home run owes its session of the bot, before it is sent.
-pub(in crate::workspace) enum Owed {
-    /// The run's thread is no bot's home.
-    Nothing,
-    /// Chosen when the run was first sent: the same text goes again.
-    Chosen(Option<String>),
-    /// Not chosen yet: the bot, and what its segment's session last took.
-    Unchosen { bot: BotHandle, seen: Option<Seen> },
+/// What a home run tells its session of the bot's files, read before the
+/// transaction that binds the run and completes it.
+#[derive(Debug)]
+pub(in crate::workspace) struct Briefing {
+    /// The files as it reads them.
+    briefed: Briefed,
+    /// The files' text: everything for a session that saw nothing of the
+    /// bot, else what changed since, if anything did.
+    files: Option<String>,
 }
 
-/// The bot as a run the harness took was told of it.
-pub(in crate::workspace) struct Seen {
-    revision: String,
-    profile: String,
-}
-
-impl Owed {
-    /// What `run` owes, as its segment stands.
-    pub(in crate::workspace) async fn of(
+impl Briefing {
+    /// The text `run`, whose prompt is entry `prompt`, tells of the bot: its
+    /// files, then the owner's reactions it was not told of, then the message
+    /// it brings. The reactions are returned as keys, marked told only when
+    /// the message carrying them is actually delivered.
+    pub(in crate::workspace) async fn render(
+        self,
         db: &mut SqliteConnection,
         run: RunId,
-    ) -> Result<Self, Error> {
-        let run_key = run.stored();
-        let row = sqlx::query!(
-            "SELECT t.bot, c.run IS NOT NULL AS \"chosen!: bool\", c.context
-             FROM runs r JOIN threads t ON t.id = r.thread
-             LEFT JOIN run_bot_context c ON c.run = r.id
-             WHERE r.id = ?1",
-            run_key
-        )
-        .fetch_one(&mut *db)
-        .await?;
-        if row.chosen {
-            return Ok(Self::Chosen(row.context));
-        }
-        let Some(bot) = row.bot else {
-            return Ok(Self::Nothing);
-        };
-        let seen = sqlx::query_as!(
-            Seen,
-            "SELECT c.revision, c.profile FROM runs_taken taken
-             JOIN run_bot_context c ON c.run = taken.id
-             WHERE taken.segment = (SELECT segment FROM runs WHERE id = ?1)
-               AND taken.id <> ?1
-             ORDER BY taken.seq DESC LIMIT 1",
-            run_key
-        )
-        .fetch_optional(&mut *db)
-        .await?;
-        Ok(Self::Unchosen {
-            bot: bot.parse().map_err(Error::corrupt)?,
-            seen,
-        })
+        prompt: EntryId,
+    ) -> Result<(Briefed, Option<String>, Vec<ToldReaction>), Error> {
+        let (reactions, told_reactions) = reactions::read(db, run).await?;
+        let message = introduce_message(db, run, prompt).await?;
+        let told = [self.files, reactions, message]
+            .into_iter()
+            .flatten()
+            .reduce(|before, part| format!("{before}\n\n{part}"));
+        Ok((self.briefed, told, told_reactions))
     }
 }
 
@@ -235,16 +212,59 @@ impl Profile {
 }
 
 impl Workspace {
-    /// The text `run` of `bot`'s home sends ahead of its prompt, chosen now
-    /// and kept with the run: everything when its session has seen nothing
-    /// of the bot, else what changed since.
-    pub(in crate::workspace) async fn choose_bot_context(
+    /// What a run of `thread` going to `segment` tells of the bot when the
+    /// thread is a bot's home: everything when the segment's session has
+    /// seen nothing of the bot, else what changed since the last run the
+    /// harness took there.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reading the bot, its last delivered briefing, and its file delta forms one delta step"
+    )]
+    pub(in crate::workspace) async fn brief_bot(
         &self,
-        run: RunId,
-        prompt: EntryId,
-        bot: BotHandle,
-        seen: Option<Seen>,
-    ) -> Result<Option<String>, Error> {
+        thread: ThreadId,
+        segment: SegmentId,
+    ) -> Result<Option<Briefing>, Error> {
+        let thread_key = thread.stored();
+        let segment_key = segment.stored();
+        let (bot, seen) = self
+            .db
+            .read(async move |db| {
+                let bot = sqlx::query_scalar!("SELECT bot FROM threads WHERE id = ?1", thread_key)
+                    .fetch_one(&mut *db)
+                    .await?;
+                let rows = sqlx::query!(
+                    "SELECT r.delivered_message AS delivered,
+                        json_extract(r.delivery, '$.message.bot') AS \"message_bot?: String\",
+                        json_extract(r.delivery, '$.replay.bot') AS \"replay_bot?: String\"
+                     FROM runs_taken taken JOIN runs r ON r.id = taken.id
+                     WHERE taken.segment = ?1 AND r.delivery IS NOT NULL
+                       AND r.delivered_message IS NOT NULL
+                       AND (json_extract(r.delivery, '$.message.bot') IS NOT NULL
+                            OR json_extract(r.delivery, '$.replay.bot') IS NOT NULL)
+                     ORDER BY taken.seq DESC",
+                    segment_key
+                )
+                .fetch_all(&mut *db)
+                .await?;
+                let mut seen = None;
+                for row in rows {
+                    seen = Briefed::delivered(
+                        row.delivered.as_deref(),
+                        row.message_bot.as_deref(),
+                        row.replay_bot.as_deref(),
+                    )?;
+                    if seen.is_some() {
+                        break;
+                    }
+                }
+                Ok((bot, seen))
+            })
+            .await?;
+        let Some(bot) = bot else {
+            return Ok(None);
+        };
+        let bot: BotHandle = bot.parse().map_err(Error::corrupt)?;
         let cancel = CancellationToken::new();
         let revision = self.bots.head(bot.clone()).await?;
         let repository = Repository::discover(&self.bots.path(&bot), &cancel).await?;
@@ -257,28 +277,13 @@ impl Workspace {
                 now.changes_since(&then, (profile.digest != seen.profile).then_some(&profile))
             }
         };
-        self.db
-            .write(async move |tx| {
-                let reactions = reactions::tell(tx, run).await?;
-                let message = introduce_message(tx, run, prompt).await?;
-                let context = [files, reactions, message]
-                    .into_iter()
-                    .flatten()
-                    .reduce(|before, part| format!("{before}\n\n{part}"));
-                let run_key = run.stored();
-                sqlx::query!(
-                    "INSERT INTO run_bot_context (run, revision, profile, context)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    run_key,
-                    revision,
-                    profile.digest,
-                    context
-                )
-                .execute(&mut **tx)
-                .await?;
-                Ok(context)
-            })
-            .await
+        Ok(Some(Briefing {
+            briefed: Briefed {
+                revision,
+                profile: profile.digest,
+            },
+            files,
+        }))
     }
 }
 

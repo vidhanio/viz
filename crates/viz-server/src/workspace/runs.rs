@@ -7,14 +7,16 @@
 //! Threads run independently of each other.
 
 use sqlx::SqliteConnection;
+use viz_acp::DeliveredPrompt;
 use viz_protocol::{
     OptionChange, Prompt, PromptCause, ReminderId, RunEnd, RunFailure, RunFailureCertainty,
-    RunFailureReason, RunId, RunState, RunStatus, StopScope, ThreadId,
+    RunFailureReason, RunId, RunState, RunStatus, SegmentId, StopScope, ThreadId,
 };
 
 use super::{
-    bots::outbox,
+    bots::{outbox, reactions},
     columns::UsageColumns,
+    delivery::{ClaimInput, Delivery},
     prompts, requests,
     threads::{self, StoredThread},
     transcript::PreparedEntry,
@@ -770,20 +772,16 @@ pub(super) async fn latest_prompt(
     Ok(Some(prompt.display_text()))
 }
 
-pub(super) struct Claimed {
-    pub(super) id: RunId,
-    pub(super) entry: EntryId,
-    pub(super) prompt: Prompt,
-    pub(super) retry: Option<Retried>,
+/// A prompt run now running its bound attempt with its frozen delivery.
+pub(super) struct Started {
+    pub(super) attempt: BoundAttempt,
+    pub(super) delivery: Delivery,
 }
 
 /// An interrupted prompt run that a resume sends again first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Retried {
     pub(super) run: RunId,
-    /// The interrupted turn's prompt entry, its idempotency key.
-    pub(super) entry: EntryId,
-    pub(super) prompt: Prompt,
 }
 
 /// Work at the head of a thread's FIFO.
@@ -801,6 +799,13 @@ pub(super) struct PromptHead<Start = QueuedStart> {
     prompt: Prompt,
     start: Start,
     retry: Option<Retried>,
+}
+
+impl<Start> PromptHead<Start> {
+    /// The prompt queued on it.
+    pub(super) const fn prompt(&self) -> &Prompt {
+        &self.prompt
+    }
 }
 
 /// A queued run's start entry, as the queue read found it.
@@ -826,25 +831,10 @@ async fn retried(
         return Ok(None);
     };
     let run_key = run.stored();
-    let row = sqlx::query!(
-        "SELECT prompt_text, prompt_entry FROM runs WHERE id = ?1",
-        run_key,
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    let Some(entry) = row
-        .prompt_entry
-        .as_deref()
-        .map(EntryId::from_stored)
-        .transpose()?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(Retried {
-        run,
-        entry,
-        prompt: prompts::run_prompt(db, run, row.prompt_text).await?,
-    }))
+    let entry = sqlx::query_scalar!("SELECT prompt_entry FROM runs WHERE id = ?1", run_key,)
+        .fetch_one(&mut *db)
+        .await?;
+    Ok(entry.map(|_| Retried { run }))
 }
 
 /// The rows that queued a run, joined to it: at most the one its origin
@@ -1034,15 +1024,27 @@ impl PromptHead {
 }
 
 impl PromptHead<StagedStart> {
-    /// Starts this run, if it still heads an idle thread's pending work with
-    /// the same prompt that was staged. If another send appended to the prompt
-    /// while staging ran, returns `None` so the worker re-stages and claims
-    /// the merged prompt.
-    pub(super) async fn start(
+    /// The id of the start entry this run will store.
+    pub(super) const fn entry_id(&self) -> EntryId {
+        match &self.start {
+            StagedStart::Existing(entry) => *entry,
+            StagedStart::Prepared(entry) => entry.id(),
+        }
+    }
+
+    /// Claims this run atomically, if it still heads an idle thread's pending
+    /// work with the same prompt that was staged. One transaction inserts its
+    /// start entry, binds it to `segment` (the live session's open one),
+    /// freezes its delivery, and marks it running. If another send appended to
+    /// the prompt while staging ran, returns `None` so the worker re-stages
+    /// and claims the merged prompt.
+    pub(super) async fn claim(
         self,
         db: &mut SqliteConnection,
         thread: ThreadId,
-    ) -> Result<Option<Claimed>, Error> {
+        segment: SegmentId,
+        input: ClaimInput,
+    ) -> Result<Option<Started>, Error> {
         let (claim, head) = next(db, thread).await?;
         let Some(Head::Prompt(current)) = head else {
             return Ok(None);
@@ -1050,77 +1052,649 @@ impl PromptHead<StagedStart> {
         if claim != Claim::Start(self.id) || current.prompt != self.prompt {
             return Ok(None);
         }
-        let entry = match self.start {
+        let Self {
+            id,
+            prompt,
+            start,
+            retry,
+        } = self;
+        let entry = match start {
             StagedStart::Existing(entry) => entry,
             StagedStart::Prepared(entry) => entry.insert(db, thread, None).await?,
         };
-        let id_key = self.id.stored();
+        let ClaimInput { briefing, draft } = input;
+        let delivery = Delivery::freeze(
+            db,
+            thread,
+            segment,
+            id,
+            entry,
+            prompt,
+            retry.as_ref(),
+            briefing,
+            draft,
+        )
+        .await?;
+        let binding = ClaimBinding {
+            thread,
+            run: id,
+            entry,
+            segment,
+        };
+        let attempt = BoundAttempt::claim(db, binding, &delivery).await?;
+        Ok(Some(Started { attempt, delivery }))
+    }
+
+    /// Fails this still-queued head cleanly when setup failed before it could
+    /// be claimed. Leaves it queued if another prompt replaced it.
+    pub(super) async fn fail_unstarted(
+        self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        failure: Settlement,
+        watched: Watched,
+    ) -> Result<bool, Error> {
+        let (claim, head) = next(db, thread).await?;
+        let Some(Head::Prompt(current)) = head else {
+            return Ok(false);
+        };
+        if claim != Claim::Start(self.id) || current.prompt != self.prompt {
+            return Ok(false);
+        }
+        let Settlement { status, end } = failure;
+        let ended: RunStatus = status.into();
+        if ended != RunStatus::Failed {
+            return Err(Error::corrupt(
+                "only a failed run may settle before it is claimed",
+            ));
+        }
+        let entry = PreparedEntry::inline(&NewEntry::Run(end.clone()))?
+            .insert(db, thread, None)
+            .await?;
+        let failure = end.failure.as_ref();
+        let run = self.id;
+        let run_key = run.stored();
+        let thread_key = thread.stored();
+        let ended_status = encode_status(ended);
+        let error_value = end.error;
         let entry_key = entry.stored();
-        sqlx::query!(
-            "UPDATE runs SET status = 'running', prompt_entry = ?2 WHERE id = ?1",
-            id_key,
+        let failure_reason = failure.map(|failure| failure_name(failure.reason));
+        let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
+        let retry_at = failure.and_then(|failure| failure.retry_at);
+        let failed = sqlx::query!(
+            "UPDATE runs SET status = ?2, error = ?3, end_entry = ?4,
+             failure_reason = ?5, failure_certainty = ?6, retry_at = ?7
+             WHERE id = ?1 AND thread = ?8 AND status = 'queued'",
+            run_key,
+            ended_status,
+            error_value,
             entry_key,
+            failure_reason,
+            failure_certainty,
+            retry_at,
+            thread_key,
         )
         .execute(&mut *db)
         .await?;
-        Ok(Some(Claimed {
-            id: self.id,
-            entry,
-            prompt: self.prompt,
-            retry: self.retry,
-        }))
+        if failed.rows_affected() != 1 {
+            return Err(Error::corrupt(format_args!(
+                "run {run} was no longer queued to fail before claim"
+            )));
+        }
+        requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
+        outbox::queue_answer(db, run, outbox::Answer::Failed).await?;
+        threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await?;
+        Ok(true)
     }
 }
 
-/// Opens a continuation run and its synthetic entry atomically.
+/// Opens a continuation run and its synthetic entry atomically, bound to
+/// `segment`, the thread's open one, whose session produced the output it
+/// holds.
 pub(super) async fn begin_unprompted(
     db: &mut SqliteConnection,
     thread: ThreadId,
-) -> Result<(RunId, EntryId), Error> {
+    segment: SegmentId,
+) -> Result<(BoundAttempt, EntryId), Error> {
     let entry = PreparedEntry::inline(&NewEntry::Continued)?
         .insert(db, thread, None)
         .await?;
+    let saved = StoredThread::require(db, thread).await?.saved_session();
+    let model = saved.held_model();
     let run = RunId::new();
     let run_key = run.stored();
     let thread_key = thread.stored();
     let entry_key = entry.stored();
-    sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry)
-         VALUES (?1, ?2, 'unprompted', 'running', '', ?3)",
+    let segment_key = segment.stored();
+    let inserted = sqlx::query!(
+        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry, segment, model)
+         SELECT ?1, ?2, 'unprompted', 'running', '', ?3, ?4, ?5
+         WHERE EXISTS (SELECT 1 FROM segments
+                       WHERE id = ?4 AND thread = ?2 AND closed_at IS NULL)",
         run_key,
         thread_key,
         entry_key,
+        segment_key,
+        model,
     )
     .execute(&mut *db)
     .await?;
-    bind(db, thread, run).await?;
+    if inserted.rows_affected() != 1 {
+        return Err(Error::unavailable(format!(
+            "segment {segment} is no longer the thread's open segment"
+        )));
+    }
     threads::touch(db, thread, threads::on_agent_activity).await?;
-    Ok((run, entry))
+    Ok((BoundAttempt { run, segment }, entry))
 }
 
-/// Binds a run to the thread's current segment and the model its session
-/// holds, as it is sent there.
-pub(super) async fn bind(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    run: RunId,
-) -> Result<(), Error> {
-    let session = StoredThread::require(db, thread).await?.saved_session();
-    let model = session.held_model();
-    let run_key = run.stored();
-    let thread_key = thread.stored();
-    sqlx::query!(
-        "UPDATE runs SET
-            segment = (SELECT id FROM segments WHERE thread = ?2 AND closed_at IS NULL),
-            model = ?3
-         WHERE id = ?1",
-        run_key,
-        thread_key,
-        model
-    )
-    .execute(db)
-    .await?;
-    Ok(())
+/// Whether a fence admitted a write or found the attempt had been fenced off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublishResult {
+    /// The attempt still runs in its open segment; the write committed.
+    Committed,
+    /// The attempt settled or its segment closed; nothing committed.
+    Fenced,
+}
+
+/// Whether a run's settlement counts as seen by an active watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Watched {
+    Watched,
+    Unwatched,
+}
+
+impl Watched {
+    pub(super) const fn of(watched: bool) -> Self {
+        if watched {
+            Self::Watched
+        } else {
+            Self::Unwatched
+        }
+    }
+
+    pub(super) const fn is_watched(self) -> bool {
+        matches!(self, Self::Watched)
+    }
+}
+
+/// The queued run, frozen start entry, and open segment a claim binds.
+pub(super) struct ClaimBinding {
+    pub(super) thread: ThreadId,
+    pub(super) run: RunId,
+    pub(super) entry: EntryId,
+    pub(super) segment: SegmentId,
+}
+
+/// A running run bound to the segment whose session executes it. Every output
+/// commit and settlement carries one, and SQL fences them by the attempt's
+/// `id`, `status = 'running'`, its exact non-NULL `segment`, and that
+/// segment still being open: a task left from an earlier segment commits
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BoundAttempt {
+    pub(super) run: RunId,
+    pub(super) segment: SegmentId,
+}
+
+impl BoundAttempt {
+    /// Atomically claims `run`, whose start entry is `entry` and whose frozen
+    /// delivery is `delivery`, for `segment`, the thread's open one. Fails
+    /// unless the run is still queued and the segment is still open and owned
+    /// by the thread.
+    pub(super) async fn claim(
+        db: &mut SqliteConnection,
+        binding: ClaimBinding,
+        delivery: &Delivery,
+    ) -> Result<Self, Error> {
+        let ClaimBinding {
+            thread,
+            run,
+            entry,
+            segment,
+        } = binding;
+        let saved = StoredThread::require(db, thread).await?.saved_session();
+        let model = saved.held_model();
+        let run_key = run.stored();
+        let thread_key = thread.stored();
+        let entry_key = entry.stored();
+        let segment_key = segment.stored();
+        let delivery_json = serde_json::to_string(delivery)?;
+        let bound = sqlx::query!(
+            "UPDATE runs SET status = 'running', prompt_entry = ?3, segment = ?4,
+                    model = ?5, delivery = ?6
+             WHERE id = ?1 AND thread = ?2 AND status = 'queued'
+               AND EXISTS (SELECT 1 FROM segments
+                           WHERE id = ?4 AND thread = ?2 AND closed_at IS NULL)",
+            run_key,
+            thread_key,
+            entry_key,
+            segment_key,
+            model,
+            delivery_json,
+        )
+        .execute(&mut *db)
+        .await?;
+        if bound.rows_affected() != 1 {
+            return Err(Error::unavailable(format!(
+                "run {run} is no longer waiting for the open segment {segment}"
+            )));
+        }
+        Ok(Self { run, segment })
+    }
+
+    /// `run`'s bound attempt while it runs: for owners that end the run
+    /// (stop, recovery, a failed settlement).
+    pub(super) async fn running(
+        db: &mut SqliteConnection,
+        run: RunId,
+    ) -> Result<Option<Self>, Error> {
+        let run_key = run.stored();
+        let segment = sqlx::query_scalar!(
+            "SELECT segment FROM runs WHERE id = ?1 AND status = 'running'",
+            run_key
+        )
+        .fetch_optional(db)
+        .await?;
+        segment
+            .map(|segment| {
+                let segment = segment.ok_or_else(|| {
+                    Error::corrupt(format_args!("running run {run} has no bound segment"))
+                })?;
+                Ok(Self {
+                    run,
+                    segment: SegmentId::from_stored(&segment)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Records which frozen message the harness took as soon as acceptance or
+    /// first output commits, marking only that message's owner reactions told.
+    pub(super) async fn record_delivered(
+        &self,
+        db: &mut SqliteConnection,
+        delivered: DeliveredPrompt,
+    ) -> Result<(), Error> {
+        let label = match delivered {
+            DeliveredPrompt::Own => "own",
+            DeliveredPrompt::Replay => "replay",
+        };
+        let run_key = self.run.stored();
+        let segment_key = self.segment.stored();
+        let row = sqlx::query!(
+            "SELECT delivered_message AS delivered, delivery AS \"delivery!\" FROM runs
+             WHERE id = ?1 AND status = 'running' AND segment = ?2
+               AND EXISTS (SELECT 1 FROM segments s
+                           WHERE s.id = ?2 AND s.thread = runs.thread
+                             AND s.closed_at IS NULL)",
+            run_key,
+            segment_key,
+        )
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some(row) = row else {
+            return Err(Error::corrupt(format_args!(
+                "run {} has no running attempt in segment {} to record delivery for",
+                self.run, self.segment
+            )));
+        };
+        if row.delivered.as_deref() == Some(label)
+            || (row.delivered.as_deref() == Some("own") && label == "replay")
+        {
+            return Ok(());
+        }
+        let recorded = sqlx::query!(
+            "UPDATE runs SET delivered_message = ?2
+             WHERE id = ?1 AND status = 'running' AND segment = ?3
+               AND EXISTS (SELECT 1 FROM segments s
+                           WHERE s.id = ?3 AND s.thread = runs.thread
+                             AND s.closed_at IS NULL)",
+            run_key,
+            label,
+            segment_key,
+        )
+        .execute(&mut *db)
+        .await?;
+        if recorded.rows_affected() != 1 {
+            return Err(Error::corrupt(format_args!(
+                "run {} has no running attempt in segment {} to record delivery for",
+                self.run, self.segment
+            )));
+        }
+        let delivery: Delivery = serde_json::from_str(&row.delivery).map_err(Error::corrupt)?;
+        let message = match delivered {
+            DeliveredPrompt::Own => &delivery.message,
+            DeliveredPrompt::Replay => delivery.replay.as_ref().ok_or_else(|| {
+                Error::corrupt("a run recorded a replay without a frozen replay message")
+            })?,
+        };
+        reactions::mark_told(db, self.run, &message.reactions).await
+    }
+
+    /// Writes `end`'s terminal columns for this attempt, failing unless it
+    /// still runs in its segment and that segment is open.
+    async fn record(
+        &self,
+        db: &mut SqliteConnection,
+        settlement: &Settlement,
+        entry: EntryId,
+    ) -> Result<(), Error> {
+        let ended_status = encode_status(settlement.status.into());
+        let end = &settlement.end;
+        let failure = end.failure.as_ref();
+        let run = self.run;
+        let run_key = run.stored();
+        let segment_key = self.segment.stored();
+        let answer_value = end.answer.clone();
+        let error_value = end.error.clone();
+        let entry_key = entry.stored();
+        let usage = UsageColumns::of(end.usage.as_ref())?;
+        let failure_reason = failure.map(|failure| failure_name(failure.reason));
+        let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
+        let retry_at = failure.and_then(|failure| failure.retry_at);
+        let settled = sqlx::query!(
+            "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5,
+             usage_context_used = ?6, usage_context_size = ?7, usage_cost_currency = ?8,
+             usage_cost_amount = ?9, usage_total_tokens = ?10, usage_input_tokens = ?11,
+             usage_output_tokens = ?12, usage_thought_tokens = ?13, usage_cached_read_tokens = ?14,
+             usage_cached_write_tokens = ?15, failure_reason = ?16, failure_certainty = ?17,
+             retry_at = ?18
+             WHERE id = ?1 AND status = 'running' AND segment = ?19
+               AND EXISTS (SELECT 1 FROM segments s
+                           WHERE s.id = ?19 AND s.thread = runs.thread
+                             AND s.closed_at IS NULL)",
+            run_key,
+            ended_status,
+            answer_value,
+            error_value,
+            entry_key,
+            usage.context_used,
+            usage.context_size,
+            usage.cost_currency,
+            usage.cost_amount,
+            usage.total_tokens,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.thought_tokens,
+            usage.cached_read_tokens,
+            usage.cached_write_tokens,
+            failure_reason,
+            failure_certainty,
+            retry_at,
+            segment_key,
+        )
+        .execute(&mut *db)
+        .await?;
+        if settled.rows_affected() != 1 {
+            // The transaction rolls back, end entry and all.
+            return Err(Error::corrupt(format_args!(
+                "run {run} has no running attempt in segment {} to settle",
+                self.segment
+            )));
+        }
+        Ok(())
+    }
+
+    /// This attempt's committed output while it runs, or `None` once it has
+    /// settled or its segment closed.
+    pub(super) async fn published(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<Option<Published>, Error> {
+        let run_key = self.run.stored();
+        let segment_key = self.segment.stored();
+        let row = sqlx::query!(
+            "SELECT r.published, r.prompt_entry, e.kind AS \"turn_kind?\"
+             FROM runs r
+             LEFT JOIN entries e ON e.id = r.prompt_entry
+             WHERE r.id = ?1 AND r.status = 'running' AND r.segment = ?2
+               AND EXISTS (SELECT 1 FROM segments s
+                           WHERE s.id = r.segment AND s.thread = r.thread
+                             AND s.closed_at IS NULL)",
+            run_key,
+            segment_key,
+        )
+        .fetch_optional(db)
+        .await?;
+        row.map(|row| {
+            let turn = match (&row.prompt_entry, row.turn_kind.as_deref()) {
+                (Some(entry), Some(kind)) if !matches!(kind, "continued" | "resumed") => {
+                    Some(EntryId::from_stored(entry)?)
+                }
+                (None | Some(_), _) => None,
+            };
+            Ok(Published {
+                batches: u64::try_from(row.published).map_err(Error::corrupt)?,
+                turn,
+            })
+        })
+        .transpose()
+    }
+
+    /// Records `through` as committed while `seen` were committed, fenced by
+    /// this attempt still running in its open segment.
+    pub(super) async fn advance_published(
+        &self,
+        db: &mut SqliteConnection,
+        seen: u64,
+        through: u64,
+    ) -> Result<PublishResult, Error> {
+        let run_key = self.run.stored();
+        let segment_key = self.segment.stored();
+        let seen = i64::try_from(seen).map_err(Error::corrupt)?;
+        let through = i64::try_from(through).map_err(Error::corrupt)?;
+        let advanced = sqlx::query!(
+            "UPDATE runs SET published = ?3
+             WHERE id = ?1 AND status = 'running' AND segment = ?4 AND published = ?2
+               AND EXISTS (SELECT 1 FROM segments s
+                           WHERE s.id = ?4 AND s.thread = runs.thread
+                             AND s.closed_at IS NULL)",
+            run_key,
+            seen,
+            through,
+            segment_key,
+        )
+        .execute(db)
+        .await?;
+        Ok(if advanced.rows_affected() == 1 {
+            PublishResult::Committed
+        } else {
+            PublishResult::Fenced
+        })
+    }
+
+    /// Records that a v2 harness accepted this run's prompt as `message` in
+    /// `session`, while this attempt still runs in its open segment.
+    pub(super) async fn record_acceptance(
+        &self,
+        db: &mut SqliteConnection,
+        session: &str,
+        message: &str,
+    ) -> Result<(), Error> {
+        let run_key = self.run.stored();
+        let segment_key = self.segment.stored();
+        let recorded = sqlx::query!(
+            "UPDATE runs SET accepted_session = ?2, accepted_message = ?3
+             WHERE id = ?1 AND status = 'running' AND segment = ?4
+               AND EXISTS (SELECT 1 FROM segments s
+                           WHERE s.id = ?4 AND s.thread = runs.thread
+                             AND s.closed_at IS NULL)",
+            run_key,
+            session,
+            message,
+            segment_key,
+        )
+        .execute(db)
+        .await?;
+        if recorded.rows_affected() != 1 {
+            return Err(Error::corrupt(format_args!(
+                "run {} has no running attempt in segment {} to record acceptance for",
+                self.run, self.segment
+            )));
+        }
+        Ok(())
+    }
+
+    /// The stop intent that committed before this transaction, as the
+    /// settlement it dictates.
+    ///
+    /// This is the one place first-commit-wins is decided. Stop intents and
+    /// settlements are serialized by the single SQLite writer, so reading the
+    /// column inside the settlement transaction orders them; every path that
+    /// ends a running run goes through here.
+    async fn committed_stop(&self, db: &mut SqliteConnection) -> Result<Option<Settlement>, Error> {
+        Ok(stop_requested(db, self.run)
+            .await?
+            .then(Settlement::stopped_by_user))
+    }
+
+    /// Settles this attempt, choosing between the turn's natural outcome and
+    /// a stop intent that committed first.
+    ///
+    /// If the stop won, the run ends cancelled even when the harness had
+    /// answered; the harness's final transcript entries still commit as
+    /// evidence of what it said. If this transaction commits first, the
+    /// response decides the outcome, and a later stop finds no running row
+    /// and changes nothing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "settlement chooses between stop intent, natural outcome, and delivery accounting"
+    )]
+    pub(super) async fn settle_run(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        natural: Settlement,
+        natural_end: PreparedEntry,
+        watched: Watched,
+        delivered: Option<DeliveredPrompt>,
+    ) -> Result<(), Error> {
+        if let Some(settlement) = self.committed_stop(db).await? {
+            let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
+            self.settle(db, thread, settlement, prepared, watched, delivered)
+                .await
+        } else {
+            self.settle(db, thread, natural, natural_end, watched, delivered)
+                .await
+        }
+    }
+
+    /// Settles running `run`, bound to its open segment, outside a turn,
+    /// creating its end entry in the transaction. For owners that end a run:
+    /// a stop, recovery, or a turn whose own settlement failed.
+    pub(super) async fn settle_running(
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        run: RunId,
+        natural: Settlement,
+        watched: Watched,
+    ) -> Result<(), Error> {
+        let attempt = Self::running(db, run)
+            .await?
+            .ok_or_else(|| Error::corrupt(format_args!("run {run} is not running to settle")))?;
+        let prepared = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
+        attempt
+            .settle_run(db, thread, natural, prepared, watched, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the end transaction writes the run row, entry, and hooks together"
+    )]
+    async fn settle(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        settlement: Settlement,
+        prepared: PreparedEntry,
+        watched: Watched,
+        delivered: Option<DeliveredPrompt>,
+    ) -> Result<(), Error> {
+        if let Some(delivered) = delivered {
+            self.record_delivered(db, delivered).await?;
+        }
+        let entry = prepared.insert(db, thread, None).await?;
+        self.record(db, &settlement, entry).await?;
+        let Settlement { status, end } = settlement;
+        let ended: RunStatus = status.into();
+        let run = self.run;
+        requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
+        let answer = match ended {
+            RunStatus::Completed => end.answer.as_deref().map(outbox::Answer::Final),
+            RunStatus::Cancelled => Some(outbox::Answer::Stopped),
+            RunStatus::Failed => Some(outbox::Answer::Failed),
+            // Recovery continues it, or gives up on it.
+            RunStatus::Queued | RunStatus::Running | RunStatus::Interrupted => None,
+        };
+        if let Some(answer) = answer {
+            outbox::queue_answer(db, run, answer).await?;
+        }
+        threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
+    }
+
+    /// Ends this running attempt without an end entry after the same stop
+    /// verdict every other settlement path reads.
+    pub(super) async fn mark_unsettled(
+        &self,
+        db: &mut SqliteConnection,
+        message: &str,
+    ) -> Result<(), Error> {
+        let settlement = self
+            .committed_stop(db)
+            .await?
+            .unwrap_or_else(|| Settlement::unrecorded(message.to_owned()));
+        self.release_without_entry(db, settlement).await
+    }
+
+    /// Writes a terminal state without an end entry, fenced by this attempt
+    /// still running in its open segment. The caller has already applied the
+    /// stop verdict.
+    async fn release_without_entry(
+        &self,
+        db: &mut SqliteConnection,
+        settlement: Settlement,
+    ) -> Result<(), Error> {
+        let Settlement { status, end } = settlement;
+        let RunEnd { error, failure, .. } = end;
+        let ended: RunStatus = status.into();
+        let failure = failure.as_ref();
+        let run = self.run;
+        let run_key = run.stored();
+        let segment_key = self.segment.stored();
+        let ended_status = encode_status(ended);
+        let error_value = error;
+        let failure_reason = failure.map(|failure| failure_name(failure.reason));
+        let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
+        let retry_at = failure.and_then(|failure| failure.retry_at);
+        let changed = sqlx::query!(
+            "UPDATE runs SET status = ?2, answer = NULL, error = ?3, end_entry = NULL,
+             usage_context_used = NULL, usage_context_size = NULL, usage_cost_currency = NULL,
+             usage_cost_amount = NULL, usage_total_tokens = NULL, usage_input_tokens = NULL,
+             usage_output_tokens = NULL, usage_thought_tokens = NULL,
+             usage_cached_read_tokens = NULL, usage_cached_write_tokens = NULL,
+             failure_reason = ?4, failure_certainty = ?5, retry_at = ?6
+             WHERE id = ?1 AND status = 'running' AND segment = ?7
+               AND EXISTS (SELECT 1 FROM segments s
+                           WHERE s.id = ?7 AND s.thread = runs.thread
+                             AND s.closed_at IS NULL)",
+            run_key,
+            ended_status,
+            error_value,
+            failure_reason,
+            failure_certainty,
+            retry_at,
+            segment_key,
+        )
+        .execute(&mut *db)
+        .await?
+        .rows_affected();
+        if changed != 0 {
+            requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn has_queue(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
@@ -1233,239 +1807,13 @@ pub(super) async fn steer_requested(db: &mut SqliteConnection, run: RunId) -> Re
         != 0)
 }
 
-/// How many of `run`'s output batches are committed while it runs, or `None`
-/// once it has settled: a settled run's output is fenced off.
-pub(super) async fn published(db: &mut SqliteConnection, run: RunId) -> Result<Option<u64>, Error> {
-    let run_key = run.stored();
-    let published = sqlx::query_scalar!(
-        "SELECT published FROM runs WHERE id = ?1 AND status = 'running'",
-        run_key
-    )
-    .fetch_optional(db)
-    .await?;
-    published
-        .map(|count| u64::try_from(count).map_err(Error::corrupt))
-        .transpose()
-}
-
-/// Records that a v2 harness accepted `run`'s prompt as `message` in
-/// `session`.
-pub(super) async fn record_acceptance(
-    db: &mut SqliteConnection,
-    run: RunId,
-    session: &str,
-    message: &str,
-) -> Result<(), Error> {
-    let run_key = run.stored();
-    sqlx::query!(
-        "UPDATE runs SET accepted_session = ?2, accepted_message = ?3 WHERE id = ?1",
-        run_key,
-        session,
-        message
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// Records `run`'s output batches through `through` as committed, if it still
-/// runs with `seen` of them committed. Returns whether it did.
-pub(super) async fn advance_published(
-    db: &mut SqliteConnection,
-    run: RunId,
-    seen: u64,
-    through: u64,
-) -> Result<bool, Error> {
-    let run_key = run.stored();
-    let seen = i64::try_from(seen).map_err(Error::corrupt)?;
-    let through = i64::try_from(through).map_err(Error::corrupt)?;
-    let advanced = sqlx::query!(
-        "UPDATE runs SET published = ?3 WHERE id = ?1 AND status = 'running' AND published = ?2",
-        run_key,
-        seen,
-        through
-    )
-    .execute(db)
-    .await?;
-    Ok(advanced.rows_affected() == 1)
-}
-
-/// The stop intent that committed before this transaction, as the settlement
-/// it dictates.
-///
-/// This is the one place first-commit-wins is decided. Stop intents and
-/// settlements are serialized by the single SQLite writer, so reading the
-/// column inside the settlement transaction orders them; every path that ends
-/// a running run goes through here.
-async fn committed_stop(
-    db: &mut SqliteConnection,
-    run: RunId,
-) -> Result<Option<Settlement>, Error> {
-    Ok(stop_requested(db, run)
-        .await?
-        .then(Settlement::stopped_by_user))
-}
-
-/// Settles a run, choosing between the turn's natural outcome and a stop
-/// intent that committed first.
-///
-/// If the stop won, the run ends cancelled even when the harness had answered;
-/// the harness's final transcript entries still commit as evidence of what it
-/// said. If this transaction commits first, the response decides the outcome,
-/// and a later stop finds no running row and changes nothing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "settlement chooses between stop intent and natural outcome"
-)]
-pub(super) async fn settle_run(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    run: RunId,
-    natural: Settlement,
-    natural_end: PreparedEntry,
-    watched: bool,
-) -> Result<(), Error> {
-    if let Some(settlement) = committed_stop(db, run).await? {
-        let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-        settle(db, thread, run, settlement, prepared, watched).await
-    } else {
-        settle(db, thread, run, natural, natural_end, watched).await
-    }
-}
-
-/// Settles a run outside a turn, creating its end entry in the transaction.
-pub(super) async fn settle_simple(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    run: RunId,
-    natural: Settlement,
-    watched: bool,
-) -> Result<(), Error> {
-    let prepared = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
-    settle_run(db, thread, run, natural, prepared, watched).await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the end transaction writes the run row, entry, and hooks together"
-)]
-async fn settle(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    run: RunId,
-    settlement: Settlement,
-    prepared: PreparedEntry,
-    watched: bool,
-) -> Result<(), Error> {
-    let Settlement { status, end } = settlement;
-    let ended: RunStatus = status.into();
-    let entry = prepared.insert(db, thread, None).await?;
-    let failure = end.failure.as_ref();
-    let run_key = run.stored();
-    let ended_status = encode_status(ended);
-    let answer = end.answer.clone();
-    let answer_value = end.answer;
-    let error_value = end.error;
-    let entry_key = entry.stored();
-    let usage = UsageColumns::of(end.usage.as_ref())?;
-    let failure_reason = failure.map(|failure| failure_name(failure.reason));
-    let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
-    let retry_at = failure.and_then(|failure| failure.retry_at);
-    sqlx::query!(
-        "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5,
-         usage_context_used = ?6, usage_context_size = ?7, usage_cost_currency = ?8,
-         usage_cost_amount = ?9, usage_total_tokens = ?10, usage_input_tokens = ?11,
-         usage_output_tokens = ?12, usage_thought_tokens = ?13, usage_cached_read_tokens = ?14,
-         usage_cached_write_tokens = ?15, failure_reason = ?16, failure_certainty = ?17,
-         retry_at = ?18
-         WHERE id = ?1",
-        run_key,
-        ended_status,
-        answer_value,
-        error_value,
-        entry_key,
-        usage.context_used,
-        usage.context_size,
-        usage.cost_currency,
-        usage.cost_amount,
-        usage.total_tokens,
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.thought_tokens,
-        usage.cached_read_tokens,
-        usage.cached_write_tokens,
-        failure_reason,
-        failure_certainty,
-        retry_at,
-    )
-    .execute(&mut *db)
-    .await?;
-    requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
-    let answer = match ended {
-        RunStatus::Completed => answer.as_deref().map(outbox::Answer::Final),
-        RunStatus::Cancelled => Some(outbox::Answer::Stopped),
-        RunStatus::Failed => Some(outbox::Answer::Failed),
-        // Recovery continues it, or gives up on it.
-        RunStatus::Queued | RunStatus::Running | RunStatus::Interrupted => None,
-    };
-    if let Some(answer) = answer {
-        outbox::queue_answer(db, run, answer).await?;
-    }
-    threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
-}
-
-/// Ends a running run whose settlement could not write an end entry, after
-/// the same stop verdict every other settlement path reads.
-pub(super) async fn mark_unsettled(
-    db: &mut SqliteConnection,
-    run: RunId,
-    message: &str,
-) -> Result<(), Error> {
-    let settlement = committed_stop(db, run)
-        .await?
-        .unwrap_or_else(|| Settlement::unrecorded(message.to_owned()));
-    release_without_entry(db, run, settlement).await
-}
-
-/// Writes a terminal state without an end entry. The caller has already
-/// applied the stop verdict.
-async fn release_without_entry(
-    db: &mut SqliteConnection,
-    run: RunId,
-    settlement: Settlement,
-) -> Result<(), Error> {
-    let Settlement { status, end } = settlement;
-    let RunEnd { error, failure, .. } = end;
-    let ended: RunStatus = status.into();
-    let failure = failure.as_ref();
-    let run_key = run.stored();
-    let ended_status = encode_status(ended);
-    let error_value = error;
-    let failure_reason = failure.map(|failure| failure_name(failure.reason));
-    let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
-    let retry_at = failure.and_then(|failure| failure.retry_at);
-    let changed = sqlx::query!(
-        "UPDATE runs SET status = ?2, answer = NULL, error = ?3, end_entry = NULL,
-         usage_context_used = NULL, usage_context_size = NULL, usage_cost_currency = NULL,
-         usage_cost_amount = NULL, usage_total_tokens = NULL, usage_input_tokens = NULL,
-         usage_output_tokens = NULL, usage_thought_tokens = NULL,
-         usage_cached_read_tokens = NULL, usage_cached_write_tokens = NULL,
-         failure_reason = ?4, failure_certainty = ?5, retry_at = ?6
-         WHERE id = ?1 AND status = 'running'",
-        run_key,
-        ended_status,
-        error_value,
-        failure_reason,
-        failure_certainty,
-        retry_at,
-    )
-    .execute(&mut *db)
-    .await?
-    .rows_affected();
-    if changed != 0 {
-        requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
-    }
-    Ok(())
+/// A running attempt's committed output, as its next batches build on it.
+pub(super) struct Published {
+    /// How many of its output batches are committed.
+    pub(super) batches: u64,
+    /// Its prompt entry: the newest entry its session has seen at the start
+    /// of the turn, which a compaction in the turn covers through.
+    pub(super) turn: Option<EntryId>,
 }
 
 /// A resume is the third silent interruption if the last two turns were
@@ -1538,11 +1886,11 @@ pub(super) async fn recover(
             settlement.end.error = Some(
                 "Stopped resuming after 3 interruptions without progress. Send a message to continue.".into(),
             );
-            settle_simple(db, thread, run, settlement, false).await?;
+            BoundAttempt::settle_running(db, thread, run, settlement, Watched::Unwatched).await?;
             outbox::queue_answer(db, run, outbox::Answer::GaveUp).await?;
             continue;
         }
-        settle_simple(db, thread, run, settlement, false).await?;
+        BoundAttempt::settle_running(db, thread, run, settlement, Watched::Unwatched).await?;
         let retries = retry_target(origin, row.accepted, run, row.retries.as_deref())?;
         if row.stopped == 0 && !undeclared_bot {
             let continuation = enqueue(
@@ -1789,6 +2137,32 @@ pub(super) struct Signals {
 pub(super) struct RunError {
     pub(super) message: String,
     pub(super) failure: RunFailure,
+}
+
+impl RunError {
+    /// The structured failure for `error`, preserving the harness's reason
+    /// and certainty. A local failure may still have let the harness run the
+    /// prompt; it has no provider classification of its own.
+    pub(super) fn of(error: &Error) -> Self {
+        let failure = if let Error::Harness(harness) = error {
+            viz_acp::run_failure(harness)
+        } else {
+            RunFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+            }
+        };
+        Self {
+            message: viz_rpc::report(error),
+            failure,
+        }
+    }
+
+    /// The failed settlement this error dictates.
+    pub(super) fn settlement(self) -> Settlement {
+        Settlement::failed(self.message, self.failure)
+    }
 }
 
 /// Settle a run at the end of its turn. The shell's own reasons win over

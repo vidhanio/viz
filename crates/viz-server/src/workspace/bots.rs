@@ -24,7 +24,7 @@ use super::{
     StoredId as _, Workspace,
     threads::{self, Checkout, NewThread, SavedSession},
 };
-use crate::{error::Error, rpc::CallCtx};
+use crate::error::Error;
 
 pub(super) mod context;
 mod dreams;
@@ -573,26 +573,6 @@ impl Workspace {
         bot.discord = self.platforms.connections().await.remove(&bot.handle);
         bot.unsent = self.unsent(&bot.handle).await?;
         Ok(bot)
-    }
-
-    /// The context `thread`'s agent calls its tools in: a bot's, when the
-    /// thread is a bot's home.
-    pub(crate) async fn agent(&self, thread: ThreadId) -> Result<CallCtx, Error> {
-        let key = thread.stored();
-        let bot = self
-            .db
-            .read(async move |db| {
-                sqlx::query_scalar!("SELECT bot FROM threads WHERE id = ?1", key)
-                    .fetch_optional(&mut *db)
-                    .await?
-                    .ok_or(Error::NoThread(thread))
-            })
-            .await?;
-        let bot = bot
-            .map(|bot| bot.parse())
-            .transpose()
-            .map_err(Error::corrupt)?;
-        Ok(CallCtx::agent(thread, bot))
     }
 
     /// How bot `handle` runs, from its declaration.

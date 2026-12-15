@@ -5,36 +5,33 @@
 
 use std::sync::Arc;
 
-use viz_protocol::{EntryId, StopReason, ThreadId};
+use viz_protocol::{
+    Body, CompactionStatus, EntryId, Prompt as PromptBody, SegmentId, StopReason, ThreadId,
+};
 
 use super::{
     Workspace,
-    bots::context::Owed,
     db::Tx,
+    delivery::{ClaimInput, Delivery, Draft, Message},
     harnesses::Catalogs,
-    runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
-    segments,
-    sessions::{Bound, Opened, SessionSlot, persist_snapshot},
+    runs::{
+        self, BoundAttempt, PublishResult, RunError, Settlement, Signals, Started, Stop, TurnEnd,
+        Watched,
+    },
+    segments::OpenSegment,
+    sessions::{Bound, persist_snapshot},
     supervisor::{ThreadInbox, Turn},
-    threads::{self, StoredThread},
+    threads,
     transcript::{PreparedEntry, Publication, Publisher},
 };
 use crate::{
-    acp::{Finished, Follow, Outcome, OutputBatch, Prompt, Retry, Session, SessionSnapshot},
+    acp::{
+        DeliveredPrompt, Finished, Follow, Outcome, Output, OutputBatch, Prompt, Retry, Session,
+        SessionSnapshot,
+    },
     error::Error,
-    wire::{NewEntry, RunId, RunStatus},
+    wire::{NewEntry, RunStatus},
 };
-
-/// A run bound to its segment, about to be sent.
-struct BoundRun {
-    /// The directory it runs in.
-    cwd: String,
-    /// What it sends ahead of its prompt: the history its segment's session
-    /// is owed and, in a bot's home, the bot's files.
-    context: Option<String>,
-    /// The session the thread saved, to compare with the one it runs in.
-    saved: Option<String>,
-}
 
 impl Workspace {
     /// Saves output the harness sent on its own as a turn of its own, before
@@ -49,32 +46,37 @@ impl Workspace {
         thread: ThreadId,
         mailbox: &mut ThreadInbox,
         session: &Session,
+        segment: SegmentId,
     ) -> Result<(), Error> {
         if !session.has_idle_updates().await || mailbox.lifetime().is_cancelled() {
             return Ok(());
         }
         // The harness already produced this work, so an autonomous turn has
-        // no queue position.
+        // no queue position. A session whose segment closed is a stale
+        // harness's: its output is not the thread's to keep.
         let begun = self
             .db
             .write(async move |tx| {
-                if !threads::thread_exists(tx, thread).await? {
+                if !threads::thread_exists(tx, thread).await?
+                    || OpenSegment::current(tx, thread).await? != segment
+                {
                     return Ok(None);
                 }
-                let (run, entry) = runs::begin_unprompted(tx, thread).await?;
-                Ok(Some((run, entry, runs::has_queue(tx, thread).await?)))
+                let (attempt, entry) = runs::begin_unprompted(tx, thread, segment).await?;
+                Ok(Some((attempt, entry, runs::has_queue(tx, thread).await?)))
             })
             .await?;
-        let Some((run, entry, queued)) = begun else {
+        let Some((attempt, entry, queued)) = begun else {
             return Ok(());
         };
-        let mut turn = Turn::new(run, mailbox.lifetime());
+        let mut turn = Turn::new(attempt.run, mailbox.lifetime());
+        turn.bind(attempt);
         if queued {
             turn.steer.cancel();
         }
         let binding = RunBinding {
             thread,
-            run,
+            attempt,
             session: session.id(),
         };
         let (finished, unresolved) = mailbox
@@ -95,7 +97,7 @@ impl Workspace {
         turn.unresolved = unresolved;
         let result = self.finish(thread, &turn, Ok(finished)).await;
         if let Err(error) = &result {
-            self.abandon(thread, run, error).await;
+            self.abandon(thread, attempt, error).await;
         }
         result
     }
@@ -107,23 +109,29 @@ impl Workspace {
     /// transaction, so the turn's response and a stop have one order. Before
     /// the transaction, the final entries and end entry are staged; nothing
     /// they contain is durable until it commits. A prompt failure is settled
-    /// here too; only staging or transaction errors are left to `abandon`.
+    /// here too; only staging or transaction errors are left for `abandon`.
     pub(super) async fn finish(
         self: &Arc<Self>,
         thread: ThreadId,
         turn: &Turn,
         finished: Result<Finished, Error>,
     ) -> Result<(), Error> {
-        let run = turn.run;
+        let attempt = turn.attempt();
+        let run = attempt.run;
         // A prompt that failed after the turn began still has a real outcome
         // to settle. Only `finish`'s own staging or transaction errors are
         // left for `abandon`.
-        let (end, output) = match finished {
-            Ok(Finished { outcome, output }) => (
-                turn_end(outcome.map_err(Error::from)).map_err(|error| run_error(&error)),
+        let (end, output, delivered) = match finished {
+            Ok(Finished {
+                outcome,
+                output,
+                delivered,
+            }) => (
+                turn_end(outcome.map_err(Error::from)).map_err(|error| RunError::of(&error)),
                 Some(output),
+                delivered,
             ),
-            Err(error) => (Err(run_error(&error)), None),
+            Err(error) => (Err(RunError::of(&error)), None, None),
         };
         let (session, batches) = output.map_or_else(
             || (String::new(), Vec::new()),
@@ -131,7 +139,7 @@ impl Workspace {
         );
         let binding = RunBinding {
             thread,
-            run,
+            attempt,
             session: &session,
         };
         if self.closing.is_cancelled() {
@@ -149,25 +157,29 @@ impl Workspace {
             },
             end,
         );
+        // Stage the turn's final output first: entry ids sort commits, so
+        // every output entry must precede its run's end entry.
+        let staged = self.stage(binding, batches, None).await?;
         let natural_end =
             PreparedEntry::stage(&self.blobs, &NewEntry::Run(settlement.end.clone())).await?;
-        let staged = self.stage(binding, batches, None).await?;
         let unresolved = turn.unresolved.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                let current = match staged {
+                let committed = match staged {
                     Some(staged) => staged.commit(tx, &ws.catalog).await?,
                     // Settled already, by recovery: only the turn's
                     // bookkeeping is left.
-                    None => false,
+                    None => PublishResult::Fenced,
                 };
-                if current {
+                if committed == PublishResult::Committed {
                     for id in unresolved {
                         super::requests::withdraw_gone(tx, thread, id, false).await?;
                     }
-                    let watched = tx.is_watched(thread);
-                    runs::settle_run(tx, thread, run, settlement, natural_end, watched).await?;
+                    let watched = Watched::of(tx.is_watched(thread));
+                    attempt
+                        .settle_run(tx, thread, settlement, natural_end, watched, delivered)
+                        .await?;
                 }
                 tx.set_live(thread, None)?;
                 Ok(())
@@ -179,17 +191,33 @@ impl Workspace {
     /// every later `claim` on the thread violate `runs_one_running_per_thread`.
     /// Settles it as orphaned, with its end entry, lifecycle, and follow-ups,
     /// like any other run; only if that fails too is it marked failed with a
-    /// bare update.
-    pub(super) async fn abandon(self: &Arc<Self>, thread: ThreadId, run: RunId, error: &Error) {
+    /// bare update. It keeps the originating bound attempt's fence.
+    pub(super) async fn abandon(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        attempt: BoundAttempt,
+        error: &Error,
+    ) {
+        let run = attempt.run;
         let message = format!("settling the run failed: {}", viz_rpc::report(error));
+        let natural = Settlement::orphaned();
+        let prepared = match PreparedEntry::inline(&NewEntry::Run(natural.end.clone())) {
+            Ok(prepared) => prepared,
+            Err(staging) => {
+                tracing::error!(%thread, %run, error = %viz_rpc::report(&staging), "staging an abandoned run");
+                return;
+            }
+        };
         let settled = self
             .db
             .write(async move |tx| {
                 if runs::status(tx, thread, run).await? != Some(RunStatus::Running) {
                     return Ok(());
                 }
-                let watched = tx.is_watched(thread);
-                runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched).await?;
+                let watched = Watched::of(tx.is_watched(thread));
+                attempt
+                    .settle_run(tx, thread, natural, prepared, watched, None)
+                    .await?;
                 tx.set_live(thread, None)
             })
             .await;
@@ -198,7 +226,7 @@ impl Workspace {
             if let Err(error) = self
                 .db
                 .write(async move |tx| {
-                    runs::mark_unsettled(tx, run, &message).await?;
+                    attempt.mark_unsettled(tx, &message).await?;
                     tx.set_live(thread, None)
                 })
                 .await
@@ -208,109 +236,134 @@ impl Workspace {
         }
     }
 
-    /// The interrupted prompt a run retries, with its attachments in place.
-    async fn retry_files(
+    /// Materializes `prompt`'s attachments under `turn`'s directory, the
+    /// paths its frozen blocks name.
+    async fn materialize(
         &self,
         thread: ThreadId,
-        retry: Option<runs::Retried>,
-    ) -> Result<Option<(runs::Retried, Vec<viz_acp::StoredAttachment>)>, Error> {
-        let Some(retry) = retry else {
-            return Ok(None);
-        };
-        let dest = self.attachment_dir(thread).join(retry.run.to_string());
-        let files = self
-            .blobs
-            .materialize(&dest, retry.prompt.attachments().collect())
-            .await?;
-        Ok(Some((retry, files)))
+        turn: EntryId,
+        prompt: &PromptBody,
+    ) -> Result<Vec<viz_acp::StoredAttachment>, Error> {
+        let dest = self.attachment_dir(thread).join(turn.to_string());
+        self.blobs
+            .materialize(&dest, prompt.attachments().collect())
+            .await
     }
 
-    pub(super) async fn prompt(
+    /// Renders everything a prompt head's claim needs from outside SQLite:
+    /// its attachments, frozen content blocks, pending session instructions,
+    /// and bot briefing. The claim transaction then adds database-derived
+    /// context and binds the run atomically.
+    pub(super) async fn prepare_prompt(
+        &self,
+        thread: ThreadId,
+        bound: &Bound<'_>,
+        head: &runs::PromptHead<runs::StagedStart>,
+    ) -> Result<ClaimInput, Error> {
+        let cwd = std::path::Path::new(&bound.cwd);
+        let entry = head.entry_id();
+        let files = self.materialize(thread, entry, head.prompt()).await?;
+        let message = bound
+            .session
+            .render_prompt(head.prompt(), cwd, &files)
+            .await?;
+        let instructions = bound.session.pending_instructions().map(str::to_owned);
+        let briefing = self.brief_bot(thread, bound.segment).await?;
+        Ok(ClaimInput {
+            briefing,
+            draft: Draft {
+                instructions,
+                message,
+            },
+        })
+    }
+
+    /// Runs the single durable claim transaction for `head`, binding it to
+    /// the live session's `segment` and freezing its delivery together.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "claiming the queued head carries its live segment and shutdown cancellation"
+    )]
+    pub(super) async fn claim_prompt(
+        &self,
+        thread: ThreadId,
+        segment: SegmentId,
+        head: runs::PromptHead<runs::StagedStart>,
+        input: ClaimInput,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<Started>, Error> {
+        let cancel = cancel.clone();
+        self.db
+            .write(async move |tx| {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                head.claim(tx, thread, segment, input).await
+            })
+            .await
+    }
+
+    /// Sends claimed `started`'s frozen messages to the live `session` and
+    /// returns the turn result for settlement.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the prompt dispatch needs the session, its claim, and saved state"
+    )]
+    pub(super) async fn run_prompt(
         self: &Arc<Self>,
         thread: ThreadId,
-        slot: &mut SessionSlot,
-        claim: Claimed,
+        session: &mut Session,
+        saved: Option<String>,
+        started: Started,
         turn: &Turn,
     ) -> Result<Finished, Error> {
-        let Bound { session, .. } = self.session(thread, slot, &turn.cancel).await?;
-        let dest = self.attachment_dir(thread).join(claim.id.to_string());
-        let files = self
-            .blobs
-            .materialize(&dest, claim.prompt.attachments().collect())
-            .await?;
-        let retry = self.retry_files(thread, claim.retry).await?;
-        let prompt = claim.prompt;
-        let (run, entry) = (claim.id, claim.entry);
-        let BoundRun {
-            cwd,
-            context,
-            saved,
-        } = self.bind_run(thread, run, entry).await?;
+        let Started { attempt, delivery } = started;
+        let Delivery { message, replay } = delivery;
+        let Message {
+            turn: key,
+            blocks,
+            prompt,
+            ..
+        } = message;
+        drop(self.materialize(thread, key, &prompt).await?);
+        let replay = match replay {
+            Some(Message {
+                turn,
+                blocks,
+                prompt,
+                ..
+            }) => {
+                drop(self.materialize(thread, turn, &prompt).await?);
+                Some(Retry {
+                    turn: turn.to_string(),
+                    message: blocks,
+                })
+            }
+            None => None,
+        };
         let id = session.id().to_owned();
         let binding = RunBinding {
             thread,
-            run: claim.id,
+            attempt,
             session: &id,
         };
         let finished = session
             .prompt(
                 Prompt {
-                    prompt: &prompt,
-                    context: context.as_deref(),
-                    cwd: std::path::Path::new(&cwd),
-                    turn: claim.entry.to_string(),
-                    attachments: &files,
+                    message: blocks,
+                    turn: key.to_string(),
                     cancel: turn.cancel.clone(),
                     steer: turn.steer.clone(),
-                    retry: retry.as_ref().map(|(retry, files)| Retry {
-                        turn: retry.entry.to_string(),
-                        prompt: &retry.prompt,
-                        attachments: files,
-                    }),
+                    retry: replay,
                 },
                 |batch, live| self.publish(binding, vec![batch], live),
             )
             .await?;
         let restorable = session.is_restorable().then(|| id.clone());
         if restorable != saved {
-            self.record_session(thread, Opened::Restored, restorable)
-                .await?;
+            self.record_session(attempt.segment, restorable).await?;
         }
         Ok(finished)
-    }
-
-    /// Binds `run`, whose prompt is entry `prompt`, to the segment of the
-    /// session it goes to.
-    async fn bind_run(
-        &self,
-        thread: ThreadId,
-        run: RunId,
-        prompt: EntryId,
-    ) -> Result<BoundRun, Error> {
-        let (cwd, seed, owed, saved) = self
-            .db
-            .write(async move |tx| {
-                runs::bind(tx, thread, run).await?;
-                let seed = segments::owed_seed(tx, thread, run, prompt).await?;
-                let owed = Owed::of(tx, run).await?;
-                let binding = StoredThread::require(tx, thread).await?.into_binding();
-                Ok((binding.checkout.cwd, seed, owed, binding.session.restorable))
-            })
-            .await?;
-        let bot = match owed {
-            Owed::Nothing => None,
-            Owed::Chosen(context) => context,
-            Owed::Unchosen { bot, seen } => self.choose_bot_context(run, prompt, bot, seen).await?,
-        };
-        let context = [bot, seed]
-            .into_iter()
-            .flatten()
-            .reduce(|bot, seed| format!("{bot}\n\n{seed}"));
-        Ok(BoundRun {
-            cwd,
-            context,
-            saved,
-        })
     }
 
     /// Commits a turn's output batches and shows its live tail to watchers.
@@ -329,7 +382,7 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 let thread = staged.thread;
-                if staged.commit(tx, &ws.catalog).await? {
+                if staged.commit(tx, &ws.catalog).await? == PublishResult::Committed {
                     tx.set_live(thread, live)?;
                 }
                 Ok(())
@@ -337,6 +390,40 @@ impl Workspace {
             .await
     }
 
+    /// A usable completed compaction in the turn covers what its session had
+    /// seen when the turn began, through the turn's real prompt entry; failed,
+    /// incomplete, or blank summaries cover nothing.
+    fn set_compaction_cutoff(entries: &mut [Output], turn: Option<EntryId>) {
+        for entry in entries {
+            if let Output::Entry(entry) = entry
+                && let Body::Compaction(compaction) = &mut entry.body
+            {
+                compaction.covered_through = if compaction.status == CompactionStatus::Completed
+                    && !compaction.summary.trim().is_empty()
+                {
+                    turn
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    /// Removes the bounded prose preview from the live overlay and returns it
+    /// for committed staging; an uncommitted batch drops it as before.
+    fn live_outputs(live: Option<&mut viz_acp::LiveTurn>, committed: bool) -> Vec<Output> {
+        let Some(preview) = live else {
+            return Vec::new();
+        };
+        let entries: Vec<Output> = preview
+            .entries
+            .extract_if(.., |entry| matches!(entry.body, Body::Text(_)))
+            .map(Output::from)
+            .collect();
+        if committed { entries } else { Vec::new() }
+    }
+
+    /// Stages the batches of the run's output that are not committed yet, or
     /// Stages the batches of the run's output that are not committed yet, or
     /// `None` once the run has settled.
     async fn stage(
@@ -347,22 +434,29 @@ impl Workspace {
     ) -> Result<Option<Unpublished>, Error> {
         let RunBinding {
             thread,
-            run,
+            attempt,
             session,
         } = binding;
-        let Some(seen) = self
+        let Some(progress) = self
             .db
-            .read(async move |db| runs::published(db, run).await)
+            .read(async move |db| attempt.published(db).await)
             .await?
         else {
             return Ok(None);
         };
+        let seen = progress.batches;
         let mut through = seen;
         let mut entries = Vec::new();
         let mut snapshot = None;
         let mut accepted = None;
+        let mut delivered = None;
+        let mut latest = None;
         for batch in batches.into_iter().filter(|batch| batch.number > seen) {
             through = batch.number;
+            latest = batch.delivered.or(latest);
+            if batch.accepted.is_some() || !batch.entries.is_empty() {
+                delivered = batch.delivered.or(delivered);
+            }
             entries.extend(batch.entries);
             // Each snapshot is the whole session state, so the latest wins.
             snapshot = batch.snapshot.or(snapshot);
@@ -371,15 +465,12 @@ impl Workspace {
         // Each ACP publish includes the current bounded prose segment. Store
         // it under the same batch fence as completed entries and leave only
         // uncommitted bodies in the live overlay.
-        if let Some(preview) = live.as_deref_mut() {
-            for entry in preview.entries.extract_if(.., |entry| {
-                matches!(entry.body, viz_protocol::Body::Text(_))
-            }) {
-                if through > seen {
-                    entries.push(crate::acp::Output::from(entry));
-                }
-            }
+        let preview = Self::live_outputs(live.as_deref_mut(), through > seen);
+        if !preview.is_empty() {
+            delivered = delivered.or(latest);
+            entries.extend(preview);
         }
+        Self::set_compaction_cutoff(&mut entries, progress.turn);
         self.blobs.extract_media(&mut entries, live).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
@@ -387,23 +478,24 @@ impl Workspace {
         }
         Ok(Some(Unpublished {
             thread,
-            run,
+            attempt,
             session: session.to_owned(),
             seen,
             through,
             publications: publisher.finish(),
             snapshot,
             accepted,
+            delivered,
         }))
     }
 }
 
-/// What a turn's output is fenced by: the run it belongs to while that run is
-/// still running, and the ACP session that produced it.
+/// What a turn's output is fenced by: the attempt it belongs to while that
+/// attempt is still running, and the ACP session that produced it.
 #[derive(Clone, Copy)]
 pub(super) struct RunBinding<'a> {
     pub(super) thread: ThreadId,
-    pub(super) run: RunId,
+    pub(super) attempt: BoundAttempt,
     pub(super) session: &'a str,
 }
 
@@ -411,7 +503,7 @@ pub(super) struct RunBinding<'a> {
 /// write.
 struct Unpublished {
     thread: ThreadId,
-    run: RunId,
+    attempt: BoundAttempt,
     session: String,
     /// How many batches were committed when these were staged.
     seen: u64,
@@ -421,44 +513,37 @@ struct Unpublished {
     snapshot: Option<SessionSnapshot>,
     /// The message a v2 harness accepted the run's prompt as.
     accepted: Option<String>,
+    /// Which frozen message this batch took.
+    delivered: Option<DeliveredPrompt>,
 }
 
 impl Unpublished {
-    /// Commits the staged output if the run still runs with the batches seen
-    /// committed, returning whether it does.
-    async fn commit(self, tx: &mut Tx<'_>, catalog: &Catalogs) -> Result<bool, Error> {
-        if !runs::advance_published(tx, self.run, self.seen, self.through).await? {
-            return Ok(false);
+    /// Commits the staged output if its attempt still runs in its open
+    /// segment with the batches seen committed, returning whether it did.
+    async fn commit(self, tx: &mut Tx<'_>, catalog: &Catalogs) -> Result<PublishResult, Error> {
+        if self
+            .attempt
+            .advance_published(tx, self.seen, self.through)
+            .await?
+            == PublishResult::Fenced
+        {
+            return Ok(PublishResult::Fenced);
+        }
+        if let Some(delivered) = self.delivered {
+            self.attempt.record_delivered(tx, delivered).await?;
         }
         if let Some(snapshot) = self.snapshot {
             persist_snapshot(tx, self.thread, snapshot, None, catalog).await?;
         }
         if let Some(message) = &self.accepted {
-            runs::record_acceptance(tx, self.run, &self.session, message).await?;
+            self.attempt
+                .record_acceptance(tx, &self.session, message)
+                .await?;
         }
         for publication in self.publications {
             publication.publish(tx, self.thread, &self.session).await?;
         }
-        Ok(true)
-    }
-}
-
-/// The structured failure a prompt returned, preserving its harness reason
-/// and certainty. A local failure may still have let the harness run the
-/// prompt; it has no provider classification of its own.
-fn run_error(error: &Error) -> RunError {
-    let failure = if let Error::Harness(harness) = error {
-        viz_acp::run_failure(harness)
-    } else {
-        viz_protocol::RunFailure {
-            reason: viz_protocol::RunFailureReason::HarnessLost,
-            certainty: viz_protocol::RunFailureCertainty::PossiblyExecuted,
-            retry_at: None,
-        }
-    };
-    RunError {
-        message: viz_rpc::report(error),
-        failure,
+        Ok(PublishResult::Committed)
     }
 }
 
@@ -492,9 +577,10 @@ mod tests {
 
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
+    use viz_acp::DeliveredPrompt;
     use viz_protocol::{
-        Body, EntryData, RequestBody, RunFailure, RunFailureCertainty, RunFailureReason, RunState,
-        Segment, StopReason, StopScope, StopThread, Stopped, ThreadId, TranscriptEntry,
+        Body, EntryData, RequestBody, RunFailure, RunFailureCertainty, RunFailureReason, RunId,
+        RunState, Segment, StopReason, StopScope, StopThread, Stopped, ThreadId, TranscriptEntry,
     };
 
     use super::*;
@@ -539,7 +625,9 @@ mod tests {
             Self { _dir: dir, ws }
         }
 
-        /// A thread with one running prompt, as a worker would have claimed it.
+        /// A thread with one running prompt, bound and frozen as a worker
+        /// claims it. Its start entry is skipped so tests count only the
+        /// turn's own output.
         async fn running_run(&self) -> (ThreadId, RunId) {
             let thread = ThreadId::new();
             let cwd = self.ws.cwd.to_string_lossy().into_owned();
@@ -559,12 +647,28 @@ mod tests {
                     .await?;
                     let run = RunId::new();
                     let run_id = StoredId::stored(run);
-                    let thread_id = StoredId::stored(thread);
+                    let segment = OpenSegment::current(tx, thread).await?;
+                    let segment_id = segment.stored();
+                    let delivery = serde_json::json!({
+                        "message": {
+                            "turn": "ent_00000000-0000-0000-0000-000000000001",
+                            "blocks": [{"type": "text", "text": "prompt"}],
+                            "prompt": {"text": "prompt", "refs": []},
+                            "bot": null,
+                            "reactions": [],
+                        },
+                        "replay": null,
+                    })
+                    .to_string();
                     sqlx::query!(
-                        "INSERT INTO runs (id, thread, kind, status, prompt_text)
-                         VALUES (?1, ?2, 'prompt', 'running', 'prompt')",
+                        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry,
+                                          segment, delivery)
+                         VALUES (?1, ?2, 'prompt', 'running', 'prompt', ?3, ?4, ?5)",
                         run_id,
                         thread_id,
+                        [7_u8; 16].as_slice(),
+                        segment_id,
+                        delivery,
                     )
                     .execute(&mut **tx)
                     .await?;
@@ -596,12 +700,21 @@ mod tests {
             run
         }
 
-        fn turn(run: RunId) -> Turn {
-            Turn::new(run, &CancellationToken::new())
+        async fn turn(&self, run: RunId) -> Turn {
+            let attempt = self
+                .ws
+                .db
+                .read(async move |db| BoundAttempt::running(db, run).await)
+                .await
+                .expect("read attempt")
+                .expect("running attempt");
+            let mut turn = Turn::new(attempt.run, &CancellationToken::new());
+            turn.bind(attempt);
+            turn
         }
 
         async fn finish(&self, thread: ThreadId, run: RunId) -> Result<(), Error> {
-            let turn = Self::turn(run);
+            let turn = self.turn(run).await;
             let finished = Finished {
                 outcome: Ok(Outcome {
                     answer: "the answer".to_owned(),
@@ -609,6 +722,7 @@ mod tests {
                     usage: None,
                 }),
                 output: final_output(),
+                delivered: Some(DeliveredPrompt::Own),
             };
             self.ws.finish(thread, &turn, Ok(finished)).await
         }
@@ -619,7 +733,7 @@ mod tests {
             run: RunId,
             error: Error,
         ) -> Result<(), Error> {
-            let turn = Self::turn(run);
+            let turn = self.turn(run).await;
             self.ws.finish(thread, &turn, Err(error)).await
         }
 
@@ -647,7 +761,12 @@ mod tests {
                     for publication in publications {
                         publication.publish(tx, thread, "session").await?;
                     }
-                    runs::settle_run(tx, thread, run, natural, natural_end, false).await
+                    let attempt = BoundAttempt::running(tx, run)
+                        .await?
+                        .expect("running attempt");
+                    attempt
+                        .settle_run(tx, thread, natural, natural_end, Watched::Unwatched, None)
+                        .await
                 })
                 .await
         }
@@ -692,8 +811,8 @@ mod tests {
         }
     }
 
-    fn answer() -> crate::acp::Output {
-        crate::acp::Output::Entry(Box::new(TranscriptEntry {
+    fn answer() -> Output {
+        Output::Entry(Box::new(TranscriptEntry {
             key: "answer".to_owned(),
             order: 0,
             body: Body::Text(Segment {
@@ -714,6 +833,7 @@ mod tests {
                 entries: vec![answer()],
                 snapshot: None,
                 accepted: None,
+                delivered: None,
             }],
         }
     }
@@ -855,10 +975,11 @@ mod tests {
     async fn a_begun_prompt_error_keeps_its_final_output() {
         let fixture = Fixture::open().await;
         let (thread, run) = fixture.running_run().await;
-        let turn = Fixture::turn(run);
+        let turn = fixture.turn(run).await;
         let finished = Finished {
             outcome: Err(viz_acp::Error::FrameTooLarge),
             output: final_output(),
+            delivered: Some(DeliveredPrompt::Own),
         };
         fixture
             .ws
@@ -1016,11 +1137,12 @@ mod tests {
             })
             .await
             .expect("trigger");
+        let attempt = fixture.turn(run).await.attempt();
         fixture
             .ws
             .abandon(
                 thread,
-                run,
+                attempt,
                 &Error::Unavailable("injected settlement failure".to_owned()),
             )
             .await;

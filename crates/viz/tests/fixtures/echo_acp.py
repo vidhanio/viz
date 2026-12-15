@@ -289,6 +289,20 @@ def dispatch(method, params):
                 "status": "completed",
                 "summary": [{"type": "text", "text": "kept the gist"}],
             })
+        if prompt == "compact-empty":
+            update(params["sessionId"], {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "compaction-empty",
+                "status": "completed",
+                "summary": [],
+            })
+        if prompt == "compact-large":
+            update(params["sessionId"], {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "compaction-large",
+                "status": "completed",
+                "summary": [{"type": "text", "text": "x" * 70000}],
+            })
         if prompt.startswith("paced "):
             paced(params["sessionId"], prompt.removeprefix("paced "))
         if prompt == "background":
@@ -1188,6 +1202,9 @@ V2_SESSIONS = os.path.join(os.getcwd(), ".echo-acp-v2-sessions.json")
 V2_EXECUTED = os.path.join(os.getcwd(), ".echo-acp-v2-executed")
 # Every retried prompt a v2 session recognised by its idempotency key.
 V2_DEDUPLICATED = os.path.join(os.getcwd(), ".echo-acp-v2-deduplicated")
+# Every prompt a v2 session received, executed or deduplicated, with its
+# exact content blocks, so a test can compare a replay's bytes.
+V2_BLOCKS = os.path.join(os.getcwd(), ".echo-acp-v2-blocks")
 # Background terminals still running, by terminal id, with their session.
 v2_background = {}
 
@@ -1299,11 +1316,44 @@ def v2_terminal_exit(session, terminal, output):
     })
 
 
+def v2_command(text):
+    """The prompt command after any bot message intro and history context."""
+    text = re.split(r"The message below is \[m\d+\][^\n]*\n\n", text)[-1]
+    return text.rsplit("</context>\n\n", 1)[-1]
+
+
+def v2_log_blocks(deduplicated, key, blocks):
+    """Records exact prompt blocks, executed or deduplicated."""
+    with open(V2_BLOCKS, "a") as file:
+        file.write(json.dumps({
+            "deduplicated": deduplicated,
+            "key": key,
+            "blocks": blocks,
+        }) + "\n")
+
+
 def v2_prompt(request):
     params = request["params"]
     session = params["sessionId"]
     text = "".join(block["text"] for block in params["prompt"] if block["type"] == "text")
+    command = v2_command(text)
     key = params.get("idempotencyKey")
+    if command == "reject-before-run":
+        # Refuses the prompt before inserting or running it, as a harness
+        # does when its provider rejects the request before execution.
+        send({"id": request["id"], "error": {"code": -32603, "message": "rejected before execution"}})
+        return
+    if command.startswith("stall-once-before-insert "):
+        # Stalls before inserting the prompt the first time, then exits on
+        # release without saving it: a retry sees an unknown key and executes.
+        path = command.removeprefix("stall-once-before-insert ").splitlines()[0]
+        marker = f"{path}.stalled"
+        if not os.path.exists(marker):
+            open(marker, "w").close()
+            open(f"{path}.started", "w").close()
+            while not os.path.exists(path):
+                time.sleep(0.01)
+            raise SystemExit(0)
     sessions = v2_load()
     messages = sessions.setdefault(session, {"messages": []})["messages"]
     for message in messages:
@@ -1311,6 +1361,7 @@ def v2_prompt(request):
             # A retried prompt: answer as before, without running it again.
             with open(V2_DEDUPLICATED, "a") as file:
                 file.write(json.dumps(text) + "\n")
+            v2_log_blocks(True, key, params["prompt"])
             send({"id": request["id"], "result": {"messageId": message["id"]}})
             return
     message = {"id": f"user-{uuid.uuid4().hex}", "key": key, "text": text}
@@ -1318,24 +1369,25 @@ def v2_prompt(request):
     v2_save(sessions)
     with open(V2_EXECUTED, "a") as file:
         file.write(json.dumps(text) + "\n")
-    if text.startswith("hold-unanswered "):
+    v2_log_blocks(False, key, params["prompt"])
+    if command.startswith("hold-unanswered "):
         # Holds the inserted prompt before confirming it, as a harness that
         # crashes before its answer arrives leaves it.
-        hold(text.removeprefix("hold-unanswered "))
+        hold(command.removeprefix("hold-unanswered ").splitlines()[0])
     send({"id": request["id"], "result": {"messageId": message["id"]}})
     v2_state(session, "running")
     stop_reason = "end_turn"
-    if text == "tool-stream":
+    if command == "tool-stream":
         v2_tool_stream(session)
-    elif text == "diff":
+    elif command == "diff":
         v2_diff(session)
-    elif text.startswith("cancellable "):
-        stop_reason = v2_cancellable(session, text.removeprefix("cancellable "))
-    elif text == "background":
+    elif command.startswith("cancellable "):
+        stop_reason = v2_cancellable(session, command.removeprefix("cancellable "))
+    elif command == "background":
         v2_start_background(session)
-    elif text.startswith("hold "):
-        hold(text.removeprefix("hold "))
-    elif text == "error":
+    elif command.startswith("hold "):
+        hold(command.removeprefix("hold "))
+    elif command == "error":
         stop_reason = None
         message["answer_id"] = f"agent-{uuid.uuid4().hex}"
         message["answer"] = "echo: error"
