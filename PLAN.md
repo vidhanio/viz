@@ -19,7 +19,7 @@ This document is the governing redesign and execution plan for `viz`. It replace
 1. **Delete copies instead of reconciling them.** Every bug spiral in `97dcbfa` came from maintaining two live copies of one fact (live vs. committed transcript, `ThreadState` vs. source rows, desktop shadow `Model` vs. `Core`, server drafts vs. local editor, config barriers vs. run queue, `deliveries` vs. durable receipts).
 2. **Store facts by lifetime.** Immutable declarative config lives in `$XDG_CONFIG_HOME`; durable state lives in SQLite or Git under `$XDG_STATE_HOME`; ephemeral runtime observations travel as latest-wins presence and are never stored.
 3. **Require a deletion story, not per-slice zero-net-line budgets.** Measure progress by whole representations and synchronization layers deleted, and by structural invariants proven — never by raw test count or micro-diff line targets.
-4. **No compatibility shims.** Change wire types, RPCs, CLI flags, and migrations directly — no backwards-compatibility shims, legacy state detectors, or temporary facade layers. Commit verified slices linearly with Conventional Commits recording rationale and alternatives. Never touch `~/.local/state/viz` or the live daemon (always use `scripts/sandbox`).
+4. **No compatibility shims; treat existing code as a prototype.** Reframe or delete flawed abstractions freely rather than layering workarounds on top. Change wire types, RPCs, CLI flags, and migrations directly — no backwards-compatibility shims, legacy state detectors, or temporary facade layers. Commit verified slices linearly with Conventional Commits recording rationale and alternatives. Never touch `~/.local/state/viz` or the live daemon (always use `scripts/sandbox`).
 
 ---
 
