@@ -1,134 +1,76 @@
-//! Connections that exchange length-prefixed postcard frames.
+//! Concurrent RPC client over a single Unix or tailnet JSON stream.
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader, ReadHalf},
+    io::{AsyncRead, AsyncWrite, BufReader},
     net::UnixStream,
-    sync::{mpsc, oneshot, watch},
-    time::timeout,
+    sync::{broadcast, mpsc, oneshot, watch},
+    task::JoinHandle,
 };
-use viz_protocol::{
-    Caller, HELLO, Hello, HelloRequest, Method, Notification, PROTOCOL_VERSION, PeerHello, decode,
-    encode,
-    rpc::{RequestFrame, ResponseFrame, ServerFrame},
-};
+use viz_config::{Endpoint, TailnetAddr};
+use viz_protocol::{Event, Request, Response, WireMessage};
 
 use crate::{
-    Endpoint, Error, Result,
-    frame::{Frames, write_frame},
+    Error, Result,
+    frame::{read_message, write_message},
+    tailnet,
 };
 
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-const NOTIFICATION_CAPACITY: usize = 1024;
-const WRITE_QUEUE: usize = 8;
+const CALL_QUEUE_CAPACITY: usize = 64;
+const INCOMING_QUEUE_CAPACITY: usize = 64;
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
-/// Async byte stream underlying a viz connection.
-pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-
-/// Identity and mode for a server-to-server connection.
-#[derive(Debug, Clone, Copy)]
-pub struct PeerIdentity<'a> {
-    /// Environment initiating the connection.
-    pub source: &'a str,
-    /// Selects the peer RPC scope instead of the operator gateway.
-    pub delegation: bool,
-}
-
-impl PeerIdentity<'_> {
-    /// Builds the peer handshake, optionally naming the expected environment.
-    #[must_use]
-    pub fn hello(self, environment: Option<&str>) -> HelloRequest {
-        HelloRequest {
-            protocol: PROTOCOL_VERSION,
-            environment: environment.map(str::to_owned),
-            caller: Caller::Peer(PeerHello {
-                source: self.source.to_owned(),
-                delegation: self.delegation,
-            }),
-        }
-    }
-}
-
-/// A connected client. Cheap to clone; calls may run concurrently.
+/// Client for one viz server connection.
+///
+/// Cheap to clone; dropping the final clone shuts down the background tasks.
 #[derive(Debug, Clone)]
 pub struct Client {
-    /// Bounded admission queue for calls.
-    calls: mpsc::Sender<Call>,
-    /// Close and cancellation never block behind calls.
+    inner: Arc<ClientInner>,
+}
+
+#[derive(Debug)]
+struct ClientInner {
+    calls: mpsc::Sender<OutgoingCall>,
     control: mpsc::UnboundedSender<Control>,
-    /// The close reason, once the actor exits.
-    status: watch::Sender<Option<Arc<str>>>,
-    /// Call ids are unique for the connection and never reused.
-    next_id: Arc<AtomicU64>,
+    events: broadcast::Sender<Event>,
+    closed: watch::Receiver<Option<Arc<str>>>,
+    next_id: AtomicU64,
 }
 
-/// A fresh connection: the client, its notifications, and the handshake.
-#[derive(Debug)]
-pub struct Connection {
-    /// Handle for calls.
-    pub client: Client,
-    /// Notifications pushed by the server. Ends when the connection closes.
-    pub notifications: Notifications,
-    /// The serving environment, from the handshake.
-    pub hello: Hello,
-    /// Whether the server shares this machine, so workspace paths in its
-    /// replies name local files. False when either side lacks a machine
-    /// identifier, since locality cannot then be established.
-    pub same_host: bool,
-}
-
-/// Queued subscription updates for one connection.
-#[derive(Debug)]
-pub struct Notifications {
-    receiver: mpsc::Receiver<Notification>,
-}
-
-impl Notifications {
-    /// Reads the next notification.
-    ///
-    /// Returns `None` when the connection closes. A full queue closes the
-    /// connection rather than dropping updates: subscriptions then restart
-    /// from a fresh baseline on the next connection.
-    pub async fn recv(&mut self) -> Option<Notification> {
-        self.receiver.recv().await
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        let _sent = self
+            .control
+            .send(Control::Close("the client was dropped".into()));
     }
 }
 
-/// One call waiting for admission to the writer queue.
-#[derive(Debug)]
-struct Call {
-    /// Correlates the reply with `pending`.
+struct OutgoingCall {
     id: u64,
-    /// Attributes encode and decode failures to the method called.
-    method: &'static str,
-    /// Encoded request frame, written unchanged.
-    frame: Vec<u8>,
-    /// Receives the encoded result once the reply id matches.
-    reply: oneshot::Sender<Result<Vec<u8>>>,
+    request: Request,
+    reply: oneshot::Sender<Result<Response>>,
 }
 
-/// Cancels a call if its caller drops before the reply arrives.
-///
-/// The id stays unset until the call is admitted to the writer queue, so a
-/// caller that is dropped while waiting for admission cannot cancel a call
-/// that was never made. It is cleared again once the reply arrives, so a
-/// completed call leaves nothing behind.
-#[derive(Debug)]
-struct Cancel {
-    control: mpsc::UnboundedSender<Control>,
+enum Control {
+    Close(Arc<str>),
+    Cancel(u64),
+}
+
+/// Cancels an in-flight pending entry if the caller future is dropped early.
+struct CancelGuard<'client> {
+    control: &'client mpsc::UnboundedSender<Control>,
     id: Option<u64>,
 }
 
-impl Drop for Cancel {
+impl Drop for CancelGuard<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
             let _sent = self.control.send(Control::Cancel(id));
@@ -136,448 +78,231 @@ impl Drop for Cancel {
     }
 }
 
-/// Out-of-band instructions for the connection actor.
-#[derive(Debug)]
-enum Control {
-    /// Stop serving and publish this close reason.
-    Close(Arc<str>),
-    /// Drop the pending call with this id; a call that has not reached the
-    /// actor yet is skipped when it is dequeued.
-    Cancel(u64),
-}
-
-/// Why the handshake did not complete.
-enum Failed {
-    Io(std::io::Error),
-    Eof,
-    Timeout,
-    Encode(postcard::Error),
-    /// The reply is not a handshake reply, with why.
-    Malformed(String),
-    Error(Error),
-}
-
-/// A byte stream opened to an endpoint, before or during the handshake.
-struct Opened {
-    /// Buffered frames; bytes after the handshake stay buffered here.
-    frames: Frames<Box<dyn Io>>,
-}
-
-impl Opened {
-    /// Opens `endpoint` and completes the handshake within one deadline.
-    ///
-    /// The returned [`Opened`] is the same buffered stream the handshake used,
-    /// so a server that sent the reply and the first notification together does
-    /// not lose the notification.
-    async fn connect(endpoint: &Endpoint, request: &HelloRequest) -> Result<(Self, Hello)> {
-        let name = endpoint.to_string();
-        let socket = match endpoint {
-            Endpoint::Local => viz_config::default_socket().map_err(|source| Error::Connect {
-                endpoint: name.clone(),
-                source: Box::new(source),
-            })?,
-            Endpoint::Unix(path) => path.clone(),
-            Endpoint::Tailnet(addr) => {
-                return Self::over(Box::new(crate::tailnet::dial(addr).await?), request).await;
-            }
-        };
-        let io = Box::new(
-            UnixStream::connect(socket)
-                .await
-                .map_err(|source| Error::Connect {
-                    endpoint: name,
-                    source: Box::new(source),
-                })?,
-        );
-        Self::over(io, request).await
-    }
-
-    /// Completes the handshake over `io`, a stream already open, such as a
-    /// session on a peer link.
-    async fn over(io: Box<dyn Io>, request: &HelloRequest) -> Result<(Self, Hello)> {
-        Self {
-            frames: Frames::new(io),
-        }
-        .handshake(request)
-        .await
-    }
-
-    async fn handshake(mut self, request: &HelloRequest) -> Result<(Self, Hello)> {
-        let result = timeout(HELLO_TIMEOUT, self.exchange_hello(request)).await;
-        match result {
-            Ok(Ok(hello)) => Ok((self, hello)),
-            Ok(Err(failed)) => Err(Self::failure(failed)),
-            Err(_) => Err(Self::failure(Failed::Timeout)),
-        }
-    }
-
-    /// Sends hello as request id 0 and validates the reply before returning it.
-    ///
-    /// The environment check compares the reply with the environment named in
-    /// the request, so a proxy cannot silently serve another peer's state.
-    async fn exchange_hello(
-        &mut self,
-        request: &HelloRequest,
-    ) -> std::result::Result<Hello, Failed> {
-        let frame = RequestFrame::new(0, HELLO, request)
-            .and_then(|frame| encode(&frame))
-            .map_err(Failed::Encode)?;
-        self.frames.write(&frame).await.map_err(Failed::Io)?;
-        let frame = match self.frames.next().await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return Err(Failed::Eof),
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(Failed::Malformed(error.to_string()));
-            }
-            Err(error) => return Err(Failed::Io(error)),
-        };
-        let ResponseFrame { id, result } = match decode::<ServerFrame>(&frame) {
-            Ok(ServerFrame::Response(response)) => response,
-            Ok(ServerFrame::Notification(_)) => {
-                return Err(Failed::Malformed(
-                    "a notification arrived before the handshake reply".to_owned(),
-                ));
-            }
-            Err(error) => return Err(Failed::Malformed(error.to_string())),
-        };
-        if id != 0 {
-            return Err(Failed::Error(Error::Closed(
-                "the server answered another handshake id".into(),
-            )));
-        }
-        let reply = result.map_err(|error| Failed::Error(Error::from_rpc(HELLO, error)))?;
-        // `protocol` leads the reply in every version, so another version
-        // reads as a mismatch even when the rest of its reply differs.
-        let protocol = viz_protocol::leading_protocol(&reply.0)
-            .map_err(|error| Failed::Malformed(error.to_string()))?;
-        if protocol != PROTOCOL_VERSION {
-            return Err(Failed::Error(Error::Protocol { server: protocol }));
-        }
-        let hello: Hello =
-            decode(&reply.0).map_err(|error| Failed::Malformed(error.to_string()))?;
-        if let Some(expected) = request.environment.as_deref()
-            && expected != hello.environment
-        {
-            return Err(Failed::Error(Error::Environment {
-                expected: expected.to_owned(),
-                actual: hello.environment,
-            }));
-        }
-        Ok(hello)
-    }
-
-    fn failure(failed: Failed) -> Error {
-        match failed {
-            Failed::Error(error) => error,
-            Failed::Io(error) => Error::Closed(format!("reading the handshake: {error}").into()),
-            Failed::Timeout => Error::Closed("handshake timed out".into()),
-            Failed::Eof => Error::Closed("connection closed during handshake".into()),
-            Failed::Encode(source) => Error::Encode {
-                method: HELLO,
-                source,
-            },
-            Failed::Malformed(detail) => {
-                Error::Closed(format!("invalid handshake: {detail}").into())
-            }
-        }
-    }
-}
-
-/// Dials `endpoint`, sends `hello`, validates the reply, and returns the
-/// buffered stream so bytes read past the handshake are not lost: a peer's
-/// proxied session, or a thread's MCP channel.
-///
-/// # Errors
-///
-/// Returns a typed transport, protocol, environment, or tailnet handshake
-/// error.
-pub async fn dial(
-    endpoint: &Endpoint,
-    hello: &HelloRequest,
-) -> Result<(BufReader<Box<dyn Io>>, Hello)> {
-    let (opened, hello) = Opened::connect(endpoint, hello).await?;
-    Ok((opened.frames.into_inner(), hello))
-}
-
-/// As [`dial`], over `io`, a stream already open, such as a session on a
-/// peer link.
-///
-/// # Errors
-///
-/// Returns a typed protocol, environment or I/O error.
-pub async fn handshake(
-    io: Box<dyn Io>,
-    hello: &HelloRequest,
-) -> Result<(BufReader<Box<dyn Io>>, Hello)> {
-    let (opened, hello) = Opened::over(io, hello).await?;
-    Ok((opened.frames.into_inner(), hello))
-}
-
 impl Client {
-    /// Connects and reports the serving environment.
+    /// Connects to a configured [`Endpoint`] (local socket, Unix path, or
+    /// tailnet peer).
     ///
     /// # Errors
     ///
-    /// Returns a transport, handshake, or protocol error.
-    pub async fn connect(endpoint: &Endpoint, environment: Option<&str>) -> Result<Connection> {
-        let hello = HelloRequest {
-            protocol: PROTOCOL_VERSION,
-            environment: environment.map(str::to_owned),
-            caller: Caller::Operator,
-        };
-        Self::connect_once(endpoint, &hello).await
+    /// Returns [`Error::Connect`] or [`Error::Refused`] if the connection
+    /// cannot be established.
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        match endpoint {
+            Endpoint::Local => {
+                let path = viz_config::default_socket().map_err(|source| Error::Connect {
+                    endpoint: endpoint.to_string(),
+                    source: Box::new(source),
+                })?;
+                Self::connect_unix(path.as_path()).await
+            }
+            Endpoint::Unix(path) => Self::connect_unix(path.as_path()).await,
+            Endpoint::Tailnet(addr) => Self::connect_tailnet(addr).await,
+        }
     }
 
-    /// Opens the peer scope, naming the environment the endpoint must serve.
+    /// Connects directly to a Unix domain socket at `path`.
     ///
     /// # Errors
     ///
-    /// As [`Self::connect`].
-    pub async fn connect_peer(
-        endpoint: &Endpoint,
-        destination: &str,
-        peer: PeerIdentity<'_>,
-    ) -> Result<Self> {
-        let hello = peer.hello(Some(destination));
-        Self::connect_once(endpoint, &hello)
+    /// Returns [`Error::Connect`] if the socket cannot be opened.
+    pub async fn connect_unix(path: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(path)
             .await
-            .map(|connection| connection.client)
+            .map_err(|source| Error::Connect {
+                endpoint: format!("unix:{}", path.display()),
+                source: Box::new(source),
+            })?;
+        Ok(Self::from_stream(stream))
     }
 
-    /// Opens the peer scope over `io`, a session on the link to
-    /// `destination`.
+    /// Connects to a tailnet peer and completes mutual `whois` admission.
     ///
     /// # Errors
     ///
-    /// As [`Self::connect`].
-    pub async fn connect_peer_over(
-        io: Box<dyn Io>,
-        destination: &str,
-        peer: PeerIdentity<'_>,
-    ) -> Result<Self> {
-        let (opened, hello) = Opened::over(io, &peer.hello(Some(destination))).await?;
-        Self::start(opened, hello)
-            .await
-            .map(|connection| connection.client)
+    /// Returns [`Error::Connect`], [`Error::Refused`], or [`Error::Closed`] if
+    /// dialing or admission fails.
+    pub async fn connect_tailnet(addr: &TailnetAddr) -> Result<Self> {
+        let stream = tailnet::dial(addr).await?;
+        Ok(Self::from_stream(stream))
     }
 
-    /// Opens one connection and starts its reader and writer tasks.
-    async fn connect_once(endpoint: &Endpoint, hello: &HelloRequest) -> Result<Connection> {
-        let (opened, hello) = Opened::connect(endpoint, hello).await?;
-        tracing::debug!(%endpoint, environment = %hello.environment, "connected to viz server");
-        Self::start(opened, hello).await
-    }
-
-    /// Starts a handshaken connection's reader and writer tasks.
-    async fn start(opened: Opened, hello: Hello) -> Result<Connection> {
-        // The first lookup reads the machine id; later calls use the cache.
-        let local = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
-            .await
-            .ok()
-            .flatten();
-        let same_host = local.as_deref() == Some(hello.host.as_str());
-
-        let (calls, call_rx) = mpsc::channel(WRITE_QUEUE);
+    /// Wraps an already-connected async byte stream in a client.
+    #[must_use]
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (read, mut write) = tokio::io::split(stream);
+        let (calls, calls_rx) = mpsc::channel(CALL_QUEUE_CAPACITY);
         let (control, control_rx) = mpsc::unbounded_channel();
-        let (status, _) = watch::channel(None);
-        let (notes, notifications) = mpsc::channel(NOTIFICATION_CAPACITY);
-        let client = Self {
-            calls,
-            control: control.clone(),
-            status,
-            next_id: Arc::new(AtomicU64::new(1)),
-        };
-        // Split the buffered reader so already-read frames stay on the read
-        // half while the writer drains its own queue independently.
-        let (read, mut write) = tokio::io::split(opened.frames.into_inner());
-        let (outgoing, mut frames) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
-        // There is deliberately no write timeout: a blocked peer write must
-        // not close a healthy connection, while the reader stays free to
-        // notice EOF.
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (closed_tx, closed) = watch::channel(None);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<WireMessage>(CALL_QUEUE_CAPACITY);
+        let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
+
+        let writer_control = control.clone();
         let writer = tokio::spawn(async move {
-            while let Some(frame) = frames.recv().await {
-                if let Err(error) = write_frame(&mut write, &frame).await {
-                    let _sent = control.send(Control::Close(
-                        format!("writing to the server: {error}").into(),
-                    ));
+            while let Some(message) = writer_rx.recv().await {
+                if let Err(error) = write_message(&mut write, &message).await {
+                    let _sent = writer_control
+                        .send(Control::Close(format!("writing to server: {error}").into()));
                     return;
                 }
             }
         });
-        let actor = Actor {
-            reader: Frames::new(read),
-            calls: call_rx,
+
+        // A dedicated reader task keeps partial frames alive across RPC
+        // calls; `select!` below must only await cancellation-safe channels.
+        let reader = tokio::spawn(async move {
+            let mut reader = BufReader::new(read);
+            loop {
+                let incoming = match read_message::<_, WireMessage>(&mut reader).await {
+                    Ok(Some(message)) => Incoming::Message(Box::new(message)),
+                    Ok(None) => Incoming::Closed("server closed the connection".into()),
+                    Err(error) => Incoming::Closed(format!("reading from server: {error}").into()),
+                };
+                let closed = matches!(incoming, Incoming::Closed(_));
+                if incoming_tx.send(incoming).await.is_err() || closed {
+                    return;
+                }
+            }
+        });
+
+        let actor = ClientActor {
+            incoming: incoming_rx,
+            calls: calls_rx,
             control: control_rx,
-            writer: outgoing,
+            writer: writer_tx,
             permit: None,
-            status: client.status.clone(),
-            notifications: notes,
+            events: events.clone(),
+            closed: closed_tx,
             pending: HashMap::new(),
         };
-        tokio::spawn(actor.run(writer));
-        Ok(Connection {
-            client,
-            notifications: Notifications {
-                receiver: notifications,
-            },
-            hello,
-            same_host,
-        })
+        tokio::spawn(actor.run(reader, writer));
+
+        Self {
+            inner: Arc::new(ClientInner {
+                calls,
+                control,
+                events,
+                closed,
+                next_id: AtomicU64::new(1),
+            }),
+        }
     }
 
-    /// Whether this connection has disconnected.
+    /// Sends an RPC request and awaits its correlated response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] if the server replies with an RPC error, or
+    /// [`Error::Closed`] if the connection terminates before a reply arrives.
+    pub async fn call(&self, request: Request) -> Result<Response> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut cancel = CancelGuard {
+            control: &self.inner.control,
+            id: None,
+        };
+        self.inner
+            .calls
+            .send(OutgoingCall {
+                id,
+                request,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_closed| self.close_error())?;
+        cancel.id = Some(id);
+        let response = reply_rx.await;
+        cancel.id = None;
+        response.map_err(|_closed| self.close_error())?
+    }
+
+    /// Subscribes to asynchronous [`Event`] messages pushed by the server.
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    /// Returns whether the underlying connection has closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.status.borrow().is_some()
+        self.inner.closed.borrow().is_some()
     }
 
-    /// The reason published when this connection closed.
+    /// Returns the close reason once the connection has terminated.
     #[must_use]
     pub fn close_reason(&self) -> Option<Arc<str>> {
-        self.status.borrow().clone()
+        self.inner.closed.borrow().clone()
     }
 
-    /// Completes once this connection closes.
+    /// Waits until the underlying connection closes.
     pub async fn closed(&self) {
-        let mut status = self.status.subscribe();
-        let _waited = status.wait_for(Option::is_some).await;
+        let mut watch = self.inner.closed.clone();
+        let _changed = watch.wait_for(Option::is_some).await;
     }
 
-    /// Closes the connection and fails pending calls.
+    /// Explicitly closes the connection and fails all in-flight calls.
     pub fn close(&self) {
         let _sent = self
+            .inner
             .control
-            .send(Control::Close("the client closed the connection".into()));
-    }
-
-    /// Calls the method `params` belong to and decodes its result.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport, encoding, decoding, or server error.
-    pub async fn request<M: Method>(&self, params: &M) -> Result<M::Response> {
-        self.request_wire(params).await.map(M::response_value)
-    }
-
-    /// Calls a mutation and returns its value and revision.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::request`].
-    pub async fn request_revisioned<M, T>(&self, params: &M) -> Result<viz_protocol::Revisioned<T>>
-    where
-        M: Method<WireResponse = viz_protocol::Revisioned<T>>,
-    {
-        self.request_wire(params).await
-    }
-
-    async fn request_wire<M: Method>(&self, params: &M) -> Result<M::WireResponse> {
-        let method = M::NAME;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = RequestFrame::new(id, method, params)
-            .and_then(|frame| encode(&frame))
-            .map_err(|source| Error::Encode { method, source })?;
-        let result = self.call(method, frame, id).await?;
-        decode(&result).map_err(|source| Error::Decode { method, source })
+            .send(Control::Close("closed by client".into()));
     }
 
     fn close_error(&self) -> Error {
         Error::Closed(
-            self.status
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| "the connection task exited".into()),
+            self.close_reason()
+                .unwrap_or_else(|| "connection task exited".into()),
         )
     }
-
-    async fn call(&self, method: &'static str, frame: Vec<u8>, id: u64) -> Result<Vec<u8>> {
-        let (reply, result) = oneshot::channel();
-        let mut cancel = Cancel {
-            control: self.control.clone(),
-            id: None,
-        };
-        self.calls
-            .send(Call {
-                id,
-                method,
-                frame,
-                reply,
-            })
-            .await
-            .map_err(|_error| self.close_error())?;
-        cancel.id = Some(id);
-        let result = result.await;
-        cancel.id = None;
-        result.map_err(|_error| self.close_error())?
-    }
 }
 
-type Reader = Frames<ReadHalf<BufReader<Box<dyn Io>>>>;
+enum Incoming {
+    Message(Box<WireMessage>),
+    Closed(Arc<str>),
+}
 
-/// Owns the read side, pending calls, and notification queue for a connection.
-struct Actor {
-    reader: Reader,
-    /// Calls admitted by cloned clients.
-    calls: mpsc::Receiver<Call>,
-    /// Close and cancellation instructions.
+struct ClientActor {
+    incoming: mpsc::Receiver<Incoming>,
+    calls: mpsc::Receiver<OutgoingCall>,
     control: mpsc::UnboundedReceiver<Control>,
-    /// Sends encoded frames to the independent writer task.
-    writer: mpsc::Sender<Vec<u8>>,
-    /// Capacity reserved for the next call, held while no call is ready.
-    permit: Option<mpsc::OwnedPermit<Vec<u8>>>,
-    /// Publishes the close reason to all clones.
-    status: watch::Sender<Option<Arc<str>>>,
-    /// Bounded notification queue; overflow closes the connection.
-    notifications: mpsc::Sender<Notification>,
-    /// Calls written and awaiting a reply, keyed by id.
-    pending: HashMap<u64, Pending>,
+    writer: mpsc::Sender<WireMessage>,
+    permit: Option<mpsc::OwnedPermit<WireMessage>>,
+    events: broadcast::Sender<Event>,
+    closed: watch::Sender<Option<Arc<str>>>,
+    pending: HashMap<u64, oneshot::Sender<Result<Response>>>,
 }
 
-/// A call already written, kept until its reply can be decoded.
-struct Pending {
-    method: &'static str,
-    reply: oneshot::Sender<Result<Vec<u8>>>,
-}
-
-impl Actor {
-    /// Serves until the connection closes, then fails pending callers, closes
-    /// the notification queue, and stops the writer task.
-    async fn run(mut self, writer: tokio::task::JoinHandle<()>) {
+impl ClientActor {
+    async fn run(mut self, reader: JoinHandle<()>, writer: JoinHandle<()>) {
         let reason = self.serve().await;
-        self.status.send_replace(Some(Arc::clone(&reason)));
-        for (_, pending) in self.pending.drain() {
-            let _sent = pending.reply.send(Err(Error::Closed(Arc::clone(&reason))));
+        tracing::debug!(reason = %reason, "rpc client disconnected");
+        self.closed.send_replace(Some(Arc::clone(&reason)));
+        for (_, reply) in self.pending.drain() {
+            let _sent = reply.send(Err(Error::Closed(Arc::clone(&reason))));
         }
-        drop((self.calls, self.control, self.notifications));
+        reader.abort();
         writer.abort();
     }
 
-    /// Runs the read loop while admitting calls only when the writer has room.
-    ///
-    /// Reserving capacity before dequeuing another call means a burst of
-    /// ordinary calls waits in the admission queue instead of overflowing the
-    /// writer and closing a healthy connection. Reserving does not stop this
-    /// loop from polling replies and control, so a stalled write is observed
-    /// rather than parked.
     async fn serve(&mut self) -> Arc<str> {
         loop {
             tokio::select! {
                 control = self.control.recv() => match control {
                     Some(Control::Close(reason)) => return reason,
                     Some(Control::Cancel(id)) => {
-                        // A call already written keeps its pending entry until
-                        // its reply; cancelling it now only suppresses that
-                        // reply. A call still queued is skipped when dequeued.
-                        drop(self.pending.remove(&id));
+                        let _removed = self.pending.remove(&id);
                     }
                     None => return "the client was dropped".into(),
                 },
                 permit = self.writer.clone().reserve_owned(), if self.permit.is_none() => {
                     match permit {
                         Ok(permit) => self.permit = Some(permit),
-                        Err(_) => return "the connection writer stopped".into(),
+                        Err(_) => return "connection writer stopped".into(),
                     }
-                },
+                }
                 call = self.calls.recv(), if self.permit.is_some() => {
                     let Some(call) = call else {
                         return "the client was dropped".into();
@@ -585,57 +310,41 @@ impl Actor {
                     if call.reply.is_closed() {
                         continue;
                     }
-                    self.pending.insert(call.id, Pending { method: call.method, reply: call.reply });
-                    let permit = self.permit.take().expect("a writer permit is reserved");
-                    permit.send(call.frame);
-                },
-                frame = self.reader.next() => match frame {
-                    Ok(Some(frame)) => {
-                        if let Some(reason) = self.receive(&frame) {
+                    self.pending.insert(call.id, call.reply);
+                    let Some(permit) = self.permit.take() else {
+                        return "missing writer permit".into();
+                    };
+                    permit.send(WireMessage::Request {
+                        id: call.id,
+                        request: call.request,
+                    });
+                }
+                incoming = self.incoming.recv() => match incoming {
+                    Some(Incoming::Message(message)) => {
+                        if let Some(reason) = self.dispatch(*message) {
                             return reason;
                         }
                     }
-                    Ok(None) => return "the server closed the connection".into(),
-                    Err(error) => return format!("reading from the server: {error}").into(),
+                    Some(Incoming::Closed(reason)) => return reason,
+                    None => return "connection reader stopped".into(),
                 }
             }
         }
     }
 
-    /// Routes one frame from the server: a response to its caller by id, a
-    /// notification to the queue.
-    ///
-    /// A response's result is decoded by its caller, so a malformed result
-    /// fails that call without hanging it. A frame that cannot be read at all
-    /// closes the connection, so every pending caller fails. Unknown ids are
-    /// ignored: they belong to calls cancelled after they were written.
-    fn receive(&mut self, frame: &[u8]) -> Option<Arc<str>> {
-        let frame = match decode::<ServerFrame>(frame) {
-            Ok(frame) => frame,
-            Err(error) => {
-                return Some(format!("the server sent an unreadable frame: {error}").into());
-            }
-        };
-        match frame {
-            ServerFrame::Response(ResponseFrame { id, result }) => {
-                let pending = self.pending.remove(&id)?;
-                let reply = result
-                    .map(|bytes| bytes.0)
-                    .map_err(|error| Error::from_rpc(pending.method, error));
-                let _sent = pending.reply.send(reply);
+    fn dispatch(&mut self, message: WireMessage) -> Option<Arc<str>> {
+        match message {
+            WireMessage::Response { id, result } => {
+                if let Some(reply) = self.pending.remove(&id) {
+                    let _sent = reply.send(result.map_err(Error::Rpc));
+                }
                 None
             }
-            ServerFrame::Notification(note) => self.notification(note),
-        }
-    }
-
-    /// Delivers one notification, or returns a close reason on overflow.
-    fn notification(&self, note: Notification) -> Option<Arc<str>> {
-        match self.notifications.try_send(note) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                Some("the notification queue overflowed".into())
+            WireMessage::Event { event } => {
+                let _receivers = self.events.send(event);
+                None
             }
+            WireMessage::Request { .. } => Some("server sent an unexpected request frame".into()),
         }
     }
 }
