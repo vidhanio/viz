@@ -349,11 +349,11 @@ impl Collection<'_> {
     async fn prune_receipts(&self) -> Result<(), Error> {
         let cutoff = super::now() - receipts::RETENTION_MS;
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 sqlx::query!("DELETE FROM receipts WHERE created_at < ?1", cutoff)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
-                Ok(())
+                tx.commit(())
             })
             .await
     }
@@ -395,14 +395,14 @@ impl Collection<'_> {
         }
         let unlink = self
             .db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let mut unlink = Vec::with_capacity(checks.len());
                 for (candidate, path) in checks {
-                    if candidate.collect(tx, cutoff).await? {
+                    if candidate.collect(&mut tx, cutoff).await? {
                         unlink.push(path);
                     }
                 }
-                Ok(unlink)
+                tx.commit(unlink)
             })
             .await?;
         tokio::task::spawn_blocking(move || {
@@ -574,11 +574,11 @@ mod tests {
         /// Ages every blob row past the collection window.
         async fn age_blobs(&self) {
             self.db
-                .write(async |tx| {
+                .write(move |mut tx| async move {
                     sqlx::query("UPDATE blobs SET created_at = 1")
-                        .execute(&mut **tx)
+                        .execute(&mut *tx)
                         .await?;
-                    Ok(())
+                    tx.commit(())
                 })
                 .await
                 .expect("age the blob rows");
@@ -618,7 +618,7 @@ mod tests {
             .put(bytes.clone(), "text/plain")
             .await
             .expect("upload the blob");
-        let id = stored.id.clone();
+        let id = stored.id;
         let path = blob_path(fixture.blobs.root(), &id);
         fixture.age_blobs().await;
         age(&path);
@@ -654,8 +654,7 @@ mod tests {
             .await
             .expect("own the digest as the collector does");
         let upload = tokio::spawn({
-            let blobs = fixture.blobs.clone();
-            let bytes = bytes.clone();
+            let (blobs, bytes) = (fixture.blobs.clone(), bytes.clone());
             async move { blobs.put(bytes, "text/plain").await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -663,16 +662,16 @@ mod tests {
         let candidate = BlobCandidate::Row(id.clone());
         let collected = fixture
             .db
-            .write(async move |tx| candidate.collect(tx, cutoff).await)
+            .write(move |mut tx| async move {
+                let value = candidate.collect(&mut tx, cutoff).await?;
+                tx.commit(value)
+            })
             .await
             .expect("recheck the candidate");
         assert!(collected);
         sweep(&path, "unreferenced blob");
         drop(owned);
-        upload
-            .await
-            .expect("the upload joins")
-            .expect("the upload publishes after the collection");
+        upload.await.expect("join").expect("upload publishes");
         assert!(path.exists(), "the upload after collection lost its bytes");
         assert!(fixture.row_exists(&id).await);
         assert_eq!(fs::read(&path).expect("read the blob"), bytes);
@@ -702,15 +701,15 @@ mod tests {
         let project = adopted.to_str().expect("a UTF-8 path").to_owned();
         fixture
             .db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 sqlx::query(
                     "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, 'p', 0)",
                 )
                 .bind(vec![7_u8; 16])
                 .bind(project)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.commit(())
             })
             .await
             .expect("register the project");

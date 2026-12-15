@@ -417,17 +417,17 @@ impl Workspace {
         let id = id.to_string();
         let channel = channel.to_string();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let seen = sqlx::query_scalar!(
                     "SELECT 1 AS \"seen: i64\" FROM discord_messages
                      WHERE bot = ?1 AND message = ?2",
                     bot,
                     id
                 )
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await?;
                 if seen.is_some() {
-                    return Ok(());
+                    return tx.commit(());
                 }
                 sqlx::query!(
                     "INSERT INTO discord_messages (bot, message, channel) VALUES (?1, ?2, ?3)",
@@ -435,9 +435,9 @@ impl Workspace {
                     id,
                     channel
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                let run = runs::enqueue_message(tx, home, &prompt).await?;
+                let run = runs::enqueue_message(&mut tx, home, &prompt).await?;
                 let run_key = run.stored();
                 sqlx::query!(
                     "INSERT INTO discord_destinations (run, bot, message) VALUES (?1, ?2, ?3)",
@@ -445,9 +445,9 @@ impl Workspace {
                     bot,
                     id
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.commit(())
             })
             .await
     }

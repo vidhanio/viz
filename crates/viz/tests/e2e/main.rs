@@ -4,6 +4,7 @@ mod delegation;
 mod git;
 mod handshake;
 mod interactions;
+mod publication;
 mod storage;
 mod support;
 mod threads;

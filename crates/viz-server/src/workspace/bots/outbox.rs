@@ -18,7 +18,7 @@ use viz_platform::{ChannelId, Command, MessageId, SendError};
 use viz_protocol::{BotHandle, RunId, UnsentPart, UnsentState};
 
 use super::{
-    super::{Change, StoredId as _, Work, Workspace},
+    super::{Change, StoredId as _, Work, Workspace, db::Tx},
     reactions::Applied,
 };
 use crate::error::Error;
@@ -61,7 +61,7 @@ impl<'a> Answer<'a> {
 /// Queues `answer` for the received message `run` answers, if it answers
 /// one. A message answered before keeps its first answer.
 pub(in crate::workspace) async fn queue_answer(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     run: RunId,
     answer: Answer<'_>,
 ) -> Result<(), Error> {
@@ -74,7 +74,7 @@ pub(in crate::workspace) async fn queue_answer(
          WHERE d.run = ?1",
         run_key
     )
-    .fetch_optional(&mut *db)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(destination) = destination else {
         return Ok(());
@@ -83,7 +83,7 @@ pub(in crate::workspace) async fn queue_answer(
         let id = Uuid::now_v7();
         let id_key = id.as_bytes().as_slice();
         let part = i64::try_from(part).map_err(Error::corrupt)?;
-        sqlx::query!(
+        let queued = sqlx::query!(
             "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, entry)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (bot, answers, part) WHERE kind = 'answer' DO NOTHING",
@@ -95,8 +95,12 @@ pub(in crate::workspace) async fn queue_answer(
             text,
             destination.end_entry
         )
-        .execute(&mut *db)
-        .await?;
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if queued != 0 {
+            tx.dirty.work(Work::Outbox);
+        }
     }
     Ok(())
 }
@@ -294,11 +298,13 @@ impl Workspace {
         }))
     }
 
-    /// Records that part `id` is being sent, first at `attempted`.
+    /// Records that part `id` is being sent, first at `attempted`. Only the
+    /// delivery loop sending it reads its state, so neither this nor its
+    /// settlement wakes anyone.
     async fn attempt_part(&self, id: Uuid, attempted: Timestamp) -> Result<(), Error> {
         let attempted = attempted.as_millisecond();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let id_key = id.as_bytes().as_slice();
                 sqlx::query!(
                     "UPDATE discord_outbox SET state = 'sending', attempted = ?2
@@ -306,9 +312,9 @@ impl Workspace {
                     id_key,
                     attempted
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.commit(())
             })
             .await
     }
@@ -320,7 +326,7 @@ impl Workspace {
             Settled::Uncertain => ("uncertain", None, None),
         };
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let id_key = id.as_bytes().as_slice();
                 sqlx::query!(
                     "UPDATE discord_outbox SET state = ?2, sent = ?3, error = ?4
@@ -330,9 +336,9 @@ impl Workspace {
                     sent,
                     error
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.commit(())
             })
             .await
     }

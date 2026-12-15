@@ -549,7 +549,7 @@ impl Workspace {
     async fn begin_dream(&self, bot: BotHandle, trigger: Trigger) -> Result<Option<Dream>, Error> {
         let id = DreamId::new();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let key = id.stored();
                 let handle = bot.as_str();
                 let trigger_name = trigger.name();
@@ -563,10 +563,13 @@ impl Workspace {
                     trigger_name,
                     trigger_key
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected();
-                Ok((started == 1).then_some(Dream {
+                if started == 1 {
+                    tx.dirty.work(Work::Dreams);
+                }
+                tx.commit((started == 1).then_some(Dream {
                     id,
                     bot,
                     state: DreamState::Preparing,
@@ -727,12 +730,12 @@ impl Workspace {
         let path = self.bots.dreams().join(bot.as_str()).join(id.to_string());
         let thread = ThreadId::new();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let key = id.stored();
-                let since = last_integrated(tx, &bot).await?;
-                let home = home_of(tx, &bot).await?;
+                let since = last_integrated(&mut tx, &bot).await?;
+                let home = home_of(&mut tx, &bot).await?;
                 let (told, through) = match home {
-                    Some(home) => retell(tx, home, since).await?,
+                    Some(home) => retell(&mut tx, home, since).await?,
                     None => (None, None),
                 };
                 let checkout = threads::Checkout {
@@ -740,11 +743,11 @@ impl Workspace {
                     worktree: None,
                 };
                 let title = format!("Dream · {}", runner.name);
-                threads::create_thread_record(tx, &runner.thread(thread, &checkout, &title))
+                threads::create_thread_record(&mut tx, &runner.thread(thread, &checkout, &title))
                     .await?;
-                runs::ControlRun::open(tx, thread).await?;
+                runs::ControlRun::open(&mut tx, thread).await?;
                 let prompt = Prompt::new(dream_prompt(&bot, told.as_deref()));
-                runs::enqueue_user_input(tx, thread, &prompt, None).await?;
+                runs::enqueue_user_input(&mut tx, thread, &prompt, None).await?;
                 let through = through.map(StoredId::stored);
                 let thread_key = thread.stored();
                 sqlx::query!(
@@ -755,9 +758,10 @@ impl Workspace {
                     through,
                     thread_key
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(thread)
+                tx.dirty.work(Work::Dreams);
+                tx.commit(thread)
             })
             .await
     }
@@ -805,7 +809,7 @@ impl Workspace {
         let state = integration.state();
         let result = integration.result().to_owned();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let key = id.stored();
                 sqlx::query!(
                     "UPDATE dreams SET state = ?2, result = ?3 WHERE id = ?1 AND state = 'dreaming'",
@@ -813,9 +817,10 @@ impl Workspace {
                     state,
                     result
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.dirty.work(Work::Dreams);
+                tx.commit(())
             })
             .await?;
         match integration {
@@ -828,15 +833,16 @@ impl Workspace {
     async fn discard_dream(&self, dream: &Dream) -> Result<(), Error> {
         let id = dream.id;
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let key = id.stored();
                 sqlx::query!(
                     "UPDATE dreams SET state = 'discarded' WHERE id = ?1 AND state = 'dreaming'",
                     key
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.dirty.work(Work::Dreams);
+                tx.commit(())
             })
             .await?;
         self.release_dream(dream).await

@@ -70,7 +70,7 @@ pub(super) struct ReportedSnapshot {
 impl ReportedSnapshot {
     /// Applies this report's live presence to `thread`, returning the durable
     /// snapshot.
-    fn commit_presence(self, tx: &mut Tx<'_>, thread: ThreadId) -> SessionSnapshot {
+    fn commit_presence(self, tx: &mut Tx, thread: ThreadId) -> SessionSnapshot {
         let Self {
             mut snapshot,
             presence,
@@ -416,7 +416,10 @@ impl Workspace {
     /// runs in, returning its id.
     async fn next_segment(&self, thread: ThreadId) -> Result<SegmentId, Error> {
         self.db
-            .write(async move |tx| OpenSegment::end(tx, thread).await)
+            .write(move |mut tx| async move {
+                let value = OpenSegment::end(&mut tx, thread).await?;
+                tx.commit(value)
+            })
             .await
     }
 
@@ -428,7 +431,10 @@ impl Workspace {
         restorable: Option<String>,
     ) -> Result<(), Error> {
         self.db
-            .write(async move |tx| OpenSegment::rebind(tx, segment, restorable.as_deref()).await)
+            .write(move |mut tx| async move {
+                OpenSegment::rebind(&mut tx, segment, restorable.as_deref()).await?;
+                tx.commit(())
+            })
             .await
     }
 
@@ -444,14 +450,14 @@ impl Workspace {
     ) -> Result<bool, Error> {
         self.close_session(thread, slot).await;
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let SwitchRun {
                     run,
                     harness,
                     changes,
                 } = switch;
-                if !run.complete(tx).await? {
-                    return Ok(false);
+                if !run.complete(&mut tx).await? {
+                    return tx.commit(false);
                 }
                 let thread_key = thread.stored();
                 sqlx::query!(
@@ -461,9 +467,10 @@ impl Workspace {
                     thread_key,
                     harness,
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                OpenSegment::end(tx, thread).await?;
+                tx.dirty.thread(thread);
+                OpenSegment::end(&mut tx, thread).await?;
                 let session = SavedSession {
                     desired: DesiredSession::new(
                         changes
@@ -474,9 +481,9 @@ impl Workspace {
                     ),
                     ..SavedSession::default()
                 };
-                session.save(tx, thread).await?;
-                session.relabel(tx, thread).await?;
-                Ok(true)
+                session.save(&mut tx, thread).await?;
+                session.relabel(&mut tx, thread).await?;
+                tx.commit(true)
             })
             .await
     }
@@ -543,9 +550,9 @@ impl Workspace {
         let desired = desired.clone();
         let ws = Arc::clone(self);
         self.db
-            .write(async move |tx| {
-                persist_snapshot(tx, thread, report, Some(&desired), &ws.catalog).await?;
-                Ok(())
+            .write(move |mut tx| async move {
+                persist_snapshot(&mut tx, thread, report, Some(&desired), &ws.catalog).await?;
+                tx.commit(())
             })
             .await
     }
@@ -558,13 +565,13 @@ impl Workspace {
         failure: SetupFailure,
     ) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
-                threads::record_setup_failure(tx, thread, &failure).await?;
-                let (current, _) = threads::lifecycle(tx, thread).await?;
+            .write(move |mut tx| async move {
+                threads::record_setup_failure(&mut tx, thread, &failure).await?;
+                let (current, _) = threads::lifecycle(&mut tx, thread).await?;
                 let watched = super::runs::Watched::of(tx.is_watched(thread));
                 let next = on_run_end(&current, watched);
-                threads::save_lifecycle(tx, thread, &next).await?;
-                Ok(())
+                threads::save_lifecycle(&mut tx, thread, &next).await?;
+                tx.commit(())
             })
             .await
     }
@@ -583,9 +590,9 @@ impl Workspace {
         };
         let ws = Arc::clone(self);
         self.db
-            .write(async move |tx| {
-                persist_snapshot(tx, thread, report, None, &ws.catalog).await?;
-                Ok(())
+            .write(move |mut tx| async move {
+                persist_snapshot(&mut tx, thread, report, None, &ws.catalog).await?;
+                tx.commit(())
             })
             .await
     }
@@ -607,9 +614,9 @@ impl Workspace {
         }
         if let Err(error) = self
             .db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 tx.clear_presence(thread);
-                Ok(())
+                tx.commit(())
             })
             .await
         {
@@ -737,7 +744,7 @@ impl ConfiguredSession {
     /// queued; a run already settled or deleted saves nothing.
     pub(super) async fn settle(
         self,
-        tx: &mut Tx<'_>,
+        tx: &mut Tx,
         run: ControlRun,
         error: Option<&str>,
         catalogs: &Catalogs,
@@ -859,38 +866,36 @@ impl SavedSession {
     /// `threads.thinking`, which summaries read. Every commit that changes
     /// the session's options or the thread's pending configure runs calls
     /// this, so a summary and the detailed state always agree.
-    pub(super) async fn relabel(
-        &self,
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<(), Error> {
-        let pending = Configuration::pending(db, thread).await?;
+    pub(super) async fn relabel(&self, tx: &mut Tx, thread: ThreadId) -> Result<(), Error> {
+        let pending = Configuration::pending(tx, thread).await?;
         let shown = self.shown_options(&pending);
         let Labels { model, thinking } = Labels::from_options(&shown);
         let thread_key = thread.stored();
-        sqlx::query!(
-            "UPDATE threads SET model = ?2, thinking = ?3 WHERE id = ?1",
+        let changed = sqlx::query!(
+            "UPDATE threads SET model = ?2, thinking = ?3
+             WHERE id = ?1 AND (model IS NOT ?2 OR thinking IS NOT ?3)",
             thread_key,
             model,
             thinking,
         )
-        .execute(db)
-        .await?;
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if changed != 0 {
+            tx.dirty.thread_summary(thread);
+        }
         Ok(())
     }
 
     /// Recomputes `thread`'s summary labels from its open segment and queued
     /// configure runs.
-    pub(super) async fn relabel_open(
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<(), Error> {
-        let observed = ObservedSession::load(db, thread).await?;
+    pub(super) async fn relabel_open(tx: &mut Tx, thread: ThreadId) -> Result<(), Error> {
+        let observed = ObservedSession::load(tx, thread).await?;
         Self {
             observed,
             ..Self::default()
         }
-        .relabel(db, thread)
+        .relabel(tx, thread)
         .await
     }
 
@@ -899,7 +904,7 @@ impl SavedSession {
     /// otherwise.
     pub(super) async fn save_snapshot(
         mut self,
-        tx: &mut Tx<'_>,
+        tx: &mut Tx,
         record: &StoredThread,
         report: ReportedSnapshot,
         catalogs: &Catalogs,
@@ -936,6 +941,11 @@ impl SavedSession {
         if reported_title.is_some() {
             self.observed.title = reported_title;
         }
+        if record.setup_failed() {
+            tx.dirty.thread(record.id);
+        } else if title != record.title {
+            tx.dirty.thread_summary(record.id);
+        }
         let record_key = record.id.stored();
         sqlx::query!(
             "UPDATE threads SET title = ?2, setup_failure_reason = NULL,
@@ -953,7 +963,7 @@ impl SavedSession {
 
 /// Saves what the harness last reported about the session.
 pub(super) async fn persist_snapshot(
-    tx: &mut Tx<'_>,
+    tx: &mut Tx,
     thread: ThreadId,
     report: ReportedSnapshot,
     desired: Option<&Desired>,
@@ -1012,7 +1022,6 @@ fn setup_failure(error: &Error) -> SetupFailure {
         | Error::PeerTransport { .. }
         | Error::Database(_)
         | Error::WriterStopped
-        | Error::WriterPanicked
         | Error::Corrupt(_)
         | Error::Json(_)
         | Error::Io(_)

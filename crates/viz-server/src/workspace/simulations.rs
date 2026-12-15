@@ -237,7 +237,7 @@ impl Sim {
         let harness = harness.to_owned();
         self.ws
             .db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let id = thread.stored();
                 let now = super::now();
                 sqlx::query!(
@@ -248,9 +248,11 @@ impl Sim {
                     cwd,
                     now,
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                session.save(tx, thread).await
+                tx.thread_created(thread, None, None);
+                session.save(&mut tx, thread).await?;
+                tx.commit(())
             })
             .await
             .expect("seed thread");
@@ -263,11 +265,11 @@ impl Sim {
         let status = status.to_owned();
         self.ws
             .db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let run_key = run.stored();
                 let thread_key = thread.stored();
                 if status == "running" {
-                    let segment = OpenSegment::current(tx, thread).await?;
+                    let segment = OpenSegment::current(&mut tx, thread).await?;
                     let segment_id = segment.stored();
                     let delivery = serde_json::json!({
                         "message": {
@@ -292,7 +294,7 @@ impl Sim {
                         segment_id,
                         delivery,
                     )
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
                 } else {
                     let prompt = StoredPrompt::of(&Prompt::new(text))?;
@@ -304,10 +306,11 @@ impl Sim {
                         status,
                         prompt.json(),
                     )
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
                 }
-                Ok(())
+                tx.dirty.run(thread);
+                tx.commit(())
             })
             .await
             .expect("seed run");
@@ -417,15 +420,15 @@ async fn merged_steering_delivery_before_and_after_claim() {
     // executes the merged run.
     sim.ws
         .db
-        .write(async move |tx| {
+        .write(move |mut tx| async move {
             let active_key = active.stored();
             sqlx::query!(
                 "UPDATE runs SET status = 'cancelled' WHERE id = ?1",
                 active_key
             )
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
-            Ok(())
+            tx.commit(())
         })
         .await
         .expect("finish active");
@@ -682,11 +685,11 @@ async fn gc_races_same_digest_put_and_scratch_project_adoption() {
     // Age blob row and file past GC window.
     sim.ws
         .db
-        .write(async |tx| {
+        .write(move |mut tx| async move {
             sqlx::query("UPDATE blobs SET created_at = 1")
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-            Ok(())
+            tx.commit(())
         })
         .await
         .expect("age row");
@@ -796,9 +799,9 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     let queued_cfg = pending_cfg.clone();
     sim.ws
         .db
-        .write(async move |tx| {
-            queued_cfg.enqueue(tx, thread_a, RunId::new()).await?;
-            Ok(())
+        .write(move |mut tx| async move {
+            queued_cfg.enqueue(&mut tx, thread_a, RunId::new()).await?;
+            tx.commit(())
         })
         .await
         .expect("queue the pending configuration");
@@ -877,9 +880,9 @@ async fn restart_applies_an_idle_harness_switch_without_input() {
     };
     sim.ws
         .db
-        .write(async move |tx| {
-            configuration.enqueue(tx, thread, RunId::new()).await?;
-            Ok(())
+        .write(move |mut tx| async move {
+            configuration.enqueue(&mut tx, thread, RunId::new()).await?;
+            tx.commit(())
         })
         .await
         .expect("commit switch without a supervisor");
@@ -1110,7 +1113,8 @@ async fn an_accepted_v2_prompt_continues_without_a_resend() {
         .await
         .expect("send")
         .run;
-    let mut changes = sim.ws.subscribe();
+    // Acceptance is bookkeeping no projection shows and no owner acts on,
+    // so it publishes nothing to wait for.
     let accepted = async {
         loop {
             let accepted = sim
@@ -1131,7 +1135,7 @@ async fn an_accepted_v2_prompt_continues_without_a_resend() {
             if accepted {
                 return;
             }
-            Change::next_touching(&mut changes, &[Work::Thread(thread)]).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     tokio::time::timeout(RUN_TIMEOUT, accepted)
@@ -1210,21 +1214,23 @@ async fn recovery_stops_after_three_silent_interruptions() {
         let claimed = sim
             .ws
             .db
-            .write(async move |tx| {
-                let segment = OpenSegment::current(tx, thread).await?;
-                head.claim(
-                    tx,
-                    thread,
-                    segment,
-                    ClaimInput {
-                        briefing: None,
-                        draft: ClaimDraft {
-                            instructions: None,
-                            message: FrozenPrompt::default(),
+            .write(move |mut tx| async move {
+                let segment = OpenSegment::current(&mut tx, thread).await?;
+                let value = head
+                    .claim(
+                        &mut tx,
+                        thread,
+                        segment,
+                        ClaimInput {
+                            briefing: None,
+                            draft: ClaimDraft {
+                                instructions: None,
+                                message: FrozenPrompt::default(),
+                            },
                         },
-                    },
-                )
-                .await
+                    )
+                    .await?;
+                tx.commit(value)
             })
             .await
             .expect("start")
@@ -1233,7 +1239,7 @@ async fn recovery_stops_after_three_silent_interruptions() {
         if attempt == 3 {
             sim.ws
                 .db
-                .write(async move |tx| {
+                .write(move |mut tx| async move {
                     PreparedEntry::inline(&EntryData::Transcript(TranscriptEntry {
                         key: "answer".into(),
                         order: 0,
@@ -1244,9 +1250,9 @@ async fn recovery_stops_after_three_silent_interruptions() {
                             ended_at: None,
                         }),
                     }))?
-                    .insert(tx, thread, None)
+                    .insert(&mut tx, thread, None)
                     .await?;
-                    Ok(())
+                    tx.commit(())
                 })
                 .await
                 .expect("commit progress");
@@ -1340,9 +1346,9 @@ async fn interrupted_placement_retries_with_one_checkout() {
     let registered = project.to_owned();
     sim.ws
         .db
-        .write(async move |tx| {
-            super::projects::StoredProject::insert(tx, &registered, "demo").await?;
-            Ok(())
+        .write(move |mut tx| async move {
+            super::projects::StoredProject::insert(&mut tx, &registered, "demo").await?;
+            tx.commit(())
         })
         .await
         .expect("register");
@@ -1397,9 +1403,9 @@ async fn interrupted_delete_finishes_once() {
         let registered = project.clone();
         sim.ws
             .db
-            .write(async move |tx| {
-                super::projects::StoredProject::insert(tx, &registered, "demo").await?;
-                Ok(())
+            .write(move |mut tx| async move {
+                super::projects::StoredProject::insert(&mut tx, &registered, "demo").await?;
+                tx.commit(())
             })
             .await
             .expect("register");

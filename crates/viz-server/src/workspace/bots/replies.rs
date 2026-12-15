@@ -8,7 +8,9 @@ use uuid::Uuid;
 use viz_protocol::{BotHandle, EntryData, EntryId, MessageRef, ThreadId};
 
 use super::{
-    super::{StoredId as _, Workspace, entry_store, transcript::PreparedEntry},
+    super::{
+        StoredId as _, Workspace, db::Tx, dirty::Work, entry_store, transcript::PreparedEntry,
+    },
     reactions::{Addressed, addressed},
 };
 use crate::{error::Error, rpc::AgentAuthority};
@@ -37,21 +39,22 @@ impl Workspace {
             )));
         }
         self.db
-            .write(async move |tx| {
-                authority.authorize(tx).await?;
-                let Addressed { home, entry: to } = addressed(tx, &bot, message).await?;
+            .write(move |mut tx| async move {
+                authority.authorize(&mut tx).await?;
+                let Addressed { home, entry: to } = addressed(&mut tx, &bot, message).await?;
                 let reply = EntryData::Reply {
                     to: EntryId::from_stored(&to)?,
-                    quote: quote(tx, &to).await?,
+                    quote: quote(&mut tx, &to).await?,
                     text,
                 };
                 let entry = PreparedEntry::inline(&reply)?
-                    .insert(tx, ThreadId::from_stored(&home)?, None)
+                    .insert(&mut tx, ThreadId::from_stored(&home)?, None)
                     .await?;
                 let EntryData::Reply { text, .. } = reply else {
-                    return Ok(());
+                    return tx.commit(());
                 };
-                queue_reply(tx, &to, entry, &text).await
+                queue_reply(&mut tx, &to, entry, &text).await?;
+                tx.commit(())
             })
             .await
     }
@@ -90,12 +93,7 @@ async fn quote(db: &mut SqliteConnection, to: &[u8]) -> Result<String, Error> {
 
 /// Queues `entry`'s reply to the owner's Discord message `to`, if `to` is
 /// one, in parts that each quote it.
-async fn queue_reply(
-    db: &mut SqliteConnection,
-    to: &[u8],
-    entry: EntryId,
-    text: &str,
-) -> Result<(), Error> {
+async fn queue_reply(tx: &mut Tx, to: &[u8], entry: EntryId, text: &str) -> Result<(), Error> {
     let destination = sqlx::query!(
         "SELECT d.bot, m.message, m.channel FROM runs r
          JOIN discord_destinations d ON d.run = r.id
@@ -103,7 +101,7 @@ async fn queue_reply(
          WHERE r.prompt_entry = ?1 AND r.kind = 'message'",
         to
     )
-    .fetch_optional(&mut *db)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(destination) = destination else {
         return Ok(());
@@ -124,8 +122,9 @@ async fn queue_reply(
             text,
             entry_key
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
+        tx.dirty.work(Work::Outbox);
     }
     Ok(())
 }

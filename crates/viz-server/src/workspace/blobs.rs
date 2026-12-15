@@ -217,7 +217,10 @@ impl BlobStore {
         let (blob, ownership) = self.publish_staged(staged, blob).await?;
         let row_blob = blob.clone();
         self.db
-            .write(async move |tx| Self::record_blob(tx, &row_blob, &mime).await)
+            .write(move |mut tx| async move {
+                Self::record_blob(&mut tx, &row_blob, &mime).await?;
+                tx.commit(())
+            })
             .await?;
         drop(ownership);
         Ok(blob)

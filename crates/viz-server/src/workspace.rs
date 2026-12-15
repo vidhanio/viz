@@ -12,11 +12,11 @@
 mod blobs;
 pub(crate) mod bots;
 pub(crate) mod broadcast;
-mod capture;
 mod columns;
 pub(crate) mod db;
 mod delegations;
 mod delivery;
+mod dirty;
 mod drafts;
 mod entry_store;
 pub(crate) mod files;
@@ -57,10 +57,10 @@ use viz_protocol::{
 
 pub(crate) use self::{
     broadcast::{Change, WatchLease},
-    capture::Work,
     delegations::{
         DelegatedRun, Delegation, Dispatch, Outcome, RecordedDelegation, Target, TaskState,
     },
+    dirty::Work,
     files::FileError,
     ids::StoredId,
 };
@@ -88,7 +88,7 @@ pub(crate) struct DirectoryBaseline {
 }
 
 pub(crate) struct Workspace {
-    /// Concurrent WAL reader pool paired with a serialized SQLite writer task.
+    /// Concurrent WAL readers paired with one serialized writer.
     pub(crate) db: Arc<Database>,
     pub(crate) broadcast: Arc<broadcast::Publication>,
     /// The lock on the state directory, held for the server's lifetime.
@@ -219,8 +219,7 @@ impl Workspace {
             config.environment.clone(),
             &config.harnesses,
         ));
-        let writer_journal = Arc::clone(&broadcast);
-        let db = Database::open(&path, writer_journal).await?;
+        let db = Database::open(&path, Arc::clone(&broadcast)).await?;
         let identity = state_dir::DbIdentity::of(&path).map_err(|source| OpenError::Resolve {
             path: path.clone(),
             source,
@@ -244,9 +243,10 @@ impl Workspace {
         // Settlement runs before any thread can claim a run, so attempts left
         // running by a previous process cannot block their threads.
         let declared_bots = Arc::clone(&config.bots);
-        db.write(async move |tx| {
+        db.write(move |mut tx| async move {
             tx.reconcile_membership().await?;
-            runs::recover(tx, &declared_bots).await
+            runs::recover(&mut tx, &declared_bots).await?;
+            tx.commit(())
         })
         .await
         .map_err(OpenError::Recover)?;
@@ -308,42 +308,32 @@ impl Workspace {
     }
 
     pub(crate) async fn list_projects(&self) -> Result<viz_protocol::ProjectList, Error> {
-        self.db
-            .write(async |tx| {
-                let checkouts = Arc::clone(&tx.checkouts);
-                Ok(viz_protocol::ProjectList {
-                    rev: tx.revision(),
-                    projects: projects::project_rows(tx, &checkouts).await?,
-                })
-            })
-            .await
+        let mut pinned = self.db.pin().await?;
+        let at = pinned.snapshot();
+        let projects = projects::project_rows(at.db, &at.live.checkouts).await?;
+        Ok(viz_protocol::ProjectList {
+            rev: pinned.rev(),
+            projects,
+        })
     }
 
-    /// Pins the directory and installs its receiver between commits on the
-    /// writer.
+    /// The whole directory at one revision, with every change after it.
     pub(crate) async fn snapshot(&self) -> Result<DirectoryBaseline, Error> {
-        let broadcast = Arc::clone(&self.broadcast);
-        self.db
-            .write(async move |tx| {
-                let updates = broadcast.updates.subscribe();
-                Ok(DirectoryBaseline {
-                    updates,
-                    seq: tx.revision(),
-                    changes: broadcast.directory(tx).await?,
-                })
-            })
-            .await
+        let mut pinned = self.db.pin().await?;
+        let changes = self.broadcast.directory(&mut pinned.snapshot()).await?;
+        Ok(DirectoryBaseline {
+            seq: pinned.rev(),
+            changes,
+            updates: pinned.updates,
+        })
     }
 
     pub(crate) async fn read_project(&self, path: &str) -> Result<crate::wire::Project, Error> {
-        let path = path.to_owned();
-        self.db
-            .write(async move |db| {
-                Ok(projects::StoredProject::require(db, &path)
-                    .await?
-                    .into_project(&db.checkouts))
-            })
-            .await
+        let mut pinned = self.db.pin().await?;
+        let at = pinned.snapshot();
+        Ok(projects::StoredProject::require(at.db, path)
+            .await?
+            .into_project(&at.live.checkouts))
     }
 
     pub(crate) async fn list_threads(
@@ -351,36 +341,25 @@ impl Workspace {
         archived: Option<bool>,
         project: Option<&str>,
     ) -> Result<viz_protocol::ThreadList, Error> {
-        let project = project.map(str::to_owned);
-        let broadcast = Arc::clone(&self.broadcast);
-        self.db
-            .write(async move |tx| {
-                let rows = threads::thread_rows(tx, archived, project.as_deref()).await?;
-                Ok(viz_protocol::ThreadList {
-                    rev: tx.revision(),
-                    threads: rows
-                        .into_iter()
-                        .map(|row| broadcast.summary(row, &tx.checkouts))
-                        .collect(),
-                })
-            })
-            .await
+        let mut pinned = self.db.pin().await?;
+        let at = pinned.snapshot();
+        let rows = threads::thread_rows(at.db, archived, project).await?;
+        let threads = rows
+            .into_iter()
+            .map(|row| self.broadcast.summary(row, &at.live.checkouts))
+            .collect();
+        Ok(viz_protocol::ThreadList {
+            rev: pinned.rev(),
+            threads,
+        })
     }
 
+    /// `thread`'s whole state, never trimmed to a subscription's budget.
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
-        let views = Arc::clone(&self.db);
-        self.db
-            .write(async move |tx| {
-                let checkouts = Arc::clone(&tx.checkouts);
-                let mut state = threads::state_row(tx, thread, &checkouts).await?;
-                let live = views.live();
-                state.live = live.snapshot(thread);
-                if let Some(presence) = live.presence(thread) {
-                    presence.overlay(&mut state);
-                }
-                Ok(state)
-            })
-            .await
+        let mut pinned = self.db.pin().await?;
+        let mut state = pinned.snapshot().thread_state(thread).await?;
+        state.live = pinned.live.preview(thread);
+        Ok(state)
     }
 
     pub(crate) async fn entries(
@@ -421,31 +400,27 @@ impl Workspace {
         ),
         Error,
     > {
-        let broadcast = Arc::clone(&self.broadcast);
-        let views = Arc::clone(&self.db);
-        self.db
-            .write(async move |db| {
-                let mut state = broadcast.state(db, thread).await?;
-                let updates = broadcast.updates.subscribe();
-                state.live = views.live().snapshot(thread);
-                let page = transcript::entries(
-                    db,
-                    thread,
-                    viz_protocol::EntryAnchor::Latest,
-                    500,
-                    viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
-                )
-                .await?;
-                Ok((
-                    updates,
-                    viz_protocol::Snapshot {
-                        stream,
-                        seq: db.revision(),
-                        state: viz_protocol::ThreadSnapshot { page, state },
-                    },
-                ))
-            })
-            .await
+        let mut pinned = self.db.pin().await?;
+        let mut at = pinned.snapshot();
+        let mut state = self.broadcast.state(&mut at, thread).await?;
+        let page = transcript::entries(
+            at.db,
+            thread,
+            viz_protocol::EntryAnchor::Latest,
+            500,
+            viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
+        )
+        .await?;
+        state.live = pinned.live.preview(thread);
+        let seq = pinned.rev();
+        Ok((
+            pinned.updates,
+            viz_protocol::Snapshot {
+                stream,
+                seq,
+                state: viz_protocol::ThreadSnapshot { page, state },
+            },
+        ))
     }
 
     /// Waits for run `requested` to end, or without one for the thread to go

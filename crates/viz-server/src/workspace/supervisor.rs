@@ -607,13 +607,13 @@ impl Workspace {
         let changes = self.subscribe();
         let (run, turns) = self
             .db
-            .write(async move |tx| {
-                let record = threads::StoredThread::require(tx, thread).await?;
-                configuration.validate(tx, &record).await?;
-                let turns = Pending::Turns.exists(tx, thread).await?;
-                let run = configuration.enqueue(tx, thread, id).await?;
-                record.saved_session().relabel(tx, thread).await?;
-                Ok((run, turns))
+            .write(move |mut tx| async move {
+                let record = threads::StoredThread::require(&mut tx, thread).await?;
+                configuration.validate(&mut tx, &record).await?;
+                let turns = Pending::Turns.exists(&mut tx, thread).await?;
+                let run = configuration.enqueue(&mut tx, thread, id).await?;
+                record.saved_session().relabel(&mut tx, thread).await?;
+                tx.commit((run, turns))
             })
             .await?;
         if turns {
@@ -834,7 +834,12 @@ impl Workspace {
         let ws = Arc::clone(self);
         let settled = self
             .db
-            .write(async move |tx| session.settle(tx, run, error.as_deref(), &ws.catalog).await)
+            .write(move |mut tx| async move {
+                let value = session
+                    .settle(&mut tx, run, error.as_deref(), &ws.catalog)
+                    .await?;
+                tx.commit(value)
+            })
             .await?;
         if settled {
             drop(
@@ -888,12 +893,12 @@ impl Workspace {
         }
         let error = opened.err().map(|error| viz_rpc::report(&error));
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 match error {
-                    None => run.complete(tx).await?,
-                    Some(error) => run.fail(tx, &error).await?,
+                    None => run.complete(&mut tx).await?,
+                    Some(error) => run.fail(&mut tx, &error).await?,
                 };
-                Ok(())
+                tx.commit(())
             })
             .await?;
         Ok(true)
@@ -936,10 +941,10 @@ impl Workspace {
             .await?;
         if let Claim::Orphan(run) = claim {
             self.db
-                .write(async move |tx| {
-                    if runs::status(tx, thread, run).await? == Some(RunStatus::Running) {
+                .write(move |mut tx| async move {
+                    if runs::status(&mut tx, thread, run).await? == Some(RunStatus::Running) {
                         BoundAttempt::settle_running(
-                            tx,
+                            &mut tx,
                             thread,
                             run,
                             Settlement::orphaned(),
@@ -947,7 +952,7 @@ impl Workspace {
                         )
                         .await?;
                     }
-                    Ok(())
+                    tx.commit(())
                 })
                 .await?;
             return Ok(true);
@@ -978,9 +983,12 @@ impl Workspace {
         let failure = runs::RunError::of(error).settlement();
         let _ = self
             .db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let watched = runs::Watched::of(tx.is_watched(thread));
-                head.fail_unstarted(tx, thread, failure, watched).await
+                let value = head
+                    .fail_unstarted(&mut tx, thread, failure, watched)
+                    .await?;
+                tx.commit(value)
             })
             .await?;
         Ok(true)

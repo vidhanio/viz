@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 viz-rpc.workspace = true
-sqlx = { workspace = true, features = ["sqlite-preupdate-hook"] }
+sqlx.workspace = true
 base64.workspace = true
 blake3.workspace = true
 futures-util = { workspace = true, features = ["std"] }

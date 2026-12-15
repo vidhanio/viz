@@ -495,6 +495,11 @@ impl Subscriptions {
         };
         let Some(cursor) = cursor else { return Ok(()) };
         for record in records.iter().filter(|record| record.thread == scope) {
+            // A baseline subscribes at its pinned revision, so only later
+            // records reach it; a delta never repeats what its base reflects.
+            if record.seq <= cursor.seq {
+                continue;
+            }
             let note: CommittedNotification = match &record.change {
                 RecordChange::Thread(change) => Notification::ThreadDelta(Delta {
                     stream: cursor.stream,

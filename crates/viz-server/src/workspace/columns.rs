@@ -10,7 +10,7 @@ use viz_protocol::{
     SetupFailureReason, SlashCommand, ThreadId, TurnTokens, TurnUsage, UsageCost,
 };
 
-use super::StoredId;
+use super::{StoredId, db::Tx};
 use crate::{
     acp::{Desired, Selection},
     error::Error,
@@ -41,21 +41,23 @@ impl ObservedSession {
         Self::decode(&json)
     }
 
-    /// Writes this observed session to `thread`'s open segment.
-    pub(super) async fn save(
-        &self,
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<(), Error> {
+    /// Writes this observed session to `thread`'s open segment, which its
+    /// state shows.
+    pub(super) async fn save(&self, tx: &mut Tx, thread: ThreadId) -> Result<(), Error> {
         let json = self.encode()?;
         let thread_key = thread.stored();
-        sqlx::query!(
-            "UPDATE segments SET observed_json = ?2 WHERE thread = ?1 AND closed_at IS NULL",
+        let changed = sqlx::query!(
+            "UPDATE segments SET observed_json = ?2
+             WHERE thread = ?1 AND closed_at IS NULL AND observed_json IS NOT ?2",
             thread_key,
             json,
         )
-        .execute(&mut *db)
-        .await?;
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if changed != 0 {
+            tx.dirty.thread_state(thread);
+        }
         Ok(())
     }
 
@@ -87,21 +89,22 @@ impl DesiredSession {
         Self { options, selection }.normalized()
     }
 
-    /// Writes this desired session to `thread`'s row.
-    pub(super) async fn save(
-        &self,
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<(), Error> {
+    /// Writes this desired session to `thread`'s row, which its state
+    /// shows as the options it asks for.
+    pub(super) async fn save(&self, tx: &mut Tx, thread: ThreadId) -> Result<(), Error> {
         let json = self.encode()?;
         let thread_key = thread.stored();
-        sqlx::query!(
-            "UPDATE threads SET desired_json = ?2 WHERE id = ?1",
+        let changed = sqlx::query!(
+            "UPDATE threads SET desired_json = ?2 WHERE id = ?1 AND desired_json IS NOT ?2",
             thread_key,
             json,
         )
-        .execute(&mut *db)
-        .await?;
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if changed != 0 {
+            tx.dirty.thread_state(thread);
+        }
         Ok(())
     }
 

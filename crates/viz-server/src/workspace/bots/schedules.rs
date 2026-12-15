@@ -259,7 +259,7 @@ impl Workspace {
         let name = schedule.file.name.clone();
         let scheduled = due.as_millisecond();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let fired = sqlx::query_scalar!(
                     "SELECT 1 AS \"fired: i64\" FROM schedule_firings
                      WHERE bot = ?1 AND name = ?2 AND scheduled = ?3",
@@ -267,12 +267,12 @@ impl Workspace {
                     name,
                     scheduled
                 )
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await?;
                 if fired.is_some() {
-                    return Ok(());
+                    return tx.commit(());
                 }
-                let run = runs::enqueue_schedule(tx, home, &prompt).await?;
+                let run = runs::enqueue_schedule(&mut tx, home, &prompt).await?;
                 let run_key = run.stored();
                 sqlx::query!(
                     "INSERT INTO schedule_firings (bot, name, scheduled, run)
@@ -282,9 +282,9 @@ impl Workspace {
                     scheduled,
                     run_key
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.commit(())
             })
             .await
     }

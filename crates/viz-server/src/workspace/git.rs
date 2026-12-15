@@ -61,8 +61,8 @@ impl Observation {
         })
     }
 
-    async fn apply(self, tx: &mut super::db::Tx<'_>) -> Result<(), Error> {
-        let Some(info) = Arc::make_mut(&mut tx.checkouts).get_mut(&self.path) else {
+    async fn apply(self, tx: &mut super::db::Tx) -> Result<(), Error> {
+        let Some(info) = Arc::make_mut(&mut tx.live.checkouts).get_mut(&self.path) else {
             return Ok(());
         };
         if info.generation == self.generation {
@@ -142,7 +142,7 @@ impl Workspace {
         &self,
         watcher: Option<&mut notify::RecommendedWatcher>,
     ) -> Result<bool, Error> {
-        let checkouts = Arc::clone(&self.broadcast.checkouts.borrow());
+        let checkouts = self.db.live().checkouts;
         let complete = match watcher {
             Some(watcher) => {
                 let paths = checkouts.keys().cloned().collect();
@@ -170,11 +170,11 @@ impl Workspace {
         .map_err(Error::worker("reading checkout branches"))?;
         if !observations.is_empty() {
             self.db
-                .write(async move |tx| {
+                .write(move |mut tx| async move {
                     for observation in observations {
-                        observation.apply(tx).await?;
+                        observation.apply(&mut tx).await?;
                     }
-                    Ok(())
+                    tx.commit(())
                 })
                 .await?;
         }
@@ -484,12 +484,12 @@ impl Workspace {
 
     async fn forget_unbound(&self, thread: ThreadId) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let key = thread.stored();
                 sqlx::query!("DELETE FROM unbound_checkouts WHERE thread = ?", key)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
-                Ok(())
+                tx.commit(())
             })
             .await
     }
@@ -640,7 +640,7 @@ impl UnboundCheckout {
     /// Records it in `tx`, before the effect that unbinds it.
     pub(super) async fn record(
         &self,
-        tx: &mut super::db::Tx<'_>,
+        tx: &mut super::db::Tx,
         thread: ThreadId,
     ) -> Result<(), Error> {
         let key = thread.stored();
@@ -849,7 +849,10 @@ impl Workspace {
         };
         let recorded = unbound.clone();
         self.db
-            .write(async move |tx| recorded.record(tx, thread).await)
+            .write(move |mut tx| async move {
+                recorded.record(&mut tx, thread).await?;
+                tx.commit(())
+            })
             .await?;
         if let Err(error) = repo
             .add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
@@ -1087,7 +1090,7 @@ impl Workspace {
     ) -> Result<(), Error> {
         let (reply, result) = oneshot::channel();
         self.db
-            .write(async move |tx| threads::require_thread(tx, thread).await)
+            .read(async move |db| threads::require_thread(db, thread).await)
             .await?;
         self.post(
             thread,
@@ -1115,12 +1118,12 @@ impl Workspace {
         let expected_checkout = before.checkout.clone();
         let next_checkout = after.clone();
         self.db
-            .write(async move |tx| {
-                let current = StoredThread::require(tx, thread).await?.into_binding();
+            .write(move |mut tx| async move {
+                let current = StoredThread::require(&mut tx, thread).await?.into_binding();
                 if current.checkout != expected_checkout {
                     return Err(threads::TitleRejection::Moved.into());
                 }
-                runs::Pending::Work.forbid(tx, thread).await?;
+                runs::Pending::Work.forbid(&mut tx, thread).await?;
                 let mut session = current.session;
                 session.observed.usage = None;
                 let thread_key = thread.stored();
@@ -1134,28 +1137,28 @@ impl Workspace {
                     next_cwd,
                     next_worktree,
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
+                tx.dirty.thread(thread);
+                tx.dirty.checkout_paths();
                 // The session stays behind; the next one opens in the new
                 // directory and is seeded with the history.
-                segments::OpenSegment::end(tx, thread).await?;
-                runs::ControlRun::open(tx, thread).await?;
-                session.save(tx, thread).await?;
-                session.relabel(tx, thread).await?;
-                Ok(())
+                segments::OpenSegment::end(&mut tx, thread).await?;
+                runs::ControlRun::open(&mut tx, thread).await?;
+                session.save(&mut tx, thread).await?;
+                session.relabel(&mut tx, thread).await?;
+                tx.commit(())
             })
             .await
     }
 
     async fn moved(&self, thread: ThreadId) -> Result<Moved, Error> {
-        self.db
-            .write(async move |tx| {
-                let thread = StoredThread::require(tx, thread).await?;
-                Ok(Moved {
-                    worktree: thread.worktree(&tx.checkouts),
-                    cwd: thread.cwd,
-                })
-            })
-            .await
+        let mut pinned = self.db.pin().await?;
+        let at = pinned.snapshot();
+        let thread = StoredThread::require(at.db, thread).await?;
+        Ok(Moved {
+            worktree: thread.worktree(&at.live.checkouts),
+            cwd: thread.cwd,
+        })
     }
 }

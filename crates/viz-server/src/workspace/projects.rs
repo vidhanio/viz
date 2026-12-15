@@ -6,9 +6,9 @@ use std::{
 };
 
 use sqlx::SqliteConnection;
-use viz_protocol::ProjectId;
+use viz_protocol::{ProjectId, ThreadId};
 
-use super::{Workspace, now};
+use super::{Workspace, db::Tx, now};
 use crate::{error::Error, wire::Project, workspace::StoredId};
 
 pub(in crate::workspace) async fn directory(path: &Path) -> Result<PathBuf, Error> {
@@ -87,7 +87,7 @@ impl StoredProject {
 
     /// Records a new project, or returns the one already at `path`.
     pub(in crate::workspace) async fn insert(
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         path: &str,
         name: &str,
     ) -> Result<Self, Error> {
@@ -106,16 +106,21 @@ impl StoredProject {
             project_name,
             now(),
         )
-        .execute(db)
+        .execute(&mut **tx)
         .await?;
+        tx.dirty.project(path);
+        tx.dirty.checkout_paths();
         Ok(project)
     }
 
     pub(in crate::workspace) async fn rename(
         &mut self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         name: String,
     ) -> Result<(), Error> {
+        if self.name == name {
+            return Ok(());
+        }
         self.name = name;
         let project_path = self.path.as_str();
         let project_name = self.name.as_str();
@@ -124,8 +129,30 @@ impl StoredProject {
             project_path,
             project_name,
         )
-        .execute(db)
+        .execute(&mut **tx)
         .await?;
+        tx.dirty.project(project_path);
+        Ok(())
+    }
+
+    /// Deletes the project at `path`. The threads filed under it stay, filed
+    /// under none.
+    pub(in crate::workspace) async fn delete(tx: &mut Tx, path: &str) -> Result<(), Error> {
+        let filed = sqlx::query_scalar!("SELECT id FROM threads WHERE project = ?1", path)
+            .fetch_all(&mut **tx)
+            .await?;
+        let deleted = sqlx::query!("DELETE FROM projects WHERE path = ?1", path)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        if deleted == 0 {
+            return Ok(());
+        }
+        tx.dirty.project(path);
+        tx.dirty.checkout_paths();
+        for thread in filed {
+            tx.dirty.thread(ThreadId::from_stored(&thread)?);
+        }
         Ok(())
     }
 
@@ -204,18 +231,18 @@ impl Workspace {
         });
         let project = self
             .db
-            .write(async move |tx| {
-                let project = match StoredProject::find(tx, &path).await? {
+            .write(move |mut tx| async move {
+                let project = match StoredProject::find(&mut tx, &path).await? {
                     Some(project) => project,
-                    None => StoredProject::insert(tx, &path, &name).await?,
+                    None => StoredProject::insert(&mut tx, &path, &name).await?,
                 };
-                Ok(project.path)
+                tx.commit(project.path)
             })
             .await?;
         drop(adoption);
-        let mut observations = self.broadcast.checkouts.subscribe();
+        let mut observations = self.db.watch_live();
         tokio::select! {
-            result = observations.wait_for(|paths| paths.get(Path::new(&project)).is_none_or(|info| info.head != super::git::CheckoutHead::Pending)) => {
+            result = observations.wait_for(|live| live.checkouts.get(Path::new(&project)).is_none_or(|info| info.head != super::git::CheckoutHead::Pending)) => {
                 drop(result.map_err(Error::corrupt)?);
             }
             () = self.closing.cancelled() => return Err(Error::WriterStopped),
@@ -231,10 +258,10 @@ impl Workspace {
         let name = validate_name(&name)?;
         let path = path.to_owned();
         self.db
-            .write_revisioned(async move |tx| {
-                let mut project = StoredProject::require(tx, &path).await?;
-                project.rename(tx, name).await?;
-                Ok(viz_protocol::Empty {})
+            .write_revisioned(move |mut tx| async move {
+                let mut project = StoredProject::require(&mut tx, &path).await?;
+                project.rename(&mut tx, name).await?;
+                tx.commit(viz_protocol::Empty {})
             })
             .await
     }
@@ -242,13 +269,10 @@ impl Workspace {
     pub(crate) async fn remove_project(&self, project: &str) -> Result<(), Error> {
         let project = project.to_owned();
         self.db
-            .write(async move |tx| {
-                StoredProject::require(tx, &project).await?;
-                let project_key = project.as_str();
-                sqlx::query!("DELETE FROM projects WHERE path = ?1", project_key)
-                    .execute(&mut **tx)
-                    .await?;
-                Ok(())
+            .write(move |mut tx| async move {
+                StoredProject::require(&mut tx, &project).await?;
+                StoredProject::delete(&mut tx, &project).await?;
+                tx.commit(())
             })
             .await
     }

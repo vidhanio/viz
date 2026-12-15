@@ -13,6 +13,7 @@ use viz_protocol::{
 use super::{
     StoredId, Workspace, blobs,
     columns::{PromptOwner, StoredPrompt},
+    db::Tx,
     now, threads,
 };
 use crate::error::Error;
@@ -87,11 +88,11 @@ pub(super) async fn summary(
 
 /// Writes `draft` at a new revision, replacing any earlier save, and returns
 /// the revision.
-async fn write(db: &mut SqliteConnection, draft: &Draft) -> Result<i64, Error> {
+async fn write(tx: &mut Tx, draft: &Draft) -> Result<i64, Error> {
     let draft_key = draft.id.stored();
     let prompt = StoredPrompt::of(&draft.prompt)?;
     sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
     let revision = sqlx::query_scalar!(
         "INSERT INTO drafts (id, prompt_json, updated_at) VALUES (?1, ?2, ?3) RETURNING revision as \"revision!\"",
@@ -99,10 +100,24 @@ async fn write(db: &mut SqliteConnection, draft: &Draft) -> Result<i64, Error> {
         prompt.json(),
         draft.updated_at,
     )
-    .fetch_one(&mut *db)
+    .fetch_one(&mut **tx)
     .await?;
-    prompt.pin(db, PromptOwner::Draft(draft.id)).await?;
+    tx.dirty.draft(draft.id);
+    prompt.pin(tx, PromptOwner::Draft(draft.id)).await?;
     Ok(revision)
+}
+
+/// Deletes `draft`, returning whether it existed.
+pub(super) async fn delete(tx: &mut Tx, draft: DraftId) -> Result<bool, Error> {
+    let draft_key = draft.stored();
+    let deleted = sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    if deleted != 0 {
+        tx.dirty.draft(draft);
+    }
+    Ok(deleted != 0)
 }
 
 /// The revision `draft` is saved at, if it exists.
@@ -118,7 +133,7 @@ async fn revision(db: &mut SqliteConnection, draft: DraftId) -> Result<Option<u6
 /// Appends `prompt` to `thread`'s composer draft ([`DraftId::for_thread`]),
 /// creating it if absent.
 pub(super) async fn append_to_thread(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     prompt: &Prompt,
 ) -> Result<(), Error> {
@@ -126,7 +141,7 @@ pub(super) async fn append_to_thread(
         return Ok(());
     }
     let draft = DraftId::for_thread(thread);
-    let merged = match read_draft(db, draft).await? {
+    let merged = match read_draft(tx, draft).await? {
         Some(saved) => {
             let mut merged = saved.prompt;
             merged.append(prompt);
@@ -135,7 +150,7 @@ pub(super) async fn append_to_thread(
         None => prompt.clone(),
     };
     write(
-        db,
+        tx,
         &Draft {
             id: draft,
             prompt: merged,
@@ -166,15 +181,15 @@ impl Workspace {
             expected_revision,
         } = save;
         self.db
-            .write_revisioned(async move |tx| {
-                threads::require_thread(tx, ThreadId::from_uuid(draft.id.as_uuid())).await?;
-                blobs::validate_prompt(tx, &draft.prompt).await?;
-                let current = revision(tx, draft.id).await?;
+            .write_revisioned(move |mut tx| async move {
+                threads::require_thread(&mut tx, ThreadId::from_uuid(draft.id.as_uuid())).await?;
+                blobs::validate_prompt(&mut tx, &draft.prompt).await?;
+                let current = revision(&mut tx, draft.id).await?;
                 if current != expected_revision {
-                    return Ok(DraftWritten::Conflict { revision: current });
+                    return tx.commit(DraftWritten::Conflict { revision: current });
                 }
-                let revision = write(tx, &draft).await?;
-                Ok(DraftWritten::Saved {
+                let revision = write(&mut tx, &draft).await?;
+                tx.commit(DraftWritten::Saved {
                     revision: revision.cast_unsigned(),
                 })
             })
@@ -188,21 +203,18 @@ impl Workspace {
         delete: DeleteDraft,
     ) -> Result<viz_protocol::Revisioned<DraftWritten>, Error> {
         self.db
-            .write_revisioned(async move |tx| {
-                match revision(tx, delete.draft).await? {
-                    None => return Ok(DraftWritten::Deleted),
+            .write_revisioned(move |mut tx| async move {
+                match revision(&mut tx, delete.draft).await? {
+                    None => return tx.commit(DraftWritten::Deleted),
                     Some(current) if current != delete.expected_revision => {
-                        return Ok(DraftWritten::Conflict {
+                        return tx.commit(DraftWritten::Conflict {
                             revision: Some(current),
                         });
                     }
                     Some(_) => {}
                 }
-                let draft_key = delete.draft.stored();
-                sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)
-                    .execute(&mut **tx)
-                    .await?;
-                Ok(DraftWritten::Deleted)
+                self::delete(&mut tx, delete.draft).await?;
+                tx.commit(DraftWritten::Deleted)
             })
             .await
     }

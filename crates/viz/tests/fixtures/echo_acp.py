@@ -239,6 +239,8 @@ def dispatch(method, params):
             hold(path)
         if prompt.startswith("ask-busy "):
             prompt = ask(params["sessionId"], prompt.removeprefix("ask-busy "))
+        if prompt.startswith("ask-flood "):
+            prompt = ask_flood(params["sessionId"], int(prompt.removeprefix("ask-flood ")))
         if prompt == "big-form":
             prompt = big_form(params["sessionId"])
         if prompt == "plan-remove":
@@ -852,6 +854,40 @@ def ask(session_id, busy_until=None):
     if result.get("action") != "accept":
         return f"declined {result.get('action')}"
     return f"color {result['content']['color']}"
+
+
+def ask_flood(session_id, count):
+    """Asks `count` one-field questions, each after a burst of message chunks,
+    leaving them all open while it streams, then echoes the answers in
+    order."""
+    for question in range(count):
+        for step in range(20):
+            update(session_id, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"{question}.{step} "},
+            })
+            time.sleep(0.002)
+        send(
+            {
+                "id": f"fixture-flood-{question}",
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "sessionId": session_id,
+                    "message": f"Question {question}?",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"color": {"type": "string", "title": "Color"}},
+                        "required": ["color"],
+                    },
+                },
+            }
+        )
+    answers = {}
+    for _ in range(count):
+        reply = json.loads(next(sys.stdin))
+        answers[reply.get("id")] = reply.get("result", {}).get("action")
+    return " ".join(answers[f"fixture-flood-{question}"] for question in range(count))
 
 
 def big_form(session_id):

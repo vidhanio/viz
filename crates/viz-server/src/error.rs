@@ -62,8 +62,6 @@ pub(crate) enum Error {
     Database(#[from] sqlx::Error),
     #[error("workspace SQLite writer stopped")]
     WriterStopped,
-    #[error("a workspace SQLite write panicked")]
-    WriterPanicked,
     /// A stored value that does not decode.
     #[error("corrupt workspace record: {0}")]
     Corrupt(String),
@@ -202,7 +200,6 @@ impl Error {
             Self::Peer { kind, .. } => *kind,
             Self::Database(_)
             | Self::WriterStopped
-            | Self::WriterPanicked
             | Self::Corrupt(_)
             | Self::Json(_)
             | Self::Encode(_)

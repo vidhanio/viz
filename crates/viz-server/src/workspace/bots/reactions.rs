@@ -14,7 +14,7 @@ use viz_platform::{ChannelId, Command, MessageId, Reaction, ReactionChange, Reac
 use viz_protocol::{BotHandle, EntryId, MessageRef, RunId};
 
 use super::{
-    super::{StoredId as _, Workspace, delivery::ToldReaction},
+    super::{StoredId as _, Work, Workspace, delivery::ToldReaction},
     outbox::{Current, connected},
 };
 use crate::{error::Error, rpc::AgentAuthority};
@@ -44,21 +44,22 @@ impl Workspace {
             )));
         }
         self.db
-            .write(async move |tx| {
-                authority.authorize(tx).await?;
-                let entry = addressed(tx, &bot, message).await?.entry;
+            .write(move |mut tx| async move {
+                authority.authorize(&mut tx).await?;
+                let entry = addressed(&mut tx, &bot, message).await?.entry;
                 let added = sqlx::query!(
                     "INSERT INTO reactions (entry, author, emoji) VALUES (?1, 'bot', ?2)
                      ON CONFLICT DO NOTHING",
                     entry,
                     emoji
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected()
                     == 1;
                 if added {
-                    sqlx::query!(
+                    tx.dirty.entry(EntryId::from_stored(&entry)?);
+                    let mirrored = sqlx::query!(
                         "INSERT INTO discord_reactions (entry, emoji, bot, channel, message)
                          SELECT ?1, ?2, d.bot, m.channel, m.message FROM runs r
                          JOIN discord_destinations d ON d.run = r.id
@@ -67,10 +68,14 @@ impl Workspace {
                         entry,
                         emoji
                     )
-                    .execute(&mut **tx)
-                    .await?;
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    if mirrored != 0 {
+                        tx.dirty.work(Work::Outbox);
+                    }
                 }
-                Ok(())
+                tx.commit(())
             })
             .await
     }
@@ -85,7 +90,7 @@ impl Workspace {
     ) -> Result<(), Error> {
         let bot = bot.to_string();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let message = reaction.message.as_str();
                 let entry = sqlx::query_scalar!(
                     "SELECT r.prompt_entry AS \"entry!\" FROM discord_destinations d
@@ -99,40 +104,43 @@ impl Workspace {
                     bot,
                     message
                 )
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await?;
                 let Some(entry) = entry else {
                     tracing::debug!(%bot, %message, "a reaction to a message with no entry");
-                    return Ok(());
+                    return tx.commit(());
                 };
                 let author = match reaction.by {
                     Reactor::Owner => "owner",
                     Reactor::Bot => "bot",
                 };
-                match reaction.change {
-                    ReactionChange::Added => {
-                        sqlx::query!(
-                            "INSERT INTO reactions (entry, author, emoji) VALUES (?1, ?2, ?3)
+                let changed =
+                    match reaction.change {
+                        ReactionChange::Added => {
+                            sqlx::query!(
+                                "INSERT INTO reactions (entry, author, emoji) VALUES (?1, ?2, ?3)
                          ON CONFLICT DO NOTHING",
-                            entry,
-                            author,
-                            reaction.emoji
-                        )
-                        .execute(&mut **tx)
-                        .await?
-                    }
-                    ReactionChange::Removed => {
-                        sqlx::query!(
+                                entry,
+                                author,
+                                reaction.emoji
+                            )
+                            .execute(&mut *tx)
+                            .await?
+                        }
+                        ReactionChange::Removed => sqlx::query!(
                             "DELETE FROM reactions WHERE entry = ?1 AND author = ?2 AND emoji = ?3",
                             entry,
                             author,
                             reaction.emoji
                         )
-                        .execute(&mut **tx)
-                        .await?
+                        .execute(&mut *tx)
+                        .await?,
                     }
-                };
-                Ok(())
+                    .rows_affected();
+                if changed != 0 {
+                    tx.dirty.entry(EntryId::from_stored(&entry)?);
+                }
+                tx.commit(())
             })
             .await
     }
@@ -183,7 +191,7 @@ impl Workspace {
             Err(_dropped) => return Ok(Applied::Unanswered),
         };
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 sqlx::query!(
                     "UPDATE discord_reactions SET state = ?3, error = ?4
                      WHERE entry = ?1 AND emoji = ?2 AND state = 'pending'",
@@ -192,9 +200,9 @@ impl Workspace {
                     state,
                     error
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.commit(())
             })
             .await?;
         Ok(Applied::One)
@@ -311,7 +319,8 @@ pub(in crate::workspace) async fn read(
 }
 
 /// Marks the owner reactions in `reactions` told by `run`, leaving any already
-/// told or added later alone.
+/// told or added later alone. Whether a reaction was told is the bot's own
+/// bookkeeping: an entry's history shows only who reacted with what.
 pub(in crate::workspace) async fn mark_told(
     db: &mut SqliteConnection,
     run: RunId,

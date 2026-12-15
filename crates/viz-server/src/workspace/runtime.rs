@@ -56,14 +56,15 @@ impl Workspace {
         // harness's: its output is not the thread's to keep.
         let begun = self
             .db
-            .write(async move |tx| {
-                if !threads::thread_exists(tx, thread).await?
-                    || OpenSegment::current(tx, thread).await? != segment
+            .write(move |mut tx| async move {
+                if !threads::thread_exists(&mut tx, thread).await?
+                    || OpenSegment::current(&mut tx, thread).await? != segment
                 {
-                    return Ok(None);
+                    return tx.commit(None);
                 }
-                let (attempt, entry) = runs::begin_unprompted(tx, thread, segment).await?;
-                Ok(Some((attempt, entry, runs::has_queue(tx, thread).await?)))
+                let (attempt, entry) = runs::begin_unprompted(&mut tx, thread, segment).await?;
+                let queued = runs::has_queue(&mut tx, thread).await?;
+                tx.commit(Some((attempt, entry, queued)))
             })
             .await?;
         let Some((attempt, entry, queued)) = begun else {
@@ -80,26 +81,20 @@ impl Workspace {
             attempt,
             session: session.id(),
         };
+        let follow = Follow {
+            turn: entry.to_string(),
+            cancel: turn.cancel.clone(),
+            steer: turn.steer.clone(),
+        };
         let (finished, unresolved) = mailbox
             .drive(
                 self,
                 thread,
                 Some(&turn),
-                Box::pin(session.follow(
-                    Follow {
-                        turn: entry.to_string(),
-                        cancel: turn.cancel.clone(),
-                        steer: turn.steer.clone(),
-                    },
-                    |batch, live| {
-                        self.publish(
-                            binding,
-                            vec![batch],
-                            live,
-                            PresenceUpdate::of_control(&control),
-                        )
-                    },
-                )),
+                Box::pin(session.follow(follow, |batch, live| {
+                    let presence = PresenceUpdate::of_control(&control);
+                    self.publish(binding, vec![batch], live, presence)
+                })),
             )
             .await;
         turn.unresolved = unresolved;
@@ -175,24 +170,24 @@ impl Workspace {
         let unresolved = turn.unresolved.clone();
         let ws = Arc::clone(self);
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let committed = match staged {
-                    Some(staged) => staged.commit(tx, &ws.catalog, presence).await?,
+                    Some(staged) => staged.commit(&mut tx, &ws.catalog, presence).await?,
                     // Settled already, by recovery: only the turn's
                     // bookkeeping is left.
                     None => PublishResult::Fenced,
                 };
                 if committed == PublishResult::Committed {
                     for id in unresolved {
-                        super::requests::withdraw_gone(tx, thread, id, false).await?;
+                        super::requests::withdraw_gone(&mut tx, thread, id, false).await?;
                     }
                     let watched = Watched::of(tx.is_watched(thread));
                     attempt
-                        .settle_run(tx, thread, settlement, natural_end, watched, delivered)
+                        .settle_run(&mut tx, thread, settlement, natural_end, watched, delivered)
                         .await?;
                 }
-                tx.set_live(thread, None)?;
-                Ok(())
+                tx.set_live(thread, None);
+                tx.commit(())
             })
             .await
     }
@@ -220,24 +215,26 @@ impl Workspace {
         };
         let settled = self
             .db
-            .write(async move |tx| {
-                if runs::status(tx, thread, run).await? != Some(RunStatus::Running) {
-                    return Ok(());
+            .write(move |mut tx| async move {
+                if runs::status(&mut tx, thread, run).await? != Some(RunStatus::Running) {
+                    return tx.commit(());
                 }
                 let watched = Watched::of(tx.is_watched(thread));
                 attempt
-                    .settle_run(tx, thread, natural, prepared, watched, None)
+                    .settle_run(&mut tx, thread, natural, prepared, watched, None)
                     .await?;
-                tx.set_live(thread, None)
+                tx.set_live(thread, None);
+                tx.commit(())
             })
             .await;
         if let Err(settling) = settled {
             tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
             if let Err(error) = self
                 .db
-                .write(async move |tx| {
-                    attempt.mark_unsettled(tx, &message).await?;
-                    tx.set_live(thread, None)
+                .write(move |mut tx| async move {
+                    attempt.mark_unsettled(&mut tx, &message).await?;
+                    tx.set_live(thread, None);
+                    tx.commit(())
                 })
                 .await
             {
@@ -304,11 +301,12 @@ impl Workspace {
     ) -> Result<Option<Started>, Error> {
         let cancel = cancel.clone();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 if cancel.is_cancelled() {
-                    return Ok(None);
+                    return tx.commit(None);
                 }
-                head.claim(tx, thread, segment, input).await
+                let value = head.claim(&mut tx, thread, segment, input).await?;
+                tx.commit(value)
             })
             .await
     }
@@ -399,12 +397,13 @@ impl Workspace {
         };
         let ws = Arc::clone(self);
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let thread = staged.thread;
-                if staged.commit(tx, &ws.catalog, presence).await? == PublishResult::Committed {
-                    tx.set_live(thread, live)?;
+                if staged.commit(&mut tx, &ws.catalog, presence).await? == PublishResult::Committed
+                {
+                    tx.set_live(thread, live);
                 }
-                Ok(())
+                tx.commit(())
             })
             .await
     }
@@ -541,7 +540,7 @@ impl Unpublished {
     /// segment with the batches seen committed, returning whether it did.
     async fn commit(
         self,
-        tx: &mut Tx<'_>,
+        tx: &mut Tx,
         catalog: &Catalogs,
         presence: PresenceUpdate,
     ) -> Result<PublishResult, Error> {
@@ -660,7 +659,7 @@ mod tests {
             let cwd = self.ws.cwd.to_string_lossy().into_owned();
             self.ws
                 .db
-                .write(async move |tx| {
+                .write(move |mut tx| async move {
                     let thread_id = StoredId::stored(thread);
                     let now = crate::workspace::now();
                     sqlx::query!(
@@ -670,11 +669,12 @@ mod tests {
                         cwd,
                         now,
                     )
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
+                    tx.thread_created(thread, None, None);
                     let run = RunId::new();
                     let run_id = StoredId::stored(run);
-                    let segment = OpenSegment::current(tx, thread).await?;
+                    let segment = OpenSegment::current(&mut tx, thread).await?;
                     let segment_id = segment.stored();
                     let delivery = serde_json::json!({
                         "message": {
@@ -699,9 +699,10 @@ mod tests {
                         segment_id,
                         delivery,
                     )
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
-                    Ok((thread, run))
+                    tx.dirty.run(thread);
+                    tx.commit((thread, run))
                 })
                 .await
                 .expect("seed run")
@@ -711,7 +712,7 @@ mod tests {
             let run = RunId::new();
             self.ws
                 .db
-                .write(async move |tx| {
+                .write(move |mut tx| async move {
                     let run_id = StoredId::stored(run);
                     let thread_id = StoredId::stored(thread);
                     let prompt = StoredPrompt::of(&Prompt::new("queued prompt"))?;
@@ -722,9 +723,10 @@ mod tests {
                         thread_id,
                         prompt.json(),
                     )
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
-                    Ok(())
+                    tx.dirty.run(thread);
+                    tx.commit(())
                 })
                 .await
                 .expect("seed queued run");
@@ -791,17 +793,25 @@ mod tests {
         ) -> Result<(), Error> {
             self.ws
                 .db
-                .write(async move |tx| {
+                .write(move |mut tx| async move {
                     let natural_end = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
                     for publication in publications {
-                        publication.publish(tx, thread, "session").await?;
+                        publication.publish(&mut tx, thread, "session").await?;
                     }
-                    let attempt = BoundAttempt::running(tx, run)
+                    let attempt = BoundAttempt::running(&mut tx, run)
                         .await?
                         .expect("running attempt");
                     attempt
-                        .settle_run(tx, thread, natural, natural_end, Watched::Unwatched, None)
-                        .await
+                        .settle_run(
+                            &mut tx,
+                            thread,
+                            natural,
+                            natural_end,
+                            Watched::Unwatched,
+                            None,
+                        )
+                        .await?;
+                    tx.commit(())
                 })
                 .await
         }
@@ -1082,14 +1092,18 @@ mod tests {
         fixture
             .ws
             .db
-            .write(async move |tx| runs::cancel(tx, thread, StopScope::Run { run }).await)
+            .write(move |mut tx| async move {
+                let value = runs::cancel(&mut tx, thread, StopScope::Run { run }).await?;
+                tx.commit(value)
+            })
             .await
             .expect("stop");
         fixture
             .ws
             .db
-            .write(async |tx| {
-                runs::recover(tx, &crate::workspace::bots::Declarations::default()).await
+            .write(move |mut tx| async move {
+                runs::recover(&mut tx, &crate::workspace::bots::Declarations::default()).await?;
+                tx.commit(())
             })
             .await
             .expect("recover");
@@ -1112,7 +1126,10 @@ mod tests {
         fixture
             .ws
             .db
-            .write(async move |tx| runs::cancel(tx, thread, StopScope::Run { run }).await)
+            .write(move |mut tx| async move {
+                let value = runs::cancel(&mut tx, thread, StopScope::Run { run }).await?;
+                tx.commit(value)
+            })
             .await
             .expect("stop intent");
         let admitted = fixture
@@ -1154,21 +1171,24 @@ mod tests {
         fixture
             .ws
             .db
-            .write(async move |tx| runs::cancel(tx, thread, StopScope::Run { run }).await)
+            .write(move |mut tx| async move {
+                let value = runs::cancel(&mut tx, thread, StopScope::Run { run }).await?;
+                tx.commit(value)
+            })
             .await
             .expect("stop intent");
         fixture
             .ws
             .db
-            .write(async |db| {
+            .write(move |mut db| async move {
                 sqlx::raw_sql(
                     "CREATE TRIGGER fail_end_entry BEFORE INSERT ON entries BEGIN
                          SELECT RAISE(ABORT, 'injected end entry failure');
                      END;",
                 )
-                .execute(&mut **db)
+                .execute(&mut *db)
                 .await?;
-                Ok(())
+                db.commit(())
             })
             .await
             .expect("trigger");
@@ -1197,16 +1217,16 @@ mod tests {
         fixture
             .ws
             .db
-            .write(async |db| {
+            .write(move |mut db| async move {
                 sqlx::raw_sql(
                     "CREATE TRIGGER fail_settlement BEFORE UPDATE ON runs
                      WHEN NEW.status <> 'running' BEGIN
                          SELECT RAISE(ABORT, 'injected settlement failure');
                      END;",
                 )
-                .execute(&mut **db)
+                .execute(&mut *db)
                 .await?;
-                Ok(())
+                db.commit(())
             })
             .await
             .expect("trigger");

@@ -22,8 +22,9 @@ use viz_protocol::{
 };
 
 use super::{
-    OpenError, Workspace, blobs, canonical,
+    OpenError, Work, Workspace, blobs, canonical,
     columns::{DesiredSession, ObservedSession, SetupFailureColumns},
+    db::Tx,
     delegations, drafts, git, now, projects, receipts,
     receipts::{Cancellation, KeyedRequest, Launch, RequestKey},
     requests::{self, StoredRequest},
@@ -120,8 +121,8 @@ impl Workspace {
         };
         let blobs = self.blobs.clone();
         self.db
-            .write(async move |tx| {
-                require_thread(tx, source_id).await?;
+            .write(move |mut tx| async move {
+                require_thread(&mut tx, source_id).await?;
                 let id_key = new_thread.stored();
                 let now_value = now();
                 let parent_key = source.parent.map(StoredId::stored);
@@ -143,20 +144,26 @@ impl Workspace {
                     now_value,
                     additional_directories_json,
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                session.save(tx, new_thread).await?;
+                tx.thread_created(new_thread, source.worktree.as_deref(), None);
+                session.save(&mut tx, new_thread).await?;
                 // The fork's labels are its own session's, never the source's
                 // queued configuration.
-                session.relabel(tx, new_thread).await?;
-                let entry_map =
-                    transcript::clone_entries(tx, source_id, new_thread, native.as_deref(), &blobs)
-                        .await?;
-                runs::clone_settled_runs(tx, source_id, new_thread, &entry_map).await?;
+                session.relabel(&mut tx, new_thread).await?;
+                let entry_map = transcript::clone_entries(
+                    &mut tx,
+                    source_id,
+                    new_thread,
+                    native.as_deref(),
+                    &blobs,
+                )
+                .await?;
+                runs::clone_settled_runs(&mut tx, source_id, new_thread, &entry_map).await?;
                 if let Some(native) = &native {
-                    segments::OpenSegment::fork_native(tx, new_thread, native).await?;
+                    segments::OpenSegment::fork_native(&mut tx, new_thread, native).await?;
                 }
-                Ok(Launched {
+                tx.commit(Launched {
                     thread: new_thread,
                     run: None,
                 })
@@ -268,33 +275,39 @@ impl Workspace {
         let ws = Arc::clone(self);
         let written = self
             .db
-            .write(async move |tx| {
-                request.ctx.authorize_agent_write(tx).await?;
+            .write(move |mut tx| async move {
+                request.ctx.authorize_agent_write(&mut tx).await?;
                 if let Some(keyed) = &request.keyed
-                    && let Some(found) = keyed.accepted(tx).await?
+                    && let Some(found) = keyed.accepted(&mut tx).await?
                 {
-                    return Ok(Recorded::Replayed(found));
+                    return tx.commit(Recorded::Replayed(found));
                 }
                 if let Some(registration) = &request.registration {
-                    if projects::StoredProject::find(tx, &registration.path)
+                    if projects::StoredProject::find(&mut tx, &registration.path)
                         .await?
                         .is_none()
                     {
-                        projects::StoredProject::insert(tx, &registration.path, &registration.name)
-                            .await?;
+                        projects::StoredProject::insert(
+                            &mut tx,
+                            &registration.path,
+                            &registration.name,
+                        )
+                        .await?;
                     }
                 } else if let Some(project) = &request.project {
-                    projects::StoredProject::require(tx, project).await?;
+                    projects::StoredProject::require(&mut tx, project).await?;
                 }
-                request.create_thread(tx, &ws, thread, &checkout).await?;
-                let run = request.queue_prompt(tx, thread).await?;
+                request
+                    .create_thread(&mut tx, &ws, thread, &checkout)
+                    .await?;
+                let run = request.queue_prompt(&mut tx, thread).await?;
                 if let Some(keyed) = &request.keyed {
-                    keyed.accept(tx, Launched { thread, run }).await?;
+                    keyed.accept(&mut tx, Launched { thread, run }).await?;
                 }
                 if run.is_none() {
-                    runs::ControlRun::open(tx, thread).await?;
+                    runs::ControlRun::open(&mut tx, thread).await?;
                 }
-                Ok(Recorded::New(Launched { thread, run }))
+                tx.commit(Recorded::New(Launched { thread, run }))
             })
             .await;
         match (written, site) {
@@ -336,29 +349,29 @@ impl Workspace {
             .transpose()?;
         let authority = ctx.agent_authority();
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 if let Some(authority) = authority {
-                    authority.authorize(tx).await?;
+                    authority.authorize(&mut tx).await?;
                 }
                 if let Some(keyed) = &keyed
-                    && let Some(sent) = keyed.accepted(tx).await?
+                    && let Some(sent) = keyed.accepted(&mut tx).await?
                 {
-                    return Ok(sent);
+                    return tx.commit(sent);
                 }
-                let steer = runs::active_run_from(tx, thread).await?;
+                let steer = runs::active_run_from(&mut tx, thread).await?;
                 let run = if let Some(prompt) = &args.prompt {
-                    blobs::validate_prompt(tx, prompt).await?;
-                    runs::enqueue_user_input(tx, thread, prompt, steer).await?
+                    blobs::validate_prompt(&mut tx, prompt).await?;
+                    runs::enqueue_user_input(&mut tx, thread, prompt, steer).await?
                 } else {
-                    runs::enqueue_resume(tx, thread, steer).await?
+                    runs::enqueue_resume(&mut tx, thread, steer).await?
                 };
                 if let Some(keyed) = &keyed {
-                    keyed.accept(tx, Sent { run }).await?;
+                    keyed.accept(&mut tx, Sent { run }).await?;
                 }
                 if let Some(active) = steer {
-                    requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
+                    requests::withdraw_pending(&mut tx, Some(active), Withdrawal::Steered).await?;
                 }
-                Ok(Sent { run })
+                tx.commit(Sent { run })
             })
             .await
     }
@@ -370,18 +383,19 @@ impl Workspace {
     pub(crate) async fn stop(self: &Arc<Self>, args: StopThread) -> Result<Stopped, Error> {
         let StopThread { thread, scope } = args;
         self.db
-            .write(async move |tx| {
-                require_thread(tx, thread).await?;
+            .write(move |mut tx| async move {
+                require_thread(&mut tx, thread).await?;
                 if let StopScope::Run { run } = scope {
-                    runs::require_run(tx, thread, run).await?;
+                    runs::require_run(&mut tx, thread, run).await?;
                 }
-                let cancellation = runs::cancel(tx, thread, scope).await?;
+                let cancellation = runs::cancel(&mut tx, thread, scope).await?;
                 for prompt in &cancellation.returned_prompts {
-                    drafts::append_to_thread(tx, thread, prompt).await?;
+                    drafts::append_to_thread(&mut tx, thread, prompt).await?;
                 }
                 let active = cancellation.active;
                 if let Some(active) = active {
-                    requests::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
+                    requests::withdraw_pending(&mut tx, Some(active), Withdrawal::Cancelled)
+                        .await?;
                 }
                 // A turn stop addresses the attempt that was running, not a
                 // later queued run. Only when nothing was running does the
@@ -392,14 +406,14 @@ impl Workspace {
                 };
                 let stopped = Stopped {
                     run: match addressed {
-                        Some(run) => Some(runs::require_run(tx, thread, run).await?),
-                        None => runs::latest_run(tx, thread).await?,
+                        Some(run) => Some(runs::require_run(&mut tx, thread, run).await?),
+                        None => runs::latest_run(&mut tx, thread).await?,
                     },
                 };
                 if scope == StopScope::All {
-                    delegations::stop_delegations_of(tx, thread).await?;
+                    delegations::stop_delegations_of(&mut tx, thread).await?;
                 }
-                Ok(stopped)
+                tx.commit(stopped)
             })
             .await
     }
@@ -418,7 +432,10 @@ impl Workspace {
         let key = RequestKey::from_ctx(ctx, request_id);
         let decided = self
             .db
-            .write(async move |tx| receipts::cancel(tx, &key).await)
+            .write(move |mut tx| async move {
+                let value = receipts::cancel(&mut tx, &key).await?;
+                tx.commit(value)
+            })
             .await?;
         let launched = match decided {
             Cancellation::Fenced => return Ok(DeliveryCancelled::Fenced),
@@ -444,10 +461,10 @@ impl Workspace {
     /// remains actionable.
     pub(crate) async fn retry_setup(&self, thread: ThreadId) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
-                require_thread(tx, thread).await?;
-                runs::ControlRun::open(tx, thread).await?;
-                Ok(())
+            .write(move |mut tx| async move {
+                require_thread(&mut tx, thread).await?;
+                runs::ControlRun::open(&mut tx, thread).await?;
+                tx.commit(())
             })
             .await
     }
@@ -463,12 +480,12 @@ impl Workspace {
         } = args;
         let changes = Changes { title, project };
         self.db
-            .write_revisioned(async move |tx| {
-                let record = StoredThread::require(tx, thread).await?;
+            .write_revisioned(move |mut tx| async move {
+                let record = StoredThread::require(&mut tx, thread).await?;
                 let in_worktree = record.worktree.is_some();
                 let current = record.metadata();
                 if let Patch::Set(project) = &changes.project {
-                    projects::StoredProject::require(tx, project).await?;
+                    projects::StoredProject::require(&mut tx, project).await?;
                 }
                 // A harness can echo the explicit title we just sent. Clearing
                 // that title must not immediately derive it from the echo.
@@ -478,7 +495,7 @@ impl Workspace {
                     .title
                     .filter(|title| !matches!(&current.title, Title::User(user) if user == title));
                 let prompt = match changes.title {
-                    Patch::Clear => runs::latest_prompt(tx, thread).await?,
+                    Patch::Clear => runs::latest_prompt(&mut tx, thread).await?,
                     Patch::Keep | Patch::Set(_) => None,
                 };
                 let updated = update(
@@ -490,11 +507,8 @@ impl Workspace {
                         prompt: prompt.as_deref(),
                     },
                 )?;
-                save_metadata(tx, thread, &updated).await?;
-                if updated.title != current.title {
-                    tx.work.insert(super::Work::Thread(thread));
-                }
-                Ok(thread_updated(&current, &updated))
+                save_metadata(&mut tx, thread, &current, &updated).await?;
+                tx.commit(thread_updated(&current, &updated))
             })
             .await
     }
@@ -603,25 +617,18 @@ impl Workspace {
     ) -> Result<Binding, Error> {
         let binding = self
             .db
-            .write(async move |tx| {
-                let binding = StoredThread::require(tx, thread).await?.into_binding();
+            .write(move |mut tx| async move {
+                let binding = StoredThread::require(&mut tx, thread).await?.into_binding();
                 if let Some(checkout) = removal {
                     if binding.checkout.worktree.as_deref() != Some(checkout.path.as_str()) {
                         return Err(TitleRejection::Moved.into());
                     }
-                    runs::Pending::Turns.forbid(tx, thread).await?;
-                    Self::require_unused(tx, &checkout.path, Some(thread)).await?;
-                    checkout.record(tx, thread).await?;
+                    runs::Pending::Turns.forbid(&mut tx, thread).await?;
+                    Self::require_unused(&mut tx, &checkout.path, Some(thread)).await?;
+                    checkout.record(&mut tx, thread).await?;
                 }
-                delegations::release_delegations_of(tx, thread).await?;
-                let thread_key = thread.stored();
-                sqlx::query!("DELETE FROM threads WHERE id = ?1", thread_key,)
-                    .execute(&mut **tx)
-                    .await?;
-                tx.after_views(move |views| {
-                    views.remove(thread);
-                });
-                Ok(binding)
+                tx.delete_thread(thread).await?;
+                tx.commit(binding)
             })
             .await?;
         drop(self.quiesce(thread).await?);
@@ -769,7 +776,7 @@ impl LaunchRequest {
     /// Validates the request and inserts its thread row.
     async fn create_thread(
         &self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         ws: &Workspace,
         thread: ThreadId,
         checkout: &Checkout,
@@ -780,7 +787,7 @@ impl LaunchRequest {
         let (harness, _) = ws.harness(args.harness.as_deref())?;
         // A peer delegating names its thread; a parent here must exist.
         if let Some(parent) = self.local_parent() {
-            require_thread(db, parent).await?;
+            require_thread(tx, parent).await?;
         }
         let session = SavedSession {
             desired: DesiredSession::new(
@@ -793,7 +800,7 @@ impl LaunchRequest {
             ..SavedSession::default()
         };
         create_thread_record(
-            db,
+            tx,
             &NewThread {
                 id: thread,
                 harness,
@@ -812,16 +819,12 @@ impl LaunchRequest {
     }
 
     /// Queues the launch prompt as the thread's first run.
-    async fn queue_prompt(
-        &self,
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<Option<RunId>, Error> {
+    async fn queue_prompt(&self, tx: &mut Tx, thread: ThreadId) -> Result<Option<RunId>, Error> {
         let Some(prompt) = &self.args.prompt else {
             return Ok(None);
         };
-        blobs::validate_prompt(db, prompt).await?;
-        Ok(Some(runs::enqueue(db, thread, NewRun::new(prompt)).await?))
+        blobs::validate_prompt(tx, prompt).await?;
+        Ok(Some(runs::enqueue(tx, thread, NewRun::new(prompt)).await?))
     }
 
     /// The parent thread when it lives in this environment, rather than on a
@@ -865,11 +868,11 @@ impl SavedSession {
     /// session.
     pub(in crate::workspace) async fn save(
         &self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
     ) -> Result<(), Error> {
-        self.desired.save(db, thread).await?;
-        self.observed.save(db, thread).await
+        self.desired.save(tx, thread).await?;
+        self.observed.save(tx, thread).await
     }
 }
 
@@ -894,11 +897,29 @@ pub(in crate::workspace) fn thread_updated(prior: &Metadata, next: &Metadata) ->
     }
 }
 
+/// Saves `metadata` over `current`. A new project shows in the thread's
+/// summary and state; new title text shows in its summary; and a title that
+/// changed text or owner wakes its task to rename the session to match.
 pub(in crate::workspace) async fn save_metadata(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
+    current: &Metadata,
     metadata: &Metadata,
 ) -> Result<(), Error> {
+    if metadata == current {
+        return Ok(());
+    }
+    if metadata.project != current.project {
+        tx.dirty.thread(thread);
+    }
+    if metadata.title() != current.title() {
+        tx.dirty.thread_summary(thread);
+    }
+    // Who owns the title decides whether the task renames the session, even
+    // when the text stays the same.
+    if metadata.title != current.title {
+        tx.dirty.work(Work::Thread(thread));
+    }
     let (title, user) = match &metadata.title {
         Title::Derived(title) => (title, false),
         Title::User(title) => (title, true),
@@ -914,7 +935,7 @@ pub(in crate::workspace) async fn save_metadata(
         user_value,
         metadata_project,
     )
-    .execute(db)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -1159,12 +1180,12 @@ pub(crate) async fn require_thread(db: &mut SqliteConnection, id: ThreadId) -> R
 
 /// Records activity on a thread now, moving its lifecycle as `change` says.
 pub(in crate::workspace) async fn touch(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     change: impl FnOnce(&Lifecycle) -> Lifecycle,
 ) -> Result<(), Error> {
-    let current = StoredThread::require(db, thread).await?.lifecycle();
-    save_lifecycle(db, thread, &change(&current)).await?;
+    let current = StoredThread::require(tx, thread).await?.lifecycle();
+    save_lifecycle(tx, thread, &change(&current)).await?;
     let thread_key = thread.stored();
     let now_value = now();
     sqlx::query!(
@@ -1172,13 +1193,14 @@ pub(in crate::workspace) async fn touch(
         thread_key,
         now_value,
     )
-    .execute(db)
+    .execute(&mut **tx)
     .await?;
+    tx.dirty.thread_summary(thread);
     Ok(())
 }
 
 pub(in crate::workspace) async fn save_lifecycle(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     lifecycle: &Lifecycle,
 ) -> Result<(), Error> {
@@ -1190,68 +1212,84 @@ pub(in crate::workspace) async fn save_lifecycle(
     let settled_at_value = settled_at;
     let archived_value = lifecycle.archived;
     let unread_value = lifecycle.unread;
-    sqlx::query!(
-        "UPDATE threads SET settled_at = ?2, archived = ?3, unread = ?4 WHERE id = ?1",
+    let changed = sqlx::query!(
+        "UPDATE threads SET settled_at = ?2, archived = ?3, unread = ?4
+         WHERE id = ?1 AND (settled_at IS NOT ?2 OR archived IS NOT ?3 OR unread IS NOT ?4)",
         thread_key,
         settled_at_value,
         archived_value,
         unread_value,
     )
-    .execute(db)
-    .await?;
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed != 0 {
+        tx.dirty.thread_summary(thread);
+    }
     Ok(())
 }
 
 pub(in crate::workspace) async fn set_title(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     title: &str,
 ) -> Result<(), Error> {
     let thread_key = thread.stored();
     let title_value = title;
-    sqlx::query!(
-        "UPDATE threads SET title = ?2 WHERE id = ?1",
+    let changed = sqlx::query!(
+        "UPDATE threads SET title = ?2 WHERE id = ?1 AND title IS NOT ?2",
         thread_key,
         title_value,
     )
-    .execute(db)
-    .await?;
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed != 0 {
+        tx.dirty.thread_summary(thread);
+    }
     Ok(())
 }
 
 /// Records why setup failed. The detail's presence is the thread's failure
 /// state.
 pub(in crate::workspace) async fn record_setup_failure(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     failure: &SetupFailure,
 ) -> Result<(), Error> {
     let columns = SetupFailureColumns::of(failure);
     let thread_key = thread.stored();
-    sqlx::query!(
-        "UPDATE threads SET setup_failure_reason = ?2, setup_failure_detail = ?3 WHERE id = ?1",
+    let changed = sqlx::query!(
+        "UPDATE threads SET setup_failure_reason = ?2, setup_failure_detail = ?3
+         WHERE id = ?1
+           AND (setup_failure_reason IS NOT ?2 OR setup_failure_detail IS NOT ?3)",
         thread_key,
         columns.reason,
         columns.detail,
     )
-    .execute(db)
-    .await?;
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed != 0 {
+        tx.dirty.thread(thread);
+    }
     Ok(())
 }
 
 /// Marks a thread read.
-pub(in crate::workspace) async fn mark_read(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<(), Error> {
-    require_thread(db, thread).await?;
+pub(in crate::workspace) async fn mark_read(tx: &mut Tx, thread: ThreadId) -> Result<(), Error> {
+    require_thread(tx, thread).await?;
     let thread_key = thread.stored();
-    sqlx::query!(
+    let changed = sqlx::query!(
         "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
         thread_key,
     )
-    .execute(db)
-    .await?;
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed != 0 {
+        tx.dirty.thread_summary(thread);
+    }
     Ok(())
 }
 
@@ -1298,7 +1336,7 @@ pub(in crate::workspace) struct NewThread<'a> {
 }
 
 pub(in crate::workspace) async fn create_thread_record(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     new: &NewThread<'_>,
 ) -> Result<ThreadId, Error> {
     let id = new.id;
@@ -1331,9 +1369,10 @@ pub(in crate::workspace) async fn create_thread_record(
         bot_value,
         additional_directories_json,
     )
-    .execute(&mut *db)
+    .execute(&mut **tx)
     .await?;
-    new.session.save(db, id).await?;
+    tx.thread_created(id, worktree_value, bot_value);
+    new.session.save(tx, id).await?;
     Ok(id)
 }
 
@@ -2002,14 +2041,14 @@ impl Workspace {
         let TriageThread { thread, action } = request;
         let committed = self
             .db
-            .write_revisioned(async move |tx| {
-                let (prior, activity) = lifecycle(tx, thread).await?;
+            .write_revisioned(move |mut tx| async move {
+                let (prior, activity) = lifecycle(&mut tx, thread).await?;
                 let lifecycle = activity.run.triage(&prior, action, now())?;
-                save_lifecycle(tx, thread, &lifecycle).await?;
+                save_lifecycle(&mut tx, thread, &lifecycle).await?;
                 let housekeeping = if lifecycle.archived == prior.archived {
                     None
                 } else {
-                    let binding = StoredThread::require(tx, thread).await?.into_binding();
+                    let binding = StoredThread::require(&mut tx, thread).await?.into_binding();
                     let command = if lifecycle.archived {
                         Housekeeping::Archive
                     } else {
@@ -2017,7 +2056,7 @@ impl Workspace {
                     };
                     Some(ThreadMsg::Housekeep(Box::new(binding), command))
                 };
-                Ok((Triaged { prior, lifecycle }, housekeeping))
+                tx.commit((Triaged { prior, lifecycle }, housekeeping))
             })
             .await?;
         let (value, housekeeping) = committed.value;

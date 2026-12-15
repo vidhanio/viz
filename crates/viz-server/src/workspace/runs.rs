@@ -14,8 +14,10 @@ use viz_protocol::{
 };
 
 use super::{
+    Work,
     bots::{outbox, reactions},
     columns::{PromptOwner, StoredPrompt, UsageColumns},
+    db::Tx,
     delivery::{ClaimInput, Delivery},
     requests,
     threads::{self, StoredThread},
@@ -153,7 +155,7 @@ impl ControlRun {
     }
 
     async fn insert(
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         id: RunId,
         kind: Origin,
@@ -173,24 +175,22 @@ impl ControlRun {
             configuration,
             prompt.json(),
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
+        tx.dirty.run(thread);
         Ok(Self { thread, id })
     }
 
     /// Queues an `open` run that opens the thread's ACP session with no
     /// prompt to run.
-    pub(in crate::workspace) async fn open(
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<Self, Error> {
-        Self::insert(db, thread, RunId::new(), Origin::Open, None).await
+    pub(in crate::workspace) async fn open(tx: &mut Tx, thread: ThreadId) -> Result<Self, Error> {
+        Self::insert(tx, thread, RunId::new(), Origin::Open, None).await
     }
 
     /// Records that this run applied. Returns whether it was still queued:
     /// `false` means it was already settled or its thread is gone, and its
     /// effect must not be applied.
-    pub(super) async fn complete(self, db: &mut SqliteConnection) -> Result<bool, Error> {
+    pub(super) async fn complete(self, tx: &mut Tx) -> Result<bool, Error> {
         let run_key = self.id.stored();
         let thread_key = self.thread.stored();
         let changed = sqlx::query!(
@@ -200,15 +200,18 @@ impl ControlRun {
             run_key,
             thread_key,
         )
-        .execute(db)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
+        if changed != 0 {
+            tx.dirty.run(self.thread);
+        }
         Ok(changed == 1)
     }
 
     /// Records that this run failed with `error`. Returns whether it was
     /// still queued, as [`Self::complete`] does.
-    pub(super) async fn fail(self, db: &mut SqliteConnection, error: &str) -> Result<bool, Error> {
+    pub(super) async fn fail(self, tx: &mut Tx, error: &str) -> Result<bool, Error> {
         let run_key = self.id.stored();
         let thread_key = self.thread.stored();
         let changed = sqlx::query!(
@@ -219,9 +222,12 @@ impl ControlRun {
             thread_key,
             error,
         )
-        .execute(db)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
+        if changed != 0 {
+            tx.dirty.run(self.thread);
+        }
         Ok(changed == 1)
     }
 
@@ -262,14 +268,14 @@ impl Configuration {
     /// reaches the queue head.
     pub(in crate::workspace) async fn enqueue(
         &self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         id: RunId,
     ) -> Result<ControlRun, Error> {
         let kind = self.origin();
-        let run = ControlRun::insert(db, thread, id, kind, Some(self)).await?;
+        let run = ControlRun::insert(tx, thread, id, kind, Some(self)).await?;
         if kind == Origin::Switch {
-            ControlRun::open(db, thread).await?;
+            ControlRun::open(tx, thread).await?;
         }
         Ok(run)
     }
@@ -515,13 +521,13 @@ impl<'a> NewRun<'a> {
 /// Queues a resume, asking the agent to continue where it stopped; it steers
 /// `steers` when that run is still going.
 pub(super) async fn enqueue_resume(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     steers: Option<RunId>,
 ) -> Result<RunId, Error> {
     let resume = Prompt::new(RESUME_PROMPT);
     enqueue(
-        db,
+        tx,
         thread,
         NewRun {
             origin: Origin::Resume,
@@ -535,12 +541,12 @@ pub(super) async fn enqueue_resume(
 /// Queues `prompt` in a bot's home `thread` for a reminder come due. It
 /// waits behind the running turn rather than steering it.
 pub(super) async fn enqueue_reminder(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     prompt: &Prompt,
 ) -> Result<RunId, Error> {
     enqueue(
-        db,
+        tx,
         thread,
         NewRun {
             origin: Origin::Reminder,
@@ -553,12 +559,12 @@ pub(super) async fn enqueue_reminder(
 /// Queues `prompt` in a bot's home `thread` for a schedule come due, like
 /// a reminder.
 pub(super) async fn enqueue_schedule(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     prompt: &Prompt,
 ) -> Result<RunId, Error> {
     enqueue(
-        db,
+        tx,
         thread,
         NewRun {
             origin: Origin::Schedule,
@@ -571,12 +577,12 @@ pub(super) async fn enqueue_schedule(
 /// Queues `prompt` in a bot's home `thread` for a direct message from its
 /// owner, like a reminder: each message is its own run.
 pub(super) async fn enqueue_message(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     prompt: &Prompt,
 ) -> Result<RunId, Error> {
     enqueue(
-        db,
+        tx,
         thread,
         NewRun {
             origin: Origin::Message,
@@ -598,7 +604,7 @@ pub(super) async fn origin(db: &mut SqliteConnection, run: RunId) -> Result<Orig
 /// Records user input on `thread`: appends to its single pending user input
 /// if one is already waiting, otherwise inserts a new queued prompt run.
 pub(super) async fn enqueue_user_input(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     prompt: &Prompt,
     steers: Option<RunId>,
@@ -615,11 +621,11 @@ pub(super) async fn enqueue_user_input(
                              AND c.kind IN ('configure', 'switch', 'open'))",
         thread_key,
     )
-    .fetch_optional(&mut *db)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = pending else {
         return enqueue(
-            db,
+            tx,
             thread,
             NewRun {
                 steers,
@@ -635,7 +641,7 @@ pub(super) async fn enqueue_user_input(
             "this input would change the pending prompt's references; send it after the pending prompt starts",
         )
     })?;
-    super::blobs::validate_prompt(db, &merged).await?;
+    super::blobs::validate_prompt(tx, &merged).await?;
     let stored = StoredPrompt::of(&merged)?;
     let steers_key = steers.map(StoredId::stored);
     sqlx::query!(
@@ -644,15 +650,17 @@ pub(super) async fn enqueue_user_input(
         stored.json(),
         steers_key,
     )
-    .execute(&mut *db)
+    .execute(&mut **tx)
     .await?;
-    stored.pin(db, PromptOwner::Run(id)).await?;
-    record_input_activity(db, thread, &merged, Origin::Prompt).await?;
+    // The merged prompt, and any steer it now asks for, are its task's.
+    tx.dirty.work(Work::Thread(thread));
+    stored.pin(tx, PromptOwner::Run(id)).await?;
+    record_input_activity(tx, thread, &merged, Origin::Prompt).await?;
     Ok(id)
 }
 
 pub(super) async fn enqueue(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     new: NewRun<'_>,
 ) -> Result<RunId, Error> {
@@ -675,33 +683,34 @@ pub(super) async fn enqueue(
         steers_key,
         retries_key,
     )
-    .execute(&mut *db)
+    .execute(&mut **tx)
     .await?;
-    prompt.pin(db, PromptOwner::Run(id)).await?;
-    record_input_activity(db, thread, new.prompt, new.origin).await?;
+    tx.dirty.run(thread);
+    prompt.pin(tx, PromptOwner::Run(id)).await?;
+    record_input_activity(tx, thread, new.prompt, new.origin).await?;
     Ok(id)
 }
 
 async fn record_input_activity(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     prompt: &Prompt,
     origin: Origin,
 ) -> Result<(), Error> {
-    let record = StoredThread::require(db, thread).await?;
+    let record = StoredThread::require(tx, thread).await?;
     let title = threads::enqueue(record.title, &prompt.display_text());
-    threads::set_title(db, thread, &title).await?;
+    threads::set_title(tx, thread, &title).await?;
     if origin == Origin::Prompt {
-        threads::touch(db, thread, threads::on_input).await?;
+        threads::touch(tx, thread, threads::on_input).await?;
         let thread_key = thread.stored();
         sqlx::query!(
             "UPDATE threads SET last_input_at = updated_at WHERE id = ?1",
             thread_key,
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
     } else {
-        threads::touch(db, thread, threads::on_agent_activity).await?;
+        threads::touch(tx, thread, threads::on_agent_activity).await?;
     }
     Ok(())
 }
@@ -1044,12 +1053,12 @@ impl PromptHead<StagedStart> {
     /// and claims the merged prompt.
     pub(super) async fn claim(
         self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         segment: SegmentId,
         input: ClaimInput,
     ) -> Result<Option<Started>, Error> {
-        let (claim, head) = next(db, thread).await?;
+        let (claim, head) = next(tx, thread).await?;
         let Some(Head::Prompt(current)) = head else {
             return Ok(None);
         };
@@ -1064,11 +1073,11 @@ impl PromptHead<StagedStart> {
         } = self;
         let entry = match start {
             StagedStart::Existing(entry) => entry,
-            StagedStart::Prepared(entry) => entry.insert(db, thread, None).await?,
+            StagedStart::Prepared(entry) => entry.insert(tx, thread, None).await?,
         };
         let ClaimInput { briefing, draft } = input;
         let delivery = Delivery::freeze(
-            db,
+            tx,
             thread,
             segment,
             id,
@@ -1085,7 +1094,7 @@ impl PromptHead<StagedStart> {
             entry,
             segment,
         };
-        let attempt = BoundAttempt::claim(db, binding, &delivery).await?;
+        let attempt = BoundAttempt::claim(tx, binding, &delivery).await?;
         Ok(Some(Started { attempt, delivery }))
     }
 
@@ -1093,12 +1102,12 @@ impl PromptHead<StagedStart> {
     /// be claimed. Leaves it queued if another prompt replaced it.
     pub(super) async fn fail_unstarted(
         self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         failure: Settlement,
         watched: Watched,
     ) -> Result<bool, Error> {
-        let (claim, head) = next(db, thread).await?;
+        let (claim, head) = next(tx, thread).await?;
         let Some(Head::Prompt(current)) = head else {
             return Ok(false);
         };
@@ -1113,7 +1122,7 @@ impl PromptHead<StagedStart> {
             ));
         }
         let entry = PreparedEntry::inline(&NewEntry::Run(end.clone()))?
-            .insert(db, thread, None)
+            .insert(tx, thread, None)
             .await?;
         let failure = end.failure.as_ref();
         let run = self.id;
@@ -1138,16 +1147,17 @@ impl PromptHead<StagedStart> {
             retry_at,
             thread_key,
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
         if failed.rows_affected() != 1 {
             return Err(Error::corrupt(format_args!(
                 "run {run} was no longer queued to fail before claim"
             )));
         }
-        requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
-        outbox::queue_answer(db, run, outbox::Answer::Failed).await?;
-        threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await?;
+        tx.dirty.run(thread);
+        requests::withdraw_pending(tx, Some(run), requests::on_settle(ended)).await?;
+        outbox::queue_answer(tx, run, outbox::Answer::Failed).await?;
+        threads::touch(tx, thread, |current| threads::on_run_end(current, watched)).await?;
         Ok(true)
     }
 }
@@ -1156,14 +1166,14 @@ impl PromptHead<StagedStart> {
 /// `segment`, the thread's open one, whose session produced the output it
 /// holds.
 pub(super) async fn begin_unprompted(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     segment: SegmentId,
 ) -> Result<(BoundAttempt, EntryId), Error> {
     let entry = PreparedEntry::inline(&NewEntry::Continued)?
-        .insert(db, thread, None)
+        .insert(tx, thread, None)
         .await?;
-    let saved = StoredThread::require(db, thread).await?.saved_session();
+    let saved = StoredThread::require(tx, thread).await?.saved_session();
     let model = saved.held_model();
     let run = RunId::new();
     let run_key = run.stored();
@@ -1183,14 +1193,15 @@ pub(super) async fn begin_unprompted(
         segment_key,
         model,
     )
-    .execute(&mut *db)
+    .execute(&mut **tx)
     .await?;
     if inserted.rows_affected() != 1 {
         return Err(Error::unavailable(format!(
             "segment {segment} is no longer the thread's open segment"
         )));
     }
-    threads::touch(db, thread, threads::on_agent_activity).await?;
+    tx.dirty.run(thread);
+    threads::touch(tx, thread, threads::on_agent_activity).await?;
     Ok((BoundAttempt { run, segment }, entry))
 }
 
@@ -1249,7 +1260,7 @@ impl BoundAttempt {
     /// unless the run is still queued and the segment is still open and owned
     /// by the thread.
     pub(super) async fn claim(
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         binding: ClaimBinding,
         delivery: &Delivery,
     ) -> Result<Self, Error> {
@@ -1259,7 +1270,7 @@ impl BoundAttempt {
             entry,
             segment,
         } = binding;
-        let saved = StoredThread::require(db, thread).await?.saved_session();
+        let saved = StoredThread::require(tx, thread).await?.saved_session();
         let model = saved.held_model();
         let run_key = run.stored();
         let thread_key = thread.stored();
@@ -1279,13 +1290,14 @@ impl BoundAttempt {
             model,
             delivery_json,
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
         if bound.rows_affected() != 1 {
             return Err(Error::unavailable(format!(
                 "run {run} is no longer waiting for the open segment {segment}"
             )));
         }
+        tx.dirty.run(thread);
         Ok(Self { run, segment })
     }
 
@@ -1569,19 +1581,19 @@ impl BoundAttempt {
     )]
     pub(super) async fn settle_run(
         &self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         natural: Settlement,
         natural_end: PreparedEntry,
         watched: Watched,
         delivered: Option<DeliveredPrompt>,
     ) -> Result<(), Error> {
-        if let Some(settlement) = self.committed_stop(db).await? {
+        if let Some(settlement) = self.committed_stop(tx).await? {
             let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-            self.settle(db, thread, settlement, prepared, watched, delivered)
+            self.settle(tx, thread, settlement, prepared, watched, delivered)
                 .await
         } else {
-            self.settle(db, thread, natural, natural_end, watched, delivered)
+            self.settle(tx, thread, natural, natural_end, watched, delivered)
                 .await
         }
     }
@@ -1590,18 +1602,18 @@ impl BoundAttempt {
     /// creating its end entry in the transaction. For owners that end a run:
     /// a stop, recovery, or a turn whose own settlement failed.
     pub(super) async fn settle_running(
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         run: RunId,
         natural: Settlement,
         watched: Watched,
     ) -> Result<(), Error> {
-        let attempt = Self::running(db, run)
+        let attempt = Self::running(tx, run)
             .await?
             .ok_or_else(|| Error::corrupt(format_args!("run {run} is not running to settle")))?;
         let prepared = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
         attempt
-            .settle_run(db, thread, natural, prepared, watched, None)
+            .settle_run(tx, thread, natural, prepared, watched, None)
             .await
     }
 
@@ -1611,7 +1623,7 @@ impl BoundAttempt {
     )]
     async fn settle(
         &self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         settlement: Settlement,
         prepared: PreparedEntry,
@@ -1619,14 +1631,15 @@ impl BoundAttempt {
         delivered: Option<DeliveredPrompt>,
     ) -> Result<(), Error> {
         if let Some(delivered) = delivered {
-            self.record_delivered(db, delivered).await?;
+            self.record_delivered(tx, delivered).await?;
         }
-        let entry = prepared.insert(db, thread, None).await?;
-        self.record(db, &settlement, entry).await?;
+        let entry = prepared.insert(tx, thread, None).await?;
+        self.record(tx, &settlement, entry).await?;
+        tx.dirty.run(thread);
         let Settlement { status, end } = settlement;
         let ended: RunStatus = status.into();
         let run = self.run;
-        requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
+        requests::withdraw_pending(tx, Some(run), requests::on_settle(ended)).await?;
         let answer = match ended {
             RunStatus::Completed => end.answer.as_deref().map(outbox::Answer::Final),
             RunStatus::Cancelled => Some(outbox::Answer::Stopped),
@@ -1635,23 +1648,19 @@ impl BoundAttempt {
             RunStatus::Queued | RunStatus::Running | RunStatus::Interrupted => None,
         };
         if let Some(answer) = answer {
-            outbox::queue_answer(db, run, answer).await?;
+            outbox::queue_answer(tx, run, answer).await?;
         }
-        threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
+        threads::touch(tx, thread, |current| threads::on_run_end(current, watched)).await
     }
 
     /// Ends this running attempt without an end entry after the same stop
     /// verdict every other settlement path reads.
-    pub(super) async fn mark_unsettled(
-        &self,
-        db: &mut SqliteConnection,
-        message: &str,
-    ) -> Result<(), Error> {
+    pub(super) async fn mark_unsettled(&self, tx: &mut Tx, message: &str) -> Result<(), Error> {
         let settlement = self
-            .committed_stop(db)
+            .committed_stop(tx)
             .await?
             .unwrap_or_else(|| Settlement::unrecorded(message.to_owned()));
-        self.release_without_entry(db, settlement).await
+        self.release_without_entry(tx, settlement).await
     }
 
     /// Writes a terminal state without an end entry, fenced by this attempt
@@ -1659,7 +1668,7 @@ impl BoundAttempt {
     /// stop verdict.
     async fn release_without_entry(
         &self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         settlement: Settlement,
     ) -> Result<(), Error> {
         let Settlement { status, end } = settlement;
@@ -1674,7 +1683,7 @@ impl BoundAttempt {
         let failure_reason = failure.map(|failure| failure_name(failure.reason));
         let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
         let retry_at = failure.and_then(|failure| failure.retry_at);
-        let changed = sqlx::query!(
+        let released = sqlx::query_scalar!(
             "UPDATE runs SET status = ?2, answer = NULL, error = ?3, end_entry = NULL,
              usage_context_used = NULL, usage_context_size = NULL, usage_cost_currency = NULL,
              usage_cost_amount = NULL, usage_total_tokens = NULL, usage_input_tokens = NULL,
@@ -1684,7 +1693,8 @@ impl BoundAttempt {
              WHERE id = ?1 AND status = 'running' AND segment = ?7
                AND EXISTS (SELECT 1 FROM segments s
                            WHERE s.id = ?7 AND s.thread = runs.thread
-                             AND s.closed_at IS NULL)",
+                             AND s.closed_at IS NULL)
+             RETURNING thread",
             run_key,
             ended_status,
             error_value,
@@ -1693,11 +1703,11 @@ impl BoundAttempt {
             retry_at,
             segment_key,
         )
-        .execute(&mut *db)
-        .await?
-        .rows_affected();
-        if changed != 0 {
-            requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(thread) = released {
+            tx.dirty.run(ThreadId::from_stored(&thread)?);
+            requests::withdraw_pending(tx, Some(run), requests::on_settle(ended)).await?;
         }
         Ok(())
     }
@@ -1775,16 +1785,21 @@ fn decode_failure(
 
 /// Records the stop intent for a running run. It is written in the same
 /// transaction that withdraws the run's requests and signals its worker.
-pub(super) async fn request_stop(db: &mut SqliteConnection, run: RunId) -> Result<(), Error> {
+pub(super) async fn request_stop(tx: &mut Tx, run: RunId) -> Result<(), Error> {
     let run_key = run.stored();
     let now_value = super::now();
-    sqlx::query!(
-        "UPDATE runs SET stop_requested_at = ?2 WHERE id = ?1 AND status = 'running'",
+    let stopped = sqlx::query_scalar!(
+        "UPDATE runs SET stop_requested_at = ?2 WHERE id = ?1 AND status = 'running'
+         RETURNING thread",
         run_key,
         now_value,
     )
-    .execute(&mut *db)
+    .fetch_optional(&mut **tx)
     .await?;
+    // No projection shows the intent; the thread's task acts on it.
+    if let Some(thread) = stopped {
+        tx.dirty.work(Work::Thread(ThreadId::from_stored(&thread)?));
+    }
     Ok(())
 }
 
@@ -1854,10 +1869,10 @@ async fn resume_limit_reached(db: &mut SqliteConnection, thread: ThreadId) -> Re
 /// the owning bot is no longer declared, or repeated interruptions exhausted
 /// automatic recovery.
 pub(super) async fn recover(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     declared_bots: &super::bots::Declarations,
 ) -> Result<(), Error> {
-    requests::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
+    requests::withdraw_pending(tx, None, viz_protocol::Withdrawal::Restarted).await?;
     let running = sqlx::query!(
         "SELECT r.id, r.thread, r.kind, r.retries,
             r.stop_requested_at IS NOT NULL AS stopped,
@@ -1868,7 +1883,7 @@ pub(super) async fn recover(
          LEFT JOIN dreams d ON d.thread = t.id
          WHERE r.status = 'running'",
     )
-    .fetch_all(&mut *db)
+    .fetch_all(&mut **tx)
     .await?;
     let resume = Prompt::new(RESUME_PROMPT);
     for row in running {
@@ -1883,20 +1898,20 @@ pub(super) async fn recover(
         if row.stopped == 0
             && !undeclared_bot
             && origin == Origin::Resume
-            && resume_limit_reached(db, thread).await?
+            && resume_limit_reached(tx, thread).await?
         {
             settlement.end.error = Some(
                 "Stopped resuming after 3 interruptions without progress. Send a message to continue.".into(),
             );
-            BoundAttempt::settle_running(db, thread, run, settlement, Watched::Unwatched).await?;
-            outbox::queue_answer(db, run, outbox::Answer::GaveUp).await?;
+            BoundAttempt::settle_running(tx, thread, run, settlement, Watched::Unwatched).await?;
+            outbox::queue_answer(tx, run, outbox::Answer::GaveUp).await?;
             continue;
         }
-        BoundAttempt::settle_running(db, thread, run, settlement, Watched::Unwatched).await?;
+        BoundAttempt::settle_running(tx, thread, run, settlement, Watched::Unwatched).await?;
         let retries = retry_target(origin, row.accepted, run, row.retries.as_deref())?;
         if row.stopped == 0 && !undeclared_bot {
             let continuation = enqueue(
-                db,
+                tx,
                 thread,
                 NewRun {
                     origin: Origin::Resume,
@@ -1906,10 +1921,10 @@ pub(super) async fn recover(
                 },
             )
             .await?;
-            outbox::continue_answering(db, run, continuation).await?;
+            outbox::continue_answering(tx, run, continuation).await?;
         }
     }
-    cancel_undeclared_bot_runs(db, declared_bots).await
+    cancel_undeclared_bot_runs(tx, declared_bots).await
 }
 
 /// Returns which interrupted run a recovery continuation still needs to retry.
@@ -1942,7 +1957,7 @@ fn retry_target(
 
 /// Cancels queued home or dream runs whose owning bot is no longer declared.
 async fn cancel_undeclared_bot_runs(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     declared_bots: &super::bots::Declarations,
 ) -> Result<(), Error> {
     let queued_bot_runs = sqlx::query!(
@@ -1952,17 +1967,21 @@ async fn cancel_undeclared_bot_runs(
          LEFT JOIN dreams d ON d.thread = t.id
          WHERE r.status = 'queued' AND COALESCE(t.bot, d.bot) IS NOT NULL",
     )
-    .fetch_all(&mut *db)
+    .fetch_all(&mut **tx)
     .await?;
     for row in queued_bot_runs {
         if !declared_bots.is_declared(&row.owner_bot) {
-            sqlx::query!(
+            let cancelled = sqlx::query_scalar!(
                 "UPDATE runs SET status = 'cancelled', error = 'bot is no longer declared'
-                 WHERE id = ?1 AND status = 'queued'",
+                 WHERE id = ?1 AND status = 'queued'
+                 RETURNING thread",
                 row.id,
             )
-            .execute(&mut *db)
+            .fetch_optional(&mut **tx)
             .await?;
+            if let Some(thread) = cancelled {
+                tx.dirty.run(ThreadId::from_stored(&thread)?);
+            }
         }
     }
     Ok(())
@@ -1975,16 +1994,16 @@ pub(super) const RESUME_PROMPT: &str = "Continue from where you left off.";
 /// any pending user prompt cancelled by the stop so the caller can move it
 /// into the thread's draft in the same transaction.
 pub(super) async fn cancel(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     scope: StopScope,
 ) -> Result<Cancellation, Error> {
-    let active = active_run_from(db, thread).await?;
+    let active = active_run_from(tx, thread).await?;
     match scope {
         StopScope::Turn | StopScope::All => {
-            let returned_prompts = cancel_queued(db, thread, None).await?;
+            let returned_prompts = cancel_queued(tx, thread, None).await?;
             if let Some(active) = active {
-                request_stop(db, active).await?;
+                request_stop(tx, active).await?;
             }
             Ok(Cancellation {
                 active,
@@ -1992,7 +2011,7 @@ pub(super) async fn cancel(
             })
         }
         StopScope::Run { run } if active == Some(run) => {
-            request_stop(db, run).await?;
+            request_stop(tx, run).await?;
             Ok(Cancellation {
                 active: Some(run),
                 returned_prompts: Vec::new(),
@@ -2000,7 +2019,7 @@ pub(super) async fn cancel(
         }
         StopScope::Run { run } => Ok(Cancellation {
             active: None,
-            returned_prompts: cancel_queued(db, thread, Some(run)).await?,
+            returned_prompts: cancel_queued(tx, thread, Some(run)).await?,
         }),
     }
 }
@@ -2008,7 +2027,7 @@ pub(super) async fn cancel(
 /// Cancels the thread's queued runs, or only `run`, before dispatch. Returns
 /// the pending user prompt among them, which goes back to the thread's draft.
 async fn cancel_queued(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     only: Option<RunId>,
 ) -> Result<Vec<Prompt>, Error> {
@@ -2022,7 +2041,7 @@ async fn cancel_queued(
         thread_key,
         run_key,
     )
-    .fetch_all(&mut *db)
+    .fetch_all(&mut **tx)
     .await?;
     let mut returned = Vec::with_capacity(pending.len());
     for row in pending {
@@ -2035,12 +2054,12 @@ async fn cancel_queued(
         thread_key,
         run_key,
     )
-    .fetch_all(&mut *db)
+    .fetch_all(&mut **tx)
     .await?;
     for run in answering {
-        outbox::queue_answer(db, RunId::from_stored(&run)?, outbox::Answer::Stopped).await?;
+        outbox::queue_answer(tx, RunId::from_stored(&run)?, outbox::Answer::Stopped).await?;
     }
-    sqlx::query!(
+    let cancelled = sqlx::query!(
         "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
          WHERE thread = ?1 AND status = 'queued'
            AND kind NOT IN ('configure', 'switch', 'open')
@@ -2048,8 +2067,12 @@ async fn cancel_queued(
         thread_key,
         run_key,
     )
-    .execute(&mut *db)
-    .await?;
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if cancelled != 0 {
+        tx.dirty.run(thread);
+    }
     Ok(returned)
 }
 
@@ -2322,7 +2345,7 @@ impl Settlement {
     reason = "cloning settled runs copies every run column and prompt reference atomically"
 )]
 pub(in crate::workspace) async fn clone_settled_runs(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     source: ThreadId,
     dest: ThreadId,
     entry_map: &std::collections::HashMap<EntryId, EntryId>,
@@ -2340,7 +2363,7 @@ pub(in crate::workspace) async fn clone_settled_runs(
          ORDER BY seq ASC",
         source_key,
     )
-    .fetch_all(&mut *db)
+    .fetch_all(&mut **tx)
     .await?;
     for row in rows {
         let new_run = RunId::new();
@@ -2383,9 +2406,10 @@ pub(in crate::workspace) async fn clone_settled_runs(
             row.retry_at,
             row.stop_requested_at,
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
-        stored.pin(db, PromptOwner::Run(new_run)).await?;
+        stored.pin(tx, PromptOwner::Run(new_run)).await?;
+        tx.dirty.run(dest);
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ use viz_protocol::{
 };
 use viz_transcript::Seed;
 
-use super::{Workspace, entry_store, threads::require_thread};
+use super::{Workspace, db::Tx, entry_store, threads::require_thread};
 use crate::{
     acp::Output,
     error::Error,
@@ -124,7 +124,7 @@ impl PreparedEntry {
     /// Appends the entry to `thread`; a tool call is keyed by `session` too.
     pub(super) async fn insert(
         self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         session: Option<&str>,
     ) -> Result<EntryId, Error> {
@@ -148,11 +148,12 @@ impl PreparedEntry {
             blob,
             size,
         )
-        .fetch_one(&mut *db)
+        .fetch_one(&mut **tx)
         .await?;
-        self.name_blobs(db, id).await?;
+        tx.dirty.entry(id);
+        self.name_blobs(tx, id).await?;
         if let Some(text) = self.search_text {
-            index(db, seq, &text).await?;
+            index(tx, seq, &text).await?;
         }
         Ok(id)
     }
@@ -274,6 +275,8 @@ async fn rewrite_compaction_payload(
     clippy::too_many_lines,
     reason = "cloning a thread walks its entries in order, copying ids, payloads, blob refs, and search text"
 )]
+/// Copies `source`'s entries into `dest`, a thread this transaction creates.
+/// No one can watch `dest` before it commits, so the copies mark nothing.
 pub(in crate::workspace) async fn clone_entries(
     db: &mut SqliteConnection,
     source: ThreadId,
@@ -635,7 +638,7 @@ async fn stored_tool(
 impl Publication {
     pub(in crate::workspace) async fn publish(
         self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         thread: ThreadId,
         session: &str,
     ) -> Result<(), Error> {
@@ -659,13 +662,13 @@ impl Publication {
                         thread_key,
                         key,
                     )
-                    .fetch_optional(&mut *db)
+                    .fetch_optional(&mut **tx)
                     .await?
                 } else {
                     None
                 };
                 let Some(row) = prior else {
-                    prepared.insert(db, thread, Some(session)).await?;
+                    prepared.insert(tx, thread, Some(session)).await?;
                     return Ok(());
                 };
                 if row.data == prepared.data {
@@ -687,15 +690,16 @@ impl Publication {
             blob_value,
             bytes_value,
         )
-        .fetch_optional(&mut *db)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| Error::corrupt("missing transcript entry"))?;
-        prepared.name_blobs(db, id).await?;
+        tx.dirty.entry(id);
+        prepared.name_blobs(tx, id).await?;
         if let Some(text) = &prepared.search_text {
             sqlx::query!("DELETE FROM search_entries WHERE rowid = ?1", seq)
-                .execute(&mut *db)
+                .execute(&mut **tx)
                 .await?;
-            index(db, seq, text).await?;
+            index(tx, seq, text).await?;
         }
         Ok(())
     }

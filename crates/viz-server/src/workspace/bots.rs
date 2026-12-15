@@ -605,13 +605,13 @@ impl Workspace {
     pub(crate) async fn bot_home(&self, handle: BotHandle) -> Result<ThreadId, Error> {
         let runner = self.bot_runner(handle)?;
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let key = runner.handle.as_str();
                 let home = sqlx::query_scalar!("SELECT id FROM threads WHERE bot = ?1", key)
-                    .fetch_optional(&mut **tx)
+                    .fetch_optional(&mut *tx)
                     .await?;
                 if let Some(home) = home {
-                    return ThreadId::from_stored(&home);
+                    return tx.commit(ThreadId::from_stored(&home)?);
                 }
                 let thread = ThreadId::new();
                 let checkout = Checkout {
@@ -619,15 +619,15 @@ impl Workspace {
                     worktree: None,
                 };
                 threads::create_thread_record(
-                    tx,
+                    &mut tx,
                     &NewThread {
                         bot: Some(&runner.handle),
                         ..runner.thread(thread, &checkout, &runner.name)
                     },
                 )
                 .await?;
-                super::runs::ControlRun::open(tx, thread).await?;
-                Ok(thread)
+                super::runs::ControlRun::open(&mut tx, thread).await?;
+                tx.commit(thread)
             })
             .await
     }

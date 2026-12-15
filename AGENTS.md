@@ -54,7 +54,7 @@ Read deeper guides only when working in that area (`arch.rs` enforces the crate 
 | `viz` | Single binary: CLI, daemon, desktop/TUI launch, `tests/arch.rs`, `tests/e2e/` |
 
 - **Active plan & waves:** [PLAN.md](PLAN.md)
-- **Server (migrations, change capture, sandboxes):** [crates/viz-server/AGENTS.md](crates/viz-server/AGENTS.md)
+- **Server (migrations, dirty marks, sandboxes):** [crates/viz-server/AGENTS.md](crates/viz-server/AGENTS.md)
 - **Desktop (Rune UI, `app-audit`, headless scenes):** [crates/viz-desktop/AGENTS.md](crates/viz-desktop/AGENTS.md)
 - **Mechanical checks:** [crates/viz/tests/arch.rs](crates/viz/tests/arch.rs) · **Config example:** [config.example.toml](config.example.toml)
 

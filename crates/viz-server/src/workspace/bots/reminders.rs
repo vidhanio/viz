@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use sqlx::SqliteConnection;
 use viz_protocol::{BotHandle, Prompt, Reminder, ReminderId, ReminderState, RunId};
 
-use super::super::{StoredId as _, Workspace, runs};
+use super::super::{StoredId as _, Workspace, dirty::Work, runs};
 use crate::{error::Error, rpc::AgentAuthority};
 
 /// The most a reminder's text holds, in bytes.
@@ -84,8 +84,8 @@ impl Workspace {
         };
         let row = reminder.clone();
         self.db
-            .write(async move |tx| {
-                authority.authorize(tx).await?;
+            .write(move |mut tx| async move {
+                authority.authorize(&mut tx).await?;
                 let id = row.id.stored();
                 let bot = row.bot.as_str();
                 let due = row.due.as_millisecond();
@@ -96,9 +96,10 @@ impl Workspace {
                     due,
                     row.text
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.dirty.work(Work::Reminders);
+                tx.commit(())
             })
             .await?;
         Ok(reminder)
@@ -113,28 +114,30 @@ impl Workspace {
         authority: Option<AgentAuthority>,
     ) -> Result<Reminder, Error> {
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 if let Some(authority) = authority {
-                    authority.authorize(tx).await?;
+                    authority.authorize(&mut tx).await?;
                 }
-                let row = Row::read(tx, reminder)
+                let row = Row::read(&mut tx, reminder)
                     .await?
                     .filter(|row| bot.as_ref().is_none_or(|bot| bot.as_str() == row.bot))
                     .ok_or(Error::NoReminder(reminder))?;
                 if row.state != "pending" {
-                    return row.into_wire();
+                    return tx.commit(row.into_wire()?);
                 }
                 let key = reminder.stored();
                 sqlx::query!(
                     "UPDATE reminders SET state = 'cancelled' WHERE id = ?1",
                     key
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Row::read(tx, reminder)
+                tx.dirty.work(Work::Reminders);
+                let value = Row::read(&mut tx, reminder)
                     .await?
                     .ok_or(Error::NoReminder(reminder))?
-                    .into_wire()
+                    .into_wire()?;
+                tx.commit(value)
             })
             .await
     }
@@ -214,28 +217,29 @@ impl Workspace {
         let reminder = ReminderId::from_stored(id)?;
         let home = self.bot_home(bot).await?;
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let key = reminder.stored();
                 let text = sqlx::query_scalar!(
                     "SELECT text FROM reminders WHERE id = ?1 AND state = 'pending'",
                     key
                 )
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await?;
                 let Some(text) = text else {
-                    return Ok(());
+                    return tx.commit(());
                 };
                 let prompt = Prompt::new(format!("Your reminder is due: {text}"));
-                let run = runs::enqueue_reminder(tx, home, &prompt).await?;
+                let run = runs::enqueue_reminder(&mut tx, home, &prompt).await?;
                 let run_key = run.stored();
                 sqlx::query!(
                     "UPDATE reminders SET state = 'fired', run = ?2 WHERE id = ?1",
                     key,
                     run_key
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                tx.dirty.work(Work::Reminders);
+                tx.commit(())
             })
             .await
     }

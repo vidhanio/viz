@@ -117,7 +117,7 @@ impl OpenSegment {
     /// unbound one in the thread's directory, returning its id. Clears the
     /// thread's live presence and updates its summary labels in the same
     /// transaction.
-    pub(super) async fn end(tx: &mut Tx<'_>, thread: ThreadId) -> Result<SegmentId, Error> {
+    pub(super) async fn end(tx: &mut Tx, thread: ThreadId) -> Result<SegmentId, Error> {
         let thread_key = thread.stored();
         let now = super::now();
         sqlx::query!(
@@ -138,13 +138,16 @@ impl OpenSegment {
         )
         .execute(&mut **tx)
         .await?;
+        // The new segment observes nothing yet.
+        tx.dirty.thread_state(thread);
         tx.clear_presence(thread);
         SavedSession::relabel_open(tx, thread).await?;
         Ok(next)
     }
 
     /// Points open `segment` at its own session, which the harness can
-    /// restore under `restorable`, or no longer can.
+    /// restore under `restorable`, or no longer can. The session id is the
+    /// server's own: no projection shows it.
     pub(super) async fn rebind(
         db: &mut SqliteConnection,
         segment: SegmentId,

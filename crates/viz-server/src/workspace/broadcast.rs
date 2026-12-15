@@ -1,11 +1,10 @@
 //! Transactional projection, thread watches, and live delta fan-out.
 //!
-//! Durable changes are published after commit. Watch and live state updates
-//! that must agree with persisted rows run on the SQLite writer thread
-//! immediately after commit.
+//! A commit publishes its live views, then its records, so a reader pinned
+//! between two commits sees rows, views and records that agree.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -18,8 +17,10 @@ use viz_protocol::{
 
 use super::{
     Workspace,
-    capture::{Key, Work},
-    delegations, drafts, projects, threads, transcript,
+    db::Snapshot,
+    delegations,
+    dirty::{Key, Work},
+    drafts, projects, threads, transcript,
 };
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
@@ -91,8 +92,6 @@ impl Record {
 type Scoped = (Option<ThreadId>, Payload);
 
 pub(crate) struct Publication {
-    pub(super) checkouts: watch::Sender<Arc<super::git::Checkouts>>,
-    pub(super) peers: watch::Sender<Arc<HashSet<String>>>,
     pub(super) checkout_paths: Notify,
     pub(super) updates: broadcast::Sender<Change>,
     environment: String,
@@ -102,8 +101,6 @@ pub(crate) struct Publication {
 impl Publication {
     pub(super) fn new(environment: String, harnesses: &BTreeMap<String, HarnessConfig>) -> Self {
         Self {
-            checkouts: watch::channel(Arc::default()).0,
-            peers: watch::channel(Arc::default()).0,
             checkout_paths: Notify::new(),
             updates: broadcast::channel(BROADCAST_CAPACITY).0,
             environment,
@@ -114,42 +111,27 @@ impl Publication {
         }
     }
 
-    pub(super) async fn records(
+    /// What `key` shows in `at`, or nothing for an entry that is gone.
+    pub(super) async fn project(
         &self,
-        tx: &mut super::db::Tx<'_>,
-        keys: BTreeSet<Key>,
-    ) -> Result<Vec<Record>, Error> {
-        let mut records = Vec::new();
-        let mut seq = tx.revision();
-        for key in keys {
-            if let Some((thread, payload)) = self.project_key(tx, key).await? {
-                seq += 1;
-                records.push(Record::encode(seq, thread, payload)?);
-            }
-        }
-        Ok(records)
-    }
-
-    async fn project_key(
-        &self,
-        db: &mut super::db::Tx<'_>,
+        at: &mut Snapshot<'_>,
         key: Key,
     ) -> Result<Option<Scoped>, Error> {
         let directory = match key {
-            Key::Project(path) => projects::StoredProject::find(db, &path).await?.map_or(
+            Key::Project(path) => projects::StoredProject::find(at.db, &path).await?.map_or(
                 WorkspaceChange::ProjectRemoved { project: path },
                 |project| WorkspaceChange::ProjectUpsert {
-                    project: Box::new(project.into_project(&db.checkouts)),
+                    project: Box::new(project.into_project(&at.live.checkouts)),
                 },
             ),
-            Key::Summary(thread) => threads::thread_row(db, thread).await?.map_or(
+            Key::Summary(thread) => threads::thread_row(at.db, thread).await?.map_or(
                 WorkspaceChange::ThreadRemoved { thread },
                 |record| WorkspaceChange::ThreadUpsert {
-                    thread: Box::new(self.summary(record, &db.checkouts)),
+                    thread: Box::new(self.summary(record, &at.live.checkouts)),
                 },
             ),
             Key::State(thread) => {
-                let change = match self.state(db, thread).await {
+                let change = match self.state(at, thread).await {
                     Ok(state) => ThreadChange::State(Box::new(state)),
                     Err(Error::NoThread(_)) => ThreadChange::Reset,
                     Err(error) => return Err(error),
@@ -157,28 +139,27 @@ impl Publication {
                 return Ok(Some((Some(thread), Payload::Thread(change))));
             }
             Key::Entry(entry) => {
-                return Ok(transcript::changed_entry(db, entry)
-                    .await?
-                    .map(|(thread, entry)| {
+                return Ok(transcript::changed_entry(at.db, entry).await?.map(
+                    |(thread, entry)| {
                         (
                             Some(thread),
                             Payload::Thread(ThreadChange::Upsert(vec![entry])),
                         )
-                    }));
+                    },
+                ));
             }
-            Key::Draft(draft) => drafts::summary(db, draft).await?.map_or(
+            Key::Draft(draft) => drafts::summary(at.db, draft).await?.map_or(
                 WorkspaceChange::DraftRemoved { draft },
                 |draft| WorkspaceChange::DraftSummaryUpsert {
                     draft: Box::new(draft),
                 },
             ),
-            Key::Child(thread) => delegations::read_child(db, thread).await?.map_or(
+            Key::Child(thread) => delegations::read_child(at.db, thread).await?.map_or(
                 WorkspaceChange::ChildRemoved { thread },
                 |task| WorkspaceChange::ChildUpsert {
-                    child: Box::new(self.child(db, &task)),
+                    child: Box::new(self.child(at.live, &task)),
                 },
             ),
-            Key::CheckoutPaths => return Ok(None),
         };
         Ok(Some((None, Payload::Directory(directory))))
     }
@@ -200,29 +181,39 @@ impl Publication {
         record
     }
 
+    /// A thread's state as a subscription shows it: within the wire budget,
+    /// with its live preview streamed apart.
     pub(super) async fn state(
         &self,
-        db: &mut super::db::Tx<'_>,
+        at: &mut Snapshot<'_>,
         thread: ThreadId,
     ) -> Result<ThreadState, Error> {
-        let checkouts = Arc::clone(&db.checkouts);
-        let mut state = threads::state_row(db, thread, &checkouts).await?;
-        if let Some(presence) = db.presence(thread) {
-            presence.overlay(&mut state);
-        }
-        retain_budget(&mut state.options, 256 * limits::KIB);
-        retain_budget(&mut state.commands, 128 * limits::KIB);
-        retain_budget(&mut state.subagents, 64 * limits::KIB);
+        let mut state = at.thread_state(thread).await?;
+        Self::retain_budget(&mut state.options, 256 * limits::KIB);
+        Self::retain_budget(&mut state.commands, 128 * limits::KIB);
+        Self::retain_budget(&mut state.subagents, 64 * limits::KIB);
         Ok(state)
     }
 
-    fn child(
-        &self,
-        db: &super::db::Tx<'_>,
-        task: &super::DelegatedRun,
-    ) -> viz_protocol::ChildThread {
+    /// Keeps the leading `items` whose encodings fit in `budget` bytes.
+    fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
+        let mut used: usize = 0;
+        items.retain(|item| {
+            let next = used
+                .saturating_add(transcript::serialized_len(item))
+                .saturating_add(1);
+            if next <= budget {
+                used = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn child(&self, live: &LiveViews, task: &super::DelegatedRun) -> viz_protocol::ChildThread {
         let reachable =
-            task.environment == self.environment || db.peers.contains(&task.environment);
+            task.environment == self.environment || live.peers.contains(&task.environment);
         let mut child = task.wire(reachable);
         for text in [&mut child.result, &mut child.error].into_iter().flatten() {
             text.truncate(text.floor_char_boundary(16 * limits::KIB));
@@ -230,59 +221,54 @@ impl Publication {
         child
     }
 
+    /// Every directory row `at` shows.
     pub(super) async fn directory(
         &self,
-        db: &mut super::db::Tx<'_>,
+        at: &mut Snapshot<'_>,
     ) -> Result<Vec<WorkspaceChange>, Error> {
-        let checkouts = Arc::clone(&db.checkouts);
-        let projects = projects::project_rows(db, &checkouts)
+        let checkouts = &at.live.checkouts;
+        let projects = projects::project_rows(at.db, checkouts)
             .await?
             .into_iter()
             .map(|row| WorkspaceChange::ProjectUpsert {
                 project: Box::new(row),
             });
-        let threads = threads::thread_rows(db, None, None)
+        let threads = threads::thread_rows(at.db, None, None)
             .await?
             .into_iter()
             .map(|row| WorkspaceChange::ThreadUpsert {
-                thread: Box::new(self.summary(row, &checkouts)),
+                thread: Box::new(self.summary(row, checkouts)),
             });
-        let tasks = delegations::all_children(db).await?;
-        let mut children = Vec::with_capacity(tasks.len());
-        for task in &tasks {
-            let child = self.child(db, task);
-            children.push(WorkspaceChange::ChildUpsert {
-                child: Box::new(child),
+        let children = delegations::all_children(at.db)
+            .await?
+            .into_iter()
+            .map(|task| WorkspaceChange::ChildUpsert {
+                child: Box::new(self.child(at.live, &task)),
             });
-        }
-        let mut changes = Vec::new();
-        changes.extend(projects);
-        changes.extend(threads);
-        changes.extend(children);
-        let drafts = drafts::summaries(db)
+        let drafts = drafts::summaries(at.db)
             .await?
             .into_iter()
             .map(|draft: DraftSummary| WorkspaceChange::DraftSummaryUpsert {
                 draft: Box::new(draft),
             });
-        changes.extend(drafts);
-        Ok(changes)
+        Ok(projects
+            .chain(threads)
+            .chain(children)
+            .chain(drafts)
+            .collect())
     }
 }
 
-fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
-    let mut used: usize = 0;
-    items.retain(|item| {
-        let next = used
-            .saturating_add(transcript::serialized_len(item))
-            .saturating_add(1);
-        if next <= budget {
-            used = next;
-            true
-        } else {
-            false
+impl Snapshot<'_> {
+    /// `thread`'s whole state with its live work and subagents, never
+    /// trimmed; its live preview is left to the caller.
+    pub(super) async fn thread_state(&mut self, thread: ThreadId) -> Result<ThreadState, Error> {
+        let mut state = threads::state_row(self.db, thread, &self.live.checkouts).await?;
+        if let Some(presence) = self.live.presence(thread) {
+            presence.overlay(&mut state);
         }
-    });
+        Ok(state)
+    }
 }
 
 /// One commit's records and the work it named, published in commit order.
@@ -351,25 +337,21 @@ impl ThreadPresence {
     }
 }
 
-/// A published view of the latest live previews, presence, and their
-/// broadcast watermark.
-#[derive(Clone)]
+/// What the writer publishes in memory with each commit: live previews,
+/// presence, checkout heads and reachable peers, as of revision `committed`.
+/// Each part is shared, so a transaction copies the whole cheaply and
+/// replaces only the parts it changes.
+#[derive(Clone, Default)]
 pub(super) struct LiveViews {
-    pub(super) previews: HashMap<ThreadId, Arc<LiveTurn>>,
-    pub(super) presence: HashMap<ThreadId, Arc<ThreadPresence>>,
     pub(super) committed: u64,
+    pub(super) previews: Arc<HashMap<ThreadId, Arc<LiveTurn>>>,
+    pub(super) presence: Arc<HashMap<ThreadId, Arc<ThreadPresence>>>,
+    pub(super) checkouts: Arc<super::git::Checkouts>,
+    pub(super) peers: Arc<HashSet<String>>,
 }
 
 impl LiveViews {
-    pub(super) fn new(committed: u64) -> Self {
-        Self {
-            previews: HashMap::new(),
-            presence: HashMap::new(),
-            committed,
-        }
-    }
-
-    pub(super) fn snapshot(&self, thread: ThreadId) -> Option<LiveTurn> {
+    pub(super) fn preview(&self, thread: ThreadId) -> Option<LiveTurn> {
         self.previews.get(&thread).map(|turn| (**turn).clone())
     }
 
@@ -378,93 +360,51 @@ impl LiveViews {
     }
 }
 
-/// The writer owns watch counts and publishes preview snapshots in commit
-/// order. Readers take an Arc and release the watch borrow before using it.
+/// The writer's views: the live views it last published, and how many apps
+/// watch each thread.
 pub(super) struct Views {
-    live: watch::Sender<Arc<LiveViews>>,
-    watches: HashMap<ThreadId, usize>,
+    live: watch::Sender<LiveViews>,
+    /// How many apps watch each thread. Shared, so a transaction reads the
+    /// counts as they stood when it began.
+    watches: Arc<HashMap<ThreadId, usize>>,
 }
 
 impl Views {
-    pub(super) fn revision(&self) -> u64 {
-        self.live.borrow().committed
-    }
-
-    pub(super) fn new(live: watch::Sender<Arc<LiveViews>>) -> Self {
+    pub(super) fn new(live: watch::Sender<LiveViews>) -> Self {
         Self {
             live,
-            watches: HashMap::new(),
+            watches: Arc::default(),
         }
     }
 
-    pub(super) fn commit(&self, revision: u64) {
-        self.live
-            .send_modify(|live| Arc::make_mut(live).committed = revision);
+    pub(super) fn published(&self) -> LiveViews {
+        self.live.borrow().clone()
     }
 
-    pub(super) fn preview(&self, thread: ThreadId) -> Option<Arc<LiveTurn>> {
-        self.live.borrow().previews.get(&thread).cloned()
+    /// Replaces the published live views in one step.
+    pub(super) fn publish(&self, live: LiveViews) {
+        self.live.send_replace(live);
     }
 
-    pub(super) fn presence(&self, thread: ThreadId) -> Option<Arc<ThreadPresence>> {
-        self.live.borrow().presence.get(&thread).cloned()
-    }
-
-    pub(super) fn install_preview(&self, thread: ThreadId, preview: Option<LiveTurn>) {
-        self.live.send_modify(|live| {
-            let previews = &mut Arc::make_mut(live).previews;
-            if let Some(turn) = preview {
-                previews.insert(thread, Arc::new(turn));
-            } else {
-                previews.remove(&thread);
-            }
-        });
-    }
-
-    pub(super) fn apply_presence(&self, staged: HashMap<ThreadId, Option<Arc<ThreadPresence>>>) {
-        if staged.is_empty() {
-            return;
-        }
-        self.live.send_modify(|live| {
-            let presence = &mut Arc::make_mut(live).presence;
-            for (thread, update) in staged {
-                match update {
-                    Some(thread_presence) => {
-                        presence.insert(thread, thread_presence);
-                    }
-                    None => {
-                        presence.remove(&thread);
-                    }
-                }
-            }
-        });
-    }
-
-    pub(super) fn remove(&self, thread: ThreadId) {
-        self.live.send_modify(|live| {
-            let live = Arc::make_mut(live);
-            live.previews.remove(&thread);
-            live.presence.remove(&thread);
-        });
+    /// The threads apps watch now.
+    pub(super) fn watches(&self) -> Arc<HashMap<ThreadId, usize>> {
+        Arc::clone(&self.watches)
     }
 
     fn open_watch(&mut self, thread: ThreadId) {
-        *self.watches.entry(thread).or_default() += 1;
+        *Arc::make_mut(&mut self.watches).entry(thread).or_default() += 1;
     }
 
     pub(super) fn close_watch(&mut self, thread: ThreadId) -> bool {
-        let Some(entry) = self.watches.get_mut(&thread) else {
+        let watches = Arc::make_mut(&mut self.watches);
+        let Some(entry) = watches.get_mut(&thread) else {
             return false;
         };
         *entry -= 1;
         if *entry == 0 {
-            self.watches.remove(&thread);
+            watches.remove(&thread);
         }
         true
-    }
-
-    pub(super) fn is_watched(&self, thread: ThreadId) -> bool {
-        self.watches.contains_key(&thread)
     }
 }
 
@@ -485,16 +425,16 @@ impl Workspace {
         let ws = Arc::clone(self);
         let (opened, lease) = oneshot::channel();
         self.db
-            .write(async move |tx| {
-                threads::mark_read(tx, thread).await?;
-                tx.after_views(move |views| {
+            .write(move |mut tx| async move {
+                threads::mark_read(&mut tx, thread).await?;
+                tx.after_commit(move |views| {
                     views.open_watch(thread);
                     drop(opened.send(WatchLease {
                         workspace: ws,
                         thread,
                     }));
                 });
-                Ok(())
+                tx.commit(())
             })
             .await?;
         lease.await.map_err(|error| {

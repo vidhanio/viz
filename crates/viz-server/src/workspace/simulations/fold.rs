@@ -1,11 +1,13 @@
 //! Incremental projection agrees with a fresh baseline.
 //!
-//! Generated row writes run through the real writer, so change capture,
-//! foreign-key cascades and the writer's projection all take part. A replica
-//! folds every published record. After each step it must equal a baseline read
-//! from scratch, including after a write rolls back, after the subscriber
-//! starts again from a new baseline, and after the server restarts. The
-//! replica and baseline here also serve the state-machine simulation, which
+//! Generated writes run through the real writer and, where one exists, the
+//! storage helper the server itself writes with, so its dirty marks,
+//! foreign-key cascades and the writer's projection all take part. A
+//! synthetic row with no helper marks what it changes as a helper would. A
+//! replica folds every published record. After each step it must equal a
+//! baseline read from scratch, including after a write rolls back, after the
+//! subscriber starts again from a new baseline, and after the server restarts.
+//! The replica and baseline here also serve the state-machine simulation, which
 //! drives a live harness.
 
 use std::collections::BTreeMap;
@@ -14,7 +16,7 @@ use proptest::prelude::*;
 use tokio::sync::broadcast::error::TryRecvError;
 use viz_protocol::{
     ChildThread, ConfigOption, DraftId, DraftSummary, FieldKind, FormValue, OptionChoice,
-    OptionControl, Project, Prompt, PromptRef, QuestionField, RequestAnswer, RequestBody,
+    OptionControl, Project, Prompt, PromptRef, QuestionField, RequestAnswer, RequestBody, RunId,
     SlashCommand, ThreadChange, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
 };
 
@@ -22,11 +24,14 @@ use super::Sim;
 use crate::{
     error::Error,
     workspace::{
-        Outcome as DelegationOutcome, StoredId as _,
+        Outcome as DelegationOutcome, StoredId as _, Work,
         broadcast::{Change, Record, RecordChange},
         columns::{ObservedSession, StoredPrompt},
         db::Tx,
+        drafts,
+        projects::StoredProject,
         requests::StoredOutcome as RequestStoredOutcome,
+        threads::{self, Checkout, NewThread},
     },
 };
 
@@ -180,32 +185,27 @@ pub(super) struct Subscriber {
 }
 
 impl Sim {
-    /// A fresh baseline of everything the fold covers, read in one writer
-    /// turn with the receiver pinned at its revision, so it is consistent
-    /// while a live harness keeps writing.
+    /// A fresh baseline of everything the fold covers, read from a snapshot
+    /// pinned at one published revision, so it is consistent while a live
+    /// harness keeps writing.
     pub(super) async fn baseline(&self) -> Subscriber {
-        let broadcast = std::sync::Arc::clone(&self.ws.broadcast);
-        self.ws
-            .db
-            .write(async move |tx| {
-                let updates = broadcast.updates.subscribe();
-                let mut replica = Replica::default();
-                for change in broadcast.directory(tx).await? {
-                    replica.apply(change);
-                }
-                let threads: Vec<_> = replica.threads.keys().copied().collect();
-                for thread in threads {
-                    let state = broadcast.state(tx, thread).await?;
-                    replica.states.insert(thread, state);
-                }
-                Ok(Subscriber {
-                    replica,
-                    seq: tx.revision(),
-                    updates,
-                })
-            })
-            .await
-            .expect("a baseline")
+        let mut pinned = self.ws.db.pin().await.expect("a pinned snapshot");
+        let broadcast = &self.ws.broadcast;
+        let mut at = pinned.snapshot();
+        let mut replica = Replica::default();
+        for change in broadcast.directory(&mut at).await.expect("a directory") {
+            replica.apply(change);
+        }
+        let threads: Vec<_> = replica.threads.keys().copied().collect();
+        for thread in threads {
+            let state = broadcast.state(&mut at, thread).await.expect("a state");
+            replica.states.insert(thread, state);
+        }
+        Subscriber {
+            replica,
+            seq: pinned.rev(),
+            updates: pinned.updates,
+        }
     }
 
     /// Runs `write`, then rolls it back unless `commit`. Returns whether it
@@ -213,10 +213,10 @@ impl Sim {
     async fn write(&self, write: Write, threads: Vec<ThreadId>, commit: bool) -> bool {
         self.ws
             .db
-            .write(async move |tx| {
-                write.apply(tx, &threads).await?;
+            .write(move |mut tx| async move {
+                write.apply(&mut tx, &threads).await?;
                 if commit {
-                    Ok(())
+                    tx.commit(())
                 } else {
                     Err(Error::invalid("rolled back"))
                 }
@@ -268,44 +268,60 @@ impl Subscriber {
 }
 
 impl Write {
-    async fn apply(&self, tx: &mut Tx<'_>, threads: &[ThreadId]) -> Result<(), Error> {
-        let thread = |index: u8| threads[usize::from(index) % threads.len()].stored();
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per generated write keeps each write beside its marks"
+    )]
+    async fn apply(&self, tx: &mut Tx, threads: &[ThreadId]) -> Result<(), Error> {
+        let thread = |index: u8| threads[usize::from(index) % threads.len()];
         match self {
             Self::AddProject(index) => {
                 let path = PROJECTS[*index];
-                sqlx::query(
-                    "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, ?2, 0)",
-                )
-                .bind(ThreadId::new().stored())
-                .bind(path)
-                .execute(&mut **tx)
-                .await?;
+                StoredProject::insert(tx, path, path).await?;
             }
             Self::RemoveProject(index) => {
-                sqlx::query("DELETE FROM projects WHERE path = ?1")
-                    .bind(PROJECTS[*index])
-                    .execute(&mut **tx)
-                    .await?;
+                StoredProject::delete(tx, PROJECTS[*index]).await?;
             }
             Self::NewThread(project) => {
-                sqlx::query(
-                    "INSERT INTO threads (id, title, user_title, harness, cwd, project, updated_at)
-                 VALUES (?1, 'sim', 0, 'echo', '/sim', ?2, 0)",
+                let id = *threads.last().expect("the thread to create");
+                let checkout = Checkout {
+                    cwd: "/sim".to_owned(),
+                    worktree: None,
+                };
+                threads::create_thread_record(
+                    tx,
+                    &NewThread {
+                        id,
+                        harness: "echo",
+                        checkout: &checkout,
+                        project: project.map(|index| PROJECTS[index]),
+                        parent: None,
+                        parent_environment: None,
+                        title: Some("sim"),
+                        additional_directories: &[],
+                        session: threads::SavedSession::default(),
+                        bot: None,
+                    },
                 )
-                .bind(threads.last().map(|thread| thread.stored()))
-                .bind(project.map(|index| PROJECTS[index]))
-                .execute(&mut **tx)
                 .await?;
             }
             Self::Worktree(index, path) => {
-                sqlx::query("UPDATE threads SET worktree = ?2 WHERE id = ?1")
-                    .bind(thread(*index))
-                    .bind(path.map(|index| PROJECTS[index]))
-                    .execute(&mut **tx)
-                    .await?;
+                let thread = thread(*index);
+                let changed = sqlx::query(
+                    "UPDATE threads SET worktree = ?2 WHERE id = ?1 AND worktree IS NOT ?2",
+                )
+                .bind(thread.stored())
+                .bind(path.map(|index| PROJECTS[index]))
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+                if changed != 0 {
+                    tx.dirty.thread(thread);
+                    tx.dirty.checkout_paths();
+                }
             }
             Self::AddOption(index) => {
-                let thread = threads[usize::from(*index) % threads.len()];
+                let thread = thread(*index);
                 let mut observed = ObservedSession::load(tx, thread).await?;
                 let id = format!("o{}", observed.options.len());
                 observed.options.push(ConfigOption {
@@ -327,13 +343,13 @@ impl Write {
                 observed.save(tx, thread).await?;
             }
             Self::ClearOptions(index) => {
-                let thread = threads[usize::from(*index) % threads.len()];
+                let thread = thread(*index);
                 let mut observed = ObservedSession::load(tx, thread).await?;
                 observed.options.clear();
                 observed.save(tx, thread).await?;
             }
             Self::AddCommand(index) => {
-                let thread = threads[usize::from(*index) % threads.len()];
+                let thread = thread(*index);
                 let mut observed = ObservedSession::load(tx, thread).await?;
                 let name = format!("c{}", observed.commands.len());
                 observed.commands.push(SlashCommand {
@@ -344,6 +360,7 @@ impl Write {
                 observed.save(tx, thread).await?;
             }
             Self::Configure(index) => {
+                let thread = thread(*index);
                 let prompt = StoredPrompt::of(&Prompt::default())?;
                 sqlx::query(
                     "INSERT INTO runs
@@ -352,34 +369,42 @@ impl Write {
                              '{\"harness\":null,\"changes\":[{\"option\":\"o0\",\"value\":{\"select\":\"b\"}}]}',
                              ?3)",
                 )
-                .bind(ThreadId::new().stored())
-                .bind(thread(*index))
+                .bind(RunId::new().stored())
+                .bind(thread.stored())
                 .bind(prompt.json())
                 .execute(&mut **tx)
                 .await?;
+                tx.dirty.run(thread);
             }
             Self::Queue(index) => {
+                let thread = thread(*index);
                 let prompt = StoredPrompt::of(&Prompt::default())?;
                 sqlx::query(
                     "INSERT INTO runs (id, thread, kind, status, prompt_json)
                      VALUES (?1, ?2, 'unprompted', 'queued', ?3)",
                 )
-                .bind(ThreadId::new().stored())
-                .bind(thread(*index))
+                .bind(RunId::new().stored())
+                .bind(thread.stored())
                 .bind(prompt.json())
                 .execute(&mut **tx)
                 .await?;
+                tx.dirty.run(thread);
             }
             Self::CancelQueued(index) => {
-                sqlx::query(
+                let thread = thread(*index);
+                let cancelled = sqlx::query(
                     "UPDATE runs SET status = 'cancelled' WHERE thread = ?1 AND status = 'queued'",
                 )
-                .bind(thread(*index))
+                .bind(thread.stored())
                 .execute(&mut **tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if cancelled != 0 {
+                    tx.dirty.run(thread);
+                }
             }
             Self::Ask(index) => {
-                let request = ThreadId::new().stored();
+                let thread = thread(*index);
                 let body = RequestBody::Question {
                     message: "sim".to_owned(),
                     fields: vec![QuestionField {
@@ -392,17 +417,21 @@ impl Write {
                     }],
                 };
                 let body_json = serde_json::to_string(&body).expect("encode request body");
-                sqlx::query(
+                let asked = sqlx::query(
                     "INSERT INTO run_requests
                      (id, thread, run, created_at, body_json, state_kind)
                      SELECT ?1, thread, id, 0, ?2, 'pending'
                      FROM runs WHERE thread = ?3 ORDER BY seq DESC LIMIT 1",
                 )
-                .bind(&request)
+                .bind(RunId::new().stored())
                 .bind(&body_json)
-                .bind(thread(*index))
+                .bind(thread.stored())
                 .execute(&mut **tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if asked != 0 {
+                    tx.dirty.run(thread);
+                }
             }
             Self::Answer(index) => {
                 let fields = BTreeMap::from([("f".to_owned(), FormValue::Text("yes".to_owned()))]);
@@ -412,18 +441,22 @@ impl Write {
                 }
                 .encode()?;
                 let thread = thread(*index);
-                sqlx::query(
+                let answered = sqlx::query(
                     "UPDATE run_requests SET state_kind = 'answered', settled_at = 0,
                      outcome_json = ?2
                      WHERE thread = ?1 AND state_kind = 'pending'",
                 )
-                .bind(&thread)
+                .bind(thread.stored())
                 .bind(&outcome_json)
                 .execute(&mut **tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if answered != 0 {
+                    tx.dirty.run(thread);
+                }
             }
             Self::Draft(index, text) => {
-                let thread = thread(*index);
+                let draft = DraftId::for_thread(thread(*index));
                 let prompt = StoredPrompt::of(&Prompt {
                     text: text.clone(),
                     refs: vec![PromptRef::Link {
@@ -437,50 +470,57 @@ impl Write {
                      VALUES (?1, ?2, 0)
                      ON CONFLICT (id) DO UPDATE SET prompt_json = excluded.prompt_json",
                 )
-                .bind(&thread)
+                .bind(draft.stored())
                 .bind(prompt.json())
                 .execute(&mut **tx)
                 .await?;
+                tx.dirty.draft(draft);
             }
             Self::DeleteDraft(index) => {
-                sqlx::query("DELETE FROM drafts WHERE id = ?1")
-                    .bind(thread(*index))
-                    .execute(&mut **tx)
-                    .await?;
+                drafts::delete(tx, DraftId::for_thread(thread(*index))).await?;
             }
             Self::Delegate(parent, child) => {
+                let (id, parent, child) = (RunId::new(), thread(*parent), thread(*child));
                 sqlx::query(
                     "INSERT INTO delegated_runs
                      (id, parent, environment, title, child, started, status)
                      VALUES (?1, ?2, 'test', 'sim', ?3, 1, 'running')",
                 )
-                .bind(ThreadId::new().stored())
-                .bind(thread(*parent))
-                .bind(thread(*child))
+                .bind(id.stored())
+                .bind(parent.stored())
+                .bind(child.stored())
                 .execute(&mut **tx)
                 .await?;
+                tx.dirty.child(child);
+                tx.dirty.thread_summary(parent);
+                tx.dirty.work(Work::Delegation(id));
             }
             Self::FinishDelegations(index) => {
+                let parent = thread(*index);
                 let outcome = DelegationOutcome::Completed {
                     result: Some("done".to_owned()),
                 };
                 let outcome_status = outcome.status_name();
                 let outcome_json = outcome.encode()?;
-                sqlx::query(
+                let children: Vec<Vec<u8>> = sqlx::query_scalar(
                     "UPDATE delegated_runs SET status = ?2, outcome_json = ?3
-                     WHERE parent = ?1 AND status = 'running'",
+                     WHERE parent = ?1 AND status = 'running'
+                     RETURNING child",
                 )
-                .bind(thread(*index))
+                .bind(parent.stored())
                 .bind(outcome_status)
                 .bind(outcome_json)
-                .execute(&mut **tx)
+                .fetch_all(&mut **tx)
                 .await?;
+                for child in &children {
+                    tx.dirty.child(ThreadId::from_stored(child)?);
+                }
+                if !children.is_empty() {
+                    tx.dirty.thread_summary(parent);
+                }
             }
             Self::DeleteThread(index) => {
-                sqlx::query("DELETE FROM threads WHERE id = ?1")
-                    .bind(thread(*index))
-                    .execute(&mut **tx)
-                    .await?;
+                tx.delete_thread(thread(*index)).await?;
             }
         }
         Ok(())

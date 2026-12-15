@@ -2,41 +2,43 @@
 //!
 //! sqlx drives SQLite from Tokio without blocking the runtime:
 //!
-//! - Writes run one at a time, in submission order, on one writer task, each in
-//!   a transaction. A write whose caller stops waiting still runs to
-//!   completion.
+//! - One writer task owns the single write connection and the views commits
+//!   publish. It serves its inbox in order: each write runs whole, in one
+//!   `BEGIN IMMEDIATE` transaction, and commits and publishes before the next
+//!   message, whether or not its caller still waits.
 //! - Reads run on a pool of `query_only` WAL connections, each inside one
-//!   transaction so its statements share a snapshot.
+//!   transaction so its statements share a snapshot. [`Database::pin`] has the
+//!   writer start that snapshot between two writes, so it matches the live
+//!   views and the change subscription it returns.
 //!
 //! [`Database::open`] applies the migrations before either kind of connection
 //! opens.
 
 use std::{
-    any::Any,
     collections::{BTreeSet, HashMap, HashSet},
-    future::Future,
     ops::{Deref, DerefMut},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
-    thread,
     time::Duration,
 };
 
 use futures_util::FutureExt as _;
 use sqlx::{
-    ConnectOptions as _, Connection as _, SqliteConnection, SqlitePool,
+    Sqlite, SqliteConnection, SqlitePool, Transaction,
     migrate::MigrateError,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
-use tokio::sync::{mpsc, oneshot, watch};
-use viz_protocol::EnvironmentId;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use viz_protocol::{
+    DraftId, EnvironmentId, LiveDelta, LiveTurn, Revisioned, ThreadChange, ThreadId,
+};
 
 use super::{
-    broadcast::{Batch, Change, LiveViews, Publication, Record, ThreadPresence, Views},
-    capture::{Capture, Key, Touched, Work},
-    git::{CheckoutInfo, Checkouts},
+    broadcast::{Batch, Change, LiveViews, Payload, Publication, Record, ThreadPresence, Views},
+    dirty::{CheckoutPaths, Dirty, Work},
+    git::CheckoutInfo,
     ids::StoredId as _,
 };
 use crate::error::Error;
@@ -46,147 +48,341 @@ const READERS: u32 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Hook = Box<dyn FnOnce(&mut Views) + Send>;
-type Job = Box<dyn for<'a> FnOnce(&'a mut Writer, &'a Publication) -> JobFuture<'a> + Send>;
-type Captured = std::sync::mpsc::Receiver<Result<Vec<Touched>, Error>>;
-type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
-/// What the writer task owns: its connection, the rows its preupdate hook
-/// captured, and the views it publishes.
-struct Writer {
-    connection: SqliteConnection,
-    rows: Captured,
-    views: Views,
-}
+/// A write for the writer task to run, type-erased.
+type Job =
+    Box<dyn for<'w> FnOnce(&'w mut Writer) -> Pin<Box<dyn Future<Output = ()> + Send + 'w>> + Send>;
 
-enum WriterMessage {
-    Job(Job),
+/// What a write's caller hears back: its commit, its error, or the panic
+/// that ended it.
+type Outcome<T> = std::thread::Result<Result<Revisioned<T>, Error>>;
+
+/// What the writer task serves, in the order it was sent.
+enum Message {
+    Write(Job),
+    /// Starts `transaction`'s snapshot between two writes.
+    Pin {
+        transaction: Transaction<'static, Sqlite>,
+        reply: oneshot::Sender<Result<Pinned, Error>>,
+    },
+    /// A notice to publish at the next revision, written nowhere.
+    Notice(Record),
+    /// An app stopped watching a thread.
+    CloseWatch(ThreadId),
+    /// Optimizes and closes the write connection, then stops.
     Close(oneshot::Sender<()>),
 }
 
+/// The writer task's state: the one write connection, pooled so a
+/// transaction owns it, and the views commits publish.
+struct Writer {
+    pool: SqlitePool,
+    views: Views,
+    broadcast: Arc<Publication>,
+}
+
+impl Writer {
+    /// Serves `inbox` until it closes or asks the writer to.
+    async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Message>) {
+        while let Some(message) = inbox.recv().await {
+            match message {
+                Message::Write(job) => job(&mut self).await,
+                Message::Pin { transaction, reply } => {
+                    drop(reply.send(self.pin(transaction).await));
+                }
+                Message::Notice(record) => self.notice(record),
+                Message::CloseWatch(thread) => {
+                    if !self.views.close_watch(thread) {
+                        tracing::warn!(%thread, "closing an unregistered live watch");
+                    }
+                }
+                Message::Close(reply) => {
+                    if let Err(error) = sqlx::query("PRAGMA optimize").execute(&self.pool).await {
+                        tracing::debug!(%error, "PRAGMA optimize failed on database shutdown");
+                    }
+                    self.pool.close().await;
+                    if reply.send(()).is_err() {
+                        tracing::debug!("the database closed after its shutdown stopped waiting");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Runs `write` in one transaction, then commits and publishes it.
+    async fn transact<T, F, Fut>(&mut self, write: F) -> Result<Revisioned<T>, Error>
+    where
+        F: FnOnce(Tx) -> Fut,
+        Fut: Future<Output = Result<TxCommit<T>, Error>>,
+    {
+        let transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| {
+                if matches!(error, sqlx::Error::PoolClosed) {
+                    Error::WriterStopped
+                } else {
+                    Error::Database(error)
+                }
+            })?;
+        let published = self.views.published();
+        let tx = Tx::new(transaction, published.clone(), self.views.watches());
+        let TxCommit { tx, value } = write(tx).await?;
+        let commit = tx.prepare(&self.broadcast, &published, value).await?;
+        commit.apply(&self.broadcast, &mut self.views).await
+    }
+
+    /// Starts `transaction`'s snapshot at the latest published revision and
+    /// subscribes to every change after it.
+    async fn pin(&self, mut transaction: Transaction<'static, Sqlite>) -> Result<Pinned, Error> {
+        sqlx::query_scalar!("SELECT 1 AS \"pinned!: i64\" FROM environment")
+            .fetch_optional(&mut *transaction)
+            .await?;
+        Ok(Pinned {
+            live: self.views.published(),
+            updates: self.broadcast.updates.subscribe(),
+            transaction,
+        })
+    }
+
+    /// Publishes `record` at the next revision.
+    fn notice(&self, mut record: Record) {
+        let mut live = self.views.published();
+        live.committed += 1;
+        record.seq = live.committed;
+        self.views.publish(live);
+        drop(self.broadcast.updates.send(Change::Committed(Batch {
+            records: Arc::from([record]),
+            work: Arc::from([]),
+        })));
+    }
+}
+
 pub(crate) struct Database {
-    writer: mpsc::UnboundedSender<WriterMessage>,
-    live: watch::Receiver<Arc<LiveViews>>,
+    writer: mpsc::UnboundedSender<Message>,
+    live: watch::Receiver<LiveViews>,
     readers: SqlitePool,
     path: PathBuf,
     environment_id: EnvironmentId,
 }
 
-/// A write transaction dereferences to its connection for queries.
-pub(crate) struct Tx<'a> {
-    connection: &'a mut SqliteConnection,
+/// A write transaction, owned by the write running in it. It dereferences
+/// to its connection for queries; dropping it rolls the write back, and
+/// [`Tx::commit`] hands it back to commit.
+pub(crate) struct Tx {
+    transaction: Transaction<'static, Sqlite>,
+    /// The live views this transaction publishes once it commits.
+    pub(super) live: LiveViews,
+    /// How many apps watched each thread when it began.
+    watches: Arc<HashMap<ThreadId, usize>>,
+    /// Threads whose live preview this transaction set.
+    previewed: BTreeSet<ThreadId>,
     after: Vec<Hook>,
-    views: &'a mut Views,
-    live_change: Option<Record>,
-    /// Presence this transaction changes, by thread; `None` clears it.
-    staged_presence: HashMap<viz_protocol::ThreadId, Option<Arc<ThreadPresence>>>,
-    pub(super) work: BTreeSet<Work>,
-    pub(super) keys: BTreeSet<Key>,
-    pub(super) checkouts: Arc<Checkouts>,
-    pub(super) peers: Arc<HashSet<String>>,
+    pub(super) dirty: Dirty,
 }
 
-impl Deref for Tx<'_> {
+/// A finished write: its transaction, ready to commit, and what it returns.
+pub(crate) struct TxCommit<T> {
+    tx: Tx,
+    value: T,
+}
+
+impl Deref for Tx {
     type Target = SqliteConnection;
 
     fn deref(&self) -> &SqliteConnection {
-        self.connection
+        &self.transaction
     }
 }
 
-impl DerefMut for Tx<'_> {
+impl DerefMut for Tx {
     fn deref_mut(&mut self) -> &mut SqliteConnection {
-        self.connection
+        &mut self.transaction
     }
 }
 
-impl Tx<'_> {
-    pub(super) fn set_live(
-        &mut self,
-        thread: viz_protocol::ThreadId,
-        live: Option<viz_protocol::LiveTurn>,
-    ) -> Result<(), Error> {
-        let preview = live.map(super::transcript::live_preview);
-        let prior = self.views.preview(thread);
-        if prior.as_deref() != preview.as_ref() {
-            let delta = viz_protocol::LiveDelta::between(prior.as_deref(), preview.as_ref());
-            self.live_change = Some(Record {
-                seq: 0,
-                thread: Some(thread),
-                change: super::broadcast::RecordChange::Thread(
-                    viz_protocol::Encoded::new(&viz_protocol::ThreadChange::Live(delta))
-                        .map_err(Error::Encode)?,
-                ),
-                binding: super::broadcast::BindingChange::Unchanged,
-            });
-            self.after_views(move |views| views.install_preview(thread, preview));
+/// What a projection reads: one database snapshot and the live views
+/// published at the same revision.
+pub(super) struct Snapshot<'a> {
+    pub(super) db: &'a mut SqliteConnection,
+    pub(super) live: &'a LiveViews,
+}
+
+/// A read transaction pinned at the latest published revision, with the
+/// live views published at it and every change committed after it.
+pub(crate) struct Pinned {
+    transaction: Transaction<'static, Sqlite>,
+    pub(super) live: LiveViews,
+    pub(super) updates: broadcast::Receiver<Change>,
+}
+
+impl Pinned {
+    /// The revision the snapshot reflects.
+    pub(super) const fn rev(&self) -> u64 {
+        self.live.committed
+    }
+
+    pub(super) fn snapshot(&mut self) -> Snapshot<'_> {
+        Snapshot {
+            db: &mut self.transaction,
+            live: &self.live,
         }
-        Ok(())
+    }
+}
+
+impl Tx {
+    fn new(
+        transaction: Transaction<'static, Sqlite>,
+        live: LiveViews,
+        watches: Arc<HashMap<ThreadId, usize>>,
+    ) -> Self {
+        Self {
+            transaction,
+            live,
+            watches,
+            previewed: BTreeSet::new(),
+            after: Vec::new(),
+            dirty: Dirty::default(),
+        }
+    }
+
+    /// Ends this write with `value`, for the writer to commit.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "write closures return Result<TxCommit<T>, Error>, so returning Result keeps tail and early-return commits uniform"
+    )]
+    pub(crate) const fn commit<T>(self, value: T) -> Result<TxCommit<T>, Error> {
+        Ok(TxCommit { tx: self, value })
+    }
+
+    /// Shows `live` as `thread`'s preview once committed. The commit
+    /// publishes one delta from the preview published before it.
+    pub(super) fn set_live(&mut self, thread: ThreadId, live: Option<LiveTurn>) {
+        let previews = Arc::make_mut(&mut self.live.previews);
+        match live.map(super::transcript::live_preview) {
+            Some(preview) => previews.insert(thread, Arc::new(preview)),
+            None => previews.remove(&thread),
+        };
+        self.previewed.insert(thread);
     }
 
     /// Shows `presence` as `thread`'s live work and subagents once committed,
     /// publishing its state when it changed.
-    pub(super) fn set_presence(
-        &mut self,
-        thread: viz_protocol::ThreadId,
-        presence: ThreadPresence,
-    ) {
-        if self.presence(thread).as_deref() != Some(&presence) {
-            self.staged_presence
-                .insert(thread, Some(Arc::new(presence)));
-            self.keys.insert(Key::State(thread));
+    pub(super) fn set_presence(&mut self, thread: ThreadId, presence: ThreadPresence) {
+        if self.live.presence(thread).as_deref() != Some(&presence) {
+            Arc::make_mut(&mut self.live.presence).insert(thread, Arc::new(presence));
+            self.dirty.thread_state(thread);
         }
     }
 
     /// Clears `thread`'s live work and subagents once committed, publishing
     /// its state when any were shown.
-    pub(super) fn clear_presence(&mut self, thread: viz_protocol::ThreadId) {
-        if self.presence(thread).is_some() {
-            self.staged_presence.insert(thread, None);
-            self.keys.insert(Key::State(thread));
+    pub(super) fn clear_presence(&mut self, thread: ThreadId) {
+        if self.live.presence(thread).is_some() {
+            Arc::make_mut(&mut self.live.presence).remove(&thread);
+            self.dirty.thread_state(thread);
         }
     }
 
-    /// The live work and subagents `thread` shows within this transaction.
-    pub(super) fn presence(&self, thread: viz_protocol::ThreadId) -> Option<Arc<ThreadPresence>> {
-        self.staged_presence
-            .get(&thread)
-            .map_or_else(|| self.views.presence(thread), Option::clone)
+    pub(super) fn is_watched(&self, thread: ThreadId) -> bool {
+        self.watches.contains_key(&thread)
     }
 
-    pub(super) fn revision(&self) -> u64 {
-        self.views.revision()
+    /// Runs `hook` on the writer's views once this transaction committed,
+    /// before the next transaction begins.
+    pub(super) fn after_commit(&mut self, hook: impl FnOnce(&mut Views) + Send + 'static) {
+        self.after.push(Box::new(hook));
     }
 
+    /// Marks a thread row just inserted with `worktree`, as the home of
+    /// `bot` if it names one.
+    pub(super) fn thread_created(
+        &mut self,
+        thread: ThreadId,
+        worktree: Option<&str>,
+        bot: Option<&str>,
+    ) {
+        self.dirty.thread(thread);
+        if worktree.is_some() {
+            self.dirty.checkout_paths();
+        }
+        if bot.is_some() {
+            self.dirty.work(Work::Dreams);
+        }
+    }
+
+    /// Deletes `thread` with everything that cascades from it, releasing its
+    /// delegated tasks first, and marks every projection and owner the
+    /// deletion changes.
+    pub(super) async fn delete_thread(&mut self, thread: ThreadId) -> Result<(), Error> {
+        let id_key = thread.stored();
+        let Some(row) = sqlx::query!(
+            r#"SELECT worktree IS NOT NULL AS "worktree!: bool",
+                      bot IS NOT NULL OR EXISTS (SELECT 1 FROM dreams WHERE thread = ?1)
+                          AS "dreams!: bool",
+                      EXISTS (SELECT 1 FROM drafts WHERE id = ?1) AS "draft!: bool"
+               FROM threads WHERE id = ?1"#,
+            id_key,
+        )
+        .fetch_optional(&mut **self)
+        .await?
+        else {
+            return Ok(());
+        };
+        super::delegations::release_delegations_of(self, thread).await?;
+        sqlx::query!("DELETE FROM threads WHERE id = ?1", id_key)
+            .execute(&mut **self)
+            .await?;
+        // Its runs, requests, segments and draft cascade with it.
+        self.dirty.run(thread);
+        if row.draft {
+            self.dirty.draft(DraftId::for_thread(thread));
+        }
+        if row.worktree {
+            self.dirty.checkout_paths();
+        }
+        if row.dreams {
+            self.dirty.work(Work::Dreams);
+        }
+        Arc::make_mut(&mut self.live.previews).remove(&thread);
+        Arc::make_mut(&mut self.live.presence).remove(&thread);
+        Ok(())
+    }
+
+    /// Marks the thread and project projections that show `path`'s checkout
+    /// HEAD.
     pub(super) async fn checkout_changed(&mut self, path: PathBuf) -> Result<(), Error> {
         let path = super::projects::path_text(&path)?.to_owned();
         let threads = sqlx::query_scalar!("SELECT id FROM threads WHERE worktree = ?1", path)
             .fetch_all(&mut **self)
             .await?;
         for id in threads {
-            self.keys
-                .extend(Key::thread(viz_protocol::ThreadId::from_stored(&id)?));
+            self.dirty.thread(ThreadId::from_stored(&id)?);
         }
         if sqlx::query_scalar!("SELECT path FROM projects WHERE path = ?1", path)
             .fetch_optional(&mut **self)
             .await?
             .is_some()
         {
-            self.keys.insert(Key::Project(path));
+            self.dirty.project(&path);
         }
         Ok(())
     }
 
-    pub(super) async fn reconcile_membership(&mut self) -> Result<bool, Error> {
+    /// Brings the checkouts this transaction publishes to the paths its rows
+    /// name, returning whether that set changed.
+    pub(super) async fn reconcile_membership(&mut self) -> Result<CheckoutPaths, Error> {
         let paths = sqlx::query_scalar!(r#"SELECT path AS "path!: String" FROM projects UNION SELECT worktree FROM threads WHERE worktree IS NOT NULL"#)
             .fetch_all(&mut **self).await?;
         let paths: HashSet<_> = paths.into_iter().map(PathBuf::from).collect();
-        if paths.len() == self.checkouts.len()
-            && paths.iter().all(|path| self.checkouts.contains_key(path))
-        {
-            return Ok(false);
+        let checkouts = &self.live.checkouts;
+        if paths.len() == checkouts.len() && paths.iter().all(|path| checkouts.contains_key(path)) {
+            return Ok(CheckoutPaths::Unchanged);
         }
-        let generation = self.revision() + 1;
-        let checkouts = Arc::make_mut(&mut self.checkouts);
+        let generation = self.live.committed + 1;
+        let checkouts = Arc::make_mut(&mut self.live.checkouts);
         checkouts.retain(|path, _| paths.contains(path));
         for path in paths {
             checkouts.entry(path).or_insert_with(|| CheckoutInfo {
@@ -194,17 +390,99 @@ impl Tx<'_> {
                 head: super::git::CheckoutHead::Pending,
             });
         }
-        Ok(true)
+        Ok(CheckoutPaths::Changed)
     }
 
-    /// Install previews and open or remove watches in commit order so the
-    /// next transaction sees exactly the views belonging to its baseline.
-    pub(super) fn after_views(&mut self, hook: impl FnOnce(&mut Views) + Send + 'static) {
-        self.after.push(Box::new(hook));
+    /// Projects what this transaction marked against the views it will
+    /// publish, numbering its records after the published revision.
+    async fn prepare<T>(
+        mut self,
+        broadcast: &Publication,
+        published: &LiveViews,
+        value: T,
+    ) -> Result<Commit<T>, Error> {
+        let Dirty {
+            keys,
+            work,
+            checkout_paths,
+        } = std::mem::take(&mut self.dirty);
+        let checkout_paths = match checkout_paths {
+            CheckoutPaths::Changed => self.reconcile_membership().await?,
+            CheckoutPaths::Unchanged => CheckoutPaths::Unchanged,
+        };
+        let mut seq = published.committed;
+        let mut records = Vec::new();
+        let mut snapshot = Snapshot {
+            db: &mut self.transaction,
+            live: &self.live,
+        };
+        for key in keys {
+            if let Some((thread, payload)) = broadcast.project(&mut snapshot, key).await? {
+                seq += 1;
+                records.push(Record::encode(seq, thread, payload)?);
+            }
+        }
+        for thread in self.previewed {
+            let prior = published.previews.get(&thread).map(Arc::as_ref);
+            let next = self.live.previews.get(&thread).map(Arc::as_ref);
+            if prior != next {
+                seq += 1;
+                let delta = ThreadChange::Live(LiveDelta::between(prior, next));
+                records.push(Record::encode(seq, Some(thread), Payload::Thread(delta))?);
+            }
+        }
+        self.live.committed = seq;
+        Ok(Commit {
+            transaction: self.transaction,
+            value,
+            records,
+            work,
+            live: self.live,
+            checkout_paths,
+            hooks: self.after,
+        })
     }
+}
 
-    pub(super) fn is_watched(&self, thread: viz_protocol::ThreadId) -> bool {
-        self.views.is_watched(thread)
+/// A prepared write: what it returns, publishes and wakes once it commits.
+struct Commit<T> {
+    transaction: Transaction<'static, Sqlite>,
+    value: T,
+    records: Vec<Record>,
+    work: BTreeSet<Work>,
+    live: LiveViews,
+    checkout_paths: CheckoutPaths,
+    hooks: Vec<Hook>,
+}
+
+impl<T> Commit<T> {
+    /// Commits `transaction`, then publishes its views before its records,
+    /// so a reader pinned after the records sees the views that match them.
+    async fn apply(
+        self,
+        broadcast: &Publication,
+        views: &mut Views,
+    ) -> Result<Revisioned<T>, Error> {
+        self.transaction.commit().await?;
+        let rev = self.live.committed;
+        views.publish(self.live);
+        // A work-only commit still reaches the owners its work names.
+        if !self.records.is_empty() || !self.work.is_empty() {
+            drop(broadcast.updates.send(Change::Committed(Batch {
+                records: self.records.into(),
+                work: self.work.into_iter().collect(),
+            })));
+        }
+        if self.checkout_paths == CheckoutPaths::Changed {
+            broadcast.checkout_paths.notify_one();
+        }
+        for hook in self.hooks {
+            hook(views);
+        }
+        Ok(Revisioned {
+            rev,
+            value: self.value,
+        })
     }
 }
 
@@ -233,15 +511,11 @@ pub enum DatabaseError {
     },
     #[error("reading the environment id from {path}: {problem}")]
     Environment { path: PathBuf, problem: String },
-    #[error("the change capture does not match {path}: {problem}")]
-    Capture { path: PathBuf, problem: String },
-    #[error("starting the database writer")]
-    Writer(#[source] std::io::Error),
 }
 
 impl Database {
-    /// Opens the database at `path`, creating and migrating it as needed, and
-    /// starts the writer task.
+    /// Opens the database at `path`, creating and migrating it as needed.
+    /// Commits publish through `broadcast`.
     pub(super) async fn open(
         path: &Path,
         broadcast: Arc<Publication>,
@@ -250,47 +524,44 @@ impl Database {
             path: path.to_owned(),
             source,
         };
-        let writer_options = writer_options(path);
-        let mut writer = writer_options.connect().await.map_err(opening)?;
+        // One connection that never idles out: the writer holds SQLite's
+        // write lock alone, and a transaction owns its connection.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(Self::writer_options(path))
+            .await
+            .map_err(opening)?;
         sqlx::migrate!("./migrations")
-            .run(&mut writer)
+            .run(&pool)
             .await
             .map_err(|source| DatabaseError::Migrate {
                 path: path.to_owned(),
                 source,
             })?;
-        let environment_id = ensure_environment(&mut writer, path).await?;
+        let environment_id = Self::environment(&pool, path).await?;
         // Seed SQLite query-planner statistics once at startup per SQLite's
         // `PRAGMA optimize` guidance for long-lived connections.
         sqlx::query("PRAGMA optimize = 0x10002")
-            .execute(&mut writer)
+            .execute(&pool)
             .await
             .map_err(opening)?;
-        let rows = capture(&mut writer, path).await?;
-        let (views, live) = watch::channel(Arc::new(LiveViews::new(0)));
-        let (jobs, inbox) = mpsc::unbounded_channel();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(DatabaseError::Writer)?;
-        thread::Builder::new()
-            .name("viz-sqlite-writer".to_owned())
-            .spawn(move || {
-                let writer = Writer {
-                    connection: writer,
-                    rows,
-                    views: Views::new(views),
-                };
-                runtime.block_on(run_writer(writer, inbox, broadcast));
-            })
-            .map_err(DatabaseError::Writer)?;
         let readers = SqlitePoolOptions::new()
             .max_connections(READERS)
-            .connect_with(reader_options(path))
+            .connect_with(Self::reader_options(path))
             .await
             .map_err(opening)?;
+        let (views, live) = watch::channel(LiveViews::default());
+        let (writer, inbox) = mpsc::unbounded_channel();
+        let owner = Writer {
+            pool,
+            views: Views::new(views),
+            broadcast,
+        };
+        tokio::spawn(owner.run(inbox));
         Ok(Self {
-            writer: jobs,
+            writer,
             live,
             readers,
             path: path.to_owned(),
@@ -306,8 +577,7 @@ impl Database {
     /// Runs `read` against one snapshot of the database.
     pub(crate) async fn read<T, F>(&self, read: F) -> Result<T, Error>
     where
-        T: Send + 'static,
-        F: for<'a> AsyncFnOnce(&'a mut SqliteConnection) -> Result<T, Error> + Send + 'static,
+        F: for<'a> AsyncFnOnce(&'a mut SqliteConnection) -> Result<T, Error> + Send,
     {
         let mut transaction = self.readers.begin().await?;
         let value = read(&mut transaction).await?;
@@ -315,520 +585,145 @@ impl Database {
         Ok(value)
     }
 
-    /// Runs `write` in a transaction on the writer task, committing on `Ok`
-    /// and rolling back on `Err`.
-    pub(crate) async fn write<T, F>(&self, write: F) -> Result<T, Error>
+    /// Pins a read snapshot at the latest published revision. The reader
+    /// connection is taken first; the writer only starts its snapshot
+    /// between two writes, and reading what it holds never blocks a writer.
+    pub(super) async fn pin(&self) -> Result<Pinned, Error> {
+        let transaction = self.readers.begin().await?;
+        let (reply, pinned) = oneshot::channel();
+        self.send(Message::Pin { transaction, reply })?;
+        pinned.await.map_err(|_closed| Error::WriterStopped)?
+    }
+
+    /// Runs `write` in a transaction, committing what [`Tx::commit`] ends it
+    /// with and rolling back on `Err`.
+    pub(crate) async fn write<T, F, Fut>(&self, write: F) -> Result<T, Error>
     where
         T: Send + 'static,
-        F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
+        F: FnOnce(Tx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<TxCommit<T>, Error>> + Send + 'static,
     {
         Ok(self.write_revisioned(write).await?.value)
     }
 
-    /// Returns the sequence of this transaction even when another writer job
-    /// finishes before the caller wakes.
-    pub(crate) async fn write_revisioned<T, F>(
-        &self,
-        write: F,
-    ) -> Result<viz_protocol::Revisioned<T>, Error>
+    /// Runs `write` as [`Self::write`] does, returning the revision its
+    /// commit published. The writer runs it whole even if its caller stops
+    /// waiting; a panic in it reaches the caller.
+    pub(crate) async fn write_revisioned<T, F, Fut>(&self, write: F) -> Result<Revisioned<T>, Error>
     where
         T: Send + 'static,
-        F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
+        F: FnOnce(Tx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<TxCommit<T>, Error>> + Send + 'static,
     {
-        let (reply, result) = oneshot::channel();
-        let job: Job = Box::new(move |writer, broadcast| {
+        let (reply, outcome) = oneshot::channel::<Outcome<T>>();
+        self.send(Message::Write(Box::new(move |writer| {
             Box::pin(async move {
-                let outcome = AssertUnwindSafe(transact(writer, broadcast, write))
+                let outcome = AssertUnwindSafe(writer.transact(write))
                     .catch_unwind()
                     .await;
-                let outcome = match outcome {
-                    Ok(outcome) => {
-                        outcome.map(|commit| commit.dispatch(broadcast, &mut writer.views))
-                    }
-                    Err(payload) => {
-                        tracing::error!(
-                            panic = panic_message(payload.as_ref()),
-                            "a database write panicked"
-                        );
-                        Err(Error::WriterPanicked)
-                    }
-                };
-                if reply.send(outcome).is_err() {
-                    tracing::debug!("write caller stopped waiting");
-                }
+                drop(reply.send(outcome));
             })
-        });
-        if self.writer.send(WriterMessage::Job(job)).is_err() {
-            tracing::debug!("the database writer stopped before accepting a write");
-            return Err(Error::WriterStopped);
+        })))?;
+        match outcome.await {
+            Ok(Ok(result)) => result,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => Err(Error::WriterStopped),
         }
-        result.await.map_err(|error| {
-            tracing::debug!(%error, "the database writer stopped before answering a write");
-            Error::WriterStopped
-        })?
     }
 
-    pub(super) fn live(&self) -> Arc<LiveViews> {
-        Arc::clone(&self.live.borrow())
+    fn send(&self, message: Message) -> Result<(), Error> {
+        self.writer
+            .send(message)
+            .map_err(|_closed| Error::WriterStopped)
+    }
+
+    /// The live views of the latest commit.
+    pub(super) fn live(&self) -> LiveViews {
+        self.live.borrow().clone()
+    }
+
+    /// Follows the live views commit by commit.
+    pub(super) fn watch_live(&self) -> watch::Receiver<LiveViews> {
+        self.live.clone()
     }
 
     /// Broadcasts a transient session notice in commit sequence order without
     /// writing any row to SQLite.
-    pub(super) fn publish_notice(
-        &self,
-        thread: viz_protocol::ThreadId,
-        notice: viz_protocol::SessionNotice,
-    ) {
-        let job: Job = Box::new(move |writer, broadcast| {
-            Box::pin(async move {
-                let views = &writer.views;
-                let seq = views.revision() + 1;
-                match Record::encode(
-                    seq,
-                    Some(thread),
-                    super::broadcast::Payload::Thread(viz_protocol::ThreadChange::Notice(notice)),
-                ) {
-                    Ok(record) => {
-                        views.commit(seq);
-                        drop(broadcast.updates.send(Change::Committed(Batch {
-                            records: Arc::from([record]),
-                            work: Arc::from([]),
-                        })));
-                    }
-                    Err(error) => {
-                        tracing::warn!(%thread, %error, "encoding live ACP notice");
-                    }
-                }
-            })
-        });
-        if self.writer.send(WriterMessage::Job(job)).is_err() {
-            tracing::debug!(%thread, "the writer stopped before publishing a live notice");
+    pub(super) fn publish_notice(&self, thread: ThreadId, notice: viz_protocol::SessionNotice) {
+        let payload = Payload::Thread(ThreadChange::Notice(notice));
+        match Record::encode(0, Some(thread), payload) {
+            Ok(record) => drop(self.send(Message::Notice(record))),
+            Err(error) => tracing::warn!(%thread, %error, "encoding live ACP notice"),
         }
     }
 
-    /// Releases one app's watch on `thread`.
-    pub(super) fn close_watch(&self, thread: viz_protocol::ThreadId) {
-        let job: Job = Box::new(move |writer, _broadcast| {
-            Box::pin(async move {
-                if !writer.views.close_watch(thread) {
-                    tracing::warn!(%thread, "closing an unregistered live watch");
-                }
-            })
-        });
-        if self.writer.send(WriterMessage::Job(job)).is_err() {
-            tracing::debug!(%thread, "the writer stopped before closing its watch");
-        }
+    /// Releases one app's watch on `thread`, before any write sent after it.
+    pub(super) fn close_watch(&self, thread: ThreadId) {
+        drop(self.send(Message::CloseWatch(thread)));
     }
 
-    /// Lets earlier jobs finish and waits for the writer to drop its
-    /// connection, then closes the reader pool.
+    /// Lets earlier writes finish, optimizes and closes the writer, then
+    /// closes the reader pool. Later writes fail with
+    /// [`Error::WriterStopped`].
     pub(crate) async fn shutdown(&self) {
-        let (reply, done) = oneshot::channel();
-        if self.writer.send(WriterMessage::Close(reply)).is_ok()
-            && let Err(error) = done.await
-        {
-            tracing::debug!(%error, "writer exited before acknowledging shutdown");
+        let (reply, closed) = oneshot::channel();
+        if self.send(Message::Close(reply)).is_ok() {
+            drop(closed.await);
         }
         self.readers.close().await;
     }
-}
 
-/// Reads the environment's id, minting it on the database's first open.
-async fn ensure_environment(
-    writer: &mut SqliteConnection,
-    path: &Path,
-) -> Result<EnvironmentId, DatabaseError> {
-    let opening = |source| DatabaseError::Open {
-        path: path.to_owned(),
-        source,
-    };
-    if let Some(id) = sqlx::query_scalar!("SELECT id FROM environment")
-        .fetch_optional(&mut *writer)
-        .await
-        .map_err(opening)?
-    {
-        return EnvironmentId::from_stored(&id).map_err(|error| DatabaseError::Environment {
-            path: path.to_owned(),
-            problem: error.to_string(),
-        });
-    }
-    let environment_id = EnvironmentId::new();
-    let environment_key = environment_id.stored();
-    sqlx::query!(
-        "INSERT INTO environment (id, created_at) VALUES (?1, ?2)",
-        environment_key,
-        super::now(),
-    )
-    .execute(&mut *writer)
-    .await
-    .map_err(opening)?;
-    Ok(environment_id)
-}
-
-/// Installs the writer's preupdate hook, which copies the keys of every row a
-/// write touches, and returns where they arrive.
-async fn capture(writer: &mut SqliteConnection, path: &Path) -> Result<Captured, DatabaseError> {
-    let capture = Capture::resolve(writer)
-        .await
-        .map_err(|problem| DatabaseError::Capture {
-            path: path.to_owned(),
-            problem,
-        })?;
-    let (captured, rows) = std::sync::mpsc::channel();
-    writer
-        .lock_handle()
-        .await
-        .map_err(|source| DatabaseError::Open {
+    /// Reads the environment's id, minting it on the database's first open.
+    async fn environment(pool: &SqlitePool, path: &Path) -> Result<EnvironmentId, DatabaseError> {
+        let opening = |source| DatabaseError::Open {
             path: path.to_owned(),
             source,
-        })?
-        .set_preupdate_hook(move |row| {
-            let touched = capture.touched(&row);
-            if !matches!(&touched, Ok(keys) if keys.is_empty()) {
-                drop(captured.send(touched));
-            }
-        });
-    Ok(rows)
-}
-
-#[expect(
-    clippy::future_not_send,
-    reason = "the writer's transaction jobs are non-Send and run on its dedicated current-thread runtime"
-)]
-async fn run_writer(
-    mut writer: Writer,
-    mut inbox: mpsc::UnboundedReceiver<WriterMessage>,
-    broadcast: Arc<Publication>,
-) {
-    while let Some(message) = inbox.recv().await {
-        match message {
-            WriterMessage::Job(job) => {
-                let outcome = AssertUnwindSafe(job(&mut writer, &broadcast)).catch_unwind();
-                if let Err(payload) = outcome.await {
-                    tracing::error!(
-                        panic = panic_message(payload.as_ref()),
-                        "a database writer job panicked"
-                    );
-                }
-            }
-            WriterMessage::Close(reply) => {
-                if let Err(error) = sqlx::query("PRAGMA optimize")
-                    .execute(&mut writer.connection)
-                    .await
-                {
-                    tracing::debug!(%error, "PRAGMA optimize failed on database shutdown");
-                }
-                drop(writer);
-                if reply.send(()).is_err() {
-                    tracing::debug!("shutdown caller stopped waiting");
-                }
-                return;
-            }
-        }
-    }
-}
-
-struct Committed<T> {
-    value: T,
-    changes: Vec<Record>,
-    work: BTreeSet<Work>,
-    presence: HashMap<viz_protocol::ThreadId, Option<Arc<ThreadPresence>>>,
-    checkouts: Arc<Checkouts>,
-    peers: Arc<HashSet<String>>,
-    paths_changed: bool,
-    hooks: Vec<Hook>,
-}
-
-impl<T> Committed<T> {
-    fn dispatch(self, broadcast: &Publication, views: &mut Views) -> viz_protocol::Revisioned<T> {
-        if !Arc::ptr_eq(&self.checkouts, &broadcast.checkouts.borrow()) {
-            broadcast.checkouts.send_replace(self.checkouts);
-        }
-        if !Arc::ptr_eq(&self.peers, &broadcast.peers.borrow()) {
-            broadcast.peers.send_replace(self.peers);
-        }
-        if let Some(last) = self.changes.last() {
-            views.commit(last.seq);
-        }
-        views.apply_presence(self.presence);
-        // A work-only commit still reaches the owners its work names.
-        if !self.changes.is_empty() || !self.work.is_empty() {
-            drop(broadcast.updates.send(Change::Committed(Batch {
-                records: self.changes.into(),
-                work: self.work.into_iter().collect(),
-            })));
-        }
-        if self.paths_changed {
-            broadcast.checkout_paths.notify_one();
-        }
-        for hook in self.hooks {
-            Self::dispatch_hook(|| hook(views));
-        }
-        viz_protocol::Revisioned {
-            rev: views.revision(),
-            value: self.value,
-        }
-    }
-
-    fn dispatch_hook(hook: impl FnOnce()) {
-        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(hook)) {
-            tracing::error!(
-                panic = panic_message(payload.as_ref()),
-                "post-commit hook panicked"
-            );
-        }
-    }
-}
-
-async fn transact<T, F>(
-    writer: &mut Writer,
-    broadcast: &Publication,
-    write: F,
-) -> Result<Committed<T>, Error>
-where
-    T: Send,
-    F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
-{
-    // What an earlier write captured before it rolled back is not a change.
-    writer.rows.try_iter().for_each(drop);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the writer's one top-level transaction; capture cannot roll back with a savepoint"
-    )]
-    let mut transaction = writer.connection.begin_with("BEGIN IMMEDIATE").await?;
-    let mut tx = Tx {
-        connection: &mut transaction,
-        after: Vec::new(),
-        work: BTreeSet::new(),
-        keys: BTreeSet::new(),
-        live_change: None,
-        staged_presence: HashMap::new(),
-        checkouts: Arc::clone(&broadcast.checkouts.borrow()),
-        peers: Arc::clone(&broadcast.peers.borrow()),
-        views: &mut writer.views,
-    };
-    let value = write(&mut tx).await?;
-    let mut touched = BTreeSet::new();
-    for rows in writer.rows.try_iter() {
-        touched.extend(rows?);
-    }
-    let mut keys = std::mem::take(&mut tx.keys);
-    let mut work = std::mem::take(&mut tx.work);
-    Touched::resolve(&mut tx, touched, &mut keys, &mut work).await?;
-    let paths_changed = keys.contains(&Key::CheckoutPaths) && tx.reconcile_membership().await?;
-    let mut changes = broadcast.records(&mut tx, keys).await?;
-    if let Some(mut live) = tx.live_change {
-        live.seq = changes
-            .last()
-            .map_or_else(|| tx.views.revision(), |record| record.seq)
-            + 1;
-        changes.push(live);
-    }
-    let checkouts = tx.checkouts;
-    let peers = tx.peers;
-    let presence = std::mem::take(&mut tx.staged_presence);
-    let hooks = tx.after;
-    transaction.commit().await?;
-    Ok(Committed {
-        value,
-        changes,
-        work,
-        presence,
-        checkouts,
-        peers,
-        paths_changed,
-        hooks,
-    })
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic")
-}
-
-/// The writer serializes commits and enables WAL; a successful RPC can rely
-/// on its commit surviving a power loss, so `synchronous` is `FULL`.
-fn writer_options(path: &Path) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Full)
-        .foreign_keys(true)
-        .pragma("temp_store", "MEMORY")
-        .pragma("cache_size", "-16384")
-        .busy_timeout(BUSY_TIMEOUT)
-}
-
-/// Readers never create the file and must not write, even by accident.
-fn reader_options(path: &Path) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .pragma("query_only", "true")
-        .pragma("temp_store", "MEMORY")
-        .pragma("cache_size", "-16384")
-        .busy_timeout(BUSY_TIMEOUT)
-}
-
-#[cfg(test)]
-mod schema_tests {
-    use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
-
-    use super::*;
-
-    async fn migrated() -> SqlitePool {
-        let options = SqliteConnectOptions::new()
-            .in_memory(true)
-            .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
+        };
+        if let Some(id) = sqlx::query_scalar!("SELECT id FROM environment")
+            .fetch_optional(pool)
             .await
-            .expect("open an in-memory database");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("apply the schema");
-        sqlx::query(
-            "INSERT INTO threads \
-             (id, title, user_title, harness, cwd, updated_at) \
-             VALUES (?, 'schema test', 0, 'echo', '/tmp', 0)",
+            .map_err(opening)?
+        {
+            return EnvironmentId::from_stored(&id).map_err(|error| DatabaseError::Environment {
+                path: path.to_owned(),
+                problem: error.to_string(),
+            });
+        }
+        let environment_id = EnvironmentId::new();
+        let environment_key = environment_id.stored();
+        sqlx::query!(
+            "INSERT INTO environment (id, created_at) VALUES (?1, ?2)",
+            environment_key,
+            super::now(),
         )
-        .bind([1_u8; 16].to_vec())
-        .execute(&pool)
+        .execute(pool)
         .await
-        .expect("insert a thread");
-        pool
+        .map_err(opening)?;
+        Ok(environment_id)
     }
 
-    async fn insert_run(
-        pool: &SqlitePool,
-        id: u8,
-        status: &str,
-        end_entry: Option<Vec<u8>>,
-        error: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
-        let prompt_json = r#"{"text":"schema test","refs":[]}"#;
-        if status == "running" {
-            let segment: Vec<u8> = sqlx::query_scalar(
-                "SELECT id FROM segments WHERE thread = ?1 AND closed_at IS NULL",
-            )
-            .bind([1_u8; 16].to_vec())
-            .fetch_one(pool)
-            .await?;
-            sqlx::query(
-                "INSERT INTO runs \
-                 (id, thread, kind, status, prompt_json, end_entry, error, prompt_entry,
-                  segment, delivery) \
-                 VALUES (?, ?, 'prompt', 'running', ?, NULL, NULL,
-                         X'05050505050505050505050505050505', ?,
-                         '{\"message\":{\"turn\":\"ent_1\",\"blocks\":[],\"prompt\":{}}}')",
-            )
-            .bind([id; 16].to_vec())
-            .bind([1_u8; 16].to_vec())
-            .bind(prompt_json)
-            .bind(segment)
-            .execute(pool)
-            .await
-            .map(|_| ())
-        } else {
-            sqlx::query(
-                "INSERT INTO runs \
-                 (id, thread, kind, status, prompt_json, end_entry, error) \
-                 VALUES (?, ?, 'prompt', ?, ?, ?, ?)",
-            )
-            .bind([id; 16].to_vec())
-            .bind([1_u8; 16].to_vec())
-            .bind(status)
-            .bind(prompt_json)
-            .bind(end_entry)
-            .bind(error)
-            .execute(pool)
-            .await
-            .map(|_| ())
-        }
+    /// The writer serializes commits and enables WAL; a successful RPC can
+    /// rely on its commit surviving a power loss, so `synchronous` is `FULL`.
+    fn writer_options(path: &Path) -> SqliteConnectOptions {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .foreign_keys(true)
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-16384")
+            .busy_timeout(BUSY_TIMEOUT)
     }
 
-    #[tokio::test]
-    async fn a_terminal_run_keeps_its_status() {
-        let pool = migrated().await;
-        insert_run(&pool, 2, "completed", Some([9_u8; 16].to_vec()), None)
-            .await
-            .expect("insert a completed run");
-
-        for status in ["queued", "running", "cancelled", "interrupted"] {
-            let error = sqlx::query("UPDATE runs SET status = ?, end_entry = NULL WHERE id = ?")
-                .bind(status)
-                .bind([2_u8; 16].to_vec())
-                .execute(&pool)
-                .await
-                .expect_err("a terminal run cannot change its status");
-            assert!(
-                error.to_string().contains("terminal"),
-                "unexpected error for {status}: {error}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_request_names_a_run_of_its_own_thread() {
-        let pool = migrated().await;
-        insert_run(&pool, 7, "running", None, None)
-            .await
-            .expect("insert a run");
-        sqlx::query(
-            "INSERT INTO threads \
-             (id, title, user_title, harness, cwd, updated_at) \
-             VALUES (?, 'other', 0, 'echo', '/tmp', 0)",
-        )
-        .bind([8_u8; 16].to_vec())
-        .execute(&pool)
-        .await
-        .expect("insert another thread");
-        let error = sqlx::query(
-            "INSERT INTO run_requests \
-             (id, thread, run, created_at, body_json, state_kind) \
-             VALUES (?, ?, ?, 0, ?, 'pending')",
-        )
-        .bind([9_u8; 16].to_vec())
-        .bind([8_u8; 16].to_vec())
-        .bind([7_u8; 16].to_vec())
-        .bind(r#"{"question":{"message":"schema test","fields":[]}}"#)
-        .execute(&pool)
-        .await
-        .expect_err("a request in another thread's run is rejected");
-        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn terminal_statuses_have_their_required_outcome() {
-        let pool = migrated().await;
-
-        let error = insert_run(&pool, 3, "completed", None, None)
-            .await
-            .expect_err("completed needs an end entry");
-        assert!(error.to_string().contains("CHECK"));
-
-        let error = insert_run(&pool, 4, "failed", None, None)
-            .await
-            .expect_err("failed needs an error");
-        assert!(error.to_string().contains("CHECK"));
-    }
-
-    #[tokio::test]
-    async fn a_thread_has_at_most_one_running_run() {
-        let pool = migrated().await;
-        insert_run(&pool, 5, "running", None, None)
-            .await
-            .expect("insert the first running run");
-
-        let error = insert_run(&pool, 6, "running", None, None)
-            .await
-            .expect_err("a second running run is rejected");
-        assert!(error.to_string().contains("UNIQUE"));
+    /// Readers never create the file and must not write, even by accident.
+    fn reader_options(path: &Path) -> SqliteConnectOptions {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .pragma("query_only", "true")
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-16384")
+            .busy_timeout(BUSY_TIMEOUT)
     }
 }

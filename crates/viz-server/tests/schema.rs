@@ -1151,3 +1151,110 @@ async fn session_json_columns_require_valid_json() {
             .expect("valid JSON was rejected");
     }
 }
+
+/// Inserts a prompt run of `status` as `id` on [`THREAD`], bound to its open
+/// segment when running, returning the schema's error if it rejects the row.
+async fn insert_run(
+    db: &mut SqliteConnection,
+    id: u8,
+    status: &str,
+    end_entry: Option<&[u8]>,
+    error: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let running = status == "running";
+    let segment = if running {
+        Some(open_segment(db, THREAD).await)
+    } else {
+        None
+    };
+    sqlx::query(
+        "INSERT INTO runs
+         (id, thread, kind, status, prompt_json, end_entry, error, prompt_entry, segment,
+          delivery)
+         VALUES (?1, ?2, 'prompt', ?3, '{\"text\":\"hello\",\"refs\":[]}', ?4, ?5, ?6, ?7, ?8)",
+    )
+    .bind([id; 16].as_slice())
+    .bind(THREAD.as_slice())
+    .bind(status)
+    .bind(end_entry)
+    .bind(error)
+    .bind(running.then_some(PROMPT_ENTRY.as_slice()))
+    .bind(segment)
+    .bind(running.then_some(DELIVERY))
+    .execute(db)
+    .await
+    .map(drop)
+}
+
+/// A terminal run keeps its status.
+#[tokio::test]
+async fn a_terminal_run_keeps_its_status() {
+    let mut db = database().await;
+    insert_run(&mut db, 2, "completed", Some(&[9; 16]), None)
+        .await
+        .expect("insert a completed run");
+    for status in ["queued", "running", "cancelled", "interrupted"] {
+        let error = sqlx::query("UPDATE runs SET status = ?2, end_entry = NULL WHERE id = ?1")
+            .bind([2_u8; 16].as_slice())
+            .bind(status)
+            .execute(&mut db)
+            .await
+            .expect_err("a terminal run cannot change its status");
+        assert!(error.to_string().contains("terminal"), "{status}: {error}");
+    }
+}
+
+/// A request names a run of its own thread.
+#[tokio::test]
+async fn a_request_names_a_run_of_its_own_thread() {
+    let mut db = database().await;
+    insert_run(&mut db, 7, "running", None, None)
+        .await
+        .expect("insert a run");
+    sqlx::query(
+        "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at)
+         VALUES (?1, 'other', 0, 'echo', '/', 0)",
+    )
+    .bind(OTHER_THREAD.as_slice())
+    .execute(&mut db)
+    .await
+    .expect("insert another thread");
+    let error = sqlx::query(
+        "INSERT INTO run_requests (id, thread, run, created_at, body_json, state_kind)
+         VALUES (?1, ?2, ?3, 0, '{\"question\":{\"message\":\"q\",\"fields\":[]}}', 'pending')",
+    )
+    .bind([10_u8; 16].as_slice())
+    .bind(OTHER_THREAD.as_slice())
+    .bind([7_u8; 16].as_slice())
+    .execute(&mut db)
+    .await
+    .expect_err("a request in another thread's run is rejected");
+    assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+}
+
+/// A completed run has an end entry and a failed run an error.
+#[tokio::test]
+async fn terminal_statuses_have_their_required_outcome() {
+    let mut db = database().await;
+    let error = insert_run(&mut db, 3, "completed", None, None)
+        .await
+        .expect_err("completed needs an end entry");
+    assert!(error.to_string().contains("CHECK"), "{error}");
+    let error = insert_run(&mut db, 4, "failed", None, None)
+        .await
+        .expect_err("failed needs an error");
+    assert!(error.to_string().contains("CHECK"), "{error}");
+}
+
+/// A thread runs at most one run at a time.
+#[tokio::test]
+async fn a_thread_has_at_most_one_running_run() {
+    let mut db = database().await;
+    insert_run(&mut db, 5, "running", None, None)
+        .await
+        .expect("insert the first running run");
+    let error = insert_run(&mut db, 6, "running", None, None)
+        .await
+        .expect_err("a second running run is rejected");
+    assert!(error.to_string().contains("UNIQUE"), "{error}");
+}

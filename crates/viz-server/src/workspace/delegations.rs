@@ -4,7 +4,7 @@ use std::sync::Arc;
 use sqlx::SqliteConnection;
 use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId, WorktreeTarget};
 
-use super::{Workspace, threads};
+use super::{Workspace, db::Tx, dirty::Work, threads};
 use crate::{error::Error, rpc::AgentAuthority, workspace::StoredId};
 
 /// Where a task goes.
@@ -517,36 +517,46 @@ pub(super) async fn all_children(db: &mut SqliteConnection) -> Result<Vec<Delega
     Selection::Latest.select(db).await
 }
 
-/// Asks every unfinished task `thread` delegated to stop.
-pub(super) async fn stop_delegations_of(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<(), Error> {
+/// Asks every unfinished task `thread` delegated to stop, waking each
+/// task's driver to pass the stop on. The stop is internal to the driver:
+/// no projection shows it.
+pub(super) async fn stop_delegations_of(tx: &mut Tx, thread: ThreadId) -> Result<(), Error> {
     let thread_key = thread.stored();
-    sqlx::query!(
+    let stopped = sqlx::query_scalar!(
         "UPDATE delegated_runs SET stop = 1
-         WHERE parent = ?1 AND status IN ('pending', 'running')",
+         WHERE parent = ?1 AND status IN ('pending', 'running') AND stop = 0
+         RETURNING id",
         thread_key,
     )
-    .execute(&mut *db)
+    .fetch_all(&mut **tx)
     .await?;
+    for id in stopped {
+        tx.dirty.work(Work::Delegation(RunId::from_stored(&id)?));
+    }
     Ok(())
 }
 
-/// Releases the delegations of a thread being deleted: settled ones go, and the
-/// rest stay, stopped, until their children have been told.
-pub(super) async fn release_delegations_of(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<(), Error> {
-    stop_delegations_of(db, thread).await?;
+/// Releases the delegations of a thread being deleted: settled ones go, and
+/// the rest stay, stopped, until their children have been told. Each child
+/// it delegated to leaves the directory with it.
+pub(super) async fn release_delegations_of(tx: &mut Tx, thread: ThreadId) -> Result<(), Error> {
+    stop_delegations_of(tx, thread).await?;
     let thread_key = thread.stored();
+    let children = sqlx::query_scalar!(
+        "SELECT DISTINCT child FROM delegated_runs WHERE parent = ?1",
+        thread_key,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    for child in children {
+        tx.dirty.child(ThreadId::from_stored(&child)?);
+    }
     sqlx::query!(
         "DELETE FROM delegated_runs
          WHERE parent = ?1 AND status NOT IN ('pending', 'running')",
         thread_key,
     )
-    .execute(db)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -595,24 +605,24 @@ impl Workspace {
         authority: Option<AgentAuthority>,
     ) -> Result<RecordedDelegation, Error> {
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 if let Some(authority) = authority {
-                    authority.authorize(tx).await?;
+                    authority.authorize(&mut tx).await?;
                 }
-                threads::require_thread(tx, parent).await?;
+                threads::require_thread(&mut tx, parent).await?;
                 if let Some(request) = &request_id
                     && let Some(task) = Selection::ParentRequest(parent, request.clone())
-                        .select(tx)
+                        .select(&mut tx)
                         .await?
                         .pop()
                 {
-                    return Ok(RecordedDelegation::Existing(task));
+                    return tx.commit(RecordedDelegation::Existing(task));
                 }
                 let Destination {
                     environment,
                     child,
                     started,
-                } = delegation.target.destination(tx, parent).await?;
+                } = delegation.target.destination(&mut tx, parent).await?;
                 let request_json = StoredRequest::of(&delegation).encode()?;
                 let id = RunId::new();
                 let id_key = id.stored();
@@ -632,12 +642,15 @@ impl Workspace {
                     child_key,
                     started,
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                let task = read(tx, id)
+                tx.dirty.child(child);
+                tx.dirty.thread_summary(parent);
+                tx.dirty.work(Work::Delegation(id));
+                let task = read(&mut tx, id)
                     .await?
                     .ok_or_else(|| Error::corrupt("task vanished"))?;
-                Ok(RecordedDelegation::New {
+                tx.commit(RecordedDelegation::New {
                     task,
                     input: delegation,
                 })
@@ -681,26 +694,23 @@ impl Workspace {
         reachable: bool,
     ) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
-                let peers = Arc::make_mut(&mut tx.peers);
+            .write(move |mut tx| async move {
+                let peers = Arc::make_mut(&mut tx.live.peers);
                 let changed = if reachable {
                     peers.insert(environment.clone())
                 } else {
                     peers.remove(&environment)
                 };
                 if changed {
-                    let children = sqlx::query_scalar!(
-                        "SELECT DISTINCT child FROM delegated_runs WHERE environment = ?1",
-                        environment
-                    )
-                    .fetch_all(&mut **tx)
-                    .await?;
-                    for child in children {
-                        tx.keys
-                            .insert(super::capture::Key::Child(ThreadId::from_stored(&child)?));
+                    let children = all_children(&mut tx).await?;
+                    for task in children
+                        .iter()
+                        .filter(|task| task.environment == environment)
+                    {
+                        tx.dirty.child(task.child);
                     }
                 }
-                Ok(())
+                tx.commit(())
             })
             .await
     }
@@ -713,19 +723,20 @@ impl Workspace {
     }
 
     /// A stop can settle without contacting the owner only before dispatch.
+    /// Only the task's own driver reads `dispatched`, so it marks nothing.
     pub(crate) async fn begin_delivery(&self, id: RunId) -> Result<bool, Error> {
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let id_key = id.stored();
-                Ok(sqlx::query!(
+                let dispatched = sqlx::query!(
                     "UPDATE delegated_runs SET dispatched = 1
                      WHERE id = ?1 AND status = 'pending' AND stop = 0",
                     id_key,
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?
-                .rows_affected()
-                    != 0)
+                .rows_affected();
+                tx.commit(dispatched != 0)
             })
             .await
     }
@@ -737,9 +748,9 @@ impl Workspace {
         launched: viz_protocol::Launched,
     ) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
-                let Some(previous) = read(tx, id).await? else {
-                    return Ok(());
+            .write(move |mut tx| async move {
+                let Some(previous) = read(&mut tx, id).await? else {
+                    return tx.commit(());
                 };
                 if previous.child != launched.thread {
                     return Err(Error::corrupt(
@@ -757,21 +768,28 @@ impl Workspace {
                     launched_thread_key,
                     launched_run_key,
                 )
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
-                Ok(())
+                // A task whose parent was deleted while it launched left the
+                // directory with its parent.
+                if threads::thread_exists(&mut tx, previous.parent).await? {
+                    tx.dirty.child(previous.child);
+                }
+                tx.dirty.work(Work::Delegation(id));
+                tx.commit(())
             })
             .await
     }
 
-    /// Records how a task ended, unless it already had.
+    /// Records how a task ended, unless it already had. A task whose parent
+    /// is gone left the directory with it and is forgotten.
     pub(crate) async fn delegation_finished(
         self: &Arc<Self>,
         id: RunId,
         outcome: Outcome,
     ) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let id_key = id.stored();
                 let outcome_status = outcome.status_name();
                 let outcome_json = outcome.encode()?;
@@ -784,18 +802,24 @@ impl Workspace {
                     outcome_status,
                     outcome_json,
                 )
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await?;
-                if let Some(ended) = ended {
-                    let parent = ThreadId::from_stored(&ended.parent)?;
-                    if !threads::thread_exists(tx, parent).await? {
-                        let id_key = id.stored();
-                        sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", id_key,)
-                            .execute(&mut **tx)
-                            .await?;
-                    }
+                let Some(ended) = ended else {
+                    return tx.commit(());
+                };
+                let parent = ThreadId::from_stored(&ended.parent)?;
+                if threads::thread_exists(&mut tx, parent).await? {
+                    tx.dirty.child(ThreadId::from_stored(&ended.child)?);
+                    tx.dirty.thread_summary(parent);
+                } else {
+                    let id_key = id.stored();
+                    sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", id_key,)
+                        .execute(&mut *tx)
+                        .await?;
                 }
-                Ok(())
+                // Whoever waits on the task wakes either way.
+                tx.dirty.work(Work::Delegation(id));
+                tx.commit(())
             })
             .await
     }
@@ -808,26 +832,31 @@ impl Workspace {
         authority: Option<AgentAuthority>,
     ) -> Result<DelegatedRun, Error> {
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 if let Some(authority) = authority {
-                    authority.authorize(tx).await?;
+                    authority.authorize(&mut tx).await?;
                 }
-                let task = read_child(tx, id)
+                let task = read_child(&mut tx, id)
                     .await?
                     .filter(|task| parent.is_none_or(|parent| parent == task.parent))
                     .ok_or(Error::NoChild(id))?;
                 if task.state.status().is_settled() || task.stop {
-                    return Ok(task);
+                    return tx.commit(task);
                 }
                 let id_key = id.stored();
-                sqlx::query!(
+                let stopped = sqlx::query_scalar!(
                     "UPDATE delegated_runs SET stop = 1
-                     WHERE child = ?1 AND status IN ('pending', 'running')",
+                     WHERE child = ?1 AND status IN ('pending', 'running') AND stop = 0
+                     RETURNING id",
                     id_key,
                 )
-                .execute(&mut **tx)
+                .fetch_all(&mut *tx)
                 .await?;
-                Ok(DelegatedRun { stop: true, ..task })
+                for stopped in stopped {
+                    tx.dirty
+                        .work(Work::Delegation(RunId::from_stored(&stopped)?));
+                }
+                tx.commit(DelegatedRun { stop: true, ..task })
             })
             .await
     }
@@ -836,12 +865,24 @@ impl Workspace {
     /// call reports itself.
     pub(crate) async fn forget_delegation(self: &Arc<Self>, id: RunId) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 let id_key = id.stored();
-                sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", id_key)
-                    .execute(&mut **tx)
-                    .await?;
-                Ok(())
+                let forgotten = sqlx::query!(
+                    "DELETE FROM delegated_runs WHERE id = ?1 RETURNING parent, child",
+                    id_key,
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(forgotten) = forgotten else {
+                    return tx.commit(());
+                };
+                let parent = ThreadId::from_stored(&forgotten.parent)?;
+                if threads::thread_exists(&mut tx, parent).await? {
+                    tx.dirty.child(ThreadId::from_stored(&forgotten.child)?);
+                    tx.dirty.thread_summary(parent);
+                }
+                tx.dirty.work(Work::Delegation(id));
+                tx.commit(())
             })
             .await
     }

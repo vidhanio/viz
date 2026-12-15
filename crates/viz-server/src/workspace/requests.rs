@@ -11,7 +11,9 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, now, runs,
+    Workspace,
+    db::Tx,
+    now, runs,
     threads::{self, StoredThread},
     transcript::serialized_len,
 };
@@ -143,8 +145,9 @@ impl SettledRequest {
         self.outcome.clone().into_state(self.at)
     }
 
-    /// Saves this settled outcome as request `id`.
-    async fn save(&self, db: &mut SqliteConnection, id: HarnessRequestId) -> Result<(), Error> {
+    /// Saves this settled outcome as `thread`'s request `id`, which was
+    /// pending: its thread no longer shows it, and its task stops waiting.
+    async fn save(&self, tx: &mut Tx, thread: ThreadId, id: HarnessRequestId) -> Result<(), Error> {
         let id_key = id.stored();
         let kind = self.outcome.kind();
         let at = self.at;
@@ -157,8 +160,9 @@ impl SettledRequest {
             at,
             outcome_json,
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
+        tx.dirty.run(thread);
         Ok(())
     }
 }
@@ -204,11 +208,15 @@ pub(in crate::workspace) async fn request_state(
 /// Records a reply channel that closed. At settlement, pending questions
 /// instead take the run's withdrawal reason.
 pub(in crate::workspace) async fn withdraw_gone(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     id: HarnessRequestId,
     include_pending: bool,
 ) -> Result<(), Error> {
+    let was_pending = matches!(
+        request_state(tx, thread, id).await?,
+        Some(RequestState::Pending)
+    );
     let id_key = id.stored();
     let thread_key = thread.stored();
     let at = now();
@@ -218,7 +226,7 @@ pub(in crate::workspace) async fn withdraw_gone(
     let kind = outcome.kind();
     let outcome_json = outcome.encode()?;
     let include_pending_value = include_pending;
-    sqlx::query!(
+    let changed = sqlx::query!(
         "UPDATE run_requests SET state_kind = ?2, settled_at = ?3, outcome_json = ?4
          WHERE id = ?1 AND thread = ?5
            AND (state_kind = 'answered' OR (?6 AND state_kind = 'pending'))",
@@ -229,8 +237,13 @@ pub(in crate::workspace) async fn withdraw_gone(
         thread_key,
         include_pending_value,
     )
-    .execute(&mut *db)
-    .await?;
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    // An answered request was already off the thread's state.
+    if changed != 0 && was_pending {
+        tx.dirty.run(thread);
+    }
     Ok(())
 }
 
@@ -278,7 +291,7 @@ async fn pending_rows(
 }
 
 async fn insert_request(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     thread: ThreadId,
     run: RunId,
     body: RequestBody,
@@ -305,15 +318,16 @@ async fn insert_request(
         request_created_at,
         body_json,
     )
-    .execute(&mut *db)
+    .execute(&mut **tx)
     .await?;
+    tx.dirty.run(thread);
     Ok(request)
 }
 
 /// Withdraws the pending requests of `run`, or of every run, and returns the
 /// threads that had one.
 pub(in crate::workspace) async fn withdraw_pending(
-    db: &mut SqliteConnection,
+    tx: &mut Tx,
     run: Option<RunId>,
     reason: Withdrawal,
 ) -> Result<Vec<ThreadId>, Error> {
@@ -325,7 +339,7 @@ pub(in crate::workspace) async fn withdraw_pending(
          WHERE state_kind = 'pending' AND (?1 IS NULL OR run = ?1)",
         run_key,
     )
-    .fetch_all(&mut *db)
+    .fetch_all(&mut **tx)
     .await?;
     let pending = RequestRow::decode_all(rows)?;
     let at = now();
@@ -340,7 +354,7 @@ pub(in crate::workspace) async fn withdraw_pending(
         ) else {
             continue;
         };
-        settled.save(db, request.id).await?;
+        settled.save(tx, request.thread, request.id).await?;
         if !threads.contains(&request.thread) {
             threads.push(request.thread);
         }
@@ -511,7 +525,10 @@ impl Replies {
         self.waiting.remove(&id);
         let written = ws
             .db
-            .write(async move |tx| withdraw_gone(tx, thread, id, true).await)
+            .write(move |mut tx| async move {
+                withdraw_gone(&mut tx, thread, id, true).await?;
+                tx.commit(())
+            })
             .await;
         match written {
             Ok(()) => {
@@ -590,17 +607,20 @@ impl Workspace {
         body: RequestBody,
     ) -> Result<Option<HarnessRequestId>, Error> {
         self.db
-            .write(async move |tx| {
-                if runs::status(tx, thread, run).await? != Some(RunStatus::Running)
-                    || runs::stop_requested(tx, run).await?
-                    || runs::steer_requested(tx, run).await?
+            .write(move |mut tx| async move {
+                if runs::status(&mut tx, thread, run).await? != Some(RunStatus::Running)
+                    || runs::stop_requested(&mut tx, run).await?
+                    || runs::steer_requested(&mut tx, run).await?
                 {
-                    return Ok(None);
+                    return tx.commit(None);
                 }
                 let watched = runs::Watched::of(tx.is_watched(thread));
-                let request = insert_request(tx, thread, run, body).await?;
-                threads::touch(tx, thread, |current| threads::on_request(current, watched)).await?;
-                Ok(Some(request.id))
+                let request = insert_request(&mut tx, thread, run, body).await?;
+                threads::touch(&mut tx, thread, |current| {
+                    threads::on_request(current, watched)
+                })
+                .await?;
+                tx.commit(Some(request.id))
             })
             .await
     }
@@ -708,14 +728,14 @@ impl Workspace {
         } = input;
         let request = self
             .db
-            .write(async move |tx| {
+            .write(move |mut tx| async move {
                 if let Some(authority) = authority {
-                    authority.authorize(tx).await?;
+                    authority.authorize(&mut tx).await?;
                 }
-                let mut request = read_request(tx, thread, id).await?.ok_or_else(|| {
+                let mut request = read_request(&mut tx, thread, id).await?.ok_or_else(|| {
                     Error::not_found(format!("no request {id} in thread {thread}"))
                 })?;
-                let binding = StoredThread::require(tx, thread).await?.into_binding();
+                let binding = StoredThread::require(&mut tx, thread).await?.into_binding();
                 let asker = Asker {
                     parent: binding
                         .parent
@@ -728,9 +748,9 @@ impl Workspace {
                     Command::Answer { by, answer },
                     now(),
                 )?;
-                settled.save(tx, request.id).await?;
+                settled.save(&mut tx, thread, request.id).await?;
                 request.state = settled.state();
-                Ok(request)
+                tx.commit(request)
             })
             .await?;
         Ok(AnsweredRequest {
