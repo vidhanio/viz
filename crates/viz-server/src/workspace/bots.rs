@@ -98,12 +98,23 @@ enum Instructions {
     File { file: String },
 }
 
+/// Maximum UTF-8 byte length of a bot display name carried in `Hello`.
+const MAX_BOT_NAME_BYTES: usize = 256;
+/// Maximum serialized byte budget for all `Hello::bots` descriptors combined.
+const MAX_HELLO_BOTS_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Default)]
 pub(crate) struct Declarations {
     settings: BTreeMap<BotHandle, Settings>,
 }
 
 impl Declarations {
+    pub(crate) fn is_declared(&self, handle: &str) -> bool {
+        handle
+            .parse::<BotHandle>()
+            .is_ok_and(|parsed| self.settings.contains_key(&parsed))
+    }
+
     pub(crate) fn load(
         explicit: Option<&Path>,
         root: &viz_config::ConfigRoot,
@@ -129,6 +140,21 @@ impl Declarations {
                 None => None,
             };
             let name = file.name.unwrap_or_else(|| handle.to_string());
+            if name.trim().is_empty() {
+                return Err(crate::config::ConfigError::BotName {
+                    handle,
+                    reason: "display name must not be empty".to_owned(),
+                });
+            }
+            if name.len() > MAX_BOT_NAME_BYTES {
+                return Err(crate::config::ConfigError::BotName {
+                    handle,
+                    reason: format!(
+                        "display name is {} bytes (limit {MAX_BOT_NAME_BYTES})",
+                        name.len()
+                    ),
+                });
+            }
             settings.insert(
                 handle,
                 Settings {
@@ -181,7 +207,7 @@ impl Bots {
             descriptors: Vec::new(),
             owner,
         };
-        let descriptors = bots
+        let descriptors: Vec<BotDescriptor> = bots
             .handles()
             .await?
             .into_iter()
@@ -198,6 +224,14 @@ impl Bots {
                 },
             })
             .collect();
+        let encoded_bytes = viz_protocol::encode(&descriptors)
+            .map_err(|error| Error::invalid(format!("encoding bot descriptors: {error}")))?
+            .len();
+        if encoded_bytes > MAX_HELLO_BOTS_BYTES {
+            return Err(Error::invalid(format!(
+                "bot descriptors in Hello exceed {MAX_HELLO_BOTS_BYTES}-byte budget ({encoded_bytes} bytes)"
+            )));
+        }
         bots.descriptors = descriptors;
         Ok((bots, task.run(changes, closing)))
     }

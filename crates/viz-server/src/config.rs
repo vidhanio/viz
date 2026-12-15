@@ -45,6 +45,11 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    #[error("bot {handle} has an invalid display name: {reason}")]
+    BotName {
+        handle: viz_protocol::BotHandle,
+        reason: String,
+    },
     #[error("invalid environment ID {0:?}")]
     EnvironmentId(String),
     #[error("invalid harness ID {0:?}")]

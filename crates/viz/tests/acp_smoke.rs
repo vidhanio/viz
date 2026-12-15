@@ -2123,6 +2123,26 @@ async fn a_bots_history_is_its_undo() -> Result<()> {
     result.context("bot history test timed out")?
 }
 
+/// Oversized bot display names fail server startup with a clear configuration
+/// error rather than blowing the `Hello` frame budget.
+#[tokio::test]
+async fn an_oversized_bot_name_fails_startup() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let long_name = "a".repeat(300);
+    daemon.declare(&format!("[bots.keeper]\nname = \"{long_name}\""))?;
+    let output = daemon.command()?.output().await?;
+    ensure!(
+        !output.status.success(),
+        "server unexpectedly accepted an oversized bot display name"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        stderr.contains("display name") && stderr.contains("limit"),
+        "expected bot display name limit error, got: {stderr}"
+    );
+    Ok(())
+}
+
 /// A bot's home thread is made the first time it is asked for, once, in the
 /// bot's repository. Its session is told the bot's files and its owner's
 /// profile once, then only what changed. What a run changes in the bot's

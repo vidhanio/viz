@@ -244,9 +244,10 @@ impl Workspace {
         }
         // Settlement runs before any thread can claim a run, so attempts left
         // running by a previous process cannot block their threads.
-        db.write(async |tx| {
+        let declared_bots = Arc::clone(&config.bots);
+        db.write(async move |tx| {
             tx.reconcile_membership().await?;
-            runs::recover(tx).await
+            runs::recover(tx, &declared_bots).await
         })
         .await
         .map_err(OpenError::Recover)?;

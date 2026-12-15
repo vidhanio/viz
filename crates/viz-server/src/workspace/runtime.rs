@@ -933,7 +933,9 @@ mod tests {
         fixture
             .ws
             .db
-            .write(async |tx| runs::recover(tx).await)
+            .write(async |tx| {
+                runs::recover(tx, &crate::workspace::bots::Declarations::default()).await
+            })
             .await
             .expect("recover");
 

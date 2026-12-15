@@ -1190,18 +1190,27 @@ async fn resume_limit_reached(db: &mut SqliteConnection, thread: ThreadId) -> Re
     .await?)
 }
 
-/// Settles interrupted turns and continues work unless the user stopped it
-/// or repeated interruptions exhausted automatic recovery.
-pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
+/// Settles interrupted turns and continues work unless the user stopped it,
+/// the owning bot is no longer declared, or repeated interruptions exhausted
+/// automatic recovery.
+pub(super) async fn recover(
+    db: &mut SqliteConnection,
+    declared_bots: &super::bots::Declarations,
+) -> Result<(), Error> {
     requests::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
     // The work died with the harness processes that owned it.
     sqlx::query!("DELETE FROM thread_work")
         .execute(&mut *db)
         .await?;
     let running = sqlx::query!(
-        "SELECT id, thread, kind, retries, stop_requested_at IS NOT NULL AS stopped,
-            accepted_message IS NOT NULL AS \"accepted!: bool\"
-         FROM runs WHERE status = 'running'",
+        "SELECT r.id, r.thread, r.kind, r.retries,
+            r.stop_requested_at IS NOT NULL AS stopped,
+            r.accepted_message IS NOT NULL AS \"accepted!: bool\",
+            COALESCE(t.bot, d.bot) AS \"owner_bot: String\"
+         FROM runs r
+         JOIN threads t ON t.id = r.thread
+         LEFT JOIN dreams d ON d.thread = t.id
+         WHERE r.status = 'running'",
     )
     .fetch_all(&mut *db)
     .await?;
@@ -1210,8 +1219,16 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
         let run = RunId::from_stored(&row.id)?;
         let thread = ThreadId::from_stored(&row.thread)?;
         let origin = Origin::parse(&row.kind)?;
+        let undeclared_bot = row
+            .owner_bot
+            .as_deref()
+            .is_some_and(|bot| !declared_bots.is_declared(bot));
         let mut settlement = Settlement::interrupted();
-        if row.stopped == 0 && origin == Origin::Resume && resume_limit_reached(db, thread).await? {
+        if row.stopped == 0
+            && !undeclared_bot
+            && origin == Origin::Resume
+            && resume_limit_reached(db, thread).await?
+        {
             settlement.end.error = Some(
                 "Stopped resuming after 3 interruptions without progress. Send a message to continue.".into(),
             );
@@ -1220,26 +1237,8 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
             continue;
         }
         settle_simple(db, thread, run, settlement, false).await?;
-        // A prompt a v2 harness accepted is in its session, so the resume
-        // only continues it. Otherwise it may not have reached the harness,
-        // and a resume that was itself retrying one keeps retrying it.
-        let retries = match origin {
-            Origin::Prompt | Origin::Reminder | Origin::Schedule | Origin::Message
-                if !row.accepted =>
-            {
-                Some(run)
-            }
-            Origin::Resume if !row.accepted => {
-                row.retries.as_deref().map(RunId::from_stored).transpose()?
-            }
-            Origin::Prompt
-            | Origin::Resume
-            | Origin::Unprompted
-            | Origin::Reminder
-            | Origin::Schedule
-            | Origin::Message => None,
-        };
-        if row.stopped == 0 {
+        let retries = retry_target(origin, row.accepted, run, row.retries.as_deref())?;
+        if row.stopped == 0 && !undeclared_bot {
             let continuation = enqueue(
                 db,
                 thread,
@@ -1251,6 +1250,59 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
             )
             .await?;
             outbox::continue_answering(db, run, continuation).await?;
+        }
+    }
+    cancel_undeclared_bot_runs(db, declared_bots).await
+}
+
+/// Returns which interrupted run a recovery continuation still needs to retry.
+///
+/// A prompt a v2 harness accepted is already in its session, so recovery only
+/// continues it. Otherwise it may not have reached the harness, and a resume
+/// that was itself retrying one keeps retrying it.
+fn retry_target(
+    origin: Origin,
+    accepted: bool,
+    run: RunId,
+    retries: Option<&[u8]>,
+) -> Result<Option<RunId>, Error> {
+    match origin {
+        Origin::Prompt | Origin::Reminder | Origin::Schedule | Origin::Message if !accepted => {
+            Ok(Some(run))
+        }
+        Origin::Resume if !accepted => retries.map(RunId::from_stored).transpose(),
+        Origin::Prompt
+        | Origin::Resume
+        | Origin::Unprompted
+        | Origin::Reminder
+        | Origin::Schedule
+        | Origin::Message => Ok(None),
+    }
+}
+
+/// Cancels queued home or dream runs whose owning bot is no longer declared.
+async fn cancel_undeclared_bot_runs(
+    db: &mut SqliteConnection,
+    declared_bots: &super::bots::Declarations,
+) -> Result<(), Error> {
+    let queued_bot_runs = sqlx::query!(
+        "SELECT r.id, COALESCE(t.bot, d.bot) AS \"owner_bot!: String\"
+         FROM runs r
+         JOIN threads t ON t.id = r.thread
+         LEFT JOIN dreams d ON d.thread = t.id
+         WHERE r.status = 'queued' AND COALESCE(t.bot, d.bot) IS NOT NULL",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for row in queued_bot_runs {
+        if !declared_bots.is_declared(&row.owner_bot) {
+            sqlx::query!(
+                "UPDATE runs SET status = 'cancelled', error = 'bot is no longer declared'
+                 WHERE id = ?1 AND status = 'queued'",
+                row.id,
+            )
+            .execute(&mut *db)
+            .await?;
         }
     }
     Ok(())
