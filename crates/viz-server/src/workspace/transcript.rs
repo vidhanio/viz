@@ -54,7 +54,7 @@ pub(in crate::workspace) struct PreparedEntry {
     tool_call: Option<String>,
     search_text: Option<String>,
     payload: Option<SpilledPayload>,
-    /// The blobs the full entry names, for `entry_blobs`.
+    /// The blobs the full entry names, for `blob_refs`.
     blobs: Vec<viz_protocol::BlobDigest>,
 }
 
@@ -149,17 +149,32 @@ impl PreparedEntry {
         Ok(id)
     }
 
-    /// Records the blobs this entry names against stored entry `id`,
-    /// replacing any it named before.
+    /// Records the blobs this entry names and its spilled payload against
+    /// stored entry `id`, replacing any it referenced before.
     async fn name_blobs(&self, db: &mut SqliteConnection, id: EntryId) -> Result<(), Error> {
         let id_key = id.stored();
-        sqlx::query!("DELETE FROM entry_blobs WHERE entry = ?1", id_key)
-            .execute(&mut *db)
-            .await?;
+        sqlx::query!(
+            "DELETE FROM blob_refs
+             WHERE owner_kind IN ('entry', 'payload') AND owner_id = ?1",
+            id_key,
+        )
+        .execute(&mut *db)
+        .await?;
         for blob in &self.blobs {
             let blob = blob.as_str();
             sqlx::query!(
-                "INSERT OR IGNORE INTO entry_blobs (entry, blob) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
+                 VALUES ('entry', ?1, ?2)",
+                id_key,
+                blob,
+            )
+            .execute(&mut *db)
+            .await?;
+        }
+        if let Some(blob) = self.payload_id() {
+            sqlx::query!(
+                "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
+                 VALUES ('payload', ?1, ?2)",
                 id_key,
                 blob,
             )
@@ -215,8 +230,9 @@ pub(in crate::workspace) async fn clone_entries(
         .fetch_one(&mut *db)
         .await?;
         sqlx::query!(
-            "INSERT OR IGNORE INTO entry_blobs (entry, blob)
-             SELECT ?2, blob FROM entry_blobs WHERE entry = ?1",
+            "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
+             SELECT owner_kind, ?2, digest FROM blob_refs
+             WHERE owner_kind IN ('entry', 'payload') AND owner_id = ?1",
             row.id,
             new_key,
         )

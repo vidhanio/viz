@@ -24,11 +24,10 @@ use viz_protocol::{
 };
 
 use super::{
-    OpenError, Workspace, blobs, canonical, delegations,
-    deliveries::{self, Cancellation, Delivery, Launch, RequestKey, SendTo},
-    drafts,
+    OpenError, Workspace, blobs, canonical, delegations, drafts,
     git::{self, Placement},
-    now, projects,
+    now, projects, receipts,
+    receipts::{Cancellation, KeyedRequest, Launch, RequestKey},
     requests::{self, StoredRequest},
     reservations::Reservation,
     runs::{self, NewRun},
@@ -185,15 +184,11 @@ impl Workspace {
         ctx: CallCtx,
         args: LaunchThread,
     ) -> Result<Launched, Error> {
-        let delivery = match self.accept_launch(&ctx, &args).await? {
+        let keyed = match self.accept_launch(&ctx, &args).await? {
             Accepted::Replayed(launched) => return Ok(launched),
-            Accepted::New(delivery) => delivery,
+            Accepted::New(keyed) => keyed,
         };
-        let request = LaunchRequest {
-            ctx,
-            args,
-            delivery,
-        };
+        let request = LaunchRequest { ctx, args, keyed };
         let workspace = Arc::clone(self);
         self.jobs
             .spawn(async move { workspace.place_and_launch(request).await })
@@ -274,15 +269,15 @@ impl Workspace {
         let Some(id) = args.identity.request_id().cloned() else {
             return Ok(Accepted::New(None));
         };
-        let delivery = Delivery::new(Launch, RequestKey::from_ctx(ctx, id), args)?;
-        let (delivery, replay) = self
+        let keyed = KeyedRequest::launch(RequestKey::from_ctx(ctx, id), args)?;
+        let (keyed, replay) = self
             .db
             .read(async move |db| {
-                let replay = delivery.accepted(db).await?;
-                Ok((delivery, replay))
+                let replay = keyed.accepted(db).await?;
+                Ok((keyed, replay))
             })
             .await?;
-        Ok(replay.map_or_else(|| Accepted::New(Some(delivery)), Accepted::Replayed))
+        Ok(replay.map_or_else(|| Accepted::New(Some(keyed)), Accepted::Replayed))
     }
 
     /// Records a launched thread at `site`, or returns the thread an earlier
@@ -299,15 +294,15 @@ impl Workspace {
         let written = self
             .db
             .write(async move |tx| {
-                if let Some(delivery) = &request.delivery
-                    && let Some(found) = delivery.accepted(tx).await?
+                if let Some(keyed) = &request.keyed
+                    && let Some(found) = keyed.accepted(tx).await?
                 {
                     return Ok(Recorded::Replayed(found));
                 }
                 request.create_thread(tx, &ws, thread, &checkout).await?;
                 let run = request.queue_prompt(tx, thread).await?;
-                if let Some(delivery) = &request.delivery {
-                    delivery.accept(tx, Launched { thread, run }).await?;
+                if let Some(keyed) = &request.keyed {
+                    keyed.accept(tx, Launched { thread, run }).await?;
                 }
                 if run.is_none() {
                     request_preparation(tx, thread).await?;
@@ -347,15 +342,15 @@ impl Workspace {
         args: SendInput,
     ) -> Result<Sent, Error> {
         let thread = args.thread;
-        let delivery = args
+        let keyed = args
             .request_id
             .clone()
-            .map(|id| Delivery::new(SendTo { thread }, RequestKey::from_ctx(ctx, id), &args))
+            .map(|id| KeyedRequest::send(RequestKey::from_ctx(ctx, id), &args))
             .transpose()?;
         self.db
             .write(async move |tx| {
-                if let Some(delivery) = &delivery
-                    && let Some(sent) = delivery.accepted(tx).await?
+                if let Some(keyed) = &keyed
+                    && let Some(sent) = keyed.accepted(tx).await?
                 {
                     return Ok(sent);
                 }
@@ -366,8 +361,8 @@ impl Workspace {
                 } else {
                     runs::enqueue_resume(tx, thread, steer).await?
                 };
-                if let Some(delivery) = &delivery {
-                    delivery.accept(tx, Sent { run }).await?;
+                if let Some(keyed) = &keyed {
+                    keyed.accept(tx, Sent { run }).await?;
                 }
                 if let Some(active) = steer {
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
@@ -428,11 +423,11 @@ impl Workspace {
         ctx: &CallCtx,
         args: CancelDelivery,
     ) -> Result<DeliveryCancelled, Error> {
-        let CancelDelivery { thread, request_id } = args;
+        let CancelDelivery { request_id, .. } = args;
         let key = RequestKey::from_ctx(ctx, request_id);
         let decided = self
             .db
-            .write(async move |tx| deliveries::cancel(tx, &key, thread).await)
+            .write(async move |tx| receipts::cancel(tx, &key).await)
             .await?;
         let launched = match decided {
             Cancellation::Fenced => return Ok(DeliveryCancelled::Fenced),
@@ -627,9 +622,6 @@ impl Workspace {
                 }
                 delegations::release_delegations_of(tx, thread).await?;
                 let thread_key = thread.stored();
-                sqlx::query!("DELETE FROM deliveries WHERE thread = ?1", thread_key)
-                    .execute(&mut **tx)
-                    .await?;
                 sqlx::query!("DELETE FROM threads WHERE id = ?1", thread_key,)
                     .execute(&mut **tx)
                     .await?;
@@ -680,18 +672,18 @@ impl LaunchSite {
     }
 }
 
-/// Whether a launch is new or an earlier delivery's replay.
+/// Whether a launch is new or an earlier receipt's replay.
 enum Accepted {
     Replayed(Launched),
     /// A launch to record, keyed when the caller sent a request ID.
-    New(Option<Delivery<Launch>>),
+    New(Option<KeyedRequest<Launch>>),
 }
 
 /// A launch on its way to the transaction that records it.
 struct LaunchRequest {
     ctx: CallCtx,
     args: LaunchThread,
-    delivery: Option<Delivery<Launch>>,
+    keyed: Option<KeyedRequest<Launch>>,
 }
 
 impl LaunchRequest {

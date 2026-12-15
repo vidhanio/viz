@@ -236,16 +236,16 @@ const TABLES: &[(&str, Disposition)] = &[
         Projected(&[("request", Names::Request)]),
     ),
     ("entries", Projected(&[("id", Names::Entry)])),
-    // Blob collection reads which entries hold a blob.
-    ("entry_blobs", Unobserved),
+    // Blob collection reads which rows hold a blob.
+    ("blob_refs", Unobserved),
     // Search reads its full-text index.
     ("search_entries", Unobserved),
     ("drafts", Projected(&[("id", Names::Draft)])),
     ("draft_prompt_refs", Projected(&[("draft", Names::Draft)])),
     // Blobs are content, read by digest.
     ("blobs", Unobserved),
-    // A delivery is read back only by a retry of its key.
-    ("deliveries", Unobserved),
+    // A receipt is read back only by a retry of its key.
+    ("receipts", Unobserved),
     (
         "delegated_runs",
         Projected(&[

@@ -807,16 +807,6 @@ CREATE INDEX entries_payload_blob ON entries(payload_blob) WHERE payload_blob IS
 CREATE INDEX entries_thread_turn_starts ON entries(thread, id)
     WHERE kind IN ('prompt', 'continued', 'resumed', 'task_result');
 
--- The blobs an entry's data names: prompt attachments and extracted agent
--- media. A spilled payload is `entries.payload_blob`.
-CREATE TABLE entry_blobs (
-    entry BLOB NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
-    blob TEXT NOT NULL REFERENCES blobs(id),
-    PRIMARY KEY (entry, blob)
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX entry_blobs_blob ON entry_blobs(blob);
-
 CREATE VIRTUAL TABLE search_entries USING fts5(text);
 CREATE TRIGGER entry_search_delete AFTER DELETE ON entries BEGIN
     DELETE FROM search_entries WHERE rowid = old.rowid;
@@ -869,26 +859,63 @@ CREATE TABLE blobs (
     created_at INTEGER NOT NULL
 ) STRICT;
 
--- One keyed launch or send to `thread`, decided once: accepted as a launch
--- or a send (with the digest of what it asked for and what it produced), or
--- cancelled before any delivery under its key was accepted. The first commit
--- for a key wins, so a retry replays the accepted result and a cancelled key
--- is never accepted. A launch queues a run when it has a prompt; a send
--- always queues one. Deleting a thread forgets its deliveries.
-CREATE TABLE deliveries (
+-- Every blob some row still needs, keyed by what owns it. Owners write their
+-- references in the same transaction as the rows that name them; deleting an
+-- owner removes them, including through a cascading thread delete.
+CREATE TABLE blob_refs (
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('entry', 'payload', 'run_input', 'run_artifact', 'outbound', 'draft')),
+    owner_id BLOB NOT NULL CHECK (length(owner_id) = 16),
+    digest TEXT NOT NULL REFERENCES blobs(id),
+    PRIMARY KEY (owner_kind, owner_id, digest)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX blob_refs_digest ON blob_refs(digest);
+
+CREATE TRIGGER entries_blob_refs_delete AFTER DELETE ON entries BEGIN
+    DELETE FROM blob_refs
+    WHERE owner_kind IN ('entry', 'payload') AND owner_id = old.id;
+END;
+
+CREATE TRIGGER runs_blob_refs_delete AFTER DELETE ON runs BEGIN
+    DELETE FROM blob_refs
+    WHERE owner_kind IN ('run_input', 'run_artifact') AND owner_id = old.id;
+END;
+
+CREATE TRIGGER drafts_blob_refs_delete AFTER DELETE ON drafts BEGIN
+    DELETE FROM blob_refs
+    WHERE owner_kind = 'draft' AND owner_id = old.id;
+END;
+
+-- One keyed launch or send, decided once per caller-scoped key: the digest of
+-- what it asked for and what it produced, or a cancellation that fences the
+-- key before anything was accepted. The first commit for a key wins, so a
+-- retry replays the accepted result and a cancelled key is never accepted. A
+-- launch queues a run when it has a prompt; a send always queues one.
+-- Receipts outlive the threads and runs they name, and are pruned at 14 days.
+CREATE TABLE receipts (
     namespace TEXT NOT NULL,
     key TEXT NOT NULL,
-    thread BLOB NOT NULL CHECK (length(thread) = 16),
-    decision TEXT NOT NULL CHECK (decision IN ('launched', 'sent', 'cancelled')),
-    digest BLOB CHECK (length(digest) = 32),
-    run BLOB CHECK (length(run) = 16),
+    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
+    command TEXT NOT NULL CHECK (command IN ('launch', 'send', 'cancelled')),
+    result_json TEXT NOT NULL CHECK (json_valid(result_json)),
+    created_at INTEGER NOT NULL,
     PRIMARY KEY (namespace, key),
-    CHECK ((decision = 'cancelled') = (digest IS NULL)),
-    CHECK (decision != 'sent' OR run IS NOT NULL),
-    CHECK (decision != 'cancelled' OR run IS NULL)
+    CHECK ((command = 'cancelled') = (digest IS NULL)),
+    CHECK ((command = 'cancelled') = (result_json = 'null')),
+    CHECK (command <> 'launch' OR (
+        json_type(result_json) IS 'object'
+        AND json_type(result_json, '$.thread') IS 'text'
+        AND (json_type(result_json, '$.run') IS 'text'
+             OR json_type(result_json, '$.run') IS 'null')
+    )),
+    CHECK (command <> 'send' OR (
+        json_type(result_json) IS 'object'
+        AND json_type(result_json, '$.thread') IS 'text'
+        AND json_type(result_json, '$.run') IS 'text'
+    ))
 ) STRICT;
 
-CREATE INDEX deliveries_thread ON deliveries(thread);
+CREATE INDEX receipts_created_at ON receipts(created_at);
 
 CREATE TABLE delegated_runs (
     seq INTEGER PRIMARY KEY,

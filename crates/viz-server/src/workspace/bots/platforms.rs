@@ -323,7 +323,7 @@ impl Workspace {
     }
 }
 
-/// One bot's connection and its deliveries, run as its own task.
+/// One bot's connection and its outbound messages, run as its own task.
 struct LinkTask {
     workspace: Arc<Workspace>,
     connector: Arc<dyn Connector>,
@@ -339,13 +339,13 @@ impl LinkTask {
     /// bot typing while it answers, until `stop`. Each of `changes` is
     /// subscribed before what it wakes is first read.
     async fn run(self, changes: [broadcast::Receiver<Change>; 2]) {
-        let [delivery_changes, typing_changes] = changes;
-        let (current, deliveries) = watch::channel(None);
-        let typing = deliveries.clone();
+        let [outbox_changes, typing_changes] = changes;
+        let (current, outbox) = watch::channel(None);
+        let typing = outbox.clone();
         tokio::join!(
             self.connect(&current),
             self.workspace
-                .deliver(&self.bot, delivery_changes, deliveries, &self.stop),
+                .deliver(&self.bot, outbox_changes, outbox, &self.stop),
             self.workspace
                 .keep_typing(&self.bot, typing_changes, typing, &self.stop),
         );

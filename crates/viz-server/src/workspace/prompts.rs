@@ -184,6 +184,12 @@ pub(super) async fn save_run_refs(
     sqlx::query!("DELETE FROM run_prompt_refs WHERE run = ?1", run_key)
         .execute(&mut *db)
         .await?;
+    sqlx::query!(
+        "DELETE FROM blob_refs WHERE owner_kind = 'run_input' AND owner_id = ?1",
+        run_key,
+    )
+    .execute(&mut *db)
+    .await?;
     for (index, target) in prompt.refs.iter().enumerate() {
         let position = position(index)?;
         let (kind, columns) = RefColumns::of(target);
@@ -209,6 +215,14 @@ pub(super) async fn save_run_refs(
         .execute(&mut *db)
         .await?;
     }
+    sqlx::query!(
+        "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
+         SELECT 'run_input', ?1, blob_id FROM run_prompt_refs
+         WHERE run = ?1 AND blob_id IS NOT NULL",
+        run_key,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
@@ -245,6 +259,12 @@ pub(super) async fn save_draft_refs(
     prompt: &Prompt,
 ) -> Result<(), Error> {
     let draft_key = draft.stored();
+    sqlx::query!(
+        "DELETE FROM blob_refs WHERE owner_kind = 'draft' AND owner_id = ?1",
+        draft_key,
+    )
+    .execute(&mut *db)
+    .await?;
     for (index, target) in prompt.refs.iter().enumerate() {
         let position = position(index)?;
         let (kind, columns) = RefColumns::of(target);
@@ -270,5 +290,13 @@ pub(super) async fn save_draft_refs(
         .execute(&mut *db)
         .await?;
     }
+    sqlx::query!(
+        "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
+         SELECT 'draft', ?1, blob_id FROM draft_prompt_refs
+         WHERE draft = ?1 AND blob_id IS NOT NULL",
+        draft_key,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }

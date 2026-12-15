@@ -1040,6 +1040,123 @@ async fn keyed_submissions_replay_across_daemon_restart() -> Result<()> {
     result.context("keyed submission idempotency test timed out")?
 }
 
+/// A keyed launch's receipt outlives its deleted thread: retrying the same
+/// request replays the original launch without creating another thread, a
+/// changed request under the same key is a conflict, and a receipt older than
+/// 14 days is pruned so its key is forgotten.
+#[tokio::test]
+async fn deleted_target_receipt_replays_and_expires_after_fourteen_days() -> Result<()> {
+    use viz_client::protocol::ThreadDeleted;
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(60), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let key = IdempotencyKey::generate();
+        let launch = LaunchThread {
+            identity: LaunchIdentity::keyed(key.clone()),
+            title: Some("receipted".to_owned()),
+            prompt: Some(Prompt::new("first prompt")),
+            ..LaunchThread::default()
+        };
+        let launched = client.request(&launch).await?;
+        let thread = launched.thread;
+        let run = launched.run.context("launch did not create a run")?;
+        ensure!(wait_answer(&client, thread, run).await? == "echo: first prompt");
+
+        let deleted = client
+            .request(&DeleteThread {
+                thread,
+                remove_worktree: false,
+            })
+            .await?;
+        ensure!(
+            deleted == ThreadDeleted::Kept,
+            "unexpected deletion: {deleted:?}"
+        );
+
+        let replayed = client.request(&launch).await?;
+        ensure!(
+            replayed == launched,
+            "a deleted thread's keyed launch did not replay its receipt: \
+             {replayed:?} != {launched:?}"
+        );
+        let listed = client.request(&ListThreads::default()).await?;
+        ensure!(
+            listed.threads.is_empty(),
+            "replaying a receipt recreated a thread: {:?}",
+            listed.threads
+        );
+
+        let reused = LaunchThread {
+            title: Some("mutated".to_owned()),
+            ..launch.clone()
+        };
+        ensure!(
+            matches!(
+                client.request(&reused).await,
+                Err(Error::Rpc {
+                    code: ErrorCode::INVALID_PARAMS,
+                    ..
+                })
+            ),
+            "a receipt key was accepted for different parameters"
+        );
+
+        let other = client.request(&LaunchThread::default()).await?.thread;
+        let reused_command = SendInput {
+            thread: other,
+            prompt: Some(Prompt::new("different command")),
+            request_id: Some(key),
+        };
+        ensure!(
+            matches!(
+                client.request(&reused_command).await,
+                Err(Error::Rpc {
+                    code: ErrorCode::INVALID_PARAMS,
+                    ..
+                })
+            ),
+            "a launch receipt key was accepted for a send"
+        );
+
+        drop(client);
+        stop(&mut server).await?;
+
+        let fifteen_days_ago = unix_ms() - 15 * 24 * 60 * 60 * 1000;
+        {
+            use sqlx::Connection as _;
+            let url = format!("sqlite://{}", daemon.database.display());
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            sqlx::query("UPDATE receipts SET created_at = ?1")
+                .bind(fifteen_days_ago)
+                .execute(&mut db)
+                .await?;
+        }
+
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let relaunched = client.request(&launch).await?;
+        ensure!(
+            relaunched.thread != thread,
+            "an expired receipt still replayed the deleted thread"
+        );
+        let run = relaunched
+            .run
+            .context("the expired receipt's retry created no run")?;
+        ensure!(
+            wait_answer(&client, relaunched.thread, run).await? == "echo: first prompt",
+            "the expired receipt's retry did not run"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("deleted-target receipt replay test timed out")?
+}
+
 async fn check_request_namespaces(
     endpoint: &Endpoint,
     launch: &LaunchThread,
@@ -1770,6 +1887,145 @@ async fn reconcile_gc_sweeps_old_unreferenced_blobs_and_keeps_referenced_ones() 
     .await;
     stop(&mut server).await?;
     result.context("blob mark-and-sweep GC test timed out")?
+}
+
+/// Deleting a thread cascades its entries, runs, and drafts, releasing every
+/// blob reference they held so GC collects their blobs once old enough.
+#[tokio::test]
+async fn deleting_a_thread_releases_its_blobs_for_collection() -> Result<()> {
+    use viz_client::protocol::{Draft, DraftId, DraftWritten, SaveDraft, ThreadDeleted};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let endpoint = daemon.endpoint();
+        let driver = connect(&mut server, &endpoint).await?;
+        let requests = driver.requests();
+
+        let prompt_bytes = b"referenced by the launched prompt";
+        let prompt_blob =
+            viz_client::content::put_blob(&requests, "prompt.txt", "text/plain", prompt_bytes)
+                .await?;
+        let draft_bytes = b"referenced by the thread's draft";
+        let draft_blob =
+            viz_client::content::put_blob(&requests, "draft.txt", "text/plain", draft_bytes)
+                .await?;
+
+        let mut prompt = Prompt::new("keep this attachment");
+        prompt.append_reference(
+            "prompt.txt",
+            PromptRef::Attachment {
+                id: prompt_blob.reference.blob.clone(),
+                name: prompt_blob.reference.name.clone(),
+                mime: prompt_blob.reference.mime.clone(),
+            },
+        );
+        let launched = driver
+            .request(&LaunchThread {
+                prompt: Some(prompt),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("launch did not create a run")?;
+        wait_answer(&driver, launched.thread, run).await?;
+
+        let mut draft_prompt = Prompt::new("draft");
+        draft_prompt.append_reference(
+            "draft.txt",
+            PromptRef::Attachment {
+                id: draft_blob.reference.blob.clone(),
+                name: draft_blob.reference.name.clone(),
+                mime: draft_blob.reference.mime.clone(),
+            },
+        );
+        let written = driver
+            .request(&SaveDraft {
+                draft: Draft {
+                    id: DraftId::for_thread(launched.thread),
+                    prompt: draft_prompt,
+                    updated_at: 1,
+                },
+                expected_revision: None,
+            })
+            .await?;
+        ensure!(
+            matches!(written, DraftWritten::Saved { .. }),
+            "the thread draft was not saved: {written:?}"
+        );
+
+        let deleted = driver
+            .request(&DeleteThread {
+                thread: launched.thread,
+                remove_worktree: false,
+            })
+            .await?;
+        ensure!(
+            deleted == ThreadDeleted::Kept,
+            "unexpected deletion: {deleted:?}"
+        );
+
+        drop(driver);
+        stop(&mut server).await?;
+
+        let blobs_root = daemon.database.with_file_name("blobs").join("sha256");
+        let two_hours_ago = SystemTime::now() - Duration::from_hours(2);
+        for blob in [&prompt_blob.reference.blob, &draft_blob.reference.blob] {
+            let id = blob.as_str();
+            let path = blobs_root.join(&id[..2]).join(id);
+            ensure!(
+                path.exists(),
+                "the blob was missing before GC: {}",
+                path.display()
+            );
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_modified(two_hours_ago)?;
+        }
+        {
+            use sqlx::Connection as _;
+            let url = format!("sqlite://{}", daemon.database.display());
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob_refs")
+                .fetch_one(&mut db)
+                .await?;
+            ensure!(
+                refs == 0,
+                "deleting the thread left {refs} blob references behind"
+            );
+            sqlx::query("UPDATE blobs SET created_at = 1")
+                .execute(&mut db)
+                .await?;
+        }
+
+        server = daemon.spawn()?;
+        let driver = connect(&mut server, &endpoint).await?;
+        let requests = driver.requests();
+        for blob in [&prompt_blob.reference.blob, &draft_blob.reference.blob] {
+            let id = blob.as_str();
+            let path = blobs_root.join(&id[..2]).join(id);
+            let read = viz_client::content::read_blob(&requests, blob, 1024).await;
+            ensure!(
+                matches!(
+                    read,
+                    Err(Error::Rpc {
+                        code: ErrorCode::NOT_FOUND,
+                        ..
+                    })
+                ),
+                "a blob whose thread was deleted remained readable: {read:?}"
+            );
+            ensure!(
+                !path.exists(),
+                "GC left the deleted thread's blob file behind: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("deleted-thread blob GC test timed out")?
 }
 
 /// Editors show a pill's sigil; the wire and the harness see only its name.

@@ -149,7 +149,7 @@ enum Delivered {
     Unanswered,
 }
 
-/// The connection a bot's deliveries go through, while it has one.
+/// The connection a bot's outbox sends through, while it has one.
 pub(super) type Current = watch::Receiver<Option<mpsc::UnboundedSender<Command>>>;
 
 /// The bot's connection, once it has one.

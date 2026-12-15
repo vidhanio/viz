@@ -1729,6 +1729,14 @@ async fn clone_run_prompt_refs(
     )
     .execute(&mut *db)
     .await?;
+    sqlx::query!(
+        "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
+         SELECT 'run_input', ?1, blob_id FROM run_prompt_refs
+         WHERE run = ?1 AND blob_id IS NOT NULL",
+        dest_run,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 

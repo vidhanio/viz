@@ -2,14 +2,15 @@
 //!
 //! SQLite is the single source of truth for:
 //! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`), swept by
-//!   mark-and-sweep GC once older than one hour and unreferenced by
-//!   `entries.payload_blob`, `entry_blobs`, `draft_prompt_refs` or
-//!   `run_prompt_refs`.
+//!   mark-and-sweep GC once older than one hour while unreferenced by
+//!   `blob_refs`.
 //! - Materialized read-only harness attachment directories
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<thread>`), owned
 //!   by `threads.cwd` or a registered `projects.path`, swept once older than
 //!   the scratch grace window.
+//! - Keyed receipts older than their 14-day retry window, pruned on the same
+//!   pass.
 //!
 //! Collection never decides on a stale view: candidates are found on a reader,
 //! then each is reserved (the blob's canonical path, or the scratch root) and
@@ -35,6 +36,7 @@ use super::{
     Workspace,
     blobs::{BlobStore, blob_path},
     db::Database,
+    receipts,
     reservations::{Reservation, ReservationError, Reservations},
 };
 use crate::{error::Error, workspace::StoredId};
@@ -82,10 +84,7 @@ impl BlobCandidate {
         let limit = i64::try_from(BLOBS_PER_PASS).map_err(Error::corrupt)?;
         let unreferenced: Vec<String> = sqlx::query_scalar!(
             "SELECT id FROM blobs WHERE created_at < ?1
-               AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
-               AND NOT EXISTS (SELECT 1 FROM entry_blobs WHERE blob = blobs.id)
-               AND NOT EXISTS (SELECT 1 FROM draft_prompt_refs WHERE blob_id = blobs.id)
-               AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM blob_refs WHERE digest = blobs.id)
              LIMIT ?2",
             cutoff,
             limit,
@@ -107,10 +106,7 @@ impl BlobCandidate {
             Self::Row(id) => {
                 let deleted = sqlx::query!(
                     "DELETE FROM blobs WHERE id = ?1 AND created_at < ?2
-                       AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM entry_blobs WHERE blob = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM draft_prompt_refs WHERE blob_id = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = ?1)",
+                       AND NOT EXISTS (SELECT 1 FROM blob_refs WHERE digest = ?1)",
                     id.as_str(),
                     cutoff,
                 )
@@ -312,6 +308,7 @@ pub(super) struct Collection<'a> {
 
 impl Collection<'_> {
     pub(super) async fn run(&self) -> Result<(), Error> {
+        self.prune_receipts().await?;
         let blob_cutoff_time = SystemTime::now()
             .checked_sub(BLOB_GC_AGE)
             .unwrap_or(UNIX_EPOCH);
@@ -346,6 +343,19 @@ impl Collection<'_> {
         })
         .await
         .map_err(Error::worker("orphan sweep"))
+    }
+
+    /// Deletes receipts past their retry retention window.
+    async fn prune_receipts(&self) -> Result<(), Error> {
+        let cutoff = super::now() - receipts::RETENTION_MS;
+        self.db
+            .write(async move |tx| {
+                sqlx::query!("DELETE FROM receipts WHERE created_at < ?1", cutoff)
+                    .execute(&mut **tx)
+                    .await?;
+                Ok(())
+            })
+            .await
     }
 
     /// Collects unreferenced blobs. Each candidate's canonical path stays
