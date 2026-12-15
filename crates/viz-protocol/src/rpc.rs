@@ -249,8 +249,10 @@ pub enum Request {
         /// Updated unread flag.
         unread: Option<bool>,
         /// Patch for the selected harness identifier.
+        #[serde(default)]
         harness: Patch<String>,
         /// Patch for the selected model identifier.
+        #[serde(default)]
         model: Patch<String>,
         /// Replacement for the complete desired-options map when present.
         options: Option<BTreeMap<String, OptionValue>>,
@@ -406,7 +408,7 @@ pub enum Request {
         /// Optional repository-relative path filter.
         path: Option<String>,
     },
-    /// List local branches for a Git repository.
+    /// List local and remote-tracking branches for a Git repository.
     #[serde(rename = "git.branches")]
     GitBranches {
         /// Target checkout.
@@ -526,7 +528,7 @@ pub enum Response {
     GitDiff(GitDiff),
     /// Reply to [`Request::GitBranches`].
     GitBranches {
-        /// Local branches.
+        /// Local and remote-tracking branches.
         branches: Vec<GitBranch>,
     },
     /// Reply to [`Request::GitWorktrees`].

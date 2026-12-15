@@ -898,6 +898,31 @@ fn entry_cursors_and_settings_patches_roundtrip() {
     }
 }
 
+#[test]
+fn title_only_thread_update_defaults_settings_to_unchanged() {
+    let id = ThreadId::from_uuid(Uuid::from_u128(1));
+    let request: Request = serde_json::from_value(json!({
+        "method": "thread.update",
+        "id": id,
+        "title": "Renamed",
+    }))
+    .expect("title-only update parses");
+    let Request::ThreadUpdate {
+        title,
+        harness,
+        model,
+        options,
+        ..
+    } = request
+    else {
+        panic!("expected thread.update request");
+    };
+    assert_eq!(title.as_deref(), Some("Renamed"));
+    assert_eq!(harness, Patch::Unchanged);
+    assert_eq!(model, Patch::Unchanged);
+    assert!(options.is_none());
+}
+
 proptest! {
     #[test]
     fn all_prefixed_ids_roundtrip_any_uuid(bits in any::<u128>()) {
