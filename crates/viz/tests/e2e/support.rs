@@ -922,6 +922,20 @@ pub async fn connect(server: &mut Child, endpoint: &Endpoint) -> Result<TestClie
 
 pub async fn stop(server: &mut Child) -> Result<()> {
     if server.try_wait()?.is_none() {
+        #[cfg(unix)]
+        if let Some(pid) = server.id().and_then(|id| {
+            i32::try_from(id)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+        }) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            if time::timeout(Duration::from_secs(5), server.wait())
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
         server
             .kill()
             .await
