@@ -6,7 +6,7 @@ Keep this file slim: anything mechanically checkable belongs in Rust types, SQLi
 
 ## Architecture: The Simplest Projection
 
-**SQLite is the program; processes are disposable.**
+**SQLite is the program; processes are disposable.** Aim for the simplest projection of the product into code so logic errors become impossible by construction. Never chase edge cases with extra state, loops, or synchronization—fix the underlying data structure, schema, protocol, or ownership boundary instead. Treat existing code as a prototype (reframe or delete flawed abstractions freely), and look up established patterns before inventing custom plumbing.
 
 - **Delete copies instead of reconciling them.** Every fact has one owner; never maintain two live copies that need synchronization.
 - **Store facts by lifetime.** Immutable declarative config lives in `$XDG_CONFIG_HOME` (`ConfigRoot`); durable state lives in SQLite or Git under `$XDG_STATE_HOME` (`StateRoot`); ephemeral runtime observations travel as latest-wins presence and are never stored.
