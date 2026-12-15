@@ -9,16 +9,19 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::{
+    io::{ReadHalf, WriteHalf},
     net::{TcpStream, UnixStream},
     time::timeout,
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_config::{SocketPath, TailnetAddr};
 pub use viz_protocol::Refusal;
+use viz_protocol::WireMessage;
 
 use crate::{Error, frame::JsonCodec};
 
 const DEADLINE: Duration = Duration::from_secs(5);
+const ADMISSION_FRAME_BYTES: usize = 128;
 
 /// The identity fields returned by tailscaled for one address.
 #[derive(Debug, Deserialize)]
@@ -145,8 +148,16 @@ fn closed(error: impl std::fmt::Display) -> Error {
     Error::Closed(error.to_string().into())
 }
 
-pub(crate) async fn dial(addr: &TailnetAddr) -> Result<TcpStream, Error> {
-    let mut stream = timeout(DEADLINE, TcpStream::connect(addr.authority()))
+pub(crate) async fn dial(
+    addr: &TailnetAddr,
+) -> Result<
+    (
+        FramedRead<ReadHalf<TcpStream>, JsonCodec<WireMessage>>,
+        WriteHalf<TcpStream>,
+    ),
+    Error,
+> {
+    let stream = timeout(DEADLINE, TcpStream::connect(addr.authority()))
         .await
         .map_err(closed)?
         .map_err(|source| Error::Connect {
@@ -157,9 +168,16 @@ pub(crate) async fn dial(addr: &TailnetAddr) -> Result<TcpStream, Error> {
     admission(&stream, addr.localapi())
         .await
         .map_err(Error::Refused)?;
-    // Wait for the listener's decision before sending even the hello.
+
+    // Wait for the listener's decision before sending even the hello. Keep the
+    // framed reader (including any read-ahead bytes) across the transition to
+    // RPC decoding; only the admission decision gets the smaller frame cap.
+    let (read, write) = tokio::io::split(stream);
+    let mut reader = FramedRead::new(
+        read,
+        JsonCodec::<Decision>::with_max_frame_length(ADMISSION_FRAME_BYTES),
+    );
     let decision = timeout(DEADLINE, async {
-        let mut reader = FramedRead::new(&mut stream, JsonCodec::<Decision>::new());
         match reader.next().await {
             Some(Ok(decision)) => Ok(decision),
             Some(Err(error)) => Err(error),
@@ -170,7 +188,10 @@ pub(crate) async fn dial(addr: &TailnetAddr) -> Result<TcpStream, Error> {
     .map_err(closed)?
     .map_err(closed)?;
     match decision {
-        Decision::Accepted => Ok(stream),
+        Decision::Accepted => Ok((
+            reader.map_decoder(|_codec| JsonCodec::<WireMessage>::new()),
+            write,
+        )),
         Decision::Refused(reason) => Err(Error::Refused(reason)),
     }
 }

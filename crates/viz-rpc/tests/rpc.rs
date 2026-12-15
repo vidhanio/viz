@@ -18,7 +18,7 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_rpc::{
-    Client, Connection, Endpoint, Error, JsonCodec, MAX_FRAME_BYTES, SocketPath,
+    Client, Connection, Endpoint, Error, JsonCodec, MAX_FRAME_BYTES, SocketPath, encode_message,
     protocol::{
         DeltaKind, EntryId, ErrorCode, Event, FileContent, Hello, NoticeLevel, PROTOCOL_VERSION,
         Request, Response, RpcError, ThreadId, WireMessage,
@@ -68,6 +68,12 @@ async fn frame_eof_truncation_and_size_limit() {
         .expect_err("truncated frame must fail");
     assert_ne!(error.to_string(), "");
 
+    // A header-only EOF is classified as clean EOF by the library codec; the
+    // connection still closes either way.
+    let mut header_only: &[u8] = &[0, 0, 0, 5];
+    let mut reader = FramedRead::new(&mut header_only, JsonCodec::<Request>::new());
+    assert!(reader.next().await.is_none());
+
     let oversized = u32::try_from(MAX_FRAME_BYTES + 1)
         .expect("fits in u32")
         .to_be_bytes();
@@ -91,6 +97,34 @@ async fn frame_eof_truncation_and_size_limit() {
     let length = u32::from_be_bytes(sink[..4].try_into().expect("four-byte header"));
     assert_eq!(length as usize, payload.len());
     assert_eq!(&sink[4..], payload);
+}
+
+#[tokio::test]
+async fn admission_transition_preserves_buffered_event() -> Result<(), Box<dyn std::error::Error>> {
+    let event = WireMessage::Event {
+        event: Event::Notice {
+            level: NoticeLevel::Info,
+            message: "admitted".into(),
+        },
+    };
+    let mut wire = Vec::new();
+    {
+        let mut writer = FramedWrite::new(&mut wire, JsonCodec::<()>::new());
+        writer.send(Bytes::from_static(b"\"accepted\"")).await?;
+        writer.send(encode_message(&event)?).await?;
+    }
+    let (mut peer, stream) = tokio::io::duplex(4096);
+    let (read, _write) = tokio::io::split(stream);
+    peer.write_all(&wire).await?;
+    drop(peer);
+
+    let mut reader = FramedRead::new(read, JsonCodec::<String>::with_max_frame_length(128));
+    let decision = reader.next().await.expect("decision frame")?;
+    assert_eq!(decision, "accepted");
+    let mut reader = reader.map_decoder(|_codec| JsonCodec::<WireMessage>::new());
+    let message = reader.next().await.expect("buffered event frame")?;
+    assert_eq!(message, event);
+    Ok(())
 }
 
 #[tokio::test]
@@ -309,6 +343,49 @@ async fn event_receivers_close_on_disconnect_while_client_clone_lives()
         .await
         .expect_err("closed connection");
     assert!(matches!(error, Error::Closed(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_request_queue_still_delivers_queued_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut connection = Connection::spawn(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let mut writer = FramedWrite::new(client_write, JsonCodec::<()>::new());
+    let mut reader = FramedRead::new(client_read, JsonCodec::<WireMessage>::new());
+
+    writer
+        .send(encode_message(&WireMessage::Request {
+            id: 1,
+            request: Request::WorkspaceSnapshot,
+        })?)
+        .await?;
+    let first = connection.requests.recv().await.expect("first request");
+    for id in 2..=66 {
+        writer
+            .send(encode_message(&WireMessage::Request {
+                id,
+                request: Request::WorkspaceSnapshot,
+            })?)
+            .await?;
+    }
+    // Let the reader block on the full request queue before queuing a reply
+    // for the already-consumed request.
+    time::sleep(Duration::from_millis(50)).await;
+    connection.responder.ok(first.id, Response::Ok).await?;
+
+    let response = time::timeout(Duration::from_secs(2), reader.next())
+        .await?
+        .expect("response frame")
+        .expect("valid response");
+    assert_eq!(
+        response,
+        WireMessage::Response {
+            id: 1,
+            result: Ok(Response::Ok),
+        }
+    );
     Ok(())
 }
 

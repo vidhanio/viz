@@ -52,7 +52,16 @@ impl Connection {
     {
         let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<Bytes>(OUTGOING_QUEUE_CAPACITY);
-        tokio::spawn(serve(stream, requests_tx, outgoing_rx));
+        tokio::spawn(async move {
+            let (read, write) = tokio::io::split(stream);
+            let reader = FramedRead::new(read, JsonCodec::<WireMessage>::new());
+            let writer = FramedWrite::new(write, JsonCodec::<()>::new());
+            let reason = tokio::select! {
+                reason = read_loop(reader, requests_tx) => reason,
+                reason = write_loop(writer, outgoing_rx) => reason,
+            };
+            tracing::debug!(reason, "rpc server connection ended");
+        });
 
         Self {
             requests,
@@ -72,48 +81,51 @@ impl Connection {
     }
 }
 
-async fn serve<S>(
-    stream: S,
+async fn read_loop<R>(
+    mut reader: FramedRead<R, JsonCodec<WireMessage>>,
     requests_tx: mpsc::Sender<IncomingRequest>,
-    mut outgoing_rx: mpsc::Receiver<Bytes>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+) -> &'static str
+where
+    R: AsyncRead + Unpin,
 {
-    let (read, write) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(read, JsonCodec::<WireMessage>::new());
-    let mut writer = FramedWrite::new(write, JsonCodec::<()>::new());
-
     loop {
-        tokio::select! {
-            frame = reader.next() => match frame {
-                Some(Ok(message)) => match request_from_message(message) {
-                    Ok(request) => {
-                        if requests_tx.send(request).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, "rpc server read failed");
-                        break;
-                    }
-                },
-                Some(Err(error)) => {
-                    tracing::debug!(%error, "rpc server read failed");
-                    break;
-                }
-                None => break,
-            },
-            outgoing = outgoing_rx.recv() => match outgoing {
-                Some(frame) => {
-                    if let Err(error) = writer.send(frame).await {
-                        tracing::debug!(%error, "rpc server write failed");
-                        break;
-                    }
-                }
-                None => break,
-            },
+        let Some(frame) = reader.next().await else {
+            return "client disconnected";
+        };
+        let message = match frame {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::debug!(%error, "rpc server read failed");
+                return "read failed";
+            }
+        };
+        let request = match request_from_message(message) {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::debug!(%error, "rpc server read failed");
+                return "unexpected client frame";
+            }
+        };
+        if requests_tx.send(request).await.is_err() {
+            return "request consumer dropped";
         }
     }
+}
+
+async fn write_loop<W>(
+    mut writer: FramedWrite<W, JsonCodec<()>>,
+    mut outgoing_rx: mpsc::Receiver<Bytes>,
+) -> &'static str
+where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(frame) = outgoing_rx.recv().await {
+        if let Err(error) = writer.send(frame).await {
+            tracing::debug!(%error, "rpc server write failed");
+            return "write failed";
+        }
+    }
+    "outgoing closed"
 }
 
 fn request_from_message(

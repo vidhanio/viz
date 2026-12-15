@@ -12,7 +12,7 @@ use std::{
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadHalf},
+    io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     net::UnixStream,
     sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
@@ -124,8 +124,8 @@ impl Client {
     /// Returns [`Error::Connect`], [`Error::Refused`], or [`Error::Closed`] if
     /// dialing or admission fails.
     pub async fn connect_tailnet(addr: &TailnetAddr) -> Result<Self> {
-        let stream = tailnet::dial(addr).await?;
-        Ok(Self::from_stream(stream))
+        let (reader, write) = tailnet::dial(addr).await?;
+        Ok(Self::from_framed(reader, write))
     }
 
     /// Wraps an already-connected async byte stream in a client.
@@ -135,6 +135,16 @@ impl Client {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (read, write) = tokio::io::split(stream);
+        Self::from_framed(FramedRead::new(read, JsonCodec::new()), write)
+    }
+
+    fn from_framed<S>(
+        reader: FramedRead<ReadHalf<S>, JsonCodec<WireMessage>>,
+        write: WriteHalf<S>,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (calls, calls_rx) = mpsc::channel(CALL_QUEUE_CAPACITY);
         let (control, control_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -155,7 +165,7 @@ impl Client {
         });
 
         let actor = ClientActor {
-            reader: FramedRead::new(read, JsonCodec::<WireMessage>::new()),
+            reader,
             calls: calls_rx,
             control: control_rx,
             writer: writer_tx,

@@ -21,6 +21,10 @@ pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Decoding yields typed JSON messages; encoding accepts pre-encoded [`Bytes`]
 /// so callers can validate and serialize a message without committing it to
 /// the stream.
+///
+/// `LengthDelimitedCodec` consumes a complete length header before waiting for
+/// its body, so a header-only EOF is indistinguishable from a clean EOF at the
+/// codec boundary. Both tear the connection down.
 #[derive(Debug)]
 pub struct JsonCodec<T> {
     frames: LengthDelimitedCodec,
@@ -31,10 +35,16 @@ impl<T> JsonCodec<T> {
     /// Builds a codec capped at [`MAX_FRAME_BYTES`].
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_frame_length(MAX_FRAME_BYTES)
+    }
+
+    /// Builds a codec capped at `max_frame_length` bytes.
+    #[must_use]
+    pub fn with_max_frame_length(max_frame_length: usize) -> Self {
         let frames = LengthDelimitedCodec::builder()
             .big_endian()
             .length_field_length(4)
-            .max_frame_length(MAX_FRAME_BYTES)
+            .max_frame_length(max_frame_length)
             .new_codec();
         Self {
             frames,
