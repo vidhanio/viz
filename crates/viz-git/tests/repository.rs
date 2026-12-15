@@ -441,3 +441,24 @@ async fn head_reports_corrupt_head_as_error() -> TestResult<()> {
     assert!(matches!(error, GitError::Git { .. }), "{error}");
     Ok(())
 }
+
+#[tokio::test]
+async fn head_missing_commit_object_is_error_not_unborn() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let (repository, root) = repository(outer.path()).await?;
+    let head = repository.head().await?.ok_or("expected HEAD")?;
+    let object = root.join(".git/objects").join(&head[..2]).join(&head[2..]);
+    std::fs::remove_file(object)?;
+
+    let error = repository
+        .head()
+        .await
+        .expect_err("missing commit object must be an error");
+    assert!(matches!(error, GitError::Git { .. }), "{error}");
+    let diff_error = repository
+        .diff(None)
+        .await
+        .expect_err("diff must not fall back to an empty tree");
+    assert!(matches!(diff_error, GitError::Git { .. }), "{diff_error}");
+    Ok(())
+}

@@ -93,10 +93,25 @@ impl Repository {
                 String::from_utf8_lossy(trim_newline(&result.stdout)).into_owned(),
             ));
         }
-        if result.status.code() == Some(1) && result.stderr.is_empty() {
+        if result.status.code() != Some(1) || !result.stderr.is_empty() {
+            return Err(failure(&git, &result.stderr));
+        }
+
+        // `HEAD^{commit}` also exits 1 for an existing HEAD whose commit
+        // object is missing; only an absent HEAD reference is an unborn repo.
+        let mut verify = command(self.open_path());
+        verify.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let head = output(&mut verify).await?;
+        if head.status.success() {
+            return Err(failure(
+                &git,
+                b"HEAD exists but does not resolve to a commit",
+            ));
+        }
+        if head.status.code() == Some(1) && head.stderr.is_empty() {
             return Ok(None);
         }
-        Err(failure(&git, &result.stderr))
+        Err(failure(&verify, &head.stderr))
     }
 
     /// The `limit` latest commits, newest first.
