@@ -21,6 +21,15 @@ This document is the governing redesign and execution plan for `viz`. It replace
 3. **Require a deletion story, not per-slice zero-net-line budgets.** Measure progress by whole representations and synchronization layers deleted, and by structural invariants proven — never by raw test count or micro-diff line targets.
 4. **No compatibility shims; treat existing code as a prototype.** Reframe or delete flawed abstractions freely rather than layering workarounds on top. Change wire types, RPCs, CLI flags, and migrations directly — no backwards-compatibility shims, legacy state detectors, or temporary facade layers. Commit verified slices linearly with Conventional Commits recording rationale and alternatives. Never touch `~/.local/state/viz` or the live daemon (always use `scripts/sandbox`).
 
+### Refactor Agent Stack
+
+| Role | Model | Harness / Flags |
+|---|---|---|
+| **Main orchestrator** | Gemini 4 Neon (High) | `agy` (`gemini-4-neon`, `high`) |
+| **Complex implementations** | Claude Opus 5.5 (High) | `claude` (`--harness claude --model opus --thinking high`) |
+| **Focused implementations & sweeps** | DeepSeek V4.1 Flash (Max) | `dsh` (`--harness dsh --model '["opencode-go","deepseek-v4.1-flash"]' --thinking max`) |
+| **Code & architecture review** | GPT-6.3 Astra (High) | `codex` (`--harness codex --model gpt-6.3-astra --thinking high`) |
+
 ---
 
 ## 1. Locked Architectural Decisions

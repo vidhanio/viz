@@ -6,7 +6,7 @@ Keep this file slim: anything mechanically checkable belongs in Rust types, SQLi
 
 ## Architecture: The Simplest Projection
 
-**SQLite is the program; processes are disposable.** Aim for the simplest projection of the product into code so logic errors become impossible by construction. Never chase edge cases with extra state, loops, or synchronization—fix the underlying data structure, schema, protocol, or ownership boundary instead, and look up established patterns before inventing custom plumbing.
+**SQLite is the program; processes are disposable.** Aim for the simplest, cleanest, most extensible projection of the product into code so iterating on it naturally guides engineers and agents down the happy path—making whole classes of bugs, races, and accidental complexity impossible by construction. Never chase edge cases with extra state, loops, or synchronization—fix the underlying data structure, schema, protocol, or ownership boundary instead, and look up established patterns before inventing custom plumbing.
 
 - **Delete copies instead of reconciling them.** Every fact has one owner; never maintain two live copies that need synchronization.
 - **Store facts by lifetime.** Immutable declarative config lives in `$XDG_CONFIG_HOME` (`ConfigRoot`); durable state lives in SQLite or Git under `$XDG_STATE_HOME` (`StateRoot`); ephemeral runtime observations travel as latest-wins presence and are never stored.
@@ -20,6 +20,7 @@ Keep this file slim: anything mechanically checkable belongs in Rust types, SQLi
 
 Push invariants as high as possible: **Rust types → SQLite constraints → Clippy & `arch.rs`**.
 
+- **Pit-of-success APIs (review criterion):** Every boundary, schema, and module should make safe extension the path of least resistance and misuse hard or unrepresentable. Flag footguns, implicit ordering/coupling, or brittle invariants in review.
 - **Types first:** Model states as data-carrying enums and validated boundary newtypes, exhaustive `match`, RAII `Drop` guards, and zero `bool` flags standing in for enums.
 - **Minimize free functions:** Prefer methods and associated functions on domain types whenever there is a clear receiver or owning type. Treat unnecessary free functions as a review finding.
 - **Anti-golf (readable beats short):** Simplicity comes from deleting concepts, layers, and duplication — never from compressing names, packing tuples, chaining obscure combinators, or stripping invariant docs.
