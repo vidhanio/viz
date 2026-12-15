@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Error, Repository, bytes_path, command, failure, run, run_bounded};
+use crate::{Error, Repository, bytes_path, command, failure, run, run_bounded, trim_newline};
 
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 const MAX_UNTRACKED_PREVIEW_BYTES: usize = 64 * 1024;
@@ -86,10 +86,12 @@ impl Repository {
     /// diff.
     pub async fn diff(&self, path_filter: Option<&Path>) -> Result<Diff, Error> {
         let root = self.checkout_path()?;
-        let has_head = self.head().await?.is_some();
+        let base = match self.head().await? {
+            Some(head) => head,
+            None => self.empty_tree().await?,
+        };
         let mut git = diff_command(root);
-        git.arg("diff")
-            .arg(if has_head { "HEAD" } else { "--cached" });
+        git.arg("diff").arg(&base);
         git.args([
             "--no-ext-diff",
             "--no-textconv",
@@ -112,6 +114,17 @@ impl Repository {
         untracked.sort();
         append_untracked_previews(&mut diff, root, &untracked, path_filter).await?;
         Ok(diff)
+    }
+
+    async fn empty_tree(&self) -> Result<String, Error> {
+        let mut git = command(self.open_path());
+        git.args(["hash-object", "-t", "tree", "/dev/null"]);
+        let output = run(git).await?;
+        let hash = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+        if hash.is_empty() {
+            return Err(Error::Invalid("empty tree hash"));
+        }
+        Ok(hash)
     }
 
     async fn untracked_paths(&self) -> Result<Vec<PathBuf>, Error> {
@@ -232,6 +245,7 @@ fn diff_command(root: &Path) -> tokio::process::Command {
         "core.quotePath=false",
         "-c",
         "diff.suppressBlankEmpty=false",
+        "--literal-pathspecs",
     ]);
     git
 }
@@ -260,14 +274,28 @@ async fn append_untracked_previews(
             break;
         }
         let absolute = root.join(path);
-        if !tokio::fs::metadata(&absolute).await?.is_file() {
+        let metadata = tokio::fs::symlink_metadata(&absolute).await?;
+        let (preview, mode) = if metadata.file_type().is_symlink() {
+            let target = tokio::fs::read_link(&absolute).await?;
+            (
+                Preview {
+                    bytes: target.as_os_str().as_encoded_bytes().to_vec(),
+                    truncated: false,
+                },
+                "120000",
+            )
+        } else if metadata.is_file() {
+            let Some(preview) = read_preview(&absolute, remaining).await? else {
+                continue;
+            };
+            (preview, "100644")
+        } else {
             continue;
-        }
-        let preview = read_preview(&absolute, remaining).await?;
+        };
         if preview.bytes.contains(&0) {
             continue;
         }
-        let mut entry = render_untracked(path, &preview.bytes);
+        let mut entry = render_untracked(path, &preview.bytes, mode);
         let truncated = if entry.len() > remaining {
             truncate_text(&mut entry, remaining);
             true
@@ -312,9 +340,20 @@ struct Preview {
     truncated: bool,
 }
 
-async fn read_preview(path: &Path, limit: usize) -> Result<Preview, Error> {
+async fn read_preview(path: &Path, limit: usize) -> Result<Option<Preview>, Error> {
     use tokio::io::AsyncReadExt as _;
-    let mut file = tokio::fs::File::open(path).await?;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    let mut file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut bytes = Vec::new();
     let truncated = {
         let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
@@ -326,16 +365,16 @@ async fn read_preview(path: &Path, limit: usize) -> Result<Preview, Error> {
     if truncated && let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
         bytes.truncate(end + 1);
     }
-    Ok(Preview { bytes, truncated })
+    Ok(Some(Preview { bytes, truncated }))
 }
 
-fn render_untracked(path: &Path, bytes: &[u8]) -> String {
+fn render_untracked(path: &Path, bytes: &[u8], mode: &str) -> String {
     let path = path.to_string_lossy();
     let content = String::from_utf8_lossy(bytes);
     let lines = content.split_inclusive('\n').collect::<Vec<_>>();
     let mut text = String::new();
     writeln!(text, "diff --git a/{path} b/{path}").expect("writing to a String cannot fail");
-    writeln!(text, "new file mode 100644").expect("writing to a String cannot fail");
+    writeln!(text, "new file mode {mode}").expect("writing to a String cannot fail");
     writeln!(text, "--- /dev/null").expect("writing to a String cannot fail");
     writeln!(text, "+++ b/{path}").expect("writing to a String cannot fail");
     if !lines.is_empty() {

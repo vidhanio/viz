@@ -4,6 +4,7 @@
 use std::{
     error::Error as StdError,
     fmt::Write as _,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -362,5 +363,81 @@ async fn commit_all_commits_changes_and_logs_newest_first() -> TestResult<()> {
     assert_eq!(status.staged.len(), 0);
     assert_eq!(status.unstaged.len(), 0);
     assert_eq!(status.untracked.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn diff_renders_symlinks_without_following_targets() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let (repository, root) = repository(outer.path()).await?;
+    write(outer.path(), "external.txt", "external secret\n")?;
+    symlink("../external.txt", root.join("external_link"))?;
+    symlink("missing-target.txt", root.join("dangling_link"))?;
+
+    let diff = repository.diff(None).await?;
+    assert!(
+        diff.text
+            .contains("diff --git a/external_link b/external_link")
+    );
+    assert!(diff.text.contains("new file mode 120000"));
+    assert!(diff.text.contains("+../external.txt"));
+    assert!(!diff.text.contains("external secret"));
+    assert!(
+        diff.text
+            .contains("diff --git a/dangling_link b/dangling_link")
+    );
+    assert!(diff.text.contains("+missing-target.txt"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn diff_unborn_head_compares_against_empty_tree() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let root = outer.path().join("repo");
+    std::fs::create_dir_all(&root)?;
+    let repository = Repository::init(&root).await?;
+    assert_eq!(repository.head().await?, None);
+
+    write(&root, "a.txt", "staged\n")?;
+    git(&root, &["add", "a.txt"])?;
+    write(&root, "a.txt", "edited\n")?;
+
+    let diff = repository.diff(None).await?;
+    assert!(!diff.truncated);
+    assert!(diff.text.contains("+edited"), "diff was: {}", diff.text);
+    assert!(!diff.text.contains("staged"), "diff was: {}", diff.text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn diff_path_filter_is_literal() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let (repository, root) = repository(outer.path()).await?;
+    write(&root, "literal*.txt", "base star\n")?;
+    write(&root, "literalX.txt", "base x\n")?;
+    git(&root, &["add", "-A"])?;
+    git(&root, &["commit", "-q", "-m", "wildcards"])?;
+    write(&root, "literal*.txt", "changed star\n")?;
+    write(&root, "literalX.txt", "changed x\n")?;
+
+    let diff = repository.diff(Some(Path::new("literal*.txt"))).await?;
+    assert!(diff.text.contains("+changed star"));
+    assert!(!diff.text.contains("changed x"));
+    assert!(!diff.text.contains("literalX.txt"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn head_reports_corrupt_head_as_error() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let root = outer.path().join("repo");
+    std::fs::create_dir_all(&root)?;
+    let repository = Repository::init(&root).await?;
+    std::fs::write(root.join(".git/HEAD"), "garbage\n")?;
+    let error = repository
+        .head()
+        .await
+        .expect_err("corrupt HEAD must be an error");
+    assert!(matches!(error, GitError::Git { .. }), "{error}");
     Ok(())
 }

@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 ignore.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = [
   "fs",

@@ -87,11 +87,16 @@ impl Repository {
     pub async fn head(&self) -> Result<Option<String>, Error> {
         let mut git = command(self.open_path());
         git.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-        let output = output(&mut git).await?;
-        Ok(output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(trim_newline(&output.stdout)).into_owned()))
+        let result = output(&mut git).await?;
+        if result.status.success() {
+            return Ok(Some(
+                String::from_utf8_lossy(trim_newline(&result.stdout)).into_owned(),
+            ));
+        }
+        if result.status.code() == Some(1) && result.stderr.is_empty() {
+            return Ok(None);
+        }
+        Err(failure(&git, &result.stderr))
     }
 
     /// The `limit` latest commits, newest first.
