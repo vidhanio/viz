@@ -19,7 +19,9 @@ use super::Sim;
 use crate::{
     acp::{Output, Prompt, Session},
     error::Error,
-    workspace::{StoredId as _, runtime::RunBinding, supervisor::Turn, threads},
+    workspace::{
+        StoredId as _, runtime::RunBinding, sessions::PresenceUpdate, supervisor::Turn, threads,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +115,7 @@ async fn turn(
     .await
     .expect("open the session");
     let id = session.id().to_owned();
+    let control = session.control();
     let lifetime = CancellationToken::new();
     let gate = sim.dir.path().join("gate");
     let prompt = viz_protocol::Prompt::new(format!("paced {}", gate.display()));
@@ -143,6 +146,7 @@ async fn turn(
                     committed: !matches!(fault, Some(Fault::Fail)),
                 });
                 let (ws, id) = (Arc::clone(&sim.ws), id.clone());
+                let presence = PresenceUpdate::of_control(&control);
                 async move {
                     if matches!(fault, Some(Fault::Fail)) {
                         return Err(Error::Unavailable("the commit failed".to_owned()));
@@ -152,7 +156,7 @@ async fn turn(
                         attempt,
                         session: &id,
                     };
-                    ws.publish(binding, vec![batch], live).await?;
+                    ws.publish(binding, vec![batch], live, presence).await?;
                     match fault {
                         Some(Fault::LoseAck) => Err(Error::Unavailable(
                             "the acknowledgement was lost".to_owned(),
@@ -166,8 +170,9 @@ async fn turn(
         .expect("the turn begins");
     let unacknowledged = finished.output.batches.clone();
     if !case.crash {
+        let presence = PresenceUpdate::of_control(&control);
         sim.ws
-            .finish(thread, &turn, Ok(finished))
+            .finish(thread, &turn, Ok(finished), presence)
             .await
             .expect("settle the turn");
     }

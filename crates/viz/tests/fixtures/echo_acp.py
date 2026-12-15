@@ -1377,6 +1377,7 @@ def v2_prompt(request):
     send({"id": request["id"], "result": {"messageId": message["id"]}})
     v2_state(session, "running")
     stop_reason = "end_turn"
+    exit_after = None
     if command == "tool-stream":
         v2_tool_stream(session)
     elif command == "diff":
@@ -1385,6 +1386,16 @@ def v2_prompt(request):
         stop_reason = v2_cancellable(session, command.removeprefix("cancellable "))
     elif command == "background":
         v2_start_background(session)
+    elif command.startswith("background-exit "):
+        exit_after = command.removeprefix("background-exit ").splitlines()[0]
+        v2_start_background(session)
+        update(session, {
+            "sessionUpdate": "subagent_update",
+            "sessionId": "sub-live",
+            "title": "Live Worker",
+            "capabilities": {"cancel": {}},
+            "state": {"state": "running"},
+        })
     elif command.startswith("hold "):
         hold(command.removeprefix("hold "))
     elif command == "error":
@@ -1411,6 +1422,9 @@ def v2_prompt(request):
             stored["answer"] = answer
     v2_save(sessions)
     v2_state(session, "idle", stop_reason=stop_reason)
+    if exit_after:
+        hold(exit_after)
+        raise SystemExit(0)
 
 
 def v2_tool_stream(session):

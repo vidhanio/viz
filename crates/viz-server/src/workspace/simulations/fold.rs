@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use tokio::sync::broadcast::error::TryRecvError;
 use viz_protocol::{
-    ChildThread, DraftId, DraftSummary, FieldKind, FormValue, Project, Prompt, PromptRef,
-    QuestionField, RequestAnswer, RequestBody, ThreadChange, ThreadId, ThreadState, ThreadSummary,
-    WorkspaceChange,
+    ChildThread, ConfigOption, DraftId, DraftSummary, FieldKind, FormValue, OptionChoice,
+    OptionControl, Project, Prompt, PromptRef, QuestionField, RequestAnswer, RequestBody,
+    SlashCommand, ThreadChange, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
 };
 
 use super::Sim;
@@ -24,7 +24,7 @@ use crate::{
     workspace::{
         Outcome as DelegationOutcome, StoredId as _,
         broadcast::{Change, Record, RecordChange},
-        columns::StoredPrompt,
+        columns::{ObservedSession, StoredPrompt},
         db::Tx,
         requests::StoredOutcome as RequestStoredOutcome,
     },
@@ -305,39 +305,43 @@ impl Write {
                     .await?;
             }
             Self::AddOption(index) => {
-                let thread = thread(*index);
-                sqlx::query(
-                    "INSERT INTO thread_options (thread, position, id, name, kind, value_select)
-                 SELECT ?1, coalesce(max(position) + 1, 0), 'o' || count(*), 'Option',
-                     'select', 'a'
-                 FROM thread_options WHERE thread = ?1",
-                )
-                .bind(&thread)
-                .execute(&mut **tx)
-                .await?;
-                sqlx::query(
-                "INSERT INTO thread_option_choices (thread, option_position, position, value, name)
-                 SELECT ?1, max(position), 0, 'a', 'A' FROM thread_options WHERE thread = ?1",
-            )
-            .bind(&thread)
-            .execute(&mut **tx)
-            .await?;
+                let thread = threads[usize::from(*index) % threads.len()];
+                let mut observed = ObservedSession::load(tx, thread).await?;
+                let id = format!("o{}", observed.options.len());
+                observed.options.push(ConfigOption {
+                    id,
+                    name: "Option".to_owned(),
+                    description: None,
+                    category: None,
+                    control: OptionControl::Select {
+                        value: "a".to_owned(),
+                        choices: vec![OptionChoice {
+                            value: "a".to_owned(),
+                            name: "A".to_owned(),
+                            description: None,
+                            group: None,
+                            thinking: None,
+                        }],
+                    },
+                });
+                observed.save(tx, thread).await?;
             }
             Self::ClearOptions(index) => {
-                sqlx::query("DELETE FROM thread_options WHERE thread = ?1")
-                    .bind(thread(*index))
-                    .execute(&mut **tx)
-                    .await?;
+                let thread = threads[usize::from(*index) % threads.len()];
+                let mut observed = ObservedSession::load(tx, thread).await?;
+                observed.options.clear();
+                observed.save(tx, thread).await?;
             }
             Self::AddCommand(index) => {
-                sqlx::query(
-                    "INSERT INTO thread_commands (thread, position, name, description, source)
-                 SELECT ?1, count(*), 'c' || count(*), 'Command', 'command'
-                 FROM thread_commands WHERE thread = ?1",
-                )
-                .bind(thread(*index))
-                .execute(&mut **tx)
-                .await?;
+                let thread = threads[usize::from(*index) % threads.len()];
+                let mut observed = ObservedSession::load(tx, thread).await?;
+                let name = format!("c{}", observed.commands.len());
+                observed.commands.push(SlashCommand {
+                    name,
+                    description: "Command".to_owned(),
+                    hint: None,
+                });
+                observed.save(tx, thread).await?;
             }
             Self::Configure(index) => {
                 let prompt = StoredPrompt::of(&Prompt::default())?;

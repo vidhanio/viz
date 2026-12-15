@@ -22,9 +22,13 @@ use self::{
 };
 use super::{
     StoredId as _, Workspace,
+    columns::DesiredSession,
     threads::{self, Checkout, NewThread, SavedSession},
 };
-use crate::error::Error;
+use crate::{
+    acp::{Desired, Selection},
+    error::Error,
+};
 
 pub(super) mod context;
 mod dreams;
@@ -581,7 +585,13 @@ impl Workspace {
         Ok(Runner {
             harness: self.harness(settings.harness.as_deref())?.0.to_owned(),
             session: SavedSession {
-                selection: threads::selection(settings.model.clone(), None),
+                desired: DesiredSession::new(
+                    Desired::new(),
+                    Some(Selection {
+                        model: settings.model.clone(),
+                        thinking: None,
+                    }),
+                ),
                 ..SavedSession::default()
             },
             name: settings.name.clone(),

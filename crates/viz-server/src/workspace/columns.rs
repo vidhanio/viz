@@ -1,48 +1,179 @@
-//! Typed encodings of protocol values into flat SQLite columns, shared by the
-//! tables that store them.
+//! Typed encodings of protocol values into SQLite columns and JSON payloads,
+//! shared by the tables that store them.
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use viz_protocol::{
-    ContextUsage, DraftId, OptionValue, Prompt, RunId, TurnTokens, TurnUsage, UsageCost,
+    AttachmentCapabilities, ConfigOption, ContextUsage, DraftId, Prompt, RunId, SetupFailure,
+    SetupFailureReason, SlashCommand, ThreadId, TurnTokens, TurnUsage, UsageCost,
 };
 
 use super::StoredId;
-use crate::error::Error;
+use crate::{
+    acp::{Desired, Selection},
+    error::Error,
+};
 
-/// An option value as two columns: a choice or a boolean, never both.
-pub(super) struct OptionValueColumns {
-    pub(super) select: Option<String>,
-    pub(super) boolean: Option<bool>,
+/// The ACP session's last reported state, stored in `segments.observed_json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct ObservedSession {
+    pub(super) options: Vec<ConfigOption>,
+    pub(super) commands: Vec<SlashCommand>,
+    pub(super) attachments: AttachmentCapabilities,
+    pub(super) can_fork: bool,
+    pub(super) title: Option<String>,
+    pub(super) usage: Option<ContextUsage>,
 }
 
-impl OptionValueColumns {
-    pub(super) fn of(value: &OptionValue) -> Self {
-        match value {
-            OptionValue::Select(value) => Self {
-                select: Some(value.clone()),
-                boolean: None,
-            },
-            OptionValue::Boolean(value) => Self {
-                select: None,
-                boolean: Some(*value),
-            },
+impl ObservedSession {
+    /// Reads the observed session of `thread`'s open segment.
+    pub(super) async fn load(db: &mut SqliteConnection, thread: ThreadId) -> Result<Self, Error> {
+        let thread_key = thread.stored();
+        let json = sqlx::query_scalar!(
+            "SELECT observed_json FROM segments WHERE thread = ?1 AND closed_at IS NULL",
+            thread_key,
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        Self::decode(&json)
+    }
+
+    /// Writes this observed session to `thread`'s open segment.
+    pub(super) async fn save(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<(), Error> {
+        let json = self.encode()?;
+        let thread_key = thread.stored();
+        sqlx::query!(
+            "UPDATE segments SET observed_json = ?2 WHERE thread = ?1 AND closed_at IS NULL",
+            thread_key,
+            json,
+        )
+        .execute(&mut *db)
+        .await?;
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<String, Error> {
+        serde_json::to_string(self).map_err(Error::from)
+    }
+
+    pub(super) fn decode(json: &str) -> Result<Self, Error> {
+        serde_json::from_str(json).map_err(|error| {
+            Error::corrupt(format_args!(
+                "a segment's observed session is malformed: {error}"
+            ))
+        })
+    }
+}
+
+/// A thread's desired session state, stored in `threads.desired_json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct DesiredSession {
+    pub(super) options: Desired,
+    pub(super) selection: Option<Selection>,
+}
+
+impl DesiredSession {
+    /// Desired options and launch selection, with an empty selection held as
+    /// none.
+    pub(super) fn new(options: Desired, selection: Option<Selection>) -> Self {
+        Self { options, selection }.normalized()
+    }
+
+    /// Writes this desired session to `thread`'s row.
+    pub(super) async fn save(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<(), Error> {
+        let json = self.encode()?;
+        let thread_key = thread.stored();
+        sqlx::query!(
+            "UPDATE threads SET desired_json = ?2 WHERE id = ?1",
+            thread_key,
+            json,
+        )
+        .execute(&mut *db)
+        .await?;
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<String, Error> {
+        serde_json::to_string(self).map_err(Error::from)
+    }
+
+    pub(super) fn decode(json: &str) -> Result<Self, Error> {
+        let desired: Self = serde_json::from_str(json).map_err(|error| {
+            Error::corrupt(format_args!(
+                "a thread's desired session is malformed: {error}"
+            ))
+        })?;
+        Ok(desired.normalized())
+    }
+
+    fn normalized(mut self) -> Self {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.model.is_none() && selection.thinking.is_none())
+        {
+            self.selection = None;
+        }
+        self
+    }
+}
+
+/// A setup failure as its two `threads` columns hold it.
+pub(super) struct SetupFailureColumns {
+    pub(super) reason: Option<String>,
+    pub(super) detail: Option<String>,
+}
+
+impl SetupFailureColumns {
+    /// The columns of `failure`.
+    pub(super) fn of(failure: &SetupFailure) -> Self {
+        let reason = match failure.reason {
+            SetupFailureReason::Spawn => "spawn",
+            SetupFailureReason::Timeout => "timeout",
+            SetupFailureReason::Unsupported => "unsupported",
+            SetupFailureReason::InvalidOption => "invalid_option",
+            SetupFailureReason::Auth => "auth",
+            SetupFailureReason::Unknown => "unknown",
+        };
+        Self {
+            reason: Some(reason.to_owned()),
+            detail: Some(failure.detail.clone()),
         }
     }
 
-    /// The value the two columns hold.
-    pub(super) fn decode(
-        select: Option<String>,
-        boolean: Option<i64>,
-    ) -> Result<OptionValue, Error> {
-        match (select, boolean) {
-            (Some(value), None) => Ok(OptionValue::Select(value)),
-            (None, Some(value)) => Ok(OptionValue::Boolean(value != 0)),
-            _ => Err(Error::corrupt(
-                "an option value is not one choice or boolean",
-            )),
-        }
+    /// The failure the columns hold, when any.
+    pub(super) fn into_failure(self) -> Result<Option<SetupFailure>, Error> {
+        let (reason, detail) = match (self.reason, self.detail) {
+            (None, None) => return Ok(None),
+            (Some(reason), Some(detail)) => (reason, detail),
+            _ => return Err(Error::corrupt("a setup failure lacks its reason or detail")),
+        };
+        let reason = match reason.as_str() {
+            "spawn" => SetupFailureReason::Spawn,
+            "timeout" => SetupFailureReason::Timeout,
+            "unsupported" => SetupFailureReason::Unsupported,
+            "invalid_option" => SetupFailureReason::InvalidOption,
+            "auth" => SetupFailureReason::Auth,
+            "unknown" => SetupFailureReason::Unknown,
+            other => {
+                return Err(Error::corrupt(format_args!(
+                    "unknown setup failure reason {other}"
+                )));
+            }
+        };
+        Ok(Some(SetupFailure { reason, detail }))
     }
 }
 
@@ -217,12 +348,12 @@ impl UsageColumns {
 }
 
 /// A count as a SQLite integer.
-pub(super) fn integer(count: u64) -> Result<i64, Error> {
+fn integer(count: u64) -> Result<i64, Error> {
     i64::try_from(count)
         .map_err(|error| Error::invalid(format!("{count} does not fit SQLite: {error}")))
 }
 
 /// A stored integer as a count.
-pub(super) fn count(value: i64) -> Result<u64, Error> {
+fn count(value: i64) -> Result<u64, Error> {
     u64::try_from(value).map_err(Error::corrupt)
 }

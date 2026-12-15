@@ -14,7 +14,7 @@
 use sqlx::SqliteConnection;
 use viz_protocol::{EntryId, SegmentId, ThreadId};
 
-use super::{StoredId as _, transcript};
+use super::{StoredId as _, db::Tx, threads::SavedSession, transcript};
 use crate::error::Error;
 
 /// How the session a thread's next work goes to relates to its open
@@ -114,11 +114,10 @@ impl OpenSegment {
     }
 
     /// Ends `thread`'s current segment, abandoning its session, and opens an
-    /// unbound one in the thread's directory, returning its id.
-    pub(super) async fn end(
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<SegmentId, Error> {
+    /// unbound one in the thread's directory, returning its id. Clears the
+    /// thread's live presence and updates its summary labels in the same
+    /// transaction.
+    pub(super) async fn end(tx: &mut Tx<'_>, thread: ThreadId) -> Result<SegmentId, Error> {
         let thread_key = thread.stored();
         let now = super::now();
         sqlx::query!(
@@ -126,7 +125,7 @@ impl OpenSegment {
             thread_key,
             now
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
         let next = SegmentId::new();
         let next_key = next.stored();
@@ -137,8 +136,10 @@ impl OpenSegment {
             thread_key,
             now
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
+        tx.clear_presence(thread);
+        SavedSession::relabel_open(tx, thread).await?;
         Ok(next)
     }
 

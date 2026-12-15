@@ -150,28 +150,6 @@ const TABLES: &[(&str, Disposition)] = &[
     ),
     ("segments", Projected(&[("thread", Names::State)])),
     (
-        "thread_additional_directories",
-        Projected(&[("thread", Names::State)]),
-    ),
-    ("thread_subagents", Projected(&[("thread", Names::State)])),
-    ("thread_work", Projected(&[("thread", Names::State)])),
-    ("thread_options", Projected(&[("thread", Names::State)])),
-    (
-        "thread_option_choices",
-        Projected(&[("thread", Names::State)]),
-    ),
-    (
-        "thread_option_thinking",
-        Projected(&[("thread", Names::State)]),
-    ),
-    (
-        "thread_option_thinking_choices",
-        Projected(&[("thread", Names::State)]),
-    ),
-    ("thread_commands", Projected(&[("thread", Names::State)])),
-    // The thread's task reads them when its session opens.
-    ("thread_desired_options", Unobserved),
-    (
         "runs",
         Projected(&[
             ("thread", Names::Summary),

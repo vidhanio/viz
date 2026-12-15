@@ -16,20 +16,20 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     CancelDelivery, ConfigOption, DeliveryCancelled, ForkThread, HarnessRequestId, LaunchThread,
     Launched, Lifecycle, OptionRole, Patch, Placement, RequestBodyView, RunId, RunRequest,
-    RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped, SubagentInfo,
-    ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
-    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, WorktreeTarget,
-    limits,
+    RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped, ThreadDeleted, ThreadId,
+    ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated, ThreadWorktree, TriageAction,
+    TriageThread, Triaged, UpdateThread, Withdrawal, WorktreeTarget, limits,
 };
 
 use super::{
-    OpenError, Workspace, blobs, canonical, delegations, drafts, git, now, projects, receipts,
+    OpenError, Workspace, blobs, canonical,
+    columns::{DesiredSession, ObservedSession, SetupFailureColumns},
+    delegations, drafts, git, now, projects, receipts,
     receipts::{Cancellation, KeyedRequest, Launch, RequestKey},
     requests::{self, StoredRequest},
     reservations::Reservation,
     runs::{self, NewRun},
     segments,
-    session_store::{self, SessionColumns},
     supervisor::{ThreadHold, ThreadMsg},
     transcript::{self, serialized_len, truncate_owned},
 };
@@ -37,13 +37,9 @@ use crate::{
     acp::{self, Desired, Housekeeping, Selection},
     error::Error,
     rpc::CallCtx,
-    wire::{AttachmentCapabilities, Command, SetupFailure, Usage},
+    wire::SetupFailure,
     workspace::StoredId,
 };
-
-pub(super) fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selection> {
-    (model.is_some() || thinking.is_some()).then_some(Selection { model, thinking })
-}
 
 impl Workspace {
     /// Forks an existing thread into a new thread with a copy of its
@@ -68,7 +64,7 @@ impl Workspace {
         source: &StoredThread,
         new_thread: ThreadId,
     ) -> Result<ForkedSession, Error> {
-        let forked = if source.session.can_fork
+        let forked = if source.session.observed.can_fork
             && let Some(source_session_id) = source.session.restorable.as_deref()
         {
             let (_, config) = self.harness(Some(&source.harness))?;
@@ -85,14 +81,14 @@ impl Workspace {
             None
         };
         let mut session = SavedSession {
-            options: source.session.options.clone(),
-            commands: source.session.commands.clone(),
+            observed: source.session.observed.clone(),
             desired: source.session.desired.clone(),
-            attachments: source.session.attachments,
-            can_fork: source.session.can_fork,
-            selection: source.session.selection.clone(),
-            ..SavedSession::default()
+            restorable: None,
         };
+        // A fork's first session starts with the source's options and
+        // commands, but no usage or harness title of its own yet.
+        session.observed.title = None;
+        session.observed.usage = None;
         let Some(forked) = forked else {
             return Ok(ForkedSession {
                 session,
@@ -100,10 +96,10 @@ impl Workspace {
             });
         };
         if !forked.options.is_empty() {
-            session.options = forked.options;
+            session.observed.options = forked.options;
         }
-        session.attachments = forked.attachments;
-        session.can_fork = forked.can_fork;
+        session.observed.attachments = forked.attachments;
+        session.observed.can_fork = forked.can_fork;
         Ok(ForkedSession {
             session,
             native: Some(forked.session_id),
@@ -129,10 +125,12 @@ impl Workspace {
                 let id_key = new_thread.stored();
                 let now_value = now();
                 let parent_key = source.parent.map(StoredId::stored);
+                let additional_directories_json =
+                    serde_json::to_string(&source.additional_directories)?;
                 sqlx::query!(
                     "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree,
-                        parent, parent_environment, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        parent, parent_environment, updated_at, additional_directories_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     id_key,
                     title,
                     user_title,
@@ -143,19 +141,14 @@ impl Workspace {
                     parent_key,
                     source.parent_environment,
                     now_value,
+                    additional_directories_json,
                 )
                 .execute(&mut **tx)
                 .await?;
-                session_store::save(tx, new_thread, &session).await?;
+                session.save(tx, new_thread).await?;
                 // The fork's labels are its own session's, never the source's
                 // queued configuration.
                 session.relabel(tx, new_thread).await?;
-                session_store::save_additional_directories(
-                    tx,
-                    new_thread,
-                    &source.additional_directories,
-                )
-                .await?;
                 let entry_map =
                     transcript::clone_entries(tx, source_id, new_thread, native.as_deref(), &blobs)
                         .await?;
@@ -479,8 +472,9 @@ impl Workspace {
                 }
                 // A harness can echo the explicit title we just sent. Clearing
                 // that title must not immediately derive it from the echo.
-                let harness = record
-                    .saved_session()
+                let saved_session = record.saved_session();
+                let harness = saved_session
+                    .observed
                     .title
                     .filter(|title| !matches!(&current.title, Title::User(user) if user == title));
                 let prompt = match changes.title {
@@ -789,8 +783,13 @@ impl LaunchRequest {
             require_thread(db, parent).await?;
         }
         let session = SavedSession {
-            desired: args.options.clone(),
-            selection: selection(args.model.clone(), args.thinking.clone()),
+            desired: DesiredSession::new(
+                args.options.clone(),
+                Some(Selection {
+                    model: args.model.clone(),
+                    thinking: args.thinking.clone(),
+                }),
+            ),
             ..SavedSession::default()
         };
         create_thread_record(
@@ -843,33 +842,34 @@ struct ForkedSession {
     native: Option<String>,
 }
 
-/// What the server keeps about a thread's ACP session. The harness's options
-/// and commands are what it last reported.
+/// What the server keeps about a thread's ACP session: the current
+/// segment's observed report and the thread's desired state.
 #[derive(Debug, Clone, Default)]
 pub(in crate::workspace) struct SavedSession {
     /// The current segment's session, when the harness can restore it.
     /// `segments` writes it; `save` leaves it alone.
     pub(in crate::workspace) restorable: Option<String>,
-    pub(in crate::workspace) options: Vec<ConfigOption>,
-    pub(in crate::workspace) commands: Vec<Command>,
-    pub(in crate::workspace) subagents: Vec<SubagentInfo>,
-    /// Live work the harness last reported; a restart forgets it.
-    pub(in crate::workspace) work: viz_acp::Work,
-    pub(in crate::workspace) desired: Desired,
-    pub(in crate::workspace) attachments: AttachmentCapabilities,
-    pub(in crate::workspace) can_fork: bool,
-    pub(in crate::workspace) usage: Option<Usage>,
-    /// The harness's latest title for the session.
-    pub(in crate::workspace) title: Option<String>,
-    pub(in crate::workspace) selection: Option<Selection>,
+    pub(in crate::workspace) observed: ObservedSession,
+    pub(in crate::workspace) desired: DesiredSession,
 }
 
 impl SavedSession {
     /// Records the choices a configured session now holds, which replace any
     /// launch selection.
     pub(in crate::workspace) fn adopt(&mut self, desired: &Desired) {
-        self.desired.clone_from(desired);
-        self.selection = None;
+        self.desired.options.clone_from(desired);
+        self.desired.selection = None;
+    }
+
+    /// Replaces the thread's desired session and its open segment's observed
+    /// session.
+    pub(in crate::workspace) async fn save(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<(), Error> {
+        self.desired.save(db, thread).await?;
+        self.observed.save(db, thread).await
     }
 }
 
@@ -953,39 +953,21 @@ struct ThreadRow {
     archived: i64,
     unread: i64,
     settled_at: Option<i64>,
+    desired_json: String,
+    additional_directories_json: String,
     session_id: Option<String>,
-    session_images: i64,
-    session_title: Option<String>,
-    context_used: Option<i64>,
-    context_size: Option<i64>,
-    selection_model: Option<String>,
-    selection_thinking: Option<String>,
+    observed_json: String,
     setup_failure_reason: Option<String>,
     setup_failure_detail: Option<String>,
-    session_audio: i64,
-    session_can_fork: i64,
 }
 
 impl ThreadRow {
-    async fn into_stored(self, db: &mut SqliteConnection) -> Result<StoredThread, Error> {
+    fn into_stored(self) -> Result<StoredThread, Error> {
         let id = ThreadId::from_stored(&self.id)?;
-        let session = session_store::load(
-            db,
-            id,
-            SessionColumns {
-                session_id: self.session_id,
-                images: self.session_images,
-                audio: self.session_audio,
-                can_fork: self.session_can_fork,
-                title: self.session_title,
-                context_used: self.context_used,
-                context_size: self.context_size,
-                selection_model: self.selection_model,
-                selection_thinking: self.selection_thinking,
-            },
-        )
-        .await?;
-        let additional_directories = session_store::additional_directories(db, id).await?;
+        let observed = ObservedSession::decode(&self.observed_json)?;
+        let desired = DesiredSession::decode(&self.desired_json)?;
+        let additional_directories =
+            serde_json::from_str(&self.additional_directories_json).map_err(Error::corrupt)?;
         Ok(StoredThread {
             id,
             title: self.title,
@@ -1002,11 +984,16 @@ impl ThreadRow {
                 .transpose()?,
             parent_environment: self.parent_environment,
             lifecycle: lifecycle_of(self.settled_at, self.archived, self.unread),
-            session,
-            setup_failure: session_store::setup_failure(
-                self.setup_failure_reason,
-                self.setup_failure_detail,
-            )?,
+            session: SavedSession {
+                restorable: self.session_id,
+                observed,
+                desired,
+            },
+            setup_failure: SetupFailureColumns {
+                reason: self.setup_failure_reason,
+                detail: self.setup_failure_detail,
+            }
+            .into_failure()?,
         })
     }
 }
@@ -1079,21 +1066,16 @@ impl StoredThread {
             ThreadRow,
             "SELECT t.id, t.title, t.user_title, t.harness, t.cwd, t.project, t.worktree,
                     t.parent, t.parent_environment, t.archived, t.unread,
-                    t.settled_at, s.session_id, s.images AS session_images,
-                    s.title AS session_title, s.context_used, s.context_size,
-                    t.selection_model, t.selection_thinking,
-                    t.setup_failure_reason, t.setup_failure_detail, s.audio AS session_audio,
-                    s.can_fork AS session_can_fork
+                    t.settled_at, t.desired_json, t.additional_directories_json,
+                    s.session_id, s.observed_json,
+                    t.setup_failure_reason, t.setup_failure_detail
              FROM threads t JOIN segments s ON s.thread = t.id AND s.closed_at IS NULL
              WHERE t.id = ?1",
             id_key,
         )
         .fetch_optional(&mut *db)
         .await?;
-        match row {
-            Some(row) => Ok(Some(row.into_stored(db).await?)),
-            None => Ok(None),
-        }
+        row.map(ThreadRow::into_stored).transpose()
     }
 
     pub(crate) async fn require(db: &mut SqliteConnection, id: ThreadId) -> Result<Self, Error> {
@@ -1175,14 +1157,6 @@ pub(crate) async fn require_thread(db: &mut SqliteConnection, id: ThreadId) -> R
     }
 }
 
-pub(in crate::workspace) async fn save_session(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    session: &SavedSession,
-) -> Result<(), Error> {
-    session_store::save(db, thread, session).await
-}
-
 /// Records activity on a thread now, moving its lifecycle as `change` says.
 pub(in crate::workspace) async fn touch(
     db: &mut SqliteConnection,
@@ -1252,13 +1226,13 @@ pub(in crate::workspace) async fn record_setup_failure(
     thread: ThreadId,
     failure: &SetupFailure,
 ) -> Result<(), Error> {
+    let columns = SetupFailureColumns::of(failure);
     let thread_key = thread.stored();
-    let reason = session_store::setup_failure_name(failure.reason);
     sqlx::query!(
         "UPDATE threads SET setup_failure_reason = ?2, setup_failure_detail = ?3 WHERE id = ?1",
         thread_key,
-        reason,
-        failure.detail,
+        columns.reason,
+        columns.detail,
     )
     .execute(db)
     .await?;
@@ -1338,11 +1312,12 @@ pub(in crate::workspace) async fn create_thread_record(
     let parent_key = new.parent.map(StoredId::stored);
     let parent_environment_value = new.parent_environment;
     let bot_value = new.bot.map(viz_protocol::BotHandle::as_str);
+    let additional_directories_json = serde_json::to_string(new.additional_directories)?;
     let now_value = now();
     sqlx::query!(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
-            parent_environment, updated_at, bot)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            parent_environment, updated_at, bot, additional_directories_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         id_key,
         title_value,
         has_title,
@@ -1354,11 +1329,11 @@ pub(in crate::workspace) async fn create_thread_record(
         parent_environment_value,
         now_value,
         bot_value,
+        additional_directories_json,
     )
     .execute(&mut *db)
     .await?;
-    session_store::save(db, id, &new.session).await?;
-    session_store::save_additional_directories(db, id, new.additional_directories).await?;
+    new.session.save(db, id).await?;
     Ok(id)
 }
 
@@ -1441,13 +1416,13 @@ pub(in crate::workspace) async fn state_row(
         additional_directories: record.additional_directories,
         status,
         options: shown,
-        commands: session.commands,
-        attachments: session.attachments,
-        can_fork: session.can_fork,
-        subagents: session.subagents,
-        background: session.work.background,
-        cancellable: session.work.cancellable,
-        usage: session.usage,
+        commands: session.observed.commands,
+        attachments: session.observed.attachments,
+        can_fork: session.observed.can_fork,
+        subagents: Vec::new(),
+        background: Vec::new(),
+        cancellable: Vec::new(),
+        usage: session.observed.usage,
         live: None,
         requests,
         requests_next,

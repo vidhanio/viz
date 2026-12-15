@@ -250,7 +250,7 @@ impl Sim {
                 )
                 .execute(&mut **tx)
                 .await?;
-                threads::save_session(tx, thread, &session).await
+                session.save(tx, thread).await
             })
             .await
             .expect("seed thread");

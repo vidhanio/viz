@@ -1858,10 +1858,6 @@ pub(super) async fn recover(
     declared_bots: &super::bots::Declarations,
 ) -> Result<(), Error> {
     requests::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
-    // The work died with the harness processes that owned it.
-    sqlx::query!("DELETE FROM thread_work")
-        .execute(&mut *db)
-        .await?;
     let running = sqlx::query!(
         "SELECT r.id, r.thread, r.kind, r.retries,
             r.stop_requested_at IS NOT NULL AS stopped,

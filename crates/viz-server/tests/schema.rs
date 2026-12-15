@@ -1100,3 +1100,54 @@ async fn control_runs_send_nothing() {
         "a control run held a delivery"
     );
 }
+
+/// Session payloads and additional directories must be valid JSON of their
+/// root type.
+#[tokio::test]
+async fn session_json_columns_require_valid_json() {
+    let mut db = database().await;
+    for (valid, invalid) in [
+        (
+            "UPDATE segments SET observed_json = '{}'",
+            [
+                "UPDATE segments SET observed_json = 'not json'",
+                "UPDATE segments SET observed_json = 'null'",
+                "UPDATE segments SET observed_json = '123'",
+                "UPDATE segments SET observed_json = '[]'",
+            ],
+        ),
+        (
+            "UPDATE threads SET desired_json = '{}'",
+            [
+                "UPDATE threads SET desired_json = 'not json'",
+                "UPDATE threads SET desired_json = 'null'",
+                "UPDATE threads SET desired_json = '123'",
+                "UPDATE threads SET desired_json = '[]'",
+            ],
+        ),
+        (
+            "UPDATE threads SET additional_directories_json = '[]'",
+            [
+                "UPDATE threads SET additional_directories_json = 'not json'",
+                "UPDATE threads SET additional_directories_json = 'null'",
+                "UPDATE threads SET additional_directories_json = '123'",
+                "UPDATE threads SET additional_directories_json = '{}'",
+            ],
+        ),
+    ] {
+        for statement in invalid {
+            let error = sqlx::query(statement)
+                .execute(&mut db)
+                .await
+                .expect_err("invalid JSON was accepted");
+            assert!(
+                error.to_string().contains("CHECK"),
+                "{statement} rejected invalid JSON for another reason: {error}"
+            );
+        }
+        sqlx::query(valid)
+            .execute(&mut db)
+            .await
+            .expect("valid JSON was rejected");
+    }
+}

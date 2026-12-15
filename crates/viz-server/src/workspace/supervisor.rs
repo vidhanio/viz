@@ -21,7 +21,7 @@ use super::{
     Change, Work, Workspace,
     requests::Replies,
     runs::{self, BoundAttempt, Configuration, ConfigurationRun, ControlRun, Pending, SwitchRun},
-    sessions::{self, SessionSlot},
+    sessions::{self, PresenceUpdate, SessionSlot},
     threads,
 };
 use crate::{
@@ -725,7 +725,7 @@ impl Workspace {
                 None => break,
             }
         }
-        slot.close().await;
+        self.close_session(thread, &mut slot).await;
         mailbox
     }
 
@@ -750,11 +750,12 @@ impl Workspace {
             return;
         }
         bound.session.disconnect().await;
-        let saved = self
+        self.clear_presence(thread).await;
+        match self
             .continue_idle(thread, mailbox, &bound.session, bound.segment)
-            .await;
-        match saved {
-            Ok(()) => slot.close().await,
+            .await
+        {
+            Ok(()) => self.close_session(thread, slot).await,
             Err(error) => {
                 tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
             }
@@ -777,7 +778,7 @@ impl Workspace {
                 if !reply.is_closed() {
                     let result = self.apply_checkout(thread, &before, &after).await;
                     if result.is_ok() {
-                        slot.close().await;
+                        self.close_session(thread, slot).await;
                     }
                     drop(reply.send(result));
                 }
@@ -795,7 +796,7 @@ impl Workspace {
                 {
                     tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
                 }
-                slot.close().await;
+                self.close_session(thread, slot).await;
                 self.housekeep_now(&binding, command).await;
             }
             ThreadMsg::Wake | ThreadMsg::Close(_) => {
@@ -904,18 +905,23 @@ impl Workspace {
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
     ) -> Result<bool, Error> {
-        let closed = if let Some(bound) = slot.bound.as_mut() {
+        if let Some(bound) = slot.bound.as_mut() {
             if !bound.session.is_alive() {
                 bound.session.disconnect().await;
+                self.clear_presence(thread).await;
             }
-            self.continue_idle(thread, mailbox, &bound.session, bound.segment)
-                .await?;
-            !bound.session.is_alive()
-        } else {
-            false
-        };
-        if closed {
-            slot.close().await;
+            let result = self
+                .continue_idle(thread, mailbox, &bound.session, bound.segment)
+                .await;
+            let dead = !bound.session.is_alive();
+            if dead {
+                bound.session.disconnect().await;
+                self.clear_presence(thread).await;
+            }
+            result?;
+            if dead {
+                self.close_session(thread, slot).await;
+            }
         }
         if mailbox.lifetime.is_cancelled() {
             return Ok(false);
@@ -1023,16 +1029,18 @@ impl Workspace {
         let mut turn = Turn::new(attempt.run, &mailbox.lifetime);
         turn.bind(attempt);
         let sessions::Bound { session, saved, .. } = bound;
+        let control = session.control();
         let (result, unresolved) = mailbox
             .drive(
                 self,
                 thread,
                 Some(&turn),
-                Box::pin(self.run_prompt(thread, session, saved, started, &turn)),
+                Box::pin(self.run_prompt(thread, session, saved, started, &turn, &control)),
             )
             .await;
         turn.unresolved = unresolved;
-        if let Err(error) = self.finish(thread, &turn, result).await {
+        let presence = PresenceUpdate::of_control(&control);
+        if let Err(error) = self.finish(thread, &turn, result, presence).await {
             self.abandon(thread, turn.attempt(), &error).await;
             return Err(error);
         }

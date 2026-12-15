@@ -35,9 +35,14 @@ CREATE TABLE threads (
     thinking TEXT,
     settled_at INTEGER,
     last_input_at INTEGER,
-    -- The launch selection the session has not yet adopted.
-    selection_model TEXT,
-    selection_thinking TEXT,
+    -- The option values and launch selection the thread wants its session to
+    -- hold: `{ options, selection }`.
+    desired_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(desired_json) AND json_type(desired_json) IS 'object'),
+    -- Additional workspace directories the thread exposes to its harness.
+    additional_directories_json TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(additional_directories_json)
+               AND json_type(additional_directories_json) IS 'array'),
     -- Why setup failed, until a session opens or the thread moves.
     setup_failure_reason TEXT CHECK (setup_failure_reason IN (
         'spawn', 'timeout', 'unsupported', 'invalid_option', 'auth', 'unknown'
@@ -67,15 +72,12 @@ CREATE TABLE segments (
     harness TEXT NOT NULL,
     cwd TEXT NOT NULL,
     session_id TEXT,
-    images INTEGER NOT NULL DEFAULT 0 CHECK (images IN (0, 1)),
-    audio INTEGER NOT NULL DEFAULT 0 CHECK (audio IN (0, 1)),
-    can_fork INTEGER NOT NULL DEFAULT 0 CHECK (can_fork IN (0, 1)),
-    title TEXT,
-    context_used INTEGER CHECK (context_used >= 0),
-    context_size INTEGER CHECK (context_size >= 0),
+    -- What the segment's harness session last reported: `{ options, commands,
+    -- attachments, can_fork, title, usage }`.
+    observed_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(observed_json) AND json_type(observed_json) IS 'object'),
     opened_at INTEGER NOT NULL,
     closed_at INTEGER,
-    CHECK ((context_used IS NULL) = (context_size IS NULL)),
     UNIQUE (id, thread)
 ) STRICT;
 
@@ -105,123 +107,6 @@ WHEN new.closed_at IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'a segment cannot close while a run is running in it');
 END;
-
--- Additional workspace directories the thread exposes to its harness.
-CREATE TABLE thread_additional_directories (
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    ord INTEGER NOT NULL CHECK (ord >= 0),
-    path TEXT NOT NULL,
-    PRIMARY KEY (thread, ord)
-) STRICT;
-
--- Harness-native subagent sessions associated with a thread, in first-seen order.
-CREATE TABLE thread_subagents (
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    ord INTEGER NOT NULL CHECK (ord >= 0),
-    session_id TEXT NOT NULL,
-    title TEXT,
-    description TEXT,
-    state_kind TEXT CHECK (state_kind IN ('running', 'idle', 'requires_action', 'unknown')),
-    stop_reason TEXT,
-    can_cancel INTEGER NOT NULL DEFAULT 0 CHECK (can_cancel IN (0, 1)),
-    cwd TEXT,
-    PRIMARY KEY (thread, session_id),
-    -- `IS`, not `=`: a NULL state_kind must fail the check, not pass it.
-    CHECK (stop_reason IS NULL OR state_kind IS 'idle')
-) STRICT;
-
--- The live session's work as the harness last reported it: what runs in the
--- background, and which terminals and tool calls the user may cancel one by
--- one. A restart forgets it with the harness process that owned the work.
-CREATE TABLE thread_work (
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    role TEXT NOT NULL CHECK (role IN ('background', 'cancellable')),
-    ord INTEGER NOT NULL CHECK (ord >= 0),
-    kind TEXT NOT NULL CHECK (kind IN ('terminal', 'tool_call', 'subagent')),
-    id TEXT NOT NULL,
-    PRIMARY KEY (thread, role, ord),
-    UNIQUE (thread, role, kind, id),
-    CHECK (role = 'background' OR kind != 'subagent')
-) STRICT;
-
--- The session's configuration options as the harness last reported them, in
--- its order. An option value is a choice or a boolean, never both.
-CREATE TABLE thread_options (
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT,
-    category TEXT,
-    value_select TEXT,
-    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
-    -- Lets choices reference only a select option.
-    is_select INTEGER GENERATED ALWAYS AS (value_select IS NOT NULL),
-    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
-    UNIQUE (thread, position, is_select),
-    PRIMARY KEY (thread, position)
-) STRICT, WITHOUT ROWID;
-
--- A select option's choices; a model choice may carry its thinking setting.
-CREATE TABLE thread_option_choices (
-    thread BLOB NOT NULL,
-    option_position INTEGER NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    value TEXT NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT,
-    group_label TEXT,
-    is_select INTEGER GENERATED ALWAYS AS (1),
-    PRIMARY KEY (thread, option_position, position),
-    FOREIGN KEY (thread, option_position, is_select)
-        REFERENCES thread_options(thread, position, is_select) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE thread_option_thinking (
-    thread BLOB NOT NULL,
-    option_position INTEGER NOT NULL,
-    choice_position INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT,
-    value TEXT NOT NULL,
-    PRIMARY KEY (thread, option_position, choice_position),
-    FOREIGN KEY (thread, option_position, choice_position)
-        REFERENCES thread_option_choices(thread, option_position, position) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE thread_option_thinking_choices (
-    thread BLOB NOT NULL,
-    option_position INTEGER NOT NULL,
-    choice_position INTEGER NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    value TEXT NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT,
-    PRIMARY KEY (thread, option_position, choice_position, position),
-    FOREIGN KEY (thread, option_position, choice_position)
-        REFERENCES thread_option_thinking(thread, option_position, choice_position) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- The slash commands the session last offered, in its order.
-CREATE TABLE thread_commands (
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    name TEXT NOT NULL,
-    description TEXT NOT NULL,
-    hint TEXT,
-    PRIMARY KEY (thread, position)
-) STRICT, WITHOUT ROWID;
-
--- The option values the thread wants its session to hold.
-CREATE TABLE thread_desired_options (
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    option TEXT NOT NULL,
-    value_select TEXT,
-    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
-    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
-    PRIMARY KEY (thread, option)
-) STRICT, WITHOUT ROWID;
 
 CREATE TABLE runs (
     -- Durable ordering: a thread executes queued work by (priority DESC,

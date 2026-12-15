@@ -2732,7 +2732,7 @@ async fn thread_fork_native_session_fork_and_handoff_fallback() -> Result<()> {
 }
 
 #[tokio::test]
-async fn harness_native_subagents_persist_and_fold() -> Result<()> {
+async fn harness_native_subagents_fold_and_are_ephemeral() -> Result<()> {
     use viz_client::protocol::{CancelWork, StopReason, SubagentState, ToolContent, WorkItem};
 
     let daemon = Daemon::new()?;
@@ -2859,22 +2859,18 @@ async fn harness_native_subagents_persist_and_fold() -> Result<()> {
         Ok::<_, anyhow::Error>(launched.thread)
     })
     .await
-    .context("harness_native_subagents_persist_and_fold timed out")??;
+    .context("harness_native_subagents_fold_and_are_ephemeral timed out")??;
     stop(&mut server).await?;
 
-    // Restart daemon and reconnect: persisted subagents must survive restart.
+    // Restart daemon and reconnect: subagents are live harness observations
+    // tied to the harness process, so a restart forgets them.
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {
         let client = connect(&mut server, &daemon.endpoint()).await?;
         let state = client.request(&ReadThreadState { thread }).await?.state;
         ensure!(
-            state.subagents.len() == 2
-                && state.subagents[0].session_id == "sub-1"
-                && state.subagents[0].title.as_deref() == Some("Build Researcher")
-                && state.subagents[0].description.is_none()
-                && state.subagents[0].cwd.as_deref() == Some("/tmp/sub-work")
-                && state.subagents[1].session_id == "sub-2",
-            "persisted subagents did not survive restart: {:?}",
+            state.subagents.is_empty(),
+            "ephemeral subagents survived restart: {:?}",
             state.subagents
         );
         Ok::<_, anyhow::Error>(())
@@ -2902,8 +2898,7 @@ async fn cancel_subagent_reaches_active_turn_and_updates_state() -> Result<()> {
         let run = launched.run.context("expected run")?;
         wait_file(&PathBuf::from(format!("{}.started", gate.display()))).await?;
 
-        // Wait for live SubagentUpdate to persist and appear on ThreadState
-        // mid-turn.
+        // Wait for live SubagentUpdate to appear on ThreadState mid-turn.
         let deadline = time::Instant::now() + Duration::from_secs(10);
         loop {
             let state = client
@@ -3193,6 +3188,49 @@ async fn v2_background_work_outlives_its_turn_until_cancelled() -> Result<()> {
     })
     .await
     .context("v2_background_work_outlives_its_turn_until_cancelled timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn a_dead_harness_clears_live_work_and_subagents() -> Result<()> {
+    use viz_client::protocol::WorkItem;
+
+    let daemon = Daemon::v2()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("harness-exit");
+        complete(
+            &client,
+            thread,
+            &format!("background-exit {}", release.display()),
+        )
+        .await?;
+        let terminal = WorkItem::Terminal {
+            id: "background-terminal".to_owned(),
+        };
+        wait_state(&client, thread, "live work and subagents", |state| {
+            state.background == [terminal.clone()]
+                && state.cancellable == [terminal.clone()]
+                && state
+                    .subagents
+                    .iter()
+                    .any(|subagent| subagent.session_id == "sub-live" && subagent.can_cancel)
+        })
+        .await?;
+
+        fs::write(&release, "")?;
+        wait_state(&client, thread, "dead harness presence to clear", |state| {
+            state.background.is_empty()
+                && state.cancellable.is_empty()
+                && state.subagents.is_empty()
+        })
+        .await?;
+        anyhow::Ok(())
+    })
+    .await
+    .context("a_dead_harness_clears_live_work_and_subagents timed out")??;
     stop(&mut server).await
 }
 

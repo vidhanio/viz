@@ -12,8 +12,8 @@ use std::{
 use serde::Serialize;
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use viz_protocol::{
-    DraftSummary, Encoded, ThreadChange, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
-    limits,
+    DraftSummary, Encoded, SubagentInfo, ThreadChange, ThreadId, ThreadState, ThreadSummary,
+    WorkItem, WorkspaceChange, limits,
 };
 
 use super::{
@@ -207,6 +207,9 @@ impl Publication {
     ) -> Result<ThreadState, Error> {
         let checkouts = Arc::clone(&db.checkouts);
         let mut state = threads::state_row(db, thread, &checkouts).await?;
+        if let Some(presence) = db.presence(thread) {
+            presence.overlay(&mut state);
+        }
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         retain_budget(&mut state.subagents, 64 * limits::KIB);
@@ -330,10 +333,30 @@ impl Drop for WatchLease {
     }
 }
 
-/// A published view of the latest live previews and their broadcast watermark.
+/// A thread's ephemeral live observations: harness-reported work and
+/// harness-native subagents. Never stored in SQLite.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ThreadPresence {
+    pub(super) background: Vec<WorkItem>,
+    pub(super) cancellable: Vec<WorkItem>,
+    pub(super) subagents: Vec<SubagentInfo>,
+}
+
+impl ThreadPresence {
+    /// Writes this presence's live observations onto `state`.
+    pub(super) fn overlay(&self, state: &mut ThreadState) {
+        state.background.clone_from(&self.background);
+        state.cancellable.clone_from(&self.cancellable);
+        state.subagents.clone_from(&self.subagents);
+    }
+}
+
+/// A published view of the latest live previews, presence, and their
+/// broadcast watermark.
 #[derive(Clone)]
 pub(super) struct LiveViews {
     pub(super) previews: HashMap<ThreadId, Arc<LiveTurn>>,
+    pub(super) presence: HashMap<ThreadId, Arc<ThreadPresence>>,
     pub(super) committed: u64,
 }
 
@@ -341,12 +364,17 @@ impl LiveViews {
     pub(super) fn new(committed: u64) -> Self {
         Self {
             previews: HashMap::new(),
+            presence: HashMap::new(),
             committed,
         }
     }
 
     pub(super) fn snapshot(&self, thread: ThreadId) -> Option<LiveTurn> {
         self.previews.get(&thread).map(|turn| (**turn).clone())
+    }
+
+    pub(super) fn presence(&self, thread: ThreadId) -> Option<Arc<ThreadPresence>> {
+        self.presence.get(&thread).cloned()
     }
 }
 
@@ -378,6 +406,10 @@ impl Views {
         self.live.borrow().previews.get(&thread).cloned()
     }
 
+    pub(super) fn presence(&self, thread: ThreadId) -> Option<Arc<ThreadPresence>> {
+        self.live.borrow().presence.get(&thread).cloned()
+    }
+
     pub(super) fn install_preview(&self, thread: ThreadId, preview: Option<LiveTurn>) {
         self.live.send_modify(|live| {
             let previews = &mut Arc::make_mut(live).previews;
@@ -389,9 +421,30 @@ impl Views {
         });
     }
 
+    pub(super) fn apply_presence(&self, staged: HashMap<ThreadId, Option<Arc<ThreadPresence>>>) {
+        if staged.is_empty() {
+            return;
+        }
+        self.live.send_modify(|live| {
+            let presence = &mut Arc::make_mut(live).presence;
+            for (thread, update) in staged {
+                match update {
+                    Some(thread_presence) => {
+                        presence.insert(thread, thread_presence);
+                    }
+                    None => {
+                        presence.remove(&thread);
+                    }
+                }
+            }
+        });
+    }
+
     pub(super) fn remove(&self, thread: ThreadId) {
         self.live.send_modify(|live| {
-            Arc::make_mut(live).previews.remove(&thread);
+            let live = Arc::make_mut(live);
+            live.previews.remove(&thread);
+            live.presence.remove(&thread);
         });
     }
 

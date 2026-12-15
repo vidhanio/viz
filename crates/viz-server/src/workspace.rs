@@ -31,7 +31,6 @@ pub(crate) mod reservations;
 pub(crate) mod runs;
 mod runtime;
 mod segments;
-mod session_store;
 mod sessions;
 #[cfg(test)]
 mod simulations;
@@ -374,7 +373,11 @@ impl Workspace {
             .write(async move |tx| {
                 let checkouts = Arc::clone(&tx.checkouts);
                 let mut state = threads::state_row(tx, thread, &checkouts).await?;
-                state.live = views.live().snapshot(thread);
+                let live = views.live();
+                state.live = live.snapshot(thread);
+                if let Some(presence) = live.presence(thread) {
+                    presence.overlay(&mut state);
+                }
                 Ok(state)
             })
             .await

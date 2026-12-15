@@ -1023,7 +1023,7 @@ impl Workspace {
     }
 
     /// Moves an idle thread. Its harness stops; the next run starts a new
-    /// session in the new directory (see [`threads::SavedSession::handoff`]).
+    /// session in the new directory.
     /// Placement and rebinding run as a tracked job so a new worktree is
     /// either bound or discarded even if the caller stops waiting.
     pub(crate) async fn move_thread(self: &Arc<Self>, args: MoveThread) -> Result<Moved, Error> {
@@ -1122,9 +1122,7 @@ impl Workspace {
                 }
                 runs::Pending::Work.forbid(tx, thread).await?;
                 let mut session = current.session;
-                session.usage = None;
-                session.subagents.clear();
-                session.work = viz_acp::Work::default();
+                session.observed.usage = None;
                 let thread_key = thread.stored();
                 let next_cwd = next_checkout.cwd;
                 let next_worktree = next_checkout.worktree;
@@ -1142,7 +1140,8 @@ impl Workspace {
                 // directory and is seeded with the history.
                 segments::OpenSegment::end(tx, thread).await?;
                 runs::ControlRun::open(tx, thread).await?;
-                threads::save_session(tx, thread, &session).await?;
+                session.save(tx, thread).await?;
+                session.relabel(tx, thread).await?;
                 Ok(())
             })
             .await

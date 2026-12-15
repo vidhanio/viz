@@ -13,7 +13,7 @@
 
 use std::{
     any::Any,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::Future,
     ops::{Deref, DerefMut},
     panic::AssertUnwindSafe,
@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use viz_protocol::EnvironmentId;
 
 use super::{
-    broadcast::{Batch, Change, LiveViews, Publication, Record, Views},
+    broadcast::{Batch, Change, LiveViews, Publication, Record, ThreadPresence, Views},
     capture::{Capture, Key, Touched, Work},
     git::{CheckoutInfo, Checkouts},
     ids::StoredId as _,
@@ -77,6 +77,8 @@ pub(crate) struct Tx<'a> {
     after: Vec<Hook>,
     views: &'a mut Views,
     live_change: Option<Record>,
+    /// Presence this transaction changes, by thread; `None` clears it.
+    staged_presence: HashMap<viz_protocol::ThreadId, Option<Arc<ThreadPresence>>>,
     pub(super) work: BTreeSet<Work>,
     pub(super) keys: BTreeSet<Key>,
     pub(super) checkouts: Arc<Checkouts>,
@@ -119,6 +121,36 @@ impl Tx<'_> {
             self.after_views(move |views| views.install_preview(thread, preview));
         }
         Ok(())
+    }
+
+    /// Shows `presence` as `thread`'s live work and subagents once committed,
+    /// publishing its state when it changed.
+    pub(super) fn set_presence(
+        &mut self,
+        thread: viz_protocol::ThreadId,
+        presence: ThreadPresence,
+    ) {
+        if self.presence(thread).as_deref() != Some(&presence) {
+            self.staged_presence
+                .insert(thread, Some(Arc::new(presence)));
+            self.keys.insert(Key::State(thread));
+        }
+    }
+
+    /// Clears `thread`'s live work and subagents once committed, publishing
+    /// its state when any were shown.
+    pub(super) fn clear_presence(&mut self, thread: viz_protocol::ThreadId) {
+        if self.presence(thread).is_some() {
+            self.staged_presence.insert(thread, None);
+            self.keys.insert(Key::State(thread));
+        }
+    }
+
+    /// The live work and subagents `thread` shows within this transaction.
+    pub(super) fn presence(&self, thread: viz_protocol::ThreadId) -> Option<Arc<ThreadPresence>> {
+        self.staged_presence
+            .get(&thread)
+            .map_or_else(|| self.views.presence(thread), Option::clone)
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -500,6 +532,7 @@ struct Committed<T> {
     value: T,
     changes: Vec<Record>,
     work: BTreeSet<Work>,
+    presence: HashMap<viz_protocol::ThreadId, Option<Arc<ThreadPresence>>>,
     checkouts: Arc<Checkouts>,
     peers: Arc<HashSet<String>>,
     paths_changed: bool,
@@ -517,6 +550,7 @@ impl<T> Committed<T> {
         if let Some(last) = self.changes.last() {
             views.commit(last.seq);
         }
+        views.apply_presence(self.presence);
         // A work-only commit still reaches the owners its work names.
         if !self.changes.is_empty() || !self.work.is_empty() {
             drop(broadcast.updates.send(Change::Committed(Batch {
@@ -568,6 +602,7 @@ where
         work: BTreeSet::new(),
         keys: BTreeSet::new(),
         live_change: None,
+        staged_presence: HashMap::new(),
         checkouts: Arc::clone(&broadcast.checkouts.borrow()),
         peers: Arc::clone(&broadcast.peers.borrow()),
         views: &mut writer.views,
@@ -591,12 +626,14 @@ where
     }
     let checkouts = tx.checkouts;
     let peers = tx.peers;
+    let presence = std::mem::take(&mut tx.staged_presence);
     let hooks = tx.after;
     transaction.commit().await?;
     Ok(Committed {
         value,
         changes,
         work,
+        presence,
         checkouts,
         peers,
         paths_changed,

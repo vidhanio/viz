@@ -15,6 +15,9 @@ use viz_protocol::{
 
 use super::{
     Workspace,
+    broadcast::ThreadPresence,
+    columns::{DesiredSession, ObservedSession},
+    db::Tx,
     harnesses::Catalogs,
     runs::{Configuration, ControlRun, SwitchRun},
     segments::{OpenSegment, SegmentUse, Standing, Transition},
@@ -28,6 +31,66 @@ use crate::{
         threads::{Labels, observed, on_run_end},
     },
 };
+
+/// Whether persisting a session snapshot also publishes its live presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PresenceUpdate {
+    /// The harness transport is connected; its work and subagents are live.
+    Live,
+    /// The harness transport closed; only durable state is saved and live
+    /// presence is cleared.
+    Disconnected,
+}
+
+impl PresenceUpdate {
+    /// The update for `control`'s current transport state.
+    #[must_use]
+    pub(super) fn of_control(control: &viz_acp::SessionControl) -> Self {
+        if control.is_closed() {
+            Self::Disconnected
+        } else {
+            Self::Live
+        }
+    }
+
+    /// The update for `session`'s current transport state.
+    #[must_use]
+    pub(super) fn of(session: &Session) -> Self {
+        Self::of_control(&session.control())
+    }
+}
+
+/// A session snapshot paired with whether its transport was connected.
+#[derive(Debug, Clone)]
+pub(super) struct ReportedSnapshot {
+    pub(super) snapshot: SessionSnapshot,
+    pub(super) presence: PresenceUpdate,
+}
+
+impl ReportedSnapshot {
+    /// Applies this report's live presence to `thread`, returning the durable
+    /// snapshot.
+    fn commit_presence(self, tx: &mut Tx<'_>, thread: ThreadId) -> SessionSnapshot {
+        let Self {
+            mut snapshot,
+            presence,
+        } = self;
+        match presence {
+            PresenceUpdate::Live => {
+                tx.set_presence(
+                    thread,
+                    ThreadPresence {
+                        background: std::mem::take(&mut snapshot.work.background),
+                        cancellable: std::mem::take(&mut snapshot.work.cancellable),
+                        subagents: std::mem::take(&mut snapshot.subagents),
+                    },
+                );
+            }
+            PresenceUpdate::Disconnected => tx.clear_presence(thread),
+        }
+        snapshot
+    }
+}
 
 /// A live ACP session and the segment it runs in, whose tools it was declared.
 pub(super) struct BoundSession {
@@ -83,6 +146,15 @@ impl SessionSlot {
             },
         };
         Transition::classify(standing)
+    }
+
+    /// Whether the bound session has unsent output that must settle before
+    /// the session reopens.
+    pub(super) async fn has_idle_updates(&self) -> bool {
+        match &self.bound {
+            Some(bound) => bound.session.has_idle_updates().await,
+            None => false,
+        }
     }
 
     pub(super) async fn changed(&mut self) -> bool {
@@ -154,6 +226,11 @@ impl Workspace {
         } = binding;
         // A live session serves only the segment it was opened in.
         let transition = slot.transition(&open, &session);
+        if !matches!(&transition, Transition::Reuse) && slot.has_idle_updates().await {
+            return Err(Error::unavailable(
+                "ACP output must settle before reopening the session",
+            ));
+        }
         let (segment, operation) = match &transition {
             Transition::Reuse => {
                 let bound = slot.bound.as_mut().expect("checked live session");
@@ -161,7 +238,7 @@ impl Workspace {
                     session: &mut bound.session,
                     segment: bound.segment,
                     harness,
-                    desired: session.desired,
+                    desired: session.desired.options,
                     cwd: checkout.cwd,
                     saved: session.restorable,
                 });
@@ -177,14 +254,7 @@ impl Workspace {
             Transition::Open => (open.id, OpenSession::New),
             Transition::CreateWithHandoff => (self.next_segment(thread).await?, OpenSession::New),
         };
-        if let Some(bound) = &slot.bound
-            && bound.session.has_idle_updates().await
-        {
-            return Err(Error::unavailable(
-                "ACP output must settle before reopening the session",
-            ));
-        }
-        slot.close().await;
+        self.close_session(thread, slot).await;
         let directories: Vec<PathBuf> = additional_directories
             .into_iter()
             .map(PathBuf::from)
@@ -308,7 +378,7 @@ impl Workspace {
                 self.record_session(segment, restorable).await?;
             }
             let desired = session
-                .restore(&saved.desired, saved.selection.as_ref())
+                .restore(&saved.desired.options, saved.desired.selection.as_ref())
                 .await?;
             let updates = session.watch();
             self.persist_configured_session(thread, harness, &session, &desired)
@@ -372,7 +442,7 @@ impl Workspace {
         slot: &mut SessionSlot,
         switch: SwitchRun,
     ) -> Result<bool, Error> {
-        slot.close().await;
+        self.close_session(thread, slot).await;
         self.db
             .write(async move |tx| {
                 let SwitchRun {
@@ -395,14 +465,17 @@ impl Workspace {
                 .await?;
                 OpenSegment::end(tx, thread).await?;
                 let session = SavedSession {
-                    desired: changes
-                        .into_iter()
-                        .map(|change| (change.option, change.value))
-                        .collect(),
+                    desired: DesiredSession::new(
+                        changes
+                            .into_iter()
+                            .map(|change| (change.option, change.value))
+                            .collect(),
+                        None,
+                    ),
                     ..SavedSession::default()
                 };
+                session.save(tx, thread).await?;
                 session.relabel(tx, thread).await?;
-                threads::save_session(tx, thread, &session).await?;
                 Ok(true)
             })
             .await
@@ -418,7 +491,7 @@ impl Workspace {
         configuration: Configuration,
     ) -> Result<Configured, Error> {
         let bound = self.session(thread, slot, cancel).await;
-        let (snapshot, outcome) = match bound {
+        let (snapshot, outcome, presence) = match bound {
             Ok(Bound {
                 session,
                 harness,
@@ -430,12 +503,15 @@ impl Workspace {
                     () = cancel.cancelled() => Err(Error::unavailable("ACP configuration cancelled")),
                     result = session.configure(&configuration.changes, desired) => result.map_err(Error::from),
                 };
-                match session.snapshot().await {
+                let snapshot = session.snapshot().await;
+                let presence = PresenceUpdate::of(session);
+                let (snapshot, outcome) = match snapshot {
                     Ok(snapshot) => (Some((harness, snapshot)), outcome),
                     Err(error) => (None, outcome.and(Err(error.into()))),
-                }
+                };
+                (snapshot, outcome, presence)
             }
-            Err(error) => (None, Err(error)),
+            Err(error) => (None, Err(error), PresenceUpdate::Disconnected),
         };
         if let Some((harness, snapshot)) = &snapshot {
             self.catalog.learn(harness, snapshot).await?;
@@ -443,7 +519,11 @@ impl Workspace {
         let desired = outcome.as_ref().ok().cloned();
         Ok(Configured {
             outcome: outcome.map(|_| ()),
-            session: ConfiguredSession { snapshot, desired },
+            session: ConfiguredSession {
+                snapshot,
+                desired,
+                presence,
+            },
         })
     }
 
@@ -455,12 +535,16 @@ impl Workspace {
         desired: &Desired,
     ) -> Result<(), Error> {
         let snapshot = session.snapshot().await?;
-        self.catalog.learn(harness, &snapshot).await?;
+        let report = ReportedSnapshot {
+            presence: PresenceUpdate::of(session),
+            snapshot,
+        };
+        self.catalog.learn(harness, &report.snapshot).await?;
         let desired = desired.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                persist_snapshot(tx, thread, snapshot, Some(&desired), &ws.catalog).await?;
+                persist_snapshot(tx, thread, report, Some(&desired), &ws.catalog).await?;
                 Ok(())
             })
             .await
@@ -493,11 +577,14 @@ impl Workspace {
         let Some(bound) = slot.bound.as_ref() else {
             return Ok(());
         };
-        let snapshot = bound.session.snapshot().await?;
+        let report = ReportedSnapshot {
+            snapshot: bound.session.snapshot().await?,
+            presence: PresenceUpdate::of(&bound.session),
+        };
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?;
+                persist_snapshot(tx, thread, report, None, &ws.catalog).await?;
                 Ok(())
             })
             .await
@@ -505,6 +592,31 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// Closes `slot`'s session and clears the live work and subagents it
+    /// reported for `thread`.
+    pub(super) async fn close_session(&self, thread: ThreadId, slot: &mut SessionSlot) {
+        slot.close().await;
+        self.clear_presence(thread).await;
+    }
+
+    /// Clears the live work and subagents shown for `thread` once its session
+    /// ends.
+    pub(super) async fn clear_presence(&self, thread: ThreadId) {
+        if self.closing.is_cancelled() || self.db.live().presence(thread).is_none() {
+            return;
+        }
+        if let Err(error) = self
+            .db
+            .write(async move |tx| {
+                tx.clear_presence(thread);
+                Ok(())
+            })
+            .await
+        {
+            tracing::error!(%thread, error = %viz_rpc::Report(&error), "clearing thread presence");
+        }
+    }
+
     /// Deletes the saved harness session after its owning task has closed it.
     pub(super) fn housekeep(self: &Arc<Self>, binding: &Binding, command: Housekeeping) {
         let Some(saved) = SavedRef::of(binding) else {
@@ -615,6 +727,8 @@ pub(super) struct ConfiguredSession {
     snapshot: Option<(String, SessionSnapshot)>,
     /// What the session now holds, when the changes applied.
     desired: Option<Desired>,
+    /// Whether the snapshot came from a connected session.
+    presence: PresenceUpdate,
 }
 
 impl ConfiguredSession {
@@ -623,16 +737,16 @@ impl ConfiguredSession {
     /// queued; a run already settled or deleted saves nothing.
     pub(super) async fn settle(
         self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx<'_>,
         run: ControlRun,
         error: Option<&str>,
         catalogs: &Catalogs,
     ) -> Result<bool, Error> {
         let settled = match error {
-            None => run.complete(db).await?,
-            Some(error) => run.fail(db, error).await?,
+            None => run.complete(tx).await?,
+            Some(error) => run.fail(tx, error).await?,
         };
-        let Some(record) = StoredThread::find(db, run.thread())
+        let Some(record) = StoredThread::find(tx, run.thread())
             .await?
             .filter(|_| settled)
         else {
@@ -642,9 +756,23 @@ impl ConfiguredSession {
         if let Some(desired) = &self.desired {
             saved.adopt(desired);
         }
-        match self.snapshot {
-            Some((_, snapshot)) => saved.save_snapshot(db, &record, snapshot, catalogs).await?,
-            None => saved.relabel(db, run.thread()).await?,
+        if let Some((_, snapshot)) = self.snapshot {
+            saved
+                .save_snapshot(
+                    tx,
+                    &record,
+                    ReportedSnapshot {
+                        snapshot,
+                        presence: self.presence,
+                    },
+                    catalogs,
+                )
+                .await?;
+        } else {
+            if self.presence == PresenceUpdate::Disconnected {
+                tx.clear_presence(record.id);
+            }
+            saved.relabel(tx, run.thread()).await?;
         }
         Ok(true)
     }
@@ -709,7 +837,7 @@ impl SavedSession {
     /// configure run before a harness switch applied. `threads.model` and
     /// `threads.thinking` label these.
     pub(super) fn shown_options(&self, pending: &[Configuration]) -> Vec<ConfigOption> {
-        let mut options = self.options.clone();
+        let mut options = self.observed.options.clone();
         for batch in pending {
             if batch.harness.is_some() {
                 break;
@@ -724,7 +852,7 @@ impl SavedSession {
     /// The label of the model the session holds now, before any run still
     /// waiting: what a run starting now runs with.
     pub(super) fn held_model(&self) -> Option<&str> {
-        Labels::from_options(&self.options).model
+        Labels::from_options(&self.observed.options).model
     }
 
     /// Writes the labels of [`Self::shown_options`] to `threads.model` and
@@ -751,40 +879,62 @@ impl SavedSession {
         Ok(())
     }
 
-    /// Saves what the harness last reported about this session of `record`.
+    /// Recomputes `thread`'s summary labels from its open segment and queued
+    /// configure runs.
+    pub(super) async fn relabel_open(
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<(), Error> {
+        let observed = ObservedSession::load(db, thread).await?;
+        Self {
+            observed,
+            ..Self::default()
+        }
+        .relabel(db, thread)
+        .await
+    }
+
+    /// Saves what the harness last reported about this session of `record`,
+    /// installing live presence when the session is connected and clearing it
+    /// otherwise.
     pub(super) async fn save_snapshot(
         mut self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx<'_>,
         record: &StoredThread,
-        snapshot: SessionSnapshot,
+        report: ReportedSnapshot,
         catalogs: &Catalogs,
     ) -> Result<(), Error> {
+        let snapshot = report.commit_presence(tx, record.id);
+        let SessionSnapshot {
+            options,
+            commands,
+            images,
+            audio,
+            can_fork,
+            usage,
+            title: reported_title,
+            ..
+        } = snapshot;
         let title = observed(
             record.title.clone(),
             record.user_title,
-            snapshot
-                .title
+            reported_title
                 .as_deref()
-                .filter(|_| snapshot.title != self.title),
+                .filter(|_| reported_title != self.observed.title),
         );
-        self.options = match catalogs.catalog(&record.harness) {
-            Some(catalog) => catalog.annotate(snapshot.options),
-            None => snapshot.options,
+        self.observed.options = match catalogs.catalog(&record.harness) {
+            Some(catalog) => catalog.annotate(options),
+            None => options,
         };
-        self.commands = snapshot.commands;
-        self.subagents = snapshot.subagents;
-        self.work = snapshot.work;
-        self.attachments = viz_protocol::AttachmentCapabilities {
-            images: snapshot.images,
-            audio: snapshot.audio,
-        };
-        self.can_fork = snapshot.can_fork;
-        self.usage = snapshot.usage.map(|usage| viz_protocol::ContextUsage {
+        self.observed.commands = commands;
+        self.observed.attachments = viz_protocol::AttachmentCapabilities { images, audio };
+        self.observed.can_fork = can_fork;
+        self.observed.usage = usage.map(|usage| viz_protocol::ContextUsage {
             used: usage.used,
             size: usage.size,
         });
-        if snapshot.title.is_some() {
-            self.title = snapshot.title;
+        if reported_title.is_some() {
+            self.observed.title = reported_title;
         }
         let record_key = record.id.stored();
         sqlx::query!(
@@ -794,29 +944,29 @@ impl SavedSession {
             record_key,
             title,
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
-        self.relabel(db, record.id).await?;
-        threads::save_session(db, record.id, &self).await
+        self.relabel(tx, record.id).await?;
+        self.save(tx, record.id).await
     }
 }
 
 /// Saves what the harness last reported about the session.
 pub(super) async fn persist_snapshot(
-    db: &mut SqliteConnection,
+    tx: &mut Tx<'_>,
     thread: ThreadId,
-    snapshot: SessionSnapshot,
+    report: ReportedSnapshot,
     desired: Option<&Desired>,
     catalogs: &Catalogs,
 ) -> Result<(), Error> {
-    let Some(record) = StoredThread::find(db, thread).await? else {
+    let Some(record) = StoredThread::find(tx, thread).await? else {
         return Ok(());
     };
     let mut session = record.saved_session();
     if let Some(desired) = desired {
         session.adopt(desired);
     }
-    session.save_snapshot(db, &record, snapshot, catalogs).await
+    session.save_snapshot(tx, &record, report, catalogs).await
 }
 
 /// A thread's saved harness session, as housekeeping addresses it.

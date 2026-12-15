@@ -3,10 +3,9 @@
 use serde::Serialize;
 pub(crate) use viz_acp::StoredAttachment;
 pub(crate) use viz_protocol::{
-    AttachmentCapabilities, ContextUsage as Usage, Entry, EntryData as NewEntry, EntryId,
-    EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn, Project, PromptAttachment, Run,
-    RunKind, RunStatus, SearchHit, SetupFailure, SlashCommand as Command, ThreadId, ThreadState,
-    WaitEnd, WaitResult, WaitUntil,
+    Entry, EntryData as NewEntry, EntryId, EntryPage, Environment, EnvironmentStatus, Harness,
+    LiveTurn, Project, PromptAttachment, Run, RunKind, RunStatus, SearchHit, SetupFailure,
+    ThreadId, ThreadState, WaitEnd, WaitResult, WaitUntil,
 };
 use viz_protocol::{
     Notification, WireBytes,

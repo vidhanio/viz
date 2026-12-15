@@ -19,7 +19,7 @@ use super::{
         Watched,
     },
     segments::OpenSegment,
-    sessions::{Bound, persist_snapshot},
+    sessions::{Bound, PresenceUpdate, ReportedSnapshot, persist_snapshot},
     supervisor::{ThreadInbox, Turn},
     threads,
     transcript::{PreparedEntry, Publication, Publisher},
@@ -74,6 +74,7 @@ impl Workspace {
         if queued {
             turn.steer.cancel();
         }
+        let control = session.control();
         let binding = RunBinding {
             thread,
             attempt,
@@ -90,12 +91,20 @@ impl Workspace {
                         cancel: turn.cancel.clone(),
                         steer: turn.steer.clone(),
                     },
-                    |batch, live| self.publish(binding, vec![batch], live),
+                    |batch, live| {
+                        self.publish(
+                            binding,
+                            vec![batch],
+                            live,
+                            PresenceUpdate::of_control(&control),
+                        )
+                    },
                 )),
             )
             .await;
         turn.unresolved = unresolved;
-        let result = self.finish(thread, &turn, Ok(finished)).await;
+        let presence = PresenceUpdate::of_control(&control);
+        let result = self.finish(thread, &turn, Ok(finished), presence).await;
         if let Err(error) = &result {
             self.abandon(thread, attempt, error).await;
         }
@@ -115,6 +124,7 @@ impl Workspace {
         thread: ThreadId,
         turn: &Turn,
         finished: Result<Finished, Error>,
+        presence: PresenceUpdate,
     ) -> Result<(), Error> {
         let attempt = turn.attempt();
         let run = attempt.run;
@@ -146,7 +156,7 @@ impl Workspace {
             // Shutdown cut the turn short. It stays running, exactly as after
             // a crash, so startup recovery is the one place that settles it
             // and queues its continuation. Its last output is kept.
-            return self.publish(binding, batches, None).await;
+            return self.publish(binding, batches, None, presence).await;
         }
         // A bot's files are committed before its run settles, so whoever
         // sees the run settle sees its commit.
@@ -167,7 +177,7 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 let committed = match staged {
-                    Some(staged) => staged.commit(tx, &ws.catalog).await?,
+                    Some(staged) => staged.commit(tx, &ws.catalog, presence).await?,
                     // Settled already, by recovery: only the turn's
                     // bookkeeping is left.
                     None => PublishResult::Fenced,
@@ -316,6 +326,7 @@ impl Workspace {
         saved: Option<String>,
         started: Started,
         turn: &Turn,
+        control: &viz_acp::SessionControl,
     ) -> Result<Finished, Error> {
         let Started { attempt, delivery } = started;
         let Delivery { message, replay } = delivery;
@@ -356,7 +367,14 @@ impl Workspace {
                     steer: turn.steer.clone(),
                     retry: replay,
                 },
-                |batch, live| self.publish(binding, vec![batch], live),
+                |batch, live| {
+                    self.publish(
+                        binding,
+                        vec![batch],
+                        live,
+                        PresenceUpdate::of_control(control),
+                    )
+                },
             )
             .await?;
         let restorable = session.is_restorable().then(|| id.clone());
@@ -374,6 +392,7 @@ impl Workspace {
         binding: RunBinding<'_>,
         batches: Vec<OutputBatch>,
         mut live: Option<viz_acp::LiveTurn>,
+        presence: PresenceUpdate,
     ) -> Result<(), Error> {
         let Some(staged) = self.stage(binding, batches, live.as_mut()).await? else {
             return Ok(());
@@ -382,7 +401,7 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 let thread = staged.thread;
-                if staged.commit(tx, &ws.catalog).await? == PublishResult::Committed {
+                if staged.commit(tx, &ws.catalog, presence).await? == PublishResult::Committed {
                     tx.set_live(thread, live)?;
                 }
                 Ok(())
@@ -520,7 +539,12 @@ struct Unpublished {
 impl Unpublished {
     /// Commits the staged output if its attempt still runs in its open
     /// segment with the batches seen committed, returning whether it did.
-    async fn commit(self, tx: &mut Tx<'_>, catalog: &Catalogs) -> Result<PublishResult, Error> {
+    async fn commit(
+        self,
+        tx: &mut Tx<'_>,
+        catalog: &Catalogs,
+        presence: PresenceUpdate,
+    ) -> Result<PublishResult, Error> {
         if self
             .attempt
             .advance_published(tx, self.seen, self.through)
@@ -533,7 +557,8 @@ impl Unpublished {
             self.attempt.record_delivered(tx, delivered).await?;
         }
         if let Some(snapshot) = self.snapshot {
-            persist_snapshot(tx, self.thread, snapshot, None, catalog).await?;
+            let report = ReportedSnapshot { snapshot, presence };
+            persist_snapshot(tx, self.thread, report, None, catalog).await?;
         }
         if let Some(message) = &self.accepted {
             self.attempt
@@ -730,7 +755,9 @@ mod tests {
                 output: final_output(),
                 delivered: Some(DeliveredPrompt::Own),
             };
-            self.ws.finish(thread, &turn, Ok(finished)).await
+            self.ws
+                .finish(thread, &turn, Ok(finished), PresenceUpdate::Disconnected)
+                .await
         }
 
         async fn finish_error(
@@ -740,7 +767,9 @@ mod tests {
             error: Error,
         ) -> Result<(), Error> {
             let turn = self.turn(run).await;
-            self.ws.finish(thread, &turn, Err(error)).await
+            self.ws
+                .finish(thread, &turn, Err(error), PresenceUpdate::Disconnected)
+                .await
         }
 
         async fn stop(&self, thread: ThreadId, run: RunId) -> Stopped {
@@ -989,7 +1018,7 @@ mod tests {
         };
         fixture
             .ws
-            .finish(thread, &turn, Ok(finished))
+            .finish(thread, &turn, Ok(finished), PresenceUpdate::Disconnected)
             .await
             .expect("settle begun failure");
 
