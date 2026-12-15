@@ -1,113 +1,597 @@
-//! RPC frames shared by control clients and environment peers.
-//!
-//! Each frame is one postcard value; the transport prefixes it with its length.
-//! A client sends [`RequestFrame`]s, the first of which is the
-//! [`crate::HELLO`] handshake, and the server answers each with a
-//! [`ResponseFrame`] carrying the same id, interleaved with the subscription
-//! [`Notification`]s it pushes. These envelopes and the leading `protocol`
-//! field of the handshake are the only layout every protocol version shares,
-//! so a version mismatch is always detected rather than misread.
+//! JSON wire envelope, typed RPC requests and responses, errors, and push
+//! events.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
-use crate::{GitFailure, HelloError, Notification, WireBytes, decode, encode};
+use crate::{
+    ids::{EntryId, RequestId, ThreadId, TimerId, TurnId},
+    types::{
+        AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, FileContent, FileEntry,
+        GitBranch, GitDiff, GitDiffScope, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
+        NoticeLevel, OptionValue, Project, Question, QuestionAnswer, SearchHit, SlashCommand,
+        ThreadDetail, ThreadStatus, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
+        WorktreeMode,
+    },
+};
 
-/// Numeric error code, preserving codes returned by a peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ErrorCode(pub i32);
+/// Single frame envelope exchanged over `[u32 big-endian len][UTF-8 JSON]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireMessage {
+    /// Client-to-server RPC request correlated by `id`.
+    Request {
+        /// Monotonic per-connection request identifier.
+        id: u64,
+        /// Request payload.
+        request: Request,
+    },
+    /// Server-to-client reply matching a prior request `id`.
+    Response {
+        /// Request identifier being answered.
+        id: u64,
+        /// Typed success response or RPC error.
+        result: Result<Response, RpcError>,
+    },
+    /// Server-to-client asynchronous push event.
+    Event {
+        /// Event payload.
+        event: Event,
+    },
+}
+
+/// Machine-readable RPC error category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Referenced resource does not exist.
+    NotFound,
+    /// Request parameters failed validation.
+    InvalidInput,
+    /// Operation conflicted with current state.
+    Conflict,
+    /// Peer, harness, or dependency is currently unavailable.
+    Unavailable,
+    /// Unexpected internal server failure.
+    Internal,
+    /// Operation timed out before completing.
+    Timeout,
+}
 
 impl ErrorCode {
-    pub const INTERNAL: Self = Self(-32603);
-    pub const INVALID_PARAMS: Self = Self(-32602);
-    pub const INVALID_REQUEST: Self = Self(-32600);
-    pub const METHOD_NOT_FOUND: Self = Self(-32601);
-    pub const NOT_FOUND: Self = Self(-32001);
-    pub const PARSE_ERROR: Self = Self(-32700);
-    pub const UNAUTHORIZED: Self = Self(-32003);
-    pub const UNAVAILABLE: Self = Self(-32002);
+    /// Short snake-case label for display and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::InvalidInput => "invalid_input",
+            Self::Conflict => "conflict",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+            Self::Timeout => "timeout",
+        }
+    }
 }
 
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        f.write_str(self.as_str())
     }
 }
 
-/// An error returned by a method.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Structured error returned by the server inside [`WireMessage::Response`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{code}: {message}")]
 pub struct RpcError {
+    /// Machine-readable error category.
     pub code: ErrorCode,
+    /// Human-readable error message.
     pub message: String,
-    /// Machine-readable detail, for the errors a caller acts on.
-    pub data: Option<RpcErrorData>,
 }
 
-/// Machine-readable detail on an [`RpcError`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RpcErrorData {
-    /// Why the server refused the handshake.
-    Hello(HelloError),
-    /// Why a Git operation failed.
-    Git(GitFailure),
-}
-
-/// One call from a client: `params` is the postcard encoding of the method's
-/// params type.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RequestFrame {
-    /// Correlates the response; unique among the connection's open calls.
-    pub id: u64,
-    /// The [`crate::Method::NAME`] called.
-    pub method: String,
-    pub params: WireBytes,
-}
-
-impl RequestFrame {
-    /// Encodes a call to `method` with `params`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `params` cannot be encoded.
-    pub fn new<P: Serialize + ?Sized>(
-        id: u64,
-        method: &str,
-        params: &P,
-    ) -> Result<Self, postcard::Error> {
-        Ok(Self {
-            id,
-            method: method.to_owned(),
-            params: WireBytes(encode(params)?),
-        })
+impl RpcError {
+    /// Constructs a new RPC error with the given code and message.
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
-    /// Decodes the params as `P`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the params are not one `P`.
-    pub fn params<P: DeserializeOwned>(&self) -> Result<P, postcard::Error> {
-        decode(&self.params.0)
+    /// Constructs a [`ErrorCode::NotFound`] error.
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    /// Constructs an [`ErrorCode::InvalidInput`] error.
+    #[must_use]
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidInput, message)
+    }
+
+    /// Constructs a [`ErrorCode::Conflict`] error.
+    #[must_use]
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    /// Constructs an [`ErrorCode::Unavailable`] error.
+    #[must_use]
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unavailable, message)
+    }
+
+    /// Constructs an [`ErrorCode::Internal`] error.
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+
+    /// Constructs a [`ErrorCode::Timeout`] error.
+    #[must_use]
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Timeout, message)
     }
 }
 
-/// One frame from the server. The notification type is a parameter only so
-/// the server can write changes it encoded once per commit
-/// ([`crate::Encoded`]); everyone else reads the default.
+/// Typed client-to-server RPC request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServerFrame<N = Notification> {
-    Response(ResponseFrame),
-    Notification(N),
+#[serde(tag = "method")]
+pub enum Request {
+    /// Negotiate protocol version and read environment metadata.
+    #[serde(rename = "hello")]
+    Hello {
+        /// Protocol version spoken by the client.
+        protocol_version: u32,
+    },
+    /// Fetch the full workspace snapshot (projects, threads, harnesses, bots).
+    #[serde(rename = "workspace.snapshot")]
+    WorkspaceSnapshot,
+    /// Register a project directory.
+    #[serde(rename = "project.add")]
+    ProjectAdd {
+        /// Absolute directory path.
+        path: String,
+        /// Optional custom display name.
+        name: Option<String>,
+    },
+    /// Unregister a project directory.
+    #[serde(rename = "project.remove")]
+    ProjectRemove {
+        /// Absolute directory path.
+        path: String,
+    },
+    /// Create a new thread and optionally submit an initial prompt.
+    #[serde(rename = "thread.launch")]
+    ThreadLaunch {
+        /// Working directory for the thread.
+        cwd: String,
+        /// Associated project path, if any.
+        project: Option<String>,
+        /// Optional initial title.
+        title: Option<String>,
+        /// Optional branch name to create an isolated managed worktree.
+        worktree_branch: Option<String>,
+        /// Optional harness identifier.
+        harness: Option<String>,
+        /// Optional model identifier.
+        model: Option<String>,
+        /// Initial desired harness options.
+        options: BTreeMap<String, OptionValue>,
+        /// Optional initial prompt to send immediately.
+        prompt: Option<String>,
+        /// Attachments for the initial prompt.
+        attachments: Vec<AttachmentInput>,
+    },
+    /// Read full live details for a thread.
+    #[serde(rename = "thread.get")]
+    ThreadGet {
+        /// Target thread identifier.
+        id: ThreadId,
+    },
+    /// Read paginated transcript entries for a thread.
+    #[serde(rename = "thread.entries")]
+    ThreadEntries {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// Return entries strictly after this sequence number.
+        after_seq: Option<i64>,
+        /// Maximum number of entries to return.
+        limit: Option<u32>,
+    },
+    /// Queue a prompt for a thread, starting a turn when it is idle.
+    #[serde(rename = "thread.send")]
+    ThreadSend {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// Prompt text.
+        text: String,
+        /// Inline base64 attachments.
+        attachments: Vec<AttachmentInput>,
+    },
+    /// Stop the currently running turn in a thread.
+    #[serde(rename = "thread.stop")]
+    ThreadStop {
+        /// Target thread identifier.
+        id: ThreadId,
+    },
+    /// Steer the busy turn of a thread with additional input.
+    #[serde(rename = "thread.steer")]
+    ThreadSteer {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// Steering input text.
+        text: String,
+        /// Inline base64 attachments.
+        attachments: Vec<AttachmentInput>,
+    },
+    /// Update thread metadata or desired harness options.
+    #[serde(rename = "thread.update")]
+    ThreadUpdate {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// Updated display title.
+        title: Option<String>,
+        /// Updated archive flag.
+        archived: Option<bool>,
+        /// Updated unread flag.
+        unread: Option<bool>,
+        /// Updated harness identifier.
+        harness: Option<String>,
+        /// Updated model identifier.
+        model: Option<String>,
+        /// Option overrides to merge into the thread's desired options.
+        options: BTreeMap<String, OptionValue>,
+    },
+    /// Move a thread to a new working directory or project.
+    #[serde(rename = "thread.move")]
+    ThreadMove {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// New working directory path.
+        cwd: String,
+        /// Updated project association, if any.
+        project: Option<String>,
+    },
+    /// Fork a thread's transcript up to an optional entry sequence.
+    #[serde(rename = "thread.fork")]
+    ThreadFork {
+        /// Source thread identifier.
+        id: ThreadId,
+        /// Copy entries up to and including this sequence number (all if
+        /// `None`).
+        up_to_seq: Option<i64>,
+        /// Optional title for the forked thread.
+        title: Option<String>,
+    },
+    /// Permanently delete a thread and its attachments.
+    #[serde(rename = "thread.delete")]
+    ThreadDelete {
+        /// Target thread identifier.
+        id: ThreadId,
+    },
+    /// Block until a thread settles or asks a question.
+    #[serde(rename = "thread.wait")]
+    ThreadWait {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// Optional wait timeout in milliseconds.
+        timeout_ms: Option<u64>,
+    },
+    /// Remove a queued turn before it starts executing.
+    #[serde(rename = "thread.cancel_queued")]
+    ThreadCancelQueued {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// Queued turn identifier.
+        turn_id: TurnId,
+    },
+    /// Subscribe this connection to live entries and stream deltas for a
+    /// thread.
+    #[serde(rename = "thread.subscribe")]
+    ThreadSubscribe {
+        /// Target thread identifier.
+        id: ThreadId,
+    },
+    /// Unsubscribe this connection from live events for a thread.
+    #[serde(rename = "thread.unsubscribe")]
+    ThreadUnsubscribe {
+        /// Target thread identifier.
+        id: ThreadId,
+    },
+    /// Answer a pending interactive ACP question on a thread.
+    #[serde(rename = "question.answer")]
+    QuestionAnswer {
+        /// Thread owning the pending question.
+        thread_id: ThreadId,
+        /// Pending question identifier.
+        request_id: RequestId,
+        /// User or agent answer payload.
+        answer: QuestionAnswer,
+    },
+    /// Spawn a child subagent thread locally or on a peer environment.
+    #[serde(rename = "agent.spawn")]
+    AgentSpawn {
+        /// Parent thread identifier.
+        parent_id: ThreadId,
+        /// Task prompt for the subagent.
+        prompt: String,
+        /// Optional subagent title.
+        title: Option<String>,
+        /// Optional target environment (`None` runs locally).
+        env: Option<String>,
+        /// Whether to inherit the working tree or create an isolated worktree.
+        worktree: WorktreeMode,
+        /// Optional harness identifier.
+        harness: Option<String>,
+        /// Optional model identifier.
+        model: Option<String>,
+        /// Optional idempotency key unique per parent thread.
+        dedup_key: Option<String>,
+    },
+    /// List subagents spawned by a parent thread.
+    #[serde(rename = "agent.list")]
+    AgentList {
+        /// Parent thread identifier.
+        parent_id: ThreadId,
+    },
+    /// Show detailed status for one subagent.
+    #[serde(rename = "agent.show")]
+    AgentShow {
+        /// Subagent thread identifier.
+        child_id: ThreadId,
+    },
+    /// Send a follow-up prompt to an existing subagent.
+    #[serde(rename = "agent.send")]
+    AgentSend {
+        /// Subagent thread identifier.
+        child_id: ThreadId,
+        /// Follow-up prompt text.
+        text: String,
+        /// Inline base64 attachments.
+        attachments: Vec<AttachmentInput>,
+    },
+    /// Wait until a subagent finishes or blocks on a question.
+    #[serde(rename = "agent.wait")]
+    AgentWait {
+        /// Subagent thread identifier.
+        child_id: ThreadId,
+        /// Optional wait timeout in milliseconds.
+        timeout_ms: Option<u64>,
+    },
+    /// Answer a pending question raised by a subagent on behalf of its parent.
+    #[serde(rename = "agent.answer")]
+    AgentAnswer {
+        /// Parent thread identifier.
+        parent_id: ThreadId,
+        /// Subagent thread identifier.
+        child_id: ThreadId,
+        /// Pending question identifier.
+        request_id: RequestId,
+        /// Answer payload.
+        answer: QuestionAnswer,
+    },
+    /// Cancel a running subagent turn.
+    #[serde(rename = "agent.cancel")]
+    AgentCancel {
+        /// Subagent thread identifier.
+        child_id: ThreadId,
+    },
+    /// Read Git working-tree status for a thread or path.
+    #[serde(rename = "git.status")]
+    GitStatus {
+        /// Target checkout.
+        target: GitTarget,
+    },
+    /// Read a unified Git diff for a thread or path.
+    #[serde(rename = "git.diff")]
+    GitDiff {
+        /// Target checkout.
+        target: GitTarget,
+        /// Diff scope (`All`, `Staged`, or `Unstaged`).
+        scope: GitDiffScope,
+        /// Optional repository-relative path filter.
+        path: Option<String>,
+    },
+    /// List local branches for a Git repository.
+    #[serde(rename = "git.branches")]
+    GitBranches {
+        /// Target checkout.
+        target: GitTarget,
+    },
+    /// List worktrees for a Git repository.
+    #[serde(rename = "git.worktrees")]
+    GitWorktrees {
+        /// Target checkout.
+        target: GitTarget,
+    },
+    /// Read a UTF-8 file relative to a root directory.
+    #[serde(rename = "file.read")]
+    FileRead {
+        /// Base directory path.
+        root: String,
+        /// Relative file path inside `root`.
+        path: String,
+        /// Optional maximum byte cap before truncation.
+        max_bytes: Option<u64>,
+    },
+    /// List entries in a directory relative to a root directory.
+    #[serde(rename = "file.browse")]
+    FileBrowse {
+        /// Base directory path.
+        root: String,
+        /// Optional subdirectory relative to `root`.
+        path: Option<String>,
+    },
+    /// Download a stored thread attachment by digest.
+    #[serde(rename = "attachment.get")]
+    AttachmentGet {
+        /// Owning thread identifier.
+        thread_id: ThreadId,
+        /// Content digest of the attachment.
+        digest: String,
+    },
+    /// Full-text search across transcript entries.
+    #[serde(rename = "search")]
+    Search {
+        /// FTS5 query string.
+        query: String,
+        /// Optional thread filter.
+        thread_id: Option<ThreadId>,
+        /// Maximum number of hits to return.
+        limit: Option<u32>,
+    },
+    /// Schedule a one-shot reminder or recurring timer for a bot.
+    #[serde(rename = "bot.remind")]
+    BotRemind {
+        /// Bot handle.
+        bot: String,
+        /// Trigger time as a Unix timestamp in milliseconds.
+        due_at: i64,
+        /// Optional 5-field cron expression for recurring timers.
+        recurrence: Option<String>,
+        /// Prompt delivered when the timer fires.
+        prompt: String,
+        /// Optional Discord channel identifier for routing replies.
+        reply_to: Option<String>,
+    },
+    /// List scheduled reminders and timers.
+    #[serde(rename = "bot.reminders")]
+    BotReminders {
+        /// Optional bot handle filter (`None` lists all bots).
+        bot: Option<String>,
+    },
+    /// Cancel a scheduled reminder or timer.
+    #[serde(rename = "bot.cancel_reminder")]
+    BotCancelReminder {
+        /// Timer identifier to remove.
+        id: TimerId,
+    },
 }
 
-/// The reply to the [`RequestFrame`] with the same id: the postcard encoding
-/// of the method's wire response, or why it failed.
+/// Typed server-to-client RPC response matching [`Request`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Response {
+    /// Void acknowledgement for mutations with no return payload.
+    Ok,
+    /// Reply to [`Request::Hello`].
+    Hello(Hello),
+    /// Reply to [`Request::WorkspaceSnapshot`].
+    WorkspaceSnapshot(WorkspaceSnapshot),
+    /// Reply to [`Request::ProjectAdd`].
+    Project(Project),
+    /// Reply to thread creation, fetch, update, move, or fork.
+    Thread(Box<ThreadDetail>),
+    /// Reply to [`Request::ThreadEntries`].
+    Entries {
+        /// Ordered transcript entries.
+        entries: Vec<Entry>,
+        /// Whether additional entries exist beyond `limit`.
+        has_more: bool,
+    },
+    /// Reply to [`Request::ThreadSend`] or [`Request::AgentSend`].
+    Turn(TurnSummary),
+    /// Reply to [`Request::ThreadWait`] or [`Request::AgentWait`].
+    Wait {
+        /// Outcome of the wait operation.
+        outcome: WaitOutcome,
+    },
+    /// Reply to [`Request::AgentSpawn`] or [`Request::AgentShow`].
+    Child(ChildSummary),
+    /// Reply to [`Request::AgentList`].
+    Children {
+        /// Subagents owned by the requested parent thread.
+        children: Vec<ChildSummary>,
+    },
+    /// Reply to [`Request::GitStatus`].
+    GitStatus(GitStatus),
+    /// Reply to [`Request::GitDiff`].
+    GitDiff(GitDiff),
+    /// Reply to [`Request::GitBranches`].
+    GitBranches {
+        /// Local branches.
+        branches: Vec<GitBranch>,
+    },
+    /// Reply to [`Request::GitWorktrees`].
+    GitWorktrees {
+        /// Repository worktrees.
+        worktrees: Vec<GitWorktree>,
+    },
+    /// Reply to [`Request::FileRead`].
+    FileContent(FileContent),
+    /// Reply to [`Request::FileBrowse`].
+    Files {
+        /// Matching or listed filesystem entries.
+        entries: Vec<FileEntry>,
+    },
+    /// Reply to [`Request::AttachmentGet`].
+    Attachment(AttachmentData),
+    /// Reply to [`Request::Search`].
+    SearchHits {
+        /// Matching transcript snippets.
+        hits: Vec<SearchHit>,
+    },
+    /// Reply to [`Request::BotRemind`].
+    Timer(Timer),
+    /// Reply to [`Request::BotReminders`].
+    Timers {
+        /// Scheduled timers.
+        timers: Vec<Timer>,
+    },
+}
+
+/// Asynchronous push event sent by the server over an active connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResponseFrame {
-    pub id: u64,
-    pub result: Result<WireBytes, RpcError>,
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// Workspace thread or project summaries changed; clients refresh snapshot
+    /// as needed.
+    ThreadsChanged,
+    /// A thread was permanently deleted.
+    ThreadDeleted {
+        /// Deleted thread identifier.
+        id: ThreadId,
+    },
+    /// A durable transcript entry was inserted or updated in place.
+    EntryUpserted {
+        /// Owning thread identifier.
+        thread_id: ThreadId,
+        /// Inserted or updated entry.
+        entry: Entry,
+    },
+    /// Ephemeral coalesced streaming output chunk (not persisted to SQLite).
+    StreamDelta {
+        /// Owning thread identifier.
+        thread_id: ThreadId,
+        /// Entry currently being streamed.
+        entry_id: EntryId,
+        /// Output stream channel.
+        kind: DeltaKind,
+        /// Appended text chunk.
+        chunk: String,
+    },
+    /// Live in-memory state update for a subscribed thread.
+    ThreadLive {
+        /// Target thread identifier.
+        thread_id: ThreadId,
+        /// Current live thread status.
+        status: ThreadStatus,
+        /// Active interactive question, if any.
+        pending_question: Option<Question>,
+        /// Updated harness options when reported by the session.
+        available_options: Option<Vec<HarnessOption>>,
+        /// Updated slash commands when reported by the session.
+        commands: Option<Vec<SlashCommand>>,
+    },
+    /// Out-of-band server notice surfaced to the user.
+    Notice {
+        /// Severity level.
+        level: NoticeLevel,
+        /// Human-readable message.
+        message: String,
+    },
 }

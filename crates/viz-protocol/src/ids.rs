@@ -1,323 +1,107 @@
-//! Identifiers.
-//!
-//! Every managed entity carries a type-prefixed v7 UUID such as
-//! `thr_0195a8c0-6b1e-7c42-9a3d-5f0e8b7c1d2a`. The prefix names the kind so an
-//! id pasted anywhere resolves unambiguously, and v7 UUID's leading timestamp
-//! makes ids sort by creation both as values and as strings. One process-wide
-//! [`ContextV7`] counter keeps ids minted within the same millisecond strictly
-//! increasing.
+//! Prefixed `UUIDv7` identifiers for threads, turns, entries, questions, and
+//! timers.
 
-use std::{fmt, str::FromStr, sync::Mutex};
+use std::{fmt, str::FromStr};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use uuid::{ContextV7, Timestamp, Uuid};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use uuid::Uuid;
 
-/// The process-wide v7 UUID clock sequence shared by every id kind.
-static CONTEXT: Mutex<ContextV7> = Mutex::new(ContextV7::new());
-
-/// Mints a v7 UUID strictly greater than every one minted before it in this
-/// process.
-fn mint() -> Uuid {
-    Uuid::new_v7(Timestamp::now(&CONTEXT))
+/// Failure parsing a prefixed identifier.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdError {
+    /// The string did not start with the required prefix.
+    #[error("expected prefix {expected:?}, got {value:?}")]
+    InvalidPrefix {
+        /// Prefix required by the identifier type.
+        expected: &'static str,
+        /// Rejected input string.
+        value: String,
+    },
+    /// The suffix after the prefix was not a canonical lowercase hyphenated
+    /// UUID.
+    #[error("invalid UUID in identifier {value:?}")]
+    InvalidUuid {
+        /// Rejected input string.
+        value: String,
+    },
 }
 
-/// Length of a hyphenated UUID.
-const UUID_LEN: usize = 36;
-
-/// A string that is not a well-formed id of the expected kind.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdParseError {
-    kind: &'static str,
-    prefix: &'static str,
-}
-
-impl fmt::Display for IdParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid {} id: expected `{}` followed by a hyphenated lowercase UUID",
-            self.kind, self.prefix
-        )
+fn parse_prefixed(prefix: &'static str, value: &str) -> Result<String, IdError> {
+    let Some(raw) = value.strip_prefix(prefix) else {
+        return Err(IdError::InvalidPrefix {
+            expected: prefix,
+            value: value.to_owned(),
+        });
+    };
+    let uuid = Uuid::try_parse(raw).map_err(|_err| IdError::InvalidUuid {
+        value: value.to_owned(),
+    })?;
+    let mut canonical = [0_u8; uuid::fmt::Hyphenated::LENGTH];
+    let formatted = uuid.hyphenated().encode_lower(&mut canonical);
+    if raw != formatted {
+        return Err(IdError::InvalidUuid {
+            value: value.to_owned(),
+        });
     }
+    Ok(value.to_owned())
 }
 
-impl std::error::Error for IdParseError {}
-
-/// Parses `<prefix><hyphenated lowercase uuid>`.
-fn parse_prefixed(
-    text: &str,
-    prefix: &'static str,
-    kind: &'static str,
-) -> Result<Uuid, IdParseError> {
-    let error = IdParseError { kind, prefix };
-    let uuid = text.strip_prefix(prefix).ok_or_else(|| error.clone())?;
-    if uuid.len() != UUID_LEN
-        || uuid
-            .bytes()
-            .any(|byte| !matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'))
-    {
-        return Err(error);
-    }
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a parse failure after the format check is the same id error"
-    )]
-    Uuid::try_parse(uuid).map_err(|_| error)
+fn format_prefixed(prefix: &'static str, uuid: Uuid) -> String {
+    let mut canonical = [0_u8; uuid::fmt::Hyphenated::LENGTH];
+    let formatted = uuid.hyphenated().encode_lower(&mut canonical);
+    format!("{prefix}{formatted}")
 }
 
-macro_rules! ids {
-    ($($(#[$meta:meta])* $name:ident => $prefix:literal, $kind:literal;)*) => {$(
+macro_rules! define_id {
+    (
+        $(#[$meta:meta])*
+        $name:ident, $prefix:literal
+    ) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(Uuid);
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
 
         impl $name {
-            #[doc = concat!("Mints a new ", $kind, " id that sorts after every id minted before it.")]
+            /// Prefix for this identifier type.
+            pub const PREFIX: &'static str = $prefix;
+
+            /// Mints a new time-ordered `UUIDv7` identifier.
             #[must_use]
-            #[expect(clippy::new_without_default, reason = "minting is explicit")]
             pub fn new() -> Self {
-                Self(mint())
+                Self::from_uuid(Uuid::now_v7())
             }
 
-            /// Wraps an existing UUID.
+            /// Builds an identifier from an existing UUID.
             #[must_use]
-            pub const fn from_uuid(uuid: Uuid) -> Self {
-                Self(uuid)
+            pub fn from_uuid(uuid: Uuid) -> Self {
+                Self(format_prefixed(Self::PREFIX, uuid))
             }
 
-            /// Wraps a UUID given as its 128-bit value, for fixed fixtures.
-            #[must_use]
-            pub const fn from_u128(value: u128) -> Self {
-                Self(Uuid::from_u128(value))
+            /// Parses and validates a prefixed canonical UUID string.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`IdError`] if the prefix is missing or the UUID is not canonical.
+            pub fn parse(value: &str) -> Result<Self, IdError> {
+                parse_prefixed(Self::PREFIX, value).map(Self)
             }
 
-            /// The underlying UUID.
-            #[must_use]
-            pub const fn as_uuid(self) -> Uuid {
-                self.0
-            }
-
-            #[doc = concat!("The `", $prefix, "` prefix every ", $kind, " id starts with.")]
-            #[must_use]
-            pub const fn prefix() -> &'static str {
-                $prefix
-            }
-
-            /// The prefix and the UUID's first eight hex digits, for compact
-            /// display.
-            #[must_use]
-            pub fn short(self) -> String {
-                let bytes = self.0.as_bytes();
-                let head = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                let mut short = String::with_capacity($prefix.len() + 8);
-                short.push_str($prefix);
-                short.push_str(&format!("{head:08x}"));
-                short
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str($prefix)?;
-                self.0.hyphenated().fmt(f)
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = IdParseError;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                parse_prefixed(text, $prefix, $kind).map(Self)
-            }
-        }
-
-        impl schemars::JsonSchema for $name {
-            fn schema_name() -> std::borrow::Cow<'static, str> {
-                stringify!($name).into()
-            }
-
-            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                schemars::json_schema!({
-                    "type": "string",
-                    "pattern": concat!("^", $prefix),
-                    "description": concat!("A ", $kind, " id: `", $prefix, "` and a UUID."),
-                })
-            }
-        }
-
-        /// The prefixed string in JSON; the UUID's 16 bytes in postcard.
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                if serializer.is_human_readable() {
-                    serializer.collect_str(self)
-                } else {
-                    self.0.as_bytes().serialize(serializer)
-                }
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                if deserializer.is_human_readable() {
-                    let text = String::deserialize(deserializer)?;
-                    text.parse().map_err(D::Error::custom)
-                } else {
-                    <[u8; 16]>::deserialize(deserializer).map(|bytes| Self(Uuid::from_bytes(bytes)))
-                }
-            }
-        }
-    )*};
-}
-
-ids! {
-    /// An environment's id.
-    EnvironmentId => "env_", "environment";
-    /// A thread id.
-    ThreadId => "thr_", "thread";
-    /// A run id.
-    RunId => "run_", "run";
-    /// A thread segment's id: one native harness session the thread
-    /// continued in.
-    SegmentId => "seg_", "segment";
-    /// A transcript entry id.
-    EntryId => "ent_", "entry";
-    /// A harness request's id.
-    HarnessRequestId => "req_", "request";
-    /// A project id.
-    ProjectId => "prj_", "project";
-    /// An unsent draft's id.
-    DraftId => "drf_", "draft";
-    /// A bot's reminder's id.
-    ReminderId => "rem_", "reminder";
-    /// A bot's dream's id.
-    DreamId => "drm_", "dream";
-}
-
-impl DraftId {
-    /// The id of `thread`'s composer draft. A thread has at most one draft,
-    /// and every client and the server address it by the thread's UUID.
-    #[must_use]
-    pub const fn for_thread(thread: ThreadId) -> Self {
-        Self(thread.as_uuid())
-    }
-}
-
-/// An application-specific fingerprint of a machine containing 1–256
-/// non-control Unicode characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct HostId(String);
-
-/// Canonical lowercase hexadecimal SHA-256 digest.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct BlobDigest(String);
-
-/// Client-supplied idempotency key containing 1–256 non-control Unicode
-/// characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(try_from = "String")]
-pub struct IdempotencyKey(String);
-
-/// A bot's name in viz: 1–32 lowercase ASCII letters, digits, `-` and `_`,
-/// starting with a letter or digit. It names the bot's directory too.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(try_from = "String")]
-pub struct BotHandle(String);
-
-/// A string failed the invariants of its wire identifier type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum InvalidKey {
-    #[error("blob digest must contain 64 lowercase hexadecimal characters")]
-    BlobDigest,
-    #[error("request_id must contain 1 to 256 non-control characters")]
-    IdempotencyKey,
-    #[error("host id must contain 1 to 256 non-control characters")]
-    HostId,
-    #[error(
-        "a bot handle is 1 to 32 lowercase letters, digits, `-` and `_`, starting with a letter or digit"
-    )]
-    BotHandle,
-}
-
-fn valid_bounded_key(value: &str) -> bool {
-    !value.is_empty() && value.chars().nth(256).is_none() && !value.chars().any(char::is_control)
-}
-
-impl BlobDigest {
-    /// Computes the canonical digest of these bytes.
-    #[must_use]
-    pub fn of_bytes(bytes: &[u8]) -> Self {
-        use sha2::{Digest as _, Sha256};
-
-        Self(hex::encode(Sha256::digest(bytes)))
-    }
-
-    /// The first byte of the digest in hexadecimal, used as its shard.
-    #[must_use]
-    pub fn shard(&self) -> &str {
-        &self.0[..2]
-    }
-
-    fn is_valid(value: &str) -> bool {
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    }
-}
-
-impl IdempotencyKey {
-    /// A new unique key.
-    #[must_use]
-    pub fn generate() -> Self {
-        Uuid::now_v7().into()
-    }
-
-    fn is_valid(value: &str) -> bool {
-        valid_bounded_key(value)
-    }
-}
-
-impl HostId {
-    fn is_valid(value: &str) -> bool {
-        valid_bounded_key(value)
-    }
-}
-
-impl BotHandle {
-    fn is_valid(value: &str) -> bool {
-        let lowercase = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        value.len() <= 32
-            && value.as_bytes().first().is_some_and(lowercase)
-            && value
-                .as_bytes()
-                .iter()
-                .all(|byte| lowercase(byte) || matches!(byte, b'-' | b'_'))
-    }
-}
-
-impl From<Uuid> for IdempotencyKey {
-    fn from(value: Uuid) -> Self {
-        Self(value.to_string())
-    }
-}
-
-impl From<Uuid> for HostId {
-    fn from(value: Uuid) -> Self {
-        Self(value.to_string())
-    }
-}
-
-macro_rules! string_key {
-    ($name:ident) => {
-        impl $name {
-            /// Borrows the validated wire value.
+            /// Returns the canonical prefixed string representation.
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                self.as_str()
             }
         }
 
@@ -327,29 +111,78 @@ macro_rules! string_key {
             }
         }
 
-        impl TryFrom<String> for $name {
-            type Error = InvalidKey;
+        impl FromStr for $name {
+            type Err = IdError;
 
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                if Self::is_valid(&value) {
-                    Ok(Self(value))
-                } else {
-                    Err(InvalidKey::$name)
-                }
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::parse(value)
             }
         }
 
-        impl FromStr for $name {
-            type Err = InvalidKey;
+        impl TryFrom<&str> for $name {
+            type Error = IdError;
 
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Self::try_from(value.to_owned())
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::parse(value)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = IdError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::parse(&value)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let value = String::deserialize(deserializer)?;
+                Self::parse(&value).map_err(de::Error::custom)
             }
         }
     };
 }
 
-string_key!(BlobDigest);
-string_key!(IdempotencyKey);
-string_key!(HostId);
-string_key!(BotHandle);
+define_id!(
+    /// Unique identifier for a conversation thread (`thr_<uuidv7>`).
+    ThreadId,
+    "thr_"
+);
+
+define_id!(
+    /// Unique identifier for a single LLM turn (`trn_<uuidv7>`).
+    TurnId,
+    "trn_"
+);
+
+define_id!(
+    /// Unique identifier for a transcript entry (`ent_<uuidv7>`).
+    EntryId,
+    "ent_"
+);
+
+define_id!(
+    /// Unique identifier for a pending ACP question (`req_<uuidv7>`).
+    RequestId,
+    "req_"
+);
+
+define_id!(
+    /// Unique identifier for a reminder or recurring bot timer
+    /// (`tmr_<uuidv7>`).
+    TimerId,
+    "tmr_"
+);
