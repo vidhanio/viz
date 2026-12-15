@@ -1,7 +1,7 @@
 //! Launch catalogs, live configuration and checkout menus.
 use viz_protocol::{
     BranchList, ConfigureThread, Harness, HarnessOptions, ListBranches, ListWorktrees, MoveThread,
-    OptionChange, ThreadId, Worktree, WorktreeTarget,
+    OptionChange, OptionControl, OptionRole, ThreadId, Worktree, WorktreeTarget,
 };
 
 use crate::{Client, Error, SessionId, Ticket, placement::LaunchSettings};
@@ -162,6 +162,42 @@ impl From<Vec<Harness>> for Catalog {
     }
 }
 
+/// Adds the thinking profile a probe learned for `model` when the current
+/// harness does not have one yet, keeping the rest of the catalog current.
+fn merge_model_profile(current: &mut Harness, probed: &Harness, model: &str) {
+    let Some(OptionControl::Select {
+        choices: probed_choices,
+        ..
+    }) = probed
+        .options
+        .iter()
+        .find(|option| option.role() == OptionRole::Model)
+        .map(|option| &option.control)
+    else {
+        return;
+    };
+    let Some(thinking) = probed_choices
+        .iter()
+        .find(|choice| choice.value == model)
+        .and_then(|choice| choice.thinking.as_ref())
+    else {
+        return;
+    };
+    let Some(OptionControl::Select { choices, .. }) = current
+        .options
+        .iter_mut()
+        .find(|option| option.role() == OptionRole::Model)
+        .map(|option| &mut option.control)
+    else {
+        return;
+    };
+    if let Some(choice) = choices.iter_mut().find(|choice| choice.value == model)
+        && choice.thinking.is_none()
+    {
+        choice.thinking = Some(thinking.clone());
+    }
+}
+
 impl Catalog {
     /// Harnesses advertised by this session.
     #[must_use]
@@ -246,11 +282,14 @@ impl Catalog {
         match result {
             Err(error) => Some(CatalogEffect::Failed(request, error)),
             Ok(Data::Levels(entry)) => {
-                let current = self
-                    .harnesses
-                    .iter_mut()
-                    .find(|harness| harness.id == entry.id)?;
-                *current = entry;
+                if let Request::Levels(params) = &request
+                    && let Some(current) = self
+                        .harnesses
+                        .iter_mut()
+                        .find(|harness| harness.id == entry.id)
+                {
+                    merge_model_profile(current, &entry, &params.model);
+                }
                 None
             }
             Ok(Data::Choices(branches, trees)) => {
@@ -284,7 +323,6 @@ mod tests {
             let mut jobs = Vec::<Job>::new();
             // Index issued jobs independently of Core tickets. Keep completed
             // jobs so any later step can deliver another copy.
-            let mut probe = None;
             let mut choices = None;
             let mut expected = String::new();
             for (step, (action, key)) in std::iter::once((0, 0)).chain(steps).enumerate() {
@@ -296,7 +334,6 @@ mod tests {
                             harnesses.push(harness(expected.clone()));
                         }
                         drop(core.update(Msg::Session(Box::new(event))));
-                        probe = None;
                         choices = None;
                         continue;
                     }
@@ -317,16 +354,12 @@ mod tests {
                         let job = jobs[index].clone();
                         let name = format!("reply-{index}");
                         let data = match job.request {
-                            Request::Levels(_) => Data::Levels(harness(name.clone())),
+                            Request::Levels(_) => Data::Levels(harness(name)),
                             Request::Choices(..) => Data::Choices(None, vec![]),
                             Request::Move(..) | Request::Configure(..) => Data::Done,
                         };
                         let reply = Box::new(crate::job::Reply(job, Ok(data)));
                         let effects = core.update(Msg::CatalogReply(reply, Some("/1".into())));
-                        if probe == Some(index) {
-                            expected = name;
-                            probe = None;
-                        }
                         let applied = matches!(effects.as_slice(), [Effect::Catalog(CatalogEffect::Choices(..))]);
                         prop_assert_eq!(applied, choices == Some(index));
                         if applied { choices = None; }
@@ -341,8 +374,6 @@ mod tests {
                 };
                 if matches!(request, Request::Choices(..)) {
                     choices = Some(jobs.len());
-                } else {
-                    probe = Some(jobs.len());
                 }
                 let effects = core.update(Msg::Catalog(request));
                 let [Effect::Catalog(CatalogEffect::Run(job))] = effects.as_slice() else {

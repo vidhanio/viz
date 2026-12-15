@@ -11,7 +11,9 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use viz_git::{Repository, Signature};
-use viz_protocol::{Bot, BotCommit, BotDefinition, BotHandle, BotSettings, RunId, ThreadId};
+use viz_protocol::{
+    Bot, BotCommit, BotDefinition, BotDescriptor, BotHandle, BotSettings, RunId, ThreadId,
+};
 
 use self::{
     dreams::{DreamFile, Dreaming},
@@ -40,6 +42,7 @@ pub(crate) struct Bots {
     dir: PathBuf,
     root: viz_config::ConfigRoot,
     declarations: Arc<Declarations>,
+    descriptors: Vec<BotDescriptor>,
     owner: mpsc::UnboundedSender<Change>,
 }
 
@@ -171,15 +174,32 @@ impl Bots {
         for (handle, settings) in &config.bots.settings {
             task.initialize(handle, &settings.name, &closing).await?;
         }
-        Ok((
-            Self {
-                dir,
-                root: config.root.clone(),
-                declarations: Arc::clone(&config.bots),
-                owner,
-            },
-            task.run(changes, closing),
-        ))
+        let mut bots = Self {
+            dir,
+            root: config.root.clone(),
+            declarations: Arc::clone(&config.bots),
+            descriptors: Vec::new(),
+            owner,
+        };
+        let descriptors = bots
+            .handles()
+            .await?
+            .into_iter()
+            .map(|handle| match config.bots.settings.get(&handle) {
+                Some(settings) => BotDescriptor {
+                    handle,
+                    name: settings.name.clone(),
+                    declared: true,
+                },
+                None => BotDescriptor {
+                    name: handle.to_string(),
+                    handle,
+                    declared: false,
+                },
+            })
+            .collect();
+        bots.descriptors = descriptors;
+        Ok((bots, task.run(changes, closing)))
     }
 
     fn declared(&self, handle: &BotHandle) -> Result<&Settings, Error> {
@@ -189,13 +209,9 @@ impl Bots {
             .ok_or_else(|| Error::NoBot(handle.clone()))
     }
 
-    /// Retain repositories for removed declarations without activating them.
-    pub(crate) async fn list(&self) -> Result<Vec<Bot>, Error> {
-        let mut bots = Vec::new();
-        for handle in self.handles().await? {
-            bots.push(self.show(handle).await?);
-        }
-        Ok(bots)
+    /// Static descriptors of every retained bot repository, by handle.
+    pub(crate) fn descriptors(&self) -> &[BotDescriptor] {
+        &self.descriptors
     }
 
     pub(crate) async fn show(&self, handle: BotHandle) -> Result<Bot, Error> {
@@ -512,15 +528,9 @@ fn commit(commit: viz_git::Commit) -> BotCommit {
 }
 
 impl Workspace {
-    /// Every bot, by handle, with how its connection is doing.
-    pub(crate) async fn list_bots(&self) -> Result<Vec<Bot>, Error> {
-        let mut bots = self.bots.list().await?;
-        let mut connections = self.platforms.connections().await;
-        for bot in &mut bots {
-            bot.discord = connections.remove(&bot.handle);
-            bot.unsent = self.unsent(&bot.handle).await?;
-        }
-        Ok(bots)
+    /// Static descriptors of configured bots and retained repositories.
+    pub(crate) fn bot_descriptors(&self) -> Vec<BotDescriptor> {
+        self.bots.descriptors().to_vec()
     }
 
     /// The bot `handle`, with how its connection is doing.

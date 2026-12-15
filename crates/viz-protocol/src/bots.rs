@@ -19,6 +19,17 @@ pub struct Bot {
     pub unsent: Vec<UnsentPart>,
 }
 
+/// A bot's static identity, as the handshake describes it without live state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotDescriptor {
+    pub handle: BotHandle,
+    /// Its declared display name, or its handle when only a retained repository
+    /// remains.
+    pub name: String,
+    /// Whether a `[bots.<handle>]` declaration configures it.
+    pub declared: bool,
+}
+
 /// A part of a bot's answer to a Discord message that is not known to have
 /// been sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

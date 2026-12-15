@@ -35,18 +35,18 @@ use viz_client::{
     core::{Core, Effect, Msg},
     draft::{DraftData, DraftEffect, DraftMsg, Edit, Store, SubmissionEffect, SubmissionMsg},
     protocol::{
-        AnswerRequest, Body, BotDefinition, Caller, ConfigOption, ConfigureThread, CreateProject,
-        DeleteThread, Entry, EntryAnchor, EntryData, EntryId, EnvironmentId, EnvironmentList,
-        FormValue, HELLO, Harness, HarnessOptions, HarnessRequestId, Hello, HelloError,
-        HelloRequest, HostId, IdempotencyKey, LaunchIdentity, LaunchThread, Launched, ListEntries,
-        ListEnvironments, ListRequests, ListThreads, LiveTurn, Method as _, OptionChange,
-        OptionRole, OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause,
-        PromptRef, ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView,
-        RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus,
-        SendInput, SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId,
-        ThreadList, ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd,
-        WaitThread, WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode,
-        encode, limits,
+        AnswerRequest, Body, Caller, ConfigOption, ConfigureThread, CreateProject, DeleteThread,
+        Entry, EntryAnchor, EntryData, EntryId, EnvironmentId, EnvironmentList, FormValue, HELLO,
+        Harness, HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId,
+        IdempotencyKey, LaunchIdentity, LaunchThread, Launched, ListEntries, ListEnvironments,
+        ListRequests, ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
+        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef, ReadThreadState,
+        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
+        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
+        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread,
+        WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode,
+        limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -846,6 +846,65 @@ impl PageHold {
                     .params::<WatchWorkspace>()
                     .is_ok_and(|params| params.next)
         })
+    }
+}
+
+/// A Unix socket in front of the daemon which holds the first workspace watch
+/// request until released, so a catalog probe can finish before the
+/// subscription reaches the server.
+struct WatchHold {
+    endpoint: Endpoint,
+    held: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl WatchHold {
+    fn start(listen: PathBuf, upstream: PathBuf) -> Result<Self> {
+        let listener = tokio::net::UnixListener::bind(&listen)?;
+        let (notify_held, held) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut first_connection = Some((notify_held, wait_for_release));
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(Self::forward(
+                    client,
+                    upstream.clone(),
+                    first_connection.take(),
+                ));
+            }
+        });
+        Ok(Self {
+            endpoint: Endpoint::Unix(viz_config::SocketPath::new(listen)?),
+            held,
+            release,
+        })
+    }
+
+    async fn forward(
+        client: tokio::net::UnixStream,
+        upstream: PathBuf,
+        mut hold: Option<Hold>,
+    ) -> Result<()> {
+        let server = tokio::net::UnixStream::connect(&upstream).await?;
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut server_read, mut server_write) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut server_read, &mut client_write).await });
+        while let Some(frame) = read_raw_frame(&mut client_read).await? {
+            if let Some((held, release)) = hold.take_if(|_| Self::watches_workspace(&frame)) {
+                ensure!(
+                    held.send(()).is_ok(),
+                    "the test stopped waiting for the workspace watch"
+                );
+                release.await?;
+            }
+            write_raw_frame(&mut server_write, &frame).await?;
+        }
+        server_write.shutdown().await?;
+        Ok(())
+    }
+
+    fn watches_workspace(frame: &[u8]) -> bool {
+        decode::<RequestFrame>(frame).is_ok_and(|request| request.method == WatchWorkspace::NAME)
     }
 }
 
@@ -2029,7 +2088,16 @@ async fn a_bots_history_is_its_undo() -> Result<()> {
         stop(&mut server).await?;
         fs::write(&daemon.config, original)?;
         server = daemon.spawn()?;
-        connect(&mut server, &daemon.endpoint()).await?;
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        ensure!(
+            client
+                .hello()
+                .bots
+                .iter()
+                .any(|bot| bot.handle.as_str() == "reviewer" && !bot.declared),
+            "hello did not describe the retained undeclared bot: {:?}",
+            client.hello().bots
+        );
         let (_, listed) = daemon.cli_json(&["bot", "list", "--json"]).await?;
         ensure!(listed[0]["definition"] == "undeclared", "{listed}");
         ensure!(
@@ -4459,8 +4527,8 @@ async fn hello_carries_catalogs_and_harness_probe_pushes_its_update() -> Result<
             .find(|bot| bot.handle.as_str() == "reviewer")
             .context("hello did not list the configured bot")?;
         ensure!(
-            matches!(&bot.definition, BotDefinition::Valid(settings) if settings.name == "Reviewer"),
-            "unexpected bot in hello: {bot:?}"
+            bot.name == "Reviewer" && bot.declared,
+            "unexpected bot descriptor in hello: {bot:?}"
         );
 
         // Subscribe to the workspace so the server pushes catalog changes.
@@ -4479,16 +4547,106 @@ async fn hello_carries_catalogs_and_harness_probe_pushes_its_update() -> Result<
                 .iter()
                 .find(|harness| harness.id == "echo")
                 .context("the pushed harness list dropped the echo harness")?;
-            ensure!(
-                !echo.options.is_empty(),
-                "the pushed harness list still has no options: {echo:?}"
-            );
-            return Ok(());
+            if !echo.options.is_empty() {
+                return Ok(());
+            }
         }
     })
     .await;
     stop(&mut server).await?;
     result.context("hello catalog push test timed out")?
+}
+
+/// A catalog probe that finished between the handshake and the workspace
+/// watch subscription still reaches the session once its watch is live.
+#[tokio::test]
+async fn harness_probe_completed_before_watch_subscription_is_not_missed() -> Result<()> {
+    let (daemon, release) = Daemon::gated()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let WatchHold {
+            endpoint,
+            held,
+            release: release_watch,
+        } = WatchHold::start(
+            daemon.root.path().join("gated-watch.sock"),
+            daemon.socket.as_path().to_owned(),
+        )?;
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let _session = SessionHandle::start(Ok(endpoint), None, move |event| {
+            if events.send(event).is_err() {
+                eprintln!("a session event arrived after the test stopped reading");
+            }
+        });
+        held.await
+            .context("the session never asked for the workspace baseline")?;
+
+        fs::write(&release, "")?;
+        loop {
+            let fresh = TestClient::connect(&daemon.endpoint(), None).await?;
+            if fresh
+                .hello()
+                .harnesses
+                .iter()
+                .any(|harness| harness.id == "echo" && !harness.options.is_empty())
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        ensure!(
+            release_watch.send(()).is_ok(),
+            "the workspace watch hold stopped"
+        );
+        wait_for_probed_echo(&mut received).await
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("harness watch race test timed out")?
+}
+
+fn has_probed_echo<'a>(harnesses: impl IntoIterator<Item = &'a Harness>) -> bool {
+    harnesses
+        .into_iter()
+        .any(|harness| harness.id == "echo" && !harness.options.is_empty())
+}
+
+async fn wait_for_probed_echo(
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+) -> Result<()> {
+    loop {
+        let event = time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .context("timed out waiting for the session to learn the harness catalog")?
+            .context("the session ended before learning the harness catalog")?;
+        let harnesses = match event {
+            SessionEvent::Connected {
+                hello, harnesses, ..
+            } => {
+                if has_probed_echo(harnesses.iter().chain(&hello.harnesses)) {
+                    return Ok(());
+                }
+                continue;
+            }
+            SessionEvent::Change {
+                change: Change::Harnesses(harnesses),
+                ..
+            } => harnesses,
+            SessionEvent::Disconnected { error, .. } => bail!("the session disconnected: {error}"),
+            SessionEvent::Fatal(detail) => bail!("the session failed: {detail}"),
+            SessionEvent::Endpoint(_)
+            | SessionEvent::Change { .. }
+            | SessionEvent::WatchThreadFailed { .. }
+            | SessionEvent::WatchGitFailed { .. } => continue,
+        };
+        ensure!(
+            has_probed_echo(harnesses.iter()),
+            "the harness update did not include the probed catalog: {harnesses:?}"
+        );
+        return Ok(());
+    }
 }
 
 /// Probing a model returns the harness a new connection's `Hello` lists
@@ -6792,8 +6950,14 @@ async fn workspace_pages_share_a_revision_and_buffer_concurrent_changes() -> Res
         ensure!(state.iter().any(|change| matches!(change,
             WorkspaceChange::ProjectUpsert { project } if project.path == changed && project.name.starts_with('3')
         )));
-        let Some(viz_client::protocol::Notification::WorkspaceDelta(delta)) = driver.connection.notifications.recv().await else {
-            bail!("expected the buffered rename after the final baseline page");
+        let delta = loop {
+            let note = time::timeout(Duration::from_secs(5), driver.connection.notifications.recv())
+                .await
+                .context("timed out waiting for the buffered rename after the final baseline page")?
+                .context("connection closed before the buffered rename arrived")?;
+            if let viz_client::protocol::Notification::WorkspaceDelta(delta) = note {
+                break delta;
+            }
         };
         ensure!(delta.base == seq && delta.seq > seq);
         ensure!(delta.change.iter().any(|change| matches!(change,

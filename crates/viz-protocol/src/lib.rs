@@ -33,11 +33,11 @@ mod uri;
 
 pub use binding::{InvalidBinding, ThreadBinding};
 pub use bots::{
-    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotSchedule, BotSettings, CancelReminder,
-    DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamSettings, DreamState,
-    InvalidMessageRef, ListDreams, ListReminders, MessageRef, OpenBotHome, React, ReadBotHistory,
-    Reminder, ReminderList, ReminderState, Reply, RevertBot, ScheduleTiming, SetReminder, ShowBot,
-    StartDream, TokenSource, UnsentPart, UnsentState,
+    Bot, BotCommit, BotDefinition, BotDescriptor, BotHistory, BotHome, BotSchedule, BotSettings,
+    CancelReminder, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamSettings,
+    DreamState, InvalidMessageRef, ListDreams, ListReminders, MessageRef, OpenBotHome, React,
+    ReadBotHistory, Reminder, ReminderList, ReminderState, Reply, RevertBot, ScheduleTiming,
+    SetReminder, ShowBot, StartDream, TokenSource, UnsentPart, UnsentState,
 };
 pub use catalog::{
     AgentInfo, CheckoutHead, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree,
@@ -449,6 +449,6 @@ pub struct Hello {
     pub host: HostId,
     /// Configured ACP harnesses, as last reported.
     pub harnesses: Vec<Harness>,
-    /// Configured bots and their retained repositories.
-    pub bots: Vec<Bot>,
+    /// Static descriptors of configured bots and retained repositories.
+    pub bots: Vec<BotDescriptor>,
 }

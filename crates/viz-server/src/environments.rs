@@ -39,7 +39,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// entering [`LinkState::Stalled`].
 const MAX_BACKOFF_RETRIES: u32 = 6;
 /// Minimum elapsed time in [`LinkState::Stalled`] before a passive
-/// `ListEnvironments` probe wakes the link for a fresh reconnect cycle.
+/// `ListEnvironments` probe wakes a transiently failing link.
 const STALLED_PROBE_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Lifecycle of a single remote peer's owning link.
@@ -182,7 +182,8 @@ impl Peers {
 
     /// Returns the local environment and every configured peer's current link
     /// status immediately without blocking on dead peers. Probes disconnected
-    /// or cooldown-elapsed stalled peers with a single non-duplicating wake.
+    /// or cooldown-elapsed failing peers with a single non-duplicating wake;
+    /// permanently refused peers stay stalled.
     pub(crate) fn list(&self) -> Vec<Environment> {
         let mut list = Vec::with_capacity(self.entries.len() + 1);
         list.push(Environment {
@@ -195,7 +196,10 @@ impl Peers {
             let reachable = state.is_connected();
             match state {
                 LinkState::Disconnected => peer.probe.notify_one(),
-                LinkState::Stalled { since, .. } if since.elapsed() >= STALLED_PROBE_COOLDOWN => {
+                LinkState::Stalled {
+                    stall: Stall::Failing(_),
+                    since,
+                } if since.elapsed() >= STALLED_PROBE_COOLDOWN => {
                     peer.probe.notify_one();
                 }
                 LinkState::Connecting
@@ -490,10 +494,15 @@ impl PeerLink {
                 () = self.probe.notified() => {
                     let allowed = match &*self.state.borrow() {
                         LinkState::Disconnected => true,
-                        LinkState::Stalled { since, .. } => {
-                            since.elapsed() >= STALLED_PROBE_COOLDOWN
+                        LinkState::Stalled {
+                            stall: Stall::Failing(_),
+                            since,
+                        } => since.elapsed() >= STALLED_PROBE_COOLDOWN,
+                        LinkState::Stalled {
+                            stall: Stall::Refused(_),
+                            ..
                         }
-                        LinkState::Connecting
+                        | LinkState::Connecting
                         | LinkState::Connected(_)
                         | LinkState::Reconnecting => false,
                     };

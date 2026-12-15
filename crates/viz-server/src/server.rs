@@ -219,8 +219,51 @@ impl Server {
     /// local session, a peer's link, or a peer proxy.
     async fn answer(self: &Arc<Self>, stream: Stream, arrival: Arrival) -> Result<()> {
         let mut frames = viz_rpc::Frames::new(stream);
-        let Some((id, hello)) = read_hello(&mut frames, &self.stop).await? else {
-            return Ok(());
+        let next = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Ok(()),
+            timed = tokio::time::timeout(HELLO_TIMEOUT, self.handshake(&mut frames, arrival)) => {
+                if let Ok(result) = timed {
+                    result?
+                } else {
+                    tracing::debug!("handshake timed out");
+                    return Ok(());
+                }
+            }
+        };
+        match next {
+            Next::Close => Ok(()),
+            Next::Local(ctx) => {
+                socket::local_session(frames.into_inner(), Arc::clone(self), ctx).await
+            }
+            Next::Mcp(ctx) => {
+                Ok(crate::mcp::serve(Arc::clone(self), ctx, frames.into_inner()).await?)
+            }
+            Next::Link(source) => {
+                self.serve_link(frames.into_inner(), source).await;
+                Ok(())
+            }
+            Next::Proxy { peer } => {
+                let mut client = frames.into_inner();
+                let mut peer = peer;
+                tokio::select! {
+                    () = self.stop.cancelled() => {}
+                    result = tokio::io::copy_bidirectional(&mut client, &mut peer) => { result?; }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Negotiates one connection's handshake within the caller's timeout and
+    /// shutdown guard, returning what remains to serve.
+    async fn handshake(
+        self: &Arc<Self>,
+        frames: &mut viz_rpc::Frames<Stream>,
+        arrival: Arrival,
+    ) -> Result<Next> {
+        let Some((id, hello)) = read_hello(frames).await? else {
+            return Ok(Next::Close);
         };
         if let Arrival::Link(source) = &arrival {
             let here = hello
@@ -233,8 +276,8 @@ impl Server {
                 let error = Error::invalid(format!(
                     "a session on {source}'s link speaks as {source}, here"
                 ));
-                reply::<Hello, _>(&mut frames, id, Err(error)).await?;
-                return Ok(());
+                reply::<Hello, _>(frames, id, Err(error)).await?;
+                return Ok(Next::Close);
             }
         }
         match hello
@@ -242,11 +285,11 @@ impl Server {
             .as_deref()
             .filter(|environment| *environment != self.environment)
         {
-            None => self.local(frames, hello.caller, id).await,
+            None => self.local_handshake(frames, hello.caller, id).await,
             Some(target) => {
                 if !matches!(hello.caller, Caller::Operator) {
                     refuse(
-                        &mut frames,
+                        frames,
                         id,
                         ErrorCode::NOT_FOUND,
                         format!("this is environment {}, not {target}", self.environment),
@@ -256,19 +299,19 @@ impl Server {
                         }),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(Next::Close);
                 }
-                self.proxy(frames, target.to_owned(), id).await
+                self.proxy_handshake(frames, target.to_owned(), id).await
             }
         }
     }
 
-    async fn local(
+    async fn local_handshake(
         self: &Arc<Self>,
-        mut frames: viz_rpc::Frames<Stream>,
+        frames: &mut viz_rpc::Frames<Stream>,
         caller: Caller,
         id: u64,
-    ) -> Result<()> {
+    ) -> Result<Next> {
         let ctx = match caller {
             Caller::Operator => CallCtx::operator(Principal::Local),
             Caller::Thread(binding) => {
@@ -280,14 +323,12 @@ impl Server {
                 let ctx = match ctx {
                     Ok(ctx) => ctx,
                     Err(error) => {
-                        reply::<Hello, _>(&mut frames, id, Err(error)).await?;
-                        return Ok(());
+                        reply::<Hello, _>(frames, id, Err(error)).await?;
+                        return Ok(Next::Close);
                     }
                 };
-                if !self.handshake(&mut frames, id).await? {
-                    return Ok(());
-                }
-                return Ok(crate::mcp::serve(Arc::clone(self), ctx, frames.into_inner()).await?);
+                self.send_hello(frames, id).await?;
+                return Ok(Next::Mcp(ctx));
             }
             Caller::Peer(PeerHello { source, delegation })
                 if config::valid_name(&source) && source != self.environment =>
@@ -302,22 +343,17 @@ impl Server {
             Caller::Link { source }
                 if config::valid_name(&source) && source != self.environment =>
             {
-                if self.handshake(&mut frames, id).await? {
-                    self.serve_link(frames.into_inner(), source.into()).await;
-                }
-                return Ok(());
+                self.send_hello(frames, id).await?;
+                return Ok(Next::Link(source.into()));
             }
             Caller::Peer(_) | Caller::Link { .. } => {
                 let error = Error::invalid("invalid peer identity");
-                reply::<Hello, _>(&mut frames, id, Err(error)).await?;
-                return Ok(());
+                reply::<Hello, _>(frames, id, Err(error)).await?;
+                return Ok(Next::Close);
             }
         };
-        if !self.handshake(&mut frames, id).await? {
-            return Ok(());
-        }
-        let stream = frames.into_inner();
-        socket::local_session(stream, Arc::clone(self), ctx).await
+        self.send_hello(frames, id).await?;
+        Ok(Next::Local(ctx))
     }
 
     /// Serves the sessions peer `source` opens on its link until the link
@@ -348,15 +384,15 @@ impl Server {
         tracing::info!(peer = %source, "peer link ended");
     }
 
-    async fn proxy(
+    async fn proxy_handshake(
         self: &Arc<Self>,
-        mut frames: viz_rpc::Frames<Stream>,
+        frames: &mut viz_rpc::Frames<Stream>,
         target: String,
         id: u64,
-    ) -> Result<()> {
+    ) -> Result<Next> {
         let Some(peer) = self.peers.get(&target) else {
             refuse(
-                &mut frames,
+                frames,
                 id,
                 ErrorCode::NOT_FOUND,
                 format!("unknown environment {target}"),
@@ -366,37 +402,21 @@ impl Server {
                 }),
             )
             .await?;
-            return Ok(());
+            return Ok(Next::Close);
         };
-        let reached = tokio::select! {
-            () = self.stop.cancelled() => {
-                let error = Error::unavailable("the server is stopping");
-                reply::<Hello, _>(&mut frames, id, Err(error)).await?;
-                return Ok(());
-            }
-            reached = self.reach(peer, &target) => reached,
-        };
+        let reached = self.reach(peer, &target).await;
         let (peer, hello) = match reached {
             Ok(reached) => reached,
             Err(failure) => {
-                refuse(&mut frames, id, failure.code, failure.message, failure.data).await?;
-                return Ok(());
+                refuse(frames, id, failure.code, failure.message, failure.data).await?;
+                return Ok(Next::Close);
             }
         };
-        if !self
-            .check_proxy_target(&mut frames, id, &target, &hello)
-            .await?
-        {
-            return Ok(());
+        if !self.check_proxy_target(frames, id, &target, &hello).await? {
+            return Ok(Next::Close);
         }
-        reply::<Hello, _>(&mut frames, id, Ok(hello)).await?;
-        let mut client = frames.into_inner();
-        let mut peer = peer;
-        tokio::select! {
-            () = self.stop.cancelled() => {}
-            result = tokio::io::copy_bidirectional(&mut client, &mut peer) => { result?; }
-        }
-        Ok(())
+        reply::<Hello, _>(frames, id, Ok(hello)).await?;
+        Ok(Next::Proxy { peer })
     }
 
     /// Opens a session on `peer`'s link for a proxied client, and shakes
@@ -457,25 +477,34 @@ impl Server {
         Ok(false)
     }
 
-    /// Replies with this server's [`Hello`], returning whether it was sent.
-    async fn handshake(&self, frames: &mut viz_rpc::Frames<Stream>, id: u64) -> Result<bool> {
-        let result = self.hello().await;
-        let answered = result.is_ok();
-        reply::<Hello, _>(frames, id, result).await?;
-        Ok(answered)
+    /// Replies with this server's [`Hello`].
+    async fn send_hello(&self, frames: &mut viz_rpc::Frames<Stream>, id: u64) -> Result<()> {
+        reply::<Hello, _>(frames, id, Ok(self.hello())).await
     }
 
-    async fn hello(&self) -> Result<Hello, Error> {
-        Ok(Hello {
+    fn hello(&self) -> Hello {
+        Hello {
             protocol: PROTOCOL_VERSION,
             version: VERSION.into(),
             environment: self.environment.clone(),
             environment_id: self.workspace.environment_id(),
             host: self.host.clone(),
             harnesses: self.workspace.list_harnesses(),
-            bots: self.workspace.list_bots().await?,
-        })
+            bots: self.workspace.bot_descriptors(),
+        }
     }
+}
+
+/// What a completed handshake leaves for the connection to serve.
+enum Next {
+    /// The handshake was answered with a refusal or a closing reply.
+    Close,
+    Local(CallCtx),
+    Mcp(CallCtx),
+    Link(Arc<str>),
+    Proxy {
+        peer: BufReader<Stream>,
+    },
 }
 
 /// The hello error a gateway returns when dialing a peer fails.
@@ -523,19 +552,11 @@ impl DialFailure {
 /// Reads the first frame as a hello, writing a refusal when it is not one or
 /// speaks another protocol version.
 ///
-/// A closed stream or a client that missed the hello deadline is not waiting
-/// for a reply, so both return `None` without writing.
-async fn read_hello(
-    frames: &mut viz_rpc::Frames<Stream>,
-    stop: &CancellationToken,
-) -> Result<Option<(u64, HelloRequest)>> {
-    let frame = tokio::select! {
-        () = stop.cancelled() => return Ok(None),
-        result = tokio::time::timeout(HELLO_TIMEOUT, frames.next()) => match result {
-            Ok(Ok(Some(frame))) => frame,
-            Ok(Ok(None)) | Err(_) => return Ok(None),
-            Ok(Err(error)) => return Err(error.into()),
-        },
+/// A closed stream is not waiting for a reply, so it returns `None` without
+/// writing. The caller bounds the entire handshake, including these replies.
+async fn read_hello(frames: &mut viz_rpc::Frames<Stream>) -> Result<Option<(u64, HelloRequest)>> {
+    let Some(frame) = frames.next().await? else {
+        return Ok(None);
     };
     let request = viz_protocol::decode::<RequestFrame>(&frame).map_err(SessionError::Frame)?;
     let id = request.id;

@@ -72,11 +72,11 @@ impl Reported {
     /// Applies a completed refresh only when no live session reported anything
     /// newer while it ran.
     fn refreshed(&mut self, catalog: Catalog, revision: u64, at: i64) -> bool {
-        self.checked_at = Some(at);
-        self.failed_at = None;
         if self.revision != revision {
             return false;
         }
+        self.checked_at = Some(at);
+        self.failed_at = None;
         let info_changed = catalog
             .agent_info()
             .is_some_and(|info| self.agent_info.as_ref() != Some(info));
@@ -124,13 +124,11 @@ impl Reported {
             self.catalog = Some(catalog.clone());
             true
         };
-        let info_changed = catalog
-            .agent_info()
-            .is_some_and(|info| self.agent_info.as_ref() != Some(info));
-        if info_changed {
+        let info_filled = self.agent_info.is_none() && catalog.agent_info().is_some();
+        if info_filled {
             self.agent_info = catalog.agent_info().cloned();
         }
-        let changed = catalog_changed || info_changed;
+        let changed = catalog_changed || info_filled;
         if changed {
             self.revision += 1;
         }

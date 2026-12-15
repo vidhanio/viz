@@ -209,7 +209,12 @@ impl SessionState {
                 let result = server
                     .unless_stopping(call(&mut self.subscriptions, ctx, &request.params.0))
                     .await;
+                let ok = result.is_ok();
                 wire.send_response(id, result)?;
+                if ok && self.subscriptions.take_harness_push() {
+                    let harnesses = server.workspace.list_harnesses();
+                    wire.send_note(&Notification::HarnessesChanged(HarnessList { harnesses }))?;
+                }
             }
             Some(Route::Checkout(call)) => {
                 let result = server
@@ -456,6 +461,7 @@ pub(crate) struct Subscriptions {
     workspace: Option<WatchCursor>,
     directory: Option<DirectoryPages>,
     events: StreamMap<Option<ThreadId>, BroadcastStream<Change>>,
+    push_harnesses: bool,
 }
 
 impl Subscriptions {
@@ -466,7 +472,12 @@ impl Subscriptions {
             workspace: None,
             directory: None,
             events: StreamMap::new(),
+            push_harnesses: false,
         }
+    }
+
+    fn take_harness_push(&mut self) -> bool {
+        std::mem::take(&mut self.push_harnesses)
     }
 
     fn publish(&mut self, scope: Option<ThreadId>, change: Change, wire: &Wire) -> Result<()> {
@@ -572,6 +583,7 @@ impl HandleOnConnection<WatchWorkspace> for Subscriptions {
     ) -> Result<DirectoryPage, Error> {
         if !next {
             self.workspace = None;
+            self.push_harnesses = false;
             self.events.remove(&None);
             let baseline = self.server.workspace.snapshot().await?;
             let mut remaining = VecDeque::with_capacity(baseline.changes.len());
@@ -608,6 +620,7 @@ impl HandleOnConnection<WatchWorkspace> for Subscriptions {
             self.workspace = Some(WatchCursor { stream, seq });
             self.events
                 .insert(None, BroadcastStream::new(pages.updates));
+            self.push_harnesses = true;
         }
         Ok(DirectoryPage { seq, state, more })
     }

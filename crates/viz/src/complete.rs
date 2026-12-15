@@ -138,7 +138,7 @@ fn bots() -> Vec<CompletionCandidate> {
             .hello
             .bots
             .iter()
-            .map(|bot| candidate(bot.handle.to_string(), &bot.path))
+            .map(|bot| candidate(bot.handle.to_string(), &bot.name))
             .collect())
     })
 }

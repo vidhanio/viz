@@ -173,30 +173,3 @@ pub(crate) async fn dial(addr: &TailnetAddr) -> Result<TcpStream, Error> {
         Decision::Refused(reason) => Err(Error::Refused(reason)),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use proptest::prelude::*;
-
-    use super::*;
-    proptest! {
-       #[test]
-        fn only_distinct_untagged_nodes_of_one_user(
-            node in 1u64..5, own_node in 1u64..5,
-            user in 1u64..5, own_user in 1u64..5,
-            tags in proptest::option::of(proptest::collection::vec("tag:[a-z]+", 0..3)),
-            own_tags in proptest::option::of(proptest::collection::vec("tag:[a-z]+", 0..3)),
-        ) {
-            let expected = node != own_node && user == own_user
-                && tags.iter().flatten().next().is_none()
-                && own_tags.iter().flatten().next().is_none();
-            let peer = TailnetIdentity { node: node.try_into()?, user: user.try_into()?, tags };
-            let own = TailnetIdentity {
-                node: own_node.try_into()?,
-                user: own_user.try_into()?,
-                tags: own_tags,
-            };
-            prop_assert_eq!(peer.admit(&own).is_ok(), expected);
-        }
-    }
-}

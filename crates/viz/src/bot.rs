@@ -40,14 +40,24 @@ impl BotCommand {
     pub async fn run(self, context: &Context) -> Result<Exit> {
         match self {
             Self::Edit { handle, file } => Self::edit(context, handle, file).await,
-            Self::List => Self::list(context),
+            Self::List => Self::list(context).await,
             Self::Operation(operation) => operation.run(context).await,
         }
     }
 
-    fn list(context: &Context) -> Result<Exit> {
-        let bots = &context.hello.bots;
-        context.print(bots, |out| {
+    async fn list(context: &Context) -> Result<Exit> {
+        let mut bots = Vec::with_capacity(context.hello.bots.len());
+        for descriptor in &context.hello.bots {
+            bots.push(
+                context
+                    .client
+                    .request(&ShowBot {
+                        handle: descriptor.handle.clone(),
+                    })
+                    .await?,
+            );
+        }
+        context.print(&bots, |out| {
             bots.iter().try_for_each(|bot| write_bot(out, bot))
         })
     }
