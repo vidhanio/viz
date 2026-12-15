@@ -55,7 +55,18 @@ impl Workspace {
             .read(async move |db| StoredThread::require(db, source_id).await)
             .await?;
         let new_thread = ThreadId::new();
-        let forked = self.prepare_forked_session(&source, new_thread).await?;
+        let harness = match source.harness.clone() {
+            Some(harness) => harness,
+            None => self
+                .harness(None)
+                .map(|(name, _)| name.to_owned())
+                .map_err(|_error| {
+                    Error::invalid("configure a harness before forking this bot home")
+                })?,
+        };
+        let forked = self
+            .prepare_forked_session(&source, new_thread, &harness)
+            .await?;
         self.commit_forked_thread(source, new_thread, args.title, forked)
             .await
     }
@@ -64,11 +75,12 @@ impl Workspace {
         &self,
         source: &StoredThread,
         new_thread: ThreadId,
+        harness: &str,
     ) -> Result<ForkedSession, Error> {
         let forked = if source.session.observed.can_fork
             && let Some(source_session_id) = source.session.restorable.as_deref()
         {
-            let (_, config) = self.harness(Some(&source.harness))?;
+            let (_, config) = self.harness(Some(harness))?;
             // The fork's session gets its tools when it reopens in the
             // fork's own segment, which does not exist yet.
             let mut setup = self.tools.setup(new_thread, Path::new(&source.cwd));
@@ -92,6 +104,7 @@ impl Workspace {
         session.observed.usage = None;
         let Some(forked) = forked else {
             return Ok(ForkedSession {
+                harness: harness.to_owned(),
                 session,
                 native: None,
             });
@@ -102,6 +115,7 @@ impl Workspace {
         session.observed.attachments = forked.attachments;
         session.observed.can_fork = forked.can_fork;
         Ok(ForkedSession {
+            harness: harness.to_owned(),
             session,
             native: Some(forked.session_id),
         })
@@ -112,7 +126,11 @@ impl Workspace {
         source: StoredThread,
         new_thread: ThreadId,
         explicit_title: Option<String>,
-        ForkedSession { session, native }: ForkedSession,
+        ForkedSession {
+            harness,
+            session,
+            native,
+        }: ForkedSession,
     ) -> Result<Launched, Error> {
         let source_id = source.id;
         let (title, user_title) = match explicit_title {
@@ -135,7 +153,7 @@ impl Workspace {
                     id_key,
                     title,
                     user_title,
-                    source.harness,
+                    harness,
                     source.cwd,
                     source.project,
                     source.worktree,
@@ -803,7 +821,7 @@ impl LaunchRequest {
             tx,
             &NewThread {
                 id: thread,
-                harness,
+                harness: Some(harness),
                 checkout,
                 project: self.project.as_deref(),
                 parent: args.identity.parent(),
@@ -841,6 +859,7 @@ impl LaunchRequest {
 /// source, and the native fork of the source's session, when the harness
 /// made one.
 struct ForkedSession {
+    harness: String,
     session: SavedSession,
     native: Option<String>,
 }
@@ -878,7 +897,7 @@ impl SavedSession {
 
 #[derive(Debug)]
 pub(in crate::workspace) struct Binding {
-    pub(in crate::workspace) harness: String,
+    pub(in crate::workspace) harness: Option<String>,
     pub(in crate::workspace) checkout: Checkout,
     pub(in crate::workspace) additional_directories: Vec<String>,
     pub(in crate::workspace) project: Option<String>,
@@ -946,7 +965,7 @@ pub(in crate::workspace) struct StoredThread {
     pub(in crate::workspace) id: ThreadId,
     pub(in crate::workspace) title: String,
     pub(in crate::workspace) user_title: bool,
-    pub(in crate::workspace) harness: String,
+    pub(in crate::workspace) harness: Option<String>,
     pub(in crate::workspace) cwd: String,
     pub(in crate::workspace) additional_directories: Vec<String>,
     pub(in crate::workspace) project: Option<String>,
@@ -965,7 +984,7 @@ struct ThreadRow {
     id: Vec<u8>,
     title: String,
     user_title: i64,
-    harness: String,
+    harness: Option<String>,
     cwd: String,
     project: Option<String>,
     worktree: Option<String>,
@@ -1032,7 +1051,7 @@ fn lifecycle_of(settled_at: Option<i64>, archived: i64, unread: i64) -> Lifecycl
 struct SummaryRow {
     id: Vec<u8>,
     title: String,
-    harness: String,
+    harness: Option<String>,
     project: Option<String>,
     worktree: Option<String>,
     parent: Option<Vec<u8>>,
@@ -1064,7 +1083,7 @@ impl SummaryRow {
                 head: git::CheckoutHead::Pending,
             }),
             harness_name: String::new(),
-            harness: self.harness,
+            harness: self.harness.unwrap_or_default(),
             status: activity.status(self.setup_failed != 0),
             awaiting_question: activity.awaiting_question,
             waiting_on: activity.waiting_on,
@@ -1323,7 +1342,7 @@ pub(crate) async fn thread_cwd(
 
 pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) id: ThreadId,
-    pub(in crate::workspace) harness: &'a str,
+    pub(in crate::workspace) harness: Option<&'a str>,
     pub(in crate::workspace) checkout: &'a Checkout,
     pub(in crate::workspace) project: Option<&'a str>,
     pub(in crate::workspace) parent: Option<ThreadId>,
@@ -1471,7 +1490,7 @@ pub(in crate::workspace) async fn state_row(
     );
     let worktree = record.worktree(checkouts);
     Ok(ThreadState {
-        harness: record.harness,
+        harness: record.harness.unwrap_or_default(),
         project: record.project,
         worktree,
         cwd: record.cwd,

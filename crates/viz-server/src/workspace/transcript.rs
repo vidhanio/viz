@@ -1336,6 +1336,7 @@ fn minimal_data(data: &EntryData) -> EntryData {
             failure: end.failure.clone(),
             answer: None,
             usage: None,
+            checkpoint: end.checkpoint.clone(),
         }),
         EntryData::Continued => EntryData::Continued,
         EntryData::Resumed => EntryData::Resumed,

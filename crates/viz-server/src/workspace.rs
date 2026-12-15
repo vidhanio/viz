@@ -242,19 +242,53 @@ impl Workspace {
             .await
             .map_err(reconcile::ReconcileError::Read)?;
         }
+        let bots = bots::Bots::open(&dir, config, closing.clone())
+            .await
+            .map_err(OpenError::Recover)?;
         // Settlement runs before any thread can claim a run, so attempts left
-        // running by a previous process cannot block their threads.
+        // running by a previous process cannot block their threads. Their
+        // checked commits are already in Git; read those first so recovery
+        // keeps the evidence SQLite had not committed yet.
+        let checkpoints = {
+            let rows = db
+                .read(async |db| {
+                    Ok(sqlx::query!(
+                        "SELECT r.id AS \"id!\", t.bot AS \"bot!\"
+                         FROM runs r JOIN threads t ON t.id = r.thread
+                         WHERE r.status = 'running' AND t.bot IS NOT NULL
+                           AND r.kind <> 'repo'"
+                    )
+                    .fetch_all(&mut *db)
+                    .await?)
+                })
+                .await
+                .map_err(OpenError::Recover)?;
+            let mut checkpoints = std::collections::HashMap::new();
+            for row in rows {
+                let Ok(run) = RunId::from_stored(&row.id) else {
+                    continue;
+                };
+                let Ok(bot) = row.bot.parse::<viz_protocol::BotHandle>() else {
+                    continue;
+                };
+                if let Some(commit) = bots
+                    .find_run_commit(&bot, run, &closing)
+                    .await
+                    .map_err(OpenError::Recover)?
+                {
+                    checkpoints.insert(run, viz_protocol::RunCheckpoint::Committed { commit });
+                }
+            }
+            checkpoints
+        };
         let declared_bots = Arc::clone(&config.bots);
         db.write(move |mut tx| async move {
             tx.reconcile_membership().await?;
-            runs::recover(&mut tx, &declared_bots).await?;
+            runs::recover_with(&mut tx, &declared_bots, &checkpoints).await?;
             tx.commit(())
         })
         .await
         .map_err(OpenError::Recover)?;
-        let (bots, bots_owner) = bots::Bots::open(&dir, config, closing.clone())
-            .await
-            .map_err(OpenError::Recover)?;
         let (platforms, platform_asks) = bots::platforms::Platforms::new();
         let (supervisor, inbox) = tokio::sync::mpsc::unbounded_channel();
         let (checks, check_inbox) = tokio::sync::mpsc::unbounded_channel();
@@ -282,11 +316,13 @@ impl Workspace {
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
+        if let Err(error) = workspace.cleanup_integrated_dreams().await {
+            tracing::warn!(%error, "cleaning up integrated dreams");
+        }
         workspace
             .recover_unbound()
             .await
             .map_err(OpenError::Recover)?;
-        workspace.jobs.spawn(bots_owner);
         let changes = workspace.subscribe();
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);
         let catalog = Arc::clone(&workspace).catalog(catalog_owner, check_inbox);

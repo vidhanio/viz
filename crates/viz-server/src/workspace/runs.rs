@@ -2,20 +2,21 @@
 //!
 //! A thread executes one queued run at a time, ordered by `(priority DESC,
 //! seq ASC)`. Prompts, recovery continuations, and internal work
-//! (`configure`, `switch`, `open`) share that one queue. New user input joins
-//! the newest pending prompt unless internal work stands between them.
-//! Threads run independently of each other.
+//! (`configure`, `switch`, `open`, `repo`) share that one queue. New user
+//! input joins the newest pending prompt unless internal work stands between
+//! them. Threads run independently of each other.
 
 use sqlx::SqliteConnection;
 use viz_acp::DeliveredPrompt;
 use viz_protocol::{
-    OptionChange, Prompt, PromptCause, ReminderId, RunEnd, RunFailure, RunFailureCertainty,
-    RunFailureReason, RunId, RunState, RunStatus, SegmentId, StopScope, ThreadId,
+    OptionChange, Prompt, PromptCause, ReminderId, RunCheckpoint, RunEnd, RunFailure,
+    RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SegmentId, StopScope,
+    ThreadId,
 };
 
 use super::{
-    Work,
-    bots::{outbox, reactions},
+    Work, Workspace,
+    bots::{BotEvent, BotHooks, RepoOp},
     columns::{PromptOwner, StoredPrompt, UsageColumns},
     db::Tx,
     delivery::{ClaimInput, Delivery},
@@ -50,6 +51,8 @@ pub(super) enum Origin {
     Switch,
     /// Opening the ACP session with no prompt to run.
     Open,
+    /// A bot repository operation executed in the bot's home FIFO.
+    Repo,
 }
 
 impl Origin {
@@ -64,6 +67,7 @@ impl Origin {
             Self::Configure => "configure",
             Self::Switch => "switch",
             Self::Open => "open",
+            Self::Repo => "repo",
         }
     }
 
@@ -78,6 +82,7 @@ impl Origin {
             "configure" => Self::Configure,
             "switch" => Self::Switch,
             "open" => Self::Open,
+            "repo" => Self::Repo,
             _ => return Err(Error::corrupt(format_args!("unknown run kind {value}"))),
         })
     }
@@ -88,7 +93,7 @@ impl Origin {
                 Some(RunKind::Prompt)
             }
             Self::Unprompted => Some(RunKind::Unprompted),
-            Self::Configure | Self::Switch | Self::Open => None,
+            Self::Configure | Self::Switch | Self::Open | Self::Repo => None,
         }
     }
 }
@@ -136,9 +141,9 @@ pub(super) struct SwitchRun {
     pub(super) changes: Vec<OptionChange>,
 }
 
-/// Ordered work with no prompt: a `configure`, `switch`, or `open` run. It
-/// goes from `queued` straight to `completed` or `failed`, settling in the
-/// transaction that applies its effect, so a crash before then runs it again.
+/// Ordered control work with no prompt: `configure`, `switch`, or `open`.
+/// A repository run is queued through [`ControlRun::repo`], but becomes a
+/// [`ClaimedRepo`] once it claims `running` before touching Git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::workspace) struct ControlRun {
     thread: ThreadId,
@@ -187,9 +192,34 @@ impl ControlRun {
         Self::insert(tx, thread, RunId::new(), Origin::Open, None).await
     }
 
-    /// Records that this run applied. Returns whether it was still queued:
-    /// `false` means it was already settled or its thread is gone, and its
-    /// effect must not be applied.
+    /// Queues a `repo` run applying `repo_op` in the thread's FIFO.
+    pub(in crate::workspace) async fn repo(
+        tx: &mut Tx,
+        thread: ThreadId,
+        id: RunId,
+        repo_op: &RepoOp,
+    ) -> Result<Self, Error> {
+        let id_key = id.stored();
+        let thread_key = thread.stored();
+        let repo_op = serde_json::to_string(repo_op)?;
+        let prompt = StoredPrompt::of(&Prompt::default())?;
+        sqlx::query!(
+            "INSERT INTO runs (id, thread, kind, status, repo_op, prompt_json)
+             VALUES (?1, ?2, 'repo', 'queued', ?3, ?4)",
+            id_key,
+            thread_key,
+            repo_op,
+            prompt.json(),
+        )
+        .execute(&mut **tx)
+        .await?;
+        tx.dirty.run(thread);
+        Ok(Self { thread, id })
+    }
+
+    /// Records that this queued control run applied. Returns whether it was
+    /// still queued: `false` means it was already settled or its thread is
+    /// gone, and its effect must not be applied.
     pub(super) async fn complete(self, tx: &mut Tx) -> Result<bool, Error> {
         let run_key = self.id.stored();
         let thread_key = self.thread.stored();
@@ -209,15 +239,38 @@ impl ControlRun {
         Ok(changed == 1)
     }
 
-    /// Records that this run failed with `error`. Returns whether it was
-    /// still queued, as [`Self::complete`] does.
+    /// Claims a queued repository run before its Git mutation starts.
+    pub(super) async fn claim_repo(self, tx: &mut Tx) -> Result<Option<ClaimedRepo>, Error> {
+        let run_key = self.id.stored();
+        let thread_key = self.thread.stored();
+        let claimed = sqlx::query!(
+            "UPDATE runs SET status = 'running'
+             WHERE id = ?1 AND thread = ?2 AND status = 'queued' AND kind = 'repo'",
+            run_key,
+            thread_key,
+        )
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if claimed != 0 {
+            tx.dirty.thread_state(self.thread);
+            return Ok(Some(ClaimedRepo {
+                thread: self.thread,
+                id: self.id,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Records that this queued run failed with `error`. A repository run may
+    /// fail before claiming only when its stored operation cannot be decoded.
     pub(super) async fn fail(self, tx: &mut Tx, error: &str) -> Result<bool, Error> {
         let run_key = self.id.stored();
         let thread_key = self.thread.stored();
         let changed = sqlx::query!(
             "UPDATE runs SET status = 'failed', error = ?3
              WHERE id = ?1 AND thread = ?2 AND status = 'queued'
-               AND kind IN ('configure', 'switch', 'open')",
+               AND kind IN ('configure', 'switch', 'open', 'repo')",
             run_key,
             thread_key,
             error,
@@ -242,6 +295,76 @@ impl ControlRun {
         .fetch_one(db)
         .await?
             != 0)
+    }
+}
+
+/// A repository run that owns the durable `running` claim for its Git
+/// operation and settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::workspace) struct ClaimedRepo {
+    thread: ThreadId,
+    id: RunId,
+}
+
+impl ClaimedRepo {
+    pub(in crate::workspace) const fn thread(self) -> ThreadId {
+        self.thread
+    }
+
+    pub(in crate::workspace) const fn id(self) -> RunId {
+        self.id
+    }
+
+    /// Settles this claimed repository run as completed.
+    pub(super) async fn complete(
+        self,
+        tx: &mut Tx,
+        checkpoint: Option<&RunCheckpoint>,
+    ) -> Result<bool, Error> {
+        let run_key = self.id.stored();
+        let thread_key = self.thread.stored();
+        let checkpoint = checkpoint.map(serde_json::to_string).transpose()?;
+        let changed = sqlx::query!(
+            "UPDATE runs SET status = 'completed', checkpoint = ?3
+             WHERE id = ?1 AND thread = ?2 AND status = 'running' AND kind = 'repo'",
+            run_key,
+            thread_key,
+            checkpoint,
+        )
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if changed != 0 {
+            tx.dirty.run(self.thread);
+        }
+        Ok(changed == 1)
+    }
+
+    /// Settles this claimed repository run as failed, keeping its checkpoint.
+    pub(super) async fn fail(
+        self,
+        tx: &mut Tx,
+        error: &str,
+        checkpoint: Option<&RunCheckpoint>,
+    ) -> Result<bool, Error> {
+        let run_key = self.id.stored();
+        let thread_key = self.thread.stored();
+        let checkpoint = checkpoint.map(serde_json::to_string).transpose()?;
+        let changed = sqlx::query!(
+            "UPDATE runs SET status = 'failed', error = ?3, checkpoint = ?4
+             WHERE id = ?1 AND thread = ?2 AND status = 'running' AND kind = 'repo'",
+            run_key,
+            thread_key,
+            error,
+            checkpoint,
+        )
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if changed != 0 {
+            tx.dirty.run(self.thread);
+        }
+        Ok(changed == 1)
     }
 }
 
@@ -455,7 +578,7 @@ pub(crate) async fn latest_run(
                 usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
                 usage_cached_write_tokens, failure_reason, failure_certainty, retry_at
          FROM runs
-         WHERE thread = ?1 AND kind NOT IN ('configure', 'switch', 'open')
+         WHERE thread = ?1 AND kind NOT IN ('configure', 'switch', 'open', 'repo')
          ORDER BY seq DESC LIMIT 1",
         thread_key,
     )
@@ -483,7 +606,7 @@ pub(crate) async fn require_run(
                 usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
                 usage_cached_write_tokens, failure_reason, failure_certainty, retry_at
          FROM runs
-         WHERE thread = ?1 AND id = ?2 AND kind NOT IN ('configure', 'switch', 'open')",
+         WHERE thread = ?1 AND id = ?2 AND kind NOT IN ('configure', 'switch', 'open', 'repo')",
         thread_key,
         run_key,
     )
@@ -636,7 +759,7 @@ pub(super) async fn enqueue_user_input(
            AND NOT EXISTS (SELECT 1 FROM runs c
                            WHERE c.thread = r.thread AND c.seq > r.seq
                              AND c.status IN ('queued', 'running')
-                             AND c.kind IN ('configure', 'switch', 'open'))",
+                             AND c.kind IN ('configure', 'switch', 'open', 'repo'))",
         thread_key,
     )
     .fetch_optional(&mut **tx)
@@ -744,7 +867,7 @@ pub(crate) async fn active_run_from(
 async fn active_run(db: &mut SqliteConnection, thread: ThreadId) -> Result<Option<RunId>, Error> {
     let thread_key = thread.stored();
     let id: Option<Vec<u8>> = sqlx::query_scalar!(
-        "SELECT id FROM runs WHERE thread = ?1 AND status = 'running'",
+        "SELECT id FROM runs WHERE thread = ?1 AND status = 'running' AND kind <> 'repo'",
         thread_key,
     )
     .fetch_optional(db)
@@ -821,6 +944,7 @@ pub(super) enum Head {
     Configure(ConfigurationRun),
     Switch(SwitchRun),
     Open(ControlRun),
+    Repo(ControlRun),
 }
 
 /// A prompt-like run at the head of a thread's queue, and the entry it
@@ -899,7 +1023,7 @@ impl Sources {
             Origin::Message => PromptCause::Discord {
                 message: self.message.ok_or_else(missing)?,
             },
-            Origin::Configure | Origin::Switch | Origin::Open => {
+            Origin::Configure | Origin::Switch | Origin::Open | Origin::Repo => {
                 return Err(Error::corrupt(format_args!(
                     "a {} run has no prompt cause",
                     origin.as_str()
@@ -948,6 +1072,7 @@ impl QueuedHead {
                 }))
             }
             Origin::Open => Ok(Head::Open(run)),
+            Origin::Repo => Ok(Head::Repo(run)),
             origin @ (Origin::Prompt
             | Origin::Resume
             | Origin::Unprompted
@@ -1000,13 +1125,44 @@ impl QueuedHead {
     }
 }
 
-/// What an idle worker should do: the next queued run at the head of the
-/// thread's FIFO, or an orphaned running run to settle.
-pub(super) async fn next(
+/// A running claim an idle worker must settle or recover before draining
+/// queued work.
+pub(super) enum RunningClaim {
+    /// End a running harness turn no worker is on: settling it failed. It
+    /// holds the slot until then.
+    OrphanTurn(RunId),
+    /// Recover a repository run that already owns the durable running claim.
+    RecoverRepo(ClaimedRepo),
+}
+
+/// The thread's running claim, if one is not owned by its live worker.
+pub(super) async fn running_claim(
     db: &mut SqliteConnection,
     thread: ThreadId,
-) -> Result<(Claim, Option<Head>), Error> {
-    let active = active_run(db, thread).await?;
+) -> Result<Option<RunningClaim>, Error> {
+    let thread_key = thread.stored();
+    let row = sqlx::query!(
+        "SELECT id, kind FROM runs WHERE thread = ?1 AND status = 'running'",
+        thread_key,
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id = RunId::from_stored(&row.id)?;
+    if row.kind == "repo" {
+        Ok(Some(RunningClaim::RecoverRepo(ClaimedRepo { thread, id })))
+    } else {
+        Ok(Some(RunningClaim::OrphanTurn(id)))
+    }
+}
+
+/// The queued run at the head of `thread`'s FIFO, if any.
+pub(super) async fn next_queued(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<Option<Head>, Error> {
     let thread_key = thread.stored();
     let head = sqlx::query_as!(
         QueuedHead,
@@ -1023,16 +1179,10 @@ pub(super) async fn next(
     )
     .fetch_optional(&mut *db)
     .await?;
-    let head_id = head
-        .as_ref()
-        .map(|row| RunId::from_stored(&row.id))
-        .transpose()?;
-    let claim = claim(active, head_id);
-    let head = match head {
-        None => None,
-        Some(row) => Some(row.into_head(db, thread).await?),
+    let Some(row) = head else {
+        return Ok(None);
     };
-    Ok((claim, head))
+    Ok(Some(row.into_head(db, thread).await?))
 }
 
 impl PromptHead {
@@ -1076,11 +1226,13 @@ impl PromptHead<StagedStart> {
         segment: SegmentId,
         input: ClaimInput,
     ) -> Result<Option<Started>, Error> {
-        let (claim, head) = next(tx, thread).await?;
-        let Some(Head::Prompt(current)) = head else {
+        if running_claim(tx, thread).await?.is_some() {
+            return Ok(None);
+        }
+        let Some(Head::Prompt(current)) = next_queued(tx, thread).await? else {
             return Ok(None);
         };
-        if claim != Claim::Start(self.id) || current.prompt != self.prompt {
+        if current.id != self.id || current.prompt != self.prompt {
             return Ok(None);
         }
         let Self {
@@ -1118,6 +1270,10 @@ impl PromptHead<StagedStart> {
 
     /// Fails this still-queued head cleanly when setup failed before it could
     /// be claimed. Leaves it queued if another prompt replaced it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a still-queued head's failure settles its run and bot consequences together"
+    )]
     pub(super) async fn fail_unstarted(
         self,
         tx: &mut Tx,
@@ -1125,11 +1281,13 @@ impl PromptHead<StagedStart> {
         failure: Settlement,
         watched: Watched,
     ) -> Result<bool, Error> {
-        let (claim, head) = next(tx, thread).await?;
-        let Some(Head::Prompt(current)) = head else {
+        if running_claim(tx, thread).await?.is_some() {
+            return Ok(false);
+        }
+        let Some(Head::Prompt(current)) = next_queued(tx, thread).await? else {
             return Ok(false);
         };
-        if claim != Claim::Start(self.id) || current.prompt != self.prompt {
+        if current.id != self.id || current.prompt != self.prompt {
             return Ok(false);
         }
         let Settlement { status, end } = failure;
@@ -1174,7 +1332,15 @@ impl PromptHead<StagedStart> {
         }
         tx.dirty.run(thread);
         requests::withdraw_pending(tx, Some(run), requests::on_settle(ended)).await?;
-        outbox::queue_answer(tx, run, outbox::Answer::Failed).await?;
+        <Workspace as BotHooks>::on_settled(
+            tx,
+            BotEvent::Settled {
+                run,
+                status: RunStatus::Failed,
+                answer: None,
+            },
+        )
+        .await?;
         threads::touch(tx, thread, |current| threads::on_run_end(current, watched)).await?;
         Ok(true)
     }
@@ -1349,7 +1515,7 @@ impl BoundAttempt {
     /// first output commits, marking only that message's owner reactions told.
     pub(super) async fn record_delivered(
         &self,
-        db: &mut SqliteConnection,
+        tx: &mut Tx,
         delivered: DeliveredPrompt,
     ) -> Result<(), Error> {
         let label = match delivered {
@@ -1367,7 +1533,7 @@ impl BoundAttempt {
             run_key,
             segment_key,
         )
-        .fetch_optional(&mut *db)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(row) = row else {
             return Err(Error::corrupt(format_args!(
@@ -1390,7 +1556,7 @@ impl BoundAttempt {
             label,
             segment_key,
         )
-        .execute(&mut *db)
+        .execute(&mut **tx)
         .await?;
         if recorded.rows_affected() != 1 {
             return Err(Error::corrupt(format_args!(
@@ -1405,11 +1571,15 @@ impl BoundAttempt {
                 Error::corrupt("a run recorded a replay without a frozen replay message")
             })?,
         };
-        reactions::mark_told(db, self.run, &message.reactions).await
+        <Workspace as BotHooks>::on_delivered(tx, self.run, &message.reactions).await
     }
 
     /// Writes `end`'s terminal columns for this attempt, failing unless it
     /// still runs in its segment and that segment is open.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a settlement writes every terminal run column in one fenced update"
+    )]
     async fn record(
         &self,
         db: &mut SqliteConnection,
@@ -1429,16 +1599,21 @@ impl BoundAttempt {
         let failure_reason = failure.map(|failure| failure_name(failure.reason));
         let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
         let retry_at = failure.and_then(|failure| failure.retry_at);
+        let checkpoint = end
+            .checkpoint
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let settled = sqlx::query!(
             "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5,
              usage_context_used = ?6, usage_context_size = ?7, usage_cost_currency = ?8,
              usage_cost_amount = ?9, usage_total_tokens = ?10, usage_input_tokens = ?11,
              usage_output_tokens = ?12, usage_thought_tokens = ?13, usage_cached_read_tokens = ?14,
              usage_cached_write_tokens = ?15, failure_reason = ?16, failure_certainty = ?17,
-             retry_at = ?18
-             WHERE id = ?1 AND status = 'running' AND segment = ?19
+             retry_at = ?18, checkpoint = ?19
+             WHERE id = ?1 AND status = 'running' AND segment = ?20
                AND EXISTS (SELECT 1 FROM segments s
-                           WHERE s.id = ?19 AND s.thread = runs.thread
+                           WHERE s.id = ?20 AND s.thread = runs.thread
                              AND s.closed_at IS NULL)",
             run_key,
             ended_status,
@@ -1458,6 +1633,7 @@ impl BoundAttempt {
             failure_reason,
             failure_certainty,
             retry_at,
+            checkpoint,
             segment_key,
         )
         .execute(&mut *db)
@@ -1606,7 +1782,10 @@ impl BoundAttempt {
         watched: Watched,
         delivered: Option<DeliveredPrompt>,
     ) -> Result<(), Error> {
-        if let Some(settlement) = self.committed_stop(tx).await? {
+        if let Some(mut settlement) = self.committed_stop(tx).await? {
+            // The commit still happened before the stop won; whoever sees the
+            // run settle must see it too.
+            settlement.end.checkpoint = natural.end.checkpoint.clone();
             let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
             self.settle(tx, thread, settlement, prepared, watched, delivered)
                 .await
@@ -1658,27 +1837,31 @@ impl BoundAttempt {
         let ended: RunStatus = status.into();
         let run = self.run;
         requests::withdraw_pending(tx, Some(run), requests::on_settle(ended)).await?;
-        let answer = match ended {
-            RunStatus::Completed => end.answer.as_deref().map(outbox::Answer::Final),
-            RunStatus::Cancelled => Some(outbox::Answer::Stopped),
-            RunStatus::Failed => Some(outbox::Answer::Failed),
-            // Recovery continues it, or gives up on it.
-            RunStatus::Queued | RunStatus::Running | RunStatus::Interrupted => None,
-        };
-        if let Some(answer) = answer {
-            outbox::queue_answer(tx, run, answer).await?;
-        }
+        <Workspace as BotHooks>::on_settled(
+            tx,
+            BotEvent::Settled {
+                run,
+                status: ended,
+                answer: end.answer,
+            },
+        )
+        .await?;
         threads::touch(tx, thread, |current| threads::on_run_end(current, watched)).await
     }
 
     /// Ends this running attempt without an end entry after the same stop
     /// verdict every other settlement path reads.
-    pub(super) async fn mark_unsettled(&self, tx: &mut Tx, message: &str) -> Result<(), Error> {
+    pub(super) async fn mark_unsettled(
+        &self,
+        tx: &mut Tx,
+        message: &str,
+        checkpoint: Option<&RunCheckpoint>,
+    ) -> Result<(), Error> {
         let settlement = self
             .committed_stop(tx)
             .await?
             .unwrap_or_else(|| Settlement::unrecorded(message.to_owned()));
-        self.release_without_entry(tx, settlement).await
+        self.release_without_entry(tx, settlement, checkpoint).await
     }
 
     /// Writes a terminal state without an end entry, fenced by this attempt
@@ -1688,6 +1871,7 @@ impl BoundAttempt {
         &self,
         tx: &mut Tx,
         settlement: Settlement,
+        checkpoint: Option<&RunCheckpoint>,
     ) -> Result<(), Error> {
         let Settlement { status, end } = settlement;
         let RunEnd { error, failure, .. } = end;
@@ -1701,16 +1885,17 @@ impl BoundAttempt {
         let failure_reason = failure.map(|failure| failure_name(failure.reason));
         let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
         let retry_at = failure.and_then(|failure| failure.retry_at);
+        let checkpoint = checkpoint.map(serde_json::to_string).transpose()?;
         let released = sqlx::query_scalar!(
             "UPDATE runs SET status = ?2, answer = NULL, error = ?3, end_entry = NULL,
              usage_context_used = NULL, usage_context_size = NULL, usage_cost_currency = NULL,
              usage_cost_amount = NULL, usage_total_tokens = NULL, usage_input_tokens = NULL,
              usage_output_tokens = NULL, usage_thought_tokens = NULL,
              usage_cached_read_tokens = NULL, usage_cached_write_tokens = NULL,
-             failure_reason = ?4, failure_certainty = ?5, retry_at = ?6
-             WHERE id = ?1 AND status = 'running' AND segment = ?7
+             failure_reason = ?4, failure_certainty = ?5, retry_at = ?6, checkpoint = ?7
+             WHERE id = ?1 AND status = 'running' AND segment = ?8
                AND EXISTS (SELECT 1 FROM segments s
-                           WHERE s.id = ?7 AND s.thread = runs.thread
+                           WHERE s.id = ?8 AND s.thread = runs.thread
                              AND s.closed_at IS NULL)
              RETURNING thread",
             run_key,
@@ -1719,6 +1904,7 @@ impl BoundAttempt {
             failure_reason,
             failure_certainty,
             retry_at,
+            checkpoint,
             segment_key,
         )
         .fetch_optional(&mut **tx)
@@ -1883,12 +2069,19 @@ async fn resume_limit_reached(db: &mut SqliteConnection, thread: ThreadId) -> Re
     .await?)
 }
 
-/// Settles interrupted turns and continues work unless the user stopped it,
-/// the owning bot is no longer declared, or repeated interruptions exhausted
-/// automatic recovery.
-pub(super) async fn recover(
+/// Settles interrupted harness turns, preserving the home checkpoint commits
+/// their runs already produced in Git, and continues work unless the user
+/// stopped it, the owning bot is no longer declared, or repeated interruptions
+/// exhausted automatic recovery. Running repository runs are left untouched
+/// for the idle worker's `RunningClaim::RecoverRepo` path.
+#[expect(
+    clippy::too_many_lines,
+    reason = "startup settles every interrupted run and queues its continuation"
+)]
+pub(super) async fn recover_with(
     tx: &mut Tx,
     declared_bots: &super::bots::Declarations,
+    checkpoints: &std::collections::HashMap<RunId, RunCheckpoint>,
 ) -> Result<(), Error> {
     requests::withdraw_pending(tx, None, viz_protocol::Withdrawal::Restarted).await?;
     let running = sqlx::query!(
@@ -1899,7 +2092,7 @@ pub(super) async fn recover(
          FROM runs r
          JOIN threads t ON t.id = r.thread
          LEFT JOIN dreams d ON d.thread = t.id
-         WHERE r.status = 'running'",
+         WHERE r.status = 'running' AND r.kind <> 'repo'",
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -1913,6 +2106,9 @@ pub(super) async fn recover(
             .as_deref()
             .is_some_and(|bot| !declared_bots.is_declared(bot));
         let mut settlement = Settlement::interrupted();
+        if let Some(checkpoint) = checkpoints.get(&run) {
+            settlement.end.checkpoint = Some(checkpoint.clone());
+        }
         if row.stopped == 0
             && !undeclared_bot
             && origin == Origin::Resume
@@ -1922,7 +2118,7 @@ pub(super) async fn recover(
                 "Stopped resuming after 3 interruptions without progress. Send a message to continue.".into(),
             );
             BoundAttempt::settle_running(tx, thread, run, settlement, Watched::Unwatched).await?;
-            outbox::queue_answer(tx, run, outbox::Answer::GaveUp).await?;
+            <Workspace as BotHooks>::on_settled(tx, BotEvent::GaveUp { run }).await?;
             continue;
         }
         BoundAttempt::settle_running(tx, thread, run, settlement, Watched::Unwatched).await?;
@@ -1939,7 +2135,14 @@ pub(super) async fn recover(
                 },
             )
             .await?;
-            outbox::continue_answering(tx, run, continuation).await?;
+            <Workspace as BotHooks>::on_settled(
+                tx,
+                BotEvent::Continued {
+                    interrupted: run,
+                    continuation,
+                },
+            )
+            .await?;
         }
     }
     cancel_undeclared_bot_runs(tx, declared_bots).await
@@ -1969,7 +2172,8 @@ fn retry_target(
         | Origin::Message
         | Origin::Configure
         | Origin::Switch
-        | Origin::Open => Ok(None),
+        | Origin::Open
+        | Origin::Repo => Ok(None),
     }
 }
 
@@ -2075,12 +2279,20 @@ pub(in crate::workspace) async fn cancel_queued(
     .fetch_all(&mut **tx)
     .await?;
     for run in answering {
-        outbox::queue_answer(tx, RunId::from_stored(&run)?, outbox::Answer::Stopped).await?;
+        <Workspace as BotHooks>::on_settled(
+            tx,
+            BotEvent::Settled {
+                run: RunId::from_stored(&run)?,
+                status: RunStatus::Cancelled,
+                answer: None,
+            },
+        )
+        .await?;
     }
     let cancelled = sqlx::query!(
         "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
          WHERE thread = ?1 AND status = 'queued'
-           AND kind NOT IN ('configure', 'switch', 'open')
+           AND kind NOT IN ('configure', 'switch', 'open', 'repo')
            AND (?2 IS NULL OR id = ?2)",
         thread_key,
         run_key,
@@ -2092,27 +2304,6 @@ pub(in crate::workspace) async fn cancel_queued(
         tx.dirty.run(thread);
     }
     Ok(returned)
-}
-
-/// What an idle worker does with its thread's runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Claim {
-    Nothing,
-    /// Take the next pending run.
-    Start(RunId),
-    /// End a run no worker is on: settling it failed. It holds the slot until
-    /// then.
-    Orphan(RunId),
-}
-
-/// Decide for a worker that is on no run itself.
-#[must_use]
-pub(super) const fn claim(active: Option<RunId>, next: Option<RunId>) -> Claim {
-    match (active, next) {
-        (Some(run), _) => Claim::Orphan(run),
-        (None, Some(run)) => Claim::Start(run),
-        (None, None) => Claim::Nothing,
-    }
 }
 
 /// What stopping a thread, or one of its runs, touched.
@@ -2259,6 +2450,7 @@ pub(super) fn decide_settle(signals: Signals, turn: Result<TurnEnd, RunError>) -
             error,
             failure: None,
             usage,
+            checkpoint: None,
         },
     }
 }
@@ -2288,6 +2480,7 @@ impl Settlement {
                 }),
                 answer: None,
                 usage: None,
+                checkpoint: None,
             },
         }
     }
@@ -2314,6 +2507,7 @@ impl Settlement {
                 failure: Some(failure),
                 answer: None,
                 usage: None,
+                checkpoint: None,
             },
         }
     }
@@ -2351,6 +2545,7 @@ impl Settlement {
                 failure: None,
                 answer: None,
                 usage: None,
+                checkpoint: None,
             },
         }
     }
@@ -2377,7 +2572,7 @@ pub(in crate::workspace) async fn clone_settled_runs(
                 failure_certainty, retry_at, stop_requested_at
          FROM runs
          WHERE thread = ?1 AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-           AND kind NOT IN ('configure', 'switch', 'open')
+           AND kind NOT IN ('configure', 'switch', 'open', 'repo')
          ORDER BY seq ASC",
         source_key,
     )

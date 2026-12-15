@@ -300,7 +300,12 @@ async fn introduce_message(
         Origin::Message => "from your owner on Discord",
         Origin::Reminder => "a reminder you set",
         Origin::Schedule => "from one of your schedules",
-        Origin::Resume | Origin::Unprompted | Origin::Configure | Origin::Switch | Origin::Open => {
+        Origin::Resume
+        | Origin::Unprompted
+        | Origin::Configure
+        | Origin::Switch
+        | Origin::Open
+        | Origin::Repo => {
             return Ok(None);
         }
     };

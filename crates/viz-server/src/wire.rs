@@ -55,13 +55,18 @@ const fn git_failure(error: &Error) -> Option<viz_protocol::GitFailure> {
     };
     Some(match error {
         Git::Busy => Failure::Busy,
-        Git::Dirty => Failure::Dirty,
+        Git::Dirty | Git::UncommittedChanges => Failure::Dirty,
         Git::Conflicted => Failure::Conflicted,
         Git::Cancelled => Failure::Cancelled,
         Git::Bare | Git::NotRepository => Failure::NotRepository,
         Git::Invalid(_) => Failure::Invalid,
         Git::Hook(_) => Failure::Hook,
-        Git::Git { .. } | Git::Io(_) | Git::Worker(_) | Git::Watch(_) => Failure::Unavailable,
+        Git::Git { .. }
+        | Git::Io(_)
+        | Git::Worker(_)
+        | Git::Watch(_)
+        | Git::RevertAbort(_)
+        | Git::PostCommit(_) => Failure::Unavailable,
     })
 }
 

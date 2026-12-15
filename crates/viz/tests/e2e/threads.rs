@@ -3470,6 +3470,7 @@ async fn a_retried_prompt_replays_its_frozen_delivery_envelope() -> Result<()> {
             repo.join("SOUL.md"),
             "You are terse.\nFrozen soul marker.\n",
         )?;
+        commit_files(&repo, "freeze soul", &["SOUL.md"])?;
         fs::write(
             daemon.root.path().join("USER.md"),
             "Frozen profile marker.\n",
@@ -3504,6 +3505,7 @@ async fn a_retried_prompt_replays_its_frozen_delivery_envelope() -> Result<()> {
         repo.join("SOUL.md"),
         "You are terse.\nMutated soul marker.\n",
     )?;
+    commit_files(&repo, "mutate soul", &["SOUL.md"])?;
     fs::write(
         daemon.root.path().join("USER.md"),
         "Mutated profile marker.\n",
@@ -4026,6 +4028,7 @@ async fn a_retry_that_finishes_records_what_the_replayed_message_told_the_bot() 
         let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
         complete(&client, home, "hello").await?;
         fs::write(repo.join("SOUL.md"), "You are terse.\nFirst change.\n")?;
+        commit_files(&repo, "first change", &["SOUL.md"])?;
         send(&client, home, &prompt).await?;
         wait_file(&release.with_extension("started")).await?;
         anyhow::Ok((repo, home))
@@ -4037,6 +4040,7 @@ async fn a_retry_that_finishes_records_what_the_replayed_message_told_the_bot() 
     server.wait().await?;
     fs::write(&release, "")?;
     fs::write(repo.join("SOUL.md"), "You are terse.\nSecond change.\n")?;
+    commit_files(&repo, "second change", &["SOUL.md"])?;
 
     let mut restarted = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {

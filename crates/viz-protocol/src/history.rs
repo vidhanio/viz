@@ -290,6 +290,16 @@ impl<'de> Deserialize<'de> for StopReason {
     }
 }
 
+/// The outcome of committing a bot's changed files before its run settled.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunCheckpoint {
+    /// The changed files are in this commit.
+    Committed { commit: String },
+    /// Committing the changed files failed.
+    Failed { error: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RunEnd {
     pub stop_reason: Option<StopReason>,
@@ -300,6 +310,10 @@ pub struct RunEnd {
     pub failure: Option<RunFailure>,
     pub answer: Option<String>,
     pub usage: Option<TurnUsage>,
+    /// The bot commit that stored the files this run changed, or why that
+    /// commit failed. Absent when the run changed no bot files.
+    #[serde(default)]
+    pub checkpoint: Option<RunCheckpoint>,
 }
 
 /// Why a run failed, in terms a caller can act on.

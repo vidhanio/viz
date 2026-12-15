@@ -53,8 +53,13 @@ impl Workspace {
                 Ok(dream) => next = next.min(dream.unwrap_or(next)),
                 Err(error) => tracing::warn!(%error, "starting due dreams"),
             }
-            match self.advance_dreams().await {
-                Ok(dreaming) => wakes.extend(dreaming),
+            match self.advance_dreams(now).await {
+                Ok((dreaming, dream_next)) => {
+                    wakes.extend(dreaming);
+                    if let Some(at) = dream_next {
+                        next = next.min(at);
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, "moving dreams on");
                     next = next.min(retry);

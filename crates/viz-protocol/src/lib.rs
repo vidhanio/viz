@@ -66,8 +66,9 @@ pub use git::{
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, EntryReaction,
     HighlightSpan, ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, PromptCause,
-    ReactionAuthor, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, SearchHit,
-    SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
+    ReactionAuthor, RunCheckpoint, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason,
+    SearchHit, SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage,
+    UsageCost,
 };
 pub use ids::{
     BlobDigest, BotHandle, DraftId, DreamId, EntryId, EnvironmentId, HarnessRequestId, HostId,

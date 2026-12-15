@@ -6,11 +6,13 @@
 use std::sync::Arc;
 
 use viz_protocol::{
-    Body, CompactionStatus, EntryId, Prompt as PromptBody, SegmentId, StopReason, ThreadId,
+    Body, CompactionStatus, EntryId, Prompt as PromptBody, RunCheckpoint, SegmentId, StopReason,
+    ThreadId,
 };
 
 use super::{
     Workspace,
+    bots::BotHooks,
     db::Tx,
     delivery::{ClaimInput, Delivery, Draft, Message},
     harnesses::Catalogs,
@@ -32,6 +34,12 @@ use crate::{
     error::Error,
     wire::{NewEntry, RunStatus},
 };
+
+#[derive(Debug)]
+pub(super) struct FinishFailure {
+    pub(super) error: Error,
+    pub(super) checkpoint: Option<RunCheckpoint>,
+}
 
 impl Workspace {
     /// Saves output the harness sent on its own as a turn of its own, before
@@ -99,11 +107,12 @@ impl Workspace {
             .await;
         turn.unresolved = unresolved;
         let presence = PresenceUpdate::of_control(&control);
-        let result = self.finish(thread, &turn, Ok(finished), presence).await;
-        if let Err(error) = &result {
-            self.abandon(thread, attempt, error).await;
+        if let Err(failure) = self.finish(thread, &turn, Ok(finished), presence).await {
+            let FinishFailure { error, checkpoint } = failure;
+            self.abandon(thread, attempt, &error, checkpoint).await;
+            return Err(error);
         }
-        result
+        Ok(())
     }
 
     /// Commit the turn's final transcript, snapshot, end entry, request
@@ -114,13 +123,20 @@ impl Workspace {
     /// the transaction, the final entries and end entry are staged; nothing
     /// they contain is durable until it commits. A prompt failure is settled
     /// here too; only staging or transaction errors are left for `abandon`.
+    /// Finishes a turn, keeping the checkpoint that was committed before a
+    /// settlement failure so [`Self::abandon`] can preserve it.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::excessive_nesting,
+        reason = "one settlement path keeps output, end entry, and checkpoint evidence atomic"
+    )]
     pub(super) async fn finish(
         self: &Arc<Self>,
         thread: ThreadId,
         turn: &Turn,
         finished: Result<Finished, Error>,
         presence: PresenceUpdate,
-    ) -> Result<(), Error> {
+    ) -> Result<(), FinishFailure> {
         let attempt = turn.attempt();
         let run = attempt.run;
         // A prompt that failed after the turn began still has a real outcome
@@ -151,45 +167,63 @@ impl Workspace {
             // Shutdown cut the turn short. It stays running, exactly as after
             // a crash, so startup recovery is the one place that settles it
             // and queues its continuation. Its last output is kept.
-            return self.publish(binding, batches, None, presence).await;
+            return self
+                .publish(binding, batches, None, presence)
+                .await
+                .map_err(|error| FinishFailure {
+                    error,
+                    checkpoint: None,
+                });
         }
         // A bot's files are committed before its run settles, so whoever
         // sees the run settle sees its commit.
-        self.commit_bot_run(thread, run).await;
-        let settlement = runs::decide_settle(
+        let checkpoint = self.before_settle(thread, run).await;
+        let mut settlement = runs::decide_settle(
             Signals {
                 steered: turn.steer.is_cancelled(),
             },
             end,
         );
-        // Stage the turn's final output first: entry ids sort commits, so
-        // every output entry must precede its run's end entry.
-        let staged = self.stage(binding, batches, None).await?;
-        let natural_end =
-            PreparedEntry::stage(&self.blobs, &NewEntry::Run(settlement.end.clone())).await?;
-        let unresolved = turn.unresolved.clone();
-        let ws = Arc::clone(self);
-        self.db
-            .write(move |mut tx| async move {
-                let committed = match staged {
-                    Some(staged) => staged.commit(&mut tx, &ws.catalog, presence).await?,
-                    // Settled already, by recovery: only the turn's
-                    // bookkeeping is left.
-                    None => PublishResult::Fenced,
-                };
-                if committed == PublishResult::Committed {
-                    for id in unresolved {
-                        super::requests::withdraw_gone(&mut tx, thread, id, false).await?;
+        settlement.end.checkpoint = checkpoint.clone();
+        let settled: Result<(), Error> = async {
+            // Stage the turn's final output first: entry ids sort commits, so
+            // every output entry must precede its run's end entry.
+            let staged = self.stage(binding, batches, None).await?;
+            let natural_end =
+                PreparedEntry::stage(&self.blobs, &NewEntry::Run(settlement.end.clone())).await?;
+            let unresolved = turn.unresolved.clone();
+            let ws = Arc::clone(self);
+            self.db
+                .write(move |mut tx| async move {
+                    let committed = match staged {
+                        Some(staged) => staged.commit(&mut tx, &ws.catalog, presence).await?,
+                        // Settled already, by recovery: only the turn's
+                        // bookkeeping is left.
+                        None => PublishResult::Fenced,
+                    };
+                    if committed == PublishResult::Committed {
+                        for id in unresolved {
+                            super::requests::withdraw_gone(&mut tx, thread, id, false).await?;
+                        }
+                        let watched = Watched::of(tx.is_watched(thread));
+                        attempt
+                            .settle_run(
+                                &mut tx,
+                                thread,
+                                settlement,
+                                natural_end,
+                                watched,
+                                delivered,
+                            )
+                            .await?;
                     }
-                    let watched = Watched::of(tx.is_watched(thread));
-                    attempt
-                        .settle_run(&mut tx, thread, settlement, natural_end, watched, delivered)
-                        .await?;
-                }
-                tx.set_live(thread, None);
-                tx.commit(())
-            })
-            .await
+                    tx.set_live(thread, None);
+                    tx.commit(())
+                })
+                .await
+        }
+        .await;
+        settled.map_err(|error| FinishFailure { error, checkpoint })
     }
 
     /// Fallback when [`Self::finish`] fails: a run left `running` would make
@@ -197,15 +231,23 @@ impl Workspace {
     /// Settles it as orphaned, with its end entry, lifecycle, and follow-ups,
     /// like any other run; only if that fails too is it marked failed with a
     /// bare update. It keeps the originating bound attempt's fence.
+    /// Fallback settlement that preserves the checkpoint already committed
+    /// in memory, falling back to Git only when none was passed.
     pub(super) async fn abandon(
         self: &Arc<Self>,
         thread: ThreadId,
         attempt: BoundAttempt,
         error: &Error,
+        checkpoint: Option<RunCheckpoint>,
     ) {
         let run = attempt.run;
         let message = format!("settling the run failed: {}", viz_rpc::report(error));
-        let natural = Settlement::orphaned();
+        let checkpoint = match checkpoint {
+            Some(checkpoint) => Some(checkpoint),
+            None => self.existing_checkpoint(thread, run).await,
+        };
+        let mut natural = Settlement::orphaned();
+        natural.end.checkpoint = checkpoint.clone();
         let prepared = match PreparedEntry::inline(&NewEntry::Run(natural.end.clone())) {
             Ok(prepared) => prepared,
             Err(staging) => {
@@ -229,10 +271,13 @@ impl Workspace {
             .await;
         if let Err(settling) = settled {
             tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
+            let checkpoint = checkpoint.clone();
             if let Err(error) = self
                 .db
                 .write(move |mut tx| async move {
-                    attempt.mark_unsettled(&mut tx, &message).await?;
+                    attempt
+                        .mark_unsettled(&mut tx, &message, checkpoint.as_ref())
+                        .await?;
                     tx.set_live(thread, None);
                     tx.commit(())
                 })
@@ -275,7 +320,7 @@ impl Workspace {
             .render_prompt(head.prompt(), cwd, &files)
             .await?;
         let instructions = bound.session.pending_instructions().map(str::to_owned);
-        let briefing = self.brief_bot(thread, bound.segment).await?;
+        let briefing = self.prepare_context(thread, bound.segment).await?;
         Ok(ClaimInput {
             briefing,
             draft: Draft {

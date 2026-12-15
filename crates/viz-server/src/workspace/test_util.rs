@@ -782,12 +782,12 @@ impl Sim {
         &self,
         thread: ThreadId,
     ) -> Result<(RunId, Prompt), TestError> {
-        let (_, head) = self
+        let Some(Head::Prompt(head)) = self
             .ws
             .db
-            .read(async move |db| runs::next(db, thread).await)
-            .await?;
-        let Some(Head::Prompt(head)) = head else {
+            .read(async move |db| runs::next_queued(db, thread).await)
+            .await?
+        else {
             return Err(TestError::invalid("no prompt run at the head of the queue"));
         };
         let head = head.stage(&self.ws.blobs).await?;
@@ -844,7 +844,12 @@ impl Sim {
             .await?
             .ok_or_else(|| TestError::not_found(format!("no running attempt for run {run}")))?;
         self.ws
-            .abandon(thread, attempt, &Error::Unavailable(message.to_owned()))
+            .abandon(
+                thread,
+                attempt,
+                &Error::Unavailable(message.to_owned()),
+                None,
+            )
             .await;
         Ok(())
     }
@@ -958,7 +963,8 @@ impl Sim {
         );
         self.ws
             .finish(thread, &turn.inner, Ok(finished), presence)
-            .await?;
+            .await
+            .map_err(|failure| TestError::from(failure.error))?;
         Ok(())
     }
 }
@@ -1024,7 +1030,7 @@ impl TestTx {
             &mut self.inner,
             &threads::NewThread {
                 id: thread,
-                harness,
+                harness: Some(harness),
                 checkout: &checkout,
                 project,
                 parent: None,

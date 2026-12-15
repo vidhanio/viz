@@ -575,8 +575,7 @@ impl Handle<ReadBotHistory> for Server {
 impl Handle<RevertBot> for Server {
     async fn handle(&self, _: &CallCtx, input: RevertBot) -> Result<BotCommit, Error> {
         self.workspace
-            .bots
-            .revert(input.handle, input.revision)
+            .revert_bot(input.handle, input.revision)
             .await
     }
 }

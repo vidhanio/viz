@@ -349,6 +349,7 @@ pub(super) const fn run_end() -> EntryData {
         error: None,
         failure: None,
         answer: None,
+        checkpoint: None,
     })
 }
 

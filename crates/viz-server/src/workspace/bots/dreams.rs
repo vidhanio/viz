@@ -18,30 +18,30 @@
 //!    `DREAMS.md`. A thread that did not finish is discarded.
 //! 4. Its worktree and branch are released only once its outcome commits.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use sqlx::SqliteConnection;
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use viz_git::{Merge, Repository, WorktreeRemoval};
 use viz_protocol::{
-    BotHandle, Dream, DreamId, DreamIdle, DreamSettings, DreamState, EntryId, Prompt, ThreadId,
+    BotHandle, Dream, DreamId, DreamIdle, DreamSettings, DreamState, EntryId, Prompt,
+    RunCheckpoint, RunId, ThreadId,
 };
 
 use super::{
     super::{StoredId, Work, Workspace, runs, threads, transcript},
-    Change, Owner,
+    RepoOp,
     schedules::{FirstSeen, Timer, Timing},
-    signature,
 };
 use crate::error::Error;
 
 /// How long a bot's home stays idle after new activity before it dreams,
 /// unless its declaration says otherwise.
 const AFTER_IDLE: SignedDuration = SignedDuration::from_hours(2);
+
+/// How long a failed dream integration waits before it may be retried.
+pub(super) const INTEGRATION_RETRY_MS: i64 = 60_000;
 
 /// A `[dream]` table in a bot declaration.
 #[derive(Debug, Default, Deserialize)]
@@ -159,207 +159,50 @@ impl Trigger {
     }
 }
 
-/// A change to a dream's checkout, for the repository owner to make.
-pub(super) enum DreamChange {
-    /// Commits the bot's edits and checks out the dream's branch at its
-    /// `HEAD`, or finds it checked out already; replies with its base.
-    Prepare {
-        handle: BotHandle,
-        dream: DreamId,
-        reply: oneshot::Sender<Result<String, Error>>,
-    },
-    /// Commits the dream's worktree and merges its branch into the bot.
-    Integrate {
-        handle: BotHandle,
-        dream: DreamId,
-        reply: oneshot::Sender<Result<Integration, Error>>,
-    },
-    /// Removes the dream's worktree and branch, if they remain.
-    Release {
-        handle: BotHandle,
-        dream: DreamId,
-        reply: oneshot::Sender<Result<(), Error>>,
-    },
-}
-
 /// How merging a dream back ended.
-pub(super) enum Integration {
-    /// Its branch, at `result`, is in the bot's history.
-    Merged { result: String },
-    /// Its branch, at `result`, conflicted, and is kept.
-    Conflicted { result: String },
+#[derive(Debug, Clone)]
+pub(in crate::workspace) enum IntegrateOutcome {
+    /// Its branch is in the bot's history at the new merge commit.
+    Merged { commit: String },
+    /// Its branch, at the new conflict commit, conflicted, and is kept.
+    Conflicted { commit: String },
+    /// Its branch was already in the bot's history at `commit`.
+    AlreadyMerged { commit: String },
 }
 
-impl Integration {
+impl IntegrateOutcome {
     /// The state a dream settles in when its merge ends so.
-    const fn state(&self) -> &'static str {
+    pub(in crate::workspace) const fn state(&self) -> &'static str {
         match self {
-            Self::Merged { .. } => "integrated",
+            Self::Merged { .. } | Self::AlreadyMerged { .. } => "integrated",
             Self::Conflicted { .. } => "conflicted",
         }
     }
 
-    /// The dream's branch, as it was merged.
-    fn result(&self) -> &str {
+    /// The actual home commit that contains the integration.
+    pub(in crate::workspace) fn commit(&self) -> &str {
         match self {
-            Self::Merged { result } | Self::Conflicted { result } => result,
-        }
-    }
-}
-
-/// The branch a dream works on.
-fn branch(dream: DreamId) -> String {
-    format!("dream/{dream}")
-}
-
-impl Owner {
-    /// Where `handle`'s dream `dream` is checked out.
-    fn dream_path(&self, handle: &BotHandle, dream: DreamId) -> PathBuf {
-        self.dir
-            .join(".dreams")
-            .join(handle.as_str())
-            .join(dream.to_string())
-    }
-
-    pub(super) async fn dream(&self, change: DreamChange, cancel: &CancellationToken) {
-        match change {
-            DreamChange::Prepare {
-                handle,
-                dream,
-                reply,
-            } => drop(reply.send(self.prepare(&handle, dream, cancel).await)),
-            DreamChange::Integrate {
-                handle,
-                dream,
-                reply,
-            } => drop(reply.send(self.integrate(&handle, dream, cancel).await)),
-            DreamChange::Release {
-                handle,
-                dream,
-                reply,
-            } => drop(reply.send(self.release(&handle, dream, cancel).await)),
+            Self::Merged { commit }
+            | Self::Conflicted { commit }
+            | Self::AlreadyMerged { commit } => commit,
         }
     }
 
-    async fn prepare(
-        &self,
-        handle: &BotHandle,
-        dream: DreamId,
-        cancel: &CancellationToken,
-    ) -> Result<String, Error> {
-        let repository = self.save(handle, cancel).await?;
-        let branch = branch(dream);
-        let path = self.dream_path(handle, dream);
-        if tokio::fs::try_exists(&path).await? {
-            // Checked out before a restart; nothing is committed on it yet.
-            return Ok(repository.resolve(&branch, cancel).await?);
-        }
-        if repository.resolve(&branch, cancel).await.is_ok() {
-            // Claimed before a restart, but never checked out.
-            repository.discard_branch(&branch, cancel).await?;
-        }
-        let base = repository
-            .head(cancel)
-            .await?
-            .ok_or(Error::NoBot(handle.clone()))?;
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        repository
-            .add_worktree_from(&path, &branch, &base, cancel)
-            .await?;
-        Ok(base)
+    /// Whether the integration left the bot's working tree clean.
+    pub(in crate::workspace) const fn is_merged(&self) -> bool {
+        !matches!(self, Self::Conflicted { .. })
     }
 
-    async fn integrate(
-        &self,
-        handle: &BotHandle,
-        dream: DreamId,
-        cancel: &CancellationToken,
-    ) -> Result<Integration, Error> {
-        let branch = branch(dream);
-        let path = self.dream_path(handle, dream);
-        let dreamt = Repository::discover(&path, cancel).await?;
-        dreamt
-            .commit_all(&format!("Dream {dream}"), signature(handle), cancel)
-            .await?;
-        let result = dreamt.resolve("HEAD", cancel).await?;
-        let home = self.save(handle, cancel).await?;
-        let message = format!("Integrate dream {dream}");
-        match home
-            .merge(&branch, &message, signature(handle), cancel)
-            .await?
-        {
-            Merge::Merged => Ok(Integration::Merged { result }),
-            Merge::Conflicted { paths } => {
-                self.note_conflict(handle, dream, &paths).await?;
-                self.commit(handle, &format!("Dream {dream} conflicted"), cancel)
-                    .await?;
-                Ok(Integration::Conflicted { result })
+    /// The commit evidence a new merge or conflict produces.
+    pub(in crate::workspace) fn checkpoint(&self) -> Option<RunCheckpoint> {
+        match self {
+            Self::Merged { commit } | Self::Conflicted { commit } => {
+                Some(RunCheckpoint::Committed {
+                    commit: commit.clone(),
+                })
             }
+            Self::AlreadyMerged { .. } => None,
         }
-    }
-
-    /// Adds the note that `dream` conflicted to the bot's `DREAMS.md`,
-    /// unless it is there already.
-    async fn note_conflict(
-        &self,
-        handle: &BotHandle,
-        dream: DreamId,
-        paths: &[String],
-    ) -> Result<(), Error> {
-        let diary = self.dir.join(handle.as_str()).join("DREAMS.md");
-        let mut text = match tokio::fs::read_to_string(&diary).await {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
-        };
-        let key = format!("<!-- viz:dream {dream} -->");
-        if text.contains(&key) {
-            return Ok(());
-        }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        let note = format!(
-            "\n## Dream {dream} conflicted\n\n{key}\n\
-             It changed {} where you changed them too while it dreamt, so it was \
-             not merged. Its work is kept on branch `{}`, checked out at `{}`.\n",
-            paths.join(", "),
-            branch(dream),
-            self.dream_path(handle, dream).display()
-        );
-        text.push_str(&note);
-        tokio::fs::write(&diary, text).await?;
-        Ok(())
-    }
-
-    async fn release(
-        &self,
-        handle: &BotHandle,
-        dream: DreamId,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        let home = Repository::discover(&self.dir.join(handle.as_str()), cancel).await?;
-        let path = self.dream_path(handle, dream);
-        if tokio::fs::try_exists(&path).await? {
-            home.remove_worktree_with(&path, WorktreeRemoval::Discard, cancel)
-                .await?;
-        }
-        let branch = branch(dream);
-        if home.resolve(&branch, cancel).await.is_ok() {
-            home.discard_branch(&branch, cancel).await?;
-        }
-        Ok(())
-    }
-}
-
-impl super::Bots {
-    async fn change_dream<T>(
-        &self,
-        change: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> DreamChange,
-    ) -> Result<T, Error> {
-        self.ask(|reply| Change::Dream(change(reply))).await
     }
 }
 
@@ -431,6 +274,13 @@ impl HomeActivity {
     }
 }
 
+/// The integration run a dreaming bot home currently links to.
+struct IntegrationLink<'a> {
+    run: Option<&'a [u8]>,
+    status: &'a str,
+    retry_at: Option<i64>,
+}
+
 /// A `dreams` row the timer task moves on.
 struct Row {
     id: Vec<u8>,
@@ -438,6 +288,9 @@ struct Row {
     state: String,
     thread: Option<Vec<u8>>,
     result: Option<String>,
+    integration_run: Option<Vec<u8>>,
+    integration_retry_at: Option<i64>,
+    integration_status: String,
 }
 
 impl Row {
@@ -452,7 +305,7 @@ impl Row {
             ("dreaming", None, None) | ("discarded", _, None) => DreamState::Discarded,
             ("integrated", _, Some(revision)) => DreamState::Integrated { revision },
             ("conflicted", _, Some(_)) => DreamState::Conflicted {
-                branch: branch(id),
+                branch: super::Bots::branch(id),
                 path: dreams
                     .join(bot.as_str())
                     .join(id.to_string())
@@ -661,8 +514,11 @@ impl Workspace {
                 let bot = bot.as_str();
                 sqlx::query_as!(
                     Row,
-                    "SELECT id, bot, state, thread, result FROM dreams
-                     WHERE bot = ?1 ORDER BY id DESC",
+                    "SELECT d.id, d.bot, d.state, d.thread, d.result, d.integration_run,
+                            d.integration_retry_at,
+                            COALESCE(r.status, '') AS \"integration_status!\"
+                     FROM dreams d LEFT JOIN runs r ON r.id = d.integration_run
+                     WHERE d.bot = ?1 ORDER BY d.id DESC",
                     bot
                 )
                 .fetch_all(&mut *db)
@@ -675,58 +531,181 @@ impl Workspace {
     }
 
     /// Moves every unsettled dream on as far as it can go now, and returns
-    /// the work whose commits may move them further: their threads'.
-    pub(super) async fn advance_dreams(&self) -> Result<Vec<Work>, Error> {
+    /// the work whose commits may move them further and the next integration
+    /// retry time.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass reads every dream's integration link and schedules its next move"
+    )]
+    pub(super) async fn advance_dreams(
+        &self,
+        now: Timestamp,
+    ) -> Result<(Vec<Work>, Option<Timestamp>), Error> {
         let dreams = self.bots.dreams();
         let unsettled = self
             .db
             .read(async move |db| {
-                sqlx::query_as!(
+                Ok(sqlx::query_as!(
                     Row,
-                    "SELECT id, bot, state, thread, result FROM dreams
-                     WHERE state IN ('preparing', 'dreaming') ORDER BY id"
+                    "SELECT d.id, d.bot, d.state, d.thread, d.result, d.integration_run,
+                            d.integration_retry_at,
+                            COALESCE(r.status, '') AS \"integration_status!\"
+                     FROM dreams d LEFT JOIN runs r ON r.id = d.integration_run
+                     WHERE d.state IN ('preparing', 'dreaming') ORDER BY d.id"
                 )
                 .fetch_all(&mut *db)
-                .await?
-                .into_iter()
-                .map(|row| row.into_wire(&dreams))
-                .collect::<Result<Vec<_>, Error>>()
+                .await?)
             })
             .await?;
         let mut watch = Vec::new();
-        for dream in unsettled {
+        let mut next = None;
+        for row in unsettled {
+            let integration_run = row.integration_run.clone();
+            let integration_retry_at = row.integration_retry_at;
+            let integration_status = row.integration_status.clone();
+            let dream = row.into_wire(&dreams)?;
             if !self.bots.declarations.settings.contains_key(&dream.bot) {
                 continue;
             }
             let moved = match dream.state {
-                DreamState::Preparing => self.prepare_dream(&dream).await.map(Some),
-                DreamState::Dreaming { thread } => self.settle_dream(&dream, thread).await,
-                DreamState::Discarded => self.discard_dream(&dream).await.map(|()| None),
-                DreamState::Integrated { .. } | DreamState::Conflicted { .. } => Ok(None),
+                DreamState::Preparing => self
+                    .prepare_dream(&dream)
+                    .await
+                    .map(|thread| (Some(Work::Thread(thread)), None)),
+                DreamState::Dreaming { thread } => {
+                    self.advance_dreaming(
+                        &dream,
+                        thread,
+                        IntegrationLink {
+                            run: integration_run.as_deref(),
+                            status: &integration_status,
+                            retry_at: integration_retry_at,
+                        },
+                        now,
+                    )
+                    .await
+                }
+                DreamState::Discarded
+                | DreamState::Integrated { .. }
+                | DreamState::Conflicted { .. } => Ok((None, None)),
             };
             match moved {
-                Ok(Some(thread)) => watch.push(Work::Thread(thread)),
-                Ok(None) => {}
+                Ok((work, later)) => {
+                    watch.extend(work);
+                    next = next.into_iter().chain(later).min();
+                }
                 Err(error) => {
                     tracing::warn!(%error, dream = %dream.id, bot = %dream.bot, "moving a dream on");
                 }
             }
         }
-        Ok(watch)
+        Ok((watch, next))
+    }
+
+    /// Moves a dreaming thread toward integration, respecting an existing
+    /// integration run and its retry cooldown.
+    async fn advance_dreaming(
+        &self,
+        dream: &Dream,
+        thread: ThreadId,
+        link: IntegrationLink<'_>,
+        now: Timestamp,
+    ) -> Result<(Option<Work>, Option<Timestamp>), Error> {
+        match link.status {
+            "queued" | "running" | "completed" => return Ok((None, None)),
+            "failed" => {
+                if let Some(at) = link.retry_at
+                    && at > now.as_millisecond()
+                {
+                    return Ok((
+                        None,
+                        Some(Timestamp::from_millisecond(at).map_err(Error::corrupt)?),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        match self.ended_run(thread).await?.as_deref() {
+            None => Ok((Some(Work::Thread(thread)), None)),
+            Some("completed") => {
+                self.queue_integration(dream, link.run).await?;
+                Ok((None, None))
+            }
+            Some(_) => {
+                self.discard_dream(dream).await?;
+                Ok((None, None))
+            }
+        }
+    }
+
+    /// Queues a fresh integration run when the linked one is absent,
+    /// cancelled, or past its retry cooldown.
+    async fn queue_integration(
+        &self,
+        dream: &Dream,
+        previous: Option<&[u8]>,
+    ) -> Result<Option<RunId>, Error> {
+        let home = self.home_spec(dream.bot.clone())?;
+        let dream_id = dream.id;
+        let previous = previous.map(<[u8]>::to_vec);
+        self.db
+            .write(move |mut tx| async move {
+                let key = dream_id.stored();
+                let row = sqlx::query!(
+                    "SELECT d.state, d.integration_run, d.integration_retry_at,
+                            COALESCE(r.status, '') AS \"integration_status!\"
+                     FROM dreams d LEFT JOIN runs r ON r.id = d.integration_run
+                     WHERE d.id = ?1",
+                    key,
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(row) = row else {
+                    return tx.commit(None);
+                };
+                if row.state != "dreaming" || row.integration_run.as_deref() != previous.as_deref()
+                {
+                    return tx.commit(None);
+                }
+                match row.integration_status.as_str() {
+                    "queued" | "running" | "completed" => return tx.commit(None),
+                    "failed"
+                        if row
+                            .integration_retry_at
+                            .is_some_and(|at| at > crate::workspace::now()) =>
+                    {
+                        return tx.commit(None);
+                    }
+                    _ => {}
+                }
+                let thread = home.ensure_home_row(&mut tx).await?.thread();
+                let run = RunId::new();
+                runs::ControlRun::repo(
+                    &mut tx,
+                    thread,
+                    run,
+                    &RepoOp::IntegrateDream { dream: dream_id },
+                )
+                .await?;
+                sqlx::query!(
+                    "UPDATE dreams SET integration_run = ?2, integration_retry_at = NULL
+                     WHERE id = ?1",
+                    key,
+                    run.stored(),
+                )
+                .execute(&mut *tx)
+                .await?;
+                tx.dirty.work(Work::Dreams);
+                tx.commit(Some(run))
+            })
+            .await
     }
 
     /// Checks out `dream`'s branch and starts its thread there.
     async fn prepare_dream(&self, dream: &Dream) -> Result<ThreadId, Error> {
         let (id, bot) = (dream.id, dream.bot.clone());
-        let base = self
-            .bots
-            .change_dream(|reply| DreamChange::Prepare {
-                handle: bot.clone(),
-                dream: id,
-                reply,
-            })
-            .await?;
-        let runner = self.bot_runner(bot.clone())?;
+        let base = self.bots.prepare_dream(&bot, id, &self.closing).await?;
+        let runner = self.bot_runner(&bot)?;
         let path = self.bots.dreams().join(bot.as_str()).join(id.to_string());
         let thread = ThreadId::new();
         self.db
@@ -766,20 +745,37 @@ impl Workspace {
             .await
     }
 
-    /// Merges `dream` back once its thread finished, or discards it when the
-    /// thread did not. Returns its thread while it is still working.
-    async fn settle_dream(
-        &self,
-        dream: &Dream,
-        thread: ThreadId,
-    ) -> Result<Option<ThreadId>, Error> {
-        let thread_key = thread.stored();
-        let ended = self
+    /// Removes leftover worktrees and branches for dreams already settled as
+    /// integrated, which a crash between SQLite settlement and cleanup leaves.
+    pub(in crate::workspace) async fn cleanup_integrated_dreams(&self) -> Result<(), Error> {
+        let settled: Vec<(Vec<u8>, String)> = self
             .db
+            .read(async |db| {
+                Ok(
+                    sqlx::query_as("SELECT id, bot FROM dreams WHERE state = 'integrated'")
+                        .fetch_all(&mut *db)
+                        .await?,
+                )
+            })
+            .await?;
+        for (id, bot) in settled {
+            let id = DreamId::from_stored(&id)?;
+            let bot: BotHandle = bot.parse().map_err(Error::corrupt)?;
+            if let Err(error) = self.bots.release_dream(&bot, id, &self.closing).await {
+                tracing::warn!(%error, %id, %bot, "cleaning up an integrated dream");
+            }
+        }
+        Ok(())
+    }
+
+    /// The status of the thread's last ended run, or `None` while it works.
+    async fn ended_run(&self, thread: ThreadId) -> Result<Option<String>, Error> {
+        let thread_key = thread.stored();
+        self.db
             .read(async move |db| {
                 Ok(sqlx::query_scalar!(
                     "SELECT status FROM runs WHERE thread = ?1
-                       AND kind NOT IN ('configure', 'switch', 'open')
+                       AND kind NOT IN ('configure', 'switch', 'open', 'repo')
                        AND NOT EXISTS (SELECT 1 FROM runs WHERE thread = ?1
                                        AND status IN ('queued', 'running'))
                      ORDER BY seq DESC LIMIT 1",
@@ -788,46 +784,7 @@ impl Workspace {
                 .fetch_optional(&mut *db)
                 .await?)
             })
-            .await?;
-        match ended.as_deref() {
-            None => Ok(Some(thread)),
-            Some("completed") => self.integrate_dream(dream).await.map(|()| None),
-            Some(_) => self.discard_dream(dream).await.map(|()| None),
-        }
-    }
-
-    async fn integrate_dream(&self, dream: &Dream) -> Result<(), Error> {
-        let (id, bot) = (dream.id, dream.bot.clone());
-        let integration = self
-            .bots
-            .change_dream(|reply| DreamChange::Integrate {
-                handle: bot.clone(),
-                dream: id,
-                reply,
-            })
-            .await?;
-        let state = integration.state();
-        let result = integration.result().to_owned();
-        self.db
-            .write(move |mut tx| async move {
-                let key = id.stored();
-                sqlx::query!(
-                    "UPDATE dreams SET state = ?2, result = ?3 WHERE id = ?1 AND state = 'dreaming'",
-                    key,
-                    state,
-                    result
-                )
-                .execute(&mut *tx)
-                .await?;
-                tx.dirty.work(Work::Dreams);
-                tx.commit(())
-            })
-            .await?;
-        match integration {
-            Integration::Merged { .. } => self.release_dream(dream).await,
-            // Kept for the owner to merge by hand.
-            Integration::Conflicted { .. } => Ok(()),
-        }
+            .await
     }
 
     async fn discard_dream(&self, dream: &Dream) -> Result<(), Error> {
@@ -849,13 +806,8 @@ impl Workspace {
     }
 
     async fn release_dream(&self, dream: &Dream) -> Result<(), Error> {
-        let (id, bot) = (dream.id, dream.bot.clone());
         self.bots
-            .change_dream(|reply| DreamChange::Release {
-                handle: bot,
-                dream: id,
-                reply,
-            })
+            .release_dream(&dream.bot, dream.id, &self.closing)
             .await
     }
 }

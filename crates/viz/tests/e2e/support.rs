@@ -40,11 +40,11 @@ pub use viz_client::{
         ListProjects, ListRequests, ListThreads, LiveTurn, Method, OptionChange, OptionRole,
         OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef,
         ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
-        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
-        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
-        ThreadState, ThreadStatus, ThreadSummary, ToolCall, TranscriptEntry, UpdateThread, WaitEnd,
-        WaitThread, WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode,
-        encode, limits,
+        RunCheckpoint, RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus,
+        SendInput, SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId,
+        ThreadList, ThreadState, ThreadStatus, ThreadSummary, ToolCall, TranscriptEntry,
+        UpdateThread, WaitEnd, WaitThread, WaitUntil, WatchGeneration, WatchWorkspace, WireBytes,
+        WorktreeTarget, decode, encode, limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -1956,6 +1956,26 @@ pub fn git(repo: &Path, args: &[&str]) -> Result<()> {
         String::from_utf8_lossy(&result.stderr)
     );
     Ok(())
+}
+
+/// Commits `paths` in `repo` as a test edit, so a later bot read observes it.
+pub fn commit_files(repo: &Path, message: &str, paths: &[&str]) -> Result<()> {
+    let mut add = vec!["add"];
+    add.extend_from_slice(paths);
+    git(repo, &add)?;
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=viz",
+            "-c",
+            "user.email=viz@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    )
 }
 
 pub fn init_repo(repo: &Path) -> Result<()> {

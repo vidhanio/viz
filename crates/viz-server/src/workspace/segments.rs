@@ -208,8 +208,9 @@ impl OpenSegment {
         if seeded.taken {
             return Ok(None);
         }
+        let harness = seeded.harness.unwrap_or_default();
         let changes = [
-            ("harness", seeded.earlier_harness, seeded.harness),
+            ("harness", seeded.earlier_harness, harness),
             ("working directory", seeded.earlier_cwd, seeded.cwd),
         ];
         let mut header = vec![

@@ -4,6 +4,7 @@
 use sqlx::{Connection, Executor, SqliteConnection};
 
 const THREAD: [u8; 16] = [1; 16];
+const BOT_THREAD: [u8; 16] = [8; 16];
 
 /// A fresh migrated database holding one thread.
 async fn database() -> SqliteConnection {
@@ -22,6 +23,14 @@ async fn database() -> SqliteConnection {
     .execute(&mut db)
     .await
     .expect("insert a thread");
+    sqlx::query(
+        "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, bot)
+         VALUES (?1, 'home', 0, 'echo', '/', 0, 'keeper')",
+    )
+    .bind(BOT_THREAD.as_slice())
+    .execute(&mut db)
+    .await
+    .expect("insert a bot home");
     db
 }
 
@@ -188,6 +197,392 @@ async fn control_runs_never_run_a_turn() {
         .await,
         "a completed control run has no end entry"
     );
+}
+
+/// A `repo` run names exactly one recognized repository operation.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of every invalid repository operation kind is clearer together"
+)]
+async fn repo_runs_require_a_recognized_operation() {
+    let mut db = database().await;
+    assert!(repo(&mut db, 2, Some(r#"{"revert":{"revision":"abc"}}"#)).await);
+    assert!(
+        repo(
+            &mut db,
+            3,
+            Some(r#"{"integrate_dream":{"dream":"drm_00000000-0000-0000-0000-000000000001"}}"#)
+        )
+        .await
+    );
+
+    for (id, repo_op) in [
+        (10, None),
+        (11, Some("[]")),
+        (12, Some("not json")),
+        (13, Some(r#""revert""#)),
+        (14, Some(r#"{"revert":{}}"#)),
+        (15, Some(r#"{"revert":{"revision":7}}"#)),
+        (16, Some(r#"{"integrate_dream":{}}"#)),
+        (17, Some(r#"{"integrate_dream":{"dream":7}}"#)),
+        (18, Some(r#"{"other":{}}"#)),
+        (
+            19,
+            Some(r#"{"revert":{"revision":"a"},"integrate_dream":{"dream":"b"}}"#),
+        ),
+        (
+            32,
+            Some(r#"{"revert":{"revision":"HEAD"},"integrate_dream":null}"#),
+        ),
+        (
+            33,
+            Some(r#"{"integrate_dream":{"dream":"drm_gggggggg-0000-0000-0000-000000000001"}}"#),
+        ),
+        (
+            34,
+            Some(r#"{"integrate_dream":{"dream":"drm_000000000000-0000-0000-0000-0000000001"}}"#),
+        ),
+        (35, Some(r#"{"revert":{"revision":"HEAD"},"extra":1}"#)),
+        (36, Some(r#"{"revert":{"revision":"HEAD","extra":true}}"#)),
+        (
+            37,
+            Some(r#"{"revert":{"revision":"HEAD","revision":"HEAD~"}}"#),
+        ),
+        (
+            38,
+            Some(
+                r#"{"integrate_dream":{"dream":"drm_00000000-0000-0000-0000-000000000001","dream":"drm_00000000-0000-0000-0000-000000000002"}}"#,
+            ),
+        ),
+    ] {
+        assert!(
+            !repo(&mut db, id, repo_op).await,
+            "a repo run was accepted with repo_op {repo_op:?}"
+        );
+    }
+    assert!(
+        !repo_on(
+            &mut db,
+            20,
+            THREAD,
+            Some(r#"{"revert":{"revision":"abc"}}"#)
+        )
+        .await,
+        "a repo run ran outside a bot's home"
+    );
+    assert!(!prompt_with_repo_op(&mut db, 21).await);
+    assert!(
+        !accepts(
+            &mut db,
+            r#"UPDATE runs SET repo_op = '{"revert":{"revision":"changed"}}' WHERE id = X'02020202020202020202020202020202'"#
+        )
+        .await,
+        "a queued repo run changed its operation"
+    );
+}
+
+/// A run cannot move to another thread, and a repo run cannot leave its home.
+#[tokio::test]
+async fn a_repo_run_keeps_its_thread() {
+    let mut db = database().await;
+    assert!(repo(&mut db, 2, Some(r#"{"revert":{"revision":"abc"}}"#)).await);
+    let moved = sqlx::query("UPDATE runs SET thread = ?2 WHERE id = ?1")
+        .bind([2; 16].as_slice())
+        .bind(THREAD.as_slice())
+        .execute(&mut db)
+        .await;
+    assert!(
+        moved.is_err(),
+        "a repo run moved to a thread that is not its bot's home"
+    );
+}
+
+/// A dream's integration run is a repo run on the same bot's home that
+/// integrates that exact dream.
+#[tokio::test]
+async fn a_dreams_integration_run_is_its_bot_home_repo_run() {
+    let mut db = database().await;
+    let own = r#"{"integrate_dream":{"dream":"drm_04040404-0404-0404-0404-040404040404"}}"#;
+    assert!(repo(&mut db, 2, Some(own)).await);
+    assert!(repo(&mut db, 3, Some(r#"{"revert":{"revision":"abc"}}"#)).await);
+    assert!(
+        repo(
+            &mut db,
+            5,
+            Some(r#"{"integrate_dream":{"dream":"drm_05050505-0505-0505-0505-050505050505"}}"#)
+        )
+        .await
+    );
+    sqlx::query(
+        "INSERT INTO runs (id, thread, kind, status, prompt_json)
+         VALUES (?1, ?2, 'open', 'queued', '{\"text\":\"\",\"refs\":[]}')",
+    )
+    .bind([4; 16].as_slice())
+    .bind(BOT_THREAD.as_slice())
+    .execute(&mut db)
+    .await
+    .expect("insert an open run");
+    sqlx::query("INSERT INTO dreams (id, bot, trigger, key) VALUES (?1, 'keeper', 'manual', 'k')")
+        .bind([4; 16].as_slice())
+        .execute(&mut db)
+        .await
+        .expect("insert a dream");
+    assert!(
+        set_integration_run(&mut db, [2; 16]).await,
+        "the dream's own home repo integration was rejected"
+    );
+    assert!(
+        !set_integration_run(&mut db, [3; 16]).await,
+        "a revert run was accepted as a dream integration"
+    );
+    assert!(
+        !set_integration_run(&mut db, [5; 16]).await,
+        "another dream's integration was accepted"
+    );
+    assert!(
+        !set_integration_run(&mut db, [4; 16]).await,
+        "an open run was accepted as a dream integration"
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            "INSERT INTO dreams (id, bot, trigger, key, base, result, state, integration_run)
+             VALUES (X'07070707070707070707070707070707', 'keeper', 'manual', 'k2',
+                     '0000000000000000000000000000000000000000',
+                     '0000000000000000000000000000000000000000',
+                     'integrated', X'03030303030303030303030303030303')"
+        )
+        .await,
+        "an inserted dream linked to a revert run"
+    );
+}
+
+/// Only a bot home may have no harness yet, and only an unused segment may
+/// carry that unresolved harness.
+#[tokio::test]
+async fn only_a_bot_home_may_have_null_harness() {
+    let mut db = database().await;
+    assert!(
+        !accepts(
+            &mut db,
+            "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at)
+             VALUES (X'09090909090909090909090909090909', 'plain', 0, NULL, '/', 0)"
+        )
+        .await,
+        "a non-bot thread was created without a harness"
+    );
+    assert!(
+        accepts(
+            &mut db,
+            "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, bot)
+             VALUES (X'0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a', 'home', 0, NULL, '/', 0, 'other')"
+        )
+        .await,
+        "a bot home could not start without a configured harness"
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            "UPDATE segments SET session_id = 'session'
+             WHERE thread = X'0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' AND closed_at IS NULL"
+        )
+        .await,
+        "a segment with a session kept an unresolved harness"
+    );
+    assert!(
+        accepts(
+            &mut db,
+            "UPDATE segments SET harness = 'echo'
+             WHERE thread = X'0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' AND closed_at IS NULL"
+        )
+        .await
+    );
+}
+
+/// A `repo` run claims before its Git operation, but still never carries a
+/// turn, delivery, or end entry.
+#[tokio::test]
+async fn repo_runs_claim_then_settle_without_a_turn() {
+    let mut db = database().await;
+    assert!(repo(&mut db, 2, Some(r#"{"revert":{"revision":"abc"}}"#)).await);
+    assert!(
+        !accepts(
+            &mut db,
+            "UPDATE runs SET status = 'completed' WHERE kind = 'repo' AND status = 'queued'"
+        )
+        .await,
+        "a repo run completed without claiming running"
+    );
+    assert!(
+        accepts(
+            &mut db,
+            "UPDATE runs SET status = 'running' WHERE kind = 'repo' AND status = 'queued'"
+        )
+        .await,
+        "a repo run could not claim its Git operation"
+    );
+    for statement in [
+        "UPDATE runs SET status = 'interrupted' WHERE id = X'02020202020202020202020202020202'",
+        r#"UPDATE runs SET prompt_json = '{"text":"hello","refs":[]}' WHERE kind = 'repo'"#,
+        r#"UPDATE runs SET configuration = '{"harness":null,"changes":[{"option":"model","value":{"select":"echo"}}]}' WHERE kind = 'repo'"#,
+        "UPDATE runs SET segment = (SELECT id FROM segments LIMIT 1) WHERE kind = 'repo'",
+        r#"UPDATE runs SET delivery = '{"message":{"turn":"ent_1","blocks":[],"prompt":{}}}' WHERE kind = 'repo'"#,
+        "UPDATE runs SET delivered_message = 'own' WHERE kind = 'repo'",
+        r#"UPDATE runs SET checkpoint = '{"committed":{"commit":"abc"}}' WHERE kind = 'repo'"#,
+    ] {
+        assert!(
+            !accepts(&mut db, statement).await,
+            "a running repo run accepted: {statement}"
+        );
+    }
+    assert!(
+        accepts(
+            &mut db,
+            "UPDATE runs SET status = 'completed' WHERE kind = 'repo' AND status = 'running'"
+        )
+        .await
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            "UPDATE runs SET end_entry = X'09090909090909090909090909090909' WHERE kind = 'repo'"
+        )
+        .await,
+        "a completed repo run has an end entry"
+    );
+}
+
+/// Points the test dream at run `run`, returning whether the schema accepted
+/// it.
+async fn set_integration_run(db: &mut SqliteConnection, run: [u8; 16]) -> bool {
+    sqlx::query("UPDATE dreams SET integration_run = ?1")
+        .bind(run.as_slice())
+        .execute(db)
+        .await
+        .is_ok()
+}
+
+/// A run's checkpoint is a recognized commit outcome, recorded only once the
+/// run is terminal, and never rewritten afterwards.
+#[tokio::test]
+async fn a_run_checkpoint_is_terminal_and_recognized() {
+    let mut db = database().await;
+    assert!(queue(&mut db, 2, "prompt", 0, None).await);
+    assert!(
+        !set_checkpoint(&mut db, 2, Some(r#"{"committed":{"commit":"abc"}}"#)).await,
+        "a queued run acquired a checkpoint"
+    );
+    for (id, checkpoint) in (2..).zip([
+        r#"{"committed":{"commit":"abc"}}"#,
+        r#"{"failed":{"error":"no"}}"#,
+    ]) {
+        if id != 2 {
+            assert!(queue(&mut db, id, "prompt", 0, None).await);
+        }
+        assert!(
+            settle_checkpoint(&mut db, id, Some(checkpoint)).await,
+            "a valid checkpoint was rejected: {checkpoint}"
+        );
+        assert!(
+            !set_checkpoint(&mut db, id, Some(r#"{"committed":{"commit":"rewritten"}}"#)).await,
+            "a terminal checkpoint was rewritten"
+        );
+        assert!(
+            !set_checkpoint(&mut db, id, None).await,
+            "a terminal checkpoint was cleared"
+        );
+    }
+
+    for (id, checkpoint) in (10..).zip([
+        "[]",
+        "null",
+        "42",
+        r#""committed""#,
+        "not json",
+        r#"{"committed":{}}"#,
+        r#"{"committed":{"commit":7}}"#,
+        r#"{"failed":{}}"#,
+        r#"{"failed":{"error":7}}"#,
+        r#"{"other":{}}"#,
+    ]) {
+        assert!(queue(&mut db, id, "prompt", 0, None).await);
+        assert!(
+            !settle_checkpoint(&mut db, id, Some(checkpoint)).await,
+            "an invalid checkpoint was accepted: {checkpoint}"
+        );
+    }
+
+    insert_run(&mut db, 30, "running", None, None)
+        .await
+        .expect("insert a running run");
+    assert!(
+        !set_checkpoint(&mut db, 30, Some(r#"{"committed":{"commit":"abc"}}"#)).await,
+        "a running run acquired a checkpoint"
+    );
+}
+
+/// A prompt run cannot carry a repository operation.
+async fn prompt_with_repo_op(db: &mut SqliteConnection, id: u8) -> bool {
+    sqlx::query(
+        "INSERT INTO runs (id, thread, kind, status, repo_op, prompt_json)
+         VALUES (?1, ?2, 'prompt', 'queued', ?3, '{\"text\":\"hello\",\"refs\":[]}')",
+    )
+    .bind([id; 16].as_slice())
+    .bind(BOT_THREAD.as_slice())
+    .bind(r#"{"revert":{"revision":"abc"}}"#)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// Inserts a queued `repo` run on the bot home, returning whether the schema
+/// accepted it.
+async fn repo(db: &mut SqliteConnection, id: u8, repo_op: Option<&str>) -> bool {
+    repo_on(db, id, BOT_THREAD, repo_op).await
+}
+
+/// Inserts a queued `repo` run on `thread`.
+async fn repo_on(
+    db: &mut SqliteConnection,
+    id: u8,
+    thread: [u8; 16],
+    repo_op: Option<&str>,
+) -> bool {
+    sqlx::query(
+        "INSERT INTO runs (id, thread, kind, status, repo_op, prompt_json)
+         VALUES (?1, ?2, 'repo', 'queued', ?3, '{\"text\":\"\",\"refs\":[]}')",
+    )
+    .bind([id; 16].as_slice())
+    .bind(thread.as_slice())
+    .bind(repo_op)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// Settles run `id` as cancelled with `checkpoint` in one update, as the
+/// writer does.
+async fn settle_checkpoint(db: &mut SqliteConnection, id: u8, checkpoint: Option<&str>) -> bool {
+    sqlx::query(
+        "UPDATE runs SET status = 'cancelled', checkpoint = ?2
+         WHERE id = ?1 AND status = 'queued'",
+    )
+    .bind([id; 16].as_slice())
+    .bind(checkpoint)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// Sets run `id`'s checkpoint, returning whether the schema accepted it.
+async fn set_checkpoint(db: &mut SqliteConnection, id: u8, checkpoint: Option<&str>) -> bool {
+    sqlx::query("UPDATE runs SET checkpoint = ?2 WHERE id = ?1")
+        .bind([id; 16].as_slice())
+        .bind(checkpoint)
+        .execute(db)
+        .await
+        .is_ok()
 }
 
 /// A run keeps its kind, its configuration, and its place in the queue,

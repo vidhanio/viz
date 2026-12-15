@@ -20,7 +20,8 @@ CREATE TABLE threads (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     title TEXT NOT NULL,
     user_title INTEGER NOT NULL CHECK (user_title IN (0, 1)),
-    harness TEXT NOT NULL,
+    -- Null only for a bot home before any harness is configured for it.
+    harness TEXT,
     cwd TEXT NOT NULL,
     project TEXT REFERENCES projects(path) ON DELETE SET NULL,
     worktree TEXT,
@@ -52,6 +53,7 @@ CREATE TABLE threads (
     -- repository, so it has no project, worktree or parent.
     bot TEXT CHECK (length(bot) BETWEEN 1 AND 32),
     CHECK ((setup_failure_reason IS NULL) = (setup_failure_detail IS NULL)),
+    CHECK (harness IS NOT NULL OR bot IS NOT NULL),
     CHECK (bot IS NULL OR (project IS NULL AND worktree IS NULL AND parent IS NULL))
 ) STRICT;
 
@@ -69,7 +71,8 @@ CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
 CREATE TABLE segments (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    harness TEXT NOT NULL,
+    -- Null only until a harness resolves before the segment has a session.
+    harness TEXT,
     cwd TEXT NOT NULL,
     session_id TEXT,
     -- What the segment's harness session last reported: `{ options, commands,
@@ -78,7 +81,8 @@ CREATE TABLE segments (
         CHECK (json_valid(observed_json) AND json_type(observed_json) IS 'object'),
     opened_at INTEGER NOT NULL,
     closed_at INTEGER,
-    UNIQUE (id, thread)
+    UNIQUE (id, thread),
+    CHECK (harness IS NOT NULL OR session_id IS NULL)
 ) STRICT;
 
 CREATE UNIQUE INDEX segments_current ON segments(thread) WHERE closed_at IS NULL;
@@ -110,15 +114,15 @@ END;
 
 CREATE TABLE runs (
     -- Durable ordering: a thread executes queued work by (priority DESC,
-    -- seq ASC). Internal work kinds (`configure`, `switch`, `open`) are
-    -- ordered in the same queue as prompts.
+    -- seq ASC). Internal work kinds (`configure`, `switch`, `open`, `repo`)
+    -- are ordered in the same queue as prompts.
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     kind TEXT NOT NULL
         CHECK (kind IN (
             'prompt', 'resume', 'unprompted', 'reminder', 'schedule', 'message',
-            'configure', 'switch', 'open'
+            'configure', 'switch', 'open', 'repo'
         )),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
     -- 0 for normal work; 1 for a recovery continuation, which runs ahead.
@@ -130,6 +134,41 @@ CREATE TABLE runs (
         AND json_type(configuration) IS 'object'
         AND json_type(configuration, '$.changes') IS 'array'
     )),
+    -- The repository operation a `repo` run applies: exactly one of
+    -- `{ revert: { revision: string } }` or
+    -- `{ integrate_dream: { dream: string } }`.
+    repo_op TEXT CHECK (
+        (kind = 'repo') = (repo_op IS NOT NULL)
+        AND (repo_op IS NULL OR (
+            json_valid(repo_op)
+            AND json_type(repo_op) IS 'object'
+            AND (
+                (json_type(repo_op, '$.revert') IS 'object'
+                 AND json_type(repo_op, '$.revert.revision') IS 'text'
+                 AND json_type(repo_op, '$.integrate_dream') IS NULL)
+                OR
+                (json_type(repo_op, '$.integrate_dream') IS 'object'
+                 AND json_type(repo_op, '$.integrate_dream.dream') IS 'text'
+                 AND json_type(repo_op, '$.revert') IS NULL
+                 AND length(json_extract(repo_op, '$.integrate_dream.dream')) = 40
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 1, 4) = 'drm_'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 13, 1) = '-'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 18, 1) = '-'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 23, 1) = '-'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 28, 1) = '-'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 5, 8)
+                     NOT GLOB '*[^0-9a-f]*'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 14, 4)
+                     NOT GLOB '*[^0-9a-f]*'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 19, 4)
+                     NOT GLOB '*[^0-9a-f]*'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 24, 4)
+                     NOT GLOB '*[^0-9a-f]*'
+                 AND substr(json_extract(repo_op, '$.integrate_dream.dream'), 29, 12)
+                     NOT GLOB '*[^0-9a-f]*')
+            )
+        ))
+    ),
     -- The prompt, serialized as JSON (`viz_protocol::Prompt`). Its
     -- attachment references are `blob_refs`.
     prompt_json TEXT NOT NULL CHECK (
@@ -160,6 +199,25 @@ CREATE TABLE runs (
     failure_certainty TEXT CHECK (failure_certainty IN (
         'not_delivered', 'rejected_before_execution', 'possibly_executed', 'completed'
     )),
+    -- How committing the bot files the run changed ended, when it is a bot's
+    -- home run: exactly one of `{ committed: { commit: string } }` or
+    -- `{ failed: { error: string } }`, recorded only once the run settles.
+    checkpoint TEXT CHECK (
+        checkpoint IS NULL OR (
+            status IN ('completed', 'failed', 'cancelled', 'interrupted')
+            AND json_valid(checkpoint)
+            AND json_type(checkpoint) IS 'object'
+            AND (
+                (json_type(checkpoint, '$.committed') IS 'object'
+                 AND json_type(checkpoint, '$.committed.commit') IS 'text'
+                 AND json_type(checkpoint, '$.failed') IS NULL)
+                OR
+                (json_type(checkpoint, '$.failed') IS 'object'
+                 AND json_type(checkpoint, '$.failed.error') IS 'text'
+                 AND json_type(checkpoint, '$.committed') IS NULL)
+            )
+        )
+    ),
     retry_at INTEGER,
     stop_requested_at INTEGER,
     steers BLOB CHECK (length(steers) = 16),
@@ -205,8 +263,11 @@ CREATE TABLE runs (
     -- A queued run holds no delivery.
     CHECK (delivery IS NULL OR status <> 'queued'),
     -- A bound prompt run always holds its frozen delivery.
-    CHECK (kind IN ('configure', 'switch', 'open', 'unprompted')
+    CHECK (kind IN ('configure', 'switch', 'open', 'repo', 'unprompted')
            OR segment IS NULL OR delivery IS NOT NULL),
+    -- A repository run never delivered a prompt and has no delivery.
+    CHECK (kind <> 'repo'
+           OR (delivered_message IS NULL AND delivery IS NULL)),
     -- A running prompt run has a start entry, its segment, and its delivery.
     CHECK (kind NOT IN ('prompt', 'resume', 'reminder', 'schedule', 'message')
            OR status <> 'running'
@@ -225,10 +286,13 @@ CREATE TABLE runs (
         json_type(configuration, '$.harness') IS 'null'
         AND json_array_length(configuration, '$.changes') > 0
     )),
-    -- Control work (`configure`, `switch`, `open`) carries no prompt and
-    -- never runs a turn: it goes from queued straight to its outcome.
-    CHECK (kind NOT IN ('configure', 'switch', 'open') OR (
-        status IN ('queued', 'completed', 'failed', 'cancelled')
+    -- Control and repository work (`configure`, `switch`, `open`, `repo`)
+    -- carries no prompt and never runs a turn. A repository run claims
+    -- `running` before its Git operation; the others go straight from
+    -- queued to their outcome.
+    CHECK (kind NOT IN ('configure', 'switch', 'open', 'repo') OR (
+        status IN ('queued', 'running', 'completed', 'failed', 'cancelled')
+        AND (kind = 'repo' OR status <> 'running')
         AND json_type(prompt_json, '$.text') IS 'text'
         AND json_extract(prompt_json, '$.text') = ''
         AND json_type(prompt_json, '$.refs') IS 'array'
@@ -242,8 +306,9 @@ CREATE TABLE runs (
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
         OR (status = 'completed' AND error IS NULL
-            AND ((kind IN ('configure', 'switch', 'open') AND end_entry IS NULL)
-                 OR (kind NOT IN ('configure', 'switch', 'open') AND end_entry IS NOT NULL)))
+            AND ((kind IN ('configure', 'switch', 'open', 'repo') AND end_entry IS NULL)
+                 OR (kind NOT IN ('configure', 'switch', 'open', 'repo')
+                     AND end_entry IS NOT NULL)))
         OR (status = 'failed' AND error IS NOT NULL)
         OR status IN ('cancelled', 'interrupted')
     ),
@@ -270,14 +335,15 @@ CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
 -- summary and the detailed state both read status from this.
 CREATE VIEW runs_working AS
 SELECT id, thread FROM runs
- WHERE status IN ('queued', 'running') AND kind NOT IN ('configure', 'switch', 'open');
+ WHERE status IN ('queued', 'running')
+   AND kind NOT IN ('configure', 'switch', 'open', 'repo');
 
 -- Prompt runs the harness shows it took: it completed, a v2 harness accepted
 -- it, or it published output. What a segment's session has seen follows from
 -- these.
 CREATE VIEW runs_taken AS
 SELECT id, thread, segment, seq FROM runs
- WHERE kind NOT IN ('configure', 'switch', 'open')
+ WHERE kind NOT IN ('configure', 'switch', 'open', 'repo')
    AND (status = 'completed' OR accepted_message IS NOT NULL OR published > 0);
 
 -- A run that ended keeps how it ended; recovery and settlement only move a
@@ -316,9 +382,41 @@ END;
 CREATE TRIGGER runs_order_is_fixed
 BEFORE UPDATE ON runs
 WHEN new.id IS NOT old.id OR new.seq IS NOT old.seq OR new.priority IS NOT old.priority
-  OR new.kind IS NOT old.kind OR new.configuration IS NOT old.configuration
+  OR new.thread IS NOT old.thread OR new.kind IS NOT old.kind
+  OR new.configuration IS NOT old.configuration OR new.repo_op IS NOT old.repo_op
 BEGIN
-    SELECT RAISE(ABORT, 'a run keeps its id, kind, configuration and place in the queue');
+    SELECT RAISE(ABORT, 'a run keeps its id, thread, kind, configuration, repository operation and place in the queue');
+END;
+
+-- A repository operation has only its single variant and that variant's
+-- single field, as a JSON object with no extra, duplicate, or null keys.
+CREATE TRIGGER runs_repo_op_valid
+BEFORE INSERT ON runs
+WHEN new.repo_op IS NOT NULL
+ AND (
+     (SELECT count(*) FROM json_each(new.repo_op)) <> 1
+     OR (json_type(new.repo_op, '$.revert') IS 'object'
+         AND ((SELECT count(*) FROM json_each(new.repo_op, '$.revert')) <> 1
+              OR EXISTS (SELECT 1 FROM json_each(new.repo_op, '$.revert')
+                         WHERE key <> 'revision')))
+     OR (json_type(new.repo_op, '$.integrate_dream') IS 'object'
+         AND ((SELECT count(*) FROM json_each(new.repo_op, '$.integrate_dream')) <> 1
+              OR EXISTS (SELECT 1 FROM json_each(new.repo_op, '$.integrate_dream')
+                         WHERE key <> 'dream')))
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'a repository operation has only its operation');
+END;
+
+-- A repository run claims running before it can complete, and a running
+-- repository run only settles as completed or failed.
+CREATE TRIGGER runs_repo_status_moves
+BEFORE UPDATE OF status ON runs
+WHEN old.kind = 'repo'
+ AND ((old.status = 'queued' AND new.status = 'completed')
+      OR (old.status = 'running' AND new.status NOT IN ('completed', 'failed')))
+BEGIN
+    SELECT RAISE(ABORT, 'a repo run claims running before completing');
 END;
 
 -- Each configuration change is `{ option: string, value: { select: string }
@@ -376,6 +474,24 @@ WHEN old.status IN ('completed', 'failed', 'cancelled', 'interrupted')
  AND new.status <> old.status
 BEGIN
     SELECT RAISE(ABORT, 'a terminal run keeps its status');
+END;
+
+-- A settled checkpoint is evidence of what Git did; it never changes.
+CREATE TRIGGER runs_terminal_checkpoint_is_final
+BEFORE UPDATE OF checkpoint ON runs
+WHEN old.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+ AND new.checkpoint IS NOT old.checkpoint
+BEGIN
+    SELECT RAISE(ABORT, 'a settled run keeps its checkpoint');
+END;
+
+-- Only a bot's home thread executes repository work.
+CREATE TRIGGER runs_repo_requires_bot_home
+BEFORE INSERT ON runs
+WHEN new.kind = 'repo'
+ AND NOT EXISTS (SELECT 1 FROM threads WHERE id = new.thread AND bot IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'a repo run requires a bot home');
 END;
 
 -- A bot's reminder to itself, due at `due` (Unix milliseconds). It settles
@@ -606,6 +722,12 @@ CREATE TABLE dreams (
     base TEXT CHECK (length(base) BETWEEN 40 AND 64),
     through BLOB CHECK (length(through) = 16),
     thread BLOB UNIQUE REFERENCES threads(id) ON DELETE SET NULL,
+    -- The home repo run integrating this dream, decided once; null while no
+    -- integration is queued or after it settles.
+    integration_run BLOB UNIQUE REFERENCES runs(id) ON DELETE SET NULL
+        CHECK (integration_run IS NULL OR length(integration_run) = 16),
+    -- When a failed integration may be retried (Unix milliseconds).
+    integration_retry_at INTEGER,
     state TEXT NOT NULL DEFAULT 'preparing'
         CHECK (state IN ('preparing', 'dreaming', 'integrated', 'conflicted', 'discarded')),
     result TEXT CHECK (length(result) BETWEEN 40 AND 64),
@@ -635,6 +757,39 @@ WHEN new.id IS NOT old.id OR new.bot IS NOT old.bot OR new.trigger IS NOT old.tr
   OR (old.through IS NOT NULL AND new.through IS NOT old.through)
 BEGIN
     SELECT RAISE(ABORT, 'a dream keeps what started it');
+END;
+
+-- An integration run is a repo run on the same bot's home thread.
+CREATE TRIGGER dreams_integration_run_is_repo
+BEFORE UPDATE OF integration_run ON dreams
+WHEN new.integration_run IS NOT NULL
+ AND NOT EXISTS (
+     SELECT 1 FROM runs r JOIN threads t ON t.id = r.thread
+      WHERE r.id = new.integration_run AND r.kind = 'repo' AND t.bot = new.bot
+       AND json_extract(r.repo_op, '$.integrate_dream.dream') = lower(
+           'drm_' || substr(hex(new.id), 1, 8) || '-' || substr(hex(new.id), 9, 4)
+           || '-' || substr(hex(new.id), 13, 4) || '-'
+           || substr(hex(new.id), 17, 4) || '-'
+           || substr(hex(new.id), 21, 12))
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'a dream integrates through its bot home repo run');
+END;
+
+CREATE TRIGGER dreams_integration_run_inserted_is_repo
+BEFORE INSERT ON dreams
+WHEN new.integration_run IS NOT NULL
+ AND NOT EXISTS (
+     SELECT 1 FROM runs r JOIN threads t ON t.id = r.thread
+      WHERE r.id = new.integration_run AND r.kind = 'repo' AND t.bot = new.bot
+        AND json_extract(r.repo_op, '$.integrate_dream.dream') = lower(
+            'drm_' || substr(hex(new.id), 1, 8) || '-' || substr(hex(new.id), 9, 4)
+            || '-' || substr(hex(new.id), 13, 4) || '-'
+            || substr(hex(new.id), 17, 4) || '-'
+            || substr(hex(new.id), 21, 12))
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'a dream integrates through its bot home repo run');
 END;
 
 -- A request belongs to a run of its own thread.

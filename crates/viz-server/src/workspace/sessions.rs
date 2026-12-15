@@ -210,12 +210,17 @@ impl Workspace {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "opening a session resolves its binding, open segment, transition, and launch in one flow"
+    )]
     async fn open_session<'slot>(
         self: &Arc<Self>,
         thread: ThreadId,
         slot: &'slot mut SessionSlot,
         cancel: &CancellationToken,
     ) -> Result<Bound<'slot>, Error> {
+        self.resolve_home_harness(thread).await?;
         let (binding, open) = self.opening_facts(thread).await?;
         let Binding {
             harness,
@@ -224,6 +229,8 @@ impl Workspace {
             session,
             ..
         } = binding;
+        let harness = harness
+            .ok_or_else(|| Error::unavailable("no harness is configured for this thread"))?;
         // A live session serves only the segment it was opened in.
         let transition = slot.transition(&open, &session);
         if !matches!(&transition, Transition::Reuse) && slot.has_idle_updates().await {
@@ -927,7 +934,11 @@ impl SavedSession {
                 .as_deref()
                 .filter(|_| reported_title != self.observed.title),
         );
-        self.observed.options = match catalogs.catalog(&record.harness) {
+        self.observed.options = match record
+            .harness
+            .as_deref()
+            .and_then(|harness| catalogs.catalog(harness))
+        {
             Some(catalog) => catalog.annotate(options),
             None => options,
         };
@@ -989,7 +1000,7 @@ struct SavedRef {
 impl SavedRef {
     fn of(binding: &Binding) -> Option<Self> {
         Some(Self {
-            harness: binding.harness.clone(),
+            harness: binding.harness.clone()?,
             session: binding.session.restorable.clone()?,
             cwd: PathBuf::from(&binding.checkout.cwd),
         })

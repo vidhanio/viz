@@ -110,6 +110,7 @@ proptest! {
                     failure: None,
                     answer: None,
                     usage: None,
+                    checkpoint: None,
                 }), Some("run error")),
                 7 => (transcript(Body::Thought(segment())), None),
                 8 => (transcript(Body::Plan(Plan {

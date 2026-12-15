@@ -29,7 +29,7 @@ pub use changes::{
     HunkHeader, LineStats,
 };
 pub use files::{FileMatch, PathKind, find_files};
-pub use history::{Commit, Merge, Signature};
+pub use history::{Commit, DreamOutcome, Merge, RevertMode, Signature};
 pub use repository::{Identity, Repository, fast_head_branch, head_path};
 pub use watch::StatusWatch;
 
@@ -59,6 +59,12 @@ pub enum Error {
     Invalid(&'static str),
     #[error("repository has no working tree")]
     Bare,
+    #[error("cannot revert while tracked or staged changes are uncommitted")]
+    UncommittedChanges,
+    #[error("failed to abort the interrupted revert: {0}")]
+    RevertAbort(#[source] Box<Self>),
+    #[error("the commit succeeded but its metadata could not be read: {0}")]
+    PostCommit(#[source] Box<Self>),
     #[error("directory is outside a Git repository")]
     NotRepository,
 }

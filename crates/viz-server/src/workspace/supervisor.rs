@@ -27,7 +27,7 @@ use super::{
 use crate::{
     acp::Housekeeping,
     error::Error,
-    workspace::runs::{Claim, Settlement},
+    workspace::{runs::Settlement, runtime::FinishFailure},
 };
 
 pub(super) enum ThreadMsg {
@@ -904,12 +904,48 @@ impl Workspace {
         Ok(true)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::excessive_nesting,
+        reason = "one idle step recovers a running claim, drains idle output, and dispatches the queued head"
+    )]
     async fn step(
         self: &Arc<Self>,
         thread: ThreadId,
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
     ) -> Result<bool, Error> {
+        if let Some(claim) = self
+            .db
+            .read(async move |db| runs::running_claim(db, thread).await)
+            .await?
+        {
+            return match claim {
+                runs::RunningClaim::RecoverRepo(repo) => {
+                    self.execute_and_settle_repo(repo, viz_git::RevertMode::RecoverInterrupted)
+                        .await
+                }
+                runs::RunningClaim::OrphanTurn(run) => {
+                    self.db
+                        .write(move |mut tx| async move {
+                            if runs::status(&mut tx, thread, run).await? == Some(RunStatus::Running)
+                            {
+                                BoundAttempt::settle_running(
+                                    &mut tx,
+                                    thread,
+                                    run,
+                                    Settlement::orphaned(),
+                                    runs::Watched::Unwatched,
+                                )
+                                .await?;
+                            }
+                            tx.commit(())
+                        })
+                        .await?;
+                    Ok(true)
+                }
+            };
+        }
         if let Some(bound) = slot.bound.as_mut() {
             if !bound.session.is_alive() {
                 bound.session.disconnect().await;
@@ -935,29 +971,11 @@ impl Workspace {
             .drive(self, thread, None, self.title_session(thread, slot))
             .await
             .0?;
-        let (claim, head) = self
+        let Some(head) = self
             .db
-            .read(async move |db| runs::next(db, thread).await)
-            .await?;
-        if let Claim::Orphan(run) = claim {
-            self.db
-                .write(move |mut tx| async move {
-                    if runs::status(&mut tx, thread, run).await? == Some(RunStatus::Running) {
-                        BoundAttempt::settle_running(
-                            &mut tx,
-                            thread,
-                            run,
-                            Settlement::orphaned(),
-                            runs::Watched::Unwatched,
-                        )
-                        .await?;
-                    }
-                    tx.commit(())
-                })
-                .await?;
-            return Ok(true);
-        }
-        let Some(head) = head else {
+            .read(async move |db| runs::next_queued(db, thread).await)
+            .await?
+        else {
             return Ok(false);
         };
         match head {
@@ -965,6 +983,7 @@ impl Workspace {
             runs::Head::Configure(run) => self.apply_configure(thread, mailbox, slot, run).await,
             runs::Head::Switch(run) => self.apply_switch(thread, slot, run).await,
             runs::Head::Open(run) => self.apply_open(thread, mailbox, slot, run).await,
+            runs::Head::Repo(run) => self.apply_repo(thread, run).await,
         }
     }
 
@@ -1048,8 +1067,10 @@ impl Workspace {
             .await;
         turn.unresolved = unresolved;
         let presence = PresenceUpdate::of_control(&control);
-        if let Err(error) = self.finish(thread, &turn, result, presence).await {
-            self.abandon(thread, turn.attempt(), &error).await;
+        if let Err(failure) = self.finish(thread, &turn, result, presence).await {
+            let FinishFailure { error, checkpoint } = failure;
+            self.abandon(thread, turn.attempt(), &error, checkpoint)
+                .await;
             return Err(error);
         }
         Ok(true)
