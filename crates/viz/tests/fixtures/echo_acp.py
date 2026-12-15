@@ -48,6 +48,10 @@ ATTEMPTS = os.path.join(os.getcwd(), ".echo-acp-attempts")
 # `acp` when the harness reaches MCP servers over ACP (`mcp/message`), so it
 # takes viz's tools that way and refuses them as a subprocess.
 MCP_OVER_ACP = os.environ.get("ECHO_ACP_MCP") == "acp"
+# When set, v1 advertises native `session/set_title`; the smoke tests use a
+# prefixed title path to hold there (`before-prompt:<path>`) or report an open
+# tool after the title response (`followed-tool:<path>`).
+TITLE = os.environ.get("ECHO_ACP_TITLE") == "1"
 # When set, every prompt the harness receives is appended here as one JSON
 # line with the session it arrived in, so a test can count executions rather
 # than run rows.
@@ -104,12 +108,36 @@ def dispatch(method, params):
         return v2_initialize()
     if V2 and method in V2_METHODS:
         return V2_METHODS[method](params)
+    if method == "session/set_title":
+        if not TITLE:
+            raise ValueError("unsupported ACP method: session/set_title")
+        title = params["title"]
+        if title.startswith("before-prompt:"):
+            hold(title.removeprefix("before-prompt:"))
+            update(
+                params["sessionId"],
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "idle-before-prompt",
+                    "title": "Autonomous update before prompt",
+                    "kind": "execute",
+                    "status": "completed",
+                    "content": [
+                        {"type": "content", "content": {"type": "text", "text": "from idle"}}
+                    ],
+                },
+            )
+        elif title.startswith("followed-tool:"):
+            after_tool(params["sessionId"], title.removeprefix("followed-tool:"))
+        return {"title": title}
     if method == "initialize":
         client_caps = params.get("clientCapabilities") or {}
         subagents_advertised = client_caps.get("subagents") is not None
         session_caps = {"systemPrompt": {}, "additionalDirectories": {}}
         if not os.environ.get("ECHO_ACP_NO_FORK"):
             session_caps["fork"] = {}
+        if TITLE:
+            session_caps["title"] = {}
         return {
             # A v1 agent answers any offered version with the one it speaks.
             "protocolVersion": 1,
@@ -265,6 +293,8 @@ def dispatch(method, params):
             paced(params["sessionId"], prompt.removeprefix("paced "))
         if prompt == "background":
             background(params["sessionId"])
+        if prompt.startswith("stubborn "):
+            stubborn_response(prompt.removeprefix("stubborn "))
         if prompt.startswith("hold "):
             hold(prompt.removeprefix("hold "))
         if prompt == "rate-limit-reject":
@@ -704,6 +734,51 @@ def hold(path):
     open(f"{path}.started", "w").close()
     while not os.path.exists(path):
         time.sleep(0.01)
+
+
+def after_tool(session_id, release):
+    """Reports an open tool after the response, holds until released, then
+    completes it."""
+    def emit():
+        update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "background-tool",
+            "title": "background work",
+            "kind": "execute",
+            "status": "in_progress",
+        })
+        hold(release)
+        update(session_id, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "background-tool",
+            "status": "completed",
+            "content": [
+                {"type": "content", "content": {"type": "text", "text": "finished"}}
+            ],
+        })
+    after_response.append(emit)
+
+
+def stubborn_response(path):
+    """Ignores cancellation forever, counting session/cancel notifications
+    until the client closes its input."""
+    open(f"{path}.started", "w").close()
+    cancels = 0
+    while True:
+        ready, _, _ = select.select([sys.stdin], [], [], 0.02)
+        if not ready:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            raise SystemExit(0)
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("method") == "session/cancel":
+            cancels += 1
+            with open(f"{path}.cancels", "a") as file:
+                file.write(f"{cancels}\n")
 
 
 def slow_response(path):

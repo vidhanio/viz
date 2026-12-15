@@ -587,7 +587,7 @@ impl State {
 
     /// Readies a batch for publishing: terminal output filled into its
     /// calls, and the harness's foreground state.
-    pub(super) fn prepare(&mut self, batch: &mut Batch) {
+    fn prepare(&mut self, batch: &mut Batch) {
         self.track_tools(&batch.entries, &mut batch.reopened);
         let lookup = |id: &str| self.terminals.get(id).map(|record| record.snapshot(id));
         for output in &mut batch.entries {
@@ -742,7 +742,7 @@ impl State {
         }
     }
 
-    pub(super) fn set_tool_open(&mut self, id: &str, open: bool) {
+    fn set_tool_open(&mut self, id: &str, open: bool) {
         if open {
             self.open_tools.insert(id.to_owned());
         } else {
@@ -750,11 +750,11 @@ impl State {
         }
     }
 
-    pub(super) fn is_tool_open(&self, id: &str) -> bool {
+    fn is_tool_open(&self, id: &str) -> bool {
         self.open_tools.contains(id)
     }
 
-    pub(super) fn session_id(&self) -> &str {
+    fn session_id(&self) -> &str {
         self.session_id.as_deref().expect("bound ACP session")
     }
 
@@ -976,44 +976,4 @@ pub struct Batch {
     pub(super) snapshot: Option<SessionSnapshot>,
     pub(super) accepted: Option<String>,
     pub(super) foreground: Foreground,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        future::{Future, pending},
-        time::Instant,
-    };
-
-    use super::*;
-    use crate::session::turn_driver::{BATCH, PromptReply, Prompted, Turn};
-
-    /// Updates buffered while the session was idle belong to the prompt that
-    /// drains them, including one that arrives as the prompt begins.
-    #[test]
-    fn idle_updates_drained_at_prompt_start_join_the_prompt_turn() {
-        let mut state = State::default();
-        state.idle.push(ObservedUpdate {
-            update: SessionUpdate::AgentMessageChunk(schema::ContentChunk::new(
-                ContentBlock::from("buffered"),
-                "message",
-            )),
-            observed_at: 1,
-            sighting: Sighting::Known,
-        });
-        let (ended, _idle) = oneshot::channel();
-        let pending = state.begin(Begin::Prompt(ended)).updates;
-        let now = Instant::now();
-        let turn = Turn::new(
-            Prompted(Box::pin(pending_response())),
-            now,
-            !pending.is_empty(),
-        );
-        assert_eq!(pending.len(), 1);
-        assert_eq!(turn.batch_deadline(), Some(now + BATCH));
-    }
-
-    fn pending_response() -> impl Future<Output = PromptReply> + Send {
-        pending()
-    }
 }

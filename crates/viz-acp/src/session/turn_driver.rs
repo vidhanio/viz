@@ -274,8 +274,7 @@ impl Session {
         if input.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        self.broken = true;
-        self.instructions = None;
+        self.begin_turn();
         let own = Attempt {
             key: input.turn.clone(),
             blocks,
@@ -299,7 +298,7 @@ impl Session {
                 ),
             },
         };
-        self.broken = !settled || self.agent.is_closed();
+        self.settle_turn(settled);
         Ok(Finished {
             outcome,
             output: outbox.into_output(&self.id),
@@ -330,10 +329,7 @@ impl Session {
     /// sent, and `context`.
     fn preamble(&self, context: Option<&str>) -> Option<String> {
         let mut preamble = String::new();
-        for text in [self.instructions.as_deref(), context]
-            .into_iter()
-            .flatten()
-        {
+        for text in [self.instructions(), context].into_iter().flatten() {
             preamble.push_str(text.trim_end());
             preamble.push_str("\n\n");
         }
@@ -521,7 +517,7 @@ impl Session {
         };
         guard.settled = result.settled();
         drop(guard);
-        self.prompted |= saw_update || matches!(result, PromptEnd::Idle(_));
+        self.note_prompt_activity(saw_update || matches!(result, PromptEnd::Idle(_)));
         let (outcome, settled) = self
             .finish_prompt(PromptFinish {
                 result,
@@ -843,7 +839,7 @@ struct PromptFinish<'a> {
 }
 
 /// How a prompt's turn ended.
-pub(super) enum PromptEnd {
+enum PromptEnd {
     /// The harness accepted the prompt and went idle.
     Idle(IdleStateUpdate),
     /// The harness refused the prompt before inserting it.
@@ -855,7 +851,7 @@ pub(super) enum PromptEnd {
 }
 
 /// What the harness made of a prompt.
-pub(super) enum PromptReply {
+enum PromptReply {
     /// It answered a retried prompt with a message it already held: the
     /// prompt ran before, and nothing more comes of it.
     Delivered,
@@ -878,7 +874,7 @@ enum Turned {
 }
 
 /// The request a prompted turn resolves with.
-pub(super) type PromptResponseFuture = Pin<Box<dyn Future<Output = PromptReply> + Send>>;
+type PromptResponseFuture = Pin<Box<dyn Future<Output = PromptReply> + Send>>;
 
 /// A prompted turn's transcript and the request that resolves with its answer.
 struct StartedPrompt {
@@ -1024,7 +1020,7 @@ fn turn_usage(update: Option<UsageUpdate>, tokens: Option<schema::Usage>) -> Opt
 }
 
 /// Updates can share one publish until this delay expires.
-pub(super) const BATCH: Duration = Duration::from_millis(75);
+const BATCH: Duration = Duration::from_millis(75);
 /// A cancelled prompt must settle before the session can be reused.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// How often the cancellation is re-delivered while that grace runs. ACP
@@ -1054,7 +1050,7 @@ pub enum Signal {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Action<E> {
+enum Action<E> {
     Wait,
     Publish,
     /// Send `session/cancel` to the harness.
@@ -1085,7 +1081,7 @@ pub enum Close {
 }
 
 /// Supplies the queue and endings for one turn mode.
-pub(super) trait TurnMode: Send + Sized {
+trait TurnMode: Send + Sized {
     type End: Send;
 
     const QUEUE: QueueKind;
@@ -1114,7 +1110,7 @@ pub(super) trait TurnMode: Send + Sized {
     ) -> Action<Self::End>;
 }
 
-pub(super) struct Prompted(pub(super) PromptResponseFuture);
+struct Prompted(PromptResponseFuture);
 
 impl TurnMode for Prompted {
     type End = PromptReply;
@@ -1202,14 +1198,14 @@ impl TurnMode for Close {
     }
 }
 
-pub(super) struct Turn<M> {
+struct Turn<M> {
     mode: M,
     phase: Phase,
     batch: Option<Instant>,
 }
 
 impl<M: TurnMode> Turn<M> {
-    pub(super) fn new(mode: M, now: Instant, has_updates: bool) -> Self {
+    fn new(mode: M, now: Instant, has_updates: bool) -> Self {
         Self {
             mode,
             phase: Phase::Running,
@@ -1285,82 +1281,5 @@ impl<M: TurnMode> Turn<M> {
         if let Phase::Cancelling { retry, .. } = &mut self.phase {
             *retry = now + CANCEL_RETRY;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Pending steering input ends a followed turn only once its tools
-    /// close, where a prompt turn would cancel the harness instead; a v2
-    /// followed turn yields at once, since the harness takes the input as a
-    /// new prompt.
-    #[test]
-    fn pending_input_yields_after_tools_close() {
-        let now = Instant::now();
-        let mut quiet = Turn::new(Close::Quiet(Quiet::new(now)), now, false);
-        assert!(matches!(quiet.advance(Signal::Steer, now), Action::Publish));
-        assert!(matches!(
-            quiet.after_publish(true, Foreground::Unknown, now),
-            Action::Wait
-        ));
-        assert!(matches!(
-            quiet.after_publish(false, Foreground::Unknown, now),
-            Action::End(FollowEnd::Settled)
-        ));
-
-        let mut signalled = Turn::new(Close::Signalled, now, false);
-        assert!(matches!(
-            signalled.after_publish(true, Foreground::Running, now),
-            Action::Wait
-        ));
-        assert!(matches!(
-            signalled.advance(Signal::Steer, now),
-            Action::Publish
-        ));
-        assert!(matches!(
-            signalled.after_publish(true, Foreground::Running, now),
-            Action::End(FollowEnd::Settled)
-        ));
-
-        let mut prompt = Turn::new(Prompted(Box::pin(pending_response())), now, false);
-        assert!(matches!(
-            prompt.advance(Signal::Steer, now),
-            Action::Publish
-        ));
-        assert!(matches!(
-            prompt.after_publish(false, Foreground::Running, now),
-            Action::Cancel
-        ));
-        assert!(matches!(
-            Turn::new(Close::Signalled, now, false).advance(Signal::Cancel, now),
-            Action::End(FollowEnd::Cancelled)
-        ));
-    }
-
-    fn pending_response() -> impl Future<Output = PromptReply> + Send {
-        pending()
-    }
-
-    /// A cancellation is re-delivered until the grace expires, because ACP's
-    /// cancel is a notification with no acknowledgment.
-    #[test]
-    fn cancellation_is_redelivered_before_the_grace_expires() {
-        let now = Instant::now();
-        let mut turn = Turn::new(Prompted(Box::pin(pending_response())), now, false);
-        assert!(matches!(turn.advance(Signal::Cancel, now), Action::Cancel));
-        assert_eq!(turn.cancel_retry_deadline(), Some(now + CANCEL_RETRY));
-
-        let retry = now + CANCEL_RETRY;
-        assert!(matches!(
-            turn.advance(Signal::CancelRetry, retry),
-            Action::Cancel
-        ));
-        assert_eq!(turn.cancel_retry_deadline(), Some(retry + CANCEL_RETRY));
-        assert!(matches!(
-            turn.advance(Signal::CancelExpired, now + CANCEL_GRACE),
-            Action::Timeout
-        ));
     }
 }

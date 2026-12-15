@@ -3897,6 +3897,99 @@ async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
     result.context("steered subagent test timed out")?
 }
 
+/// Steering a followed turn waits until its open tools finish before the
+/// queued prompt starts; the followed turn then settles and the next prompt
+/// answers as usual.
+#[tokio::test]
+async fn steering_a_followed_turn_waits_for_its_tools_to_close() -> Result<()> {
+    use viz_client::protocol::ToolCallStatus;
+
+    let secrets = tempfile::tempdir()?;
+    let harness = env_secret_file(secrets.path(), "ECHO_ACP_TITLE", "1")?;
+    let daemon = Daemon::configured("followed-tool", "", &harness)?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let hold = daemon.root.path().join("hold");
+        let first = send(&client, thread, &format!("hold {}", hold.display())).await?;
+        wait_file(&hold.with_extension("started")).await?;
+        let release = daemon.root.path().join("release");
+        client
+            .request(&UpdateThread {
+                thread,
+                title: Patch::Set(format!("followed-tool:{}", release.display())),
+                project: Patch::Keep,
+            })
+            .await?;
+        fs::write(&hold, "")?;
+        ensure!(
+            wait_answer(&client, thread, first).await? == format!("echo: hold {}", hold.display()),
+            "the first prompt did not finish"
+        );
+        wait_file(&release.with_extension("started")).await?;
+
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let entries = all_entries(&client, thread).await?;
+            let state = client.request(&ReadThreadState { thread }).await?.state;
+            let begun = entries
+                .iter()
+                .any(|entry| matches!(entry.data, EntryData::Continued));
+            let open = live_tool(state.live.as_ref(), "background-tool")
+                .is_some_and(|tool| tool.status == ToolCallStatus::InProgress);
+            if begun && open {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the followed turn did not show its open tool: {state:?}"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let second = send(&client, thread, "follow up").await?;
+        let steering_grace = time::Instant::now() + Duration::from_millis(600);
+        loop {
+            let waited = client
+                .request(&WaitThread {
+                    until: WaitUntil::Done,
+                    thread,
+                    run: Some(second),
+                    timeout_ms: Some(100),
+                })
+                .await?;
+            ensure!(
+                waited.run.as_ref().map(|run| &run.state) == Some(&RunState::Queued),
+                "the steering prompt started while the followed turn's tool was open: {waited:?}"
+            );
+            if time::Instant::now() >= steering_grace {
+                break;
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+
+        fs::write(&release, "")?;
+        ensure!(
+            wait_answer(&client, thread, second).await? == "echo: follow up",
+            "the steered prompt did not answer"
+        );
+        let entries = all_entries(&client, thread).await?;
+        let status = tool_calls(&entries, "background-tool")
+            .first()
+            .map(|tool| tool.status);
+        ensure!(
+            status == Some(ToolCallStatus::Completed),
+            "the followed turn's tool ended {status:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("steered followed turn test timed out")?
+}
+
 /// The CLI launches, steers, waits for, and manages a thread under
 /// idempotency keys, reporting each wait as a machine-readable outcome.
 #[tokio::test]
@@ -4774,6 +4867,82 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("the autonomous tool call never showed its terminal output")?
+}
+
+/// Autonomous output buffered while no turn runs joins the next prompt's turn
+/// when that prompt starts before a followed turn claims it, rather than
+/// becoming a separate turn of its own.
+#[tokio::test]
+async fn idle_output_joins_the_prompt_whose_start_it_races() -> Result<()> {
+    let secrets = tempfile::tempdir()?;
+    let harness = env_secret_file(secrets.path(), "ECHO_ACP_TITLE", "1")?;
+    let daemon = Daemon::configured("idle-before-prompt", "", &harness)?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let hold = daemon.root.path().join("hold");
+        let first = send(&client, thread, &format!("hold {}", hold.display())).await?;
+        wait_file(&hold.with_extension("started")).await?;
+
+        let title = daemon.root.path().join("idle-title");
+        client
+            .request(&UpdateThread {
+                thread,
+                title: Patch::Set(format!("before-prompt:{}", title.display())),
+                project: Patch::Keep,
+            })
+            .await?;
+        fs::write(&hold, "")?;
+        ensure!(
+            wait_answer(&client, thread, first).await?
+                == format!("echo: hold {}", hold.display()),
+            "the first prompt did not finish"
+        );
+        // The title update is sent by the server between its idle check and
+        // the queued prompt; the fixture emits autonomous output before
+        // answering it, while no turn is running.
+        wait_file(&title.with_extension("started")).await?;
+        let second = send(&client, thread, "second").await?;
+        fs::write(&title, "")?;
+        ensure!(
+            wait_answer(&client, thread, second).await? == "echo: second",
+            "the second prompt did not answer"
+        );
+
+        let entries = all_entries(&client, thread).await?;
+        let runs: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                matches!(entry.data, EntryData::Run(_)).then_some(index)
+            })
+            .collect();
+        ensure!(
+            runs.len() == 2,
+            "idle output became a separate turn: {} runs",
+            runs.len()
+        );
+        let idle = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Transcript(entry)
+                        if matches!(&entry.body, Body::Tool(tool) if tool.id == "idle-before-prompt")
+                )
+            })
+            .context("the idle output was not stored")?;
+        ensure!(
+            runs[0] < idle && idle < runs[1],
+            "idle output was not folded into the second prompt's turn: idle at {idle}, runs at {runs:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("idle output prompt-race test timed out")?
 }
 
 /// The handshake carries the configured harnesses and bots, and a background
@@ -5741,8 +5910,8 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
 
         let cancels = fs::read_to_string(daemon.root.path().join("slow.cancels"))?;
         ensure!(
-            !cancels.is_empty(),
-            "the winning stop did not reach the harness: {cancels:?}"
+            cancels.lines().count() >= 2,
+            "the winning stop was not re-delivered while the response was outstanding: {cancels:?}"
         );
 
         let page = client
@@ -5795,6 +5964,63 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("late-response stop test timed out")?
+}
+
+/// A stop whose harness ignores cancellation re-delivers `session/cancel`
+/// until the grace expires, then settles the turn cancelled and lets the
+/// thread start a fresh session for its next prompt.
+#[tokio::test]
+async fn a_harness_ignoring_cancel_does_not_hold_a_stopped_turn_open() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let path = daemon.root.path().join("stubborn");
+        let run = send(&client, thread, &format!("stubborn {}", path.display())).await?;
+        wait_file(&path.with_extension("started")).await?;
+
+        let stopped = time::Instant::now();
+        client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::Run { run },
+            })
+            .await?;
+        let outcome = client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread,
+                run: Some(run),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let state = outcome.run.context("no run in the wait result")?.state;
+        ensure!(
+            state == RunState::Cancelled,
+            "the stopped turn settled as {state:?}"
+        );
+        ensure!(
+            stopped.elapsed() >= Duration::from_secs(1),
+            "the harness was not given its cancellation grace: {:?}",
+            stopped.elapsed()
+        );
+        let cancels = fs::read_to_string(path.with_extension("cancels"))?;
+        ensure!(
+            cancels.lines().count() >= 2,
+            "cancellation was not re-delivered before the grace expired: {cancels:?}"
+        );
+        let answer = complete(&client, thread, "again").await?;
+        ensure!(
+            answer.ends_with("again"),
+            "the thread did not answer after the stopped turn: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("ignored-cancel stop test timed out")?
 }
 
 /// Calls viz tool `name` as `thread`'s agent does, through its harness's
@@ -8407,6 +8633,19 @@ async fn wait_pending_request(
         );
         time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The live tool call with `id`, if the current turn reported one.
+fn live_tool<'a>(live: Option<&'a LiveTurn>, id: &str) -> Option<&'a ToolCall> {
+    live?.entries.iter().find_map(|entry| {
+        if let Body::Tool(tool) = &entry.body
+            && tool.id == id
+        {
+            Some(tool.as_ref())
+        } else {
+            None
+        }
+    })
 }
 
 /// Every tool call in `entries` with `id`, latest first.

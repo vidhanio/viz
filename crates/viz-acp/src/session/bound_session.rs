@@ -44,12 +44,12 @@ pub struct Session {
     config: HarnessConfig,
     origin: SessionOrigin,
     /// A prompt was sent, so a new session is one the harness has saved.
-    pub(super) prompted: bool,
+    prompted: bool,
     /// System instructions for a harness that cannot take them as a system
     /// prompt, sent ahead of the session's first prompt instead.
-    pub(super) instructions: Option<String>,
+    instructions: Option<String>,
     /// A failed or abandoned turn left the session in an unknown state.
-    pub(super) broken: bool,
+    broken: bool,
     /// How the session was opened, to resume it again for a replay.
     pub(super) setup: SessionSetup,
 }
@@ -174,6 +174,29 @@ impl Session {
 
     const fn restored(&self) -> bool {
         matches!(self.origin, SessionOrigin::Restored)
+    }
+
+    /// Marks the session broken for the turn about to run and consumes the
+    /// fallback instructions the turn's preamble carried.
+    pub(super) fn begin_turn(&mut self) {
+        self.broken = true;
+        self.instructions = None;
+    }
+
+    /// Records whether the turn that just ended left the session usable.
+    pub(super) fn settle_turn(&mut self, settled: bool) {
+        self.broken = !settled || self.agent.is_closed();
+    }
+
+    /// Records that a prompt reached the harness, through a reported update or
+    /// an idle state ending the turn.
+    pub(super) const fn note_prompt_activity(&mut self, observed: bool) {
+        self.prompted |= observed;
+    }
+
+    /// Fallback system instructions still owed to the harness's first prompt.
+    pub(super) fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
     }
 
     /// Tells the harness the session is done here, when it supports closing,
