@@ -1,0 +1,527 @@
+//! MCP tools, thread bindings, subagents, remote delegation, lost-launch-reply
+//! cancellation, and delivery fencing.
+
+#![expect(
+    clippy::too_many_lines,
+    reason = "each test is one end-to-end workflow whose steps read in order; \
+              splitting a scenario across helpers hides the sequence it proves"
+)]
+
+use crate::support::*;
+
+/// A harness learns its thread from its system prompt and gets its viz tools
+/// as an MCP server, not through its environment, over ACP when it can and
+/// otherwise as a subprocess. Delegating twice through those tools with one
+/// key makes one task, whose result the parent reads by waiting; nothing is
+/// pushed into the parent's conversation.
+#[tokio::test]
+async fn delegation_through_the_tools_is_read_not_pushed() -> Result<()> {
+    for transport in ["stdio", "acp"] {
+        let secrets = tempfile::tempdir()?;
+        let harness = env_secret_file(secrets.path(), "ECHO_ACP_MCP", transport)?;
+        delegate_through_the_tools(&Daemon::configured("local", "", &harness)?)
+            .await
+            .with_context(|| format!("with the tools over {transport}"))?;
+    }
+    Ok(())
+}
+
+/// A thread's binding lapses with the server that minted it: after a
+/// restart `viz mcp` refuses it, and the thread's reopened session is
+/// declared a fresh binding whose tools answer.
+#[tokio::test]
+async fn a_binding_lapses_with_its_server() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let minted = complete(&client, thread, "binding").await?;
+        let minted = minted.strip_prefix("echo: ").unwrap_or(&minted).to_owned();
+        drop(client);
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+
+        let client = connect(&mut server, &endpoint).await?;
+        // The echo harness cannot load its old session, so the reopened one's
+        // first prompt carries the thread's history.
+        complete(&client, thread, "reopen").await?;
+        let fresh = complete(&client, thread, "binding").await?;
+        let fresh = fresh.strip_prefix("echo: ").unwrap_or(&fresh).to_owned();
+        ensure!(fresh != minted, "the restarted server reused the binding");
+        let (status, _, refusal) = daemon.mcp(&minted).await?;
+        ensure!(
+            !status.success() && refusal.contains("invalid thread binding"),
+            "viz mcp accepted a binding from before the restart: {status} {refusal}"
+        );
+        let (status, reply, report) = daemon.mcp(&fresh).await?;
+        let reply: serde_json::Value = serde_json::from_str(&reply).with_context(|| {
+            format!("viz mcp did not answer the fresh binding: {status} {report}")
+        })?;
+        ensure!(
+            reply["result"]["isError"] == false,
+            "the fresh binding's tools failed: {reply}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("binding rotation test timed out")?
+}
+
+/// A harness that cancels its wait on a subagent that keeps running gets the
+/// wait back at once, as cancelled over ACP and unanswered over stdio, as
+/// MCP has it. Its tools keep answering on the same connection, and its turn
+/// finishes normally.
+#[tokio::test]
+async fn a_cancelled_wait_ends_at_once_and_leaves_the_tools_answering() -> Result<()> {
+    for (transport, wait) in [("acp", "error -32800"), ("stdio", "unanswered")] {
+        let secrets = tempfile::tempdir()?;
+        let harness = env_secret_file(secrets.path(), "ECHO_ACP_MCP", transport)?;
+        cancel_a_wait(&Daemon::configured("local", "", &harness)?, wait)
+            .await
+            .with_context(|| format!("with the tools over {transport}"))?;
+    }
+    Ok(())
+}
+
+/// A delegating parent that lost a delivery's reply cancels its key on the
+/// child's environment: a delivery that has not arrived is fenced and
+/// refused whenever it does, and one accepted first is returned, with the
+/// run it queued stopped.
+#[tokio::test]
+async fn a_cancelled_delivery_is_never_accepted() -> Result<()> {
+    use viz_client::protocol::{CancelDelivery, DeliveryCancelled};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let delivery = |child, text: &str, key: &IdempotencyKey| LaunchThread {
+            identity: LaunchIdentity::Preallocated {
+                child,
+                parent,
+                request_id: key.clone(),
+            },
+            prompt: Some(Prompt::new(text)),
+            ..LaunchThread::default()
+        };
+
+        let child = ThreadId::new();
+        let key = IdempotencyKey::generate();
+        let cancel = CancelDelivery {
+            thread: child,
+            request_id: key.clone(),
+        };
+        ensure!(client.request(&cancel).await? == DeliveryCancelled::Fenced);
+        ensure!(
+            client
+                .request(&delivery(child, "late", &key))
+                .await
+                .is_err(),
+            "a fenced delivery was accepted"
+        );
+        ensure!(client.request(&cancel).await? == DeliveryCancelled::Fenced);
+
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let child = ThreadId::new();
+        let key = IdempotencyKey::generate();
+        let launched = client
+            .request(&delivery(
+                child,
+                &format!("hold {}", release.display()),
+                &key,
+            ))
+            .await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let cancel = CancelDelivery {
+            thread: child,
+            request_id: key,
+        };
+        ensure!(client.request(&cancel).await? == DeliveryCancelled::Accepted { launched });
+        fs::write(&release, "")?;
+        let run = launched.run.context("the delivery queued no run")?;
+        let outcome = client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread: child,
+                run: Some(run),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        ensure!(
+            outcome.run.map(|run| run.state) == Some(RunState::Cancelled),
+            "the accepted delivery's run was not stopped"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("delivery fence test timed out")?
+}
+
+/// A peer's children are followed together, holding none of the requests
+/// the peer takes at once: more children than that all launch and run side
+/// by side, and each one's end is seen promptly.
+#[tokio::test]
+async fn many_remote_children_are_followed_without_holding_the_peer() -> Result<()> {
+    /// More than the origin sends a peer at once.
+    const CHILDREN: usize = 30;
+    /// Well under the 25 seconds a child holding a request would block the
+    /// rest for.
+    const PROMPTLY: Duration = Duration::from_secs(15);
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    origin.link_peer("peer", peer.socket.as_path())?;
+    let mut owner = peer.spawn()?;
+    let mut server = origin.spawn()?;
+    let result = time::timeout(Duration::from_secs(120), async {
+        drop(connect(&mut owner, &peer.endpoint()).await?);
+        let client = connect(&mut server, &origin.endpoint()).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let mut children = Vec::new();
+        for index in 0..CHILDREN {
+            let release = origin.root.path().join(format!("release-{index}"));
+            let arguments = json!({
+                "text": format!("hold {}", release.display()),
+                "title": format!("Child {index}"),
+                "environment": "peer",
+                "request_id": format!("child-{index}"),
+            });
+            let spawned = tool(&client, parent, "agent_spawn", arguments).await?;
+            let id: ThreadId = spawned["id"].as_str().context("no child id")?.parse()?;
+            children.push((id, release));
+        }
+
+        time::timeout(PROMPTLY, async {
+            for (_, release) in &children {
+                wait_file(&release.with_extension("started")).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("children waited on each other to launch")??;
+
+        for (_, release) in &children {
+            fs::write(release, "")?;
+        }
+        time::timeout(PROMPTLY, async {
+            for (id, release) in &children {
+                let ended = wait_task(&client, parent, *id).await?;
+                let expected = format!("echo: hold {}", release.display());
+                ensure!(
+                    ended["status"] == "completed" && ended["result"] == expected.as_str(),
+                    "{ended}"
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("children's ends were seen late")??;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    stop(&mut owner).await?;
+    result.context("many remote children test timed out")?
+}
+
+/// The child ID returned while the peer host is unreachable is the ID the
+/// peer eventually stores. A follow-up reuses it while the earlier run remains
+/// readable.
+#[tokio::test]
+async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    origin.link_peer("peer", peer.socket.as_path())?;
+    let mut server = origin.spawn()?;
+    time::timeout(Duration::from_secs(70), async {
+        let client = connect(&mut server, &origin.endpoint()).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let first = json!({
+            "text": "first delivery",
+            "title": "Remote child",
+            "environment": "peer",
+            "request_id": "first-delivery",
+        });
+        let pending = tool(&client, parent, "agent_spawn", first.clone()).await?;
+        ensure!(
+            pending["started"] == false && pending["status"] == "queued",
+            "{pending}"
+        );
+        let again = tool(&client, parent, "agent_spawn", first).await?;
+        ensure!(
+            again["id"] == pending["id"],
+            "a key delegated twice: {again}"
+        );
+
+        let mut owner = peer.spawn()?;
+        let peer_client = connect(&mut owner, &peer.endpoint()).await?;
+        let id: ThreadId = pending["id"].as_str().context("no child id")?.parse()?;
+        let landed = wait_task(&client, parent, id).await?;
+        ensure!(
+            landed["status"] == "completed" && landed["result"] == "echo: first delivery",
+            "the remote child did not complete: {landed}"
+        );
+        let run: RunId = landed["run"].as_str().context("no run id")?.parse()?;
+        let threads = peer_client.request(&ListThreads::default()).await?.threads;
+        ensure!(threads.iter().any(|child| {
+            child.id == id
+                && child.parent == Some(parent)
+                && child.parent_environment.as_deref() == Some("smoke")
+        }));
+
+        let delivered = DeliveredChild {
+            parent,
+            id,
+            first_run: run,
+        };
+        verify_remote_follow_ups(&client, &peer_client, delivered).await?;
+        stop(&mut owner).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("remote delegation test timed out")??;
+    stop(&mut server).await
+}
+
+/// The owner commits the launch but the bridge drops the reply. Cancellation
+/// must remain pending until it has reached the already-running child.
+#[tokio::test]
+async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result<()> {
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drop_launch_reply.py");
+    let dropped = origin.root.path().join("dropped");
+    let bridge = origin.root.path().join("bridge.sock");
+    let release = peer.root.path().join("release");
+    let started = peer.root.path().join("release.started");
+    origin.link_peer("peer", &bridge)?;
+    let mut owner = peer.spawn()?;
+    let mut proxy = Command::new("python3")
+        .arg(fixture)
+        .arg(&bridge)
+        .arg(peer.socket.as_path())
+        .env("VIZ_TEST_DROPPED", &dropped)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut server = origin.spawn()?;
+    time::timeout(Duration::from_secs(45), async {
+        let peer_client = connect(&mut owner, &peer.endpoint()).await?;
+        let client = connect(&mut server, &origin.endpoint()).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let text = format!("hold {}", release.display());
+        let child = tool(
+            &client,
+            parent,
+            "agent_spawn",
+            json!({ "text": text, "environment": "peer" }),
+        )
+        .await?;
+        ensure!(
+            child["started"] == false && child["status"] == "queued",
+            "{child}"
+        );
+        let child: ThreadId = child["id"].as_str().context("no child id")?.parse()?;
+        ensure!(fs::read_to_string(&dropped)? == child.to_string());
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        tool(&client, parent, "agent_cancel", json!({ "thread": child })).await?;
+        // Leave the link down past one retry. The origin cannot settle yet.
+        time::sleep(Duration::from_millis(1_200)).await;
+        let pending = tool(&client, parent, "agent_show", json!({ "thread": child })).await?;
+        ensure!(pending["status"] == "queued", "{pending}");
+        ensure!(proxy.wait().await?.success());
+        std::os::unix::fs::symlink(peer.socket.as_path(), &bridge)?;
+        loop {
+            let state = tool(&client, parent, "agent_show", json!({ "thread": child })).await?;
+            if state["started"] == true {
+                break;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        fs::write(&release, "")?;
+        let cancelled = wait_task(&client, parent, child).await?;
+        ensure!(cancelled["status"] == "cancelled", "{cancelled}");
+        let cancelled_run: RunId = cancelled["run"]
+            .as_str()
+            .context("the cancelled task has no run")?
+            .parse()?;
+        let run = peer_client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread: child,
+                run: Some(cancelled_run),
+                timeout_ms: Some(1_000),
+            })
+            .await?;
+        ensure!(run.run.is_some_and(|run| run.state == RunState::Cancelled));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("lost launch reply test timed out")??;
+    stop(&mut server).await?;
+    stop(&mut owner).await
+}
+
+/// A child's question ends the parent's wait, and the parent answers it
+/// through its task. Another thread can neither see that task nor answer it.
+#[tokio::test]
+async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let stranger = client.request(&LaunchThread::default()).await?.thread;
+        let task = spawn_task(&client, parent, "ask").await?;
+        let asked = wait_end(&client, parent, task).await?;
+        let question = &asked["end"]["question"];
+        ensure!(question.to_string().contains("Which color?"), "{asked}");
+        let answer = json!({
+            "thread": task,
+            "request": question["id"],
+            "answer": { "accept": { "fields": { "color": { "text": "teal" } } } },
+        });
+        for (name, arguments) in [
+            ("agent_show", json!({ "thread": task })),
+            ("agent_answer", answer.clone()),
+            ("agent_send", json!({ "thread": task, "text": "not yours" })),
+        ] {
+            let refused = tool(&client, stranger, name, arguments).await;
+            ensure!(
+                refused.is_err(),
+                "a thread that did not delegate the task reached it with {name}"
+            );
+        }
+        tool(&client, parent, "agent_answer", answer).await?;
+        let result = wait_task(&client, parent, task).await?;
+        ensure!(
+            result["result"] == "echo: color teal",
+            "the child did not get the answer: {result}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("question test timed out")?
+}
+
+/// Cancelling a running subagent stops its child.
+#[tokio::test]
+async fn cancelling_a_subagent_stops_its_child() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let task = spawn_task(&client, parent, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        tool(&client, parent, "agent_cancel", json!({ "thread": task })).await?;
+        fs::write(&release, "")?;
+        let outcome = wait_task(&client, parent, task).await?;
+        ensure!(
+            outcome["status"] == "cancelled",
+            "task did not cancel: {outcome}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("cancel test timed out")?
+}
+
+/// Stopping everything on the parent reaches its running subagent: its child
+/// is stopped while its turn still holds, not after it ends.
+#[tokio::test]
+async fn stopping_a_parent_stops_its_subagent() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let child = spawn_task(&client, parent, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        client
+            .request(&StopThread {
+                thread: parent,
+                scope: StopScope::All,
+            })
+            .await?;
+        // The hold is never released before the child's turn ends, so only a
+        // stop can end it.
+        let waited = client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread: child,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        fs::write(&release, "")?;
+        ensure!(
+            waited.end == WaitEnd::Done
+                && waited
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.state.status() == RunStatus::Cancelled),
+            "the child kept running after its parent stopped: {waited:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("parent stop test timed out")?
+}
+
+/// Input sent to a busy subagent steers its turn, and the task follows the
+/// work into that input's run: it is not reported cancelled, and waiting
+/// returns the steering input's answer.
+#[tokio::test]
+async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let task = spawn_task(&client, parent, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon
+            .cli(&["thread", "send", &task.to_string(), "follow up"])
+            .await?;
+        fs::write(&release, "")?;
+        let waited = wait_task(&client, parent, task).await?;
+        ensure!(
+            waited["status"] == "completed" && waited["result"] == "echo: follow up",
+            "the task did not follow the steering input: {waited}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("steered subagent test timed out")?
+}

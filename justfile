@@ -47,9 +47,9 @@ arch *flags: db (run-arch flags)
 # Run tests with nextest, e.g. `just test -p viz-server`
 test *flags: db (run-test flags)
 
-# Run headless E2E `acp_smoke` tests, e.g. `just smoke prompt_history`
+# Run headless E2E `e2e` tests, e.g. `just smoke prompt_history`
 smoke *flags: db
-    {{ nextest }} -p viz --no-default-features --test acp_smoke {{ flags }}
+    {{ nextest }} -p viz --no-default-features --test e2e {{ flags }}
 
 # Full verification gate (treefmt, clippy, unused deps, arch, tests)
 verify *flags: db
@@ -71,10 +71,10 @@ cov-html *flags: (cov "--html" flags)
 cov-lcov *flags: (cov "--lcov" "--output-path" "target/llvm-cov/lcov.info" flags)
     @echo "LCOV report: target/llvm-cov/lcov.info"
 
-# Run coverage on headless E2E `acp_smoke` tests
+# Run coverage on headless E2E `e2e` tests
 cov-smoke *flags: db
     mkdir -p target/llvm-cov
-    cargo llvm-cov nextest -p viz --no-default-features --test acp_smoke {{ flags }}
+    cargo llvm-cov nextest -p viz --no-default-features --test e2e {{ flags }}
 
 # Build the Nix package (`nix build .#viz`)
 build *flags:

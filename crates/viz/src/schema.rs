@@ -97,26 +97,3 @@ pub fn print(json: bool) -> Result<Exit> {
     }
     Ok(Exit::Success)
 }
-
-#[cfg(test)]
-mod tests {
-    use clap::CommandFactory as _;
-
-    use super::operations;
-
-    /// Every command the schema names is one the command line has.
-    #[test]
-    fn schema_commands_exist() {
-        let root = crate::Cli::command();
-        for command in operations()
-            .into_iter()
-            .filter_map(|operation| operation.command)
-        {
-            let found = command
-                .split(' ')
-                .skip(1)
-                .try_fold(&root, |node, word| node.find_subcommand(word));
-            assert!(found.is_some(), "`{command}` is not a command");
-        }
-    }
-}

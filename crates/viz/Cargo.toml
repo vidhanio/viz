@@ -40,13 +40,11 @@ viz-tui = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
-proptest.workspace = true
 rustix = { workspace = true, features = ["pty", "termios"] }
 sqlx.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-uuid = { workspace = true, features = ["v4"] }
 tokio = { workspace = true, features = [
   "io-util",
   "macros",
