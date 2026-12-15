@@ -16,6 +16,7 @@ pub mod attachments;
 pub mod catalog;
 pub mod commands;
 pub mod completion;
+pub mod config;
 pub mod content;
 pub mod core;
 pub mod draft;
@@ -43,6 +44,7 @@ pub use viz_rpc::{
 };
 
 pub use crate::{
+    config::ClientConfig,
     content::DownloadedContent,
     session::{
         Change, ConnectedThread, HydrateThreadState, LiveConnection, SessionEvent, SessionHandle,

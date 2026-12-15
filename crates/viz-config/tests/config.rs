@@ -46,13 +46,15 @@ fn config_loads_component_tables_and_roots() -> Result<(), Box<dyn std::error::E
     let config = write_config(
         root.path(),
         &format!(
-            "[server]\nstate_dir = {:?}\n\n[client]\nenvironment = \"studio\"\ntheme = \"ignored-here\"\n\n[environments.studio]\nendpoint = \"unix:/tmp/studio.sock\"\n",
+            "[server]\nstate_dir = {:?}\n\n[client]\nenvironment = \"studio\"\n\n[environments.studio]\nendpoint = \"unix:/tmp/studio.sock\"\n",
             state.display().to_string()
         ),
     )?;
 
     let client: Client = Component::Client.load(Some(&config))?;
     assert_eq!(client.environment.as_deref(), Some("studio"));
+    toml::from_str::<Client>("environment = \"local\"\nunknown = true")
+        .expect_err("unknown [client] keys are rejected by connection settings");
 
     let Endpoint::Unix(socket) = client.endpoint(Some(&config))? else {
         panic!("studio environment endpoint should be Unix");
