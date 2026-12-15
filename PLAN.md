@@ -32,7 +32,8 @@
 - Spawning a subagent on an offline peer fails immediately rather than queueing.
 - Bot memory consolidation ("dreaming") is just a scheduled prompt (`[[bots.<h>.schedule]]`), not a worktree/merge engine.
 - Worktree management uses plain `git worktree`; startup sweeps orphan dirs under `$STATE/worktrees/` with no WAL table.
-- Agents & bots talk to `viz` via the `viz` CLI over the `0600` socket — no MCP server or HMAC segment tokens.
+- Agents & bots talk to `viz` via the `viz` CLI or a thin MCP bridge (`viz mcp --thread <id>` / ACP-hosted MCP) over the `0600` socket — no HMAC segment tokens or multi-tier auth theater.
+- When a bot's subagent finishes, `viz-server` records a `TaskResult` entry and queues a home turn so the bot wakes up automatically.
 
 ### Refactor Agent Stack
 
@@ -156,7 +157,7 @@ CREATE TABLE children (
   - Attachments travel as base64 inside normal JSON RPCs (modest size cap).
 - **Server (`viz-server`):**
   - Single WAL SQLite pool (`synchronous=NORMAL`), one `ThreadActor` per active thread, in-memory `HashMap` for pending ACP questions (`oneshot::Sender`), ~50ms coalesced ephemeral `StreamDelta` broadcast (zero streaming SQLite writes), in-place `entries` upserts at durable boundaries.
-  - **Bots (~500 LOC):** home thread in `$STATE/bots/<handle>/`, read `USER.md`/`SOUL.md`/`MEMORY.md` on fresh session open, best-effort `git add -A && git commit` after home turns if `.git` exists, single 30s timer loop for reminders + config schedules (no catch-up), simple Discord DM bridge (owner DMs → home turn with `reply_to`, turn end → chunk & POST unless `NO_REPLY`, typing indicator while running), ~20-line best-effort bot wake when a bot's subagent finishes.
+  - **Bots (~500 LOC):** home thread in `$STATE/bots/<handle>/`, read `USER.md`/`SOUL.md`/`MEMORY.md` on fresh session open, best-effort `git add -A && git commit` after home turns if `.git` exists, single 30s timer loop for reminders + config schedules (no catch-up), simple Discord DM bridge (owner DMs → home turn with `reply_to`, turn end → chunk & POST unless `NO_REPLY`, typing indicator while running), automatic bot wakeup (`TaskResult` + home turn) when a bot's subagent finishes, and thin MCP tools (`agent.*`, `remind`, `search`) over the `0600` socket.
 - **ACP (`viz-acp`):**
   - Define one small internal `HarnessEvent` enum (`TextDelta`, `ThoughtDelta`, `ToolStart`, `ToolUpdate`, `ToolDone`, `Question`, `Usage`, `TurnDone`, `Error`) and map harness protocols directly into it — eliminating v1↔v2 JSON/diff/base64 roundtrips, `turn_driver` replay/outbox FSM, and `failure.rs` certainty matrices.
 - **Client (`viz-client`), CLI (`viz`), TUI (`viz-tui`), Desktop (`viz-desktop`):**
