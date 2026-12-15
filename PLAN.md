@@ -166,6 +166,24 @@ CREATE TABLE children (
   - Unified `@` completion (files, threads, bots, models) + `/` commands; shared turn grouping, formatting, and base16 themes live in `viz-client`.
   - Fullscreen alternate-screen Vim `viz-tui` (~2–3k LOC); direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC) with one clean 3-pane screen.
 
+### Libraries (don't reinvent the wheel)
+
+Reach for these by default; hand-roll only what they genuinely can't do.
+
+| Area | Use | Instead of |
+|---|---|---|
+| RPC framing | `tokio-util` `LengthDelimitedCodec` (+ `serde_json`) | hand-rolled `frame.rs` |
+| MCP bridge (`viz mcp`, ACP-hosted MCP) | **`rmcp`** (official Rust MCP SDK; custom transport for `mcp/message`) | hand-rolled MCP JSON-RPC in `viz-acp/src/mcp.rs` |
+| ACP | `agent-client-protocol` `ClientSideConnection` + schema types, mapped straight to `HarnessEvent` | v1↔v2 reshaping, `turn_driver`, own normalizer |
+| Reconnect backoff | `backon` | hand-written retry loops |
+| Shutdown / task lifetime | `tokio-util` `CancellationToken` + `TaskTracker` | ad-hoc shutdown plumbing |
+| Atomic `drafts.json` | `tempfile::NamedTempFile::persist` | manual write+rename |
+| Already in use (keep) | `sqlx`, FTS5, `croner`, `git` CLI, `process-wrap`, `listenfd`, `sd-notify`, `serenity`, `clap`, `nucleo-matcher`, `pulldown-cmark`, `similar`, `insta`, `proptest` | — |
+
+**Still to evaluate (decide before W3):**
+- TUI Vim composer: `edtui` vs `tui-textarea` + thin Vim layer vs own.
+- Shared syntax highlighter for TUI + desktop (`syntect`/`two-face` vs tree-sitter-based).
+
 ---
 
 ## 3. Crate Map & Target Size (~145k → ~25–35k LOC)
