@@ -1,5 +1,3 @@
-set shell := ["bash", "-euo", "pipefail", "-c"]
-
 db_path := justfile_directory() / "target/sqlx-check.sqlite3"
 export DATABASE_URL := "sqlite:" + db_path
 

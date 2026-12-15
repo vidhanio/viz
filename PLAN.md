@@ -311,8 +311,8 @@ Legend: ✅ landed on `main` and verified · ◐ in progress · — not started.
 | Wave | State | Summary |
 |---|---|---|
 | **W0 · Ground rules, Rune bump & tailnet preflight** | ✅ | `PLAN.md` committed; `db776ec` left on its branch; Rune at `bb122fe2c` + `rune-kit-core` (`7ac5fe1`); vortex/voyager untagged, same user, non-root `whois` OK |
-| **W1 · Strict XDG/Nix, static `Hello` & tailnet transport** | ◐ | `ConfigRoot`/`StateRoot`, config-declared envs & bots, `Secret::{File, Env}`, `EnvironmentId`, static `Hello`, `Endpoint::{Local, Unix, Tailnet}` + `whois` admission replacing SSH |
-| **W2 · Server collapse, FIFO, transcript & bots** | — | ~18-table schema, `receipts`, single FIFO, frozen `delivery`, `Dirty` on `Tx`, WAL reads, `viz-acp` split, unified `EntryId` + `Presence`, complete `BotHooks`/dreams/`outbound`/`attach` |
+| **W1 · Strict XDG/Nix, static `Hello` & tailnet transport** | ✅ | `ConfigRoot`/`StateRoot`, config-declared envs & bots, `Secret::{File, Env}`, `EnvironmentId`, static `Hello`, `Endpoint::{Local, Unix, Tailnet}` + `whois` admission replacing SSH |
+| **W2 · Server collapse, FIFO, transcript & bots** | ◐ | ~18-table schema, `receipts`, single FIFO, frozen `delivery`, `Dirty` on `Tx`, WAL reads, `viz-acp` split, unified `EntryId` + `Presence`, complete `BotHooks`/dreams/`outbound`/`attach` |
 | **W3 · Wire cut & clean-slate `viz-client`** | — | Rows + Scopes + `Presence`, JSON+binary frames, direct tailnet dial + per-transfer bulk connections, Tokio `WorkspaceActor`/`EnvActor`, local outbox, `ComposerDoc`, commands, CLI port |
 | **W4 · Clean-slate fullscreen Vim `viz-tui`** | — | Guarded alternate-screen Ratatui over `viz-client` (lands with W3 on `main`; `viz-desktop` parked as minimal stub until W5) |
 | **W5 · OpenCode-Rune `viz-desktop` rewrite** | — | `Kernel` + `Tracked`/`Selector`/`region_with` + `rune-kit-core` widgets, OpenCode-Rune timeline/sidebar/tabs/composer/review/bot pages |
