@@ -4,7 +4,7 @@
 //! The built-ins are vendored, unmodified, from
 //! <https://github.com/tinted-theming/schemes> (`base16/`, commit `1bd5ad4`,
 //! MIT: `themes/LICENSE`) and compiled in. To add one, copy its YAML into
-//! `crates/viz-config/themes/` and list its file name below.
+//! `crates/viz-client/themes/` and list its file name below.
 
 use std::{collections::BTreeMap, path::Path};
 

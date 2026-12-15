@@ -19,7 +19,6 @@ croner.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
 notify.workspace = true
-postcard.workspace = true
 sd-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
 schemars.workspace = true
@@ -46,9 +45,7 @@ uuid = { workspace = true, features = ["v4", "v7", "serde"] }
 viz-acp.workspace = true
 viz-git.workspace = true
 viz-protocol.workspace = true
-viz-transcript.workspace = true
 viz-config.workspace = true
-viz-platform.workspace = true
 secrecy.workspace = true
 
 [target.'cfg(unix)'.dependencies]

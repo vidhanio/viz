@@ -30,6 +30,7 @@ pub mod placement;
 pub mod question;
 pub mod session;
 pub mod submission;
+pub mod theme;
 pub mod thread;
 pub mod time;
 pub mod triage;

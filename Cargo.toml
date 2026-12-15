@@ -41,7 +41,6 @@ mime_guess = "2"
 notify = "9"
 nucleo-matcher = "0.3"
 percent-encoding = "2"
-postcard = { version = "1", features = ["use-std"] }
 process-wrap = { version = "11", default-features = false, features = [
   "tokio1",
   "kill-on-drop",
@@ -90,13 +89,10 @@ viz-acp = { path = "crates/viz-acp" }
 viz-client = { path = "crates/viz-client" }
 viz-config = { path = "crates/viz-config" }
 viz-desktop = { path = "crates/viz-desktop" }
-viz-draft-markdown = { path = "crates/viz-draft-markdown" }
 viz-git = { path = "crates/viz-git" }
-viz-platform = { path = "crates/viz-platform" }
 viz-protocol = { path = "crates/viz-protocol" }
 viz-rpc = { path = "crates/viz-rpc" }
 viz-server = { path = "crates/viz-server" }
-viz-transcript = { path = "crates/viz-transcript" }
 viz-tui = { path = "crates/viz-tui" }
 
 rune = { git = "https://github.com/anomalyco/rune", branch = "dev" }

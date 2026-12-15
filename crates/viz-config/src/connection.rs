@@ -7,13 +7,13 @@ use serde::Deserialize;
 use crate::{Component, Endpoint, Environment, ResolveEndpointError, SocketPath, Tailnet};
 
 /// The shared `[client]` table, read by every program that talks to a server.
+///
+/// Client presentation keys such as themes live in `viz-client`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Client {
     /// The server every client connects to.
     pub environment: Option<String>,
-    /// The base16 schemes the desktop and terminal clients paint with.
-    pub theme: crate::theme::ThemeConfig,
 }
 
 impl Client {

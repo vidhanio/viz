@@ -28,9 +28,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
 tracing.workspace = true
 viz-client.workspace = true
-viz-draft-markdown.workspace = true
 viz-protocol.workspace = true
-viz-transcript.workspace = true
 viz-config.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -18,8 +18,6 @@ pub use self::{
     roles::{GRAPHIC, LEGIBLE, Roles, SECONDARY, Syntax, TEXT},
     scheme::Scheme,
 };
-use crate::paths::var;
-
 /// Whether a client is showing light text on a dark ground, or the reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
@@ -79,10 +77,11 @@ impl TryFrom<toml::Value> for SchemeSource {
                     .map_err(|error| format!("colors: {error}"))
             }
             (None, Some(toml::Value::String(path))) => {
-                Ok(Self::File(match (path.strip_prefix("~/"), var("HOME")) {
-                    (Some(rest), Some(home)) => home.join(rest),
+                let expanded = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+                    (Some(rest), Some(home)) if !home.is_empty() => PathBuf::from(home).join(rest),
                     _ => PathBuf::from(path),
-                }))
+                };
+                Ok(Self::File(expanded))
             }
             (None, Some(_)) => Err("file: expected a path".into()),
             (Some(_), Some(_)) => Err("set colors or file, not both".into()),
