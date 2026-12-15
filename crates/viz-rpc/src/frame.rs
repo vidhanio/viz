@@ -75,10 +75,11 @@ impl<T> Encoder<Bytes> for JsonCodec<T> {
     type Error = Error;
 
     fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<()> {
+        let max_frame_length = self.frames.max_frame_length();
         self.frames.encode(item, dst).map_err(|error| {
             if error.kind() == std::io::ErrorKind::InvalidInput {
                 Error::Protocol(format!(
-                    "frame length exceeds the {MAX_FRAME_BYTES}-byte limit"
+                    "frame length exceeds the {max_frame_length}-byte limit"
                 ))
             } else {
                 Error::Io(error)
