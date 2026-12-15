@@ -61,7 +61,7 @@ verify *flags: db
 # Run LLVM source-based coverage via cargo-llvm-cov, e.g. `just cov --summary-only` or `just cov -p viz-protocol`
 cov *flags: db
     mkdir -p target/llvm-cov
-    cargo llvm-cov nextest {{ if flags =~ '(^| )(-p|--package)( |$)' { flags } else { "--workspace " + flags } }}
+    cargo llvm-cov nextest --ignore-filename-regex '/nix/store/' {{ if flags =~ '(^| )(-p|--package)( |$)' { flags } else { "--workspace " + flags } }}
 
 # Generate an HTML coverage report under `target/llvm-cov/html/index.html`
 cov-html *flags: (cov "--html" flags)
@@ -71,10 +71,10 @@ cov-html *flags: (cov "--html" flags)
 cov-lcov *flags: (cov "--lcov" "--output-path" "target/llvm-cov/lcov.info" flags)
     @echo "LCOV report: target/llvm-cov/lcov.info"
 
-# Run coverage on headless E2E `e2e` tests
+# Run workspace-wide coverage driven solely by the black-box E2E suite
 cov-smoke *flags: db
     mkdir -p target/llvm-cov
-    cargo llvm-cov nextest -p viz --no-default-features --test e2e {{ flags }}
+    cargo llvm-cov nextest --workspace --ignore-filename-regex '/nix/store/' -E 'package(viz) & binary(e2e)' {{ flags }}
 
 # Build the Nix package (`nix build .#viz`)
 build *flags:
