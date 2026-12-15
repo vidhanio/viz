@@ -782,7 +782,8 @@ def stubborn_response(path):
 
 
 def slow_response(path):
-    """Delays its response while counting session/cancel notifications.
+    """Delays its response for 1.6 seconds after the first session/cancel
+    while counting notifications.
 
     A real harness may be mid-command and not process the notification at
     once. Writing `<path>.started` lets the test stop after the prompt reached
@@ -790,9 +791,9 @@ def slow_response(path):
     while the response was outstanding.
     """
     open(f"{path}.started", "w").close()
-    deadline = time.monotonic() + 1.6
+    deadline = None
     cancels = 0
-    while time.monotonic() < deadline:
+    while deadline is None or time.monotonic() < deadline:
         ready, _, _ = select.select([sys.stdin], [], [], 0.02)
         if not ready:
             continue
@@ -807,6 +808,8 @@ def slow_response(path):
             cancels += 1
             with open(f"{path}.cancels", "a") as file:
                 file.write(f"{cancels}\n")
+            if deadline is None:
+                deadline = time.monotonic() + 1.6
 
 
 def ask(session_id, busy_until=None):

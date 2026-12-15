@@ -4904,10 +4904,44 @@ async fn idle_output_joins_the_prompt_whose_start_it_races() -> Result<()> {
         // the queued prompt; the fixture emits autonomous output before
         // answering it, while no turn is running.
         wait_file(&title.with_extension("started")).await?;
-        let second = send(&client, thread, "second").await?;
+        let second_release = daemon.root.path().join("second");
+        let second_prompt = format!("hold {}", second_release.display());
+        let second = send(&client, thread, &second_prompt).await?;
         fs::write(&title, "")?;
+        wait_file(&second_release.with_extension("started")).await?;
+        let running = client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread,
+                run: Some(second),
+                timeout_ms: Some(100),
+            })
+            .await?;
         ensure!(
-            wait_answer(&client, thread, second).await? == "echo: second",
+            running.end == WaitEnd::TimedOut
+                && running.run.as_ref().map(|run| &run.state) == Some(&RunState::Running),
+            "the second prompt was not running while its batch was due: {running:?}"
+        );
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let entries = all_entries(&client, thread).await?;
+            if tool_calls(&entries, "idle-before-prompt")
+                .first()
+                .is_some_and(|tool| {
+                    tool.status == viz_client::protocol::ToolCallStatus::Completed
+                })
+            {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "idle output was not published while the second prompt ran"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        fs::write(&second_release, "")?;
+        ensure!(
+            wait_answer(&client, thread, second).await? == format!("echo: {second_prompt}"),
             "the second prompt did not answer"
         );
 
