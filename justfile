@@ -18,14 +18,8 @@ db:
 
 [private]
 run-clippy *flags:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -n "{{ flags }}" ]; then
-        cargo clippy {{ flags }} --all-targets --no-deps -- -D warnings
-    else
-        cargo clippy --workspace --all-targets --no-deps -- -D warnings
-        cargo clippy --locked -p viz --no-default-features --all-targets --no-deps -- -D warnings
-    fi
+    cargo clippy {{ if flags == "" { "--workspace" } else { flags } }} --all-targets --no-deps -- -D warnings
+    {{ if flags == "" { "cargo clippy --locked -p viz --no-default-features --all-targets --no-deps -- -D warnings" } else { "true" } }}
     cargo clippy --workspace --lib --no-deps -- -D unused_crate_dependencies -A unfulfilled_lint_expectations
     cargo clippy -p viz --bins --no-deps -- -D unused_crate_dependencies -A unfulfilled_lint_expectations
 
@@ -35,13 +29,7 @@ run-arch *flags:
 
 [private]
 run-test *flags:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -n "{{ flags }}" ]; then
-        {{ nextest }} {{ flags }}
-    else
-        {{ nextest }} --workspace
-    fi
+    {{ nextest }} {{ if flags == "" { "--workspace" } else { flags } }}
 
 # Format the tree with treefmt, e.g. `just fmt --fail-on-change`
 fmt *flags:
@@ -69,13 +57,8 @@ verify *flags: db
 
 # Run LLVM source-based coverage via cargo-llvm-cov, e.g. `just cov --summary-only` or `just cov -p viz-protocol`
 cov *flags: db
-    #!/usr/bin/env bash
-    set -euo pipefail
     mkdir -p target/llvm-cov
-    case " {{ flags }} " in
-        *" -p "*|*" --package "*) cargo llvm-cov nextest {{ flags }} ;;
-        *) cargo llvm-cov nextest --workspace {{ flags }} ;;
-    esac
+    cargo llvm-cov nextest {{ if flags =~ '(^| )(-p|--package)( |$)' { flags } else { "--workspace " + flags } }}
 
 # Generate an HTML coverage report under `target/llvm-cov/html/index.html`
 cov-html *flags: (cov "--html" flags)
