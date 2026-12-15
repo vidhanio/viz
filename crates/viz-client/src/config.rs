@@ -7,14 +7,13 @@ use viz_config::{Endpoint, ResolveEndpointError};
 
 use crate::theme::ThemeConfig;
 
-/// The shared `[client]` table, combining connection settings from
-/// `viz-config` with client presentation configuration.
+/// The shared `[client]` table, combining connection selection with client
+/// presentation configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
-    /// Connection settings composited from `viz-config`.
-    #[serde(flatten)]
-    pub connection: viz_config::Client,
+    /// Selected configured environment (`None` connects to this machine).
+    pub environment: Option<String>,
     /// Base16 schemes used by the desktop and terminal clients.
     pub theme: ThemeConfig,
 }
@@ -25,6 +24,6 @@ impl ClientConfig {
     /// # Errors
     /// Returns configuration or socket resolution errors.
     pub fn endpoint(&self, config: Option<&Path>) -> Result<Endpoint, ResolveEndpointError> {
-        self.connection.endpoint(config)
+        Endpoint::resolve(self.environment.as_deref(), config)
     }
 }

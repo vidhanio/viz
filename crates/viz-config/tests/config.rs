@@ -3,11 +3,16 @@
 use std::{fs, path::Path};
 
 use serde::Deserialize;
-use viz_config::{Client, Component, ConfigRoot, Endpoint, ExposeSecret as _, Secret, StateRoot};
+use viz_config::{Component, ConfigRoot, Endpoint, ExposeSecret as _, Secret, StateRoot};
 
 #[derive(Debug, Deserialize)]
 struct SecretDocument {
     token: Secret,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ClientSelection {
+    environment: Option<String>,
 }
 
 fn write_config(directory: &Path, text: &str) -> Result<std::path::PathBuf, std::io::Error> {
@@ -51,15 +56,14 @@ fn config_loads_component_tables_and_roots() -> Result<(), Box<dyn std::error::E
         ),
     )?;
 
-    let client: Client = Component::Client.load(Some(&config))?;
+    let client: ClientSelection = Component::Client.load(Some(&config))?;
     assert_eq!(client.environment.as_deref(), Some("studio"));
-    toml::from_str::<Client>("environment = \"local\"\nunknown = true")
-        .expect_err("unknown [client] keys are rejected by connection settings");
-
-    let Endpoint::Unix(socket) = client.endpoint(Some(&config))? else {
+    let Endpoint::Unix(socket) = Endpoint::resolve(client.environment.as_deref(), Some(&config))?
+    else {
         panic!("studio environment endpoint should be Unix");
     };
     assert_eq!(socket.as_str(), "/tmp/studio.sock");
+    Endpoint::resolve(Some("missing"), Some(&config)).expect_err("unknown environment");
 
     let state_root = StateRoot::load(Some(&config))?;
     assert_eq!(state_root.client(), state.join("client"));

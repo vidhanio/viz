@@ -2,7 +2,6 @@
 //!
 //! One TOML file; each component reads only its own table.
 
-mod connection;
 mod endpoint;
 mod error;
 mod file;
@@ -12,7 +11,6 @@ mod secret;
 pub use secrecy::{ExposeSecret, SecretString};
 
 pub use crate::{
-    connection::Client,
     endpoint::{Endpoint, Environment, ResolveEndpointError, Tailnet, TailnetAddr},
     error::{Error, Result},
     file::{CONFIG_ENV, Component, config_path},

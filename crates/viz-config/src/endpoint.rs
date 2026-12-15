@@ -1,13 +1,15 @@
 //! Validated local and tailnet endpoints.
 use std::{
+    collections::BTreeMap,
     fmt,
     net::{Ipv6Addr, SocketAddr},
+    path::Path,
     str::FromStr,
 };
 
 use serde::Deserialize;
 
-use crate::SocketPath;
+use crate::{Component, SocketPath};
 
 /// A configured environment.
 #[derive(Debug, Deserialize)]
@@ -72,6 +74,41 @@ impl TailnetAddr {
 }
 
 impl Endpoint {
+    /// Resolves the endpoint for `environment` from configuration, defaulting
+    /// to this machine when `None`.
+    ///
+    /// # Errors
+    /// Returns configuration or socket resolution errors.
+    pub fn resolve(
+        environment: Option<&str>,
+        config: Option<&Path>,
+    ) -> Result<Self, ResolveEndpointError> {
+        #[derive(Default, Deserialize)]
+        struct Settings {
+            socket: Option<SocketPath>,
+            tailnet: Option<Tailnet>,
+        }
+        let settings: Settings = Component::Server.load(config)?;
+        let endpoint = if let Some(name) = environment {
+            let mut environments: BTreeMap<String, Environment> =
+                Component::Environments.load(config)?;
+            environments
+                .remove(name)
+                .ok_or_else(|| ResolveEndpointError::Unknown(name.to_owned()))?
+                .endpoint
+        } else {
+            Self::Local
+        };
+        match endpoint {
+            Self::Local => Ok(Self::Unix(
+                settings.socket.map_or_else(crate::default_socket, Ok)?,
+            )),
+            Self::Unix(_) | Self::Tailnet(_) => {
+                Ok(endpoint.with_localapi(settings.tailnet.as_ref()))
+            }
+        }
+    }
+
     /// Bind a TCP destination to this machine's identity service.
     #[must_use]
     pub fn with_localapi(mut self, settings: Option<&Tailnet>) -> Self {
