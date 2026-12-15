@@ -17,8 +17,8 @@ use viz_protocol::{ContextUsage, StopReason, TurnTokens, TurnUsage, UsageCost};
 use super::{
     bound_session::{Session, SessionSnapshot},
     normalizer::{
-        Batch, Begin, BeginTurn, Foreground, QueueKind, SessionCommand, UPDATE_CAPACITY,
-        emits_content, stop_reason,
+        Batch, Begin, BeginTurn, Foreground, QueueKind, QueuedUpdate, SessionCommand,
+        UPDATE_CAPACITY, UpdateTiming, emits_content, stop_reason,
     },
 };
 use crate::{
@@ -808,7 +808,7 @@ impl Session {
             .await
     }
 
-    async fn drain(&self, kind: QueueKind) -> Result<Vec<ObservedUpdate>> {
+    async fn drain(&self, kind: QueueKind) -> Result<Vec<QueuedUpdate>> {
         self.agent
             .connection
             .session(|reply| SessionCommand::Drain(kind, reply))
@@ -976,27 +976,34 @@ struct StartedPrompt {
     pending: Vec<ObservedUpdate>,
 }
 
-/// Updates received after this turn began, distinct from buffered idle output
-/// drained into `pending` at `begin()`.
+/// Updates received after the harness took this turn's prompt, distinct from
+/// buffered idle output or updates that arrived before `prompt_written` (v1) /
+/// `prompt_accepted` (v2).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PostDispatch {
-    /// No post-dispatch update has arrived yet.
+    /// No update has arrived since the prompt was taken.
     None,
-    /// Only non-content session or control updates arrived after dispatch.
+    /// Only non-content session or control updates arrived after the prompt was
+    /// taken.
     Control,
-    /// At least one transcript-content update arrived after dispatch.
+    /// At least one transcript-content update arrived after the prompt was
+    /// taken.
     Content,
 }
 
 impl PostDispatch {
-    fn observe(&mut self, updates: &[ObservedUpdate]) {
-        if updates.is_empty() {
-            return;
-        }
-        if updates.iter().any(|item| emits_content(&item.update)) {
-            *self = Self::Content;
-        } else if *self == Self::None {
-            *self = Self::Control;
+    fn observe(&mut self, updates: &[QueuedUpdate]) {
+        for item in updates {
+            if item.timing != UpdateTiming::AfterPromptTaken {
+                continue;
+            }
+            if emits_content(&item.update.update) {
+                *self = Self::Content;
+                return;
+            }
+            if *self == Self::None {
+                *self = Self::Control;
+            }
         }
     }
 
@@ -1047,14 +1054,15 @@ impl<'a, 'p, P> TurnOutput<'a, 'p, P> {
         }
     }
 
-    /// Records post-dispatch updates drained from the turn queue, returning
-    /// whether any arrived.
-    fn absorb(&mut self, updates: Vec<ObservedUpdate>) -> bool {
+    /// Records updates drained from the turn queue, returning whether any
+    /// arrived.
+    fn absorb(&mut self, updates: Vec<QueuedUpdate>) -> bool {
         if updates.is_empty() {
             return false;
         }
         self.post_dispatch.observe(&updates);
-        self.pending.extend(updates);
+        self.pending
+            .extend(updates.into_iter().map(|item| item.update));
         true
     }
 

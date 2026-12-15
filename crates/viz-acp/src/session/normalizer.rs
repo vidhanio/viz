@@ -45,11 +45,28 @@ pub(super) const UPDATE_CAPACITY: usize = 256;
 const COALESCE_TEXT_BYTES: usize = 4096;
 const OPENING_BYTES: usize = 32 * 1024 * 1024;
 
+/// Whether a queued update arrived after the harness took the current prompt
+/// (`prompt_written` on v1, `prompt_accepted` on v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTiming {
+    /// Buffered while idle or arrived before the prompt was taken; published
+    /// to the transcript, never evidence that the current prompt executed.
+    BeforePromptTaken,
+    /// Arrived after the harness took the current prompt.
+    AfterPromptTaken,
+}
+
+/// An update queued by the normalizer together with its prompt-taking timing.
+pub struct QueuedUpdate {
+    pub(super) update: ObservedUpdate,
+    pub(super) timing: UpdateTiming,
+}
+
 #[derive(Default)]
-struct Queue(VecDeque<ObservedUpdate>);
+struct Queue(VecDeque<QueuedUpdate>);
 
 impl Queue {
-    fn push(&mut self, mut update: ObservedUpdate) {
+    fn push(&mut self, mut update: QueuedUpdate) {
         if let Some(last) = self.0.back_mut()
             && try_coalesce(last, &mut update)
         {
@@ -65,12 +82,17 @@ impl Queue {
         self.0.len() == UPDATE_CAPACITY
     }
 
-    fn drain(&mut self) -> Vec<ObservedUpdate> {
+    fn drain(&mut self) -> Vec<QueuedUpdate> {
         self.0.drain(..).collect()
     }
 }
 
-fn try_coalesce(last: &mut ObservedUpdate, next: &mut ObservedUpdate) -> bool {
+fn try_coalesce(last: &mut QueuedUpdate, next: &mut QueuedUpdate) -> bool {
+    if last.timing != next.timing {
+        return false;
+    }
+    let last = &mut last.update;
+    let next = &mut next.update;
     let (previous, incoming) = match (&mut last.update, &mut next.update) {
         (
             SessionUpdate::AgentMessageChunk(previous),
@@ -326,7 +348,7 @@ pub enum SessionCommand {
     Options(oneshot::Sender<Vec<ConfigOption>>),
     HasIdle(oneshot::Sender<bool>),
     Begin(Begin, oneshot::Sender<BeginTurn>),
-    Drain(QueueKind, oneshot::Sender<Vec<ObservedUpdate>>),
+    Drain(QueueKind, oneshot::Sender<Vec<QueuedUpdate>>),
     EndPrompt(oneshot::Sender<Option<UsageUpdate>>),
     Report(Box<SessionUpdate>, oneshot::Sender<()>),
     Prepare(Box<Batch>, oneshot::Sender<Batch>),
@@ -512,40 +534,61 @@ impl SessionSink {
             state.dirty = true;
             self.changes.send_replace(());
         }
-        let mut signal =
+        let signal =
             (state.dirty && report) || matches!(notification.update, SessionUpdate::StateUpdate(_));
         if let SessionUpdate::StateUpdate(update) = &notification.update {
             state.track_prompt(update);
         }
-        let queue = match (delivery, state.turn.is_some()) {
-            (TurnDelivery::ActiveOrIdle | TurnDelivery::ActiveTurnOnly, true) => {
-                Some(&mut state.prompt)
-            }
-            (TurnDelivery::ActiveOrIdle, false) => {
-                signal = true;
-                Some(&mut state.idle)
-            }
-            _ => None,
-        };
-        if let Some(queue) = queue {
-            let was_empty = queue.0.is_empty();
-            queue.push(ObservedUpdate {
+        let queued = state.enqueue(
+            delivery,
+            ObservedUpdate {
                 update: notification.update,
                 observed_at,
                 sighting,
-            });
-            if was_empty {
-                self.updates.send_replace(());
-            }
+            },
+        );
+        if queued.woke_queue {
+            self.updates.send_replace(());
         }
-        if signal {
+        if signal || queued.idle_activity {
             self.changes.send_replace(());
         }
         true
     }
 }
 
+struct Enqueued {
+    woke_queue: bool,
+    idle_activity: bool,
+}
+
 impl State {
+    fn enqueue(&mut self, delivery: TurnDelivery, update: ObservedUpdate) -> Enqueued {
+        let timing = if self.turn.as_ref().is_some_and(|turn| turn.taken) {
+            UpdateTiming::AfterPromptTaken
+        } else {
+            UpdateTiming::BeforePromptTaken
+        };
+        let (queue, idle_activity) = match (delivery, self.turn.is_some()) {
+            (TurnDelivery::ActiveOrIdle | TurnDelivery::ActiveTurnOnly, true) => {
+                (&mut self.prompt, false)
+            }
+            (TurnDelivery::ActiveOrIdle, false) => (&mut self.idle, true),
+            _ => {
+                return Enqueued {
+                    woke_queue: false,
+                    idle_activity: false,
+                };
+            }
+        };
+        let woke_queue = queue.0.is_empty();
+        queue.push(QueuedUpdate { update, timing });
+        Enqueued {
+            woke_queue,
+            idle_activity,
+        }
+    }
+
     /// Whether `update` belongs to a history replay, which reaches no turn.
     fn replaying(&mut self, update: &SessionUpdate) -> bool {
         let Some(replay) = &mut self.replay else {
@@ -572,7 +615,12 @@ impl State {
             self.accepted = None;
         }
         BeginTurn {
-            updates: self.idle.drain(),
+            updates: self
+                .idle
+                .drain()
+                .into_iter()
+                .map(|queued| queued.update)
+                .collect(),
             usage: self.usage.as_ref().map(|usage| usage.used),
         }
     }
