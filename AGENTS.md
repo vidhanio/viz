@@ -62,9 +62,8 @@ Before the final commit of a wave, also run `nix build .#viz` (`git add` new fil
 
 ## Tests
 
-Every test must earn its context cost. Only two test categories belong in this repo:
+Every test must earn its context cost.
 
-1. **End-to-end & simulation tests:** Real user workflows and multi-step state-machine invariants (`crates/viz/tests/acp_smoke.rs` using `crates/viz/tests/fixtures/echo_acp.py`, plus deterministic in-process simulations and `insta` golden snapshots for desktop scene trees). Cover each feature with focused scenarios proving user-visible guarantees (a turn settles once, a stop wins, history survives reconnect).
-2. **Property tests (`proptest`):** Parsers, transcript folds, Markdown outline/editing, Git raw+patch cutoffs, and wire round-trips — proving invariants over arbitrary inputs instead of hand-writing edge-case tables.
-
-**No tautologies, no spirals:** Never write unit tests that restate implementations, constants, wording, defaults, or compiler guarantees. Delete them when found. If edge cases pile up, fix the data model so they cannot happen.
+1. **End-to-end black-box first:** Test everything E2E black-box as far as practical (`crates/viz/tests/`, driving the real binary/daemon and public interfaces with fixtures such as `crates/viz/tests/fixtures/echo_acp.py`, plus `insta` golden snapshots for headless desktop scenes). Cover each feature with focused scenarios proving user-visible guarantees (a turn settles once, a stop wins, history survives reconnect).
+2. **Integration tests for everything else:** Where E2E black-box testing is impractical inside a non-binary crate (such as parsers, transcript folds, Markdown outline/editing, Git raw+patch cutoffs, wire round-trips, `proptest` invariants, or library-level simulations), test through the crate's public API in its `tests/` directory.
+3. **Never write unit tests:** Do not add `#[cfg(test)]` modules or `#[test]` / `#[tokio::test]` functions inside `src/`. Never write tests that reach into private internals or restate implementations, constants, wording, defaults, or compiler guarantees. Delete them when found. If edge cases pile up, fix the data model so they cannot happen.
