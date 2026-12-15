@@ -1,8 +1,8 @@
-//! Repository operations for the workspace runtime.
+//! Git repository discovery, worktrees, status, diffs, and history.
 //!
-//! Reads use Git's machine-readable output; worktree changes use the commands
-//! that own their rules (hooks, locks, branch validation). Cancelling a call
-//! drops and kills the Git process.
+//! Operations read Git's machine-readable output and let Git own the rules for
+//! worktrees, diffs, and refs. Dropping an operation's future kills its Git
+//! process.
 
 use std::{
     ffi::OsString,
@@ -14,57 +14,45 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     process::Command,
 };
-use tokio_util::sync::CancellationToken;
 
 mod branches;
 mod changes;
 mod files;
 mod history;
 mod repository;
-mod watch;
 
-pub use branches::{Branch, Branches, Worktree, WorktreeRemoval};
-pub use changes::{
-    ChangePaths, ChangedFile, Changes, Diff, DiffContent, DiffLineKind, FileDiff, FileKind, Hunk,
-    HunkHeader, LineStats,
-};
-pub use files::{FileMatch, PathKind, find_files};
-pub use history::{Commit, DreamOutcome, Merge, RevertMode, Signature};
-pub use repository::{Identity, Repository, fast_head_branch, head_path};
-pub use watch::StatusWatch;
+pub use branches::{Branch, Worktree};
+pub use changes::{ChangedFile, Diff, FileState, Status};
+pub use history::Commit;
+pub use repository::Repository;
 
-const MAX_ERROR_CHARS: usize = 4_096;
+const MAX_ERROR_BYTES: usize = 16 * 1024;
+const MAX_ERROR_CHARS: usize = 4 * 1024;
 
+/// Errors from Git repository operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A Git command exited unsuccessfully.
     #[error("git {args} failed: {stderr}")]
-    Git { args: String, stderr: String },
+    Git {
+        /// The arguments passed to Git.
+        args: String,
+        /// Git's error output.
+        stderr: String,
+    },
+    /// A filesystem operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A blocking worker task failed.
     #[error(transparent)]
     Worker(#[from] tokio::task::JoinError),
-    #[error(transparent)]
-    Watch(#[from] notify::Error),
-    #[error("operation cancelled")]
-    Cancelled,
-    #[error("other threads are running in this checkout")]
-    Busy,
-    #[error("repository operation or unresolved conflicts in progress")]
-    Conflicted,
-    #[error("worktree has local changes")]
-    Dirty,
-    #[error("post-checkout hook failed: {0}")]
-    Hook(String),
+    /// Git printed output this crate could not parse.
     #[error("invalid {0}")]
     Invalid(&'static str),
+    /// The repository has no working tree.
     #[error("repository has no working tree")]
     Bare,
-    #[error("cannot revert while tracked or staged changes are uncommitted")]
-    UncommittedChanges,
-    #[error("failed to abort the interrupted revert: {0}")]
-    RevertAbort(#[source] Box<Self>),
-    #[error("the commit succeeded but its metadata could not be read: {0}")]
-    PostCommit(#[source] Box<Self>),
+    /// The path is not inside a Git repository.
     #[error("directory is outside a Git repository")]
     NotRepository,
 }
@@ -86,8 +74,12 @@ fn command(dir: &Path) -> Command {
     command
 }
 
-async fn run(mut command: Command, cancel: &CancellationToken) -> Result<Vec<u8>, Error> {
-    let output = output(&mut command, cancel).await?;
+async fn output(command: &mut Command) -> Result<Output, Error> {
+    Ok(command.output().await?)
+}
+
+async fn run(mut command: Command) -> Result<Vec<u8>, Error> {
+    let output = output(&mut command).await?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -95,41 +87,16 @@ async fn run(mut command: Command, cancel: &CancellationToken) -> Result<Vec<u8>
     }
 }
 
-async fn output(command: &mut Command, cancel: &CancellationToken) -> Result<Output, Error> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::Cancelled),
-        output = command.output() => Ok(output?),
-    }
-}
-
-/// Runs a command, reading at most `limit` stdout bytes. The flag reports
-/// whether more output was cut off.
-async fn run_limited(
-    mut command: Command,
-    limit: usize,
-    cancel: &CancellationToken,
-) -> Result<(Vec<u8>, bool), Error> {
-    let output = bounded(&mut command, limit, cancel).await?;
-    if output.status.success() {
-        Ok((output.stdout, output.truncated))
-    } else {
-        Err(failure(&command, &output.stderr))
-    }
-}
-
-struct BoundedOutput {
+struct Bounded {
     stdout: Vec<u8>,
     truncated: bool,
     stderr: Vec<u8>,
     status: ExitStatus,
 }
 
-async fn bounded(
-    command: &mut Command,
-    limit: usize,
-    cancel: &CancellationToken,
-) -> Result<BoundedOutput, Error> {
+/// Runs a command, retaining at most `limit` bytes of stdout and draining the
+/// rest so the child never blocks on a full pipe.
+async fn run_bounded(command: &mut Command, limit: usize) -> Result<Bounded, Error> {
     let mut child = command.spawn()?;
     let stdout = child
         .stdout
@@ -139,48 +106,38 @@ async fn bounded(
         .stderr
         .take()
         .ok_or(Error::Invalid("git stderr pipe"))?;
-    let read = async {
-        let (stdout, stderr) = tokio::try_join!(
-            read_bounded(stdout, limit),
-            read_bounded(stderr, MAX_ERROR_CHARS * 4),
-        )?;
-        Ok::<_, std::io::Error>((stdout, stderr))
-    };
-    let (read, status) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::Cancelled),
-        result = async { tokio::join!(read, child.wait()) } => result,
-    };
-    let (stdout, stderr) = read?;
-    Ok(BoundedOutput {
+    let (stdout, stderr, status) = tokio::try_join!(
+        read_bounded(stdout, limit),
+        read_bounded(stderr, MAX_ERROR_BYTES),
+        child.wait(),
+    )?;
+    Ok(Bounded {
         stdout: stdout.bytes,
         truncated: stdout.truncated,
         stderr: stderr.bytes,
-        status: status?,
+        status,
     })
 }
 
-#[derive(Debug)]
-pub(crate) struct BoundedRead {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) truncated: bool,
+struct BoundedRead {
+    bytes: Vec<u8>,
+    truncated: bool,
 }
 
-pub(crate) async fn read_bounded<R: AsyncRead + Unpin>(
-    pipe: R,
+async fn read_bounded<R: AsyncRead + Unpin>(
+    mut pipe: R,
     limit: usize,
 ) -> std::io::Result<BoundedRead> {
-    let mut buffer = Vec::new();
-    let mut pipe = pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1));
-    pipe.read_to_end(&mut buffer).await?;
-    let truncated = buffer.len() > limit;
-    buffer.truncate(limit);
-    let mut rest = pipe.into_inner();
-    tokio::io::copy(&mut rest, &mut tokio::io::sink()).await?;
-    Ok(BoundedRead {
-        bytes: buffer,
-        truncated,
-    })
+    let mut bytes = Vec::new();
+    let truncated = {
+        let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+        let mut limited = (&mut pipe).take(cap);
+        limited.read_to_end(&mut bytes).await?;
+        bytes.len() > limit
+    };
+    bytes.truncate(limit);
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(BoundedRead { bytes, truncated })
 }
 
 fn failure(command: &Command, stderr: &[u8]) -> Error {

@@ -1,35 +1,32 @@
-//! Checkout identity and discovery through `git rev-parse`.
+//! Repository discovery and checkout identity.
 
 #![expect(
     clippy::multiple_inherent_impl,
-    reason = "`Repository` and `Identity` impls split across `branches`, `changes`, `history`, and `watch`"
+    reason = "`Repository` methods live in the repository, branches, changes, files, and history modules"
 )]
 
 use std::path::{Path, PathBuf};
 
-use tokio_util::sync::CancellationToken;
-
 use crate::{Error, bytes_path, command, run, trim_newline};
 
+/// A Git repository, opened at a checkout or bare repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Identity {
-    pub checkout: Option<PathBuf>,
-    pub git_dir: PathBuf,
-    pub common_dir: PathBuf,
-    pub linked: bool,
-}
-
-#[derive(Debug, Clone)]
 pub struct Repository {
-    pub(crate) identity: Identity,
+    checkout: Option<PathBuf>,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    branch: Option<String>,
 }
 
 impl Repository {
-    /// Resolve the repository containing `path` through `git rev-parse`.
+    /// Opens the Git repository containing `path`.
+    ///
+    /// Resolves the checkout root, Git directories, and current branch.
     ///
     /// # Errors
-    /// Returns an error when the repository cannot be discovered.
-    pub async fn discover(path: &Path, cancel: &CancellationToken) -> Result<Self, Error> {
+    /// Returns [`Error::NotRepository`] outside a repository and an error when
+    /// Git cannot inspect the repository.
+    pub async fn open(path: &Path) -> Result<Self, Error> {
         let mut git = command(path);
         git.args([
             "rev-parse",
@@ -38,11 +35,12 @@ impl Repository {
             "--git-common-dir",
             "--is-bare-repository",
         ]);
-        let output = match run(git, cancel).await {
+        let output = match run(git).await {
+            Ok(output) => output,
             Err(Error::Git { stderr, .. }) if stderr.contains("not a git repository") => {
                 return Err(Error::NotRepository);
             }
-            result => result?,
+            Err(error) => return Err(error),
         };
         let lines = output.split(|byte| *byte == b'\n').collect::<Vec<_>>();
         let [git_dir, common_dir, bare, ..] = lines.as_slice() else {
@@ -50,157 +48,76 @@ impl Repository {
         };
         let git_dir = canonical(git_dir).await?;
         let common_dir = canonical(common_dir).await?;
-        let bare = *bare == b"true";
-        let checkout = if bare {
+        let checkout = if *bare == b"true" {
             None
         } else {
             let mut git = command(path);
             git.args(["rev-parse", "--show-toplevel"]);
-            let top = run(git, cancel).await?;
+            let top = run(git).await?;
             Some(canonical(trim_newline(&top)).await?)
         };
+        let branch = read_branch(checkout.as_deref().unwrap_or(&git_dir)).await?;
         Ok(Self {
-            identity: Identity {
-                linked: git_dir != common_dir,
-                checkout,
-                git_dir,
-                common_dir,
-            },
+            checkout,
+            git_dir,
+            common_dir,
+            branch,
         })
     }
 
+    /// The repository or worktree root; the Git directory for a bare repo.
     #[must_use]
-    pub const fn identity(&self) -> &Identity {
-        &self.identity
+    pub fn root(&self) -> &Path {
+        self.open_path()
     }
 
-    /// The current branch, if `HEAD` is attached.
-    ///
-    /// # Errors
-    /// Returns an error if `HEAD` cannot be read.
-    pub async fn branch(&self, cancel: &CancellationToken) -> Result<Option<String>, Error> {
-        let mut git = command(self.open_path());
-        git.args(["branch", "--show-current"]);
-        let output = run(git, cancel).await?;
-        let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
-        Ok((!name.is_empty()).then_some(name))
+    /// The checkout root, or `None` for a bare repository.
+    #[must_use]
+    pub fn checkout(&self) -> Option<&Path> {
+        self.checkout.as_deref()
     }
 
-    /// Fails on staged, unstaged, or untracked changes, unresolved conflicts,
-    /// or an in-progress merge, rebase, cherry-pick, revert, or bisect.
-    ///
-    /// # Errors
-    /// Returns an error when the checkout is not clean.
-    pub async fn require_clean(&self, cancel: &CancellationToken) -> Result<(), Error> {
-        for operation in OPERATIONS {
-            if tokio::fs::try_exists(self.identity.git_dir.join(operation)).await? {
-                return Err(Error::Conflicted);
-            }
-        }
-        let mut git = command(self.open_path());
-        git.args([
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--untracked-files=normal",
-            "--no-renames",
-        ]);
-        let output = run(git, cancel).await?;
-        let mut conflicted = false;
-        let mut dirty = false;
-        for entry in output.split(|byte| *byte == 0) {
-            if entry.is_empty() {
-                continue;
-            }
-            if entry.starts_with(b"u ") {
-                conflicted = true;
-            } else {
-                dirty = true;
-            }
-        }
-        if conflicted {
-            Err(Error::Conflicted)
-        } else if dirty {
-            Err(Error::Dirty)
-        } else {
-            Ok(())
-        }
+    /// The Git directory of this checkout.
+    #[must_use]
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    /// The shared Git directory of the repository.
+    #[must_use]
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
+    /// Whether this checkout is a linked worktree.
+    #[must_use]
+    pub fn linked(&self) -> bool {
+        self.git_dir != self.common_dir
+    }
+
+    /// The branch checked out when the repository was opened, if attached.
+    #[must_use]
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
     }
 
     pub(crate) fn open_path(&self) -> &Path {
-        self.identity
-            .checkout
-            .as_deref()
-            .unwrap_or(&self.identity.git_dir)
+        self.checkout.as_deref().unwrap_or(&self.git_dir)
     }
 
     pub(crate) fn checkout_path(&self) -> Result<&Path, Error> {
-        self.identity.checkout.as_deref().ok_or(Error::Bare)
+        self.checkout.as_deref().ok_or(Error::Bare)
     }
 }
-
-const OPERATIONS: [&str; 7] = [
-    "MERGE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "rebase-merge",
-    "rebase-apply",
-    "BISECT_LOG",
-    "sequencer",
-];
 
 async fn canonical(path: &[u8]) -> Result<PathBuf, Error> {
     Ok(tokio::fs::canonicalize(bytes_path(path)).await?)
 }
 
-/// Fast synchronous `HEAD` branch inspection without opening the repository or
-/// canonicalizing paths.
-///
-/// Walks upward from `path` to locate `.git` (a directory or worktree pointer
-/// file) and reads `<git_dir>/HEAD` directly:
-/// - `None` — `path` is not inside a Git checkout.
-/// - `Some(Some(branch))` — `HEAD` points to `refs/heads/<branch>`.
-/// - `Some(None)` — `HEAD` is detached or points outside `refs/heads/`.
-///
-/// # Errors
-/// Returns the filesystem error when checkout metadata cannot be read.
-pub fn fast_head_branch(path: &Path) -> std::io::Result<Option<Option<String>>> {
-    let Some(path) = head_path(path)? else {
-        return Ok(None);
-    };
-    let raw = std::fs::read_to_string(path)?;
-    let head = raw.trim_end_matches(['\r', '\n']);
-    Ok(Some(
-        head.strip_prefix("ref: refs/heads/").map(str::to_owned),
-    ))
-}
-
-/// Path to a checkout's HEAD, including linked Git worktrees.
-///
-/// # Errors
-/// Returns the filesystem error for inaccessible paths or invalid gitdir
-/// pointers.
-pub fn head_path(path: &Path) -> std::io::Result<Option<PathBuf>> {
-    use std::io::{Error, ErrorKind};
-    let start = std::path::absolute(path)?;
-    let metadata = std::fs::metadata(&start)?;
-    for dir in start.ancestors().skip(usize::from(metadata.is_file())) {
-        let git = dir.join(".git");
-        let metadata = match std::fs::metadata(&git) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if metadata.is_dir() {
-            return Ok(Some(git.join("HEAD")));
-        }
-        let pointer = std::fs::read_to_string(git)?;
-        let target = pointer
-            .trim_end()
-            .strip_prefix("gitdir: ")
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid gitdir pointer"))?;
-        return Ok(Some(dir.join(target).join("HEAD")));
-    }
-    Ok(None)
+async fn read_branch(dir: &Path) -> Result<Option<String>, Error> {
+    let mut git = command(dir);
+    git.args(["branch", "--show-current"]);
+    let output = run(git).await?;
+    let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+    Ok((!name.is_empty()).then_some(name))
 }
