@@ -302,3 +302,120 @@ fn no_docs_directory() {
         "docs/ directory must not exist; keep architectural rules in AGENTS.md"
     );
 }
+
+/// Pristine greenfield invariant: never keep backwards-compatibility
+/// `#[serde(alias = ...)]` shims.
+#[test]
+fn no_serde_alias_shims() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("crates"), &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        if path.ends_with("tests/arch.rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("alias =") && trimmed.contains("serde") {
+                let rel = path.strip_prefix(&root).unwrap_or(&path);
+                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Pristine greenfield violation (serde alias shim found):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// SQLite invariant: every non-virtual table in `migrations/` is `STRICT`.
+#[test]
+fn all_sqlite_tables_are_strict() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for entry in fs::read_dir(root.join("crates")).expect("read crates/") {
+        let migrations = entry.expect("crate dir").path().join("migrations");
+        if !migrations.is_dir() {
+            continue;
+        }
+        for sql in fs::read_dir(&migrations).expect("read migrations") {
+            let path = sql.expect("migration file").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("sql") {
+                continue;
+            }
+            let content: String = fs::read_to_string(&path)
+                .expect("read sql migration")
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for stmt in content.split("CREATE TABLE ").skip(1) {
+                let header = stmt.lines().next().unwrap_or("").trim();
+                let closing = stmt.split(';').next().unwrap_or("");
+                let tail = closing.rsplit(')').next().unwrap_or("");
+                if !tail.contains("STRICT") {
+                    let rel = path.strip_prefix(&root).unwrap_or(&path);
+                    violations.push(format!("{}: CREATE TABLE {header}", rel.display()));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Non-STRICT SQLite table(s) found:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Testing invariant: never add unit tests (`#[cfg(test)]`, `#[test]`,
+/// `#[tokio::test]`) inside `src/`. Test E2E black-box in `crates/viz/tests/`
+/// or via public-API integration tests in `crates/<lib>/tests/`.
+#[test]
+fn no_unit_tests_in_src() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("crates"), &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap_or(&path);
+        let rel_str = rel.to_string_lossy();
+        if !rel_str.contains("/src/") {
+            continue;
+        }
+        // Temporary W2 carve-out while `viz-server`'s legacy `src/` tests are
+        // migrated/dropped in P4; remove once `crates/viz-server/src/` is
+        // clean.
+        if rel_str.starts_with("crates/viz-server/src/") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.starts_with("#[cfg(test)]")
+                || trimmed.starts_with("#[test]")
+                || trimmed.starts_with("#[tokio::test]")
+            {
+                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Unit test found under src/ (move to tests/ or E2E, or delete):\n{}",
+        violations.join("\n")
+    );
+}
