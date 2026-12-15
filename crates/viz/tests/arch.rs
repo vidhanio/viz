@@ -303,8 +303,7 @@ fn no_docs_directory() {
     );
 }
 
-/// Pristine greenfield invariant: never keep backwards-compatibility
-/// `#[serde(alias = ...)]` shims.
+/// Never keep backwards-compatibility `#[serde(alias = ...)]` shims.
 #[test]
 fn no_serde_alias_shims() {
     let root = workspace_root();
@@ -331,7 +330,7 @@ fn no_serde_alias_shims() {
 
     assert!(
         violations.is_empty(),
-        "Pristine greenfield violation (serde alias shim found):\n{}",
+        "Backwards-compatibility serde alias shim found:\n{}",
         violations.join("\n")
     );
 }

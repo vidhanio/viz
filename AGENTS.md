@@ -23,7 +23,7 @@ Push invariants as high as possible: **Rust types → SQLite constraints → Cli
 - **Types first:** Model states as data-carrying enums and validated boundary newtypes, exhaustive `match`, RAII `Drop` guards, and zero `bool` flags standing in for enums.
 - **Minimize free functions:** Prefer methods and associated functions on domain types whenever there is a clear receiver or owning type. Treat unnecessary free functions as a review finding.
 - **Anti-golf (readable beats short):** Simplicity comes from deleting concepts, layers, and duplication — never from compressing names, packing tuples, chaining obscure combinators, or stripping invariant docs.
-- **Pristine greenfield:** Change wire types, RPCs, CLI flags, and migrations directly — zero compatibility shims, legacy detectors, or comments about prior designs. Commit verified slices linearly with Conventional Commits (recording rationale and alternatives in the body).
+- **No compatibility shims:** Change wire types, RPCs, CLI flags, and migrations directly — no backwards-compatibility shims, legacy state detectors, or comments about prior designs. Commit verified slices linearly with Conventional Commits (recording rationale and alternatives in the body).
 
 ## Testing
 
