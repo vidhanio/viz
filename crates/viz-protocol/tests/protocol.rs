@@ -8,14 +8,14 @@ use serde_json::json;
 use uuid::Uuid;
 use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind, Entry,
-    EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind, GitBranch,
-    GitChangeKind, GitDiff, GitDiffScope, GitFileStatus, GitStatus, GitTarget, GitWorktree,
+    EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind,
+    GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget, GitWorktree,
     HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory, OptionChoice,
-    OptionKind, OptionValue, PROTOCOL_VERSION, Project, Prompt, Question, QuestionAnswer,
+    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Project, Prompt, Question, QuestionAnswer,
     QuestionField, QuestionFieldKind, Refusal, Request, RequestId, Response, RpcError, SearchHit,
-    SlashCommand, ThreadDetail, ThreadId, ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId,
-    ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnStatus, TurnSummary, Usage,
-    WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary,
+    Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
+    TurnStatus, TurnSummary, Usage, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -150,6 +150,14 @@ fn sample_turn_summary() -> TurnSummary {
     }
 }
 
+fn sample_running_turn() -> TurnSummary {
+    let mut turn = sample_turn_summary();
+    turn.id = TurnId::from_uuid(Uuid::from_u128(8));
+    turn.status = TurnStatus::Running;
+    turn.ended_at = None;
+    turn
+}
+
 fn sample_entry(data: EntryData) -> Entry {
     Entry {
         seq: 42,
@@ -262,10 +270,12 @@ fn entry_data_variants_roundtrip() {
             summary: "Compacted 40 messages".into(),
         },
         EntryData::TaskResult {
-            child_env: "peer".into(),
-            child_id: ThreadId::from_uuid(Uuid::from_u128(9)),
+            child: ThreadRef {
+                env: "peer".into(),
+                thread_id: ThreadId::from_uuid(Uuid::from_u128(9)),
+            },
             title: "Subagent".into(),
-            status: TurnStatus::Completed,
+            status: TurnOutcome::Completed,
             summary: "Port finished".into(),
         },
     ];
@@ -300,6 +310,14 @@ fn tool_call_serializes_distinct_kind_fields() {
 fn all_requests_responses_and_events_roundtrip() {
     let thread_id = ThreadId::from_uuid(Uuid::from_u128(1));
     let child_id = ThreadId::from_uuid(Uuid::from_u128(2));
+    let child_ref = ThreadRef {
+        env: "peer".into(),
+        thread_id: child_id.clone(),
+    };
+    let parent_ref = ThreadRef {
+        env: "local".into(),
+        thread_id: thread_id.clone(),
+    };
     let turn_id = TurnId::from_uuid(Uuid::from_u128(3));
     let entry_id = EntryId::from_uuid(Uuid::from_u128(4));
     let request_id = RequestId::from_uuid(Uuid::from_u128(5));
@@ -337,6 +355,7 @@ fn all_requests_responses_and_events_roundtrip() {
             Request::ThreadLaunch {
                 cwd: "/repo".into(),
                 project: Some("/repo".into()),
+                parent: Some(parent_ref),
                 title: Some("Wave 1A".into()),
                 worktree_branch: Some("wave-1a".into()),
                 harness: Some("claude".into()),
@@ -360,7 +379,7 @@ fn all_requests_responses_and_events_roundtrip() {
         (
             Request::ThreadEntries {
                 id: thread_id.clone(),
-                after_seq: Some(10),
+                cursor: EntryCursor::Before { seq: 10 },
                 limit: Some(50),
             },
             "thread.entries",
@@ -393,9 +412,9 @@ fn all_requests_responses_and_events_roundtrip() {
                 title: Some("Renamed".into()),
                 archived: Some(false),
                 unread: Some(false),
-                harness: None,
-                model: Some("sonnet".into()),
-                options: options.clone(),
+                harness: Patch::Unchanged,
+                model: Patch::Set("sonnet".into()),
+                options: Some(options.clone()),
             },
             "thread.update",
         ),
@@ -478,13 +497,13 @@ fn all_requests_responses_and_events_roundtrip() {
         ),
         (
             Request::AgentShow {
-                child_id: child_id.clone(),
+                child: child_ref.clone(),
             },
             "agent.show",
         ),
         (
             Request::AgentSend {
-                child_id: child_id.clone(),
+                child: child_ref.clone(),
                 text: "Follow up".into(),
                 attachments: Vec::new(),
             },
@@ -492,26 +511,20 @@ fn all_requests_responses_and_events_roundtrip() {
         ),
         (
             Request::AgentWait {
-                child_id: child_id.clone(),
+                child: child_ref.clone(),
                 timeout_ms: None,
             },
             "agent.wait",
         ),
         (
             Request::AgentAnswer {
-                parent_id: thread_id.clone(),
-                child_id: child_id.clone(),
+                child: child_ref.clone(),
                 request_id,
                 answer: QuestionAnswer::Decline,
             },
             "agent.answer",
         ),
-        (
-            Request::AgentCancel {
-                child_id: child_id.clone(),
-            },
-            "agent.cancel",
-        ),
+        (Request::AgentCancel { child: child_ref }, "agent.cancel"),
         (
             Request::GitStatus {
                 target: GitTarget::Thread {
@@ -525,7 +538,6 @@ fn all_requests_responses_and_events_roundtrip() {
                 target: GitTarget::Path {
                     path: "/repo".into(),
                 },
-                scope: GitDiffScope::Staged,
                 path: Some("Cargo.toml".into()),
             },
             "git.diff",
@@ -626,9 +638,14 @@ fn all_requests_responses_and_events_roundtrip() {
         name: "viz".into(),
     };
     let child = ChildSummary {
-        parent_id: thread_id.clone(),
-        env: "local".into(),
-        child_id,
+        parent: ThreadRef {
+            env: "local".into(),
+            thread_id: thread_id.clone(),
+        },
+        child: ThreadRef {
+            env: "peer".into(),
+            thread_id: child_id,
+        },
         title: "Auditor".into(),
         status: ThreadStatus::WaitingQuestion,
         pending_question: Some(sample_question()),
@@ -650,8 +667,6 @@ fn all_requests_responses_and_events_roundtrip() {
             protocol_version: PROTOCOL_VERSION,
             environment: "local".into(),
             version: "0.5.0".into(),
-            harnesses: vec![sample_harness()],
-            bots: vec![bot.clone()],
         }),
         Response::WorkspaceSnapshot(WorkspaceSnapshot {
             projects: vec![project.clone()],
@@ -666,18 +681,20 @@ fn all_requests_responses_and_events_roundtrip() {
             available_options: sample_harness().options,
             commands: sample_harness().commands,
             pending_question: Some(sample_question()),
+            running_turn: Some(sample_running_turn()),
             queued_turns: vec![sample_turn_summary()],
         })),
         Response::Entries {
             entries: vec![sample_entry(EntryData::Text {
                 text: "Done".into(),
             })],
+            turns: vec![sample_turn_summary()],
             has_more: false,
         },
         Response::Turn(sample_turn_summary()),
         Response::Wait {
             outcome: WaitOutcome::Completed {
-                status: TurnStatus::Completed,
+                status: TurnOutcome::Completed,
                 answer: Some("Ready".into()),
                 error: None,
             },
@@ -697,17 +714,20 @@ fn all_requests_responses_and_events_roundtrip() {
         Response::GitStatus(GitStatus {
             root: "/repo".into(),
             branch: Some("main".into()),
-            upstream: Some("origin/main".into()),
-            ahead: 1,
-            behind: 0,
-            files: vec![GitFileStatus {
-                path: "src/lib.rs".into(),
-                previous_path: None,
-                status: GitChangeKind::Modified,
-                staged: true,
-                added: Some(12),
-                removed: Some(3),
-            }],
+            files: vec![
+                GitFileStatus {
+                    path: "src/lib.rs".into(),
+                    previous_path: None,
+                    status: GitChangeKind::TypeChanged,
+                    staged: true,
+                },
+                GitFileStatus {
+                    path: "new.txt".into(),
+                    previous_path: None,
+                    status: GitChangeKind::Untracked,
+                    staged: false,
+                },
+            ],
         }),
         Response::GitDiff(GitDiff {
             root: "/repo".into(),
@@ -715,18 +735,25 @@ fn all_requests_responses_and_events_roundtrip() {
             truncated: false,
         }),
         Response::GitBranches {
-            branches: vec![GitBranch {
-                name: "main".into(),
-                current: true,
-                upstream: Some("origin/main".into()),
-            }],
+            branches: vec![
+                GitBranch {
+                    name: "main".into(),
+                    remote: false,
+                    current: true,
+                },
+                GitBranch {
+                    name: "origin/main".into(),
+                    remote: true,
+                    current: false,
+                },
+            ],
         },
         Response::GitWorktrees {
             worktrees: vec![GitWorktree {
                 path: "/repo".into(),
                 branch: Some("main".into()),
-                head: "abcdef1".into(),
                 main: true,
+                bare: false,
             }],
         },
         Response::FileContent(FileContent {
@@ -792,7 +819,6 @@ fn all_requests_responses_and_events_roundtrip() {
             id: thread_id.clone(),
         },
         Event::EntryUpserted {
-            thread_id: thread_id.clone(),
             entry: sample_entry(EntryData::Thought {
                 text: "Thinking".into(),
             }),
@@ -805,8 +831,9 @@ fn all_requests_responses_and_events_roundtrip() {
         },
         Event::ThreadLive {
             thread_id,
-            status: ThreadStatus::WaitingQuestion,
-            pending_question: Some(sample_question()),
+            state: ThreadLiveState::WaitingQuestion {
+                question: sample_question(),
+            },
             available_options: Some(sample_harness().options),
             commands: Some(sample_harness().commands),
         },
@@ -839,6 +866,36 @@ fn refusals_and_turn_status_helpers() {
     assert!(TurnStatus::Failed.is_terminal());
     assert!(TurnStatus::Cancelled.is_terminal());
     assert!(TurnStatus::Interrupted.is_terminal());
+    assert_eq!(
+        TurnStatus::Interrupted.outcome(),
+        Some(TurnOutcome::Interrupted)
+    );
+    let waiting = ThreadLiveState::WaitingQuestion {
+        question: sample_question(),
+    };
+    assert_eq!(waiting.status(), ThreadStatus::WaitingQuestion);
+}
+
+#[test]
+fn entry_cursors_and_settings_patches_roundtrip() {
+    for cursor in [
+        EntryCursor::Latest,
+        EntryCursor::Before { seq: 10 },
+        EntryCursor::After { seq: 10 },
+    ] {
+        assert_json_roundtrip(&Request::ThreadEntries {
+            id: ThreadId::from_uuid(Uuid::from_u128(1)),
+            cursor,
+            limit: Some(50),
+        });
+    }
+    for patch in [
+        Patch::<String>::Unchanged,
+        Patch::Clear,
+        Patch::Set("claude".into()),
+    ] {
+        assert_json_roundtrip(&patch);
+    }
 }
 
 proptest! {

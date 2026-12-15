@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ids::{EntryId, RequestId, ThreadId, TimerId, TurnId},
     types::{
-        AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, FileContent, FileEntry,
-        GitBranch, GitDiff, GitDiffScope, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
-        NoticeLevel, OptionValue, Project, Question, QuestionAnswer, SearchHit, SlashCommand,
-        ThreadDetail, ThreadStatus, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
-        WorktreeMode,
+        AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
+        FileEntry, GitBranch, GitDiff, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
+        NoticeLevel, OptionValue, Patch, Project, QuestionAnswer, SearchHit, SlashCommand,
+        ThreadDetail, ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome,
+        WorkspaceSnapshot, WorktreeMode,
     },
 };
 
@@ -165,12 +165,18 @@ pub enum Request {
         path: String,
     },
     /// Create a new thread and optionally submit an initial prompt.
+    ///
+    /// A peer creating a remote child supplies the explicit `cwd` chosen for
+    /// the destination machine and a `parent` reference so the destination can
+    /// record `parent_env`/`parent_id`.
     #[serde(rename = "thread.launch")]
     ThreadLaunch {
-        /// Working directory for the thread.
+        /// Explicit working directory on the target environment.
         cwd: String,
         /// Associated project path, if any.
         project: Option<String>,
+        /// Optional parent thread reference when this is a subagent child.
+        parent: Option<ThreadRef>,
         /// Optional initial title.
         title: Option<String>,
         /// Optional branch name to create an isolated managed worktree.
@@ -192,13 +198,16 @@ pub enum Request {
         /// Target thread identifier.
         id: ThreadId,
     },
-    /// Read paginated transcript entries for a thread.
+    /// Read a page of transcript entries for a thread.
+    ///
+    /// Entries are ordered ascending by sequence number. `Latest` returns the
+    /// newest page; `Before` pages backwards; `After` pages forwards.
     #[serde(rename = "thread.entries")]
     ThreadEntries {
         /// Target thread identifier.
         id: ThreadId,
-        /// Return entries strictly after this sequence number.
-        after_seq: Option<i64>,
+        /// Page cursor.
+        cursor: EntryCursor,
         /// Maximum number of entries to return.
         limit: Option<u32>,
     },
@@ -239,12 +248,12 @@ pub enum Request {
         archived: Option<bool>,
         /// Updated unread flag.
         unread: Option<bool>,
-        /// Updated harness identifier.
-        harness: Option<String>,
-        /// Updated model identifier.
-        model: Option<String>,
-        /// Option overrides to merge into the thread's desired options.
-        options: BTreeMap<String, OptionValue>,
+        /// Patch for the selected harness identifier.
+        harness: Patch<String>,
+        /// Patch for the selected model identifier.
+        model: Patch<String>,
+        /// Replacement for the complete desired-options map when present.
+        options: Option<BTreeMap<String, OptionValue>>,
     },
     /// Move a thread to a new working directory or project.
     #[serde(rename = "thread.move")]
@@ -313,9 +322,14 @@ pub enum Request {
         answer: QuestionAnswer,
     },
     /// Spawn a child subagent thread locally or on a peer environment.
+    ///
+    /// This operation is routed to the daemon owning the parent thread. It
+    /// resolves the destination environment and selects the destination
+    /// working directory, then creates the child there through that peer's
+    /// `thread.launch` with an explicit `cwd` and `parent` reference.
     #[serde(rename = "agent.spawn")]
     AgentSpawn {
-        /// Parent thread identifier.
+        /// Local parent thread identifier.
         parent_id: ThreadId,
         /// Task prompt for the subagent.
         prompt: String,
@@ -335,20 +349,20 @@ pub enum Request {
     /// List subagents spawned by a parent thread.
     #[serde(rename = "agent.list")]
     AgentList {
-        /// Parent thread identifier.
+        /// Local parent thread identifier.
         parent_id: ThreadId,
     },
     /// Show detailed status for one subagent.
     #[serde(rename = "agent.show")]
     AgentShow {
-        /// Subagent thread identifier.
-        child_id: ThreadId,
+        /// Subagent thread reference.
+        child: ThreadRef,
     },
     /// Send a follow-up prompt to an existing subagent.
     #[serde(rename = "agent.send")]
     AgentSend {
-        /// Subagent thread identifier.
-        child_id: ThreadId,
+        /// Subagent thread reference.
+        child: ThreadRef,
         /// Follow-up prompt text.
         text: String,
         /// Inline base64 attachments.
@@ -357,18 +371,16 @@ pub enum Request {
     /// Wait until a subagent finishes or blocks on a question.
     #[serde(rename = "agent.wait")]
     AgentWait {
-        /// Subagent thread identifier.
-        child_id: ThreadId,
+        /// Subagent thread reference.
+        child: ThreadRef,
         /// Optional wait timeout in milliseconds.
         timeout_ms: Option<u64>,
     },
-    /// Answer a pending question raised by a subagent on behalf of its parent.
+    /// Answer a pending question raised by a subagent.
     #[serde(rename = "agent.answer")]
     AgentAnswer {
-        /// Parent thread identifier.
-        parent_id: ThreadId,
-        /// Subagent thread identifier.
-        child_id: ThreadId,
+        /// Subagent thread reference.
+        child: ThreadRef,
         /// Pending question identifier.
         request_id: RequestId,
         /// Answer payload.
@@ -377,8 +389,8 @@ pub enum Request {
     /// Cancel a running subagent turn.
     #[serde(rename = "agent.cancel")]
     AgentCancel {
-        /// Subagent thread identifier.
-        child_id: ThreadId,
+        /// Subagent thread reference.
+        child: ThreadRef,
     },
     /// Read Git working-tree status for a thread or path.
     #[serde(rename = "git.status")]
@@ -386,13 +398,11 @@ pub enum Request {
         /// Target checkout.
         target: GitTarget,
     },
-    /// Read a unified Git diff for a thread or path.
+    /// Read the combined unified Git diff for a thread or path.
     #[serde(rename = "git.diff")]
     GitDiff {
         /// Target checkout.
         target: GitTarget,
-        /// Diff scope (`All`, `Staged`, or `Unstaged`).
-        scope: GitDiffScope,
         /// Optional repository-relative path filter.
         path: Option<String>,
     },
@@ -488,9 +498,12 @@ pub enum Response {
     Thread(Box<ThreadDetail>),
     /// Reply to [`Request::ThreadEntries`].
     Entries {
-        /// Ordered transcript entries.
+        /// Transcript entries ordered ascending by sequence number.
         entries: Vec<Entry>,
-        /// Whether additional entries exist beyond `limit`.
+        /// Summaries for turns referenced by `entries`.
+        turns: Vec<TurnSummary>,
+        /// Whether additional entries exist beyond `limit` in the paging
+        /// direction.
         has_more: bool,
     },
     /// Reply to [`Request::ThreadSend`] or [`Request::AgentSend`].
@@ -558,8 +571,6 @@ pub enum Event {
     },
     /// A durable transcript entry was inserted or updated in place.
     EntryUpserted {
-        /// Owning thread identifier.
-        thread_id: ThreadId,
         /// Inserted or updated entry.
         entry: Entry,
     },
@@ -578,10 +589,8 @@ pub enum Event {
     ThreadLive {
         /// Target thread identifier.
         thread_id: ThreadId,
-        /// Current live thread status.
-        status: ThreadStatus,
-        /// Active interactive question, if any.
-        pending_question: Option<Question>,
+        /// Current live state, carrying the pending question when blocked.
+        state: ThreadLiveState,
         /// Updated harness options when reported by the session.
         available_options: Option<Vec<HarnessOption>>,
         /// Updated slash commands when reported by the session.

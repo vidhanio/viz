@@ -42,7 +42,9 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// Handshake metadata returned by a server on `Hello`.
+/// Handshake identity and version metadata returned by a server on `Hello`.
+///
+/// Catalogs (harnesses, bots) live only in [`WorkspaceSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// Wire protocol version spoken by the server.
@@ -51,10 +53,6 @@ pub struct Hello {
     pub environment: String,
     /// Server build version string.
     pub version: String,
-    /// Available ACP harnesses on this machine.
-    pub harnesses: Vec<HarnessInfo>,
-    /// Configured bots owned by this environment.
-    pub bots: Vec<BotInfo>,
 }
 
 /// Snapshot of a workspace returned on initial connect or reconnect.
@@ -155,6 +153,19 @@ pub enum OptionValue {
     Boolean(bool),
 }
 
+/// Patch for a nullable thread setting.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Patch<T> {
+    /// Leave the existing value unchanged.
+    #[default]
+    Unchanged,
+    /// Clear the existing value.
+    Clear,
+    /// Replace the existing value.
+    Set(T),
+}
+
 /// Slash command exposed by a harness or thread session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashCommand {
@@ -238,10 +249,47 @@ impl TurnStatus {
     /// Returns whether this turn has reached a final state.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
-        )
+        self.outcome().is_some()
+    }
+
+    /// Returns the terminal outcome of this turn, or `None` while it is
+    /// queued or running.
+    #[must_use]
+    pub const fn outcome(self) -> Option<TurnOutcome> {
+        match self {
+            Self::Queued | Self::Running => None,
+            Self::Completed => Some(TurnOutcome::Completed),
+            Self::Failed => Some(TurnOutcome::Failed),
+            Self::Cancelled => Some(TurnOutcome::Cancelled),
+            Self::Interrupted => Some(TurnOutcome::Interrupted),
+        }
+    }
+}
+
+/// Terminal outcome of one persisted turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    /// Finished normally.
+    Completed,
+    /// Ended with an error.
+    Failed,
+    /// Stopped by explicit user or parent cancellation.
+    Cancelled,
+    /// Interrupted by a daemon crash or restart.
+    Interrupted,
+}
+
+impl TurnOutcome {
+    /// The matching terminal [`TurnStatus`].
+    #[must_use]
+    pub const fn status(self) -> TurnStatus {
+        match self {
+            Self::Completed => TurnStatus::Completed,
+            Self::Failed => TurnStatus::Failed,
+            Self::Cancelled => TurnStatus::Cancelled,
+            Self::Interrupted => TurnStatus::Interrupted,
+        }
     }
 }
 
@@ -298,6 +346,8 @@ pub struct ThreadDetail {
     pub commands: Vec<SlashCommand>,
     /// Pending interactive question, if the harness is waiting for an answer.
     pub pending_question: Option<Question>,
+    /// Currently running turn, if any.
+    pub running_turn: Option<TurnSummary>,
     /// Queued turns waiting to execute after the current turn.
     pub queued_turns: Vec<TurnSummary>,
 }
@@ -444,14 +494,12 @@ pub enum EntryData {
     },
     /// Completion summary reported back from a child subagent.
     TaskResult {
-        /// Environment where the subagent ran.
-        child_env: String,
-        /// Subagent thread identifier.
-        child_id: ThreadId,
+        /// Child subagent thread reference.
+        child: ThreadRef,
         /// Subagent title.
         title: String,
-        /// Terminal turn status of the subagent.
-        status: TurnStatus,
+        /// Terminal outcome of the subagent.
+        status: TurnOutcome,
         /// Final answer or error summary.
         summary: String,
     },
@@ -603,11 +651,9 @@ pub enum QuestionAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildSummary {
     /// Parent thread that spawned this subagent.
-    pub parent_id: ThreadId,
-    /// Environment running the subagent.
-    pub env: String,
-    /// Child thread identifier on `env`.
-    pub child_id: ThreadId,
+    pub parent: ThreadRef,
+    /// Child subagent thread reference.
+    pub child: ThreadRef,
     /// Display title of the subagent.
     pub title: String,
     /// Current live status of the subagent.
@@ -648,14 +694,63 @@ pub enum WorktreeMode {
     Isolated,
 }
 
+/// Cursor selecting a transcript entries page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EntryCursor {
+    /// Latest page: the last `limit` entries.
+    #[default]
+    Latest,
+    /// Page ending strictly before `seq` (paging backwards).
+    Before {
+        /// Exclusive upper sequence bound.
+        seq: i64,
+    },
+    /// Page starting strictly after `seq` (paging forwards).
+    After {
+        /// Exclusive lower sequence bound.
+        seq: i64,
+    },
+}
+
+/// Live in-memory state of a subscribed thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ThreadLiveState {
+    /// No turn is running.
+    Idle,
+    /// A turn is actively executing.
+    Working,
+    /// The harness is blocked on a pending question.
+    WaitingQuestion {
+        /// Pending question awaiting an answer.
+        question: Question,
+    },
+    /// The most recent turn ended in an error.
+    Error,
+}
+
+impl ThreadLiveState {
+    /// The corresponding summary-level [`ThreadStatus`].
+    #[must_use]
+    pub const fn status(&self) -> ThreadStatus {
+        match self {
+            Self::Idle => ThreadStatus::Idle,
+            Self::Working => ThreadStatus::Working,
+            Self::WaitingQuestion { .. } => ThreadStatus::WaitingQuestion,
+            Self::Error => ThreadStatus::Error,
+        }
+    }
+}
+
 /// Outcome returned by `ThreadWait` and `AgentWait`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum WaitOutcome {
     /// The active turn finished (or no turn was running).
     Completed {
-        /// Terminal status of the latest turn.
-        status: TurnStatus,
+        /// Terminal outcome of the latest turn.
+        status: TurnOutcome,
         /// Final assistant text, if produced.
         answer: Option<String>,
         /// Error message, if the turn failed.
@@ -686,19 +781,6 @@ pub enum GitTarget {
     },
 }
 
-/// Scope of changes requested from `GitDiff`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GitDiffScope {
-    /// Both staged and unstaged changes against `HEAD`.
-    #[default]
-    All,
-    /// Only staged changes in the index.
-    Staged,
-    /// Only unstaged working-tree changes.
-    Unstaged,
-}
-
 /// Working-tree status summary for a Git checkout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
@@ -706,12 +788,6 @@ pub struct GitStatus {
     pub root: String,
     /// Checked-out branch name (`None` when detached).
     pub branch: Option<String>,
-    /// Configured upstream tracking branch, if any.
-    pub upstream: Option<String>,
-    /// Commits ahead of upstream.
-    pub ahead: u32,
-    /// Commits behind upstream.
-    pub behind: u32,
     /// Changed or untracked files.
     pub files: Vec<GitFileStatus>,
 }
@@ -727,10 +803,6 @@ pub struct GitFileStatus {
     pub status: GitChangeKind,
     /// Whether the change is staged in the index.
     pub staged: bool,
-    /// Added line count, when available.
-    pub added: Option<u32>,
-    /// Removed line count, when available.
-    pub removed: Option<u32>,
 }
 
 /// Classification of a file change in Git status.
@@ -747,6 +819,8 @@ pub enum GitChangeKind {
     Renamed,
     /// Copied file.
     Copied,
+    /// File type changed.
+    TypeChanged,
     /// Untracked file in the working tree.
     Untracked,
     /// Unmerged conflicted file.
@@ -764,15 +838,15 @@ pub struct GitDiff {
     pub truncated: bool,
 }
 
-/// Local branch entry returned by `GitBranches`.
+/// Branch entry returned by `GitBranches`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitBranch {
-    /// Branch name.
+    /// Branch name, without `refs/heads/` or `refs/remotes/`.
     pub name: String,
+    /// Whether this is a remote-tracking branch.
+    pub remote: bool,
     /// Whether this branch is currently checked out.
     pub current: bool,
-    /// Upstream tracking branch, if configured.
-    pub upstream: Option<String>,
 }
 
 /// Worktree entry returned by `GitWorktrees`.
@@ -782,10 +856,10 @@ pub struct GitWorktree {
     pub path: String,
     /// Checked-out branch name (`None` when detached).
     pub branch: Option<String>,
-    /// Abbreviated or full `HEAD` commit hash.
-    pub head: String,
     /// Whether this is the repository's primary worktree.
     pub main: bool,
+    /// Whether this entry is the bare repository.
+    pub bare: bool,
 }
 
 /// Entry kind returned by directory browsing.
