@@ -297,22 +297,3 @@ impl LocalReply {
         }
     }
 }
-
-#[cfg(test)]
-impl LocalJob {
-    pub(super) fn draft(&self) -> Option<(DraftId, String)> {
-        let write = self.write.as_ref()?;
-        Some((write.id, write.row.as_ref()?.data.text.clone()))
-    }
-
-    pub(super) fn succeed(self) -> DraftMsg {
-        let result = self.write.map_or_else(
-            || Completion::Loaded(Ok(Vec::new())),
-            |write| Completion::Saved(write, Ok(Some(1))),
-        );
-        DraftMsg::Local(Box::new(LocalReply {
-            environment: self.environment,
-            result,
-        }))
-    }
-}

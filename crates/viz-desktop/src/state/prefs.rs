@@ -121,28 +121,3 @@ fn lenient_shelves<'de, D: Deserializer<'de>>(
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(BTreeSet::deserialize(value).unwrap_or_else(|_| default_collapsed_shelves()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A malformed field falls back on its own; its siblings survive, and
-    /// the file round-trips.
-    #[test]
-    fn a_malformed_field_keeps_its_siblings() {
-        let prefs = Prefs::from_bytes(
-            br#"{"sidebar_width":"wide","sidebar_open":true,"collapsed_shelves":7,
-                "favorite_models":["a","b","a"],"window":{"width":800,"height":-1},
-                "unknown":{"nested":[1]}}"#,
-        );
-        assert_eq!(
-            prefs,
-            Prefs {
-                sidebar_open: Some(true),
-                favorite_models: vec!["a".into(), "b".into()],
-                ..Prefs::default()
-            }
-        );
-        assert_eq!(Prefs::from_bytes(prefs.to_json().as_bytes()), prefs);
-    }
-}

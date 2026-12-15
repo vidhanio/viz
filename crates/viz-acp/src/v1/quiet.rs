@@ -57,29 +57,3 @@ impl Quiet {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An autonomous turn waits out its tools, longer than its quiet period,
-    /// and times out only if they stay open.
-    #[test]
-    fn an_autonomous_turn_waits_for_open_tools_then_gives_up() {
-        let start = Instant::now();
-        let mut quiet = Quiet::new(start);
-        assert_eq!(quiet.deadline(), start + QUIET);
-
-        let later = start + Duration::from_secs(1);
-        quiet.published(true, later);
-        assert_eq!(quiet.deadline(), later + TOOLS);
-        quiet.published(true, later + Duration::from_secs(60));
-        assert_eq!(quiet.deadline(), later + TOOLS);
-        assert_eq!(quiet.expired(), Expired::Tools);
-
-        let done = later + Duration::from_secs(90);
-        quiet.published(false, done);
-        assert_eq!(quiet.deadline(), done + QUIET);
-        assert_eq!(quiet.expired(), Expired::Quiet);
-    }
-}

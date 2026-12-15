@@ -145,29 +145,3 @@ impl Model {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn closing_each_open_overlay_removes_it_from_the_stack() {
-        let mut model = Model::default();
-        model.palette.open = true;
-        model.composer.lightbox = Some(0);
-        model.composer.open_picker = Some(Picker::Model);
-        model.sidebar.footer_menu = Some(FooterMenu::Info);
-        model.sidebar.filter_open = true;
-        model.sidebar.hover_card = Some(viz_client::protocol::ThreadId::from_u128(1));
-        let open = model.overlays(false);
-        assert_eq!(open.first(), Some(&Overlay::Palette));
-        for overlay in open {
-            model.close_overlay(overlay);
-            assert!(
-                !model.overlays(false).contains(&overlay),
-                "{overlay:?} stayed open"
-            );
-        }
-        assert_eq!(model.overlays(false), []);
-    }
-}

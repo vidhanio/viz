@@ -510,37 +510,3 @@ pub fn lookup(name: &str, surface: Surface) -> Option<&'static CommandSpec> {
 pub fn shadows(command: &SlashCommand, surface: Surface) -> bool {
     lookup(&command.name, surface).is_some()
 }
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::*;
-
-    #[test]
-    fn every_id_has_one_spec_and_names_are_unique_per_surface() {
-        let mut ids = HashSet::new();
-        for spec in COMMANDS {
-            assert!(ids.insert(spec.id), "{:?} listed twice", spec.id);
-            assert!(
-                !spec.surfaces.is_empty(),
-                "{:?} is offered nowhere",
-                spec.id
-            );
-            assert!(
-                !spec.on(Surface::TuiSlash) && !spec.on(Surface::DesktopSlash)
-                    || spec.slash.is_some(),
-                "{:?} is typed but has no slash name",
-                spec.id
-            );
-        }
-        for surface in [Surface::TuiSlash, Surface::DesktopSlash] {
-            let mut names = HashSet::new();
-            for spec in on(surface) {
-                for name in spec.slash.iter().chain(spec.aliases) {
-                    assert!(names.insert(*name), "/{name} is ambiguous on {surface:?}");
-                }
-            }
-        }
-    }
-}

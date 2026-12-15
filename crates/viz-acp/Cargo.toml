@@ -38,8 +38,5 @@ uuid = { workspace = true, features = ["v4"] }
 viz-config.workspace = true
 viz-protocol.workspace = true
 
-[dev-dependencies]
-proptest.workspace = true
-
 [lints]
 workspace = true

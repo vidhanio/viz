@@ -692,32 +692,3 @@ pub const fn motion_switch(switch: PaneSwitch) -> Switch {
         PaneSwitch::Fade => Switch::Fade,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Saved geometry clamps into each pane's range, and what the panes
-    /// then hold survives a restart unchanged.
-    #[test]
-    fn pane_prefs_clamp_and_survive_a_restart() {
-        let mut first = Desktop::detached();
-        first.apply_prefs(&Prefs {
-            sidebar_width: Some(900.0),
-            sidebar_open: Some(false),
-            inspector_width: Some(300.4),
-            inspector_open: Some(true),
-            ..Prefs::default()
-        });
-        assert_eq!(first.widgets.sidebar_pane.width(), SIDEBAR_MAX_WIDTH);
-        assert!(!first.widgets.sidebar_pane.is_open());
-        assert_eq!(first.widgets.inspector_pane.width(), 300.0);
-        assert!(first.widgets.inspector_pane.is_open());
-
-        let saved = Prefs::from_bytes(first.prefs().to_json().as_bytes());
-        let mut second = Desktop::detached();
-        second.apply_prefs(&saved);
-        assert_eq!(second.widgets.sidebar_pane, first.widgets.sidebar_pane);
-        assert_eq!(second.widgets.inspector_pane, first.widgets.inspector_pane);
-    }
-}

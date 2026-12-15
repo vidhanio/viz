@@ -58,6 +58,8 @@ use std::{
 
 use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
+#[cfg(debug_assertions)]
+pub use scenes::{SceneSummary, scene_summaries};
 use viz_client::SessionHandle;
 use viz_config::{Component, theme::ThemeConfig};
 

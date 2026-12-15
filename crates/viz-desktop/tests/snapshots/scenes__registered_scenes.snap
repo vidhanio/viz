@@ -1,5 +1,5 @@
 ---
-source: crates/viz-desktop/src/scenes/mod.rs
+source: crates/viz-desktop/tests/scenes.rs
 expression: summaries
 ---
 [

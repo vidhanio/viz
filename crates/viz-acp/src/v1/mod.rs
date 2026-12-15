@@ -50,11 +50,6 @@ use crate::{
     },
 };
 
-#[cfg(test)]
-pub fn patch_diff(path: &std::path::Path, old_text: Option<&str>, new_text: &str) -> schema::Diff {
-    patch::diff(path, old_text, new_text)
-}
-
 /// Converts a value between two schema types that share a wire shape.
 pub fn reshape<T: Serialize, U: DeserializeOwned>(value: &T) -> serde_json::Result<U> {
     serde_json::from_value(serde_json::to_value(value)?)
