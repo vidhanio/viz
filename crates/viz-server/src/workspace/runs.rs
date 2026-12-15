@@ -15,9 +15,9 @@ use viz_protocol::{
 
 use super::{
     bots::{outbox, reactions},
-    columns::UsageColumns,
+    columns::{PromptOwner, StoredPrompt, UsageColumns},
     delivery::{ClaimInput, Delivery},
-    prompts, requests,
+    requests,
     threads::{self, StoredThread},
     transcript::PreparedEntry,
 };
@@ -163,13 +163,15 @@ impl ControlRun {
         let thread_key = thread.stored();
         let kind_text = kind.as_str();
         let configuration = configuration.map(Configuration::encode).transpose()?;
+        let prompt = StoredPrompt::of(&Prompt::default())?;
         sqlx::query!(
-            "INSERT INTO runs (id, thread, kind, status, configuration, prompt_text)
-             VALUES (?1, ?2, ?3, 'queued', ?4, '')",
+            "INSERT INTO runs (id, thread, kind, status, configuration, prompt_json)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
             id_key,
             thread_key,
             kind_text,
             configuration,
+            prompt.json(),
         )
         .execute(&mut *db)
         .await?;
@@ -603,7 +605,7 @@ pub(super) async fn enqueue_user_input(
 ) -> Result<RunId, Error> {
     let thread_key = thread.stored();
     let pending = sqlx::query!(
-        "SELECT id, prompt_text FROM runs r
+        "SELECT id, prompt_json FROM runs r
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
            AND seq = (SELECT max(seq) FROM runs WHERE thread = ?1 AND status = 'queued'
                       AND kind = 'prompt')
@@ -627,23 +629,24 @@ pub(super) async fn enqueue_user_input(
         .await;
     };
     let id = RunId::from_stored(&row.id)?;
-    let queued = prompts::run_prompt(db, id, row.prompt_text).await?;
+    let queued = StoredPrompt::decode(&row.prompt_json)?;
     let merged = queued.joined(prompt).ok_or_else(|| {
         Error::invalid(
             "this input would change the pending prompt's references; send it after the pending prompt starts",
         )
     })?;
     super::blobs::validate_prompt(db, &merged).await?;
+    let stored = StoredPrompt::of(&merged)?;
     let steers_key = steers.map(StoredId::stored);
     sqlx::query!(
-        "UPDATE runs SET prompt_text = ?2, steers = COALESCE(steers, ?3) WHERE id = ?1",
+        "UPDATE runs SET prompt_json = ?2, steers = COALESCE(steers, ?3) WHERE id = ?1",
         row.id,
-        merged.text,
+        stored.json(),
         steers_key,
     )
     .execute(&mut *db)
     .await?;
-    prompts::save_run_refs(db, id, &merged).await?;
+    stored.pin(db, PromptOwner::Run(id)).await?;
     record_input_activity(db, thread, &merged, Origin::Prompt).await?;
     Ok(id)
 }
@@ -660,20 +663,21 @@ pub(super) async fn enqueue(
     let steers_key = new.steers.map(StoredId::stored);
     let retries_key = new.retries.map(StoredId::stored);
     let priority = new.priority.stored();
+    let prompt = StoredPrompt::of(new.prompt)?;
     sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, priority, prompt_text, steers, retries)
+        "INSERT INTO runs (id, thread, kind, status, priority, prompt_json, steers, retries)
          VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
         id_key,
         thread_key,
         origin_text,
         priority,
-        new.prompt.text,
+        prompt.json(),
         steers_key,
         retries_key,
     )
     .execute(&mut *db)
     .await?;
-    prompts::save_run_refs(db, id, new.prompt).await?;
+    prompt.pin(db, PromptOwner::Run(id)).await?;
     record_input_activity(db, thread, new.prompt, new.origin).await?;
     Ok(id)
 }
@@ -759,7 +763,7 @@ pub(super) async fn latest_prompt(
 ) -> Result<Option<String>, Error> {
     let thread_key = thread.stored();
     let row = sqlx::query!(
-        "SELECT id, prompt_text FROM runs WHERE thread = ?1 AND kind = 'prompt'
+        "SELECT prompt_json FROM runs WHERE thread = ?1 AND kind = 'prompt'
          ORDER BY seq DESC LIMIT 1",
         thread_key,
     )
@@ -768,7 +772,7 @@ pub(super) async fn latest_prompt(
     let Some(row) = row else {
         return Ok(None);
     };
-    let prompt = prompts::run_prompt(db, RunId::from_stored(&row.id)?, row.prompt_text).await?;
+    let prompt = StoredPrompt::decode(&row.prompt_json)?;
     Ok(Some(prompt.display_text()))
 }
 
@@ -885,7 +889,7 @@ struct QueuedHead {
     id: Vec<u8>,
     kind: String,
     configuration: Option<String>,
-    prompt_text: String,
+    prompt_json: String,
     prompt_entry: Option<Vec<u8>>,
     retries: Option<Vec<u8>>,
     reminder: Option<Vec<u8>>,
@@ -940,7 +944,7 @@ impl QueuedHead {
         id: RunId,
         origin: Origin,
     ) -> Result<PromptHead, Error> {
-        let prompt = prompts::run_prompt(db, id, self.prompt_text).await?;
+        let prompt = StoredPrompt::decode(&self.prompt_json)?;
         let entry = self
             .prompt_entry
             .as_deref()
@@ -979,7 +983,7 @@ pub(super) async fn next(
     let thread_key = thread.stored();
     let head = sqlx::query_as!(
         QueuedHead,
-        "SELECT r.id, r.kind, r.configuration, r.prompt_text, r.prompt_entry, r.retries,
+        "SELECT r.id, r.kind, r.configuration, r.prompt_json, r.prompt_entry, r.retries,
                 rem.id AS reminder, f.name AS \"schedule?\", f.scheduled AS \"scheduled?\",
                 d.message AS \"message?\"
          FROM runs r
@@ -1166,13 +1170,15 @@ pub(super) async fn begin_unprompted(
     let thread_key = thread.stored();
     let entry_key = entry.stored();
     let segment_key = segment.stored();
+    let prompt = StoredPrompt::of(&Prompt::default())?;
     let inserted = sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry, segment, model)
-         SELECT ?1, ?2, 'unprompted', 'running', '', ?3, ?4, ?5
+        "INSERT INTO runs (id, thread, kind, status, prompt_json, prompt_entry, segment, model)
+         SELECT ?1, ?2, 'unprompted', 'running', ?3, ?4, ?5, ?6
          WHERE EXISTS (SELECT 1 FROM segments
-                       WHERE id = ?4 AND thread = ?2 AND closed_at IS NULL)",
+                       WHERE id = ?5 AND thread = ?2 AND closed_at IS NULL)",
         run_key,
         thread_key,
+        prompt.json(),
         entry_key,
         segment_key,
         model,
@@ -2013,7 +2019,7 @@ async fn cancel_queued(
     let thread_key = thread.stored();
     let run_key = only.map(StoredId::stored);
     let pending = sqlx::query!(
-        "SELECT id, prompt_text FROM runs
+        "SELECT id, prompt_json FROM runs
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
            AND (?2 IS NULL OR id = ?2)
          ORDER BY seq",
@@ -2024,8 +2030,7 @@ async fn cancel_queued(
     .await?;
     let mut returned = Vec::with_capacity(pending.len());
     for row in pending {
-        let run = RunId::from_stored(&row.id)?;
-        returned.push(prompts::run_prompt(db, run, row.prompt_text).await?);
+        returned.push(StoredPrompt::decode(&row.prompt_json)?);
     }
     // Work from elsewhere ends where it came from.
     let answering = sqlx::query_scalar!(
@@ -2316,6 +2321,10 @@ impl Settlement {
 
 /// Clones settled runs (and their prompt references) from `source` into `dest`,
 /// remapping `prompt_entry` and `end_entry` through `entry_map`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "cloning settled runs copies every run column and prompt reference atomically"
+)]
 pub(in crate::workspace) async fn clone_settled_runs(
     db: &mut SqliteConnection,
     source: ThreadId,
@@ -2324,7 +2333,7 @@ pub(in crate::workspace) async fn clone_settled_runs(
 ) -> Result<(), Error> {
     let (source_key, dest_key) = (source.stored(), dest.stored());
     let rows = sqlx::query!(
-        "SELECT id, kind, priority, status, prompt_text, prompt_entry, end_entry, answer, error,
+        "SELECT id, kind, priority, status, prompt_json, prompt_entry, end_entry, answer, error,
                 usage_context_used, usage_context_size, usage_cost_currency, usage_cost_amount,
                 usage_total_tokens, usage_input_tokens, usage_output_tokens, usage_thought_tokens,
                 usage_cached_read_tokens, usage_cached_write_tokens, failure_reason,
@@ -2338,11 +2347,14 @@ pub(in crate::workspace) async fn clone_settled_runs(
     .fetch_all(&mut *db)
     .await?;
     for row in rows {
-        let new_run_key = RunId::new().stored();
+        let new_run = RunId::new();
+        let new_run_key = new_run.stored();
+        let prompt = StoredPrompt::decode(&row.prompt_json)?;
         let prompt_entry = remap_entry(row.prompt_entry.as_deref(), entry_map)?;
         let end_entry = remap_entry(row.end_entry.as_deref(), entry_map)?;
+        let stored = StoredPrompt::of(&prompt)?;
         sqlx::query!(
-            "INSERT INTO runs (id, thread, kind, priority, status, prompt_text, prompt_entry,
+            "INSERT INTO runs (id, thread, kind, priority, status, prompt_json, prompt_entry,
                 end_entry, answer, error, usage_context_used, usage_context_size,
                 usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
                 usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
@@ -2355,7 +2367,7 @@ pub(in crate::workspace) async fn clone_settled_runs(
             row.kind,
             row.priority,
             row.status,
-            row.prompt_text,
+            stored.json(),
             prompt_entry,
             end_entry,
             row.answer,
@@ -2377,7 +2389,7 @@ pub(in crate::workspace) async fn clone_settled_runs(
         )
         .execute(&mut *db)
         .await?;
-        clone_run_prompt_refs(db, &row.id, &new_run_key).await?;
+        stored.pin(db, PromptOwner::Run(new_run)).await?;
     }
     Ok(())
 }
@@ -2391,34 +2403,6 @@ fn remap_entry(
         .transpose()?
         .and_then(|old| entry_map.get(&old).copied())
         .map(StoredId::stored))
-}
-
-async fn clone_run_prompt_refs(
-    db: &mut SqliteConnection,
-    source_run: &[u8],
-    dest_run: &[u8],
-) -> Result<(), Error> {
-    sqlx::query!(
-        "INSERT INTO run_prompt_refs (run, position, kind, path, directory, blob_id, name,
-            mime, uri, title, thread, harness, model, thinking)
-         SELECT ?2, position, kind, path, directory, blob_id, name, mime, uri, title, thread,
-            harness, model, thinking
-         FROM run_prompt_refs
-         WHERE run = ?1",
-        source_run,
-        dest_run,
-    )
-    .execute(&mut *db)
-    .await?;
-    sqlx::query!(
-        "INSERT OR IGNORE INTO blob_refs (owner_kind, owner_id, digest)
-         SELECT 'run_input', ?1, blob_id FROM run_prompt_refs
-         WHERE run = ?1 AND blob_id IS NOT NULL",
-        dest_run,
-    )
-    .execute(&mut *db)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

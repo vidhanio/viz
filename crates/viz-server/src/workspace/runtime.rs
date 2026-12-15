@@ -579,8 +579,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use viz_acp::DeliveredPrompt;
     use viz_protocol::{
-        Body, EntryData, RequestBody, RunFailure, RunFailureCertainty, RunFailureReason, RunId,
-        RunState, Segment, StopReason, StopScope, StopThread, Stopped, ThreadId, TranscriptEntry,
+        Body, EntryData, Prompt, RequestBody, RunFailure, RunFailureCertainty, RunFailureReason,
+        RunId, RunState, Segment, StopReason, StopScope, StopThread, Stopped, ThreadId,
+        TranscriptEntry,
     };
 
     use super::*;
@@ -588,6 +589,7 @@ mod tests {
         config::Config,
         wire::RunStatus,
         workspace::{
+            columns::StoredPrompt,
             entry_store,
             ids::StoredId,
             runs::{Stop, TurnEnd},
@@ -660,12 +662,14 @@ mod tests {
                         "replay": null,
                     })
                     .to_string();
+                    let prompt = StoredPrompt::of(&Prompt::new("prompt"))?;
                     sqlx::query!(
-                        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry,
+                        "INSERT INTO runs (id, thread, kind, status, prompt_json, prompt_entry,
                                           segment, delivery)
-                         VALUES (?1, ?2, 'prompt', 'running', 'prompt', ?3, ?4, ?5)",
+                         VALUES (?1, ?2, 'prompt', 'running', ?3, ?4, ?5, ?6)",
                         run_id,
                         thread_id,
+                        prompt.json(),
                         [7_u8; 16].as_slice(),
                         segment_id,
                         delivery,
@@ -685,11 +689,13 @@ mod tests {
                 .write(async move |tx| {
                     let run_id = StoredId::stored(run);
                     let thread_id = StoredId::stored(thread);
+                    let prompt = StoredPrompt::of(&Prompt::new("queued prompt"))?;
                     sqlx::query!(
-                        "INSERT INTO runs (id, thread, kind, status, prompt_text)
-                         VALUES (?1, ?2, 'prompt', 'queued', 'queued prompt')",
+                        "INSERT INTO runs (id, thread, kind, status, prompt_json)
+                         VALUES (?1, ?2, 'prompt', 'queued', ?3)",
                         run_id,
                         thread_id,
+                        prompt.json(),
                     )
                     .execute(&mut **tx)
                     .await?;

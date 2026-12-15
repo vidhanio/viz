@@ -675,6 +675,7 @@ mod schema_tests {
         end_entry: Option<Vec<u8>>,
         error: Option<&str>,
     ) -> Result<(), sqlx::Error> {
+        let prompt_json = r#"{"text":"schema test","refs":[]}"#;
         if status == "running" {
             let segment: Vec<u8> = sqlx::query_scalar(
                 "SELECT id FROM segments WHERE thread = ?1 AND closed_at IS NULL",
@@ -684,14 +685,15 @@ mod schema_tests {
             .await?;
             sqlx::query(
                 "INSERT INTO runs \
-                 (id, thread, kind, status, prompt_text, end_entry, error, prompt_entry,
+                 (id, thread, kind, status, prompt_json, end_entry, error, prompt_entry,
                   segment, delivery) \
-                 VALUES (?, ?, 'prompt', 'running', 'schema test', NULL, NULL,
+                 VALUES (?, ?, 'prompt', 'running', ?, NULL, NULL,
                          X'05050505050505050505050505050505', ?,
                          '{\"message\":{\"turn\":\"ent_1\",\"blocks\":[],\"prompt\":{}}}')",
             )
             .bind([id; 16].to_vec())
             .bind([1_u8; 16].to_vec())
+            .bind(prompt_json)
             .bind(segment)
             .execute(pool)
             .await
@@ -699,12 +701,13 @@ mod schema_tests {
         } else {
             sqlx::query(
                 "INSERT INTO runs \
-                 (id, thread, kind, status, prompt_text, end_entry, error) \
-                 VALUES (?, ?, 'prompt', ?, 'schema test', ?, ?)",
+                 (id, thread, kind, status, prompt_json, end_entry, error) \
+                 VALUES (?, ?, 'prompt', ?, ?, ?, ?)",
             )
             .bind([id; 16].to_vec())
             .bind([1_u8; 16].to_vec())
             .bind(status)
+            .bind(prompt_json)
             .bind(end_entry)
             .bind(error)
             .execute(pool)
@@ -751,12 +754,13 @@ mod schema_tests {
         .expect("insert another thread");
         let error = sqlx::query(
             "INSERT INTO run_requests \
-             (id, thread, run, created_at, body_kind, body_message, state_kind) \
-             VALUES (?, ?, ?, 0, 'question', 'schema test', 'pending')",
+             (id, thread, run, created_at, body_json, state_kind) \
+             VALUES (?, ?, ?, 0, ?, 'pending')",
         )
         .bind([9_u8; 16].to_vec())
         .bind([8_u8; 16].to_vec())
         .bind([7_u8; 16].to_vec())
+        .bind(r#"{"question":{"message":"schema test","fields":[]}}"#)
         .execute(&pool)
         .await
         .expect_err("a request in another thread's run is rejected");

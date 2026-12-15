@@ -78,8 +78,6 @@ enum Names {
     Draft,
     /// A delegated thread's ID, whose child record the row is.
     Child,
-    /// A run request ID, whose thread's state the row shows in.
-    Request,
     /// A thread ID. A task's child record shows only while the thread that
     /// delegated it exists.
     Delegator,
@@ -110,7 +108,6 @@ impl Names {
             | Self::Entry
             | Self::Draft
             | Self::Child
-            | Self::Request
             | Self::Delegator
             | Self::Work
             | Self::Delegation
@@ -182,8 +179,6 @@ const TABLES: &[(&str, Disposition)] = &[
             ("thread", Names::Work),
         ]),
     ),
-    // A run's prompt reaches clients as its entry.
-    ("run_prompt_refs", Unobserved),
     // A fired one reaches clients as its run's entry.
     ("reminders", Projected(&[("id", Names::Reminder)])),
     // The timer task reads them, and a firing reaches clients as its run's
@@ -205,29 +200,12 @@ const TABLES: &[(&str, Disposition)] = &[
             ("thread", Names::Work),
         ]),
     ),
-    (
-        "run_request_fields",
-        Projected(&[("request", Names::Request)]),
-    ),
-    (
-        "run_request_field_options",
-        Projected(&[("request", Names::Request)]),
-    ),
-    (
-        "run_request_answers",
-        Projected(&[("request", Names::Request)]),
-    ),
-    (
-        "run_request_answer_choices",
-        Projected(&[("request", Names::Request)]),
-    ),
     ("entries", Projected(&[("id", Names::Entry)])),
     // Blob collection reads which rows hold a blob.
     ("blob_refs", Unobserved),
     // Search reads its full-text index.
     ("search_entries", Unobserved),
     ("drafts", Projected(&[("id", Names::Draft)])),
-    ("draft_prompt_refs", Projected(&[("draft", Names::Draft)])),
     // Blobs are content, read by digest.
     ("blobs", Unobserved),
     // A receipt is read back only by a retry of its key.
@@ -251,7 +229,6 @@ const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Touched {
     Key(Key),
-    Request(Vec<u8>),
     Delegator(Vec<u8>),
     Work(Work),
 }
@@ -375,7 +352,6 @@ impl Capture {
                 | Names::Entry
                 | Names::Draft
                 | Names::Child
-                | Names::Request
                 | Names::Delegator
                 | Names::Work
                 | Names::Delegation
@@ -412,7 +388,6 @@ impl Names {
             Self::Entry => Touched::Key(Key::Entry(EntryId::from_stored(&value)?)),
             Self::Draft => Touched::Key(Key::Draft(DraftId::from_stored(&value)?)),
             Self::Child => Touched::Key(Key::Child(ThreadId::from_stored(&value)?)),
-            Self::Request => Touched::Request(value),
             Self::Delegator => Touched::Delegator(value),
             Self::Work => Touched::Work(Work::Thread(ThreadId::from_stored(&value)?)),
             Self::Delegation => Touched::Work(Work::Delegation(RunId::from_stored(&value)?)),
@@ -435,19 +410,12 @@ impl Touched {
         work: &mut BTreeSet<Work>,
     ) -> Result<(), Error> {
         for touched in touched {
-            let thread = match touched {
+            match touched {
                 Self::Key(key) => {
                     keys.insert(key);
-                    continue;
                 }
                 Self::Work(item) => {
                     work.insert(item);
-                    continue;
-                }
-                Self::Request(request) => {
-                    sqlx::query_scalar!("SELECT thread FROM run_requests WHERE id = ?1", request)
-                        .fetch_optional(&mut *db)
-                        .await?
                 }
                 Self::Delegator(parent) => {
                     let children = sqlx::query_scalar!(
@@ -459,11 +427,7 @@ impl Touched {
                     for child in children {
                         keys.insert(Key::Child(ThreadId::from_stored(&child)?));
                     }
-                    continue;
                 }
-            };
-            if let Some(thread) = thread {
-                keys.insert(Key::State(ThreadId::from_stored(&thread)?));
             }
         }
         Ok(())

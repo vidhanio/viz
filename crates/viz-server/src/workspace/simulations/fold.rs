@@ -13,17 +13,20 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use tokio::sync::broadcast::error::TryRecvError;
 use viz_protocol::{
-    ChildThread, DraftId, DraftSummary, Project, ThreadChange, ThreadId, ThreadState,
-    ThreadSummary, WorkspaceChange,
+    ChildThread, DraftId, DraftSummary, FieldKind, FormValue, Project, Prompt, PromptRef,
+    QuestionField, RequestAnswer, RequestBody, ThreadChange, ThreadId, ThreadState, ThreadSummary,
+    WorkspaceChange,
 };
 
 use super::Sim;
 use crate::{
     error::Error,
     workspace::{
-        StoredId as _,
+        Outcome as DelegationOutcome, StoredId as _,
         broadcast::{Change, Record, RecordChange},
+        columns::StoredPrompt,
         db::Tx,
+        requests::StoredOutcome as RequestStoredOutcome,
     },
 };
 
@@ -337,25 +340,29 @@ impl Write {
                 .await?;
             }
             Self::Configure(index) => {
+                let prompt = StoredPrompt::of(&Prompt::default())?;
                 sqlx::query(
                     "INSERT INTO runs
-                     (id, thread, kind, status, priority, configuration, prompt_text)
+                     (id, thread, kind, status, priority, configuration, prompt_json)
                      VALUES (?1, ?2, 'configure', 'queued', 0,
                              '{\"harness\":null,\"changes\":[{\"option\":\"o0\",\"value\":{\"select\":\"b\"}}]}',
-                             '')",
+                             ?3)",
                 )
                 .bind(ThreadId::new().stored())
                 .bind(thread(*index))
+                .bind(prompt.json())
                 .execute(&mut **tx)
                 .await?;
             }
             Self::Queue(index) => {
+                let prompt = StoredPrompt::of(&Prompt::default())?;
                 sqlx::query(
-                    "INSERT INTO runs (id, thread, kind, status, prompt_text)
-                 VALUES (?1, ?2, 'unprompted', 'queued', '')",
+                    "INSERT INTO runs (id, thread, kind, status, prompt_json)
+                     VALUES (?1, ?2, 'unprompted', 'queued', ?3)",
                 )
                 .bind(ThreadId::new().stored())
                 .bind(thread(*index))
+                .bind(prompt.json())
                 .execute(&mut **tx)
                 .await?;
             }
@@ -369,61 +376,65 @@ impl Write {
             }
             Self::Ask(index) => {
                 let request = ThreadId::new().stored();
+                let body = RequestBody::Question {
+                    message: "sim".to_owned(),
+                    fields: vec![QuestionField {
+                        name: "f".to_owned(),
+                        title: "Field".to_owned(),
+                        description: None,
+                        required: true,
+                        kind: FieldKind::Text,
+                        options: Vec::new(),
+                    }],
+                };
+                let body_json = serde_json::to_string(&body).expect("encode request body");
                 sqlx::query(
                     "INSERT INTO run_requests
-                     (id, thread, run, created_at, body_kind, body_message, state_kind)
-                 SELECT ?1, thread, id, 0, 'question', 'sim', 'pending'
-                 FROM runs WHERE thread = ?2 ORDER BY seq DESC LIMIT 1",
+                     (id, thread, run, created_at, body_json, state_kind)
+                     SELECT ?1, thread, id, 0, ?2, 'pending'
+                     FROM runs WHERE thread = ?3 ORDER BY seq DESC LIMIT 1",
                 )
                 .bind(&request)
+                .bind(&body_json)
                 .bind(thread(*index))
                 .execute(&mut **tx)
                 .await?;
-                sqlx::query(
-                "INSERT INTO run_request_fields (request, position, name, title, required, kind)
-                 SELECT id, 0, 'f', 'Field', 1, 'text' FROM run_requests WHERE id = ?1",
-            )
-            .bind(&request)
-            .execute(&mut **tx)
-            .await?;
             }
             Self::Answer(index) => {
+                let fields = BTreeMap::from([("f".to_owned(), FormValue::Text("yes".to_owned()))]);
+                let outcome_json = RequestStoredOutcome::Answered {
+                    by: viz_protocol::AnsweredBy::User,
+                    answer: RequestAnswer::Accept { fields },
+                }
+                .encode()?;
                 let thread = thread(*index);
                 sqlx::query(
-                    "INSERT INTO run_request_answers (request, field, kind, value_text)
-                 SELECT request, name, 'text', 'yes' FROM run_request_fields
-                 WHERE request IN (SELECT id FROM run_requests
-                     WHERE thread = ?1 AND state_kind = 'pending')",
-                )
-                .bind(&thread)
-                .execute(&mut **tx)
-                .await?;
-                sqlx::query(
                     "UPDATE run_requests SET state_kind = 'answered', settled_at = 0,
-                     answered_by = 'user', answer_kind = 'accept'
-                 WHERE thread = ?1 AND state_kind = 'pending'",
+                     outcome_json = ?2
+                     WHERE thread = ?1 AND state_kind = 'pending'",
                 )
                 .bind(&thread)
+                .bind(&outcome_json)
                 .execute(&mut **tx)
                 .await?;
             }
             Self::Draft(index, text) => {
                 let thread = thread(*index);
+                let prompt = StoredPrompt::of(&Prompt {
+                    text: text.clone(),
+                    refs: vec![PromptRef::Link {
+                        uri: "https://example.com".to_owned(),
+                        name: text.clone(),
+                        title: None,
+                    }],
+                })?;
                 sqlx::query(
-                    "INSERT INTO drafts (id, prompt_text, updated_at)
-                 VALUES (?1, ?2, 0)
-                 ON CONFLICT (id) DO UPDATE SET prompt_text = excluded.prompt_text",
+                    "INSERT INTO drafts (id, prompt_json, updated_at)
+                     VALUES (?1, ?2, 0)
+                     ON CONFLICT (id) DO UPDATE SET prompt_json = excluded.prompt_json",
                 )
                 .bind(&thread)
-                .bind(text)
-                .execute(&mut **tx)
-                .await?;
-                sqlx::query(
-                    "INSERT OR REPLACE INTO draft_prompt_refs (draft, position, kind, name, uri)
-                 VALUES (?1, 0, 'link', ?2, 'https://example.com')",
-                )
-                .bind(&thread)
-                .bind(text)
+                .bind(prompt.json())
                 .execute(&mut **tx)
                 .await?;
             }
@@ -435,8 +446,9 @@ impl Write {
             }
             Self::Delegate(parent, child) => {
                 sqlx::query(
-                    "INSERT INTO delegated_runs (id, parent, environment, title, child, status)
-                 VALUES (?1, ?2, 'test', 'sim', ?3, 'running')",
+                    "INSERT INTO delegated_runs
+                     (id, parent, environment, title, child, started, status)
+                     VALUES (?1, ?2, 'test', 'sim', ?3, 1, 'running')",
                 )
                 .bind(ThreadId::new().stored())
                 .bind(thread(*parent))
@@ -445,11 +457,18 @@ impl Write {
                 .await?;
             }
             Self::FinishDelegations(index) => {
+                let outcome = DelegationOutcome::Completed {
+                    result: Some("done".to_owned()),
+                };
+                let outcome_status = outcome.status_name();
+                let outcome_json = outcome.encode()?;
                 sqlx::query(
-                    "UPDATE delegated_runs SET status = 'completed', result = 'done'
-                 WHERE parent = ?1 AND status = 'running'",
+                    "UPDATE delegated_runs SET status = ?2, outcome_json = ?3
+                     WHERE parent = ?1 AND status = 'running'",
                 )
                 .bind(thread(*index))
+                .bind(outcome_status)
+                .bind(outcome_json)
                 .execute(&mut **tx)
                 .await?;
             }

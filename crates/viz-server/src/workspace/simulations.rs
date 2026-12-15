@@ -33,6 +33,7 @@ use viz_protocol::{
 
 use super::{
     Change, StoredId, Work, Workspace, blobs,
+    columns::StoredPrompt,
     delivery::{ClaimInput, Draft as ClaimDraft},
     reconcile,
     reservations::Gated,
@@ -279,13 +280,14 @@ impl Sim {
                         "replay": null,
                     })
                     .to_string();
+                    let prompt = StoredPrompt::of(&Prompt::new(text))?;
                     sqlx::query!(
-                        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry,
+                        "INSERT INTO runs (id, thread, kind, status, prompt_json, prompt_entry,
                                           segment, delivery)
                          VALUES (?1, ?2, 'prompt', 'running', ?3, ?4, ?5, ?6)",
                         run_key,
                         thread_key,
-                        text,
+                        prompt.json(),
                         [7_u8; 16].as_slice(),
                         segment_id,
                         delivery,
@@ -293,13 +295,14 @@ impl Sim {
                     .execute(&mut **tx)
                     .await?;
                 } else {
+                    let prompt = StoredPrompt::of(&Prompt::new(text))?;
                     sqlx::query!(
-                        "INSERT INTO runs (id, thread, kind, status, prompt_text)
+                        "INSERT INTO runs (id, thread, kind, status, prompt_json)
                          VALUES (?1, ?2, 'prompt', ?3, ?4)",
                         run_key,
                         thread_key,
                         status,
-                        text,
+                        prompt.json(),
                     )
                     .execute(&mut **tx)
                     .await?;
@@ -340,11 +343,11 @@ impl Sim {
             .db
             .read(async move |db| {
                 let run_key = run.stored();
-                let text =
-                    sqlx::query_scalar!("SELECT prompt_text FROM runs WHERE id = ?1", run_key)
+                let json =
+                    sqlx::query_scalar!("SELECT prompt_json FROM runs WHERE id = ?1", run_key)
                         .fetch_one(&mut *db)
                         .await?;
-                super::prompts::run_prompt(db, run, text).await
+                StoredPrompt::decode(&json)
             })
             .await
             .expect("read prompt")

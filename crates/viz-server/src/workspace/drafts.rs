@@ -10,24 +10,27 @@ use viz_protocol::{
     DeleteDraft, Draft, DraftBody, DraftId, DraftSummary, DraftWritten, Prompt, SaveDraft, ThreadId,
 };
 
-use super::{StoredId, Workspace, blobs, now, prompts, threads};
+use super::{
+    StoredId, Workspace, blobs,
+    columns::{PromptOwner, StoredPrompt},
+    now, threads,
+};
 use crate::error::Error;
 
 #[derive(Debug, sqlx::FromRow)]
 struct DraftRow {
     id: Vec<u8>,
-    prompt_text: String,
+    prompt_json: String,
     updated_at: i64,
     revision: i64,
 }
 
 impl DraftRow {
-    async fn into_summary(self, db: &mut SqliteConnection) -> Result<DraftSummary, Error> {
+    fn into_summary(self) -> Result<DraftSummary, Error> {
         let id = DraftId::from_stored(&self.id)?;
-        let prompt = prompts::draft_prompt(db, id, self.prompt_text).await?;
+        let prompt = StoredPrompt::decode(&self.prompt_json)?;
         Ok(DraftSummary {
             id,
-
             preview: prompt.preview(),
             updated_at: self.updated_at,
             revision: self.revision.cast_unsigned(),
@@ -41,7 +44,7 @@ pub(super) async fn read_draft(
 ) -> Result<Option<DraftBody>, Error> {
     let draft_key = draft.stored();
     let row = sqlx::query!(
-        "SELECT revision, prompt_text FROM drafts WHERE id = ?1",
+        "SELECT revision, prompt_json FROM drafts WHERE id = ?1",
         draft_key,
     )
     .fetch_optional(&mut *db)
@@ -51,23 +54,19 @@ pub(super) async fn read_draft(
     };
     Ok(Some(DraftBody {
         revision: row.revision.cast_unsigned(),
-        prompt: prompts::draft_prompt(db, draft, row.prompt_text).await?,
+        prompt: StoredPrompt::decode(&row.prompt_json)?,
     }))
 }
 
 pub(super) async fn summaries(db: &mut SqliteConnection) -> Result<Vec<DraftSummary>, Error> {
     let rows = sqlx::query_as!(
         DraftRow,
-        "SELECT id, prompt_text, updated_at, revision
+        "SELECT id, prompt_json, updated_at, revision
          FROM drafts ORDER BY updated_at DESC",
     )
     .fetch_all(&mut *db)
     .await?;
-    let mut summaries = Vec::with_capacity(rows.len());
-    for row in rows {
-        summaries.push(row.into_summary(db).await?);
-    }
-    Ok(summaries)
+    rows.into_iter().map(DraftRow::into_summary).collect()
 }
 
 pub(super) async fn summary(
@@ -77,34 +76,32 @@ pub(super) async fn summary(
     let draft_key = draft.stored();
     let row = sqlx::query_as!(
         DraftRow,
-        "SELECT id, prompt_text, updated_at, revision
+        "SELECT id, prompt_json, updated_at, revision
          FROM drafts WHERE id = ?1",
         draft_key,
     )
     .fetch_optional(&mut *db)
     .await?;
-    match row {
-        Some(row) => Ok(Some(row.into_summary(db).await?)),
-        None => Ok(None),
-    }
+    row.map(DraftRow::into_summary).transpose()
 }
 
 /// Writes `draft` at a new revision, replacing any earlier save, and returns
 /// the revision.
 async fn write(db: &mut SqliteConnection, draft: &Draft) -> Result<i64, Error> {
     let draft_key = draft.id.stored();
+    let prompt = StoredPrompt::of(&draft.prompt)?;
     sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)
         .execute(&mut *db)
         .await?;
     let revision = sqlx::query_scalar!(
-        "INSERT INTO drafts (id, prompt_text, updated_at) VALUES (?1, ?2, ?3) RETURNING revision as \"revision!\"",
+        "INSERT INTO drafts (id, prompt_json, updated_at) VALUES (?1, ?2, ?3) RETURNING revision as \"revision!\"",
         draft_key,
-        draft.prompt.text,
+        prompt.json(),
         draft.updated_at,
     )
     .fetch_one(&mut *db)
     .await?;
-    prompts::save_draft_refs(db, draft.id, &draft.prompt).await?;
+    prompt.pin(db, PromptOwner::Draft(draft.id)).await?;
     Ok(revision)
 }
 

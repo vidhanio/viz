@@ -24,7 +24,6 @@ mod git;
 mod harnesses;
 mod ids;
 pub(crate) mod projects;
-mod prompts;
 mod receipts;
 mod reconcile;
 pub(crate) mod requests;

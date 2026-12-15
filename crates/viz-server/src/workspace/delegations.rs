@@ -4,7 +4,7 @@ use std::sync::Arc;
 use sqlx::SqliteConnection;
 use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId, WorktreeTarget};
 
-use super::{Workspace, columns::PlacementColumns, threads};
+use super::{Workspace, threads};
 use crate::{error::Error, rpc::AgentAuthority, workspace::StoredId};
 
 /// Where a task goes.
@@ -52,27 +52,6 @@ impl Target {
             },
         })
     }
-
-    /// The new child's placement; a follow-up has none.
-    fn placement(&self) -> PlacementColumns {
-        match self {
-            Self::Spawn {
-                placement,
-                worktree,
-                harness,
-                model,
-                thinking,
-                ..
-            } => PlacementColumns::of(
-                placement,
-                worktree.as_ref(),
-                harness.as_deref(),
-                model.as_deref(),
-                thinking.as_deref(),
-            ),
-            Self::FollowUp(_) => PlacementColumns::default(),
-        }
-    }
 }
 
 /// What a task asks of its child.
@@ -107,7 +86,7 @@ impl TaskState {
         match self {
             Self::Pending { .. } => RunStatus::Queued,
             Self::Running => RunStatus::Running,
-            Self::Ended(outcome) => outcome.status,
+            Self::Ended(outcome) => outcome.status(),
         }
     }
 }
@@ -129,11 +108,68 @@ pub(crate) struct DelegatedRun {
 }
 
 /// How a task ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Outcome {
-    pub(crate) status: RunStatus,
-    pub(crate) result: Option<String>,
-    pub(crate) error: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub(crate) enum Outcome {
+    Completed { result: Option<String> },
+    Failed { error: Option<String> },
+    Cancelled,
+    Interrupted { error: Option<String> },
+}
+
+impl Outcome {
+    /// The run status a parent sees.
+    const fn status(&self) -> RunStatus {
+        match self {
+            Self::Completed { .. } => RunStatus::Completed,
+            Self::Failed { .. } => RunStatus::Failed,
+            Self::Cancelled => RunStatus::Cancelled,
+            Self::Interrupted { .. } => RunStatus::Interrupted,
+        }
+    }
+
+    /// The status text `delegated_runs.status` stores.
+    pub(super) const fn status_name(&self) -> &'static str {
+        match self {
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted { .. } => "interrupted",
+        }
+    }
+
+    fn result(&self) -> Option<&str> {
+        match self {
+            Self::Completed { result } => result.as_deref(),
+            Self::Failed { .. } | Self::Cancelled | Self::Interrupted { .. } => None,
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error } | Self::Interrupted { error } => error.as_deref(),
+            Self::Completed { .. } | Self::Cancelled => None,
+        }
+    }
+
+    /// Encodes the outcome for `delegated_runs.outcome_json`.
+    pub(super) fn encode(&self) -> Result<String, Error> {
+        serde_json::to_string(self).map_err(Error::from)
+    }
+
+    fn decode(status: &str, json: &str) -> Result<Self, Error> {
+        let outcome: Self = serde_json::from_str(json).map_err(|error| {
+            Error::corrupt(format_args!(
+                "a stored delegation outcome is malformed: {error}"
+            ))
+        })?;
+        if outcome.status_name() != status {
+            return Err(Error::corrupt(
+                "a stored delegation outcome does not match its status",
+            ));
+        }
+        Ok(outcome)
+    }
 }
 
 impl DelegatedRun {
@@ -141,7 +177,10 @@ impl DelegatedRun {
     /// `reachable`, which never changes how the row is read.
     pub(crate) fn wire(&self, reachable: bool) -> ChildThread {
         let (result, error) = match &self.state {
-            TaskState::Ended(outcome) => (outcome.result.clone(), outcome.error.clone()),
+            TaskState::Ended(outcome) => (
+                outcome.result().map(str::to_owned),
+                outcome.error().map(str::to_owned),
+            ),
             TaskState::Pending { .. } | TaskState::Running => (None, None),
         };
         ChildThread {
@@ -165,24 +204,131 @@ struct DelegatedRow {
     parent: Vec<u8>,
     environment: String,
     title: String,
-    input_text: Option<String>,
-    input_placement: Option<String>,
-    input_project: Option<String>,
-    input_worktree: Option<String>,
-    input_worktree_base: Option<String>,
-    input_worktree_branch: Option<String>,
-    input_worktree_path: Option<String>,
-    input_harness: Option<String>,
-    input_model: Option<String>,
-    input_thinking: Option<String>,
+    request_json: Option<String>,
+    outcome_json: Option<String>,
     started: i64,
     status: String,
     stop: i64,
-    result: Option<String>,
-    error: Option<String>,
     child: Vec<u8>,
     run: Option<Vec<u8>>,
     dispatched: i64,
+}
+
+/// How a stored spawn admits its new child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredPlacement {
+    Existing,
+    Register,
+    Unattached,
+}
+
+/// The pending task's input a `delegated_runs` row holds in `request_json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StoredRequest {
+    Spawn {
+        text: String,
+        placement: StoredPlacement,
+        project: Option<String>,
+        worktree: Option<WorktreeTarget>,
+        harness: Option<String>,
+        model: Option<String>,
+        thinking: Option<String>,
+    },
+    FollowUp {
+        text: String,
+    },
+}
+
+impl StoredRequest {
+    fn of(delegation: &Delegation) -> Self {
+        match &delegation.target {
+            Target::Spawn {
+                placement,
+                worktree,
+                harness,
+                model,
+                thinking,
+                ..
+            } => {
+                let (placement, project) = match placement {
+                    Placement::Existing(project) => {
+                        (StoredPlacement::Existing, Some(project.clone()))
+                    }
+                    Placement::Register(project) => {
+                        (StoredPlacement::Register, Some(project.clone()))
+                    }
+                    Placement::Unattached => (StoredPlacement::Unattached, None),
+                };
+                Self::Spawn {
+                    text: delegation.text.clone(),
+                    placement,
+                    project,
+                    worktree: worktree.clone(),
+                    harness: harness.clone(),
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                }
+            }
+            Target::FollowUp(_) => Self::FollowUp {
+                text: delegation.text.clone(),
+            },
+        }
+    }
+
+    fn encode(&self) -> Result<String, Error> {
+        serde_json::to_string(self).map_err(Error::from)
+    }
+
+    fn decode(json: &str) -> Result<Self, Error> {
+        serde_json::from_str(json).map_err(|error| {
+            Error::corrupt(format_args!(
+                "a stored delegation request is malformed: {error}"
+            ))
+        })
+    }
+
+    fn into_delegation(self, environment: &str, child: ThreadId) -> Result<Delegation, Error> {
+        match self {
+            Self::FollowUp { text } => Ok(Delegation {
+                text,
+                target: Target::FollowUp(child),
+            }),
+            Self::Spawn {
+                text,
+                placement,
+                project,
+                worktree,
+                harness,
+                model,
+                thinking,
+            } => {
+                let placement = match (placement, project) {
+                    (StoredPlacement::Existing, Some(project)) => Placement::Existing(project),
+                    (StoredPlacement::Register, Some(project)) => Placement::Register(project),
+                    (StoredPlacement::Unattached, None) => Placement::Unattached,
+                    (StoredPlacement::Existing | StoredPlacement::Register, None)
+                    | (StoredPlacement::Unattached, Some(_)) => {
+                        return Err(Error::corrupt(
+                            "a stored spawn placement does not match its project",
+                        ));
+                    }
+                };
+                Ok(Delegation {
+                    text,
+                    target: Target::Spawn {
+                        environment: environment.to_owned(),
+                        placement,
+                        worktree,
+                        harness,
+                        model,
+                        thinking,
+                    },
+                })
+            }
+        }
+    }
 }
 
 /// Which rows to read. Every query is static so sqlx checks its columns.
@@ -196,241 +342,179 @@ enum Selection {
     Unfinished,
 }
 
-const fn encode(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Queued => "pending",
-        RunStatus::Running => "running",
-        RunStatus::Completed => "completed",
-        RunStatus::Failed => "failed",
-        RunStatus::Cancelled => "cancelled",
-        RunStatus::Interrupted => "interrupted",
-    }
-}
-
 impl DelegatedRow {
-    /// Where a pending task's child goes: the child it already started, or a
-    /// new one placed as the placement columns say.
-    fn target(&self) -> Result<Target, Error> {
+    fn decode(self) -> Result<DelegatedRun, Error> {
         let child = ThreadId::from_stored(&self.child)?;
-        if self.started != 0 {
-            return Ok(Target::FollowUp(child));
-        }
-        let fields = PlacementColumns {
-            placement: self.input_placement.clone(),
-            project: self.input_project.clone(),
-            worktree: self.input_worktree.clone(),
-            worktree_base: self.input_worktree_base.clone(),
-            worktree_branch: self.input_worktree_branch.clone(),
-            worktree_path: self.input_worktree_path.clone(),
-            harness: self.input_harness.clone(),
-            model: self.input_model.clone(),
-            thinking: self.input_thinking.clone(),
-        }
-        .into_placement()?;
-        Ok(Target::Spawn {
-            environment: self.environment.clone(),
-            placement: fields.placement,
-            worktree: fields.worktree,
-            harness: fields.harness,
-            model: fields.model,
-            thinking: fields.thinking,
+        let started = self.started != 0;
+        let state = match self.status.as_str() {
+            "pending" => {
+                let request_json = self
+                    .request_json
+                    .as_deref()
+                    .ok_or_else(|| Error::corrupt("a pending task has no request"))?;
+                let stored = StoredRequest::decode(request_json)?;
+                if matches!(stored, StoredRequest::FollowUp { .. }) != started {
+                    return Err(Error::corrupt(
+                        "a stored delegation request does not match whether its child started",
+                    ));
+                }
+                let input = stored.into_delegation(&self.environment, child)?;
+                TaskState::Pending {
+                    input,
+                    dispatch: if self.dispatched != 0 {
+                        Dispatch::PossiblyReceived
+                    } else {
+                        Dispatch::Unsent
+                    },
+                }
+            }
+            "running" => TaskState::Running,
+            status => {
+                let outcome_json = self
+                    .outcome_json
+                    .as_deref()
+                    .ok_or_else(|| Error::corrupt("a settled task has no outcome"))?;
+                TaskState::Ended(Outcome::decode(status, outcome_json)?)
+            }
+        };
+        Ok(DelegatedRun {
+            id: RunId::from_stored(&self.id)?,
+            child,
+            run: self.run.as_deref().map(RunId::from_stored).transpose()?,
+            parent: ThreadId::from_stored(&self.parent)?,
+            environment: self.environment,
+            title: self.title,
+            started,
+            stop: self.stop != 0,
+            state,
         })
     }
 }
 
-fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
-    let child = ThreadId::from_stored(&row.child)?;
-    let started = row.started != 0;
-    let ended = |status| {
-        TaskState::Ended(Outcome {
-            status,
-            result: row.result.clone(),
-            error: row.error.clone(),
-        })
-    };
-    let state = match row.status.as_str() {
-        "pending" => {
-            // The schema keeps input exactly while a task is pending, and a
-            // placement only for a child not yet started.
-            let target = row.target()?;
-            let text = row
-                .input_text
-                .ok_or_else(|| Error::corrupt("a pending task has no input"))?;
-            TaskState::Pending {
-                input: Delegation { text, target },
-                dispatch: if row.dispatched != 0 {
-                    Dispatch::PossiblyReceived
-                } else {
-                    Dispatch::Unsent
-                },
+impl Selection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "selection folds dispatched tasks and waiting parents in one transaction"
+    )]
+    async fn select(self, db: &mut SqliteConnection) -> Result<Vec<DelegatedRun>, Error> {
+        let rows = match self {
+            Self::Id(id) => {
+                let id_key = id.stored();
+                sqlx::query_as!(
+                    DelegatedRow,
+                    "SELECT id, parent, environment, title, request_json, outcome_json, started, status,
+                        stop, child, run, dispatched
+                 FROM delegated_runs WHERE id = ?1 ORDER BY seq",
+                    id_key,
+                )
+                .fetch_all(&mut *db)
+                .await?
             }
-        }
-        "running" => TaskState::Running,
-        "completed" => ended(RunStatus::Completed),
-        "failed" => ended(RunStatus::Failed),
-        "cancelled" => ended(RunStatus::Cancelled),
-        "interrupted" => ended(RunStatus::Interrupted),
-        other => return Err(Error::corrupt(format_args!("unknown task status {other}"))),
-    };
-    Ok(DelegatedRun {
-        id: RunId::from_stored(&row.id)?,
-        child,
-        run: row.run.as_deref().map(RunId::from_stored).transpose()?,
-        parent: ThreadId::from_stored(&row.parent)?,
-        environment: row.environment,
-        title: row.title,
-        started,
-        stop: row.stop != 0,
-        state,
-    })
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "selection folds dispatched tasks and waiting parents in one transaction"
-)]
-async fn select(
-    db: &mut SqliteConnection,
-    selection: Selection,
-) -> Result<Vec<DelegatedRun>, Error> {
-    let rows = match selection {
-        Selection::Id(id) => {
-            let id_key = id.stored();
-            sqlx::query_as!(
-                DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
-                    input_worktree,
-                    input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, started, status,
-                    stop, result, error, child, run, dispatched
-             FROM delegated_runs WHERE id = ?1 ORDER BY seq",
-                id_key,
-            )
-            .fetch_all(&mut *db)
-            .await?
-        }
-        Selection::Latest => {
-            sqlx::query_as!(
-                DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
-                    input_worktree,
-                    input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, started, status,
-                    stop, result, error, child, run, dispatched
-             FROM delegated_runs
-             WHERE seq = (
-                 SELECT max(latest.seq) FROM delegated_runs AS latest
-                 WHERE latest.child = delegated_runs.child
-             ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
-             ORDER BY seq",
-            )
-            .fetch_all(&mut *db)
-            .await?
-        }
-        Selection::ChildLatest(child) => {
-            let child_key = child.stored();
-            sqlx::query_as!(
-                DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
-                    input_worktree,
-                    input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, started, status,
-                    stop, result, error, child, run, dispatched
-             FROM delegated_runs
-             WHERE child = ?1 AND seq = (
-                 SELECT max(latest.seq) FROM delegated_runs AS latest
-                 WHERE latest.child = delegated_runs.child
-             ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
-             ORDER BY seq",
-                child_key,
-            )
-            .fetch_all(&mut *db)
-            .await?
-        }
-        Selection::ParentLatest(parent) => {
-            let parent_key = parent.map(StoredId::stored);
-            sqlx::query_as!(
-                DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
-                    input_worktree,
-                    input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, started, status,
-                    stop, result, error, child, run, dispatched
-             FROM delegated_runs
-             WHERE (?1 IS NULL OR parent = ?1) AND seq = (
-                 SELECT max(latest.seq) FROM delegated_runs AS latest
-                 WHERE latest.child = delegated_runs.child
-             ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
-             ORDER BY seq",
-                parent_key,
-            )
-            .fetch_all(&mut *db)
-            .await?
-        }
-        Selection::ParentRequest(parent, request) => {
-            let parent_key = parent.stored();
-            let request_value = request;
-            sqlx::query_as!(
-                DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
-                    input_worktree,
-                    input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, started, status,
-                    stop, result, error, child, run, dispatched
-             FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq",
-                parent_key,
-                request_value,
-            )
-            .fetch_all(&mut *db)
-            .await?
-        }
-        Selection::ChildRun(child, run) => {
-            let child_key = child.stored();
-            let run_key = run.stored();
-            sqlx::query_as!(
-                DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
-                    input_worktree,
-                    input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, started, status,
-                    stop, result, error, child, run, dispatched
-             FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq",
-                child_key,
-                run_key,
-            )
-            .fetch_all(&mut *db)
-            .await?
-        }
-        Selection::Unfinished => {
-            sqlx::query_as!(
-                DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
-                    input_worktree,
-                    input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, started, status,
-                    stop, result, error, child, run, dispatched
-             FROM delegated_runs WHERE status IN ('pending', 'running') ORDER BY seq",
-            )
-            .fetch_all(&mut *db)
-            .await?
-        }
-    };
-    rows.into_iter().map(decode).collect()
+            Self::Latest => {
+                sqlx::query_as!(
+                    DelegatedRow,
+                    "SELECT id, parent, environment, title, request_json, outcome_json, started, status,
+                        stop, child, run, dispatched
+                 FROM delegated_runs
+                 WHERE seq = (
+                     SELECT max(latest.seq) FROM delegated_runs AS latest
+                     WHERE latest.child = delegated_runs.child
+                 ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
+                 ORDER BY seq",
+                )
+                .fetch_all(&mut *db)
+                .await?
+            }
+            Self::ChildLatest(child) => {
+                let child_key = child.stored();
+                sqlx::query_as!(
+                    DelegatedRow,
+                    "SELECT id, parent, environment, title, request_json, outcome_json, started, status,
+                        stop, child, run, dispatched
+                 FROM delegated_runs
+                 WHERE child = ?1 AND seq = (
+                     SELECT max(latest.seq) FROM delegated_runs AS latest
+                     WHERE latest.child = delegated_runs.child
+                 ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
+                 ORDER BY seq",
+                    child_key,
+                )
+                .fetch_all(&mut *db)
+                .await?
+            }
+            Self::ParentLatest(parent) => {
+                let parent_key = parent.map(StoredId::stored);
+                sqlx::query_as!(
+                    DelegatedRow,
+                    "SELECT id, parent, environment, title, request_json, outcome_json, started, status,
+                        stop, child, run, dispatched
+                 FROM delegated_runs
+                 WHERE (?1 IS NULL OR parent = ?1) AND seq = (
+                     SELECT max(latest.seq) FROM delegated_runs AS latest
+                     WHERE latest.child = delegated_runs.child
+                 ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
+                 ORDER BY seq",
+                    parent_key,
+                )
+                .fetch_all(&mut *db)
+                .await?
+            }
+            Self::ParentRequest(parent, request) => {
+                let parent_key = parent.stored();
+                let request_value = request;
+                sqlx::query_as!(
+                    DelegatedRow,
+                    "SELECT id, parent, environment, title, request_json, outcome_json, started, status,
+                        stop, child, run, dispatched
+                 FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq",
+                    parent_key,
+                    request_value,
+                )
+                .fetch_all(&mut *db)
+                .await?
+            }
+            Self::ChildRun(child, run) => {
+                let child_key = child.stored();
+                let run_key = run.stored();
+                sqlx::query_as!(
+                    DelegatedRow,
+                    "SELECT id, parent, environment, title, request_json, outcome_json, started, status,
+                        stop, child, run, dispatched
+                 FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq",
+                    child_key,
+                    run_key,
+                )
+                .fetch_all(&mut *db)
+                .await?
+            }
+            Self::Unfinished => {
+                sqlx::query_as!(
+                    DelegatedRow,
+                    "SELECT id, parent, environment, title, request_json, outcome_json, started, status,
+                        stop, child, run, dispatched
+                 FROM delegated_runs WHERE status IN ('pending', 'running') ORDER BY seq",
+                )
+                .fetch_all(&mut *db)
+                .await?
+            }
+        };
+        rows.into_iter().map(DelegatedRow::decode).collect()
+    }
 }
 
 async fn read(db: &mut SqliteConnection, id: RunId) -> Result<Option<DelegatedRun>, Error> {
-    Ok(select(db, Selection::Id(id)).await?.pop())
+    Ok(Selection::Id(id).select(db).await?.pop())
 }
 
 pub(super) async fn read_child(
     db: &mut SqliteConnection,
     child: ThreadId,
 ) -> Result<Option<DelegatedRun>, Error> {
-    Ok(select(db, Selection::ChildLatest(child)).await?.pop())
+    Ok(Selection::ChildLatest(child).select(db).await?.pop())
 }
 
 pub(super) async fn all_children(db: &mut SqliteConnection) -> Result<Vec<DelegatedRun>, Error> {
-    select(db, Selection::Latest).await
+    Selection::Latest.select(db).await
 }
 
 /// Asks every unfinished task `thread` delegated to stop.
@@ -502,10 +586,6 @@ impl Workspace {
         clippy::too_many_arguments,
         reason = "recording a delegation needs its parent, request identity, title, task, and authority"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "authority, idempotent replay, target resolution, and the pending row commit atomically"
-    )]
     pub(crate) async fn record_delegation(
         self: &Arc<Self>,
         parent: ThreadId,
@@ -521,10 +601,10 @@ impl Workspace {
                 }
                 threads::require_thread(tx, parent).await?;
                 if let Some(request) = &request_id
-                    && let Some(task) =
-                        select(tx, Selection::ParentRequest(parent, request.clone()))
-                            .await?
-                            .pop()
+                    && let Some(task) = Selection::ParentRequest(parent, request.clone())
+                        .select(tx)
+                        .await?
+                        .pop()
                 {
                     return Ok(RecordedDelegation::Existing(task));
                 }
@@ -533,34 +613,22 @@ impl Workspace {
                     child,
                     started,
                 } = delegation.target.destination(tx, parent).await?;
-                let placement = delegation.target.placement();
+                let request_json = StoredRequest::of(&delegation).encode()?;
                 let id = RunId::new();
                 let id_key = id.stored();
                 let parent_key = parent.stored();
                 let child_key = child.stored();
                 sqlx::query!(
                     "INSERT INTO delegated_runs
-                     (id, parent, environment, request_id, title, input_text, input_placement,
-                      input_project, input_worktree, input_worktree_base, input_worktree_branch,
-                      input_worktree_path, input_harness, input_model, input_thinking,
+                     (id, parent, environment, request_id, title, request_json,
                       status, child, started)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                             'pending', ?16, ?17)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
                     id_key,
                     parent_key,
                     environment,
                     request_id,
                     title,
-                    delegation.text,
-                    placement.placement,
-                    placement.project,
-                    placement.worktree,
-                    placement.worktree_base,
-                    placement.worktree_branch,
-                    placement.worktree_path,
-                    placement.harness,
-                    placement.model,
-                    placement.thinking,
+                    request_json,
                     child_key,
                     started,
                 )
@@ -588,7 +656,7 @@ impl Workspace {
     ) -> Result<Option<DelegatedRun>, Error> {
         self.db
             .read(async move |db| match run {
-                Some(run) => Ok(select(db, Selection::ChildRun(id, run)).await?.pop()),
+                Some(run) => Ok(Selection::ChildRun(id, run).select(db).await?.pop()),
                 None => read_child(db, id).await,
             })
             .await
@@ -600,7 +668,7 @@ impl Workspace {
         parent: Option<ThreadId>,
     ) -> Result<Vec<DelegatedRun>, Error> {
         self.db
-            .read(async move |db| select(db, Selection::ParentLatest(parent)).await)
+            .read(async move |db| Selection::ParentLatest(parent).select(db).await)
             .await
     }
 
@@ -640,7 +708,7 @@ impl Workspace {
     /// The delegations whose parent has yet to be told how they ended.
     pub(crate) async fn unfinished_delegations(&self) -> Result<Vec<DelegatedRun>, Error> {
         self.db
-            .read(async |db| select(db, Selection::Unfinished).await)
+            .read(async |db| Selection::Unfinished.select(db).await)
             .await
     }
 
@@ -683,11 +751,7 @@ impl Workspace {
                 let launched_run_key = launched.run.map(StoredId::stored);
                 sqlx::query!(
                     "UPDATE delegated_runs SET child = ?2, started = 1, run = ?3,
-                     status = 'running', input_text = NULL, input_placement = NULL,
-                     input_project = NULL,
-                     input_worktree = NULL, input_worktree_base = NULL,
-                     input_worktree_branch = NULL, input_worktree_path = NULL,
-                     input_harness = NULL, input_model = NULL, input_thinking = NULL
+                     status = 'running', request_json = NULL
                      WHERE id = ?1 AND status = 'pending'",
                     id_key,
                     launched_thread_key,
@@ -709,21 +773,16 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 let id_key = id.stored();
-                let outcome_status = encode(outcome.status);
-                let outcome_result = outcome.result;
-                let outcome_error = outcome.error;
+                let outcome_status = outcome.status_name();
+                let outcome_json = outcome.encode()?;
                 let ended = sqlx::query!(
                     "UPDATE delegated_runs
-                     SET status = ?2, result = ?3, error = ?4, input_text = NULL,
-                     input_placement = NULL, input_project = NULL, input_worktree = NULL, input_worktree_base = NULL,
-                     input_worktree_branch = NULL, input_worktree_path = NULL,
-                     input_harness = NULL, input_model = NULL, input_thinking = NULL
+                     SET status = ?2, request_json = NULL, outcome_json = ?3
                      WHERE id = ?1 AND status IN ('pending', 'running')
                      RETURNING parent, child",
                     id_key,
                     outcome_status,
-                    outcome_result,
-                    outcome_error,
+                    outcome_json,
                 )
                 .fetch_optional(&mut **tx)
                 .await?;

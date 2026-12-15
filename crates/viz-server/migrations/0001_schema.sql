@@ -245,8 +245,14 @@ CREATE TABLE runs (
         AND json_type(configuration) IS 'object'
         AND json_type(configuration, '$.changes') IS 'array'
     )),
-    -- The prompt's Markdown; its references are `run_prompt_refs`.
-    prompt_text TEXT NOT NULL,
+    -- The prompt, serialized as JSON (`viz_protocol::Prompt`). Its
+    -- attachment references are `blob_refs`.
+    prompt_json TEXT NOT NULL CHECK (
+        json_valid(prompt_json)
+        AND json_type(prompt_json) IS 'object'
+        AND json_type(prompt_json, '$.text') IS 'text'
+        AND json_type(prompt_json, '$.refs') IS 'array'
+    ),
     prompt_entry BLOB CHECK (length(prompt_entry) = 16),
     end_entry BLOB CHECK (length(end_entry) = 16),
     answer TEXT,
@@ -338,7 +344,11 @@ CREATE TABLE runs (
     -- never runs a turn: it goes from queued straight to its outcome.
     CHECK (kind NOT IN ('configure', 'switch', 'open') OR (
         status IN ('queued', 'completed', 'failed', 'cancelled')
-        AND prompt_text = '' AND prompt_entry IS NULL AND end_entry IS NULL
+        AND json_type(prompt_json, '$.text') IS 'text'
+        AND json_extract(prompt_json, '$.text') = ''
+        AND json_type(prompt_json, '$.refs') IS 'array'
+        AND json_array_length(prompt_json, '$.refs') = 0
+        AND prompt_entry IS NULL AND end_entry IS NULL
         AND answer IS NULL AND segment IS NULL AND delivery IS NULL AND steers IS NULL
         AND published = 0 AND accepted_message IS NULL AND failure_reason IS NULL
         AND usage_context_used IS NULL AND usage_total_tokens IS NULL
@@ -742,130 +752,82 @@ BEGIN
     SELECT RAISE(ABORT, 'a dream keeps what started it');
 END;
 
-CREATE TABLE run_prompt_refs (
-    run BLOB NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    kind TEXT NOT NULL
-        CHECK (kind IN ('file', 'attachment', 'link', 'thread', 'environment', 'model')),
-    path TEXT,
-    directory INTEGER CHECK (directory IN (0, 1)),
-    blob_id TEXT REFERENCES blobs(id),
-    name TEXT,
-    mime TEXT,
-    uri TEXT,
-    title TEXT,
-    thread BLOB CHECK (length(thread) = 16),
-    harness TEXT,
-    model TEXT,
-    thinking TEXT,
-    PRIMARY KEY (run, position),
-    CHECK ((path IS NOT NULL) = (kind = 'file')),
-    CHECK ((directory IS NOT NULL) = (kind = 'file')),
-    CHECK ((blob_id IS NOT NULL) = (kind = 'attachment')),
-    CHECK ((mime IS NOT NULL) = (kind = 'attachment')),
-    CHECK ((name IS NOT NULL) = (kind IN ('attachment', 'link', 'environment'))),
-    CHECK ((uri IS NOT NULL) = (kind = 'link')),
-    CHECK (title IS NULL OR kind = 'link'),
-    CHECK ((thread IS NOT NULL) = (kind = 'thread')),
-    CHECK ((model IS NOT NULL) = (kind = 'model')),
-    CHECK ((harness IS NULL AND thinking IS NULL) OR kind = 'model')
-) STRICT;
-
-CREATE INDEX run_prompt_refs_blob ON run_prompt_refs(blob_id) WHERE blob_id IS NOT NULL;
-
 -- A request belongs to a run of its own thread.
 CREATE TABLE run_requests (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL,
     run BLOB NOT NULL,
     created_at INTEGER NOT NULL,
-    body_kind TEXT NOT NULL CHECK (body_kind IN ('question', 'url')),
-    body_message TEXT NOT NULL,
+    -- The complete body, serialized as JSON (`viz_protocol::RequestBody`):
+    -- either `{ "question": { "message": ..., "fields": [...] } }` or
+    -- `{ "url": { "message": ..., "url": ..., "elicitation_id": ... } }`.
+    body_json TEXT NOT NULL CHECK (
+        json_valid(body_json)
+        AND json_type(body_json) IS 'object'
+        AND (
+            (json_type(body_json, '$.question') IS 'object'
+             AND json_type(body_json, '$.question.message') IS 'text'
+             AND json_type(body_json, '$.question.fields') IS 'array'
+             AND json_type(body_json, '$.url') IS NULL)
+            OR
+            (json_type(body_json, '$.url') IS 'object'
+             AND json_type(body_json, '$.url.message') IS 'text'
+             AND json_type(body_json, '$.url.url') IS 'text'
+             AND json_type(body_json, '$.url.elicitation_id') IS 'text'
+             AND json_type(body_json, '$.question') IS NULL)
+        )
+    ),
     state_kind TEXT NOT NULL CHECK (state_kind IN ('pending', 'answered', 'withdrawn')),
     settled_at INTEGER,
-    answered_by TEXT CHECK (answered_by IN ('user', 'agent')),
-    answered_by_thread BLOB CHECK (length(answered_by_thread) = 16),
-    answer_kind TEXT CHECK (answer_kind IN ('accept', 'decline')),
-    withdrawal_reason TEXT CHECK (withdrawal_reason IN (
-        'cancelled', 'steered', 'harness', 'turn_ended', 'restarted'
+    -- The answer or withdrawal that settled the request, serialized as JSON:
+    -- `{ "answered": ... }` or `{ "withdrawn": ... }`, matching state_kind;
+    -- null while pending.
+    outcome_json TEXT CHECK (outcome_json IS NULL OR (
+        json_valid(outcome_json)
+        AND json_type(outcome_json) IS 'object'
+        AND (
+            (state_kind = 'answered'
+             AND json_type(outcome_json, '$.answered') IS 'object'
+             AND json_type(outcome_json, '$.withdrawn') IS NULL
+             AND (
+                 json_extract(outcome_json, '$.answered.by') IS 'user'
+                 OR (json_type(outcome_json, '$.answered.by') IS 'object'
+                     AND json_type(outcome_json, '$.answered.by.agent') IS 'text')
+             )
+             AND (
+                 json_extract(outcome_json, '$.answered.answer') IS 'decline'
+                 OR (json_type(outcome_json, '$.answered.answer') IS 'object'
+                     AND json_type(outcome_json, '$.answered.answer.accept') IS 'object'
+                     AND json_type(outcome_json, '$.answered.answer.accept.fields') IS 'object')
+             ))
+            OR
+            (state_kind = 'withdrawn'
+             AND json_type(outcome_json, '$.withdrawn') IS 'object'
+             AND json_type(outcome_json, '$.answered') IS NULL
+             AND json_type(outcome_json, '$.withdrawn.reason') IS 'text'
+             AND COALESCE(json_extract(outcome_json, '$.withdrawn.reason'), '')
+                 IN ('cancelled', 'steered', 'harness', 'turn_ended', 'restarted'))
+        )
     )),
-    body_url TEXT,
-    body_elicitation_id TEXT,
     FOREIGN KEY (run, thread) REFERENCES runs(id, thread) ON DELETE CASCADE,
     CHECK ((state_kind = 'pending') = (settled_at IS NULL)),
-    CHECK ((state_kind = 'answered') = (answered_by IS NOT NULL)),
-    CHECK ((state_kind = 'answered') = (answer_kind IS NOT NULL)),
-    CHECK ((answered_by IS 'agent') = (answered_by_thread IS NOT NULL)),
-    CHECK ((state_kind = 'withdrawn') = (withdrawal_reason IS NOT NULL)),
-    CHECK ((body_kind = 'url') = (body_url IS NOT NULL)),
-    CHECK ((body_kind = 'url') = (body_elicitation_id IS NOT NULL))
+    CHECK ((state_kind = 'pending') = (outcome_json IS NULL))
 ) STRICT;
 
 CREATE INDEX run_requests_pending ON run_requests(thread, id) WHERE state_kind = 'pending';
 CREATE INDEX run_requests_run ON run_requests(run);
 
--- A request stops waiting once: a withdrawn request is final, and nothing
--- returns to pending. An answer the harness stopped waiting for is
--- withdrawn.
+-- A request stops waiting once: a withdrawn request is final, nothing
+-- returns to pending, and an answered request changes only by being
+-- withdrawn. An answer the harness stopped waiting for is withdrawn.
 CREATE TRIGGER run_requests_settle_once
-BEFORE UPDATE OF state_kind ON run_requests
+BEFORE UPDATE OF state_kind, settled_at, outcome_json ON run_requests
 WHEN old.state_kind = 'withdrawn'
   OR (new.state_kind = 'pending' AND old.state_kind <> 'pending')
-  OR (new.state_kind = 'answered' AND old.state_kind = 'answered')
+  OR (old.state_kind = 'answered' AND new.state_kind <> 'withdrawn')
 BEGIN
     SELECT RAISE(ABORT, 'a settled request keeps its outcome');
 END;
-
--- A question's fields, in the harness's order.
-CREATE TABLE run_request_fields (
-    request BLOB NOT NULL REFERENCES run_requests(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    name TEXT NOT NULL,
-    title TEXT NOT NULL,
-    description TEXT,
-    required INTEGER NOT NULL CHECK (required IN (0, 1)),
-    kind TEXT NOT NULL
-        CHECK (kind IN ('text', 'integer', 'number', 'boolean', 'choices', 'unsupported')),
-    PRIMARY KEY (request, position),
-    UNIQUE (request, name)
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE run_request_field_options (
-    request BLOB NOT NULL,
-    field_position INTEGER NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    value TEXT NOT NULL,
-    label TEXT NOT NULL,
-    description TEXT,
-    PRIMARY KEY (request, field_position, position),
-    FOREIGN KEY (request, field_position)
-        REFERENCES run_request_fields(request, position) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- An accepted answer's value for each field it fills. A number keeps its
--- decimal literal, so an integer stays an integer.
-CREATE TABLE run_request_answers (
-    request BLOB NOT NULL REFERENCES run_requests(id) ON DELETE CASCADE,
-    field TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('boolean', 'number', 'text', 'choices')),
-    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
-    value_number TEXT,
-    value_text TEXT,
-    CHECK ((value_boolean IS NOT NULL) = (kind = 'boolean')),
-    CHECK ((value_number IS NOT NULL) = (kind = 'number')),
-    CHECK ((value_text IS NOT NULL) = (kind = 'text')),
-    PRIMARY KEY (request, field)
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE run_request_answer_choices (
-    request BLOB NOT NULL,
-    field TEXT NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    value TEXT NOT NULL,
-    PRIMARY KEY (request, field, position),
-    FOREIGN KEY (request, field)
-        REFERENCES run_request_answers(request, field) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
 
 CREATE TABLE entries (
     seq INTEGER PRIMARY KEY,
@@ -903,43 +865,18 @@ END;
 
 CREATE TABLE drafts (
     id BLOB NOT NULL UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
-    prompt_text TEXT NOT NULL,
+    -- The draft's prompt, serialized as JSON (`viz_protocol::Prompt`). Its
+    -- attachment references are `blob_refs`.
+    prompt_json TEXT NOT NULL CHECK (
+        json_valid(prompt_json)
+        AND json_type(prompt_json) IS 'object'
+        AND json_type(prompt_json, '$.text') IS 'text'
+        AND json_type(prompt_json, '$.refs') IS 'array'
+    ),
     updated_at INTEGER NOT NULL,
     -- Delete/recreate cannot reuse an acknowledged draft revision.
     revision INTEGER PRIMARY KEY AUTOINCREMENT
 ) STRICT;
-
--- A draft's prompt references, in `ref:N` order.
-CREATE TABLE draft_prompt_refs (
-    draft BLOB NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    kind TEXT NOT NULL
-        CHECK (kind IN ('file', 'attachment', 'link', 'thread', 'environment', 'model')),
-    path TEXT,
-    directory INTEGER CHECK (directory IN (0, 1)),
-    blob_id TEXT REFERENCES blobs(id),
-    name TEXT,
-    mime TEXT,
-    uri TEXT,
-    title TEXT,
-    thread BLOB CHECK (length(thread) = 16),
-    harness TEXT,
-    model TEXT,
-    thinking TEXT,
-    PRIMARY KEY (draft, position),
-    CHECK ((path IS NOT NULL) = (kind = 'file')),
-    CHECK ((directory IS NOT NULL) = (kind = 'file')),
-    CHECK ((blob_id IS NOT NULL) = (kind = 'attachment')),
-    CHECK ((mime IS NOT NULL) = (kind = 'attachment')),
-    CHECK ((name IS NOT NULL) = (kind IN ('attachment', 'link', 'environment'))),
-    CHECK ((uri IS NOT NULL) = (kind = 'link')),
-    CHECK (title IS NULL OR kind = 'link'),
-    CHECK ((thread IS NOT NULL) = (kind = 'thread')),
-    CHECK ((model IS NOT NULL) = (kind = 'model')),
-    CHECK ((harness IS NULL AND thinking IS NULL) OR kind = 'model')
-) STRICT;
-
-CREATE INDEX draft_prompt_refs_blob ON draft_prompt_refs(blob_id) WHERE blob_id IS NOT NULL;
 
 CREATE TABLE blobs (
     id TEXT PRIMARY KEY,
@@ -1019,37 +956,83 @@ CREATE TABLE delegated_runs (
     status TEXT NOT NULL
         CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
     stop INTEGER NOT NULL DEFAULT 0 CHECK (stop IN (0, 1)),
-    result TEXT,
-    error TEXT,
-    dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
-    -- What the task asks of its child, kept while it is pending.
-    input_text TEXT,
-    -- How a new child is admitted (`Placement`): `existing` and `register`
-    -- name `input_project`, which `unattached` has none of. A retry after a
-    -- crash relaunches with exactly this, so its receipt digest matches.
-    input_placement TEXT CHECK (input_placement IN ('existing', 'register', 'unattached')),
-    input_project TEXT,
-    input_worktree TEXT CHECK (input_worktree IN ('local', 'new', 'existing')),
-    input_worktree_base TEXT,
-    input_worktree_branch TEXT,
-    input_worktree_path TEXT,
-    input_harness TEXT,
-    input_model TEXT,
-    input_thinking TEXT,
-    UNIQUE (parent, request_id),
-    CHECK ((status = 'pending') = (input_text IS NOT NULL)),
-    -- A placement only for a new child: a pending task whose child is
-    -- already started follows up on it.
-    CHECK ((input_placement IS NOT NULL) = (input_text IS NOT NULL AND started = 0)),
-    CHECK ((input_project IS NOT NULL)
-        = (input_placement IS 'existing' OR input_placement IS 'register')),
-    CHECK (input_placement IS NOT NULL OR (
-        input_worktree IS NULL AND input_harness IS NULL
-        AND input_model IS NULL AND input_thinking IS NULL
+    -- What the task asks of its child while it is pending: a spawn with the
+    -- new child's launch choices, or a follow-up with just its text. A retry
+    -- after a crash relaunches with exactly this, so its receipt digest
+    -- matches.
+    request_json TEXT CHECK (request_json IS NULL OR (
+        status = 'pending'
+        AND json_valid(request_json)
+        AND json_type(request_json) IS 'object'
+        AND json_type(request_json, '$.kind') IS 'text'
+        AND json_type(request_json, '$.text') IS 'text'
+        AND (
+            (started = 0
+             AND json_extract(request_json, '$.kind') = 'spawn'
+             AND json_type(request_json, '$.placement') IS 'text'
+             AND json_extract(request_json, '$.placement')
+                 IN ('existing', 'register', 'unattached')
+             AND (
+                 (json_extract(request_json, '$.placement')
+                      IN ('existing', 'register')
+                  AND json_type(request_json, '$.project') IS 'text')
+                 OR
+                 (json_extract(request_json, '$.placement') IS 'unattached'
+                  AND (json_type(request_json, '$.project') IS 'null'
+                       OR json_type(request_json, '$.project') IS NULL))
+             )
+             AND (json_type(request_json, '$.worktree') IS NULL
+                  OR json_type(request_json, '$.worktree') IS 'null'
+                  OR (json_type(request_json, '$.worktree') IS 'text'
+                      AND json_extract(request_json, '$.worktree') IS 'local')
+                  OR (json_type(request_json, '$.worktree') IS 'object'
+                      AND (
+                          (json_type(request_json, '$.worktree.new') IS 'object'
+                           AND (json_type(request_json, '$.worktree.new.base') IS 'text'
+                                OR json_type(request_json, '$.worktree.new.base') IS 'null')
+                           AND (json_type(request_json, '$.worktree.new.branch') IS 'text'
+                                OR json_type(request_json, '$.worktree.new.branch') IS 'null')
+                           AND json_type(request_json, '$.worktree.existing') IS NULL
+                           AND json_type(request_json, '$.worktree.local') IS NULL)
+                          OR
+                          (json_type(request_json, '$.worktree.existing') IS 'object'
+                           AND json_type(request_json, '$.worktree.existing.path') IS 'text'
+                           AND json_type(request_json, '$.worktree.new') IS NULL
+                           AND json_type(request_json, '$.worktree.local') IS NULL)
+                      )))
+             AND (json_type(request_json, '$.harness') IS NULL
+                  OR json_type(request_json, '$.harness') IS 'null'
+                  OR json_type(request_json, '$.harness') IS 'text')
+             AND (json_type(request_json, '$.model') IS NULL
+                  OR json_type(request_json, '$.model') IS 'null'
+                  OR json_type(request_json, '$.model') IS 'text')
+             AND (json_type(request_json, '$.thinking') IS NULL
+                  OR json_type(request_json, '$.thinking') IS 'null'
+                  OR json_type(request_json, '$.thinking') IS 'text'))
+            OR
+            (started = 1
+             AND json_extract(request_json, '$.kind') = 'follow_up'
+             AND json_type(request_json, '$.placement') IS NULL
+             AND json_type(request_json, '$.project') IS NULL
+             AND json_type(request_json, '$.worktree') IS NULL
+             AND json_type(request_json, '$.harness') IS NULL
+             AND json_type(request_json, '$.model') IS NULL
+             AND json_type(request_json, '$.thinking') IS NULL)
+        )
     )),
-    CHECK ((input_worktree_base IS NULL AND input_worktree_branch IS NULL)
-        OR input_worktree IS 'new'),
-    CHECK ((input_worktree_path IS NOT NULL) = (input_worktree IS 'existing'))
+    dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
+    -- How the task ended, recorded once it leaves pending and running.
+    outcome_json TEXT CHECK (outcome_json IS NULL OR (
+        status IN ('completed', 'failed', 'cancelled', 'interrupted')
+        AND json_valid(outcome_json)
+        AND json_type(outcome_json) IS 'object'
+        AND json_extract(outcome_json, '$.status') IS status
+    )),
+    UNIQUE (parent, request_id),
+    CHECK (status <> 'running' OR started = 1),
+    CHECK ((status = 'pending') = (request_json IS NOT NULL)),
+    CHECK ((status IN ('completed', 'failed', 'cancelled', 'interrupted'))
+        = (outcome_json IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX delegated_runs_child ON delegated_runs(child, seq);

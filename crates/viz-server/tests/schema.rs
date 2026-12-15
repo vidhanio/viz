@@ -34,8 +34,14 @@ async fn queue(
     priority: i64,
     configuration: Option<&str>,
 ) -> bool {
+    let prompt_json = if configuration.is_some() || matches!(kind, "configure" | "switch" | "open")
+    {
+        r#"{"text":"","refs":[]}"#
+    } else {
+        r#"{"text":"hello","refs":[]}"#
+    };
     sqlx::query(
-        "INSERT INTO runs (id, thread, kind, status, priority, configuration, prompt_text)
+        "INSERT INTO runs (id, thread, kind, status, priority, configuration, prompt_json)
          VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
     )
     .bind([id; 16].as_slice())
@@ -43,11 +49,7 @@ async fn queue(
     .bind(kind)
     .bind(priority)
     .bind(configuration)
-    .bind(if configuration.is_some() || kind == "open" {
-        ""
-    } else {
-        "hello"
-    })
+    .bind(prompt_json)
     .execute(db)
     .await
     .is_ok()
@@ -158,7 +160,7 @@ async fn control_runs_never_run_a_turn() {
     assert!(
         !accepts(
             &mut db,
-            "UPDATE runs SET prompt_text = 'hello' WHERE kind = 'open'"
+            r#"UPDATE runs SET prompt_json = '{"text":"hello","refs":[]}' WHERE kind = 'open'"#
         )
         .await
     );
@@ -225,59 +227,619 @@ async fn queue_order_is_fixed() {
     );
 }
 
-/// The child a pending delegated task goes to.
-#[derive(Clone, Copy)]
-enum Child {
-    /// One its launch creates, placed as the task says.
-    New,
-    /// One already started, which the task follows up on.
-    Started,
-}
-
-/// Inserts a pending delegated task for `child` placed so, returning whether
-/// the schema accepted it.
+/// Inserts a delegated task with `status`, `started`, `request_json`, and
+/// `outcome_json`, returning whether the schema accepted it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a delegated row's status, started flag, request and outcome are independent fields"
+)]
 async fn delegate(
     db: &mut SqliteConnection,
     id: u8,
-    child: Child,
-    placement: Option<&str>,
-    project: Option<&str>,
+    status: &str,
+    started: bool,
+    request_json: Option<&str>,
+    outcome_json: Option<&str>,
 ) -> bool {
     sqlx::query(
         "INSERT INTO delegated_runs
-         (id, parent, environment, title, child, status, started, input_text,
-          input_placement, input_project)
-         VALUES (?1, ?2, 'peer', 'task', ?3, 'pending', ?4, 'do it', ?5, ?6)",
+         (id, parent, environment, title, child, status, started, request_json, outcome_json)
+         VALUES (?1, ?2, 'peer', 'task', ?3, ?4, ?5, ?6, ?7)",
     )
     .bind([id; 16].as_slice())
     .bind(THREAD.as_slice())
     .bind([id.wrapping_add(100); 16].as_slice())
-    .bind(matches!(child, Child::Started))
-    .bind(placement)
-    .bind(project)
+    .bind(status)
+    .bind(started)
+    .bind(request_json)
+    .bind(outcome_json)
     .execute(db)
     .await
     .is_ok()
 }
 
-/// A pending spawn keeps how its child is admitted: `existing` and
-/// `register` name a project, `unattached` names none, and a follow-up on a
-/// started child keeps no placement at all.
+/// A pending task keeps its request and no outcome; a running task keeps
+/// neither; a terminal task keeps its outcome and no request.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers every delegated status, request/outcome presence, and terminal flags"
+)]
 #[tokio::test]
-async fn a_pending_spawn_keeps_its_placement_kind() {
+async fn a_delegated_task_keeps_its_request_and_outcome_by_status() {
     let mut db = database().await;
-    assert!(delegate(&mut db, 2, Child::New, Some("existing"), Some("/p")).await);
-    assert!(delegate(&mut db, 3, Child::New, Some("register"), Some("/p")).await);
-    assert!(delegate(&mut db, 4, Child::New, Some("unattached"), None).await);
-    assert!(delegate(&mut db, 5, Child::Started, None, None).await);
+    let spawn = r#"{"kind":"spawn","text":"do it","placement":"unattached","project":null}"#;
+    let follow_up = r#"{"kind":"follow_up","text":"do it"}"#;
+    let outcome = r#"{"status":"completed","result":"done"}"#;
 
-    assert!(!delegate(&mut db, 10, Child::New, None, Some("/p")).await);
-    assert!(!delegate(&mut db, 11, Child::New, None, None).await);
-    assert!(!delegate(&mut db, 12, Child::New, Some("existing"), None).await);
-    assert!(!delegate(&mut db, 13, Child::New, Some("register"), None).await);
-    assert!(!delegate(&mut db, 14, Child::New, Some("unattached"), Some("/p")).await);
-    assert!(!delegate(&mut db, 15, Child::New, Some("elsewhere"), Some("/p")).await);
-    assert!(!delegate(&mut db, 16, Child::Started, Some("existing"), Some("/p")).await);
+    assert!(delegate(&mut db, 2, "pending", false, Some(spawn), None).await);
+    assert!(delegate(&mut db, 3, "pending", true, Some(follow_up), None).await);
+    assert!(!delegate(&mut db, 4, "pending", false, None, None).await);
+    assert!(!delegate(&mut db, 5, "pending", false, Some(spawn), Some(outcome)).await);
+    assert!(!delegate(&mut db, 6, "pending", true, Some(spawn), None).await);
+    assert!(!delegate(&mut db, 7, "pending", false, Some(follow_up), None).await);
+
+    assert!(delegate(&mut db, 8, "running", true, None, None).await);
+    assert!(!delegate(&mut db, 9, "running", false, None, None).await);
+    assert!(!delegate(&mut db, 10, "running", true, Some(follow_up), None).await);
+    assert!(!delegate(&mut db, 11, "running", true, None, Some(outcome)).await);
+
+    for (id, status, started, outcome) in [
+        (
+            12,
+            "completed",
+            true,
+            r#"{"status":"completed","result":"done"}"#,
+        ),
+        (13, "failed", true, r#"{"status":"failed","error":"no"}"#),
+        (14, "cancelled", true, r#"{"status":"cancelled"}"#),
+        (
+            15,
+            "interrupted",
+            true,
+            r#"{"status":"interrupted","error":"restarted"}"#,
+        ),
+    ] {
+        assert!(
+            delegate(&mut db, id, status, started, None, Some(outcome)).await,
+            "{status} keeps its outcome"
+        );
+        assert!(
+            !delegate(&mut db, id + 20, status, started, None, None).await,
+            "{status} without an outcome"
+        );
+        assert!(
+            !delegate(
+                &mut db,
+                id + 40,
+                status,
+                started,
+                Some(follow_up),
+                Some(outcome)
+            )
+            .await,
+            "{status} with a request"
+        );
+    }
+
+    // A task that never started still settles as failed or cancelled.
+    assert!(
+        delegate(
+            &mut db,
+            16,
+            "failed",
+            false,
+            None,
+            Some(r#"{"status":"failed","error":"no"}"#)
+        )
+        .await
+    );
+    assert!(
+        delegate(
+            &mut db,
+            17,
+            "cancelled",
+            false,
+            None,
+            Some(r#"{"status":"cancelled"}"#)
+        )
+        .await
+    );
+}
+
+/// A pending request names its variant, and the variant matches `started`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the spawn and follow-up shapes and their started pairing"
+)]
+#[tokio::test]
+async fn a_pending_delegation_request_matches_started() {
+    let mut db = database().await;
+    let spawn = r#"{"kind":"spawn","text":"do it","placement":"existing","project":"/p"}"#;
+    let follow_up = r#"{"kind":"follow_up","text":"do it"}"#;
+
+    assert!(delegate(&mut db, 2, "pending", false, Some(spawn), None).await);
+    assert!(
+        delegate(
+            &mut db,
+            3,
+            "pending",
+            false,
+            Some(r#"{"kind":"spawn","text":"do it","placement":"unattached","project":null}"#),
+            None
+        )
+        .await
+    );
+    assert!(
+        !delegate(
+            &mut db,
+            4,
+            "pending",
+            false,
+            Some(r#"{"kind":"spawn","text":"do it"}"#),
+            None
+        )
+        .await,
+        "a spawn without a placement was accepted"
+    );
+    assert!(
+        !delegate(
+            &mut db,
+            5,
+            "pending",
+            false,
+            Some(r#"{"kind":"spawn","text":"do it","placement":"existing"}"#),
+            None
+        )
+        .await,
+        "a spawn without its project was accepted"
+    );
+    assert!(
+        !delegate(
+            &mut db,
+            6,
+            "pending",
+            true,
+            Some(r#"{"kind":"follow_up","text":"do it","placement":"unattached"}"#),
+            None
+        )
+        .await,
+        "a follow-up with a placement was accepted"
+    );
+    assert!(
+        !delegate(
+            &mut db,
+            7,
+            "pending",
+            false,
+            Some(r#"{"kind":"follow_up","text":"do it"}"#),
+            None
+        )
+        .await,
+        "a follow-up variant was accepted with started = 0"
+    );
+    assert!(
+        !delegate(
+            &mut db,
+            8,
+            "pending",
+            false,
+            Some(r#"{"kind":"other","text":"do it"}"#),
+            None
+        )
+        .await
+    );
+    assert!(!delegate(&mut db, 9, "pending", false, Some("not json"), None).await);
+    assert!(delegate(&mut db, 10, "pending", true, Some(follow_up), None).await);
+
+    for (id, request) in [
+        (
+            11,
+            r#"{"kind":"spawn","text":"do it","placement":"existing","project":"/p","worktree":"local"}"#,
+        ),
+        (
+            12,
+            r#"{"kind":"spawn","text":"do it","placement":"existing","project":"/p","worktree":{"new":{"base":null,"branch":null}}}"#,
+        ),
+        (
+            13,
+            r#"{"kind":"spawn","text":"do it","placement":"existing","project":"/p","worktree":{"existing":{"path":"/w"}}}"#,
+        ),
+    ] {
+        assert!(
+            delegate(&mut db, id, "pending", false, Some(request), None).await,
+            "a valid spawn request was rejected: {request}"
+        );
+    }
+
+    for (id, request) in [
+        (
+            20,
+            r#"{"kind":"spawn","text":"do it","placement":"unattached","project":42}"#,
+        ),
+        (
+            21,
+            r#"{"kind":"spawn","text":"do it","placement":"existing","project":42}"#,
+        ),
+        (
+            22,
+            r#"{"kind":"spawn","text":"do it","placement":"existing","project":"/p","worktree":{"existing":{}}}"#,
+        ),
+        (
+            23,
+            r#"{"kind":"spawn","text":"do it","placement":"existing","project":"/p","worktree":"elsewhere"}"#,
+        ),
+        (
+            24,
+            r#"{"kind":"spawn","text":"do it","placement":"existing","project":"/p","worktree":{"new":{"base":42,"branch":null}}}"#,
+        ),
+        (
+            25,
+            r#"{"kind":"spawn","text":"do it","placement":"unattached","project":null,"harness":42}"#,
+        ),
+    ] {
+        assert!(
+            !delegate(&mut db, id, "pending", false, Some(request), None).await,
+            "an invalid spawn request was accepted: {request}"
+        );
+    }
+}
+
+/// A terminal delegated outcome must be a status-tagged JSON object.
+#[tokio::test]
+async fn a_terminal_delegation_outcome_matches_its_status() {
+    let mut db = database().await;
+    assert!(
+        delegate(
+            &mut db,
+            2,
+            "completed",
+            true,
+            None,
+            Some(r#"{"status":"completed","result":"done"}"#)
+        )
+        .await
+    );
+    assert!(
+        delegate(
+            &mut db,
+            3,
+            "failed",
+            false,
+            None,
+            Some(r#"{"status":"failed","error":"no"}"#)
+        )
+        .await
+    );
+    assert!(
+        delegate(
+            &mut db,
+            4,
+            "cancelled",
+            false,
+            None,
+            Some(r#"{"status":"cancelled"}"#)
+        )
+        .await
+    );
+
+    for (id, outcome) in [
+        (10, "null"),
+        (11, "[]"),
+        (12, "1"),
+        (13, "\"x\""),
+        (14, "not json"),
+        (15, "{}"),
+        (16, r#"{"status":"failed","error":"no"}"#),
+        (17, r#"{"result":"done","error":null}"#),
+    ] {
+        assert!(
+            !delegate(&mut db, id, "completed", true, None, Some(outcome)).await,
+            "a terminal outcome {outcome} was accepted"
+        );
+    }
+}
+
+/// Every prompt column holds valid JSON of the prompt's shape.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers run and draft prompt columns with invalid JSON and invalid shape"
+)]
+#[tokio::test]
+async fn prompt_columns_hold_valid_json() {
+    let mut db = database().await;
+    assert!(queue(&mut db, 2, "prompt", 0, None).await);
+    assert!(
+        !accepts(
+            &mut db,
+            "UPDATE runs SET prompt_json = 'not json' WHERE kind = 'prompt'"
+        )
+        .await
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            r"UPDATE runs SET prompt_json = '[]' WHERE kind = 'prompt'"
+        )
+        .await
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            r#"UPDATE runs SET prompt_json = '{"text":"hello"}' WHERE kind = 'prompt'"#
+        )
+        .await,
+        "a run prompt without refs was accepted"
+    );
+    let invalid_run = sqlx::query(
+        "INSERT INTO runs (id, thread, kind, status, prompt_json)
+         VALUES (?1, ?2, 'prompt', 'queued', 'not json')",
+    )
+    .bind([30_u8; 16].as_slice())
+    .bind(THREAD.as_slice())
+    .execute(&mut db)
+    .await;
+    assert!(invalid_run.is_err(), "an invalid run prompt was accepted");
+
+    sqlx::query(
+        "INSERT INTO drafts (id, prompt_json, updated_at)
+         VALUES (?1, ?2, 0)",
+    )
+    .bind(THREAD.as_slice())
+    .bind(r#"{"text":"draft","refs":[]}"#)
+    .execute(&mut db)
+    .await
+    .expect("insert a draft");
+    assert!(!accepts(&mut db, "UPDATE drafts SET prompt_json = 'not json'").await);
+    assert!(
+        !accepts(
+            &mut db,
+            r#"UPDATE drafts SET prompt_json = '{"text":"draft"}'"#
+        )
+        .await,
+        "a draft prompt without refs was accepted"
+    );
+    sqlx::query("DELETE FROM drafts")
+        .execute(&mut db)
+        .await
+        .expect("delete the draft");
+    let invalid_draft = sqlx::query(
+        "INSERT INTO drafts (id, prompt_json, updated_at)
+         VALUES (?1, 'not json', 0)",
+    )
+    .bind(THREAD.as_slice())
+    .execute(&mut db)
+    .await;
+    assert!(
+        invalid_draft.is_err(),
+        "an invalid draft prompt was accepted"
+    );
+}
+
+/// Inserts a pending request on the first run of `thread` with `body_json`,
+/// returning whether the schema accepted it.
+async fn queue_request(db: &mut SqliteConnection, id: u8, body_json: &str) -> bool {
+    sqlx::query(
+        "INSERT INTO run_requests (id, thread, run, created_at, body_json, state_kind)
+         VALUES (?1, ?2, ?3, 0, ?4, 'pending')",
+    )
+    .bind([id; 16].as_slice())
+    .bind(THREAD.as_slice())
+    .bind([2_u8; 16].as_slice())
+    .bind(body_json)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// Sets request `id`'s settled state columns, returning whether the schema
+/// accepted it.
+async fn set_request_state(
+    db: &mut SqliteConnection,
+    id: u8,
+    state_kind: &str,
+    settled_at: Option<i64>,
+    outcome_json: Option<&str>,
+) -> bool {
+    sqlx::query(
+        "UPDATE run_requests
+            SET state_kind = ?2, settled_at = ?3, outcome_json = ?4
+          WHERE id = ?1",
+    )
+    .bind([id; 16].as_slice())
+    .bind(state_kind)
+    .bind(settled_at)
+    .bind(outcome_json)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// A request body names one well-formed question or url variant.
+#[tokio::test]
+async fn request_body_json_matches_its_variant() {
+    let mut db = database().await;
+    assert!(queue(&mut db, 2, "prompt", 0, None).await);
+    assert!(
+        queue_request(
+            &mut db,
+            20,
+            r#"{"question":{"message":"hello","fields":[]}}"#
+        )
+        .await
+    );
+    assert!(
+        queue_request(
+            &mut db,
+            21,
+            r#"{"url":{"message":"hello","url":"https://example.com","elicitation_id":"e"}}"#
+        )
+        .await
+    );
+
+    for (id, body) in [
+        (30, "not json"),
+        (31, "{}"),
+        (32, r#"{"question":{"message":"hello"}}"#),
+        (33, r#"{"question":{"message":7,"fields":[]}}"#),
+        (
+            34,
+            r#"{"url":{"message":"hello","url":"https://example.com"}}"#,
+        ),
+        (
+            35,
+            r#"{"url":{"message":"hello","url":7,"elicitation_id":"e"}}"#,
+        ),
+        (
+            36,
+            r#"{"question":{"message":"hello","fields":[]},"url":{"message":"hello","url":"https://example.com","elicitation_id":"e"}}"#,
+        ),
+        (37, "[]"),
+    ] {
+        assert!(
+            !queue_request(&mut db, id, body).await,
+            "a malformed request body was accepted: {body}"
+        );
+    }
+}
+
+/// A settled request's outcome matches its state, and a pending request has
+/// no outcome.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers answered/withdrawn outcome shapes and state-kind mismatches"
+)]
+#[tokio::test]
+async fn request_outcome_json_matches_state_kind() {
+    let mut db = database().await;
+    assert!(queue(&mut db, 2, "prompt", 0, None).await);
+    assert!(
+        queue_request(
+            &mut db,
+            20,
+            r#"{"question":{"message":"hello","fields":[]}}"#
+        )
+        .await
+    );
+    assert!(
+        queue_request(
+            &mut db,
+            21,
+            r#"{"question":{"message":"hello","fields":[]}}"#
+        )
+        .await
+    );
+    let answered = r#"{"answered":{"by":"user","answer":"decline"}}"#;
+    let withdrawn = r#"{"withdrawn":{"reason":"harness"}}"#;
+
+    assert!(!set_request_state(&mut db, 20, "pending", None, Some(answered)).await);
+    assert!(!set_request_state(&mut db, 20, "answered", Some(1), None).await);
+    assert!(!set_request_state(&mut db, 20, "answered", Some(1), Some("null")).await);
+    assert!(!set_request_state(&mut db, 20, "answered", Some(1), Some("{}")).await);
+    assert!(!set_request_state(&mut db, 20, "answered", Some(1), Some(withdrawn)).await);
+    assert!(!set_request_state(&mut db, 20, "withdrawn", Some(1), Some(answered)).await);
+    assert!(!set_request_state(&mut db, 20, "answered", Some(1), Some("not json")).await);
+
+    for invalid in [
+        r#"{"answered":{}}"#,
+        r#"{"answered":{"by":"agent","answer":"decline"}}"#,
+        r#"{"answered":{"by":"user","answer":{}}}"#,
+        r#"{"answered":{"by":"user","answer":{"accept":{}}}}"#,
+    ] {
+        assert!(
+            !set_request_state(&mut db, 20, "answered", Some(1), Some(invalid)).await,
+            "an invalid answered outcome was accepted: {invalid}"
+        );
+    }
+    for invalid in [
+        r#"{"withdrawn":{}}"#,
+        r#"{"withdrawn":{"reason":"oops"}}"#,
+        r#"{"withdrawn":{"reason":42}}"#,
+        r#"{"withdrawn":"harness"}"#,
+    ] {
+        assert!(
+            !set_request_state(&mut db, 20, "withdrawn", Some(1), Some(invalid)).await,
+            "an invalid withdrawn outcome was accepted: {invalid}"
+        );
+    }
+
+    assert!(set_request_state(&mut db, 20, "answered", Some(1), Some(answered)).await);
+    assert!(set_request_state(&mut db, 21, "withdrawn", Some(1), Some(withdrawn)).await);
+    assert!(
+        queue_request(
+            &mut db,
+            22,
+            r#"{"question":{"message":"hello","fields":[]}}"#
+        )
+        .await
+    );
+    assert!(
+        set_request_state(
+            &mut db,
+            22,
+            "answered",
+            Some(1),
+            Some(
+                r#"{"answered":{"by":{"agent":"thr_00000000-0000-0000-0000-000000000001"},"answer":{"accept":{"fields":{}}}}}"#
+            )
+        )
+        .await
+    );
+}
+
+/// A settled request keeps its outcome: an answered request only moves to
+/// withdrawn, and a withdrawn request is final.
+#[tokio::test]
+async fn a_settled_request_keeps_its_outcome() {
+    let mut db = database().await;
+    assert!(queue(&mut db, 2, "prompt", 0, None).await);
+    assert!(
+        queue_request(
+            &mut db,
+            20,
+            r#"{"question":{"message":"hello","fields":[]}}"#
+        )
+        .await
+    );
+    let answered = r#"{"answered":{"by":"user","answer":"decline"}}"#;
+    let withdrawn = r#"{"withdrawn":{"reason":"harness"}}"#;
+    assert!(set_request_state(&mut db, 20, "answered", Some(1), Some(answered)).await);
+
+    assert!(
+        !set_request_state(&mut db, 20, "answered", Some(2), Some(answered)).await,
+        "an answered request changed its settled_at"
+    );
+    assert!(
+        !set_request_state(&mut db, 20, "answered", Some(1), Some(answered)).await,
+        "an answered request rewrote its outcome_json"
+    );
+    assert!(
+        !set_request_state(&mut db, 20, "pending", None, None).await,
+        "an answered request returned to pending"
+    );
+
+    assert!(
+        set_request_state(&mut db, 20, "withdrawn", Some(2), Some(withdrawn)).await,
+        "an answered request could not be withdrawn"
+    );
+    assert!(
+        !set_request_state(&mut db, 20, "withdrawn", Some(3), Some(withdrawn)).await,
+        "a withdrawn request changed its settled_at"
+    );
+    assert!(
+        !set_request_state(
+            &mut db,
+            20,
+            "withdrawn",
+            Some(2),
+            Some(r#"{"withdrawn":{"reason":"cancelled"}}"#)
+        )
+        .await,
+        "a withdrawn request rewrote its outcome_json"
+    );
+    assert!(
+        !set_request_state(&mut db, 20, "pending", None, None).await,
+        "a withdrawn request returned to pending"
+    );
 }
 
 const OTHER_THREAD: [u8; 16] = [9; 16];

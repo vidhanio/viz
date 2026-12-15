@@ -38,7 +38,7 @@ use super::{RUN_TIMEOUT, Sim};
 use crate::{
     error::Error,
     rpc::{CallCtx, Principal},
-    workspace::{StoredId as _, threads},
+    workspace::{StoredId as _, columns::StoredPrompt, threads},
 };
 
 #[derive(Debug, Clone)]
@@ -153,11 +153,13 @@ async fn release(sim: &Sim, thread: ThreadId) {
         .db
         .read(async move |db| {
             let thread_key = thread.stored();
-            Ok(
-                sqlx::query_scalar!("SELECT prompt_text FROM runs WHERE thread = ?1", thread_key)
+            let rows =
+                sqlx::query_scalar!("SELECT prompt_json FROM runs WHERE thread = ?1", thread_key)
                     .fetch_all(&mut *db)
-                    .await?,
-            )
+                    .await?;
+            rows.into_iter()
+                .map(|json| StoredPrompt::decode(&json).map(|prompt| prompt.text))
+                .collect::<Result<Vec<_>, Error>>()
         })
         .await
         .expect("read the prompts");
@@ -402,7 +404,7 @@ async fn outcome(sim: &Sim, thread: ThreadId) -> Outcome {
         .read(async move |db| {
             let thread_key = thread.stored();
             let rows = sqlx::query!(
-                "SELECT id, status, model, prompt_text,
+                "SELECT id, status, model, prompt_json,
                     prompt_entry IS NOT NULL AS \"recorded!: bool\"
                  FROM runs WHERE thread = ?1",
                 thread_key
@@ -424,7 +426,8 @@ async fn outcome(sim: &Sim, thread: ThreadId) -> Outcome {
                     model: row.model,
                 });
                 if row.recorded {
-                    transcript.push_str(&row.prompt_text);
+                    let prompt = StoredPrompt::decode(&row.prompt_json)?;
+                    transcript.push_str(&prompt.text);
                     transcript.push('\n');
                 }
             }

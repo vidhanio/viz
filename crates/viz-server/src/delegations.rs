@@ -23,9 +23,9 @@ use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
     ChildWaited, DeliveryCancelled, IdempotencyKey, LaunchIdentity, LaunchThread, Launched,
     ListRequests, Prompt, ReadRequestBody, RequestBody, RequestBodyView, RequestState, RunId,
-    RunRequest, RunState, RunStatus, SendChild, SendInput, SpawnChild, StopScope, StopThread,
-    ThreadId, ThreadWait, ThreadWaitEnd, ThreadWaited, ThreadsWaited, WaitEnd, WaitResult,
-    WaitThread, WaitThreads, WaitUntil, limits,
+    RunRequest, RunState, SendChild, SendInput, SpawnChild, StopScope, StopThread, ThreadId,
+    ThreadWait, ThreadWaitEnd, ThreadWaited, ThreadsWaited, WaitEnd, WaitResult, WaitThread,
+    WaitThreads, WaitUntil, limits,
 };
 
 use crate::{
@@ -560,7 +560,7 @@ impl Delegations {
             )));
         }
         let outcome = if task.stop {
-            Outcome::of(RunStatus::Cancelled)
+            Outcome::Cancelled
         } else {
             Outcome::failed(format!(
                 "environment {} is no longer configured",
@@ -582,15 +582,9 @@ impl Delegations {
     ) -> Result<(), Error> {
         if task.stop {
             return match dispatch {
-                Dispatch::Unsent => {
-                    self.settle(task.id, Outcome::of(RunStatus::Cancelled))
-                        .await
-                }
+                Dispatch::Unsent => self.settle(task.id, Outcome::Cancelled).await,
                 Dispatch::PossiblyReceived => match self.cancel_delivery(task).await? {
-                    DeliveryCancelled::Fenced => {
-                        self.settle(task.id, Outcome::of(RunStatus::Cancelled))
-                            .await
-                    }
+                    DeliveryCancelled::Fenced => self.settle(task.id, Outcome::Cancelled).await,
                     DeliveryCancelled::Accepted { launched } => {
                         self.workspace.delegation_started(task.id, launched).await
                     }
@@ -1092,43 +1086,21 @@ impl Registration {
 }
 
 impl Outcome {
-    const fn of(status: RunStatus) -> Self {
-        Self {
-            status,
-            result: None,
-            error: None,
-        }
-    }
-
     const fn failed(error: String) -> Self {
-        Self {
-            status: RunStatus::Failed,
-            result: None,
-            error: Some(error),
-        }
+        Self::Failed { error: Some(error) }
     }
 
     /// A task's outcome from its idle child's latest run. A run a stop ended
     /// counts as cancelled; one that finished first keeps its answer.
     fn from_run(stopped: bool, last: Option<RunState>) -> Self {
         match last {
-            Some(RunState::Completed { answer }) => Self {
-                status: RunStatus::Completed,
-                result: answer,
-                error: None,
-            },
-            Some(RunState::Cancelled | RunState::Interrupted { .. }) if stopped => {
-                Self::of(RunStatus::Cancelled)
-            }
-            Some(RunState::Cancelled) => Self::of(RunStatus::Cancelled),
+            Some(RunState::Completed { answer }) => Self::Completed { result: answer },
+            Some(RunState::Cancelled | RunState::Interrupted { .. }) if stopped => Self::Cancelled,
+            Some(RunState::Cancelled) => Self::Cancelled,
             Some(RunState::Failed { error }) => {
                 Self::failed(error.unwrap_or_else(|| "its child's run failed".to_owned()))
             }
-            Some(RunState::Interrupted { error }) => Self {
-                status: RunStatus::Interrupted,
-                result: None,
-                error,
-            },
+            Some(RunState::Interrupted { error }) => Self::Interrupted { error },
             Some(RunState::Queued | RunState::Running) | None => {
                 Self::failed("its child ran nothing".to_owned())
             }

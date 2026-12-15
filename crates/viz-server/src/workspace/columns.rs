@@ -1,10 +1,14 @@
 //! Typed encodings of protocol values into flat SQLite columns, shared by the
 //! tables that store them.
 
+use std::collections::BTreeSet;
+
+use sqlx::SqliteConnection;
 use viz_protocol::{
-    ContextUsage, OptionValue, Placement, TurnTokens, TurnUsage, UsageCost, WorktreeTarget,
+    ContextUsage, DraftId, OptionValue, Prompt, RunId, TurnTokens, TurnUsage, UsageCost,
 };
 
+use super::StoredId;
 use crate::error::Error;
 
 /// An option value as two columns: a choice or a boolean, never both.
@@ -42,92 +46,86 @@ impl OptionValueColumns {
     }
 }
 
-/// A launch placement as columns: `placement` names how the child is
-/// admitted and whether `project` applies, and the worktree target's mode
-/// names which of its fields apply.
-#[derive(Default)]
-pub(super) struct PlacementColumns {
-    pub(super) placement: Option<String>,
-    pub(super) project: Option<String>,
-    pub(super) worktree: Option<String>,
-    pub(super) worktree_base: Option<String>,
-    pub(super) worktree_branch: Option<String>,
-    pub(super) worktree_path: Option<String>,
-    pub(super) harness: Option<String>,
-    pub(super) model: Option<String>,
-    pub(super) thinking: Option<String>,
+/// A prompt prepared for its row's `prompt_json` column, owning the
+/// validated encoding and the attachment digests its owner pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoredPrompt {
+    json: String,
+    attachments: BTreeSet<String>,
 }
 
-/// The launch choices a `delegated_runs` row kept while pending.
-pub(super) struct PlacementFields {
-    pub(super) placement: Placement,
-    pub(super) worktree: Option<WorktreeTarget>,
-    pub(super) harness: Option<String>,
-    pub(super) model: Option<String>,
-    pub(super) thinking: Option<String>,
-}
-
-impl PlacementColumns {
-    pub(super) fn of(
-        placement: &Placement,
-        worktree: Option<&WorktreeTarget>,
-        harness: Option<&str>,
-        model: Option<&str>,
-        thinking: Option<&str>,
-    ) -> Self {
-        let (kind, project) = match placement {
-            Placement::Existing(project) => ("existing", Some(project.clone())),
-            Placement::Register(project) => ("register", Some(project.clone())),
-            Placement::Unattached => ("unattached", None),
-        };
-        let mut columns = Self {
-            placement: Some(kind.to_owned()),
-            project,
-            harness: harness.map(str::to_owned),
-            model: model.map(str::to_owned),
-            thinking: thinking.map(str::to_owned),
-            ..Self::default()
-        };
-        match worktree {
-            None => {}
-            Some(WorktreeTarget::Local) => columns.worktree = Some("local".to_owned()),
-            Some(WorktreeTarget::New { base, branch }) => {
-                columns.worktree = Some("new".to_owned());
-                columns.worktree_base.clone_from(base);
-                columns.worktree_branch.clone_from(branch);
-            }
-            Some(WorktreeTarget::Existing { path }) => {
-                columns.worktree = Some("existing".to_owned());
-                columns.worktree_path = Some(path.clone());
-            }
-        }
-        columns
+impl StoredPrompt {
+    /// Encodes `prompt` and records the attachments it references.
+    pub(super) fn of(prompt: &Prompt) -> Result<Self, Error> {
+        let json = serde_json::to_string(prompt).map_err(Error::from)?;
+        let attachments = prompt
+            .attachments()
+            .map(|attachment| attachment.id.as_str().to_owned())
+            .collect();
+        Ok(Self { json, attachments })
     }
 
-    pub(super) fn into_placement(self) -> Result<PlacementFields, Error> {
-        let worktree = match (self.worktree.as_deref(), self.worktree_path) {
-            (None, None) => None,
-            (Some("local"), None) => Some(WorktreeTarget::Local),
-            (Some("new"), None) => Some(WorktreeTarget::New {
-                base: self.worktree_base,
-                branch: self.worktree_branch,
-            }),
-            (Some("existing"), Some(path)) => Some(WorktreeTarget::Existing { path }),
-            _ => return Err(Error::corrupt("a stored worktree target is malformed")),
-        };
-        let placement = match (self.placement.as_deref(), self.project) {
-            (Some("existing"), Some(project)) => Placement::Existing(project),
-            (Some("register"), Some(project)) => Placement::Register(project),
-            (Some("unattached"), None) => Placement::Unattached,
-            _ => return Err(Error::corrupt("a stored placement is malformed")),
-        };
-        Ok(PlacementFields {
-            placement,
-            worktree,
-            harness: self.harness,
-            model: self.model,
-            thinking: self.thinking,
-        })
+    /// Decodes a stored `prompt_json` column value.
+    pub(super) fn decode(json: &str) -> Result<Prompt, Error> {
+        serde_json::from_str(json)
+            .map_err(|error| Error::corrupt(format_args!("a stored prompt is malformed: {error}")))
+    }
+
+    /// The JSON column value.
+    pub(super) fn json(&self) -> &str {
+        &self.json
+    }
+
+    /// Replaces the blobs `owner` references with this prompt's attachments.
+    pub(super) async fn pin(
+        &self,
+        db: &mut SqliteConnection,
+        owner: PromptOwner,
+    ) -> Result<(), Error> {
+        let kind = owner.kind();
+        let id = owner.id();
+        sqlx::query!(
+            "DELETE FROM blob_refs WHERE owner_kind = ?1 AND owner_id = ?2",
+            kind,
+            id,
+        )
+        .execute(&mut *db)
+        .await?;
+        for digest in &self.attachments {
+            sqlx::query!(
+                "INSERT INTO blob_refs (owner_kind, owner_id, digest)
+                 VALUES (?1, ?2, ?3)",
+                kind,
+                id,
+                digest.as_str(),
+            )
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The row whose `blob_refs` hold a stored prompt's attachments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptOwner {
+    Run(RunId),
+    Draft(DraftId),
+}
+
+impl PromptOwner {
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Run(_) => "run_input",
+            Self::Draft(_) => "draft",
+        }
+    }
+
+    fn id(self) -> Vec<u8> {
+        match self {
+            Self::Run(run) => run.stored(),
+            Self::Draft(draft) => draft.stored(),
+        }
     }
 }
 
