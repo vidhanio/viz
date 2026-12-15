@@ -23,6 +23,16 @@ use crate::{
     },
 };
 
+/// Whether a restored native session still owes fallback system
+/// instructions its harness could not take as a system prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackInstructions {
+    /// No context-bearing delivery has reached the segment's session yet.
+    Owed,
+    /// A prior context-bearing delivery already carried them.
+    Delivered,
+}
+
 /// Inputs for opening a session on a freshly started harness.
 #[derive(Debug)]
 pub struct SessionLaunch<'a> {
@@ -30,6 +40,7 @@ pub struct SessionLaunch<'a> {
     pub config: &'a HarnessConfig,
     pub setup: SessionSetup,
     pub operation: OpenSession<'a>,
+    pub fallback_instructions: FallbackInstructions,
     pub events: ClientEvents,
 }
 
@@ -72,6 +83,7 @@ impl Session {
             config,
             mut setup,
             operation,
+            fallback_instructions,
             events,
         } = launch;
         let (changes, subscriptions) = watch::channel(());
@@ -108,8 +120,12 @@ impl Session {
             agent.close().await;
             return Err(error);
         }
-        // A restored session already saw them in its history.
-        let instructions = instructions.filter(|_| !matches!(origin, SessionOrigin::Restored));
+        // A restored session already saw them in its history unless the
+        // segment has had no context-bearing delivery yet.
+        let instructions = instructions.filter(|_| {
+            !matches!(origin, SessionOrigin::Restored)
+                || fallback_instructions == FallbackInstructions::Owed
+        });
         Ok(Self {
             agent,
             changes: subscriptions,
@@ -177,10 +193,13 @@ impl Session {
         matches!(self.origin, SessionOrigin::Restored)
     }
 
-    /// Marks the session broken for the turn about to run and consumes the
-    /// fallback instructions the turn's preamble carried.
-    pub(super) fn begin_turn(&mut self) {
+    /// Marks the session broken for the turn about to run.
+    pub(super) const fn begin_turn(&mut self) {
         self.broken = true;
+    }
+
+    /// Clears fallback instructions once a turn carrying them was taken.
+    pub(super) fn consume_instructions(&mut self) {
         self.instructions = None;
     }
 

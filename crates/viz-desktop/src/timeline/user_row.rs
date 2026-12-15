@@ -98,6 +98,7 @@ fn cause_header(user: &User, theme: &Theme) -> Option<El> {
         PromptCause::Reminder { .. } => ("reminder-header", &ui::TIMER),
         PromptCause::Schedule { .. } => ("schedule-header", &ui::TIMER),
         PromptCause::Discord { .. } => ("discord-header", &ui::DIRECT_MESSAGE),
+        PromptCause::Flush => ("flush-header", &ui::TIMER),
         PromptCause::User => ("steer-header", &ui::REDO2),
     };
     Some(header(key, icon, label, theme))

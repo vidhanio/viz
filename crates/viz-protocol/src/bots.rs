@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BotHandle, DreamId, ReminderId, RunId, ThreadId};
+use crate::{BotHandle, DreamId, EntryId, ReminderId, RunId, ThreadId};
 
 /// A bot, as its repository describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,14 +134,76 @@ pub enum DreamIdle {
     Invalid { error: String },
 }
 
-/// A prompt a bot's home gets on a schedule, from a `[[schedule]]` table of
-/// its declaration.
+/// A prompt a bot gets on a schedule, from a `[[schedule]]` table of its
+/// declaration or from `schedules.toml` in its repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotSchedule {
-    /// Unique within the bot; its firings are kept under it.
+    /// Unique within the bot and its source; its firings are kept under it.
     pub name: String,
     pub prompt: String,
     pub timing: ScheduleTiming,
+    /// Where the schedule is declared.
+    pub source: ScheduleSource,
+    /// Where its runs execute: the bot's home thread or an isolated thread.
+    pub target: ScheduleTarget,
+    /// A skill whose `skills/<name>/SKILL.md` is included in the prompt.
+    pub skill: Option<String>,
+}
+
+/// Where a bot's schedule is declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleSource {
+    /// A `[[bots.<handle>.schedule]]` table in `config.toml`.
+    Config,
+    /// A `[[schedule]]` table in the bot repository's `schedules.toml` at
+    /// `HEAD`.
+    Repo,
+}
+
+impl ScheduleSource {
+    /// Its stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Repo => "repo",
+        }
+    }
+
+    /// Parses its stored name.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "config" => Some(Self::Config),
+            "repo" => Some(Self::Repo),
+            _ => None,
+        }
+    }
+}
+
+/// Where a scheduled run executes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTarget {
+    /// The bot's home thread.
+    #[default]
+    Home,
+    /// An isolated thread parented to the bot's home, keeping scheduled
+    /// background work out of the home transcript.
+    Isolated,
+}
+
+impl ScheduleTarget {
+    /// Parses its configuration spelling.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "home" => Some(Self::Home),
+            "isolated" => Some(Self::Isolated),
+            _ => None,
+        }
+    }
 }
 
 /// When a schedule fires.
@@ -209,6 +271,35 @@ pub struct OpenBotHome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotHome {
     pub thread: ThreadId,
+}
+
+/// Search your home transcript for earlier messages and entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SearchHistory {
+    /// Full-text query over the bot's home transcript.
+    pub query: String,
+    /// At most this many hits, 1 to 50 (10 when omitted).
+    #[serde(default)]
+    pub limit: Option<u16>,
+}
+
+/// One matching entry from a bot's home transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryHit {
+    /// The entry's message reference in the bot's home, such as `[m42]`.
+    pub message: MessageRef,
+    /// The entry's id.
+    pub entry: EntryId,
+    /// When the entry was recorded.
+    pub created_at: jiff::Timestamp,
+    /// Matching text with control characters replaced by spaces.
+    pub snippet: String,
+}
+
+/// Matches from a bot's home transcript search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryHits {
+    pub hits: Vec<HistoryHit>,
 }
 
 /// Remind yourself of something later. When it is due, your home thread

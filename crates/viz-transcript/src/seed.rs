@@ -185,6 +185,7 @@ fn item_body(data: &EntryData) -> Option<(&'static str, Cow<'_, str>)> {
                 PromptCause::Reminder { .. } => "reminder",
                 PromptCause::Schedule { .. } => "schedule",
                 PromptCause::Discord { .. } => "discord",
+                PromptCause::Flush => "flush",
             },
             Cow::Borrowed(prompt.text.as_str()),
         ),

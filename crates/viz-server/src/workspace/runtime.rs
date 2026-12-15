@@ -14,7 +14,7 @@ use super::{
     Workspace,
     bots::BotHooks,
     db::Tx,
-    delivery::{ClaimInput, Delivery, Draft, Message},
+    delivery::{ClaimInput, Delivery, Draft, Message, Preamble},
     harnesses::Catalogs,
     runs::{
         self, BoundAttempt, PublishResult, RunError, Settlement, Signals, Started, Stop, TurnEnd,
@@ -28,8 +28,8 @@ use super::{
 };
 use crate::{
     acp::{
-        DeliveredPrompt, Finished, Follow, Outcome, Output, OutputBatch, Prompt, Retry, Session,
-        SessionSnapshot,
+        DeliveredPrompt, Finished, Follow, InstructionsDelivery, Outcome, Output, OutputBatch,
+        Prompt, Retry, Session, SessionSnapshot,
     },
     error::Error,
     wire::{NewEntry, RunStatus},
@@ -312,13 +312,28 @@ impl Workspace {
             .session
             .render_prompt(head.prompt(), cwd, &files)
             .await?;
-        let instructions = bound.session.pending_instructions().map(str::to_owned);
-        let briefing = self.prepare_context(thread, bound.segment).await?;
+        let compact = head.origin() == runs::Origin::Compact;
+        let instructions = if compact {
+            None
+        } else {
+            bound.session.pending_instructions().map(str::to_owned)
+        };
+        let briefing = if compact {
+            None
+        } else {
+            self.prepare_context(thread, bound.segment).await?
+        };
+        let preamble = if compact {
+            Preamble::Bare
+        } else {
+            Preamble::Full
+        };
         Ok(ClaimInput {
             briefing,
             draft: Draft {
                 instructions,
                 message,
+                preamble,
             },
         })
     }
@@ -353,7 +368,8 @@ impl Workspace {
     /// returns the turn result for settlement.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the prompt dispatch needs the session, its claim, and saved state"
+        clippy::too_many_lines,
+        reason = "the prompt dispatch needs the session, its claim, saved state, and prepared replay"
     )]
     pub(super) async fn run_prompt(
         self: &Arc<Self>,
@@ -366,6 +382,15 @@ impl Workspace {
     ) -> Result<Finished, Error> {
         let Started { attempt, delivery } = started;
         let Delivery { message, replay } = delivery;
+        let instructions = if message.instructions == InstructionsDelivery::Carried
+            || replay
+                .as_ref()
+                .is_some_and(|replay| replay.instructions == InstructionsDelivery::Carried)
+        {
+            InstructionsDelivery::Carried
+        } else {
+            InstructionsDelivery::Omitted
+        };
         let Message {
             turn: key,
             blocks,
@@ -397,6 +422,7 @@ impl Workspace {
             .prompt(
                 Prompt {
                     message: blocks,
+                    instructions,
                     turn: key.to_string(),
                     cancel: turn.cancel.clone(),
                     steer: turn.steer.clone(),
@@ -481,7 +507,7 @@ impl Workspace {
     ) -> Result<Unpublished, Error> {
         let RunBinding { attempt, session } = binding;
         let thread = attempt.thread;
-        let turn = self.db.read(async move |db| attempt.turn(db).await).await?;
+        let turn_info = self.db.read(async move |db| attempt.turn(db).await).await?;
         let mut entries = Vec::new();
         let mut snapshot = None;
         let mut accepted = None;
@@ -497,7 +523,30 @@ impl Workspace {
         }
         let mut entries = Publisher::coalesce(entries);
         Self::strip_live_prose(live.as_deref_mut());
-        Self::set_compaction_cutoff(&mut entries, turn);
+        let compaction = entries.iter().any(|output| {
+            matches!(
+                output,
+                Output::Entry { entry, .. } if matches!(entry.body, Body::Compaction(_))
+            )
+        });
+        let covered_through = match turn_info {
+            Some((Some(turn), runs::Origin::Compact)) if compaction => {
+                // A bare `/compact` on a fresh segment has not shown the
+                // session the history it would summarize: leave the seed
+                // uncut for the next context-bearing turn.
+                let unseeded = self
+                    .db
+                    .read(async move |db| {
+                        OpenSegment::owed_seed(db, thread, attempt.segment, turn).await
+                    })
+                    .await?
+                    .is_some();
+                if unseeded { None } else { Some(turn) }
+            }
+            Some((turn, _)) => turn,
+            None => None,
+        };
+        Self::set_compaction_cutoff(&mut entries, covered_through);
         self.blobs.extract_media(&mut entries, live).await?;
         let mut publisher = Publisher::default();
         for entry in entries {

@@ -58,6 +58,7 @@ pub fn prompt_cause_label(user: &crate::User) -> Option<String> {
         PromptCause::Reminder { .. } => Some("Reminder".into()),
         PromptCause::Schedule { name, .. } => Some(format!("Schedule · {name}")),
         PromptCause::Discord { .. } => Some("Discord".into()),
+        PromptCause::Flush => Some("Flush".into()),
         PromptCause::User if user.steered => Some("Steer".into()),
         PromptCause::User => None,
     }

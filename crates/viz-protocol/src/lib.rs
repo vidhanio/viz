@@ -34,9 +34,10 @@ pub use binding::{InvalidBinding, SegmentBinding};
 pub use bots::{
     Bot, BotCommit, BotDefinition, BotDescriptor, BotHistory, BotHome, BotSchedule, BotSettings,
     CancelReminder, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamSettings,
-    DreamState, InvalidMessageRef, ListDreams, ListReminders, MessageRef, OpenBotHome, React,
-    ReadBotHistory, Reminder, ReminderList, ReminderState, Reply, RevertBot, ScheduleTiming,
-    SetReminder, ShowBot, StartDream, TokenSource, UnsentPart, UnsentState,
+    DreamState, HistoryHit, HistoryHits, InvalidMessageRef, ListDreams, ListReminders, MessageRef,
+    OpenBotHome, React, ReadBotHistory, Reminder, ReminderList, ReminderState, Reply, RevertBot,
+    ScheduleSource, ScheduleTarget, ScheduleTiming, SearchHistory, SetReminder, ShowBot,
+    StartDream, TokenSource, UnsentPart, UnsentState,
 };
 pub use catalog::{
     AgentInfo, CheckoutHead, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree,
@@ -111,7 +112,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 61;
+pub const PROTOCOL_VERSION: u32 = 62;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -271,6 +272,7 @@ macro_rules! operations {
                 service $crate::PutBlob => "blob.put", BlobInfo, OP, plain;
                 service $crate::CancelChild => "agent.cancel", ChildThread, OP_THREAD, plain;
                 service $crate::SetReminder => "remind", Reminder, BOT, plain;
+                service $crate::SearchHistory => "history.search", HistoryHits, BOT, plain;
                 service $crate::React => "react", Empty, BOT, plain;
                 service $crate::Reply => "reply", Empty, BOT, plain;
                 service $crate::SpawnChild => "agent.spawn", ChildThread, THREAD, plain;

@@ -11,16 +11,17 @@ use viz_protocol::{
     DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Dream, DreamList, Empty,
     EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent, FileList, FileRoot,
     FolderEntries, ForkThread, GitDiff, GitStatus, HarnessOptions, HarnessOptionsResult,
-    LaunchThread, Launched, ListBranches, ListChildren, ListDreams, ListEntries, ListEnvironments,
-    ListProjects, ListReminders, ListRequests, ListThreads, ListWorktrees, MoveThread, Moved,
-    OpenBotHome, ProjectList, ProjectResult, PutBlob, React, ReadBlob, ReadBotHistory, ReadChild,
-    ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus,
-    ReadRequestBody, ReadThreadState, Reminder, ReminderList, RemoveProject, RemoveWorktree,
-    RenameProject, Reply, RequestBody, RequestPage, RetrySetup, RevertBot, Revisioned, SaveDraft,
-    SearchFiles, SearchHits, SearchThreads, SendChild, SendInput, Sent, SetReminder, ShowBot,
-    SpawnChild, StartDream, StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult,
-    ThreadUpdated, ThreadsWaited, TriageThread, Triaged, UpdateThread, WaitChild, WaitResult,
-    WaitThread, WaitThreads, WireBytes, WorktreeList, limits,
+    HistoryHits, LaunchThread, Launched, ListBranches, ListChildren, ListDreams, ListEntries,
+    ListEnvironments, ListProjects, ListReminders, ListRequests, ListThreads, ListWorktrees,
+    MoveThread, Moved, OpenBotHome, ProjectList, ProjectResult, PutBlob, React, ReadBlob,
+    ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes,
+    ReadGitDiff, ReadGitStatus, ReadRequestBody, ReadThreadState, Reminder, ReminderList,
+    RemoveProject, RemoveWorktree, RenameProject, Reply, RequestBody, RequestPage, RetrySetup,
+    RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHistory, SearchHits, SearchThreads,
+    SendChild, SendInput, Sent, SetReminder, ShowBot, SpawnChild, StartDream, StopThread, Stopped,
+    ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated, ThreadsWaited, TriageThread,
+    Triaged, UpdateThread, WaitChild, WaitResult, WaitThread, WaitThreads, WireBytes, WorktreeList,
+    limits,
 };
 
 use super::{CallCtx, Handle, bounded, page_limit, whole};
@@ -586,6 +587,22 @@ impl Handle<SetReminder> for Server {
         let authority = ctx.require_agent_authority()?;
         self.workspace
             .set_reminder(bot, input.at, input.text, authority)
+            .await
+    }
+}
+
+impl Handle<SearchHistory> for Server {
+    async fn handle(&self, ctx: &CallCtx, input: SearchHistory) -> Result<HistoryHits, Error> {
+        let home = ctx.require_thread()?;
+        let limit = match input.limit {
+            None => 10,
+            Some(limit @ 1..=50) => usize::from(limit),
+            Some(_) => return Err(Error::invalid("limit must be between 1 and 50")),
+        };
+        let query = input.query;
+        self.workspace
+            .db
+            .read(async move |db| transcript::search_history(db, home, &query, limit).await)
             .await
     }
 }

@@ -10,11 +10,46 @@ use jiff::Timestamp;
 use sqlx::SqliteConnection;
 use viz_protocol::{BotHandle, Prompt, Reminder, ReminderId, ReminderState, RunId};
 
-use super::super::{StoredId as _, Workspace, dirty::Work, runs};
+use super::super::{StoredId as _, Workspace, db::Tx, dirty::Work, runs};
 use crate::{error::Error, rpc::AgentAuthority};
 
 /// The most a reminder's text holds, in bytes.
 const TEXT_BYTES: usize = 4096;
+
+/// Where a reminder was set from, preserved so its answer returns to the
+/// owner there.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::workspace) enum ReminderOrigin {
+    /// A Discord direct message a bot was answering when it set the reminder.
+    Discord { bot: BotHandle, message: String },
+}
+
+impl ReminderOrigin {
+    /// Attaches this origin's Discord destination to fired `run` of `bot`.
+    async fn attach(&self, tx: &mut Tx, run: RunId, bot: &BotHandle) -> Result<(), Error> {
+        match self {
+            Self::Discord {
+                bot: origin_bot,
+                message,
+            } => {
+                if origin_bot != bot {
+                    return Err(Error::corrupt("a reminder's origin names another bot"));
+                }
+                sqlx::query!(
+                    "INSERT INTO discord_destinations (run, bot, message)
+                     VALUES (?1, ?2, ?3)",
+                    run.stored(),
+                    origin_bot.as_str(),
+                    message
+                )
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// A `reminders` row.
 struct Row {
@@ -86,15 +121,37 @@ impl Workspace {
         self.db
             .write(move |mut tx| async move {
                 authority.authorize(&mut tx).await?;
+                let origin = match authority.run {
+                    Some(run) => {
+                        let run_key = run.stored();
+                        sqlx::query!(
+                            "SELECT d.bot, d.message FROM discord_destinations d WHERE d.run = ?1",
+                            run_key
+                        )
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .map(|origin| -> Result<ReminderOrigin, Error> {
+                            Ok(ReminderOrigin::Discord {
+                                bot: origin.bot.parse().map_err(Error::corrupt)?,
+                                message: origin.message,
+                            })
+                        })
+                        .transpose()?
+                    }
+                    None => None,
+                };
+                let origin_json = origin.as_ref().map(serde_json::to_string).transpose()?;
                 let id = row.id.stored();
                 let bot = row.bot.as_str();
                 let due = row.due.as_millisecond();
                 sqlx::query!(
-                    "INSERT INTO reminders (id, bot, due, text) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO reminders (id, bot, due, text, origin_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                     id,
                     bot,
                     due,
-                    row.text
+                    row.text,
+                    origin_json
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -215,21 +272,27 @@ impl Workspace {
     /// cancelled first.
     async fn fire(&self, id: &[u8], bot: BotHandle) -> Result<(), Error> {
         let reminder = ReminderId::from_stored(id)?;
-        let home = self.bot_home(bot).await?;
+        let home = self.bot_home(bot.clone()).await?;
         self.db
             .write(move |mut tx| async move {
                 let key = reminder.stored();
-                let text = sqlx::query_scalar!(
-                    "SELECT text FROM reminders WHERE id = ?1 AND state = 'pending'",
+                let row = sqlx::query!(
+                    "SELECT text, origin_json FROM reminders
+                     WHERE id = ?1 AND state = 'pending'",
                     key
                 )
                 .fetch_optional(&mut *tx)
                 .await?;
-                let Some(text) = text else {
+                let Some(row) = row else {
                     return tx.commit(());
                 };
-                let prompt = Prompt::new(format!("Your reminder is due: {text}"));
+                let prompt = Prompt::new(format!("Your reminder is due: {}", row.text));
                 let run = runs::enqueue_reminder(&mut tx, home, &prompt).await?;
+                if let Some(origin_json) = row.origin_json.as_deref() {
+                    let origin: ReminderOrigin =
+                        serde_json::from_str(origin_json).map_err(Error::corrupt)?;
+                    origin.attach(&mut tx, run, &bot).await?;
+                }
                 let run_key = run.stored();
                 sqlx::query!(
                     "UPDATE reminders SET state = 'fired', run = ?2 WHERE id = ?1",

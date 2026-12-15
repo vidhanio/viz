@@ -12,7 +12,7 @@
 use std::{collections::BTreeMap, fs};
 
 use sqlx::Row as _;
-use viz_acp::{Body, Output, OutputBatch, Prompt as SessionPrompt};
+use viz_acp::{Body, InstructionsDelivery, Output, OutputBatch, Prompt as SessionPrompt};
 use viz_protocol::{
     BlobDigest, EntryAnchor, EntryData, EntryId, Prompt as TextPrompt, RunId, Segment,
     ThreadChange, ThreadId, ToolCall, ToolCallStatus, ToolContent, TranscriptEntry,
@@ -119,6 +119,7 @@ async fn turn(
         .prompt(
             SessionPrompt {
                 message,
+                instructions: InstructionsDelivery::Carried,
                 turn: run.to_string(),
                 cancel: turn.cancel(),
                 steer: turn.steer(),
@@ -298,6 +299,7 @@ async fn additive_tool_case(spilled: bool, fault: Fault) {
         .prompt(
             SessionPrompt {
                 message,
+                instructions: InstructionsDelivery::Omitted,
                 turn: seed_run.to_string(),
                 cancel: seed_turn.cancel(),
                 steer: seed_turn.steer(),
@@ -345,6 +347,7 @@ async fn additive_tool_case(spilled: bool, fault: Fault) {
         .prompt(
             SessionPrompt {
                 message,
+                instructions: InstructionsDelivery::Omitted,
                 turn: append_run.to_string(),
                 cancel: append_turn.cancel(),
                 steer: append_turn.steer(),

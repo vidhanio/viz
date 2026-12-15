@@ -41,7 +41,7 @@ impl Workspace {
                 Ok(reminder) => next = next.min(reminder.unwrap_or(next)),
                 Err(error) => tracing::warn!(%error, "firing due reminders"),
             }
-            match self.fire_schedules(now, retry, &mut first_seen).await {
+            match self.fire_schedules(now, retry).await {
                 Ok(schedule) => next = next.min(schedule.unwrap_or(next)),
                 Err(error) => tracing::warn!(%error, "firing due schedules"),
             }

@@ -15,7 +15,7 @@ use sqlx::SqliteConnection;
 use viz_protocol::{EntryId, SegmentId, ThreadId};
 
 use super::{StoredId as _, db::Tx, threads::SavedSession, transcript};
-use crate::error::Error;
+use crate::{acp::FallbackInstructions, error::Error};
 
 /// How the session a thread's next work goes to relates to its open
 /// segment. Pure: decided from what the thread holds, then carried out.
@@ -173,13 +173,47 @@ impl OpenSegment {
         native: &str,
     ) -> Result<(), Error> {
         let segment = Self::current(db, thread).await?;
-        Self::rebind(db, segment, Some(native)).await
+        let segment_key = segment.stored();
+        sqlx::query!(
+            "UPDATE segments SET session_id = ?2, origin = 'fork'
+             WHERE id = ?1 AND closed_at IS NULL",
+            segment_key,
+            native
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether a restored session of `segment` still owes fallback system
+    /// instructions: no taken run in it has delivered context yet.
+    pub(super) async fn fallback_instructions(
+        db: &mut SqliteConnection,
+        segment: SegmentId,
+    ) -> Result<FallbackInstructions, Error> {
+        let segment_key = segment.stored();
+        let delivered = sqlx::query_scalar!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM runs_taken taken
+                 JOIN runs r ON r.id = taken.id
+                 WHERE taken.segment = ?1
+                   AND r.delivery IS NOT NULL
+                   AND json_extract(r.delivery, '$.message.instructions') = 'carried'
+             ) AS \"delivered!: bool\"",
+            segment_key,
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(if delivered {
+            FallbackInstructions::Delivered
+        } else {
+            FallbackInstructions::Owed
+        })
     }
 
     /// The seed `run`'s prompt `prompt` owes the segment's session: the
-    /// thread's history before that prompt, until the segment's session has
-    /// seen history (a saved native session) or some run taken in it shows
-    /// the harness took a prompt.
+    /// thread's history before that prompt, unless the segment began as a
+    /// native fork or a context-bearing run was already taken in it.
     pub(super) async fn owed_seed(
         db: &mut SqliteConnection,
         thread: ThreadId,
@@ -191,7 +225,7 @@ impl OpenSegment {
         let seeded = sqlx::query!(
             "SELECT s.harness, s.cwd, earlier.harness AS earlier_harness,
                 earlier.cwd AS earlier_cwd,
-                (s.session_id IS NOT NULL
+                (s.origin = 'fork'
                  OR EXISTS (SELECT 1 FROM runs_taken taken WHERE taken.segment = s.id))
                     AS \"taken!: bool\"
              FROM segments s

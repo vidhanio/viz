@@ -48,6 +48,7 @@ ATTEMPTS = os.path.join(os.getcwd(), ".echo-acp-attempts")
 # `acp` when the harness reaches MCP servers over ACP (`mcp/message`), so it
 # takes viz's tools that way and refuses them as a subprocess.
 MCP_OVER_ACP = os.environ.get("ECHO_ACP_MCP") == "acp"
+NO_SYSTEM_PROMPT = "--no-system-prompt" in sys.argv
 # When set, v1 advertises native `session/set_title`; the smoke tests use a
 # prefixed title path to hold there (`before-prompt:<path>`) or report an open
 # tool after the title response (`followed-tool:<path>`).
@@ -133,7 +134,9 @@ def dispatch(method, params):
     if method == "initialize":
         client_caps = params.get("clientCapabilities") or {}
         subagents_advertised = client_caps.get("subagents") is not None
-        session_caps = {"systemPrompt": {}, "additionalDirectories": {}}
+        session_caps = {"additionalDirectories": {}}
+        if not NO_SYSTEM_PROMPT:
+            session_caps["systemPrompt"] = {}
         if not os.environ.get("ECHO_ACP_NO_FORK"):
             session_caps["fork"] = {}
         if TITLE:
@@ -160,9 +163,16 @@ def dispatch(method, params):
         forked = f"fork-{params['sessionId']}-{uuid.uuid4().hex}"
         mcp_servers[forked] = params.get("mcpServers") or []
         return {"sessionId": forked, "configOptions": config_options()}
-    if method == "session/load" and str(params.get("sessionId", "")).startswith("fork-"):
+    loadable = str(params.get("sessionId", "")).startswith("fork-") or (
+        os.environ.get("ECHO_ACP_RESUME") == "1"
+        and str(params.get("sessionId", "")).startswith("echo-")
+    )
+    if method == "session/load" and loadable:
+        session = params["sessionId"]
         additional_dirs = list(params.get("additionalDirectories") or [])
-        mcp_servers[params["sessionId"]] = params.get("mcpServers") or []
+        mcp_servers[session] = params.get("mcpServers") or []
+        cwds[session] = params.get("cwd")
+        last_session_id = session
         return {"configOptions": config_options()}
     if method in ("session/new", "session/set_config_option"):
         if method == "session/set_config_option":
@@ -196,11 +206,89 @@ def dispatch(method, params):
         if PROMPT_LOG:
             with open(PROMPT_LOG, "a") as file:
                 file.write(json.dumps({"session": params["sessionId"], "prompt": prompt}) + "\n")
+        raw_prompt = prompt
+        if raw_prompt == "/compact" or (
+            raw_prompt.startswith("/compact")
+            and raw_prompt[len("/compact")] in " \t\n\r\f\v"
+        ):
+            argument = raw_prompt[len("/compact"):].strip()
+            if argument == "fail":
+                update(params["sessionId"], {
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "compaction-fail",
+                    "status": "failed",
+                    "error": "compaction failed",
+                })
+            else:
+                update(params["sessionId"], {
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "compaction-slash",
+                    "status": "completed",
+                    "summary": [{"type": "text", "text": "kept the gist"}],
+                })
         # A bot's home leads each message with what it is told of the bot
         # and of the message; the command is the message itself.
         prompt = re.split(r"The message below is \[m\d+\][^\n]*\n\n", prompt)[-1]
+        context_seed = ""
+        if "</context>\n\n" in prompt:
+            before, prompt = prompt.rsplit("</context>\n\n", 1)
+            context_seed = f"{before}</context>\n\n"
         if prompt == "configured":
             prompt = f"{model}/{effort}" if model == "deep" else model
+        if prompt.startswith("usage "):
+            used, size = (int(value) for value in prompt.split()[1:3])
+            update(params["sessionId"], {
+                "sessionUpdate": "usage_update",
+                "used": used,
+                "size": size,
+            })
+        if prompt.startswith("Your context is about to be compacted"):
+            gate = os.environ.get("ECHO_ACP_FLUSH_FAIL")
+            if gate and os.path.exists(gate):
+                raise TurnFailure(-32603, "flush failed")
+            cwd = cwds[params["sessionId"]]
+            with open(os.path.join(cwd, "MEMORY.md"), "a") as file:
+                file.write("flushed fact\n")
+            os.makedirs(os.path.join(cwd, "memory"), exist_ok=True)
+            with open(os.path.join(cwd, "memory", "2026-01-01.md"), "a") as file:
+                file.write("daily note\n")
+            reply = mcp_call(params["sessionId"], "reply", {"text": "flush should not reply"})
+            react = mcp_call(params["sessionId"], "react", {"emoji": "👍"})
+            send(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": params["sessionId"],
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {
+                                "type": "text",
+                                "text": f"flushed notes; reply={reply}; react={react}",
+                            },
+                        },
+                    },
+                }
+            )
+            return {"stopReason": "end_turn"}
+        if "do isolated work" in prompt:
+            with open(os.path.join(cwds[params["sessionId"]], "stray.txt"), "w") as file:
+                file.write("isolated stray\n")
+        if "isolated-hold " in prompt:
+            hold(prompt.split("isolated-hold ", 1)[1].splitlines()[0].strip())
+        if prompt == "NO_REPLY" or prompt.endswith(" NO_REPLY"):
+            send(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": params["sessionId"],
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "NO_REPLY"},
+                        },
+                    },
+                }
+            )
+            return {"stopReason": "end_turn"}
         if prompt == "delegate":
             delegate(params["sessionId"])
         if prompt.startswith("mcp "):
@@ -350,7 +438,7 @@ def dispatch(method, params):
                     "sessionId": params["sessionId"],
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": f"echo: {prompt}"},
+                        "content": {"type": "text", "text": f"echo: {context_seed}{prompt}"},
                     },
                 },
             }
@@ -867,6 +955,15 @@ def stream_compact(session_id, gate):
         "status": "completed",
         "summary": [{"type": "text", "text": "streamed gist"}],
     })
+
+
+def hold_before_accept(path):
+    """Blocks before accepting a prompt, exiting if the client disconnects."""
+    open(f"{path}.started", "w").close()
+    while not os.path.exists(path):
+        ready, _, _ = select.select([sys.stdin], [], [], 0.01)
+        if ready and not sys.stdin.readline():
+            raise SystemExit(0)
 
 
 def after_tool(session_id, release):
@@ -1404,6 +1501,7 @@ def v2_initialize():
         "capabilities": {
             "session": {
                 "prompt": {"image": {}, "audio": {}, "embeddedContext": {}},
+                "mcp": {"stdio": {}},
                 "systemPrompt": {},
                 "additionalDirectories": {},
             }
@@ -1429,6 +1527,8 @@ def v2_new(params):
     sessions = v2_load()
     sessions[session] = {"messages": []}
     v2_save(sessions)
+    mcp_servers[session] = params.get("mcpServers") or []
+    cwds[session] = params.get("cwd")
     return {"sessionId": session}
 
 
@@ -1437,6 +1537,8 @@ def v2_resume(params):
     sessions = v2_load()
     if session not in sessions:
         raise TurnFailure(-32002, f"session not found: {session}")
+    mcp_servers[session] = params.get("mcpServers") or []
+    cwds[session] = params.get("cwd")
     if params.get("replayFrom"):
         for message in sessions[session]["messages"]:
             update(session, {
@@ -1552,6 +1654,9 @@ def v2_prompt(request):
             v2_log_blocks(True, key, params["prompt"])
             send({"id": request["id"], "result": {"messageId": message["id"]}})
             return
+    pre_accept_hold = os.environ.get("ECHO_ACP_HOLD_FLUSH_BEFORE_ACCEPT")
+    if pre_accept_hold and command.startswith("Your context is about to be compacted"):
+        hold_before_accept(pre_accept_hold)
     message = {"id": f"user-{uuid.uuid4().hex}", "key": key, "text": text}
     messages.append(message)
     v2_save(sessions)
@@ -1564,6 +1669,18 @@ def v2_prompt(request):
         hold(command.removeprefix("hold-unanswered ").splitlines()[0])
     send({"id": request["id"], "result": {"messageId": message["id"]}})
     v2_state(session, "running")
+    flush_hold = os.environ.get("ECHO_ACP_HOLD_FLUSH")
+    if flush_hold and command.startswith("Your context is about to be compacted"):
+        hold(flush_hold)
+        raise SystemExit(0)
+    reply_react = ""
+    if (
+        os.environ.get("ECHO_ACP_REPLY_ON_RESUME") == "1"
+        and command == "Continue from where you left off."
+    ):
+        reply = mcp_call(session, "reply", {"text": "resume flush reply"})
+        react = mcp_call(session, "react", {"emoji": "👍"})
+        reply_react = f"; reply={reply}; react={react}"
     stop_reason = "end_turn"
     exit_after = None
     if command == "tool-stream":
@@ -1601,7 +1718,7 @@ def v2_prompt(request):
                          "background": []})
         return
     answer_id = f"agent-{uuid.uuid4().hex}"
-    answer = f"echo: {text}"
+    answer = f"echo: {text}{reply_react}"
     update(session, {
         "sessionUpdate": "agent_message_chunk",
         "messageId": answer_id,

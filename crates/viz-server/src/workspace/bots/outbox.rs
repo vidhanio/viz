@@ -18,7 +18,7 @@ use viz_platform::{ChannelId, Command, MessageId, SendError};
 use viz_protocol::{BotHandle, RunId, UnsentPart, UnsentState};
 
 use super::{
-    super::{Change, StoredId as _, Work, Workspace, db::Tx},
+    super::{Change, StoredId as _, Work, Workspace, db::Tx, runs},
     reactions::Applied,
 };
 use crate::error::Error;
@@ -30,11 +30,16 @@ const NONCE_WINDOW: SignedDuration = SignedDuration::from_mins(2);
 /// How long a part whose send went unanswered waits to be sent again.
 const RETRY: Duration = Duration::from_secs(10);
 
+/// The final answer a bot sends instead of a message when it has nothing to
+/// say outbound.
+pub(in crate::workspace) const NO_REPLY: &str = "NO_REPLY";
+
 /// How a run answering a received message ended, as the message's DM is
 /// told.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::workspace) enum Answer<'a> {
-    /// Its final answer; an empty one sends nothing.
+    /// Its final answer; an empty, whitespace-only, or [`NO_REPLY`] one sends
+    /// nothing.
     Final(&'a str),
     /// The owner stopped it, queued or running.
     Stopped,
@@ -45,34 +50,43 @@ pub(in crate::workspace) enum Answer<'a> {
 }
 
 impl<'a> Answer<'a> {
-    /// What the DM is sent.
-    const fn text(self) -> &'a str {
-        match self {
-            Self::Final(text) => text,
+    /// What the DM is sent, or `None` when nothing is sent.
+    fn delivery(self) -> Option<&'a str> {
+        let text = match self {
+            Self::Final(text) => {
+                let trimmed = text.trim();
+                return (!trimmed.is_empty() && trimmed != NO_REPLY).then_some(text);
+            }
             Self::Stopped => "(Stopped before answering.)",
             Self::Failed => "(Something went wrong before I could answer; see viz.)",
             Self::GaveUp => {
                 "(I was interrupted repeatedly without making progress, so I stopped; see viz.)"
             }
-        }
+        };
+        Some(text)
     }
 }
 
 /// Queues `answer` for the received message `run` answers, if it answers
-/// one. A message answered before keeps its first answer.
+/// one. Each run's answer to a message is queued once.
 pub(in crate::workspace) async fn queue_answer(
     tx: &mut Tx,
     run: RunId,
     answer: Answer<'_>,
 ) -> Result<(), Error> {
-    let answer = answer.text();
+    let Some(answer) = answer.delivery() else {
+        return Ok(());
+    };
+    if runs::is_silent(&mut *tx, run).await? {
+        return Ok(());
+    }
     let run_key = run.stored();
     let destination = sqlx::query!(
         "SELECT d.bot, d.message, m.channel, r.end_entry FROM discord_destinations d
          JOIN discord_messages m ON m.bot = d.bot AND m.message = d.message
          JOIN runs r ON r.id = d.run
          WHERE d.run = ?1",
-        run_key
+        run_key.as_slice()
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -84,15 +98,16 @@ pub(in crate::workspace) async fn queue_answer(
         let id_key = id.as_bytes().as_slice();
         let part = i64::try_from(part).map_err(Error::corrupt)?;
         let queued = sqlx::query!(
-            "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, entry)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (bot, answers, part) WHERE kind = 'answer' DO NOTHING",
+            "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, run, entry)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (bot, run, part) WHERE kind = 'answer' DO NOTHING",
             id_key,
             destination.bot,
             destination.message,
             part,
             destination.channel,
             text,
+            run_key.as_slice(),
             destination.end_entry
         )
         .execute(&mut **tx)

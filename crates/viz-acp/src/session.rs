@@ -16,8 +16,11 @@ mod bound_session;
 mod normalizer;
 mod turn_driver;
 
-pub use bound_session::{Session, SessionControl, SessionLaunch, SessionSnapshot};
+pub use bound_session::{
+    FallbackInstructions, Session, SessionControl, SessionLaunch, SessionSnapshot,
+};
 pub use normalizer::{SessionCommand, SessionSink};
 pub use turn_driver::{
-    DeliveredPrompt, FinalOutput, Finished, Follow, Outcome, OutputBatch, Prompt, Publish, Retry,
+    DeliveredPrompt, FinalOutput, Finished, Follow, InstructionsDelivery, Outcome, OutputBatch,
+    Prompt, Publish, Retry,
 };

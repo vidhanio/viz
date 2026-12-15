@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
-use viz_acp::FrozenPrompt;
+use viz_acp::{FrozenPrompt, InstructionsDelivery};
 use viz_protocol::{EntryId, Prompt, RunId, SegmentId, ThreadId};
 
 use super::{StoredId as _, bots::context::Briefing, runs::Retried, segments::OpenSegment};
@@ -35,6 +35,9 @@ pub(super) struct Delivery {
 pub(super) struct Message {
     /// The prompt's entry: its turn, and the message's idempotency key.
     pub(super) turn: EntryId,
+    /// Whether this message's blocks carried the session's pending
+    /// fallback instructions.
+    pub(super) instructions: InstructionsDelivery,
     /// The exact content blocks the session receives, frozen now.
     pub(super) blocks: FrozenPrompt,
     /// The prompt whose attachments must be materialized for its blocks.
@@ -60,6 +63,8 @@ pub(in crate::workspace) struct Briefed {
     pub(in crate::workspace) revision: String,
     /// The digest of the owner's base instructions and profile it read.
     pub(in crate::workspace) profile: String,
+    /// The `MEMORY.md` character budget that rendered its capsule.
+    pub(in crate::workspace) memory_chars: usize,
 }
 
 impl Briefed {
@@ -86,6 +91,15 @@ impl Briefed {
     }
 }
 
+/// Whether a run's prompt is led by session instructions and context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Preamble {
+    /// Lead with pending instructions, the bot briefing, reactions, and seed.
+    Full,
+    /// Deliver the prompt verbatim at index 0, with no preamble or briefing.
+    Bare,
+}
+
 /// A run's prompt rendered from its external inputs before the claim
 /// transaction, ready to lead with the database-derived context there.
 #[derive(Debug)]
@@ -94,6 +108,8 @@ pub(super) struct Draft {
     pub(super) instructions: Option<String>,
     /// The run's own prompt blocks, before context.
     pub(super) message: FrozenPrompt,
+    /// What may lead the prompt blocks.
+    pub(super) preamble: Preamble,
 }
 
 /// Everything rendering and freezing a claimed prompt needs, read before
@@ -127,23 +143,33 @@ impl Delivery {
         briefing: Option<Briefing>,
         draft: Draft,
     ) -> Result<Self, Error> {
-        let seed = OpenSegment::owed_seed(db, thread, segment, entry).await?;
-        let (bot, told, reactions) = match briefing {
-            Some(briefing) => {
-                let (briefed, told, reactions) = briefing.render(db, run, entry).await?;
-                (Some(briefed), told, reactions)
-            }
-            None => (None, None, Vec::new()),
-        };
-        let context = [told, seed]
-            .into_iter()
-            .flatten()
-            .reduce(|told, seed| format!("{told}\n\n{seed}"));
         let Draft {
             instructions,
             message,
+            preamble,
         } = draft;
-        let mut instructions = instructions;
+        let seed = match preamble {
+            Preamble::Full => OpenSegment::owed_seed(db, thread, segment, entry).await?,
+            Preamble::Bare => None,
+        };
+        let (bot, told, reactions) = match (preamble, briefing) {
+            (Preamble::Full, Some(briefing)) => {
+                let (briefed, told, reactions) = briefing.render(db, run, entry).await?;
+                (Some(briefed), told, reactions)
+            }
+            (Preamble::Full, None) | (Preamble::Bare, _) => (None, None, Vec::new()),
+        };
+        let context = match preamble {
+            Preamble::Full => [told, seed]
+                .into_iter()
+                .flatten()
+                .reduce(|told, seed| format!("{told}\n\n{seed}")),
+            Preamble::Bare => None,
+        };
+        let mut instructions = match preamble {
+            Preamble::Full => instructions,
+            Preamble::Bare => None,
+        };
         let replay = match retried {
             Some(retried) => match Self::of(db, retried.run).await? {
                 Some((sent_in, old)) if sent_in == segment => {
@@ -154,11 +180,17 @@ impl Delivery {
             },
             None => None,
         };
+        let instructions_delivery = if instructions.is_some() {
+            InstructionsDelivery::Carried
+        } else {
+            InstructionsDelivery::Omitted
+        };
         let mut blocks = message;
         blocks.lead(instructions.as_deref(), context.as_deref());
         Ok(Self {
             message: Message {
                 turn: entry,
+                instructions: instructions_delivery,
                 blocks,
                 prompt,
                 bot,

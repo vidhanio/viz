@@ -178,6 +178,8 @@ pub enum PromptCause {
     /// The bot's owner sent it as a Discord direct message, Discord's
     /// `message`.
     Discord { message: String },
+    /// A maintenance turn saving the bot's memory before compaction.
+    Flush,
 }
 
 /// How a delegated task ended, and where it ran.

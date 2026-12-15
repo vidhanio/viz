@@ -5,11 +5,11 @@
 
 use sqlx::SqliteConnection;
 use uuid::Uuid;
-use viz_protocol::{BotHandle, EntryData, EntryId, MessageRef, ThreadId};
+use viz_protocol::{BotHandle, EntryData, EntryId, MessageRef, RunId, ThreadId};
 
 use super::{
     super::{
-        StoredId as _, Workspace, db::Tx, dirty::Work, entry_store, transcript::PreparedEntry,
+        StoredId as _, Workspace, db::Tx, dirty::Work, entry_store, runs, transcript::PreparedEntry,
     },
     reactions::{Addressed, addressed},
 };
@@ -41,6 +41,14 @@ impl Workspace {
         self.db
             .write(move |mut tx| async move {
                 authority.authorize(&mut tx).await?;
+                if let Some(run) = authority.run
+                    && runs::is_silent(&mut tx, run).await?
+                {
+                    return Err(Error::invalid("a silent flush turn cannot send a reply"));
+                }
+                let run = authority
+                    .run
+                    .ok_or_else(|| Error::corrupt("a reply has no running turn"))?;
                 let Addressed { home, entry: to } = addressed(&mut tx, &bot, message).await?;
                 let reply = EntryData::Reply {
                     to: EntryId::from_stored(&to)?,
@@ -53,7 +61,7 @@ impl Workspace {
                 let EntryData::Reply { text, .. } = reply else {
                     return tx.commit(());
                 };
-                queue_reply(&mut tx, &to, entry, &text).await?;
+                queue_reply(&mut tx, run, &to, entry, &text).await?;
                 tx.commit(())
             })
             .await
@@ -93,7 +101,13 @@ async fn quote(db: &mut SqliteConnection, to: &[u8]) -> Result<String, Error> {
 
 /// Queues `entry`'s reply to the owner's Discord message `to`, if `to` is
 /// one, in parts that each quote it.
-async fn queue_reply(tx: &mut Tx, to: &[u8], entry: EntryId, text: &str) -> Result<(), Error> {
+async fn queue_reply(
+    tx: &mut Tx,
+    run: RunId,
+    to: &[u8],
+    entry: EntryId,
+    text: &str,
+) -> Result<(), Error> {
     let destination = sqlx::query!(
         "SELECT d.bot, m.message, m.channel FROM runs r
          JOIN discord_destinations d ON d.run = r.id
@@ -107,19 +121,21 @@ async fn queue_reply(tx: &mut Tx, to: &[u8], entry: EntryId, text: &str) -> Resu
         return Ok(());
     };
     let entry_key = entry.stored();
+    let run_key = run.stored();
     for (part, text) in viz_platform::discord::parts(text).into_iter().enumerate() {
         let id = Uuid::now_v7();
         let id_key = id.as_bytes().as_slice();
         let part = i64::try_from(part).map_err(Error::corrupt)?;
         sqlx::query!(
-            "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, entry, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'reply')",
+            "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, run, entry, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'reply')",
             id_key,
             destination.bot,
             destination.message,
             part,
             destination.channel,
             text,
+            run_key.as_slice(),
             entry_key
         )
         .execute(&mut **tx)

@@ -24,7 +24,10 @@ use super::{
     threads::{self, Binding, SavedSession, StoredThread},
 };
 use crate::{
-    acp::{Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
+    acp::{
+        Desired, FallbackInstructions, Housekeeping, OpenSession, Session, SessionSnapshot,
+        housekeep,
+    },
     error::Error,
     workspace::{
         StoredId,
@@ -312,7 +315,14 @@ impl Workspace {
             ..
         } = *opening;
         let (_, config) = self.harness(Some(harness))?;
-        let launch = |segment, operation| {
+        let fallback_instructions = if matches!(operation, OpenSession::Restore { .. }) {
+            self.db
+                .read(async move |db| OpenSegment::fallback_instructions(db, segment).await)
+                .await?
+        } else {
+            FallbackInstructions::Owed
+        };
+        let launch = |segment, operation, fallback_instructions| {
             let mut setup = self.tools.bound_setup(thread, segment, cwd);
             setup.additional_directories = directories.to_vec();
             Session::open(viz_acp::SessionLaunch {
@@ -320,13 +330,14 @@ impl Workspace {
                 config,
                 setup,
                 operation,
+                fallback_instructions,
                 events: events.clone(),
             })
         };
         let mut running = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
-            result = launch(segment, operation) => result?,
+            result = launch(segment, operation, fallback_instructions) => result?,
         };
         // The segment's own session is gone, and the new one the harness
         // opened instead was declared the tools of a segment whose history
@@ -337,7 +348,7 @@ impl Workspace {
             running = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
-                result = launch(segment, OpenSession::New) => result?,
+                result = launch(segment, OpenSession::New, FallbackInstructions::Owed) => result?,
             };
             (segment, None)
         } else {

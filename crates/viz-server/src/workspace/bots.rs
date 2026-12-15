@@ -18,7 +18,7 @@ use viz_protocol::{
 };
 
 use self::{
-    context::Briefing,
+    context::{Briefing, DEFAULT_MEMORY_CHARS},
     dreams::{DreamFile, Dreaming, INTEGRATION_RETRY_MS, IntegrateOutcome},
     platforms::DiscordFile,
     schedules::{Schedule, ScheduleFile},
@@ -43,7 +43,7 @@ pub(crate) mod platforms;
 pub(in crate::workspace) mod reactions;
 pub(crate) mod reminders;
 mod replies;
-mod schedules;
+pub(in crate::workspace) mod schedules;
 mod timers;
 
 /// The bots of this server, and the owner of their checkouts.
@@ -64,6 +64,8 @@ struct SettingsFile {
     instructions: Option<Instructions>,
     harness: Option<String>,
     model: Option<String>,
+    /// The Unicode-scalar cap on `MEMORY.md` in its capsule.
+    memory_chars: Option<usize>,
     #[serde(default)]
     schedule: Vec<ScheduleFile>,
     #[serde(default)]
@@ -78,6 +80,10 @@ enum Instructions {
     File { file: String },
 }
 
+/// The percentage of the context window at or above which a settled bot home
+/// turn queues a silent pre-compaction flush.
+const FLUSH_CONTEXT_PERCENT: i64 = 80;
+
 /// Maximum UTF-8 byte length of a bot display name carried in `Hello`.
 const MAX_BOT_NAME_BYTES: usize = 256;
 /// Maximum serialized byte budget for all `Hello::bots` descriptors combined.
@@ -86,6 +92,20 @@ const MAX_HELLO_BOTS_BYTES: usize = 256 * 1024;
 #[derive(Debug, Default)]
 pub(crate) struct Declarations {
     settings: BTreeMap<BotHandle, Settings>,
+}
+
+impl SettingsFile {
+    fn memory_chars(&self, handle: &BotHandle) -> Result<usize, crate::config::ConfigError> {
+        match self.memory_chars {
+            Some(0) => Err(crate::config::ConfigError::BotSetting {
+                handle: handle.clone(),
+                field: "memory_chars",
+                reason: "must be positive".to_owned(),
+            }),
+            Some(chars) => Ok(chars),
+            None => Ok(DEFAULT_MEMORY_CHARS),
+        }
+    }
 }
 
 impl Declarations {
@@ -103,6 +123,7 @@ impl Declarations {
             viz_config::Component::Bots.load(explicit)?;
         let mut settings = BTreeMap::new();
         for (handle, file) in files {
+            let memory_chars = file.memory_chars(&handle)?;
             let asset_error = |source| crate::config::ConfigError::BotAsset {
                 handle: handle.clone(),
                 source,
@@ -143,6 +164,7 @@ impl Declarations {
                     instructions,
                     harness: file.harness,
                     model: file.model,
+                    memory_chars,
                     schedules: Schedule::read_all(file.schedule),
                     dreams: Dreaming::read(file.dream),
                     discord: file.discord,
@@ -160,6 +182,7 @@ struct Settings {
     instructions: Option<String>,
     harness: Option<String>,
     model: Option<String>,
+    memory_chars: usize,
     schedules: Vec<Schedule>,
     dreams: Dreaming,
     discord: Option<DiscordFile>,
@@ -349,15 +372,20 @@ impl Bots {
     pub(crate) async fn show(&self, handle: BotHandle) -> Result<Bot, Error> {
         let path = self.path(&handle);
         let definition = match self.declarations.settings.get(&handle) {
-            Some(settings) => BotDefinition::Valid(Box::new(BotSettings {
-                name: settings.name.clone(),
-                avatar: settings.avatar.clone(),
-                harness: settings.harness.clone(),
-                model: settings.model.clone(),
-                schedules: settings.schedules.iter().map(Schedule::wire).collect(),
-                dreams: settings.dreams.wire(),
-                discord: settings.discord.as_ref().map(DiscordFile::wire),
-            })),
+            Some(settings) => {
+                let mut schedules: Vec<_> = settings.schedules.iter().map(Schedule::wire).collect();
+                let repo = self.repo_schedules(&handle).await;
+                schedules.extend(repo.iter().map(Schedule::wire));
+                BotDefinition::Valid(Box::new(BotSettings {
+                    name: settings.name.clone(),
+                    avatar: settings.avatar.clone(),
+                    harness: settings.harness.clone(),
+                    model: settings.model.clone(),
+                    schedules,
+                    dreams: settings.dreams.wire(),
+                    discord: settings.discord.as_ref().map(DiscordFile::wire),
+                }))
+            }
             None if tokio::fs::try_exists(path.join(".git")).await? => BotDefinition::Undeclared,
             None => return Err(Error::NoBot(handle)),
         };
@@ -409,6 +437,15 @@ impl Bots {
     /// Where `handle`'s dream `dream` is checked out.
     fn dream_path(&self, handle: &BotHandle, dream: DreamId) -> PathBuf {
         self.dreams().join(handle.as_str()).join(dream.to_string())
+    }
+
+    /// Where `handle`'s isolated schedule thread `thread` runs, beside the bot
+    /// repositories and outside the home checkout.
+    fn schedule_path(&self, handle: &BotHandle, thread: ThreadId) -> PathBuf {
+        self.dir
+            .join(".schedules")
+            .join(handle.as_str())
+            .join(thread.to_string())
     }
 
     /// The declared bot `handle`'s repository, refusing a checkout that is
@@ -805,6 +842,21 @@ impl Runner {
             bot: None,
         }
     }
+
+    /// A new isolated schedule thread of this bot's, parented to its `home`
+    /// but not itself a bot home.
+    fn isolated_thread<'a>(
+        &'a self,
+        id: ThreadId,
+        checkout: &'a Checkout,
+        home: ThreadId,
+        title: &'a str,
+    ) -> NewThread<'a> {
+        NewThread {
+            parent: Some(home),
+            ..self.thread(id, checkout, title)
+        }
+    }
 }
 /// Whether a transaction found or created a bot's home thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -957,7 +1009,7 @@ impl BotHooks for Workspace {
                 if let Some(answer) = answer {
                     outbox::queue_answer(tx, run, answer).await?;
                 }
-                Ok(())
+                Self::flush_if_needed(tx, run, status).await
             }
             BotEvent::GaveUp { run } => outbox::queue_answer(tx, run, outbox::Answer::GaveUp).await,
             BotEvent::Continued {
@@ -965,6 +1017,87 @@ impl BotHooks for Workspace {
                 continuation,
             } => outbox::continue_answering(tx, interrupted, continuation).await,
         }
+    }
+}
+
+impl Workspace {
+    /// Queues a silent pre-compaction flush when a completed home turn leaves
+    /// context at or above [`FLUSH_CONTEXT_PERCENT`] and the open segment has
+    /// not flushed since its last completed compaction.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one settlement check reads the turn, open segment, last compaction, and prior flush together"
+    )]
+    async fn flush_if_needed(tx: &mut Tx, run: RunId, status: RunStatus) -> Result<(), Error> {
+        if status != RunStatus::Completed {
+            return Ok(());
+        }
+        let run_key = run.stored();
+        let row = sqlx::query!(
+            "SELECT r.thread, r.kind, r.usage_context_used, r.usage_context_size, t.bot
+             FROM runs r JOIN threads t ON t.id = r.thread
+             WHERE r.id = ?1",
+            run_key
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        if row.bot.is_none() || row.kind == "flush" {
+            return Ok(());
+        }
+        let (Some(used), Some(size)) = (row.usage_context_used, row.usage_context_size) else {
+            return Ok(());
+        };
+        if size <= 0
+            || i128::from(used) * 100 < i128::from(size) * i128::from(FLUSH_CONTEXT_PERCENT)
+        {
+            return Ok(());
+        }
+        let Some(open) = sqlx::query_scalar!(
+            "SELECT id FROM segments WHERE thread = ?1 AND closed_at IS NULL",
+            row.thread
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            return Ok(());
+        };
+        let compaction: Option<i64> = sqlx::query_scalar!(
+            "SELECT max(e.seq) AS \"seq: i64\" FROM entries e
+             WHERE e.thread = ?1
+               AND json_extract(e.data, '$.transcript.body.compaction.status') = 'completed'",
+            row.thread
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        let flushed = sqlx::query_scalar!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM runs f
+                 WHERE f.thread = ?1 AND f.kind = 'flush'
+                   AND (
+                       f.status IN ('queued', 'running')
+                       OR (
+                           f.segment = ?2
+                           AND f.status = 'completed'
+                           AND f.end_entry IS NOT NULL
+                           AND (SELECT seq FROM entries WHERE id = f.end_entry) > COALESCE(?3, 0)
+                           AND (f.checkpoint IS NULL
+                                OR json_extract(f.checkpoint, '$.failed') IS NULL)
+                       )
+                   )
+             ) AS \"flushed!: bool\"",
+            row.thread,
+            open,
+            compaction,
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !flushed {
+            runs::enqueue_flush(tx, ThreadId::from_stored(&row.thread)?).await?;
+        }
+        Ok(())
     }
 }
 

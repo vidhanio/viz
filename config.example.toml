@@ -87,6 +87,7 @@ light = "tokyo-night-light"
 # model = "claude-opus-5-5"
 # avatar = "keeper.png" # avatars/keeper.png
 # instructions = { file = "keeper.md" } # bots/keeper.md, or use a literal string
+# memory_chars = 2200 # Unicode-scalar cap on MEMORY.md in the capsule
 #
 # [bots.keeper.discord]
 # token = { file = "/run/secrets/discord-bot" }
@@ -102,3 +103,6 @@ light = "tokyo-night-light"
 # cron = "0 9 * * 1-5"
 # tz = "America/Toronto"
 # prompt = "Check what needs me today."
+# target = "home" # or "isolated" for a separate thread
+# skill = "daily" # include skills/daily/SKILL.md at HEAD
+# Bots may also keep [[schedule]] tables in schedules.toml at their repo HEAD.

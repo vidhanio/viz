@@ -46,6 +46,12 @@ pub enum ConfigError {
         handle: viz_protocol::BotHandle,
         reason: String,
     },
+    #[error("bot {handle} has an invalid {field}: {reason}")]
+    BotSetting {
+        handle: viz_protocol::BotHandle,
+        field: &'static str,
+        reason: String,
+    },
     #[error("invalid environment ID {0:?}")]
     EnvironmentId(String),
     #[error("invalid harness ID {0:?}")]

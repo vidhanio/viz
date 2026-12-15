@@ -1653,3 +1653,400 @@ async fn a_thread_has_at_most_one_running_run() {
         .expect_err("a second running run is rejected");
     assert!(error.to_string().contains("UNIQUE"), "{error}");
 }
+
+/// A `flush` run is a prompt turn: queued with its prompt, and running only
+/// while bound to an open segment with its frozen delivery.
+#[tokio::test]
+async fn flush_runs_are_prompt_turns() {
+    let mut db = database().await;
+    assert!(
+        queue(&mut db, 2, "flush", 0, None).await,
+        "a queued flush run was rejected"
+    );
+    let segment = open_segment(&mut db, THREAD).await;
+    assert!(
+        !claim(&mut db, 2, None, DELIVERY).await,
+        "a running flush without its segment and delivery was accepted"
+    );
+    assert!(
+        claim(&mut db, 2, Some(&segment), DELIVERY).await,
+        "a bound running flush run was rejected"
+    );
+    assert!(
+        queue(&mut db, 3, "compact", 0, None).await,
+        "a queued compact run was rejected"
+    );
+}
+
+/// A flush recovery continuation retries only an interrupted flush, while a
+/// resume may still retry one.
+#[tokio::test]
+async fn flush_recovery_continuations_retry_interrupted_flushes() {
+    let mut db = database().await;
+    assert!(queue(&mut db, 2, "flush", 0, None).await);
+    assert!(
+        accepts(
+            &mut db,
+            "UPDATE runs SET status = 'interrupted'
+             WHERE id = X'02020202020202020202020202020202'"
+        )
+        .await
+    );
+    assert!(queue(&mut db, 3, "prompt", 0, None).await);
+    assert!(
+        accepts(
+            &mut db,
+            "UPDATE runs SET status = 'interrupted'
+             WHERE id = X'03030303030303030303030303030303'"
+        )
+        .await
+    );
+    assert!(
+        accepts(
+            &mut db,
+            r#"INSERT INTO runs (id, thread, kind, status, priority, retries, prompt_json)
+               VALUES (X'04040404040404040404040404040404',
+                       X'01010101010101010101010101010101', 'flush', 'queued', 1,
+                       X'02020202020202020202020202020202',
+                       '{"text":"Continue from where you left off.","refs":[]}')"#
+        )
+        .await,
+        "a flush continuation could not retry an interrupted flush"
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            r#"INSERT INTO runs (id, thread, kind, status, priority, retries, prompt_json)
+               VALUES (X'05050505050505050505050505050505',
+                       X'01010101010101010101010101010101', 'flush', 'queued', 1,
+                       X'03030303030303030303030303030303',
+                       '{"text":"Continue from where you left off.","refs":[]}')"#
+        )
+        .await,
+        "a flush continuation retried a non-flush prompt"
+    );
+}
+
+/// Inserts a queued run `id` of `kind` on `thread`, returning whether the
+/// schema accepted it.
+async fn run_on(db: &mut SqliteConnection, id: u8, thread: [u8; 16], kind: &str) -> bool {
+    sqlx::query(
+        "INSERT INTO runs (id, thread, kind, status, prompt_json)
+         VALUES (?1, ?2, ?3, 'queued', '{\"text\":\"hello\",\"refs\":[]}')",
+    )
+    .bind([id; 16].as_slice())
+    .bind(thread.as_slice())
+    .bind(kind)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// Inserts a firing row, returning whether the schema accepted it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a firing row names its bot, source, name, occurrence, kind, and optional run"
+)]
+async fn firing(
+    db: &mut SqliteConnection,
+    bot: &str,
+    source: &str,
+    name: &str,
+    scheduled: i64,
+    kind: &str,
+    run: Option<[u8; 16]>,
+) -> bool {
+    sqlx::query(
+        "INSERT INTO schedule_firings (bot, source, name, scheduled, kind, run)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(bot)
+    .bind(source)
+    .bind(name)
+    .bind(scheduled)
+    .bind(kind)
+    .bind(run.map(|id| id.to_vec()))
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// Schedule firings are anchored or fire a schedule run on the bot's home or
+/// an isolated child thread, namespaced by source.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of every firing shape reads clearer together"
+)]
+async fn schedule_firings_anchor_or_fire_on_the_bots_threads() {
+    let mut db = database().await;
+    assert!(run_on(&mut db, 20, BOT_THREAD, "schedule").await);
+    assert!(run_on(&mut db, 22, BOT_THREAD, "prompt").await);
+    assert!(run_on(&mut db, 23, THREAD, "schedule").await);
+    sqlx::query(
+        "INSERT INTO threads (id, title, user_title, harness, cwd, parent, updated_at)
+         VALUES (?1, 'isolated', 0, 'echo', '/', ?2, 0)",
+    )
+    .bind([10_u8; 16].as_slice())
+    .bind(BOT_THREAD.as_slice())
+    .execute(&mut db)
+    .await
+    .expect("insert an isolated schedule thread");
+    assert!(run_on(&mut db, 21, [10; 16], "schedule").await);
+    assert!(run_on(&mut db, 25, [10; 16], "schedule").await);
+    sqlx::query(
+        "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, bot)
+         VALUES (?1, 'other', 0, 'echo', '/', 0, 'other')",
+    )
+    .bind([11_u8; 16].as_slice())
+    .execute(&mut db)
+    .await
+    .expect("insert another bot home");
+    assert!(run_on(&mut db, 24, [11; 16], "schedule").await);
+
+    assert!(
+        firing(&mut db, "keeper", "config", "tick", 1, "anchored", None).await,
+        "a fresh schedule could not anchor"
+    );
+    assert!(
+        firing(
+            &mut db,
+            "keeper",
+            "config",
+            "tick",
+            2,
+            "fired",
+            Some([20; 16])
+        )
+        .await,
+        "a home schedule run was not accepted as a firing"
+    );
+    assert!(
+        firing(
+            &mut db,
+            "keeper",
+            "repo",
+            "tick",
+            2,
+            "fired",
+            Some([25; 16])
+        )
+        .await,
+        "an isolated schedule run with the same name under another source was rejected"
+    );
+    assert!(
+        firing(
+            &mut db,
+            "keeper",
+            "config",
+            "tick",
+            3,
+            "fired",
+            Some([21; 16])
+        )
+        .await,
+        "an isolated child schedule run was rejected"
+    );
+    assert!(
+        !firing(&mut db, "keeper", "config", "tick", 1, "anchored", None).await,
+        "a duplicate firing was accepted"
+    );
+    assert!(
+        !firing(
+            &mut db,
+            "keeper",
+            "config",
+            "tick",
+            4,
+            "anchored",
+            Some([20; 16])
+        )
+        .await,
+        "an anchored firing with a run was accepted"
+    );
+    assert!(
+        !firing(&mut db, "keeper", "config", "tick", 5, "fired", None).await,
+        "a fired row without a run was accepted"
+    );
+    assert!(
+        !firing(
+            &mut db,
+            "keeper",
+            "config",
+            "tick",
+            6,
+            "fired",
+            Some([22; 16])
+        )
+        .await,
+        "a non-schedule run was accepted as a schedule firing"
+    );
+    assert!(
+        !firing(
+            &mut db,
+            "keeper",
+            "config",
+            "tick",
+            7,
+            "fired",
+            Some([23; 16])
+        )
+        .await,
+        "a schedule run on an unrelated thread was accepted"
+    );
+    assert!(
+        !firing(
+            &mut db,
+            "keeper",
+            "config",
+            "tick",
+            8,
+            "fired",
+            Some([24; 16])
+        )
+        .await,
+        "another bot's schedule run was accepted"
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            "UPDATE schedule_firings SET kind = 'fired', run = X'14141414141414141414141414141414'
+             WHERE bot = 'keeper' AND source = 'config' AND name = 'tick' AND scheduled = 1"
+        )
+        .await,
+        "an anchored firing was updated"
+    );
+}
+
+/// Inserts reminder `id` with `origin_json`, returning whether the schema
+/// accepted it.
+async fn reminder(db: &mut SqliteConnection, id: u8, origin: Option<&str>) -> bool {
+    sqlx::query(
+        "INSERT INTO reminders (id, bot, due, text, origin_json)
+         VALUES (?1, 'keeper', 0, 'hello', ?2)",
+    )
+    .bind([id; 16].as_slice())
+    .bind(origin)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// A reminder's origin is a JSON object or absent, immutable once stored.
+#[tokio::test]
+async fn reminders_origin_json_must_be_an_object() {
+    let mut db = database().await;
+    assert!(
+        reminder(&mut db, 2, None).await,
+        "a reminder without an origin was rejected"
+    );
+    assert!(
+        reminder(
+            &mut db,
+            3,
+            Some(r#"{"kind":"discord","bot":"keeper","message":"123"}"#)
+        )
+        .await,
+        "a reminder with a Discord origin object was rejected"
+    );
+    assert!(
+        !reminder(&mut db, 4, Some("not json")).await,
+        "a malformed origin JSON was accepted"
+    );
+    assert!(
+        !reminder(&mut db, 5, Some("[]")).await,
+        "an array origin was accepted"
+    );
+    assert!(
+        !reminder(&mut db, 6, Some(r#""text""#)).await,
+        "a scalar origin was accepted"
+    );
+    assert!(
+        !accepts(
+            &mut db,
+            "UPDATE reminders SET origin_json = '{\"kind\":\"discord\",\"bot\":\"keeper\",\"message\":\"9\"}'
+             WHERE id = X'03030303030303030303030303030303'"
+        )
+        .await,
+        "a reminder's origin changed after it was set"
+    );
+}
+
+/// Inserts a Discord destination for `run` of `keeper`'s `m1`, returning
+/// whether the schema accepted it.
+async fn destination(db: &mut SqliteConnection, run: [u8; 16]) -> bool {
+    sqlx::query("INSERT INTO discord_destinations (run, bot, message) VALUES (?1, 'keeper', 'm1')")
+        .bind(run.as_slice())
+        .execute(db)
+        .await
+        .is_ok()
+}
+
+/// Inserts an answer outbox part for `run`, returning whether the schema
+/// accepted it.
+async fn outbox_answer(
+    db: &mut SqliteConnection,
+    id: u8,
+    run: [u8; 16],
+    part: i64,
+    entry: Option<&[u8]>,
+) -> bool {
+    sqlx::query(
+        "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, run, entry, kind)
+         VALUES (?1, 'keeper', 'm1', ?2, 'c1', 'hi', ?3, ?4, 'answer')",
+    )
+    .bind([id; 16].as_slice())
+    .bind(part)
+    .bind(run.as_slice())
+    .bind(entry)
+    .execute(db)
+    .await
+    .is_ok()
+}
+
+/// An outbox answer is unique per run and part even when its entry is NULL.
+#[tokio::test]
+async fn discord_outbox_answers_deduplicate_without_an_entry() {
+    let mut db = database().await;
+    sqlx::query(
+        "INSERT INTO discord_messages (bot, message, channel) VALUES ('keeper', 'm1', 'c1')",
+    )
+    .execute(&mut db)
+    .await
+    .expect("insert a received message");
+    assert!(
+        outbox_answer(&mut db, 2, [20; 16], 0, None).await,
+        "an answer with no entry was rejected"
+    );
+    assert!(
+        !outbox_answer(&mut db, 3, [20; 16], 0, None).await,
+        "a duplicate answer with a NULL entry was accepted"
+    );
+    assert!(
+        outbox_answer(&mut db, 4, [21; 16], 0, None).await,
+        "another run's answer with the same part was rejected"
+    );
+}
+
+/// A reminder's run and a message's continuation may carry a Discord
+/// destination; a flush run never can.
+#[tokio::test]
+async fn discord_destinations_serve_messages_continuations_and_reminders() {
+    let mut db = database().await;
+    sqlx::query(
+        "INSERT INTO discord_messages (bot, message, channel) VALUES ('keeper', 'm1', 'c1')",
+    )
+    .execute(&mut db)
+    .await
+    .expect("insert a received message");
+    assert!(run_on(&mut db, 20, BOT_THREAD, "reminder").await);
+    assert!(run_on(&mut db, 21, BOT_THREAD, "flush").await);
+    assert!(
+        destination(&mut db, [20; 16]).await,
+        "a reminder run could not answer its origin"
+    );
+    assert!(
+        !destination(&mut db, [21; 16]).await,
+        "a flush run accepted a Discord destination"
+    );
+}

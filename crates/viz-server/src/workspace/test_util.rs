@@ -36,7 +36,7 @@ use super::{
     columns::ObservedSession,
     db::{Tx, TxCommit},
     delegations,
-    delivery::{ClaimInput, Draft as ClaimDraft},
+    delivery::{ClaimInput, Draft as ClaimDraft, Preamble},
     drafts, git,
     projects::StoredProject,
     reconcile, requests,
@@ -807,6 +807,7 @@ impl Sim {
                             draft: ClaimDraft {
                                 instructions: None,
                                 message: viz_acp::FrozenPrompt::default(),
+                                preamble: Preamble::Full,
                             },
                         },
                     )
@@ -895,6 +896,7 @@ impl Sim {
             config,
             setup: viz_acp::SessionSetup::new(&self.config.cwd),
             operation: viz_acp::OpenSession::New,
+            fallback_instructions: viz_acp::FallbackInstructions::Owed,
             events: viz_acp::ClientEvents {
                 requests: None,
                 notices: None,
@@ -974,6 +976,29 @@ impl Sim {
 
 /// The prompt a silent-interruption recovery continuation sends.
 pub const RESUME_PROMPT: &str = runs::RESUME_PROMPT;
+
+/// The Hermes grace verdict for one schedule query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleDue {
+    /// The latest missed occurrence fires.
+    Fire(jiff::Timestamp),
+    /// The latest missed occurrence is stale; the schedule anchors instead.
+    Stale,
+    /// Nothing came due since the last firing or anchor.
+    Nothing,
+}
+
+impl ScheduleDue {
+    /// Evaluates `cron` in `tz`, counting from `since`, at `now`.
+    pub fn evaluate(
+        cron: &str,
+        tz: Option<&str>,
+        since: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<Self, TestError> {
+        super::bots::schedules::schedule_due(cron, tz, since, now).map_err(TestError::from)
+    }
+}
 
 /// A write transaction for harness-seeded mutations.
 pub struct TestTx {

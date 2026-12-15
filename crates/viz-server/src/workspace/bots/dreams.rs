@@ -32,7 +32,7 @@ use viz_protocol::{
 use super::{
     super::{StoredId, Work, Workspace, runs, threads, transcript},
     RepoOp,
-    schedules::{FirstSeen, Timer, Timing},
+    schedules::{Due as ScheduleDue, FirstSeen, Timing},
 };
 use crate::error::Error;
 
@@ -386,14 +386,14 @@ impl Workspace {
         let since = self
             .last_scheduled_dream(bot)
             .await?
-            .unwrap_or_else(|| *first_seen.entry((bot.clone(), Timer::Dream)).or_insert(now));
+            .unwrap_or_else(|| *first_seen.entry(bot.clone()).or_insert(now));
         let Some(occurrences) = timing.after(since) else {
             return Ok(Due::Never);
         };
         Ok(match (occurrences.due(now), occurrences.next(now)) {
-            (Some(at), _) => Due::Now(Trigger::Schedule { at }),
-            (None, Some(next)) => Due::Later(next),
-            (None, None) => Due::Never,
+            (ScheduleDue::Fire(at), _) => Due::Now(Trigger::Schedule { at }),
+            (ScheduleDue::Stale | ScheduleDue::Nothing, Some(next)) => Due::Later(next),
+            (ScheduleDue::Stale | ScheduleDue::Nothing, None) => Due::Never,
         })
     }
 

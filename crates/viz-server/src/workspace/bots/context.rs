@@ -24,9 +24,16 @@ use super::{
 };
 use crate::error::Error;
 
-/// The most of one part a run sends; a longer part is cut, and the bot told
-/// to read the rest from its file.
+/// The most of a general capsule part (the skills index or owner profile) a
+/// run sends; a longer part is cut, and the bot told to read the rest from its
+/// files.
 const PART_BYTES: usize = 16 * 1024;
+
+/// The hard UTF-8 byte cap on `SOUL.md` in a capsule.
+const SOUL_BYTES: usize = 4 * 1024;
+
+/// The default Unicode-scalar cap on `MEMORY.md` in a capsule.
+pub(super) const DEFAULT_MEMORY_CHARS: usize = 2_200;
 
 /// What a home run tells its session of the bot's files, read before the
 /// transaction that binds the run and completes it.
@@ -98,22 +105,43 @@ impl Capsule {
         })
     }
 
-    /// Its parts from its files.
-    fn parts(&self) -> [Part<'_>; 3] {
+    /// Its parts from its files, rendered under `memory_chars`.
+    fn parts(&self, memory_chars: usize) -> [Part<'_>; 3] {
         [
-            Part::new("SOUL.md", self.soul.as_deref()),
-            Part::new("MEMORY.md", self.memory.as_deref()),
-            Part::new("Skills", self.skills.as_deref()),
+            Part::new(
+                "SOUL.md",
+                self.soul.as_deref(),
+                Budget::Bytes {
+                    max: SOUL_BYTES,
+                    notice: "SOUL.md exceeds its 4 KiB budget; read SOUL.md for the rest",
+                },
+            ),
+            Part::new(
+                "MEMORY.md",
+                self.memory.as_deref(),
+                Budget::Memory {
+                    chars: memory_chars,
+                },
+            ),
+            Part::new(
+                "Skills",
+                self.skills.as_deref(),
+                Budget::Bytes {
+                    max: PART_BYTES,
+                    notice: "cut short; read the files for the rest",
+                },
+            ),
         ]
     }
 
     /// Everything, for a session that has seen nothing of the bot.
-    fn introduce(&self, bot: &BotHandle, profile: &Profile) -> String {
-        let [soul, memory, skills] = self.parts();
+    fn introduce(&self, bot: &BotHandle, profile: &Profile, memory_chars: usize) -> String {
+        let [soul, memory, skills] = self.parts(memory_chars);
         let mut sections = vec![format!(
             "You are the bot @{bot}. Your working directory is your own Git repository: edit \
              its files to change your soul, memory and skills, and viz commits them after each \
-             run."
+             run. Keep durable facts in MEMORY.md within its budget and daily notes in \
+             memory/YYYY-MM-DD.md. Reply NO_REPLY when no outbound message is needed."
         )];
         sections.extend(
             [soul, profile.part(), memory, skills]
@@ -124,13 +152,22 @@ impl Capsule {
         sections.join("\n\n")
     }
 
-    /// What changed since `then`, with the profile when it changed too.
-    fn changes_since(&self, then: &Self, profile: Option<&Profile>) -> Option<String> {
+    /// What changed since `then`, with the profile when it changed too. Parts
+    /// compare their rendered projections under the delivered
+    /// `then_memory_chars` and current `memory_chars`, so a budget change
+    /// re-renders `MEMORY.md`.
+    fn changes_since(
+        &self,
+        then: &Self,
+        then_memory_chars: usize,
+        profile: Option<&Profile>,
+        memory_chars: usize,
+    ) -> Option<String> {
         let changed: Vec<_> = self
-            .parts()
+            .parts(memory_chars)
             .into_iter()
-            .zip(then.parts())
-            .filter(|(now, then)| now.text != then.text)
+            .zip(then.parts(then_memory_chars))
+            .filter(|(now, then)| now.render() != then.render())
             .map(|(now, _)| now)
             .chain(profile.map(Profile::part))
             .collect();
@@ -143,35 +180,116 @@ impl Capsule {
     }
 }
 
-/// One part of a bot a session is told: its heading and text, or `None`
-/// once removed.
+/// One part of a bot a session is told: its heading, text, and budget.
+#[derive(Debug, Clone, Copy)]
 struct Part<'a> {
     heading: &'static str,
     text: Option<&'a str>,
+    budget: Budget,
+}
+
+/// How much of one part a run shows.
+#[derive(Debug, Clone, Copy)]
+enum Budget {
+    /// A UTF-8 byte cap, cut at a character boundary with `notice` after it.
+    Bytes { max: usize, notice: &'static str },
+    /// A Unicode-scalar cap on `MEMORY.md`, with its Hermes usage header and
+    /// an over-budget note.
+    Memory { chars: usize },
 }
 
 impl<'a> Part<'a> {
-    const fn new(heading: &'static str, text: Option<&'a str>) -> Self {
-        Self { heading, text }
+    const fn new(heading: &'static str, text: Option<&'a str>, budget: Budget) -> Self {
+        Self {
+            heading,
+            text,
+            budget,
+        }
     }
 
-    /// The part under its heading, cut to [`PART_BYTES`].
+    /// The part under its heading, within its budget.
     fn render(&self) -> String {
         let heading = self.heading;
-        let Some(text) = self.text.map(str::trim) else {
+        let Some(raw) = self.text else {
             return format!("## {heading}\n\n(removed)");
         };
-        if text.len() <= PART_BYTES {
-            return format!("## {heading}\n\n{text}");
+        let text = raw.trim();
+        match self.budget {
+            Budget::Bytes { max, notice } => {
+                if text.len() <= max {
+                    return format!("## {heading}\n\n{text}");
+                }
+                let end = Self::cut_bytes(text, max);
+                format!("## {heading}\n\n{}\n\n({notice})", &text[..end])
+            }
+            Budget::Memory { chars } => {
+                let usage = MemoryUsage::new(text.chars().count(), chars);
+                let header = usage.header();
+                if usage.count <= chars {
+                    return format!("## {heading}\n\n{header}\n\n{text}");
+                }
+                let body: String = text.chars().take(chars).collect();
+                format!(
+                    "## {heading}\n\n{header}\n\n{body}\n\n(cut short: MEMORY.md is over \
+                     its {chars}-char budget; prune MEMORY.md and move daily logs to \
+                     memory/YYYY-MM-DD.md)"
+                )
+            }
         }
-        let mut end = PART_BYTES;
+    }
+
+    /// The largest character boundary of `text` at or below `max`.
+    fn cut_bytes(text: &str, max: usize) -> usize {
+        let mut end = max.min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
+        end
+    }
+}
+
+/// `MEMORY.md`'s usage against its character cap, as the capsule header shows
+/// it.
+#[derive(Debug, Clone, Copy)]
+struct MemoryUsage {
+    count: usize,
+    cap: usize,
+}
+
+impl MemoryUsage {
+    const fn new(count: usize, cap: usize) -> Self {
+        Self { count, cap }
+    }
+
+    /// Whole percent of the cap used, rounded down.
+    const fn percent(self) -> usize {
+        match self.count.saturating_mul(100).checked_div(self.cap) {
+            Some(percent) => percent,
+            None => 0,
+        }
+    }
+
+    /// The Hermes-style header, such as `[MEMORY 61% — 1,342/2,200 chars]`.
+    fn header(self) -> String {
         format!(
-            "## {heading}\n\n{}\n\n(cut short; read the file for the rest)",
-            &text[..end]
+            "[MEMORY {}% — {}/{} chars]",
+            self.percent(),
+            Self::separated(self.count),
+            Self::separated(self.cap)
         )
+    }
+
+    /// `value` in decimal with thousands separators.
+    fn separated(value: usize) -> String {
+        let digits = value.to_string();
+        let mut separated = String::with_capacity(digits.len() + digits.len() / 3);
+        for (index, digit) in digits.chars().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                separated.push(',');
+            }
+            separated.push(digit);
+        }
+        separated
     }
 }
 
@@ -207,7 +325,14 @@ impl Profile {
     }
 
     fn part(&self) -> Part<'_> {
-        Part::new("Base instructions and owner profile", self.text.as_deref())
+        Part::new(
+            "Base instructions and owner profile",
+            self.text.as_deref(),
+            Budget::Bytes {
+                max: PART_BYTES,
+                notice: "cut short; read the files for the rest",
+            },
+        )
     }
 }
 
@@ -265,22 +390,29 @@ impl Workspace {
             return Ok(None);
         };
         let bot: BotHandle = bot.parse().map_err(Error::corrupt)?;
+        let memory_chars = self.bots.declared(&bot)?.memory_chars;
         let cancel = CancellationToken::new();
         let revision = self.bots.head(bot.clone()).await?;
         let repository = Repository::discover(&self.bots.path(&bot), &cancel).await?;
         let now = Capsule::at(&repository, &revision, &cancel).await?;
         let profile = Profile::read(&self.bots, &bot).await?;
         let files = match &seen {
-            None => Some(now.introduce(&bot, &profile)),
+            None => Some(now.introduce(&bot, &profile, memory_chars)),
             Some(seen) => {
                 let then = Capsule::at(&repository, &seen.revision, &cancel).await?;
-                now.changes_since(&then, (profile.digest != seen.profile).then_some(&profile))
+                now.changes_since(
+                    &then,
+                    seen.memory_chars,
+                    (profile.digest != seen.profile).then_some(&profile),
+                    memory_chars,
+                )
             }
         };
         Ok(Some(Briefing {
             briefed: Briefed {
                 revision,
                 profile: profile.digest,
+                memory_chars,
             },
             files,
         }))
@@ -300,12 +432,14 @@ async fn introduce_message(
         Origin::Message => "from your owner on Discord",
         Origin::Reminder => "a reminder you set",
         Origin::Schedule => "from one of your schedules",
+        Origin::Flush => "a request to save your memory before compaction",
         Origin::Resume
         | Origin::Unprompted
         | Origin::Configure
         | Origin::Switch
         | Origin::Open
-        | Origin::Repo => {
+        | Origin::Repo
+        | Origin::Compact => {
             return Ok(None);
         }
     };

@@ -45,6 +45,10 @@ pub(super) enum Origin {
     Schedule,
     /// A direct message from a bot's owner, received in its home.
     Message,
+    /// A silent home turn before compaction, saving durable facts.
+    Flush,
+    /// A user's `/compact` slash command, delivered verbatim as its own turn.
+    Compact,
     /// A model or option change applied in queue order.
     Configure,
     /// A harness switch applied in queue order.
@@ -64,6 +68,8 @@ impl Origin {
             Self::Reminder => "reminder",
             Self::Schedule => "schedule",
             Self::Message => "message",
+            Self::Flush => "flush",
+            Self::Compact => "compact",
             Self::Configure => "configure",
             Self::Switch => "switch",
             Self::Open => "open",
@@ -79,6 +85,8 @@ impl Origin {
             "reminder" => Self::Reminder,
             "schedule" => Self::Schedule,
             "message" => Self::Message,
+            "flush" => Self::Flush,
+            "compact" => Self::Compact,
             "configure" => Self::Configure,
             "switch" => Self::Switch,
             "open" => Self::Open,
@@ -89,9 +97,13 @@ impl Origin {
 
     const fn wire(self) -> Option<RunKind> {
         match self {
-            Self::Prompt | Self::Resume | Self::Reminder | Self::Schedule | Self::Message => {
-                Some(RunKind::Prompt)
-            }
+            Self::Prompt
+            | Self::Resume
+            | Self::Reminder
+            | Self::Schedule
+            | Self::Message
+            | Self::Flush
+            | Self::Compact => Some(RunKind::Prompt),
             Self::Unprompted => Some(RunKind::Unprompted),
             Self::Configure | Self::Switch | Self::Open | Self::Repo => None,
         }
@@ -733,6 +745,53 @@ pub(super) async fn enqueue_message(
     .await
 }
 
+/// Whether `prompt` is the `/compact` slash command at index 0: exactly
+/// `/compact`, or `/compact` followed by ASCII whitespace and arguments.
+pub(super) fn is_compact_command(prompt: &Prompt) -> bool {
+    let text = prompt.text.as_str();
+    text == "/compact"
+        || text
+            .strip_prefix("/compact")
+            .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_whitespace()))
+}
+
+/// Queues the standalone `/compact` slash command in `thread`, never merging
+/// it with another prompt.
+pub(super) async fn enqueue_compact(
+    tx: &mut Tx,
+    thread: ThreadId,
+    prompt: &Prompt,
+) -> Result<RunId, Error> {
+    enqueue(
+        tx,
+        thread,
+        NewRun {
+            origin: Origin::Compact,
+            ..NewRun::new(prompt)
+        },
+    )
+    .await
+}
+
+/// The silent instruction a pre-compaction flush sends the bot.
+pub(super) const FLUSH_PROMPT: &str = "Your context is about to be compacted. Save any durable \
+facts worth keeping to MEMORY.md (staying within its budget) or as daily notes in \
+memory/YYYY-MM-DD.md now, then reply NO_REPLY.";
+
+/// Queues a silent pre-compaction flush in a bot's home `thread`.
+pub(super) async fn enqueue_flush(tx: &mut Tx, thread: ThreadId) -> Result<RunId, Error> {
+    let prompt = Prompt::new(FLUSH_PROMPT);
+    enqueue(
+        tx,
+        thread,
+        NewRun {
+            origin: Origin::Flush,
+            ..NewRun::new(&prompt)
+        },
+    )
+    .await
+}
+
 /// Who queued `run`.
 pub(super) async fn origin(db: &mut SqliteConnection, run: RunId) -> Result<Origin, Error> {
     let run_key = run.stored();
@@ -740,6 +799,27 @@ pub(super) async fn origin(db: &mut SqliteConnection, run: RunId) -> Result<Orig
         .fetch_one(&mut *db)
         .await?;
     Origin::parse(&kind)
+}
+
+/// Whether `run` is a silent maintenance turn: a `flush` run (including
+/// recovery continuations that keep its kind), or a `resume` retrying one.
+pub(in crate::workspace) async fn is_silent(
+    db: &mut SqliteConnection,
+    run: RunId,
+) -> Result<bool, Error> {
+    let run_key = run.stored();
+    let silent: i64 = sqlx::query_scalar!(
+        "WITH RECURSIVE chain(id, kind, retries) AS (
+             SELECT id, kind, retries FROM runs WHERE id = ?1
+             UNION ALL
+             SELECT r.id, r.kind, r.retries FROM runs r JOIN chain c ON r.id = c.retries
+         )
+         SELECT EXISTS (SELECT 1 FROM chain WHERE kind = 'flush') != 0",
+        run_key
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(silent != 0)
 }
 
 /// Records user input on `thread`: appends to its single pending user input
@@ -751,6 +831,17 @@ pub(super) async fn enqueue_user_input(
     steers: Option<RunId>,
 ) -> Result<RunId, Error> {
     let thread_key = thread.stored();
+    let is_bot_home = sqlx::query_scalar!("SELECT bot FROM threads WHERE id = ?1", thread_key)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+        .is_some();
+    if is_compact_command(prompt) {
+        if is_bot_home {
+            enqueue_flush(tx, thread).await?;
+        }
+        return enqueue_compact(tx, thread, prompt).await;
+    }
     let pending = sqlx::query!(
         "SELECT id, prompt_json FROM runs r
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
@@ -759,7 +850,7 @@ pub(super) async fn enqueue_user_input(
            AND NOT EXISTS (SELECT 1 FROM runs c
                            WHERE c.thread = r.thread AND c.seq > r.seq
                              AND c.status IN ('queued', 'running')
-                             AND c.kind IN ('configure', 'switch', 'open', 'repo'))",
+                             AND c.kind IN ('configure', 'switch', 'open', 'repo', 'flush', 'compact'))",
         thread_key,
     )
     .fetch_optional(&mut **tx)
@@ -954,12 +1045,18 @@ pub(super) struct PromptHead<Start = QueuedStart> {
     prompt: Prompt,
     start: Start,
     retry: Option<Retried>,
+    origin: Origin,
 }
 
 impl<Start> PromptHead<Start> {
     /// The prompt queued on it.
     pub(super) const fn prompt(&self) -> &Prompt {
         &self.prompt
+    }
+
+    /// What queued the run.
+    pub(super) const fn origin(&self) -> Origin {
+        self.origin
     }
 }
 
@@ -1011,7 +1108,10 @@ impl Sources {
             ))
         };
         Ok(match origin {
-            Origin::Prompt | Origin::Resume | Origin::Unprompted => PromptCause::User,
+            Origin::Prompt | Origin::Resume | Origin::Unprompted | Origin::Compact => {
+                PromptCause::User
+            }
+            Origin::Flush => PromptCause::Flush,
             Origin::Reminder => PromptCause::Reminder {
                 reminder: ReminderId::from_stored(&self.reminder.ok_or_else(missing)?)?,
             },
@@ -1078,7 +1178,9 @@ impl QueuedHead {
             | Origin::Unprompted
             | Origin::Reminder
             | Origin::Schedule
-            | Origin::Message) => Ok(Head::Prompt(self.prompt_head(db, id, origin).await?)),
+            | Origin::Message
+            | Origin::Flush
+            | Origin::Compact) => Ok(Head::Prompt(self.prompt_head(db, id, origin).await?)),
         }
     }
 
@@ -1121,6 +1223,7 @@ impl QueuedHead {
             prompt,
             start,
             retry: retried(db, self.retries).await?,
+            origin,
         })
     }
 }
@@ -1200,6 +1303,7 @@ impl PromptHead {
             prompt: self.prompt,
             start,
             retry: self.retry,
+            origin: self.origin,
         })
     }
 }
@@ -1240,6 +1344,7 @@ impl PromptHead<StagedStart> {
             prompt,
             start,
             retry,
+            ..
         } = self;
         let entry = match start {
             StagedStart::Existing(entry) => entry,
@@ -1689,13 +1794,16 @@ impl BoundAttempt {
         })
     }
 
-    /// The newest entry this attempt's session had seen when its turn began,
-    /// when the turn is a prompt: the entry a compaction in it covers through.
-    pub(super) async fn turn(&self, db: &mut SqliteConnection) -> Result<Option<EntryId>, Error> {
+    /// The newest entry this attempt's session had seen when its turn began
+    /// (when the turn is a prompt) and what queued the run.
+    pub(super) async fn turn(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<Option<(Option<EntryId>, Origin)>, Error> {
         let run_key = self.run.stored();
         let thread_key = self.thread.stored();
         let row = sqlx::query!(
-            "SELECT r.prompt_entry, e.kind AS \"turn_kind?\"
+            "SELECT r.prompt_entry, r.kind, e.kind AS \"turn_kind?\"
              FROM runs r
              LEFT JOIN entries e ON e.id = r.prompt_entry
              WHERE r.id = ?1 AND r.thread = ?2",
@@ -1707,12 +1815,13 @@ impl BoundAttempt {
         let Some(row) = row else {
             return Ok(None);
         };
-        match (&row.prompt_entry, row.turn_kind.as_deref()) {
+        let entry = match (&row.prompt_entry, row.turn_kind.as_deref()) {
             (Some(entry), Some(kind)) if !matches!(kind, "continued" | "resumed") => {
-                Ok(Some(EntryId::from_stored(entry)?))
+                Some(EntryId::from_stored(entry)?)
             }
-            (None | Some(_), _) => Ok(None),
-        }
+            (None | Some(_), _) => None,
+        };
+        Ok(Some((entry, Origin::parse(&row.kind)?)))
     }
 
     /// Records that a v2 harness accepted this run's prompt as `message` in
@@ -2034,16 +2143,17 @@ pub(super) async fn steer_requested(db: &mut SqliteConnection, run: RunId) -> Re
         != 0)
 }
 
-/// A resume is the third silent interruption if the last two turns were
-/// interrupted, the second was itself a resume, and no agent transcript or
-/// tool update was committed since the first began. A fresh prompt starts
-/// its own sequence. Settlement order follows execution even when queued
-/// prompts take priority over resumes.
+/// A recovery continuation is the third silent interruption if the last two
+/// turns were interrupted, the second was itself a continuation (a resume or
+/// a flush recovery), and no agent transcript or tool update was committed
+/// since the first began. A fresh prompt starts its own sequence. Settlement
+/// order follows execution even when queued prompts take priority over
+/// continuations.
 async fn resume_limit_reached(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
     let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
         r#"WITH recent AS (
-               SELECT r.kind, r.status, r.prompt_entry, e.seq AS end_seq
+               SELECT r.kind, r.status, r.prompt_entry, r.priority, e.seq AS end_seq
                FROM runs r JOIN entries e ON e.id = r.end_entry
                WHERE r.thread = ?1 AND r.end_entry IS NOT NULL
                ORDER BY e.seq DESC LIMIT 2
@@ -2051,7 +2161,7 @@ async fn resume_limit_reached(db: &mut SqliteConnection, thread: ThreadId) -> Re
            SELECT EXISTS (
                SELECT 1 FROM recent first JOIN recent second ON first.end_seq < second.end_seq
                WHERE first.status = 'interrupted' AND second.status = 'interrupted'
-                 AND second.kind = 'resume'
+                 AND (second.kind = 'resume' OR (second.kind = 'flush' AND second.priority = 1))
                  AND NOT EXISTS (
                      SELECT 1 FROM entries
                      WHERE thread = ?1 AND kind = 'transcript'
@@ -2081,10 +2191,18 @@ pub(super) async fn recover_with(
 ) -> Result<(), Error> {
     requests::withdraw_pending(tx, None, viz_protocol::Withdrawal::Restarted).await?;
     let running = sqlx::query!(
-        "SELECT r.id, r.thread, r.kind, r.retries,
+        "SELECT r.id, r.thread, r.kind, r.retries, r.priority,
             r.stop_requested_at IS NOT NULL AS stopped,
             r.accepted_message IS NOT NULL AS \"accepted!: bool\",
-            COALESCE(t.bot, d.bot) AS \"owner_bot: String\"
+            COALESCE(
+                t.bot,
+                d.bot,
+                (SELECT f.bot
+                   FROM schedule_firings f
+                   JOIN runs sr ON sr.id = f.run
+                  WHERE sr.thread = r.thread
+                  LIMIT 1)
+            ) AS \"owner_bot: String\"
          FROM runs r
          JOIN threads t ON t.id = r.thread
          LEFT JOIN dreams d ON d.thread = t.id
@@ -2097,6 +2215,8 @@ pub(super) async fn recover_with(
         let run = RunId::from_stored(&row.id)?;
         let thread = ThreadId::from_stored(&row.thread)?;
         let origin = Origin::parse(&row.kind)?;
+        let recovery = origin == Origin::Resume
+            || (origin == Origin::Flush && row.priority == Priority::Recovery.stored());
         let undeclared_bot = row
             .owner_bot
             .as_deref()
@@ -2107,7 +2227,7 @@ pub(super) async fn recover_with(
         }
         if row.stopped == 0
             && !undeclared_bot
-            && origin == Origin::Resume
+            && recovery
             && resume_limit_reached(tx, thread).await?
         {
             settlement.end.error = Some(
@@ -2120,11 +2240,16 @@ pub(super) async fn recover_with(
         BoundAttempt::settle_running(tx, run, settlement, Watched::Unwatched).await?;
         let retries = retry_target(origin, row.accepted, run, row.retries.as_deref())?;
         if row.stopped == 0 && !undeclared_bot {
+            let continuation_origin = if origin == Origin::Flush {
+                Origin::Flush
+            } else {
+                Origin::Resume
+            };
             let continuation = enqueue(
                 tx,
                 thread,
                 NewRun {
-                    origin: Origin::Resume,
+                    origin: continuation_origin,
                     retries,
                     priority: Priority::Recovery,
                     ..NewRun::new(&resume)
@@ -2148,7 +2273,7 @@ pub(super) async fn recover_with(
 ///
 /// A prompt a v2 harness accepted is already in its session, so recovery only
 /// continues it. Otherwise it may not have reached the harness, and a resume
-/// that was itself retrying one keeps retrying it.
+/// or flush recovery that was itself retrying one keeps retrying it.
 fn retry_target(
     origin: Origin,
     accepted: bool,
@@ -2156,16 +2281,27 @@ fn retry_target(
     retries: Option<&[u8]>,
 ) -> Result<Option<RunId>, Error> {
     match origin {
-        Origin::Prompt | Origin::Reminder | Origin::Schedule | Origin::Message if !accepted => {
+        Origin::Prompt
+        | Origin::Reminder
+        | Origin::Schedule
+        | Origin::Message
+        | Origin::Compact
+            if !accepted =>
+        {
             Ok(Some(run))
         }
         Origin::Resume if !accepted => retries.map(RunId::from_stored).transpose(),
+        Origin::Flush if !accepted => {
+            Ok(retries.map(RunId::from_stored).transpose()?.or(Some(run)))
+        }
         Origin::Prompt
         | Origin::Resume
         | Origin::Unprompted
         | Origin::Reminder
         | Origin::Schedule
         | Origin::Message
+        | Origin::Flush
+        | Origin::Compact
         | Origin::Configure
         | Origin::Switch
         | Origin::Open
@@ -2179,11 +2315,29 @@ async fn cancel_undeclared_bot_runs(
     declared_bots: &super::bots::Declarations,
 ) -> Result<(), Error> {
     let queued_bot_runs = sqlx::query!(
-        "SELECT r.id, COALESCE(t.bot, d.bot) AS \"owner_bot!: String\"
+        "SELECT r.id,
+            COALESCE(
+                t.bot,
+                d.bot,
+                (SELECT f.bot
+                   FROM schedule_firings f
+                   JOIN runs sr ON sr.id = f.run
+                  WHERE sr.thread = r.thread
+                  LIMIT 1)
+            ) AS \"owner_bot!: String\"
          FROM runs r
          JOIN threads t ON t.id = r.thread
          LEFT JOIN dreams d ON d.thread = t.id
-         WHERE r.status = 'queued' AND COALESCE(t.bot, d.bot) IS NOT NULL",
+         WHERE r.status = 'queued'
+           AND COALESCE(
+               t.bot,
+               d.bot,
+               (SELECT f.bot
+                  FROM schedule_firings f
+                  JOIN runs sr ON sr.id = f.run
+                 WHERE sr.thread = r.thread
+                 LIMIT 1)
+           ) IS NOT NULL",
     )
     .fetch_all(&mut **tx)
     .await?;

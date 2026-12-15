@@ -11,8 +11,8 @@ use serde_json::Value;
 use sqlx::SqliteConnection;
 use viz_protocol::{
     BlobDigest, Body, Compaction, ContentBlock, ContentKind, EntryAnchor, EntryData, EntryId,
-    LiveTurn, Media, Plan, PlanContent, Segment, SessionMessageRecord, ThreadId, ToolCall,
-    ToolContent, ToolDiff, TranscriptEntry, limits,
+    HistoryHit, HistoryHits, LiveTurn, Media, MessageRef, Plan, PlanContent, Segment,
+    SessionMessageRecord, ThreadId, ToolCall, ToolContent, ToolDiff, TranscriptEntry, limits,
 };
 use viz_transcript::Seed;
 
@@ -137,13 +137,15 @@ impl PreparedEntry {
         let size = self.payload_bytes();
         let patch_key = self.last_patch.map(StoredId::stored);
         let tool_session = session.filter(|_| self.tool_call.is_some());
+        let created_at = super::now();
         let seq = sqlx::query_scalar!(
-            "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
-                payload_bytes, last_patch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO entries (id, thread, created_at, data, kind, tool_session, tool_call,
+                payload_blob, payload_bytes, last_patch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              RETURNING seq AS \"seq!: i64\"",
             id_key,
             thread_key,
+            created_at,
             self.data,
             self.kind,
             tool_session,
@@ -375,8 +377,8 @@ pub(in crate::workspace) async fn clone_entries(
     let source_key = source.stored();
     let dest_key = dest.stored();
     let rows = sqlx::query!(
-        "SELECT seq, id, tool_session, data, rev, kind, tool_call, payload_blob, payload_bytes,
-            last_patch
+        "SELECT seq, id, created_at, tool_session, data, rev, kind, tool_call, payload_blob,
+                payload_bytes, last_patch
          FROM entries
          WHERE thread = ?1
          ORDER BY seq ASC",
@@ -407,12 +409,13 @@ pub(in crate::workspace) async fn clone_entries(
         };
         let last_patch = row.last_patch.as_deref();
         let new_seq = sqlx::query_scalar!(
-            "INSERT INTO entries (id, thread, tool_session, data, rev, kind, tool_call,
+            "INSERT INTO entries (id, thread, created_at, tool_session, data, rev, kind, tool_call,
                 payload_blob, payload_bytes, last_patch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              RETURNING seq AS \"seq!: i64\"",
             new_key,
             dest_key,
+            row.created_at,
             tool_session,
             data,
             row.rev,
@@ -1260,6 +1263,62 @@ pub(crate) async fn search(
             })
         })
         .collect()
+}
+
+/// Searches one thread's indexed transcript with FTS5 for `query`, returning
+/// at most `limit` hits in relevance order. Empty or syntactically invalid
+/// queries fail as [`Error::Invalid`].
+pub(crate) async fn search_history(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    query: &str,
+    limit: usize,
+) -> Result<HistoryHits, Error> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(Error::invalid("search query must not be empty"));
+    }
+    let Ok(limit) = i64::try_from(limit) else {
+        return Err(Error::invalid("search limit exceeds SQLite range"));
+    };
+    let thread_key = thread.stored();
+    let query_value = query;
+    let limit_value = limit;
+    let rows = sqlx::query!(
+        "SELECT e.id, e.seq AS \"seq!: i64\", e.created_at,
+                COALESCE(snippet(search_entries, 0, char(1), char(2), '…', 32), '')
+                    AS \"snippet!: String\"
+         FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
+         WHERE search_entries MATCH ?1 AND e.thread = ?2
+         ORDER BY bm25(search_entries), e.id DESC LIMIT ?3",
+        query_value,
+        thread_key,
+        limit_value,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|error| {
+        let invalid = error.as_database_error().and_then(|database| {
+            (database.code().as_deref() == Some("1")).then(|| database.message().to_owned())
+        });
+        invalid.map_or_else(
+            || Error::from(error),
+            |message| Error::invalid(format!("invalid search query: {message}")),
+        )
+    })?;
+    rows.into_iter()
+        .map(|row| {
+            let (snippet, _highlights) = extract_snippet_highlights(&row.snippet);
+            Ok(HistoryHit {
+                message: MessageRef::new(u64::try_from(row.seq).map_err(Error::corrupt)?),
+                entry: EntryId::from_stored(&row.id)?,
+                created_at: jiff::Timestamp::from_millisecond(row.created_at)
+                    .map_err(Error::corrupt)?,
+                snippet,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()
+        .map(|hits| HistoryHits { hits })
 }
 
 /// Strips SQLite FTS5 `char(1)`/`char(2)` highlight markers into structured

@@ -14,7 +14,7 @@ use viz_platform::{ChannelId, Command, MessageId, Reaction, ReactionChange, Reac
 use viz_protocol::{BotHandle, EntryId, MessageRef, RunId};
 
 use super::{
-    super::{StoredId as _, Work, Workspace, delivery::ToldReaction},
+    super::{StoredId as _, Work, Workspace, delivery::ToldReaction, runs},
     outbox::{Current, connected},
 };
 use crate::{error::Error, rpc::AgentAuthority};
@@ -46,6 +46,11 @@ impl Workspace {
         self.db
             .write(move |mut tx| async move {
                 authority.authorize(&mut tx).await?;
+                if let Some(run) = authority.run
+                    && runs::is_silent(&mut tx, run).await?
+                {
+                    return Err(Error::invalid("a silent flush turn cannot react"));
+                }
                 let entry = addressed(&mut tx, &bot, message).await?.entry;
                 let added = sqlx::query!(
                     "INSERT INTO reactions (entry, author, emoji) VALUES (?1, 'bot', ?2)

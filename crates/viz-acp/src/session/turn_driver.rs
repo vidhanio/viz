@@ -37,6 +37,8 @@ use crate::{
 pub struct Prompt {
     /// The exact blocks the harness receives, frozen at claim time.
     pub message: FrozenPrompt,
+    /// Whether those blocks carry the session's pending fallback instructions.
+    pub instructions: InstructionsDelivery,
     /// The live turn's identity; text run keys extend it.
     pub turn: String,
     /// Cancelling sends `session/cancel` at once; the turn then ends
@@ -49,6 +51,16 @@ pub struct Prompt {
     /// An earlier prompt a crash may have left undelivered, which this turn
     /// sends again first. See [`Retry`].
     pub retry: Option<Retry>,
+}
+
+/// Whether a prompt carries the session's pending fallback instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionsDelivery {
+    /// The prompt blocks include the pending instructions; consume them.
+    Carried,
+    /// The prompt is bare and leaves pending instructions owed.
+    Omitted,
 }
 
 /// A prompt interrupted by a crash, retried before the turn's own prompt.
@@ -274,6 +286,7 @@ impl Session {
         }
         let Prompt {
             message,
+            instructions,
             turn,
             cancel,
             steer,
@@ -300,6 +313,11 @@ impl Session {
         };
         let mut outbox = Outbox::new(&mut publish);
         let (outcome, settled, delivered) = self.prompted(&ctx, own, retry, &mut outbox).await;
+        if matches!(instructions, InstructionsDelivery::Carried)
+            && (delivered.is_some() || outcome.is_ok())
+        {
+            self.consume_instructions();
+        }
         self.settle_turn(settled);
         Ok(Finished {
             outcome,

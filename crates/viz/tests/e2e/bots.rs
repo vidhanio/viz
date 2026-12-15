@@ -6,6 +6,15 @@
     reason = "each test is one end-to-end workflow whose steps read in order; \
               splitting a scenario across helpers hides the sequence it proves"
 )]
+#![expect(
+    clippy::excessive_nesting,
+    reason = "end-to-end polling loops and transaction checks read in sequence; \
+              flattening them hides the workflow they prove"
+)]
+#![expect(
+    clippy::type_complexity,
+    reason = "direct SQL projections in the bot tests mirror the columns each feature stores"
+)]
 
 use sqlx::Connection as _;
 
@@ -3330,4 +3339,2028 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Opens a direct SQLite connection to `daemon`'s database.
+async fn open_db(daemon: &Daemon) -> Result<sqlx::SqliteConnection> {
+    let url = format!("sqlite://{}", daemon.database.display());
+    Ok(sqlx::SqliteConnection::connect(&url).await?)
+}
+
+/// Opens bot `handle`'s home thread.
+async fn bot_home(daemon: &Daemon, handle: &str) -> Result<ThreadId> {
+    let (_, home) = daemon.cli_json(&["bot", "home", "--json", handle]).await?;
+    Ok(home["thread"].as_str().context("no home thread")?.parse()?)
+}
+
+/// A run id from its 16 stored bytes.
+fn run_id_from_bytes(bytes: &[u8]) -> Result<RunId> {
+    let bytes: [u8; 16] = bytes
+        .try_into()
+        .map_err(|error| anyhow::anyhow!("a run id is not 16 bytes: {error}"))?;
+    Ok(RunId::from_u128(u128::from_be_bytes(bytes)))
+}
+
+/// Bot `handle`'s repository path.
+async fn bot_repo(daemon: &Daemon, handle: &str) -> Result<PathBuf> {
+    let (_, shown) = daemon.cli_json(&["bot", "show", "--json", handle]).await?;
+    Ok(PathBuf::from(
+        shown["path"].as_str().context("no bot path")?,
+    ))
+}
+
+/// The capsule cuts `SOUL.md` at 4 KiB and `MEMORY.md` at its 2,200-character
+/// budget with a Hermes usage header, while unchanged parts stay unsent.
+#[tokio::test]
+async fn a_bots_capsule_keeps_to_its_memory_and_soul_budgets() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let log = logs.path().join("prompts");
+    let harness = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_PROMPT_LOG",
+        log.to_str().context("the prompt log path is UTF-8")?,
+    )?;
+    let daemon = Daemon::configured("local", "", &harness)?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let repo = bot_repo(&daemon, "keeper").await?;
+        fs::write(repo.join("SOUL.md"), "é".repeat(3000))?;
+        fs::write(repo.join("MEMORY.md"), "m".repeat(1000))?;
+        commit_files(&repo, "seed memory", &["SOUL.md", "MEMORY.md"])?;
+        let home = bot_home(&daemon, "keeper").await?;
+
+        let first = send(&client, home, "hello").await?;
+        wait_answer(&client, home, first).await?;
+        let second = send(&client, home, "again").await?;
+        wait_answer(&client, home, second).await?;
+
+        fs::write(repo.join("MEMORY.md"), "n".repeat(2500))?;
+        commit_files(&repo, "over budget", &["MEMORY.md"])?;
+        let third = send(&client, home, "after edit").await?;
+        wait_answer(&client, home, third).await?;
+
+        let prompts: Vec<String> = fs::read_to_string(&log)?
+            .lines()
+            .map(|line| {
+                let logged: serde_json::Value = serde_json::from_str(line)?;
+                Ok(logged["prompt"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect::<Result<_>>()?;
+        let [first, second, third] = prompts.as_slice() else {
+            bail!("expected three prompts: {prompts:?}");
+        };
+        ensure!(
+            first.contains("memory/YYYY-MM-DD.md") && first.contains("NO_REPLY"),
+            "the introduction did not mention daily notes and NO_REPLY: {first:?}"
+        );
+        let (_, after_soul) = first
+            .split_once("## SOUL.md\n\n")
+            .context("the first prompt had no SOUL section")?;
+        let notice = "(SOUL.md exceeds its 4 KiB budget; read SOUL.md for the rest)";
+        let (soul_body, _) = after_soul
+            .split_once(notice)
+            .context("SOUL was not truncated with its notice")?;
+        ensure!(
+            soul_body.trim_end() == "é".repeat(2048),
+            "SOUL was not cut at the 4 KiB character boundary: {} bytes",
+            soul_body.trim_end().len()
+        );
+        ensure!(
+            first.contains("[MEMORY 45% — 1,000/2,200 chars]"),
+            "MEMORY's usage header was wrong: {first:?}"
+        );
+        ensure!(
+            second.starts_with("The message below")
+                && !second.contains("## SOUL.md")
+                && !second.contains("## MEMORY.md"),
+            "an unchanged capsule was sent again: {second:?}"
+        );
+        ensure!(
+            third.contains("## MEMORY.md")
+                && !third.contains("## SOUL.md")
+                && third.contains("[MEMORY 113% — 2,500/2,200 chars]")
+                && third.contains(&"n".repeat(2200))
+                && !third.contains(&"n".repeat(2201))
+                && third.contains("prune MEMORY.md")
+                && third.contains("memory/YYYY-MM-DD.md"),
+            "over-budget MEMORY was not truncated and annotated: {third:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("memory capsule test timed out")?
+}
+
+/// Changing `memory_chars` across a restart with unchanged `HEAD` re-renders
+/// `MEMORY.md` in the same segment.
+#[tokio::test]
+async fn a_bots_memory_budget_change_re_renders_memory_in_the_same_segment() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let log = logs.path().join("prompts");
+    let resume = env_secret_file(logs.path(), "ECHO_ACP_RESUME", "1")?;
+    let prompt_log = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_PROMPT_LOG",
+        log.to_str().context("the prompt log path is UTF-8")?,
+    )?;
+    let daemon = Daemon::configured("local", "", &format!("{resume}{prompt_log}"))?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]\nmemory_chars = 40")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let repo = bot_repo(&daemon, "keeper").await?;
+        fs::write(repo.join("MEMORY.md"), "a".repeat(50))?;
+        commit_files(&repo, "memory seed", &["MEMORY.md"])?;
+        let home = bot_home(&daemon, "keeper").await?;
+        let first = send(&client, home, "hello").await?;
+        wait_answer(&client, home, first).await?;
+
+        stop(&mut server).await?;
+        let config =
+            fs::read_to_string(&daemon.config)?.replace("memory_chars = 40", "memory_chars = 200");
+        fs::write(&daemon.config, config)?;
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let second = send(&client, home, "again").await?;
+        wait_answer(&client, home, second).await?;
+
+        let mut db = open_db(&daemon).await?;
+        let segments: i64 = sqlx::query_scalar("SELECT count(*) FROM segments WHERE thread = ?1")
+            .bind(home.as_uuid().as_bytes().to_vec())
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            segments == 1,
+            "the restart opened a new segment ({segments}), so the delta path was not tested"
+        );
+        let prompts: Vec<String> = fs::read_to_string(&log)?
+            .lines()
+            .map(|line| {
+                let logged: serde_json::Value = serde_json::from_str(line)?;
+                Ok(logged["prompt"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect::<Result<_>>()?;
+        let [first, second] = prompts.as_slice() else {
+            bail!("expected two prompts: {prompts:?}");
+        };
+        ensure!(
+            first.contains("[MEMORY 125% — 50/40 chars]") && first.contains("prune MEMORY.md"),
+            "the first turn did not use the initial budget: {first:?}"
+        );
+        ensure!(
+            second.contains("## MEMORY.md")
+                && second.contains("[MEMORY 25% — 50/200 chars]")
+                && second.contains(&"a".repeat(50))
+                && !second.contains("prune MEMORY.md")
+                && !second.contains("## SOUL.md"),
+            "the next turn did not receive the re-budgeted MEMORY.md: {second:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("memory budget restart test timed out")?
+}
+
+/// A bot searches only its own home transcript with `history.search`, and
+/// invalid or empty queries fail cleanly.
+#[tokio::test]
+async fn a_bot_searches_only_its_own_home_history() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]\n[bots.other]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let keeper = bot_home(&daemon, "keeper").await?;
+        let other = bot_home(&daemon, "other").await?;
+        let plain = client.request(&LaunchThread::default()).await?.thread;
+        complete(&client, keeper, "kiwi keeper fact").await?;
+        complete(&client, other, "kiwi other fact").await?;
+        complete(&client, plain, "kiwi plain fact").await?;
+
+        let found = tool(
+            &client,
+            keeper,
+            "history_search",
+            json!({ "query": "kiwi", "limit": 10 }),
+        )
+        .await?;
+        let hits = found["hits"].as_array().context("hits are not a list")?;
+        ensure!(!hits.is_empty(), "history.search found nothing: {found}");
+        let mut db = open_db(&daemon).await?;
+        for hit in hits {
+            let snippet = hit["snippet"].as_str().unwrap_or_default();
+            ensure!(
+                !snippet.contains("other fact") && !snippet.contains("plain fact"),
+                "a hit leaked another thread or bot: {hit}"
+            );
+            let message = hit["message"]
+                .as_str()
+                .context("no message reference")?
+                .parse::<viz_client::protocol::MessageRef>()?;
+            ensure!(message.seq() > 0);
+            ensure!(
+                hit["created_at"].as_str().is_some(),
+                "a hit lacks its timestamp: {hit}"
+            );
+            let entry: EntryId = hit["entry"].as_str().context("no entry id")?.parse()?;
+            let thread: Vec<u8> = sqlx::query_scalar("SELECT thread FROM entries WHERE id = ?1")
+                .bind(entry.as_uuid().as_bytes().to_vec())
+                .fetch_one(&mut db)
+                .await?;
+            ensure!(
+                thread == keeper.as_uuid().as_bytes(),
+                "a hit came from another thread: {hit}"
+            );
+        }
+        let empty = complete(&client, keeper, "mcp history_search {\"query\":\"\"}").await?;
+        ensure!(
+            empty.contains("search query must not be empty"),
+            "an empty query was not rejected cleanly: {empty:?}"
+        );
+        let invalid_prompt = format!("mcp history_search {}", json!({ "query": "\"" }));
+        let invalid = complete(&client, keeper, &invalid_prompt).await?;
+        ensure!(
+            invalid.contains("invalid search query") && !invalid.contains("corrupt"),
+            "an invalid FTS query was not rejected cleanly: {invalid:?}"
+        );
+        let over_limit = complete(
+            &client,
+            keeper,
+            "mcp history_search {\"query\":\"kiwi\",\"limit\":51}",
+        )
+        .await?;
+        ensure!(
+            over_limit.contains("limit must be between 1 and 50"),
+            "the search limit was not bounded: {over_limit:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("history.search test timed out")?
+}
+
+/// A bot answering `NO_REPLY` queues nothing for the Discord message it
+/// answers.
+#[tokio::test]
+async fn a_bot_reply_of_no_reply_queues_no_outbox_rows() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let home = bot_home(&daemon, "keeper").await?;
+        complete(&client, home, "hello").await?;
+        stop(&mut server).await?;
+
+        let message_run = RunId::new();
+        {
+            let mut db = open_db(&daemon).await?;
+            sqlx::query(
+                "INSERT INTO discord_messages (bot, message, channel) VALUES ('keeper', 'm1', 'c1')",
+            )
+            .execute(&mut db)
+            .await?;
+            sqlx::query(
+                "INSERT INTO runs (id, thread, kind, status, prompt_json)
+                 VALUES (?1, ?2, 'message', 'queued', ?3)",
+            )
+            .bind(message_run.as_uuid().as_bytes().to_vec())
+            .bind(home.as_uuid().as_bytes().to_vec())
+            .bind(r#"{"text":"NO_REPLY","refs":[]}"#)
+            .execute(&mut db)
+            .await?;
+            sqlx::query(
+                "INSERT INTO discord_destinations (run, bot, message) VALUES (?1, 'keeper', 'm1')",
+            )
+            .bind(message_run.as_uuid().as_bytes().to_vec())
+            .execute(&mut db)
+            .await?;
+        }
+
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let answer = wait_answer(&client, home, message_run).await?;
+        ensure!(answer == "NO_REPLY", "the run answered {answer:?}");
+        let mut db = open_db(&daemon).await?;
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM discord_outbox WHERE bot = 'keeper' AND answers = 'm1'",
+        )
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(queued == 0, "NO_REPLY queued {queued} outbox parts");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("NO_REPLY test timed out")?
+}
+
+/// A high-context home turn queues a silent flush before compaction, the
+/// flush's memory edits are committed, it never sends outbound, and `/compact`
+/// queues its own flush before the compaction prompt.
+#[tokio::test]
+async fn a_bots_context_flush_saves_memory_before_compaction() -> Result<()> {
+    let gates = tempfile::tempdir()?;
+    let flush_fail = gates.path().join("fail-flush");
+    let harness = env_secret_file(
+        gates.path(),
+        "ECHO_ACP_FLUSH_FAIL",
+        flush_fail
+            .to_str()
+            .context("the flush gate path is UTF-8")?,
+    )?;
+    let daemon = Daemon::configured("local", "", &harness)?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let repo = bot_repo(&daemon, "keeper").await?;
+        let home = bot_home(&daemon, "keeper").await?;
+        complete(&client, home, "hello").await?;
+        let home_key = home.as_uuid().as_bytes().to_vec();
+
+        let high = send(&client, home, "usage 90 100").await?;
+        wait_answer(&client, home, high).await?;
+        let mut db = open_db(&daemon).await?;
+        let usage: (i64, i64) =
+            sqlx::query_as("SELECT usage_context_used, usage_context_size FROM runs WHERE id = ?1")
+                .bind(high.as_uuid().as_bytes().to_vec())
+                .fetch_one(&mut db)
+                .await?;
+        ensure!(usage == (90, 100), "the turn's usage was {usage:?}");
+
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        let flush_run: RunId = loop {
+            let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
+                "SELECT id, status FROM runs WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if rows.len() == 1 && rows[0].1 == "completed" {
+                break run_id_from_bytes(&rows[0].0)?;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the high-context turn queued no completed flush: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        };
+        ensure!(
+            fs::read_to_string(repo.join("MEMORY.md"))?.contains("flushed fact"),
+            "the flush's MEMORY.md edit was not committed"
+        );
+        ensure!(
+            fs::read_to_string(repo.join("memory/2026-01-01.md"))?.contains("daily note"),
+            "the flush's daily note was not committed"
+        );
+        ensure!(
+            git_text(&repo, &["log", "-1", "--format=%s"])?.trim() == format!("Run {flush_run}"),
+            "the flush's changes were not its own checkpoint commit"
+        );
+        let entries = all_entries(&client, home).await?;
+        ensure!(
+            entries.iter().any(|entry| matches!(
+                &entry.data,
+                EntryData::Prompt {
+                    prompt,
+                    cause: PromptCause::Flush
+                } if prompt.text.starts_with("Your context is about to be compacted")
+            )),
+            "the flush prompt was misattributed to the user"
+        );
+        let flush_answer: Option<String> =
+            sqlx::query_scalar("SELECT answer FROM runs WHERE id = ?1")
+                .bind(flush_run.as_uuid().as_bytes().to_vec())
+                .fetch_one(&mut db)
+                .await?;
+        ensure!(
+            flush_answer.as_deref().is_some_and(|answer| {
+                answer.contains("a silent flush turn cannot send a reply")
+                    && answer.contains("a silent flush turn cannot react")
+            }),
+            "a flush run was not refused outbound tools: {flush_answer:?}"
+        );
+        let replies: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM entries WHERE thread = ?1 AND kind = 'reply'")
+                .bind(&home_key)
+                .fetch_one(&mut db)
+                .await?;
+        let bot_reactions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM reactions WHERE author = 'bot'")
+                .fetch_one(&mut db)
+                .await?;
+        let discord_reactions: i64 = sqlx::query_scalar("SELECT count(*) FROM discord_reactions")
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            replies == 0 && bot_reactions == 0 && discord_reactions == 0,
+            "a flush run sent a reply or reaction: replies={replies} reactions={bot_reactions}/{discord_reactions}"
+        );
+        let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM discord_outbox")
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(outbox == 0, "a flush run queued {outbox} outbox parts");
+
+        // A second high-context turn in the same segment queues no new flush.
+        let again = send(&client, home, "usage 90 100").await?;
+        wait_answer(&client, home, again).await?;
+        time::sleep(Duration::from_millis(300)).await;
+        let flushes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM runs WHERE thread = ?1 AND kind = 'flush'")
+                .bind(&home_key)
+                .fetch_one(&mut db)
+                .await?;
+        ensure!(
+            flushes == 1,
+            "an already-flushed segment flushed again: {flushes}"
+        );
+
+        // Explicit `/compact` queues a fresh flush ahead of the command itself.
+        let compact = send(&client, home, "/compact").await?;
+        wait_answer(&client, home, compact).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        let rows: Vec<(Vec<u8>, String, String, Option<String>)> = loop {
+            let rows: Vec<(Vec<u8>, String, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, kind, status, json_extract(prompt_json, '$.text') FROM runs
+                 WHERE thread = ?1 AND (kind = 'flush'
+                     OR json_extract(prompt_json, '$.text') = '/compact')
+                 ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if rows.iter().filter(|row| row.1 == "flush").count() == 2
+                && rows.iter().all(|row| row.2 == "completed")
+            {
+                break rows;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "`/compact` did not flush before completing: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        };
+        ensure!(
+            rows.len() == 3
+                && rows[0].1 == "flush"
+                && rows[1].1 == "flush"
+                && rows[2].1 == "compact"
+                && rows[2].3.as_deref() == Some("/compact"),
+            "the flush did not run ahead of `/compact`: {rows:?}"
+        );
+        let compactions: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM entries
+             WHERE thread = ?1
+               AND json_extract(data, '$.transcript.body.compaction.status') = 'completed'",
+        )
+        .bind(&home_key)
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(
+            compactions == 1,
+            "the `/compact` run did not complete a compaction: {compactions}"
+        );
+        ensure!(
+            fs::read_to_string(repo.join("MEMORY.md"))?
+                .matches("flushed fact")
+                .count()
+                == 2
+                && fs::read_to_string(repo.join("memory/2026-01-01.md"))?
+                    .matches("daily note")
+                    .count()
+                    == 2,
+            "the second flush did not commit its notes"
+        );
+        ensure!(
+            git_text(&repo, &["log", "-1", "--format=%s"])?
+                .trim()
+                .starts_with("Run "),
+            "the second flush left no checkpoint"
+        );
+
+        // A failed flush in this segment does not suppress the next
+        // soft-threshold flush.
+        fs::write(&flush_fail, "")?;
+        let failed_trigger = send(&client, home, "usage 90 100").await?;
+        wait_answer(&client, home, failed_trigger).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let statuses: Vec<(Vec<u8>, String)> = sqlx::query_as(
+                "SELECT id, status FROM runs WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if statuses.len() == 3 && statuses[2].1 == "failed" {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the gated flush did not fail: {statuses:?}"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        fs::remove_file(&flush_fail)?;
+        let recovered = send(&client, home, "usage 90 100").await?;
+        wait_answer(&client, home, recovered).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let statuses: Vec<(Vec<u8>, String)> = sqlx::query_as(
+                "SELECT id, status FROM runs WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if statuses.len() == 4
+                && statuses[0].1 == "completed"
+                && statuses[1].1 == "completed"
+                && statuses[2].1 == "failed"
+                && statuses[3].1 == "completed"
+            {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "a failed flush suppressed the next flush: {statuses:?}"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        }
+
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("pre-compaction flush test timed out")?
+}
+
+/// A flush whose Git checkpoint fails still counts as failed in soft-threshold
+/// deduplication, so the next high-context turn queues another flush.
+#[tokio::test]
+async fn a_failed_flush_checkpoint_does_not_suppress_the_next_flush() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let repo = bot_repo(&daemon, "keeper").await?;
+        let home = bot_home(&daemon, "keeper").await?;
+        complete(&client, home, "hello").await?;
+        let home_key = home.as_uuid().as_bytes().to_vec();
+
+        // A completed compaction lets a fresh soft-threshold flush queue.
+        let compact = send(&client, home, "/compact").await?;
+        wait_answer(&client, home, compact).await?;
+        let mut db = open_db(&daemon).await?;
+        let compactions: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM entries
+             WHERE thread = ?1
+               AND json_extract(data, '$.transcript.body.compaction.status') = 'completed'",
+        )
+        .bind(&home_key)
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(compactions == 1, "the threshold reset had no compaction");
+
+        fs::write(repo.join(".git/index.lock"), "")?;
+        let locked = send(&client, home, "usage 90 100").await?;
+        wait_answer(&client, home, locked).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        let flushes: Vec<(Vec<u8>, String, Option<String>)> = loop {
+            let rows: Vec<(Vec<u8>, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, status,
+                        CASE WHEN json_extract(checkpoint, '$.failed') IS NOT NULL
+                             THEN 'failed' END
+                 FROM runs WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if rows.len() == 2
+                && rows.iter().all(|row| row.1 == "completed")
+                && rows[1].2.as_deref() == Some("failed")
+            {
+                break rows;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the failed checkpoint did not settle: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        ensure!(
+            flushes.len() == 2,
+            "the failed checkpoint flush did not settle: {flushes:?}"
+        );
+        fs::remove_file(repo.join(".git/index.lock"))?;
+
+        let recovered = send(&client, home, "usage 90 100").await?;
+        wait_answer(&client, home, recovered).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let rows: Vec<(Vec<u8>, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, status,
+                        CASE WHEN json_extract(checkpoint, '$.committed') IS NOT NULL
+                             THEN 'committed' END
+                 FROM runs WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if rows.len() == 3
+                && rows[2].1 == "completed"
+                && rows[2].2.as_deref() == Some("committed")
+            {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "a failed checkpoint suppressed the next flush: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("failed flush checkpoint test timed out")?
+}
+
+/// `/compact` is a standalone slash command delivered verbatim at index 0,
+/// never coalescing with user prompts, and both completed and failed
+/// compactions settle while another turn runs.
+#[tokio::test]
+async fn a_compact_slash_command_is_standalone_and_reports_compaction() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let log = logs.path().join("prompts");
+    let harness = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_PROMPT_LOG",
+        log.to_str().context("the prompt log path is UTF-8")?,
+    )?;
+    let daemon = Daemon::configured("local", "", &harness)?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let home = bot_home(&daemon, "keeper").await?;
+        complete(&client, home, "hello").await?;
+        let home_key = home.as_uuid().as_bytes().to_vec();
+
+        // Another thread's turn is running throughout both compactions.
+        let busy = client.request(&LaunchThread::default()).await?.thread;
+        let busy_release = daemon.root.path().join("release-busy");
+        let busy_run = send(&client, busy, &format!("hold {}", busy_release.display())).await?;
+        wait_started(std::slice::from_ref(&busy_release)).await?;
+
+        // A held home turn lets prompts and `/compact` queue together.
+        let home_release = daemon.root.path().join("release-home");
+        send(&client, home, &format!("hold {}", home_release.display())).await?;
+        wait_started(std::slice::from_ref(&home_release)).await?;
+        let before = send(&client, home, "before compact").await?;
+        let compact = send(&client, home, "/compact").await?;
+        let after = send(&client, home, "after compact").await?;
+
+        let mut db = open_db(&daemon).await?;
+        let queued: Vec<(Vec<u8>, String, String, Option<String>, Option<Vec<u8>>)> =
+            sqlx::query_as(
+                "SELECT id, kind, status, json_extract(prompt_json, '$.text'), steers
+             FROM runs WHERE thread = ?1 ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+        let compact_key = compact.as_uuid().as_bytes().to_vec();
+        let compact_row = queued
+            .iter()
+            .find(|row| row.0 == compact_key)
+            .context("the compact run disappeared")?;
+        ensure!(
+            compact_row.1 == "compact"
+                && compact_row.2 == "queued"
+                && compact_row.3.as_deref() == Some("/compact")
+                && compact_row.4.is_none(),
+            "the compact run was mangled: {compact_row:?}"
+        );
+        let before_index = queued
+            .iter()
+            .position(|row| row.3.as_deref() == Some("before compact"))
+            .context("the earlier prompt disappeared")?;
+        let flush_index = queued
+            .iter()
+            .position(|row| row.1 == "flush" && row.2 == "queued")
+            .context("the compact flush was not queued")?;
+        let compact_index = queued
+            .iter()
+            .position(|row| row.0 == compact_key)
+            .context("the compact row disappeared")?;
+        let after_index = queued
+            .iter()
+            .position(|row| row.3.as_deref() == Some("after compact"))
+            .context("the later prompt disappeared")?;
+        ensure!(
+            before_index < flush_index
+                && flush_index < compact_index
+                && compact_index < after_index,
+            "the queued order around `/compact` changed: {:?}",
+            queued
+                .iter()
+                .map(|row| (row.1.as_str(), row.3.as_deref()))
+                .collect::<Vec<_>>()
+        );
+        ensure!(
+            queued
+                .iter()
+                .filter(|row| row.3.as_deref() == Some("before compact"))
+                .count()
+                == 1
+                && queued
+                    .iter()
+                    .filter(|row| row.3.as_deref() == Some("after compact"))
+                    .count()
+                    == 1
+                && queued.iter().filter(|row| row.1 == "compact").count() == 1,
+            "user prompts coalesced around `/compact`: {queued:?}"
+        );
+
+        fs::write(&home_release, "")?;
+        ensure!(wait_answer(&client, home, before).await? == "echo: before compact");
+        ensure!(wait_answer(&client, home, compact).await? == "echo: /compact");
+        ensure!(wait_answer(&client, home, after).await? == "echo: after compact");
+        let busy_status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?1")
+            .bind(busy_run.as_uuid().as_bytes().to_vec())
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            busy_status == "running",
+            "the other turn ended before compaction: {busy_status}"
+        );
+
+        let entries = all_entries(&client, home).await?;
+        let compact_prompt = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Prompt { prompt, .. } if prompt.text == "/compact" => Some(entry.id),
+                EntryData::Prompt { .. }
+                | EntryData::Transcript(_)
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the compact run's prompt entry was not exactly `/compact`")?;
+        let completed = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Compaction(compaction),
+                    ..
+                }) if compaction.id == "compaction-slash" => Some(compaction.clone()),
+                EntryData::Transcript(_)
+                | EntryData::Prompt { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the `/compact` run emitted no compaction")?;
+        ensure!(
+            completed.status == viz_client::protocol::CompactionStatus::Completed
+                && completed.summary == "kept the gist"
+                && completed.covered_through == Some(compact_prompt),
+            "the completed compaction was wrong: {completed:?}"
+        );
+        let delivery: String = sqlx::query_scalar("SELECT delivery FROM runs WHERE id = ?1")
+            .bind(&compact_key)
+            .fetch_one(&mut db)
+            .await?;
+        let delivery: serde_json::Value = serde_json::from_str(&delivery)?;
+        ensure!(
+            delivery["message"]["bot"].is_null(),
+            "the compact run carried a bot briefing: {delivery}"
+        );
+
+        let prompts: Vec<String> = fs::read_to_string(&log)?
+            .lines()
+            .map(|line| {
+                let logged: serde_json::Value = serde_json::from_str(line)?;
+                Ok(logged["prompt"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect::<Result<_>>()?;
+        ensure!(
+            prompts.iter().any(|prompt| prompt == "/compact")
+                && !prompts
+                    .iter()
+                    .any(|prompt| prompt.contains("/compact") && prompt != "/compact"),
+            "the harness did not receive `/compact` at index 0: {prompts:?}"
+        );
+
+        // A failed compaction while the other turn is still running.
+        let fail = send(&client, home, "/compact fail").await?;
+        let fail_answer = wait_answer(&client, home, fail).await?;
+        ensure!(
+            fail_answer == "echo: /compact fail",
+            "the failed compact run answered {fail_answer:?}"
+        );
+        let entries = all_entries(&client, home).await?;
+        let failed = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Compaction(compaction),
+                    ..
+                }) if compaction.id == "compaction-fail" => Some(compaction.clone()),
+                EntryData::Transcript(_)
+                | EntryData::Prompt { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the `/compact fail` run emitted no compaction")?;
+        ensure!(
+            failed.status == viz_client::protocol::CompactionStatus::Failed
+                && failed.error.as_deref() == Some("compaction failed"),
+            "the failed compaction was wrong: {failed:?}"
+        );
+        let busy_status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?1")
+            .bind(busy_run.as_uuid().as_bytes().to_vec())
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            busy_status == "running",
+            "the other turn ended before the failed compaction: {busy_status}"
+        );
+
+        // `/compactness` is an ordinary prompt, not the slash command.
+        let word = send(&client, home, "/compactness").await?;
+        ensure!(wait_answer(&client, home, word).await? == "echo: /compactness");
+        let word_kind: String = sqlx::query_scalar("SELECT kind FROM runs WHERE id = ?1")
+            .bind(word.as_uuid().as_bytes().to_vec())
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            word_kind == "prompt",
+            "`/compactness` became a {word_kind} run"
+        );
+
+        // Leading whitespace means `/compact` is ordinary prose, not the
+        // slash command.
+        let spaced = send(&client, home, "  /compact").await?;
+        let spaced_answer = wait_answer(&client, home, spaced).await?;
+        ensure!(
+            spaced_answer.ends_with("  /compact"),
+            "the spaced prompt was not ordinary prose: {spaced_answer:?}"
+        );
+        let spaced_kind: String = sqlx::query_scalar("SELECT kind FROM runs WHERE id = ?1")
+            .bind(spaced.as_uuid().as_bytes().to_vec())
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(spaced_kind == "prompt", "`  /compact` became a {spaced_kind} run");
+        let compaction_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM entries
+             WHERE thread = ?1 AND json_extract(data, '$.transcript.body.compaction.status') IS NOT NULL",
+        )
+        .bind(&home_key)
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(
+            compaction_count == 2,
+            "a spaced prompt emitted a compaction: {compaction_count}"
+        );
+
+        fs::write(&busy_release, "")?;
+        let _ = wait_answer(&client, busy, busy_run).await?;
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("compact slash command test timed out")?
+}
+
+/// A bare `/compact` straight after a harness switch—even followed by a
+/// rejected ordinary prompt—leaves the fresh segment's seed and pending
+/// instructions for the next normal prompt.
+#[tokio::test]
+async fn a_compact_in_a_fresh_segment_keeps_seed_and_instructions() -> Result<()> {
+    let secrets = tempfile::tempdir()?;
+    let resume = env_secret_file(secrets.path(), "ECHO_ACP_RESUME", "1")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+    let other = format!(
+        "[server.harnesses.other]\ncommand = \"python3\"\nargs = [ {}, \"--no-system-prompt\" ]\n{resume}",
+        toml_string(&fixture)?
+    );
+    let daemon = Daemon::configured("local", "default_harness = \"echo\"\n", &other)?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("before switch")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+        let run = launched.run.context("the launch queued no run")?;
+        ensure!(wait_answer(&client, thread, run).await? == "echo: before switch");
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: Some("other".to_owned()),
+                changes: Vec::new(),
+            })
+            .await?;
+
+        let compact = send(&client, thread, "/compact").await?;
+        ensure!(wait_answer(&client, thread, compact).await? == "echo: /compact");
+
+        let rejected = send(&client, thread, "rate-limit-reject").await?;
+        let _ = wait_failed(&client, thread, rejected).await?;
+
+        let normal = send(&client, thread, "after compact").await?;
+        let answer = wait_answer(&client, thread, normal).await?;
+        ensure!(
+            answer.contains("This conversation continues in a new agent session")
+                && answer.contains("before switch")
+                && answer.contains("You are running inside viz as thread")
+                && answer.ends_with("after compact"),
+            "the compact or rejected prompt consumed the fresh segment's seed or instructions: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("compact fresh segment test timed out")?
+}
+
+/// Restoring a session whose only prior turn was a bare `/compact` on a
+/// fresh segment still owes the fallback instructions for the first ordinary
+/// prompt.
+#[tokio::test]
+async fn a_restored_session_still_owes_instructions_after_bare_compact() -> Result<()> {
+    let secrets = tempfile::tempdir()?;
+    let resume = env_secret_file(secrets.path(), "ECHO_ACP_RESUME", "1")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+    let other = format!(
+        "[server.harnesses.other]\ncommand = \"python3\"\nargs = [ {}, \"--no-system-prompt\" ]\n{resume}",
+        toml_string(&fixture)?
+    );
+    let daemon = Daemon::configured("local", "default_harness = \"echo\"\n", &other)?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("before switch")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+        let run = launched.run.context("the launch queued no run")?;
+        ensure!(wait_answer(&client, thread, run).await? == "echo: before switch");
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: Some("other".to_owned()),
+                changes: Vec::new(),
+            })
+            .await?;
+        let compact = send(&client, thread, "/compact").await?;
+        ensure!(wait_answer(&client, thread, compact).await? == "echo: /compact");
+        let thread_key = thread.as_uuid().as_bytes().to_vec();
+        {
+            let mut db = open_db(&daemon).await?;
+            let restorable: bool = sqlx::query_scalar(
+                "SELECT session_id IS NOT NULL FROM segments
+                 WHERE thread = ?1 AND closed_at IS NULL",
+            )
+            .bind(&thread_key)
+            .fetch_one(&mut db)
+            .await?;
+            ensure!(
+                restorable,
+                "the compact session was not restorable before the restart"
+            );
+        }
+
+        drop(client);
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let normal = send(&client, thread, "after restart").await?;
+        let answer = wait_answer(&client, thread, normal).await?;
+        ensure!(
+            answer.contains("This conversation continues in a new agent session")
+                && answer.contains("before switch")
+                && answer.contains("You are running inside viz as thread")
+                && answer.ends_with("after restart"),
+            "the restored session lost its seed or fallback instructions: {answer:?}"
+        );
+        let mut db = open_db(&daemon).await?;
+        let segments: i64 = sqlx::query_scalar("SELECT count(*) FROM segments WHERE thread = ?1")
+            .bind(&thread_key)
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            segments == 2,
+            "the restart did not restore the compact segment: {segments}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("restored instructions test timed out")?
+}
+
+/// Two pre-acceptance crashes of a flush preserve the original retry target,
+/// so the final recovery replays the original instruction and idempotency key.
+#[tokio::test]
+async fn a_flush_crashed_before_acceptance_twice_replays_the_original_instruction() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let hold = logs.path().join("hold-before-accept");
+    let hold_env = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_HOLD_FLUSH_BEFORE_ACCEPT",
+        hold.to_str()
+            .context("the pre-acceptance hold path is UTF-8")?,
+    )?;
+    let daemon = Daemon::v2()?;
+    let config = fs::read_to_string(&daemon.config)?;
+    fs::write(&daemon.config, format!("{config}{hold_env}"))?;
+    daemon.declare(
+        "[bots.keeper]\nname = \"Keeper\"\n\n[bots.keeper.dream]\nafter_idle = \"never\"",
+    )?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(90), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let repo = bot_repo(&daemon, "keeper").await?;
+        let home = bot_home(&daemon, "keeper").await?;
+        let home_key = home.as_uuid().as_bytes().to_vec();
+        complete(&client, home, "hello").await?;
+        let compact = send(&client, home, "/compact").await?;
+        wait_file(&hold.with_extension("started")).await?;
+        let mut db = open_db(&daemon).await?;
+        let first: (Vec<u8>, String, Option<Vec<u8>>) = sqlx::query_as(
+            "SELECT id, status, accepted_message FROM runs
+             WHERE thread = ?1 AND kind = 'flush' ORDER BY seq LIMIT 1",
+        )
+        .bind(&home_key)
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(
+            first.1 == "running" && first.2.is_none(),
+            "the first flush was accepted before the crash: {first:?}"
+        );
+        drop(client);
+        server.kill().await?;
+        server.wait().await?;
+        fs::remove_file(hold.with_extension("started"))?;
+
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        wait_file(&hold.with_extension("started")).await?;
+        let rows: Vec<(Vec<u8>, String, i64, Option<Vec<u8>>, Option<Vec<u8>>)> =
+            sqlx::query_as(
+                "SELECT id, status, priority, retries, accepted_message FROM runs
+                 WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+        ensure!(
+            rows.len() == 2
+                && rows[0].1 == "interrupted"
+                && rows[0].3.is_none()
+                && rows[1].1 == "running"
+                && rows[1].2 == 1
+                && rows[1].3.as_deref() == Some(first.0.as_slice())
+                && rows[1].4.is_none(),
+            "the first continuation did not retry the original flush: {rows:?}"
+        );
+        drop(client);
+        server.kill().await?;
+        server.wait().await?;
+        fs::remove_file(hold.with_extension("started"))?;
+        fs::write(&hold, "")?;
+
+        server = daemon.spawn()?;
+        connect(&mut server, &endpoint).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(20);
+        let final_rows: Vec<(Vec<u8>, String, i64, Option<Vec<u8>>)> = loop {
+            let rows: Vec<(Vec<u8>, String, i64, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT id, status, priority, retries FROM runs
+                 WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if rows.len() == 3 && rows[2].1 == "completed" {
+                let active: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM runs WHERE thread = ?1 AND status IN ('queued', 'running')",
+                )
+                .bind(&home_key)
+                .fetch_one(&mut db)
+                .await?;
+                if active == 0 {
+                    break rows;
+                }
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the twice-crashed flush did not recover: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        ensure!(
+            final_rows[0].1 == "interrupted"
+                && final_rows[1].1 == "interrupted"
+                && final_rows[2].1 == "completed"
+                && final_rows[2].2 == 1
+                && final_rows[2].3.as_deref() == Some(first.0.as_slice()),
+            "the second recovery did not preserve the original flush target: {final_rows:?}"
+        );
+        let prompt_entry: Vec<u8> =
+            sqlx::query_scalar("SELECT prompt_entry FROM runs WHERE id = ?1")
+                .bind(&first.0)
+                .fetch_one(&mut db)
+                .await?;
+        let prompt_entry: [u8; 16] = prompt_entry
+            .try_into()
+            .map_err(|error: Vec<u8>| {
+                anyhow::anyhow!("a prompt entry id is not 16 bytes: {error:?}")
+            })?;
+        let key = EntryId::from_u128(u128::from_be_bytes(prompt_entry)).to_string();
+        let blocks = Daemon::v2_blocks(&repo)?;
+        let flush_blocks: Vec<_> = blocks
+            .iter()
+            .filter(|block| {
+                block["blocks"]
+                    .to_string()
+                    .contains("Your context is about to be compacted")
+            })
+            .collect();
+        ensure!(
+            flush_blocks.len() == 1
+                && flush_blocks[0]["key"] == key
+                && flush_blocks[0]["deduplicated"] == false,
+            "the recovered flush did not replay under its original key {key}: {flush_blocks:?}"
+        );
+        let executed = Daemon::v2_prompts(&repo, "executed")?;
+        ensure!(
+            executed
+                .iter()
+                .any(|text| text.contains("Your context is about to be compacted"))
+                && !executed
+                    .iter()
+                    .any(|text| text.contains("Continue from where you left off.")),
+            "the recovered flush did not replay its original instruction: {executed:?}"
+        );
+        let _ = compact;
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("twice-crashed flush recovery test timed out")?
+}
+
+/// A recovered flush continuation after harness acceptance keeps flush
+/// provenance and stays silent.
+#[tokio::test]
+async fn a_recovered_flush_continuation_stays_silent_after_acceptance() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let hold = logs.path().join("hold-flush");
+    let hold_env = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_HOLD_FLUSH",
+        hold.to_str().context("the flush hold path is UTF-8")?,
+    )?;
+    let reply_env = env_secret_file(logs.path(), "ECHO_ACP_REPLY_ON_RESUME", "1")?;
+    let daemon = Daemon::v2()?;
+    let config = fs::read_to_string(&daemon.config)?;
+    fs::write(&daemon.config, format!("{config}{hold_env}{reply_env}"))?;
+    daemon.declare(
+        "[bots.keeper]\nname = \"Keeper\"\n\n[bots.keeper.dream]\nafter_idle = \"never\"",
+    )?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let home = bot_home(&daemon, "keeper").await?;
+        complete(&client, home, "hello").await?;
+        let compact = send(&client, home, "/compact").await?;
+        wait_file(&hold.with_extension("started")).await?;
+        let home_key = home.as_uuid().as_bytes().to_vec();
+        let mut db = open_db(&daemon).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        let accepted_flush: Vec<u8> = loop {
+            let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT id, accepted_message FROM runs
+                 WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+            )
+            .bind(&home_key)
+            .fetch_all(&mut db)
+            .await?;
+            if rows.len() == 1 && rows[0].1.is_some() {
+                break rows[0].0.clone();
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the flush run was not accepted before the crash: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(25)).await;
+        };
+
+        drop(client);
+        server.kill().await?;
+        server.wait().await?;
+        fs::write(&hold, "")?;
+        server = daemon.spawn()?;
+        connect(&mut server, &endpoint).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(15);
+        let answer = loop {
+            let rows: Vec<(Vec<u8>, String, Option<String>, i64, Option<Vec<u8>>)> =
+                sqlx::query_as(
+                    "SELECT id, status, answer, priority, retries FROM runs
+                     WHERE thread = ?1 AND kind = 'flush' ORDER BY seq",
+                )
+                .bind(&home_key)
+                .fetch_all(&mut db)
+                .await?;
+            if rows.len() == 2 && rows[0].1 == "interrupted" && rows[1].1 == "completed" {
+                let active: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM runs WHERE thread = ?1 AND status IN ('queued', 'running')",
+                )
+                .bind(&home_key)
+                .fetch_one(&mut db)
+                .await?;
+                if active == 0 {
+                    ensure!(
+                        rows[0].0 == accepted_flush,
+                        "the original accepted flush changed identity"
+                    );
+                    ensure!(
+                        rows[1].3 == 1 && rows[1].4.is_none(),
+                        "the flush continuation lost its provenance: priority={} retries={:?}",
+                        rows[1].3,
+                        rows[1].4
+                    );
+                    break rows[1].2.clone().unwrap_or_default();
+                }
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the accepted flush did not recover to a silent continuation: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        ensure!(
+            answer.contains("a silent flush turn cannot send a reply")
+                && answer.contains("a silent flush turn cannot react"),
+            "the recovered flush continuation was not refused outbound tools: {answer:?}"
+        );
+        let replies: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM entries WHERE thread = ?1 AND kind = 'reply'")
+                .bind(&home_key)
+                .fetch_one(&mut db)
+                .await?;
+        let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM discord_outbox")
+            .fetch_one(&mut db)
+            .await?;
+        let reactions: i64 = sqlx::query_scalar("SELECT count(*) FROM discord_reactions")
+            .fetch_one(&mut db)
+            .await?;
+        ensure!(
+            replies == 0 && outbox == 0 && reactions == 0,
+            "a recovered flush continuation sent outbound work: replies={replies} outbox={outbox} reactions={reactions}"
+        );
+        let _ = compact;
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("recovered flush continuation test timed out")?
+}
+
+/// A reminder set during a Discord-originated run keeps its origin and later
+/// answers back into that DM, unless the bot replies `NO_REPLY`.
+#[tokio::test]
+async fn a_reminder_returns_its_answer_to_the_originating_discord_dm() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let home = bot_home(&daemon, "keeper").await?;
+        complete(&client, home, "hello").await?;
+        stop(&mut server).await?;
+
+        let at = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2)).to_string();
+        let prompt = |text: &str| -> Result<String> {
+            let text = format!("mcp remind {}", json!({ "at": at, "text": text }));
+            Ok(serde_json::to_string(&json!({ "text": text, "refs": [] }))?)
+        };
+        let tea_prompt = prompt("tea")?;
+        let silent_prompt = prompt("NO_REPLY")?;
+        let tea_run = RunId::new();
+        let silent_run = RunId::new();
+        {
+            let mut db = open_db(&daemon).await?;
+            for (message, channel) in [("m1", "c1"), ("m2", "c2")] {
+                sqlx::query(
+                    "INSERT INTO discord_messages (bot, message, channel)
+                     VALUES ('keeper', ?1, ?2)",
+                )
+                .bind(message)
+                .bind(channel)
+                .execute(&mut db)
+                .await?;
+            }
+            for (run, message, prompt_json) in [
+                (tea_run, "m1", &tea_prompt),
+                (silent_run, "m2", &silent_prompt),
+            ] {
+                let key = run.as_uuid().as_bytes().to_vec();
+                sqlx::query(
+                    "INSERT INTO runs (id, thread, kind, status, prompt_json)
+                     VALUES (?1, ?2, 'message', 'queued', ?3)",
+                )
+                .bind(&key)
+                .bind(home.as_uuid().as_bytes().to_vec())
+                .bind(prompt_json)
+                .execute(&mut db)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO discord_destinations (run, bot, message)
+                     VALUES (?1, 'keeper', ?2)",
+                )
+                .bind(&key)
+                .bind(message)
+                .execute(&mut db)
+                .await?;
+            }
+        }
+
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        wait_answer(&client, home, tea_run).await?;
+        wait_answer(&client, home, silent_run).await?;
+        let mut db = open_db(&daemon).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(15);
+        let reminders: Vec<(String, RunId)> = loop {
+            let rows: Vec<(String, String, Vec<u8>, Option<Vec<u8>>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT text, state, id, run, origin_json FROM reminders
+                     WHERE bot = 'keeper' ORDER BY text",
+                )
+                .fetch_all(&mut db)
+                .await?;
+            if rows.len() == 2 && rows.iter().all(|row| row.1 == "fired" && row.3.is_some()) {
+                let mut completed = true;
+                for row in &rows {
+                    let run = row.3.as_ref().context("fired reminder has no run")?;
+                    let status: Option<String> =
+                        sqlx::query_scalar("SELECT status FROM runs WHERE id = ?1")
+                            .bind(run)
+                            .fetch_optional(&mut db)
+                            .await?;
+                    if status.as_deref() != Some("completed") {
+                        completed = false;
+                    }
+                }
+                if completed {
+                    break rows
+                        .into_iter()
+                        .map(|row| {
+                            Ok((
+                                row.0,
+                                run_id_from_bytes(
+                                    row.3.as_deref().context("fired reminder lost its run")?,
+                                )?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                }
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the reminders did not fire and settle: {rows:?}"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut tea_reminder = None;
+        let mut silent_reminder = None;
+        for (text, run) in reminders {
+            let run_key = run.as_uuid().as_bytes().to_vec();
+            let origin_json: Option<String> =
+                sqlx::query_scalar("SELECT origin_json FROM reminders WHERE run = ?1")
+                    .bind(&run_key)
+                    .fetch_one(&mut db)
+                    .await?;
+            let origin: serde_json::Value = serde_json::from_str(
+                origin_json
+                    .as_deref()
+                    .context("a reminder lost its origin")?,
+            )?;
+            ensure!(
+                origin["kind"] == "discord" && origin["bot"] == "keeper",
+                "the reminder's origin was not its Discord DM: {origin}"
+            );
+            let destination: Vec<(String, String)> =
+                sqlx::query_as("SELECT bot, message FROM discord_destinations WHERE run = ?1")
+                    .bind(&run_key)
+                    .fetch_all(&mut db)
+                    .await?;
+            let message = if text == "tea" { "m1" } else { "m2" };
+            ensure!(
+                origin["message"] == message
+                    && destination == [("keeper".to_owned(), message.to_owned())],
+                "the reminder's destination was wrong: {origin} / {destination:?}"
+            );
+            let answer: Option<String> =
+                sqlx::query_scalar("SELECT answer FROM runs WHERE id = ?1")
+                    .bind(&run_key)
+                    .fetch_one(&mut db)
+                    .await?;
+            if text == "tea" {
+                tea_reminder = Some((run, answer));
+            } else {
+                silent_reminder = Some((run, answer));
+            }
+        }
+        let (tea_reminder, tea_answer) = tea_reminder.context("no tea reminder")?;
+        let (silent_reminder, silent_answer) = silent_reminder.context("no silent reminder")?;
+        ensure!(tea_answer.is_some());
+        ensure!(
+            silent_answer.as_deref() == Some("NO_REPLY"),
+            "the silent reminder answered {silent_answer:?}"
+        );
+        let tea_end: Vec<u8> = sqlx::query_scalar(
+            "SELECT end_entry FROM runs WHERE id = ?1 AND end_entry IS NOT NULL",
+        )
+        .bind(tea_reminder.as_uuid().as_bytes().to_vec())
+        .fetch_one(&mut db)
+        .await?;
+        let tea_outbox: Vec<String> = sqlx::query_scalar(
+            "SELECT text FROM discord_outbox
+             WHERE bot = 'keeper' AND answers = 'm1' AND entry = ?1",
+        )
+        .bind(&tea_end)
+        .fetch_all(&mut db)
+        .await?;
+        ensure!(
+            tea_outbox
+                .iter()
+                .any(|text| text.contains("Your reminder is due: tea")),
+            "the reminder's answer was not queued to its DM: {tea_outbox:?}"
+        );
+        let silent_end: Vec<u8> = sqlx::query_scalar(
+            "SELECT end_entry FROM runs WHERE id = ?1 AND end_entry IS NOT NULL",
+        )
+        .bind(silent_reminder.as_uuid().as_bytes().to_vec())
+        .fetch_one(&mut db)
+        .await?;
+        let silent_outbox: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM discord_outbox
+             WHERE bot = 'keeper' AND answers = 'm2' AND entry = ?1",
+        )
+        .bind(&silent_end)
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(
+            silent_outbox == 0,
+            "a NO_REPLY reminder queued {silent_outbox} outbox parts"
+        );
+        let all: Vec<String> =
+            sqlx::query_scalar("SELECT text FROM discord_outbox WHERE bot = 'keeper'")
+                .fetch_all(&mut db)
+                .await?;
+        ensure!(
+            !all.iter().any(|text| {
+                text == "NO_REPLY" || text.contains("Your reminder is due: NO_REPLY")
+            }),
+            "NO_REPLY reached the Discord outbox: {all:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("reminder origin test timed out")?
+}
+
+/// A thread id from its 16 stored bytes.
+fn thread_id_from_bytes(bytes: &[u8]) -> Result<ThreadId> {
+    let bytes: [u8; 16] = bytes
+        .try_into()
+        .map_err(|error| anyhow::anyhow!("a thread id is not 16 bytes: {error}"))?;
+    Ok(ThreadId::from_u128(u128::from_be_bytes(bytes)))
+}
+
+/// Repo `schedules.toml` schedules run isolated with their skill at `HEAD`,
+/// invalid entries surface beside config schedules, and config schedules keep
+/// firing.
+#[tokio::test]
+async fn a_bot_runs_repo_schedules_isolated_with_skills() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    daemon.declare("[bots.clock]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        connect(&mut server, &endpoint).await?;
+        let repo = bot_repo(&daemon, "clock").await?;
+        let home = bot_home(&daemon, "clock").await?;
+        stop(&mut server).await?;
+
+        fs::create_dir_all(repo.join("skills/daily"))?;
+        fs::write(
+            repo.join("skills/daily/SKILL.md"),
+            "# Daily\n\ndaily skill body\n",
+        )?;
+        fs::write(
+            repo.join("schedules.toml"),
+            r#"[[schedule]]
+name = "isolated-tick"
+cron = "* * * * * *"
+tz = "UTC"
+target = "isolated"
+skill = "daily"
+prompt = "do isolated work"
+
+[[schedule]]
+name = "bad-cron"
+cron = "not a cron"
+prompt = "never"
+"#,
+        )?;
+        commit_files(
+            &repo,
+            "add repo schedules",
+            &["skills/daily/SKILL.md", "schedules.toml"],
+        )?;
+        daemon.declare(
+            r#"[[bots.clock.schedule]]
+name = "config-tick"
+cron = "* * * * * *"
+tz = "UTC"
+prompt = "config tick""#,
+        )?;
+
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let mut db = open_db(&daemon).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(20);
+        let (isolated_run, isolated_bytes, isolated_cwd) = loop {
+            let thread: Option<(
+                Vec<u8>,
+                Option<Vec<u8>>,
+                Option<String>,
+                Option<String>,
+                String,
+            )> = sqlx::query_as(
+                "SELECT id, parent, bot, harness, cwd FROM threads
+                     WHERE title = 'Schedule: isolated-tick'",
+            )
+            .fetch_optional(&mut db)
+            .await?;
+            if let Some((id, parent, bot, harness, cwd)) = thread {
+                let run: Option<(Vec<u8>, String)> = sqlx::query_as(
+                    "SELECT id, status FROM runs WHERE thread = ?1 AND kind = 'schedule'
+                     ORDER BY seq LIMIT 1",
+                )
+                .bind(&id)
+                .fetch_optional(&mut db)
+                .await?;
+                if let Some((run_id, status)) = run
+                    && status == "completed"
+                {
+                    ensure!(
+                        parent.as_deref() == Some(home.as_uuid().as_bytes()),
+                        "the isolated schedule is not parented to home: {parent:?}"
+                    );
+                    ensure!(bot.is_none(), "an isolated schedule stole a bot home slot");
+                    ensure!(
+                        harness.as_deref() == Some("echo"),
+                        "wrong harness: {harness:?}"
+                    );
+                    let path = PathBuf::from(&cwd);
+                    ensure!(
+                        path != repo && !path.starts_with(&repo) && cwd.contains(".schedules"),
+                        "the isolated schedule shares the home repo {cwd:?} instead of its own directory"
+                    );
+                    break (run_id_from_bytes(&run_id)?, id, path);
+                }
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the repo schedule did not run in an isolated thread"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        };
+        let isolated = thread_id_from_bytes(&isolated_bytes)?;
+        let entries = all_entries(&client, isolated).await?;
+        let prompt = entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Prompt { prompt, .. } => Some(prompt.text.clone()),
+                EntryData::Transcript(_)
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
+            })
+            .context("the isolated schedule left no prompt entry")?;
+        ensure!(
+            prompt.contains("isolated schedule")
+                && prompt.contains("do isolated work")
+                && prompt.contains("## Skill: daily")
+                && prompt.contains("daily skill body"),
+            "the isolated schedule prompt lacked its note or skill: {prompt:?}"
+        );
+        ensure!(
+            fs::read_to_string(isolated_cwd.join("stray.txt"))?.contains("isolated stray"),
+            "the isolated schedule did not write in its own isolated directory"
+        );
+        ensure!(
+            !repo.join("stray.txt").exists()
+                && git_text(&repo, &["status", "--porcelain"])?.trim().is_empty(),
+            "an isolated schedule dirtied the bot's home checkout: {}",
+            git_text(&repo, &["status", "--porcelain"])?
+        );
+        let home_entries = all_entries(&client, home).await?;
+        ensure!(
+            !home_entries.iter().any(|entry| matches!(
+                &entry.data,
+                EntryData::Prompt { prompt, .. } if prompt.text.contains("do isolated work")
+            )),
+            "an isolated schedule prompt landed in the home transcript"
+        );
+        let firings: Vec<(String, String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT source, kind, run FROM schedule_firings
+             WHERE bot = 'clock' AND name = 'isolated-tick' ORDER BY scheduled",
+        )
+        .fetch_all(&mut db)
+        .await?;
+        ensure!(
+            firings.iter().any(|(source, kind, run)| {
+                source == "repo"
+                    && kind == "fired"
+                    && run.as_deref() == Some(isolated_run.as_uuid().as_bytes())
+            }),
+            "the repo firing did not name its isolated run: {firings:?}"
+        );
+        let config_fired: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM schedule_firings
+             WHERE bot = 'clock' AND source = 'config' AND name = 'config-tick'
+               AND kind = 'fired'",
+        )
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(
+            config_fired > 0,
+            "the config schedule stopped firing beside the repo schedules"
+        );
+
+        let (_, shown) = daemon.cli_json(&["bot", "show", "--json", "clock"]).await?;
+        let schedules = shown["definition"]["valid"]["schedules"]
+            .as_array()
+            .context("schedules are not a list")?;
+        let config_tick = schedules
+            .iter()
+            .find(|schedule| schedule["name"] == "config-tick")
+            .context("config schedule missing from bot show")?;
+        ensure!(
+            config_tick["source"] == "config" && config_tick["target"] == "home",
+            "config schedule was not described as written: {config_tick}"
+        );
+        let repo_tick = schedules
+            .iter()
+            .find(|schedule| schedule["name"] == "isolated-tick")
+            .context("repo schedule missing from bot show")?;
+        ensure!(
+            repo_tick["source"] == "repo"
+                && repo_tick["target"] == "isolated"
+                && repo_tick["skill"] == "daily",
+            "repo schedule was not described as written: {repo_tick}"
+        );
+        let bad = schedules
+            .iter()
+            .find(|schedule| schedule["name"] == "bad-cron")
+            .context("invalid repo schedule missing from bot show")?;
+        ensure!(
+            bad["source"] == "repo" && bad["timing"]["invalid"]["error"].is_string(),
+            "the invalid repo schedule was not surfaced: {bad}"
+        );
+        let _ = isolated_run;
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("repo schedules test timed out")?
+}
+
+/// Removing a bot's declaration cancels queued and interrupted isolated
+/// schedule work on restart.
+#[tokio::test]
+async fn removing_a_bot_cancels_isolated_schedule_recovery_work() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    let original = fs::read_to_string(&daemon.config)?;
+    daemon.declare("[bots.clock]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        connect(&mut server, &endpoint).await?;
+        let repo = bot_repo(&daemon, "clock").await?;
+        let _home = bot_home(&daemon, "clock").await?;
+        stop(&mut server).await?;
+        let hold = daemon.root.path().join("release-isolated");
+        fs::write(
+            repo.join("schedules.toml"),
+            format!(
+                "[[schedule]]\nname = \"isolated-tick\"\ncron = \"* * * * * *\"\n\
+                 tz = \"UTC\"\ntarget = \"isolated\"\n\
+                 prompt = \"do isolated work\\nisolated-hold {}\"\n",
+                hold.display()
+            ),
+        )?;
+        commit_files(&repo, "add isolated hold schedule", &["schedules.toml"])?;
+        server = daemon.spawn()?;
+        let _client = connect(&mut server, &endpoint).await?;
+        wait_file(&hold.with_extension("started")).await?;
+        stop(&mut server).await?;
+
+        let mut db = open_db(&daemon).await?;
+        let isolated: Vec<u8> = sqlx::query_scalar(
+            "SELECT t.id FROM threads t JOIN runs r ON r.thread = t.id
+             WHERE t.title = 'Schedule: isolated-tick' AND r.kind = 'schedule'
+               AND r.status = 'running' ORDER BY r.seq DESC LIMIT 1",
+        )
+        .fetch_one(&mut db)
+        .await?;
+        let original_run: Vec<u8> = sqlx::query_scalar(
+            "SELECT id FROM runs WHERE thread = ?1 AND status = 'running' LIMIT 1",
+        )
+        .bind(&isolated)
+        .fetch_one(&mut db)
+        .await?;
+        let queued = RunId::new();
+        sqlx::query(
+            "INSERT INTO runs (id, thread, kind, status, prompt_json)
+             VALUES (?1, ?2, 'schedule', 'queued', ?3)",
+        )
+        .bind(queued.as_uuid().as_bytes().to_vec())
+        .bind(&isolated)
+        .bind(r#"{"text":"queued isolated","refs":[]}"#)
+        .execute(&mut db)
+        .await?;
+        drop(db);
+
+        fs::write(&daemon.config, &original)?;
+        server = daemon.spawn()?;
+        let _client = connect(&mut server, &endpoint).await?;
+        let mut db = open_db(&daemon).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let interrupted: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?1")
+                .bind(&original_run)
+                .fetch_one(&mut db)
+                .await?;
+            let cancelled: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT status, error FROM runs WHERE id = ?1")
+                    .bind(queued.as_uuid().as_bytes().to_vec())
+                    .fetch_optional(&mut db)
+                    .await?;
+            if interrupted == "interrupted"
+                && cancelled.as_ref().is_some_and(|(status, error)| {
+                    status == "cancelled" && error.as_deref() == Some("bot is no longer declared")
+                })
+            {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "undeclared isolated schedule work survived recovery: {interrupted} {cancelled:?}"
+            );
+            time::sleep(Duration::from_millis(25)).await;
+        }
+        let runs: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind, status FROM runs WHERE thread = ?1 ORDER BY seq")
+                .bind(&isolated)
+                .fetch_all(&mut db)
+                .await?;
+        ensure!(
+            runs.len() == 2
+                && runs
+                    .iter()
+                    .any(|(kind, status)| kind == "schedule" && status == "interrupted")
+                && runs
+                    .iter()
+                    .any(|(kind, status)| kind == "schedule" && status == "cancelled"),
+            "isolated recovery created extra work or left it live: {runs:?}"
+        );
+        fs::write(&hold, "")?;
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("isolated schedule recovery ownership test timed out")?
+}
+
+/// Schedules anchor durably across restarts, catch up only the latest missed
+/// slot within their Hermes grace window, and anchor past a stale missed slot.
+#[tokio::test]
+async fn a_schedule_anchors_durably_and_respects_the_hermes_grace_window() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    let epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("the clock is before the epoch")?
+        .as_secs();
+    let stale_hour = ((epoch_secs / 3600) % 24 + 12) % 24;
+    daemon.declare(&format!(
+        r#"[bots.clock]
+
+[[bots.clock.schedule]]
+name = "tick"
+cron = "* * * * * *"
+tz = "UTC"
+prompt = "tick"
+
+[[bots.clock.schedule]]
+name = "stale"
+cron = "0 0 {stale_hour} * * *"
+tz = "UTC"
+prompt = "stale prompt""#
+    ))?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let _ready = connect(&mut server, &endpoint).await?;
+        let home = bot_home(&daemon, "clock").await?;
+        let mut db = open_db(&daemon).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        let tick_anchor: i64 = loop {
+            let anchor: Option<i64> = sqlx::query_scalar(
+                "SELECT max(scheduled) FROM schedule_firings
+                 WHERE bot = 'clock' AND source = 'config' AND name = 'tick'
+                   AND kind = 'anchored'",
+            )
+            .fetch_one(&mut db)
+            .await?;
+            let fired: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM schedule_firings
+                 WHERE bot = 'clock' AND source = 'config' AND name = 'tick'
+                   AND kind = 'fired'",
+            )
+            .fetch_one(&mut db)
+            .await?;
+            if let Some(anchor) = anchor
+                && fired > 0
+            {
+                break anchor;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "tick did not anchor and fire"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        };
+        let stale_fired: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM schedule_firings
+             WHERE bot = 'clock' AND source = 'config' AND name = 'stale'
+               AND kind = 'fired'",
+        )
+        .fetch_one(&mut db)
+        .await?;
+        ensure!(stale_fired == 0, "a fresh stale schedule fired retroactively");
+
+        let stopped = jiff::Timestamp::now();
+        stop(&mut server).await?;
+        let old_ms = stopped.as_millisecond() - 24 * 60 * 60 * 1000;
+        {
+            let mut db = open_db(&daemon).await?;
+            sqlx::query("DELETE FROM schedule_firings WHERE bot = 'clock' AND name = 'stale'")
+                .execute(&mut db)
+                .await?;
+            sqlx::query(
+                "INSERT INTO schedule_firings (bot, source, name, scheduled, kind, run)
+                 VALUES ('clock', 'config', 'stale', ?1, 'anchored', NULL)",
+            )
+            .bind(old_ms)
+            .execute(&mut db)
+            .await?;
+        }
+        time::sleep(Duration::from_secs(3)).await;
+        let restarted = jiff::Timestamp::now();
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let mut db = open_db(&daemon).await?;
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let stale_anchors: Vec<i64> = sqlx::query_scalar(
+                "SELECT scheduled FROM schedule_firings
+                 WHERE bot = 'clock' AND source = 'config' AND name = 'stale'
+                   AND kind = 'anchored' ORDER BY scheduled",
+            )
+            .fetch_all(&mut db)
+            .await?;
+            let stale_fired: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM schedule_firings
+                 WHERE bot = 'clock' AND source = 'config' AND name = 'stale'
+                   AND kind = 'fired'",
+            )
+            .fetch_one(&mut db)
+            .await?;
+            if stale_anchors.iter().any(|scheduled| *scheduled > old_ms) && stale_fired == 0 {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "the stale schedule did not anchor past its missed slot: anchors={stale_anchors:?} fired={stale_fired}"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        let tick_anchors: Vec<i64> = sqlx::query_scalar(
+            "SELECT scheduled FROM schedule_firings
+             WHERE bot = 'clock' AND source = 'config' AND name = 'tick'
+               AND kind = 'anchored' ORDER BY scheduled",
+        )
+        .fetch_all(&mut db)
+        .await?;
+        ensure!(
+            tick_anchors == [tick_anchor],
+            "the durable anchor changed across restart: {tick_anchors:?} vs {tick_anchor}"
+        );
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        let missed: usize = loop {
+            let fired: Vec<i64> = sqlx::query_scalar(
+                "SELECT scheduled FROM schedule_firings
+                 WHERE bot = 'clock' AND source = 'config' AND name = 'tick'
+                   AND kind = 'fired' ORDER BY scheduled",
+            )
+            .fetch_all(&mut db)
+            .await?;
+            let missed = fired
+                .iter()
+                .filter(|scheduled| {
+                    **scheduled > stopped.as_millisecond()
+                        && **scheduled <= restarted.as_millisecond()
+                })
+                .count();
+            if !fired
+                .iter()
+                .any(|scheduled| *scheduled >= restarted.as_millisecond())
+            {
+                ensure!(
+                    time::Instant::now() < deadline,
+                    "tick did not resume firing after restart: {fired:?}"
+                );
+                time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let distinct: std::collections::BTreeSet<_> = fired.iter().collect();
+            ensure!(
+                distinct.len() == fired.len(),
+                "a schedule occurrence fired twice: {fired:?}"
+            );
+            break missed;
+        };
+        ensure!(
+            missed <= 1,
+            "{missed} missed occurrences fired after downtime"
+        );
+        ensure!(
+            missed >= 1,
+            "the latest missed slot within grace did not fire"
+        );
+        let entries = all_entries(&client, home).await?;
+        ensure!(
+            !entries.iter().any(|entry| matches!(
+                &entry.data,
+                EntryData::Prompt { prompt, .. } if prompt.text.contains("stale prompt")
+            )),
+            "a stale schedule fired into the home"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("schedule anchoring test timed out")?
 }

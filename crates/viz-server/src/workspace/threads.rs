@@ -376,7 +376,10 @@ impl Workspace {
                 {
                     return tx.commit(sent);
                 }
-                let steer = runs::active_run_from(&mut tx, thread).await?;
+                let steer = match &args.prompt {
+                    Some(prompt) if runs::is_compact_command(prompt) => None,
+                    _ => runs::active_run_from(&mut tx, thread).await?,
+                };
                 let run = if let Some(prompt) = &args.prompt {
                     blobs::validate_prompt(&mut tx, prompt).await?;
                     runs::enqueue_user_input(&mut tx, thread, prompt, steer).await?

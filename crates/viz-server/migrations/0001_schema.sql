@@ -75,6 +75,9 @@ CREATE TABLE segments (
     harness TEXT,
     cwd TEXT NOT NULL,
     session_id TEXT,
+    -- How this segment began: `'fresh'` owes prior history until a context-bearing
+    -- run is taken; `'fork'` already holds the source session's history.
+    origin TEXT NOT NULL DEFAULT 'fresh' CHECK (origin IN ('fresh', 'fork')),
     -- What the segment's harness session last reported: `{ options, commands,
     -- attachments, can_fork, title, usage }`.
     observed_json TEXT NOT NULL DEFAULT '{}'
@@ -122,7 +125,7 @@ CREATE TABLE runs (
     kind TEXT NOT NULL
         CHECK (kind IN (
             'prompt', 'resume', 'unprompted', 'reminder', 'schedule', 'message',
-            'configure', 'switch', 'open', 'repo'
+            'flush', 'compact', 'configure', 'switch', 'open', 'repo'
         )),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
     -- 0 for normal work; 1 for a recovery continuation, which runs ahead.
@@ -221,10 +224,11 @@ CREATE TABLE runs (
     retry_at INTEGER,
     stop_requested_at INTEGER,
     steers BLOB CHECK (length(steers) = 16),
-    -- The interrupted prompt run a resume retries first: on a harness that
-    -- deduplicates prompts, it is resent under its original turn and only
-    -- continued if it already ran. It is a run of the same thread, so the
-    -- two leave together when the thread is deleted, the only way a run is.
+    -- The interrupted prompt run a resume or flush continuation retries
+    -- first: on a harness that deduplicates prompts, it is resent under its
+    -- original turn and only continued if it already ran. It is a run of the
+    -- same thread, so the two leave together when the thread is deleted, the
+    -- only way a run is.
     retries BLOB CHECK (length(retries) = 16),
     -- The ACP session and message a v2 harness accepted the run's prompt
     -- as. A v1 harness never confirms a prompt, so its runs have none.
@@ -265,15 +269,15 @@ CREATE TABLE runs (
     CHECK (kind <> 'repo'
            OR (delivered_message IS NULL AND delivery IS NULL)),
     -- A running prompt run has a start entry, its segment, and its delivery.
-    CHECK (kind NOT IN ('prompt', 'resume', 'reminder', 'schedule', 'message')
+    CHECK (kind NOT IN ('prompt', 'resume', 'reminder', 'schedule', 'message', 'flush', 'compact')
            OR status <> 'running'
            OR (prompt_entry IS NOT NULL AND segment IS NOT NULL AND delivery IS NOT NULL)),
     -- A running unprompted run is bound to its segment.
     CHECK (kind <> 'unprompted' OR status <> 'running' OR segment IS NOT NULL),
     FOREIGN KEY (segment, thread) REFERENCES segments(id, thread),
     FOREIGN KEY (retries, thread) REFERENCES runs(id, thread),
-    CHECK (retries IS NULL OR kind = 'resume'),
-    CHECK (priority = 0 OR kind = 'resume'),
+    CHECK (retries IS NULL OR kind IN ('resume', 'flush')),
+    CHECK (priority = 0 OR kind IN ('resume', 'flush')),
     CHECK ((kind IN ('configure', 'switch')) = (configuration IS NOT NULL)),
     -- A switch names the harness it moves to; a configure changes options of
     -- the current one and changes at least one.
@@ -335,26 +339,34 @@ SELECT id, thread FROM runs
    AND kind NOT IN ('configure', 'switch', 'open', 'repo');
 
 -- Prompt runs the harness shows it took: it completed, a v2 harness accepted
--- it, or it delivered output. What a segment's session has seen follows from
--- these.
+-- it, or it delivered output. A bare `/compact` is excluded because it
+-- neither carries nor consumes the segment's handoff context. What a
+-- segment's session has seen follows from these.
 CREATE VIEW runs_taken AS
 SELECT id, thread, segment, seq FROM runs
- WHERE kind NOT IN ('configure', 'switch', 'open', 'repo')
+ WHERE kind NOT IN ('configure', 'switch', 'open', 'repo', 'compact')
    AND (status = 'completed' OR accepted_message IS NOT NULL OR delivered_message IS NOT NULL);
 
 -- A run that ended keeps how it ended; recovery and settlement only move a
 -- run forward, and the first settlement wins.
 
--- A resume retries only a prompt that was interrupted, and keeps the link it
--- was queued with.
+-- A resume retries only an interrupted prompt, and a flush continuation
+-- only an interrupted flush; each keeps the link it was queued with.
 CREATE TRIGGER runs_retry_an_interrupted_prompt
 BEFORE INSERT ON runs
 WHEN new.retries IS NOT NULL
- AND NOT EXISTS (SELECT 1 FROM runs
-                 WHERE id = new.retries AND kind IN ('prompt', 'reminder', 'schedule', 'message')
-                   AND status = 'interrupted')
+ AND NOT EXISTS (
+     SELECT 1 FROM runs retried
+     WHERE retried.id = new.retries
+       AND retried.status = 'interrupted'
+       AND (
+           (new.kind = 'resume'
+            AND retried.kind IN ('prompt', 'reminder', 'schedule', 'message', 'flush', 'compact'))
+           OR (new.kind = 'flush' AND retried.kind = 'flush')
+       )
+ )
 BEGIN
-    SELECT RAISE(ABORT, 'a resume retries an interrupted prompt');
+    SELECT RAISE(ABORT, 'a resume or flush retries an interrupted prompt');
 END;
 
 CREATE TRIGGER runs_retry_link_is_fixed
@@ -490,6 +502,12 @@ CREATE TABLE reminders (
     bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
     due INTEGER NOT NULL,
     text TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 4096),
+    -- The Discord DM a reminder was set from, as a JSON object.
+    origin_json TEXT CHECK (
+        origin_json IS NULL OR (
+            json_valid(origin_json) AND json_type(origin_json) IS 'object'
+        )
+    ),
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'fired', 'cancelled')),
     run BLOB UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
     CHECK ((state = 'fired') = (run IS NOT NULL))
@@ -502,6 +520,7 @@ CREATE TRIGGER reminders_settle_once
 BEFORE UPDATE ON reminders
 WHEN old.state <> 'pending' OR new.id IS NOT old.id OR new.bot IS NOT old.bot
   OR new.due IS NOT old.due OR new.text IS NOT old.text
+  OR new.origin_json IS NOT old.origin_json
 BEGIN
     SELECT RAISE(ABORT, 'a reminder settles once');
 END;
@@ -514,31 +533,48 @@ BEGIN
     SELECT RAISE(ABORT, 'a reminder fires a reminder run');
 END;
 
--- Each occurrence of a bot's schedule that fired, at most once: the
--- schedules themselves live only in the bot's declaration. `scheduled` is
--- the occurrence (Unix milliseconds), and the latest one per schedule is
--- where the next is counted from. Its run is gone once its thread is.
+-- Each occurrence of a bot's schedule that fired, or the time a schedule
+-- was anchored when first seen or past its grace window. Schedules themselves
+-- live in the bot's declaration or its repository's `schedules.toml`,
+-- namespaced by `source`. `scheduled` is the occurrence or anchor (Unix
+-- milliseconds), and the latest one per schedule is where the next is
+-- counted from.
 CREATE TABLE schedule_firings (
     bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
+    source TEXT NOT NULL CHECK (source IN ('config', 'repo')),
     name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
     scheduled INTEGER NOT NULL,
-    run BLOB UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
-    PRIMARY KEY (bot, name, scheduled)
+    kind TEXT NOT NULL CHECK (kind IN ('anchored', 'fired')),
+    run BLOB UNIQUE CHECK (run IS NULL OR length(run) = 16),
+    PRIMARY KEY (bot, source, name, scheduled),
+    CHECK ((kind = 'anchored' AND run IS NULL) OR (kind = 'fired' AND run IS NOT NULL))
 ) STRICT;
 
 CREATE TRIGGER schedule_firings_fire_a_schedule_run
 BEFORE INSERT ON schedule_firings
-WHEN NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind = 'schedule')
+WHEN new.kind = 'fired'
+ AND NOT EXISTS (
+     SELECT 1 FROM runs r JOIN threads t ON t.id = r.thread
+     WHERE r.id = new.run AND r.kind = 'schedule'
+       AND (
+           t.bot = new.bot
+           OR EXISTS (
+               SELECT 1 FROM threads home
+               WHERE home.id = t.parent AND home.bot = new.bot
+           )
+       )
+ )
 BEGIN
     SELECT RAISE(ABORT, 'a firing queues a schedule run');
 END;
 
 CREATE TRIGGER schedule_firings_are_fixed
 BEFORE UPDATE ON schedule_firings
-WHEN new.bot IS NOT old.bot OR new.name IS NOT old.name
-  OR new.scheduled IS NOT old.scheduled OR new.run IS NOT NULL
+WHEN new.bot IS NOT old.bot OR new.source IS NOT old.source
+  OR new.name IS NOT old.name OR new.scheduled IS NOT old.scheduled
+  OR new.kind IS NOT old.kind OR new.run IS NOT old.run
 BEGIN
-    SELECT RAISE(ABORT, 'a firing only loses its run');
+    SELECT RAISE(ABORT, 'a firing is fixed');
 END;
 
 -- A Discord direct message a bot received from its owner, by Discord's ID,
@@ -569,9 +605,12 @@ CREATE INDEX discord_destinations_message ON discord_destinations(bot, message);
 
 CREATE TRIGGER discord_destinations_answer_a_message
 BEFORE INSERT ON discord_destinations
-WHEN NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind IN ('message', 'resume'))
+WHEN NOT EXISTS (
+    SELECT 1 FROM runs
+    WHERE id = new.run AND kind IN ('message', 'resume', 'reminder')
+)
 BEGIN
-    SELECT RAISE(ABORT, 'a message or its continuation answers a message');
+    SELECT RAISE(ABORT, 'a message, its continuation or a reminder answers a message');
 END;
 
 CREATE TRIGGER discord_destinations_are_fixed
@@ -594,6 +633,8 @@ CREATE TABLE discord_outbox (
     part INTEGER NOT NULL CHECK (part >= 0),
     channel TEXT NOT NULL CHECK (length(channel) BETWEEN 1 AND 32),
     text TEXT NOT NULL CHECK (length(text) > 0),
+    -- The run whose answer or reply this part carries.
+    run BLOB NOT NULL CHECK (length(run) = 16),
     state TEXT NOT NULL DEFAULT 'pending'
         CHECK (state IN ('pending', 'sending', 'sent', 'uncertain', 'failed')),
     attempted INTEGER,
@@ -601,8 +642,9 @@ CREATE TABLE discord_outbox (
     error TEXT,
     -- The entry it says, which a reaction to it lands on: its run's end.
     entry BLOB REFERENCES entries(id) ON DELETE SET NULL,
-    -- `answer` is a run's final answer, one per message it answers;
-    -- `reply` is a bot's quote-reply to the message, keyed by its entry.
+    -- `answer` is a run's final answer to a message (a message and a later
+    -- reminder may both answer it); `reply` is a bot's quote-reply, keyed by
+    -- its entry.
     kind TEXT NOT NULL DEFAULT 'answer' CHECK (kind IN ('answer', 'reply')),
     FOREIGN KEY (bot, answers) REFERENCES discord_messages(bot, message),
     CHECK ((state = 'sent') = (sent IS NOT NULL)),
@@ -610,7 +652,7 @@ CREATE TABLE discord_outbox (
     CHECK ((state = 'failed') = (error IS NOT NULL))
 ) STRICT;
 
-CREATE UNIQUE INDEX discord_outbox_one_answer ON discord_outbox(bot, answers, part)
+CREATE UNIQUE INDEX discord_outbox_one_answer ON discord_outbox(bot, run, part)
     WHERE kind = 'answer';
 
 CREATE INDEX discord_outbox_unsent ON discord_outbox(bot, id)
@@ -620,7 +662,7 @@ CREATE TRIGGER discord_outbox_keeps_what_it_sends
 BEFORE UPDATE ON discord_outbox
 WHEN new.id IS NOT old.id OR new.bot IS NOT old.bot OR new.answers IS NOT old.answers
   OR new.part IS NOT old.part OR new.channel IS NOT old.channel OR new.text IS NOT old.text
-  OR new.kind IS NOT old.kind
+  OR new.run IS NOT old.run OR new.kind IS NOT old.kind
   OR (old.attempted IS NOT NULL AND new.attempted IS NOT old.attempted)
 BEGIN
     SELECT RAISE(ABORT, 'an outbox part keeps what it sends');
@@ -861,6 +903,7 @@ CREATE TABLE entries (
     seq INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
     tool_session TEXT,
     -- The entry, encoded by the server's own storage types. A payload too
     -- large for one page keeps a shortened projection here and its full
