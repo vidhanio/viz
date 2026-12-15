@@ -391,12 +391,6 @@ fn no_unit_tests_in_src() {
         if !rel_str.contains("/src/") {
             continue;
         }
-        // Temporary W2 carve-out while `viz-server`'s legacy `src/` tests are
-        // migrated/dropped in P4; remove once `crates/viz-server/src/` is
-        // clean.
-        if rel_str.starts_with("crates/viz-server/src/") {
-            continue;
-        }
         let content = fs::read_to_string(&path).expect("read source file");
         for (line_no, line) in content.lines().enumerate() {
             let trimmed = line.trim_start();
@@ -404,8 +398,11 @@ fn no_unit_tests_in_src() {
                 continue;
             }
             if trimmed.starts_with("#[cfg(test)]")
+                || trimmed.starts_with("#[cfg(all(test,")
                 || trimmed.starts_with("#[test]")
+                || trimmed.starts_with("#[test(")
                 || trimmed.starts_with("#[tokio::test]")
+                || trimmed.starts_with("#[tokio::test(")
             {
                 violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
             }

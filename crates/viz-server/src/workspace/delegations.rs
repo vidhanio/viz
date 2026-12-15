@@ -506,6 +506,60 @@ async fn read(db: &mut SqliteConnection, id: RunId) -> Result<Option<DelegatedRu
     Ok(Selection::Id(id).select(db).await?.pop())
 }
 
+/// Records a running delegation from `parent` to `child` in this environment.
+#[cfg(feature = "test-util")]
+pub(in crate::workspace) async fn record_running(
+    tx: &mut Tx,
+    parent: ThreadId,
+    child: ThreadId,
+) -> Result<RunId, Error> {
+    let id = RunId::new();
+    sqlx::query!(
+        "INSERT INTO delegated_runs
+         (id, parent, environment, title, child, started, status)
+         VALUES (?1, ?2, 'test', 'sim', ?3, 1, 'running')",
+        id.stored(),
+        parent.stored(),
+        child.stored(),
+    )
+    .execute(&mut **tx)
+    .await?;
+    tx.dirty.child(child);
+    tx.dirty.thread_summary(parent);
+    tx.dirty.work(Work::Delegation(id));
+    Ok(id)
+}
+
+/// Finishes every running delegation of `parent` as completed.
+#[cfg(feature = "test-util")]
+pub(in crate::workspace) async fn finish_running(
+    tx: &mut Tx,
+    parent: ThreadId,
+) -> Result<(), Error> {
+    let outcome = Outcome::Completed {
+        result: Some("done".to_owned()),
+    };
+    let outcome_status = outcome.status_name();
+    let outcome_json = outcome.encode()?;
+    let children: Vec<Vec<u8>> = sqlx::query_scalar!(
+        "UPDATE delegated_runs SET status = ?2, outcome_json = ?3
+         WHERE parent = ?1 AND status = 'running'
+         RETURNING child",
+        parent.stored(),
+        outcome_status,
+        outcome_json,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    for child in &children {
+        tx.dirty.child(ThreadId::from_stored(child)?);
+    }
+    if !children.is_empty() {
+        tx.dirty.thread_summary(parent);
+    }
+    Ok(())
+}
+
 pub(super) async fn read_child(
     db: &mut SqliteConnection,
     child: ThreadId,

@@ -1335,6 +1335,29 @@ pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) bot: Option<&'a viz_protocol::BotHandle>,
 }
 
+/// Sets `thread`'s worktree path, marking the projections it changes.
+#[cfg(feature = "test-util")]
+pub(in crate::workspace) async fn set_worktree(
+    tx: &mut Tx,
+    thread: ThreadId,
+    worktree: Option<&str>,
+) -> Result<(), Error> {
+    let thread_key = thread.stored();
+    let changed = sqlx::query!(
+        "UPDATE threads SET worktree = ?2 WHERE id = ?1 AND worktree IS NOT ?2",
+        thread_key,
+        worktree,
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed != 0 {
+        tx.dirty.thread(thread);
+        tx.dirty.checkout_paths();
+    }
+    Ok(())
+}
+
 pub(in crate::workspace) async fn create_thread_record(
     tx: &mut Tx,
     new: &NewThread<'_>,
@@ -1950,85 +1973,6 @@ pub(in crate::workspace) fn request_page(
         page.push(request);
     }
     (page, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use viz_protocol::{HarnessRequestId, RequestBody, RunId, ThreadId};
-
-    use super::*;
-
-    const THREAD: ThreadId = ThreadId::from_u128(1);
-
-    fn request(id: u128, description_bytes: usize) -> StoredRequest {
-        RunRequest {
-            id: HarnessRequestId::from_u128(id),
-            thread: THREAD,
-            run: RunId::from_u128(id),
-            created_at: 0,
-            body: RequestBody::Question {
-                message: "answer".into(),
-                fields: vec![viz_protocol::QuestionField {
-                    name: "answer".into(),
-                    title: "answer".into(),
-                    description: Some("x".repeat(description_bytes)),
-                    required: false,
-                    kind: viz_protocol::FieldKind::Text,
-                    options: Vec::new(),
-                }],
-            },
-            state: viz_protocol::RequestState::Pending,
-        }
-    }
-
-    #[test]
-    fn a_large_pending_form_is_deferred_without_fabricating_fields() {
-        let (page, next) = request_page(
-            vec![request(1, 300 * limits::KIB)],
-            usize::MAX,
-            STATE_REQUESTS_BYTES,
-        );
-
-        assert_eq!(page.len(), 1);
-        let RequestBodyView::Deferred { message_preview } = &page[0].body else {
-            panic!("the oversized form was not deferred");
-        };
-        assert_eq!(message_preview, "answer");
-        assert!(serialized_len(&page[0]) <= REQUEST_BYTES);
-        assert_eq!(next, None);
-        let deferred = serde_json::to_value(&page[0].body).expect("serialize body");
-        assert!(
-            deferred["deferred"].get("fields").is_none(),
-            "got {deferred}"
-        );
-    }
-
-    #[test]
-    fn requests_beyond_the_state_page_are_reachable_by_cursor() {
-        let requests: Vec<_> = (1..=40).map(|id| request(id, 40 * limits::KIB)).collect();
-        let (first, mut after) = request_page(requests.clone(), usize::MAX, STATE_REQUESTS_BYTES);
-
-        assert_ne!(first, Vec::new());
-        assert!(after.is_some());
-        assert!(first.len() < requests.len());
-
-        let mut seen: Vec<_> = first.iter().map(|request| request.id).collect();
-        while let Some(cursor) = after {
-            let rows: Vec<_> = requests
-                .iter()
-                .filter(|request| request.id > cursor)
-                .take(4)
-                .cloned()
-                .collect();
-            let (page, next) = request_page(rows, 3, limits::PAGE_WIRE_BYTES);
-            assert_ne!(page, Vec::new());
-            seen.extend(page.iter().map(|request| request.id));
-            after = next;
-        }
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), requests.len());
-    }
 }
 
 impl Workspace {

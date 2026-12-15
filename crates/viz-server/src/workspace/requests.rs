@@ -290,7 +290,7 @@ async fn pending_rows(
     RequestRow::decode_all(rows)
 }
 
-async fn insert_request(
+pub(in crate::workspace) async fn insert_request(
     tx: &mut Tx,
     thread: ThreadId,
     run: RunId,
@@ -322,6 +322,34 @@ async fn insert_request(
     .await?;
     tx.dirty.run(thread);
     Ok(request)
+}
+
+/// Settles every pending request of `thread` as answered by `by` with
+/// `answer`.
+#[cfg(feature = "test-util")]
+pub(in crate::workspace) async fn answer_pending(
+    tx: &mut Tx,
+    thread: ThreadId,
+    by: AnsweredBy,
+    answer: RequestAnswer,
+) -> Result<(), Error> {
+    let thread_key = thread.stored();
+    let ids: Vec<Vec<u8>> = sqlx::query_scalar!(
+        "SELECT id FROM run_requests WHERE thread = ?1 AND state_kind = 'pending'",
+        thread_key,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let settled = SettledRequest {
+        at: now(),
+        outcome: StoredOutcome::Answered { by, answer },
+    };
+    for id in ids {
+        settled
+            .save(tx, thread, HarnessRequestId::from_stored(&id)?)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Withdraws the pending requests of `run`, or of every run, and returns the

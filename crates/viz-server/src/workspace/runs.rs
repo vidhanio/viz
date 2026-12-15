@@ -95,7 +95,7 @@ impl Origin {
 
 /// The configuration an accepted `configure` or `switch` run applies.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(in crate::workspace) struct Configuration {
+pub struct Configuration {
     /// The harness a switch moves the thread to; its changes are the options
     /// the next session starts with. `None` for an option-only change.
     pub harness: Option<String>,
@@ -533,6 +533,24 @@ pub(super) async fn enqueue_resume(
             origin: Origin::Resume,
             steers,
             ..NewRun::new(&resume)
+        },
+    )
+    .await
+}
+
+/// Queues an unprompted continuation in `thread`'s FIFO.
+#[cfg(feature = "test-util")]
+pub(super) async fn enqueue_unprompted(
+    tx: &mut Tx,
+    thread: ThreadId,
+    prompt: &Prompt,
+) -> Result<RunId, Error> {
+    enqueue(
+        tx,
+        thread,
+        NewRun {
+            origin: Origin::Unprompted,
+            ..NewRun::new(prompt)
         },
     )
     .await
@@ -2026,7 +2044,7 @@ pub(super) async fn cancel(
 
 /// Cancels the thread's queued runs, or only `run`, before dispatch. Returns
 /// the pending user prompt among them, which goes back to the thread's draft.
-async fn cancel_queued(
+pub(in crate::workspace) async fn cancel_queued(
     tx: &mut Tx,
     thread: ThreadId,
     only: Option<RunId>,
@@ -2423,45 +2441,4 @@ fn remap_entry(
         .transpose()?
         .and_then(|old| entry_map.get(&old).copied())
         .map(StoredId::stored))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn refusal_preserves_the_harness_answer_usage_and_stop_reason() {
-        let usage = viz_protocol::TurnUsage {
-            context: None,
-            cost: None,
-            tokens: None,
-        };
-        let settlement = decide_settle(
-            Signals { steered: false },
-            Ok(TurnEnd {
-                answer: "I can't help with that.".into(),
-                stop: Stop::Refused,
-                reason: Some(viz_protocol::StopReason::Refusal),
-                usage: Some(usage.clone()),
-            }),
-        );
-
-        assert_eq!(settlement.status, EndStatus::Failed);
-        assert_eq!(
-            settlement.end.stop_reason,
-            Some(viz_protocol::StopReason::Refusal)
-        );
-        assert_eq!(
-            settlement.end.answer.as_deref(),
-            Some("I can't help with that.")
-        );
-        assert_eq!(settlement.end.usage, Some(usage));
-        let failure = settlement
-            .end
-            .failure
-            .as_ref()
-            .expect("a refusal has a structured failure");
-        assert_eq!(failure.reason, RunFailureReason::Refused);
-        assert_eq!(failure.certainty, RunFailureCertainty::Completed);
-    }
 }

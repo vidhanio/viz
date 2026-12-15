@@ -203,25 +203,6 @@ impl RegularFile {
         Ok(())
     }
 
-    /// Reads the entire file, failing with [`FileError::TooLarge`] if it
-    /// exceeds `limit` bytes.
-    #[cfg(test)]
-    pub(crate) fn read_exact_bounded(mut self, limit: u64) -> Result<Vec<u8>, FileError> {
-        if self.size > limit {
-            return Err(FileError::TooLarge { limit });
-        }
-        let mut bytes = Vec::new();
-        self.file.seek(SeekFrom::Start(0))?;
-        (&mut self.file)
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(FileError::TooLarge { limit });
-        }
-        self.verify_revision()?;
-        Ok(bytes)
-    }
-
     /// Reads a 1-based line window, bounding both skipped and returned bytes
     /// and stopping the scan at the end of the requested window or at EOF.
     pub(crate) fn read_line_window(
@@ -773,94 +754,5 @@ impl Workspace {
         })
         .await
         .map_err(Error::worker("file preview"))?
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_path_handles_absolute_and_relative() {
-        assert_eq!(
-            resolve_path(None, "/tmp/notes.txt").unwrap(),
-            PathBuf::from("/tmp/notes.txt")
-        );
-        assert_eq!(
-            resolve_path(Some(Path::new("/work/repo")), "./src/lib.rs").unwrap(),
-            PathBuf::from("/work/repo/src/lib.rs")
-        );
-        assert_eq!(
-            resolve_path(Some(Path::new("/work/repo")), "../other/file.rs").unwrap(),
-            PathBuf::from("/work/repo/../other/file.rs")
-        );
-        assert!(matches!(
-            resolve_path(None, "src/lib.rs"),
-            Err(FileError::InvalidPath(_))
-        ));
-        assert!(matches!(
-            resolve_path(None, ""),
-            Err(FileError::InvalidPath(_))
-        ));
-        assert!(matches!(
-            resolve_path(None, "/tmp/bad\0path"),
-            Err(FileError::InvalidPath(_))
-        ));
-    }
-
-    #[test]
-    fn regular_file_reads_line_windows_and_rejects_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            RegularFile::open(dir.path()),
-            Err(FileError::NotRegularFile)
-        ));
-
-        let file_path = dir.path().join("sample.txt");
-        fs::write(&file_path, b"one\ntwo\nthree\nfour\n").unwrap();
-
-        let file = RegularFile::open(&file_path).unwrap();
-        let window = file
-            .read_line_window(LineWindowSpec { start: 2, count: 2 }, 1024)
-            .unwrap();
-        assert_eq!(window.text, "two\nthree\n");
-        assert_eq!(window.start_line, 2);
-        assert_eq!(window.line_count, 2);
-        assert!(window.has_more);
-        assert!(window.truncated);
-        assert_eq!(window.total_lines, None);
-
-        let file = RegularFile::open(&file_path).unwrap();
-        let tail = file
-            .read_line_window(LineWindowSpec { start: 3, count: 5 }, 1024)
-            .unwrap();
-        assert_eq!(tail.text, "three\nfour\n");
-        assert_eq!(tail.total_lines, Some(4));
-        assert!(!tail.has_more);
-    }
-
-    #[test]
-    fn regular_file_detects_binary_and_enforces_size_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin_path = dir.path().join("blob.bin");
-        fs::write(&bin_path, [0x00, 0xff, 0x01, 0x02]).unwrap();
-
-        let file = RegularFile::open(&bin_path).unwrap();
-        assert!(matches!(
-            file.read_line_window(
-                LineWindowSpec {
-                    start: 1,
-                    count: 10
-                },
-                1024
-            ),
-            Err(FileError::InvalidUtf8)
-        ));
-
-        let file = RegularFile::open(&bin_path).unwrap();
-        assert!(matches!(
-            file.read_exact_bounded(2),
-            Err(FileError::TooLarge { limit: 2 })
-        ));
     }
 }

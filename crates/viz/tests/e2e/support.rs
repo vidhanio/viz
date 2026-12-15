@@ -441,11 +441,17 @@ impl Daemon {
     }
 
     pub fn command(&self) -> Result<Command> {
+        self.command_with_config(&self.config)
+    }
+
+    /// The server command pointed at `config` instead of this daemon's own
+    /// configuration file.
+    pub fn command_with_config(&self, config: &Path) -> Result<Command> {
         let mut command = viz_command();
         command
             .arg("server")
             .arg("--config")
-            .arg(&self.config)
+            .arg(config)
             .env(
                 "PATH",
                 env::var_os("PATH").context("Python 3 must be on PATH")?,
@@ -1966,7 +1972,7 @@ pub fn init_repo(repo: &Path) -> Result<()> {
 }
 
 pub async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &str) -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftWritten, ReadDraft, SaveDraft};
+    use viz_client::protocol::{DeleteDraft, Draft, DraftId, DraftWritten, ReadDraft, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -2000,6 +2006,22 @@ pub async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &st
         let pending = send(&client, thread, "first").await?;
         let merged = send(&client, thread, "second").await?;
         ensure!(pending == merged, "second send did not merge into pending");
+        let before_stop = match (
+            client.request(&ReadDraft { draft: draft_id }).await?,
+            existing,
+        ) {
+            (Some(draft), Some(existing)) => {
+                ensure!(
+                    draft.prompt.text == existing,
+                    "the draft before stop was not the saved text"
+                );
+                Some(draft.revision)
+            }
+            (None, None) => None,
+            (draft, existing) => {
+                bail!("unexpected draft before stop: {draft:?} (existing {existing:?})");
+            }
+        };
 
         client
             .request(&StopThread {
@@ -2039,6 +2061,67 @@ pub async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &st
             draft.prompt.text == expected,
             "stop did not append pending input to the thread draft: {:?}",
             draft.prompt.text
+        );
+        if let Some(previous) = before_stop {
+            ensure!(
+                draft.revision > previous,
+                "stop did not advance the draft revision: {previous} -> {}",
+                draft.revision
+            );
+        } else {
+            ensure!(
+                draft.revision > 0,
+                "a new draft has no positive revision: {}",
+                draft.revision
+            );
+        }
+
+        let stale_save = client
+            .request(&SaveDraft {
+                draft: Draft {
+                    id: draft_id,
+                    prompt: Prompt::new("stale autosave"),
+                    updated_at: 999,
+                },
+                expected_revision: before_stop,
+            })
+            .await?;
+        ensure!(
+            stale_save
+                == DraftWritten::Conflict {
+                    revision: Some(draft.revision)
+                },
+            "a stale autosave did not conflict: {stale_save:?}"
+        );
+        let after_save = client
+            .request(&ReadDraft { draft: draft_id })
+            .await?
+            .context("thread draft disappeared after a stale autosave")?;
+        ensure!(
+            after_save == draft,
+            "a stale autosave changed the recovered draft: {after_save:?}"
+        );
+
+        let stale_delete = client
+            .request(&DeleteDraft {
+                draft: draft_id,
+                expected_revision: before_stop.unwrap_or(0),
+            })
+            .await?;
+        ensure!(
+            stale_delete
+                == DraftWritten::Conflict {
+                    revision: Some(draft.revision)
+                },
+            "a stale delete did not conflict: {stale_delete:?}"
+        );
+        let after_delete = client
+            .request(&ReadDraft { draft: draft_id })
+            .await?
+            .context("thread draft disappeared after a stale delete")?;
+        ensure!(
+            after_delete == draft && after_delete.prompt.text == expected,
+            "a stale delete changed the recovered draft: {after_delete:?}"
         );
         Ok(())
     })
@@ -2627,7 +2710,7 @@ pub fn assert_bounded_big_tool(entry: &Entry) -> Result<()> {
         "big tool lost its full-payload marker"
     );
     ensure!(
-        serde_json::to_vec(entry)?.len() <= limits::ENTRY_WIRE_BUDGET,
+        encode(entry)?.len() <= limits::ENTRY_WIRE_BUDGET,
         "big tool exceeded the whole-entry wire budget"
     );
     Ok(())

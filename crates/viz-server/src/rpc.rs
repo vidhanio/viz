@@ -367,16 +367,3 @@ fn page_limit(limit: Option<u16>, default: usize) -> Result<usize, Error> {
         ))),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_peer_link_delegates() {
-        let peer = || Principal::Peer(Arc::from("laptop"));
-        assert_eq!(CallCtx::peer(peer()).delegator(), Some("laptop"));
-        assert_eq!(CallCtx::operator(peer()).delegator(), None);
-        assert_eq!(CallCtx::operator(Principal::Local).delegator(), None);
-    }
-}

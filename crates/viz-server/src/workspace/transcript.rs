@@ -267,6 +267,27 @@ async fn rewrite_compaction_payload(
     Ok((stored.id.as_str().to_owned(), size))
 }
 
+/// Appends a plain answer text entry to `thread`.
+#[cfg(feature = "test-util")]
+pub(in crate::workspace) async fn append_answer_text(
+    tx: &mut Tx,
+    thread: ThreadId,
+    text: &str,
+) -> Result<(), Error> {
+    let entry = PreparedEntry::inline(&EntryData::Transcript(TranscriptEntry {
+        key: "answer".to_owned(),
+        order: 0,
+        body: Body::Text(Segment {
+            text: text.to_owned(),
+            message: "answer".to_owned(),
+            started_at: None,
+            ended_at: None,
+        }),
+    }))?;
+    entry.insert(tx, thread, None).await?;
+    Ok(())
+}
+
 /// Clones all visible entries of `source` into `dest`, preserving order, blob
 /// references, spilled payload references, and full-text search index entries.
 /// Returns a map from source `EntryId` to newly allocated destination
@@ -1835,255 +1856,4 @@ pub(in crate::workspace) async fn read_entry(
         },
         total,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use viz_protocol::{
-        ContentBlock, ContentKind, EntryData, EntryId, FileTarget, LiveTurn, Location, SearchMatch,
-        ToolPayload, TranscriptEntry,
-    };
-
-    use super::*;
-
-    fn oversized_tool_entry() -> Entry {
-        let mut tool = ToolCall::new("tool-1".to_owned());
-        tool.title = "T".repeat(2 * 1024 * 1024);
-        tool.locations = vec![FileTarget {
-            path: "L".repeat(1024 * 1024),
-            location: Location {
-                line: None,
-                end_line: None,
-            },
-        }];
-        tool.payload = ToolPayload::Search {
-            query: Some("query".to_owned()),
-            matches: vec![SearchMatch::Web {
-                url: "https://example.com".to_owned(),
-                snippet: "S".repeat(1024 * 1024),
-            }],
-        };
-        tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
-            kind: ContentKind::Text,
-            payload: viz_protocol::Json(
-                serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
-            ),
-        }))];
-        Entry {
-            reactions: Vec::new(),
-            id: EntryId::new(),
-            rev: 1,
-            full: None,
-            data: EntryData::Transcript(TranscriptEntry {
-                key: "tool-key".to_owned(),
-                order: 0,
-                body: Body::Tool(Box::new(tool)),
-            }),
-        }
-    }
-
-    #[test]
-    fn oversized_tool_projection_never_exceeds_the_wire_budget() {
-        let mut entry = oversized_tool_entry();
-        let size = preview(&mut entry, 4 * 1024 * 1024);
-        assert_eq!(size, serialized_len(&entry));
-        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
-        assert_eq!(entry.full, Some(4 * 1024 * 1024));
-        let EntryData::Transcript(TranscriptEntry {
-            body: Body::Tool(tool),
-            ..
-        }) = &entry.data
-        else {
-            panic!("expected a tool entry");
-        };
-        assert_eq!(tool.id, "tool-1");
-        assert!(tool.title.len() < 2 * 1024 * 1024);
-        assert!(
-            tool.locations
-                .iter()
-                .all(|location| location.path.len() < 1024 * 1024),
-            "an oversized location was not bounded"
-        );
-    }
-
-    #[test]
-    fn oversized_tool_content_is_trimmed_with_its_tool() {
-        let mut tool = ToolCall::new("tool-1".to_owned());
-        tool.title = "Read file".to_owned();
-        tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
-            kind: ContentKind::Text,
-            payload: viz_protocol::Json(
-                serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
-            ),
-        }))];
-        let mut entry = Entry {
-            reactions: Vec::new(),
-            id: EntryId::new(),
-            rev: 1,
-            full: None,
-            data: EntryData::Transcript(TranscriptEntry {
-                key: "tool-key".to_owned(),
-                order: 0,
-                body: Body::Tool(Box::new(tool)),
-            }),
-        };
-        let stored = 2 * 1024 * 1024;
-        let size = preview(&mut entry, stored);
-        assert_eq!(size, serialized_len(&entry));
-        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
-        assert_eq!(entry.full, Some(stored));
-        let EntryData::Transcript(TranscriptEntry {
-            body: Body::Tool(tool),
-            ..
-        }) = &entry.data
-        else {
-            panic!("the projection replaced a tool with another body variant");
-        };
-        assert_eq!(tool.title, "Read file");
-        assert_eq!(tool.content.len(), 1);
-        let ToolContent::Block(block) = &tool.content[0] else {
-            panic!("the projection replaced the tool content block");
-        };
-        let text = block
-            .payload
-            .get("text")
-            .and_then(Value::as_str)
-            .expect("text content");
-        assert_eq!(text.len(), TEXT_CAP);
-    }
-
-    #[test]
-    fn the_entry_wrapper_counts_against_the_wire_budget() {
-        let mut entry = Entry {
-            reactions: Vec::new(),
-            id: EntryId::new(),
-            rev: 1,
-            full: None,
-            data: EntryData::Transcript(TranscriptEntry {
-                key: "text-key".to_owned(),
-                order: 0,
-                body: Body::Text(Segment {
-                    text: "x".repeat(ENTRY_BUDGET - 20),
-                    message: String::new(),
-                    started_at: None,
-                    ended_at: None,
-                }),
-            }),
-        };
-        assert!(
-            serialized_len(&entry) > ENTRY_BUDGET,
-            "the fixture did not cross the wrapper boundary"
-        );
-        let stored = 4 * 1024 * 1024;
-        let size = preview(&mut entry, stored);
-        assert_eq!(size, serialized_len(&entry));
-        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
-        assert_eq!(entry.full, Some(stored));
-    }
-
-    #[test]
-    fn an_unshrinkable_tool_falls_back_to_a_tool_not_blank_text() {
-        let mut tool = ToolCall::new("tool-1".to_owned());
-        tool.title = "Read file".to_owned();
-        tool.status = viz_protocol::ToolCallStatus::Completed;
-        tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
-            kind: ContentKind::Other,
-            payload: viz_protocol::Json(Value::Object(
-                (0..20_000)
-                    .map(|index| (format!("k{index}"), Value::from(0)))
-                    .collect(),
-            )),
-        }))];
-        let mut entry = Entry {
-            reactions: Vec::new(),
-            id: EntryId::new(),
-            rev: 1,
-            full: None,
-            data: EntryData::Transcript(TranscriptEntry {
-                key: "tool-key".to_owned(),
-                order: 0,
-                body: Body::Tool(Box::new(tool)),
-            }),
-        };
-        let stored = 4 * 1024 * 1024;
-        let size = preview(&mut entry, stored);
-        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
-        assert_eq!(entry.full, Some(stored));
-        let EntryData::Transcript(TranscriptEntry {
-            body: Body::Tool(tool),
-            ..
-        }) = &entry.data
-        else {
-            panic!("the fallback replaced a tool with another body variant");
-        };
-        assert_eq!(tool.id, "tool-1");
-        assert_eq!(tool.title, "Read file");
-        assert_eq!(tool.status, viz_protocol::ToolCallStatus::Completed);
-        assert_eq!(tool.content.len(), 0);
-    }
-
-    #[test]
-    fn live_preview_keeps_the_newest_entries_that_fit() {
-        let entries = (0..16)
-            .map(|index| TranscriptEntry {
-                key: format!("entry-{index}"),
-                order: index,
-                body: Body::Text(Segment {
-                    text: "x".repeat(120 * 1024),
-                    message: format!("message-{index}"),
-                    started_at: None,
-                    ended_at: None,
-                }),
-            })
-            .collect::<Vec<_>>();
-        let newest = entries.last().unwrap().key.clone();
-        let live = live_preview(LiveTurn {
-            turn: "turn".to_owned(),
-            entries,
-        });
-        assert_eq!(
-            live.entries.last().map(|entry| entry.key.as_str()),
-            Some(newest.as_str()),
-            "the newest entry was dropped from the live preview"
-        );
-        assert!(
-            live.entries.len() < 16,
-            "the fixture did not exceed one live page"
-        );
-        let bytes = live
-            .entries
-            .iter()
-            .map(|entry| serialized_len(entry) + 1)
-            .sum::<usize>();
-        assert!(
-            bytes <= limits::FIRST_PAGE_WIRE_BYTES,
-            "the live preview kept {bytes} bytes"
-        );
-    }
-
-    #[test]
-    fn stale_stored_projection_is_still_bounded() {
-        let mut entry = oversized_tool_entry();
-        entry.full = Some(123);
-        entry.data = match entry.data {
-            EntryData::Transcript(mut segment) => {
-                let Body::Tool(mut tool) = segment.body else {
-                    panic!("the oversized fixture is a tool entry");
-                };
-                tool.title = "T".repeat(2 * 1024 * 1024);
-                segment.body = Body::Tool(tool);
-                EntryData::Transcript(segment)
-            }
-            EntryData::Prompt { .. }
-            | EntryData::ToolUpdate { .. }
-            | EntryData::Run(_)
-            | EntryData::Continued
-            | EntryData::Resumed
-            | EntryData::TaskResult { .. }
-            | EntryData::Reply { .. } => panic!("the oversized fixture is a transcript entry"),
-        };
-        let size = preview(&mut entry, 4 * 1024 * 1024);
-        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
-        assert_eq!(entry.full, Some(123));
-    }
 }

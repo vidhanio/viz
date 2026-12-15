@@ -241,6 +241,8 @@ def dispatch(method, params):
             prompt = ask(params["sessionId"], prompt.removeprefix("ask-busy "))
         if prompt.startswith("ask-flood "):
             prompt = ask_flood(params["sessionId"], int(prompt.removeprefix("ask-flood ")))
+        if prompt == "ask-pages":
+            prompt = ask_pages(params["sessionId"])
         if prompt == "big-form":
             prompt = big_form(params["sessionId"])
         if prompt == "plan-remove":
@@ -325,6 +327,12 @@ def dispatch(method, params):
             )
         if prompt.startswith("slow "):
             slow_response(prompt.removeprefix("slow "))
+        if prompt == "refuse":
+            update(params["sessionId"], {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "I can't help with that."},
+            })
+            return {"stopReason": "refusal"}
         send(
             {
                 "method": "session/update",
@@ -888,6 +896,41 @@ def ask_flood(session_id, count):
         reply = json.loads(next(sys.stdin))
         answers[reply.get("id")] = reply.get("result", {}).get("action")
     return " ".join(answers[f"fixture-flood-{question}"] for question in range(count))
+
+
+def ask_pages(session_id):
+    """Asks enough medium forms to overflow one bounded thread-state page."""
+    forms = 24
+    for question in range(forms):
+        send(
+            {
+                "id": f"fixture-pages-{question}",
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "sessionId": session_id,
+                    "message": f"Page question {question}?",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "color": {
+                                "type": "string",
+                                "title": "Color",
+                                "description": "x" * 40_000,
+                            }
+                        },
+                        "required": ["color"],
+                    },
+                },
+            }
+        )
+    answers = {}
+    for _ in range(forms):
+        reply = json.loads(next(sys.stdin))
+        answers[reply.get("id")] = reply.get("result", {}).get("action")
+    return " ".join(
+        str(answers.get(f"fixture-pages-{question}")) for question in range(forms)
+    )
 
 
 def big_form(session_id):

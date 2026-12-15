@@ -6577,6 +6577,7 @@ dependencies = [
  "viz-platform",
  "viz-protocol",
  "viz-rpc",
+ "viz-server",
  "viz-transcript",
 ]
 

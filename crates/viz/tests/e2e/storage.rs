@@ -1,5 +1,5 @@
 //! Blobs, attachments, durable receipts, deleted-target replay and expiry, blob
-//! GC, and drafts.
+//! and scratch GC, drafts, file previews, and exclusive state ownership.
 
 #![expect(
     clippy::too_many_lines,
@@ -800,4 +800,302 @@ async fn two_editors_follow_one_draft() -> Result<()> {
     .await
     .context("shared draft test timed out")??;
     stop(&mut server).await
+}
+
+/// A second server refuses a state directory already owned by a live one, and
+/// a state directory whose database disappeared beside managed files is
+/// refused rather than replaced by an empty database.
+#[tokio::test]
+async fn state_directory_is_exclusive_and_never_recreated_beside_managed_files() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(20), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let config = fs::read_to_string(&daemon.config)?;
+        let second_socket = daemon.root.path().join("second.sock");
+        let second_config = daemon.root.path().join("second.toml");
+        let old_socket = format!("socket = {}", toml_string(daemon.socket.as_path())?);
+        let new_socket = format!("socket = {}", toml_string(&second_socket)?);
+        ensure!(
+            config.contains(&old_socket),
+            "the daemon config lost its socket line"
+        );
+        fs::write(&second_config, config.replace(&old_socket, &new_socket))?;
+        let second = daemon.command_with_config(&second_config)?.output().await?;
+        ensure!(
+            !second.status.success(),
+            "a second server claimed an owned state directory"
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        ensure!(
+            stderr.contains("another viz server is using"),
+            "unexpected second-server error: {stderr}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("state directory double-claim test timed out")??;
+
+    let missing = Daemon::new()?;
+    let state = missing
+        .database
+        .parent()
+        .context("the database has a parent directory")?;
+    let managed = state.join("blobs/sha256/ab");
+    fs::create_dir_all(&managed)?;
+    fs::write(managed.join("orphan"), b"bytes")?;
+    let output = missing.command()?.output().await?;
+    ensure!(
+        !output.status.success(),
+        "a server replaced a missing database beside managed files"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        stderr.contains("viz.sqlite is missing") && stderr.contains("refusing"),
+        "unexpected missing-database error: {stderr}"
+    );
+    Ok(())
+}
+
+/// A stale scratch directory nobody adopted is swept at startup, while one
+/// registered as a project survives every later pass.
+#[tokio::test]
+async fn reconcile_gc_sweeps_stale_scratch_and_keeps_adopted_projects() -> Result<()> {
+    use viz_client::protocol::CreateProject;
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let scratch = daemon
+            .database
+            .parent()
+            .context("the database has a parent directory")?
+            .join("scratch");
+        let swept = scratch.join("swept-root");
+        let adopted = scratch.join("adopted-root");
+        for dir in [&swept, &adopted] {
+            fs::create_dir_all(dir)?;
+        }
+        let path = adopted
+            .to_str()
+            .context("non-UTF-8 scratch path")?
+            .to_owned();
+        let adopted_path = client
+            .request(&CreateProject {
+                path,
+                name: Some("Adopted".to_owned()),
+            })
+            .await?
+            .project
+            .path;
+        drop(client);
+        stop(&mut server).await?;
+        // Age both while stopped, so the background collector cannot race the
+        // adoption registered above.
+        let old = SystemTime::now() - Duration::from_hours(2);
+        for dir in [&swept, &adopted] {
+            fs::File::open(dir)?.set_modified(old)?;
+        }
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        ensure!(
+            !swept.exists(),
+            "an unreferenced stale scratch directory survived"
+        );
+        ensure!(adopted.is_dir(), "an adopted scratch directory was swept");
+        let listed = client.request(&ListProjects {}).await?;
+        ensure!(
+            listed
+                .projects
+                .iter()
+                .any(|project| project.path == adopted_path),
+            "the adopted project disappeared: {listed:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("stale scratch GC test timed out")?
+}
+
+/// File previews read bounded line windows, report binary content, resolve
+/// relative paths against a project, and reject directories and bad paths.
+#[tokio::test]
+async fn file_preview_windows_binary_and_rejects_invalid_paths() -> Result<()> {
+    use viz_client::protocol::{CreateProject, FileBody, FileRoot, LineWindow, ReadFile};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let root = daemon.root.path();
+        let notes = root.join("notes.txt");
+        fs::write(&notes, "one\ntwo\nthree\nfour\n")?;
+        let absolute = notes.to_str().context("non-UTF-8 fixture path")?.to_owned();
+
+        let windowed = client
+            .request(&ReadFile {
+                root: None,
+                path: absolute.clone(),
+                window: Some(LineWindow { start: 2, count: 2 }),
+            })
+            .await?;
+        ensure!(
+            windowed.path == absolute && windowed.size == 19,
+            "unexpected file metadata: {windowed:?}"
+        );
+        let FileBody::Text {
+            text,
+            start_line,
+            line_count,
+            total_lines,
+            truncated,
+            has_more,
+        } = &windowed.body
+        else {
+            bail!("a text file did not preview as text: {:?}", windowed.body);
+        };
+        ensure!(
+            text == "two\nthree\n"
+                && *start_line == 2
+                && *line_count == 2
+                && total_lines.is_none()
+                && *truncated
+                && *has_more,
+            "unexpected windowed preview: {windowed:?}"
+        );
+
+        let tail = client
+            .request(&ReadFile {
+                root: None,
+                path: absolute,
+                window: Some(LineWindow { start: 3, count: 5 }),
+            })
+            .await?;
+        let FileBody::Text {
+            text,
+            total_lines,
+            has_more,
+            truncated,
+            ..
+        } = &tail.body
+        else {
+            bail!("a text file did not preview as text: {:?}", tail.body);
+        };
+        ensure!(
+            text == "three\nfour\n" && *total_lines == Some(4) && !*has_more && *truncated,
+            "unexpected tail preview: {tail:?}"
+        );
+
+        let binary_path = root.join("blob.bin");
+        fs::write(&binary_path, [0x00, 0xff, 0x01, 0x02])?;
+        let binary = client
+            .request(&ReadFile {
+                root: None,
+                path: binary_path
+                    .to_str()
+                    .context("non-UTF-8 fixture path")?
+                    .to_owned(),
+                window: None,
+            })
+            .await?;
+        ensure!(
+            matches!(binary.body, FileBody::Binary { too_large: false }),
+            "a binary file did not preview as binary: {binary:?}"
+        );
+
+        let directory = client
+            .request(&ReadFile {
+                root: None,
+                path: root.to_str().context("non-UTF-8 fixture path")?.to_owned(),
+                window: None,
+            })
+            .await;
+        ensure!(
+            matches!(
+                directory,
+                Err(Error::Rpc {
+                    code: ErrorCode::INVALID_PARAMS,
+                    ref message,
+                    ..
+                }) if message.contains("not a regular file")
+            ),
+            "a directory preview was not refused: {directory:?}"
+        );
+
+        let project = root.join("project");
+        fs::create_dir(&project)?;
+        fs::write(project.join("relative.txt"), "alpha\nbeta\n")?;
+        let project_path = client
+            .request(&CreateProject {
+                path: project
+                    .to_str()
+                    .context("non-UTF-8 fixture path")?
+                    .to_owned(),
+                name: Some("Files".to_owned()),
+            })
+            .await?
+            .project
+            .path;
+        let relative = client
+            .request(&ReadFile {
+                root: Some(FileRoot::Project {
+                    project: project_path.clone(),
+                }),
+                path: "./relative.txt".to_owned(),
+                window: None,
+            })
+            .await?;
+        ensure!(
+            relative.path == format!("{project_path}/relative.txt"),
+            "relative path resolved to {relative:?}"
+        );
+        let FileBody::Text {
+            text,
+            total_lines,
+            truncated,
+            has_more,
+            ..
+        } = &relative.body
+        else {
+            bail!(
+                "a relative text file did not preview as text: {:?}",
+                relative.body
+            );
+        };
+        ensure!(
+            text == "alpha\nbeta\n" && *total_lines == Some(2) && !*truncated && !*has_more,
+            "unexpected relative preview: {relative:?}"
+        );
+
+        for path in [
+            "relative.txt".to_owned(),
+            String::new(),
+            "/tmp/bad\0path".to_owned(),
+        ] {
+            let invalid = client
+                .request(&ReadFile {
+                    root: None,
+                    path: path.clone(),
+                    window: None,
+                })
+                .await;
+            ensure!(
+                matches!(
+                    invalid,
+                    Err(Error::Rpc {
+                        code: ErrorCode::INVALID_PARAMS,
+                        ..
+                    })
+                ),
+                "path {path:?} was accepted: {invalid:?}"
+            );
+        }
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("file preview test timed out")?
 }

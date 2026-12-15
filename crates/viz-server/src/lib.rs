@@ -21,6 +21,9 @@ mod workspace;
 use std::{path::Path, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub use workspace::test_util;
 
 use crate::{
     config::{Config, ConfigError},

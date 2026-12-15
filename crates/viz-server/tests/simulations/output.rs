@@ -9,20 +9,14 @@
 //! - a settled turn stored every call and revision it produced;
 //! - a crashed turn stored every call it acknowledged, and nothing else.
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::{collections::BTreeMap, fs};
 
-use tokio_util::sync::CancellationToken;
-use viz_acp::{Body, OutputBatch, TerminalAccess};
-use viz_protocol::{RunId, ThreadId};
+use sqlx::Row as _;
+use viz_acp::{Body, Output, OutputBatch, Prompt as SessionPrompt};
+use viz_protocol::{Prompt as TextPrompt, RunId, ThreadId};
+use viz_server::test_util::TestError;
 
-use super::Sim;
-use crate::{
-    acp::{Output, Prompt, Session},
-    error::Error,
-    workspace::{
-        StoredId as _, runtime::RunBinding, sessions::PresenceUpdate, supervisor::Turn, threads,
-    },
-};
+use super::support::{SeedRun, Sim};
 
 #[derive(Debug, Clone, Copy)]
 enum Fault {
@@ -68,27 +62,31 @@ fn tools<'a>(batches: impl IntoIterator<Item = &'a OutputBatch>) -> BTreeMap<Str
 /// Each of `thread`'s stored tool calls, with whether it is revised, and how
 /// many entries store it.
 async fn stored_tools(sim: &Sim, thread: ThreadId) -> BTreeMap<String, (bool, i64)> {
-    sim.ws
-        .db
-        .read(async move |db| {
-            let thread_key = thread.stored();
-            let rows = sqlx::query!(
-                "SELECT tool_call AS \"tool_call!\",
-                    max(data LIKE '%revised%') AS \"revised!: bool\",
-                    count(*) AS \"count!: i64\"
-                 FROM entries
-                 WHERE thread = ?1 AND tool_call IS NOT NULL GROUP BY tool_call",
-                thread_key
-            )
-            .fetch_all(&mut *db)
-            .await?;
-            Ok(rows
-                .into_iter()
-                .map(|row| (row.tool_call, (row.revised, row.count)))
-                .collect())
-        })
-        .await
-        .expect("read the stored tools")
+    sim.read(async move |db| {
+        let rows = sqlx::query(
+            "SELECT tool_call,
+                max(data LIKE '%revised%') AS revised,
+                count(*) AS count
+             FROM entries
+             WHERE thread = ?1 AND tool_call IS NOT NULL GROUP BY tool_call",
+        )
+        .bind(thread.as_uuid().into_bytes().to_vec())
+        .fetch_all(&mut *db)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("tool_call")?,
+                    (
+                        row.try_get::<i64, _>("revised")? != 0,
+                        row.try_get::<i64, _>("count")?,
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, TestError>>()
+    })
+    .await
+    .expect("read the stored tools")
 }
 
 /// Runs one turn under `case`, returning every offer and the batches the
@@ -99,41 +97,28 @@ async fn turn(
     run: RunId,
     case: Case,
 ) -> (Vec<Offer>, Vec<OutputBatch>) {
-    let (_, config) = sim.ws.harness(Some("echo")).expect("the echo harness");
-    let mut session = Session::open(viz_acp::SessionLaunch {
-        harnesses: &sim.ws.harness_processes,
-        config,
-        setup: viz_acp::SessionSetup::new(&sim.config.cwd),
-        operation: viz_acp::OpenSession::New,
-        events: viz_acp::ClientEvents {
-            requests: None,
-            notices: None,
-            terminals: TerminalAccess::Local,
-            tools: None,
-        },
-    })
-    .await
-    .expect("open the session");
+    let mut session = sim.open_session("echo").await.expect("open the session");
     let id = session.id().to_owned();
     let control = session.control();
-    let lifetime = CancellationToken::new();
-    let gate = sim.dir.path().join("gate");
-    let prompt = viz_protocol::Prompt::new(format!("paced {}", gate.display()));
-    let attempt = sim.running_attempt(run).await;
-    let mut turn = Turn::new(run, &lifetime);
-    turn.bind(attempt);
+    let gate = sim.dir().join("gate");
+    let prompt = TextPrompt::new(format!("paced {}", gate.display()));
+    let turn = sim
+        .bind_running_turn(run)
+        .await
+        .expect("bind the running turn");
+    let attempt = turn.attempt();
     let message = session
-        .render_prompt(&prompt, &sim.config.cwd, &[])
+        .render_prompt(&prompt, sim.cwd(), &[])
         .await
         .expect("render prompt");
     let mut offers = Vec::new();
     let finished = session
         .prompt(
-            Prompt {
+            SessionPrompt {
                 message,
                 turn: run.to_string(),
-                cancel: turn.cancel.clone(),
-                steer: turn.steer.clone(),
+                cancel: turn.cancel(),
+                steer: turn.steer(),
                 retry: None,
             },
             |batch: OutputBatch, live| {
@@ -145,22 +130,19 @@ async fn turn(
                     batch: batch.clone(),
                     committed: !matches!(fault, Some(Fault::Fail)),
                 });
-                let (ws, id) = (Arc::clone(&sim.ws), id.clone());
-                let presence = PresenceUpdate::of_control(&control);
+                let sim = sim.handle();
+                let id = id.clone();
+                let control = control.clone();
                 async move {
                     if matches!(fault, Some(Fault::Fail)) {
-                        return Err(Error::Unavailable("the commit failed".to_owned()));
+                        return Err(TestError::unavailable("the commit failed"));
                     }
-                    let binding = RunBinding {
-                        thread,
-                        attempt,
-                        session: &id,
-                    };
-                    ws.publish(binding, vec![batch], live, presence).await?;
+                    sim.publish_batch(thread, attempt, &id, &control, batch, live)
+                        .await?;
                     match fault {
-                        Some(Fault::LoseAck) => Err(Error::Unavailable(
-                            "the acknowledgement was lost".to_owned(),
-                        )),
+                        Some(Fault::LoseAck) => {
+                            Err(TestError::unavailable("the acknowledgement was lost"))
+                        }
                         Some(Fault::Fail) | None => Ok(()),
                     }
                 }
@@ -170,9 +152,7 @@ async fn turn(
         .expect("the turn begins");
     let unacknowledged = finished.output.batches.clone();
     if !case.crash {
-        let presence = PresenceUpdate::of_control(&control);
-        sim.ws
-            .finish(thread, &turn, Ok(finished), presence)
+        sim.finish_turn(thread, &turn, Some(&control), finished)
             .await
             .expect("settle the turn");
     }
@@ -182,10 +162,8 @@ async fn turn(
 
 async fn run(case: Case) {
     let sim = Sim::echo().await;
-    let thread = sim
-        .seed_thread("echo", threads::SavedSession::default())
-        .await;
-    let run = sim.seed_run(thread, "running", "paced").await;
+    let thread = sim.seed_thread("echo").await;
+    let run = sim.seed_run(thread, SeedRun::Running, "paced").await;
     let (offers, unacknowledged) = turn(&sim, thread, run, case).await;
     assert!(
         offers.len() > case.at,
@@ -222,7 +200,7 @@ async fn run(case: Case) {
         );
         assert_eq!(stored, produced, "{case:?}: the stored tools");
     }
-    sim.ws.shutdown().await;
+    sim.shutdown().await;
 }
 
 /// Every fault at every early batch, settled or crashed, keeps each tool

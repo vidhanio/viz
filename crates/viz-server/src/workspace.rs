@@ -32,13 +32,13 @@ pub(crate) mod runs;
 mod runtime;
 mod segments;
 mod sessions;
-#[cfg(test)]
-mod simulations;
 mod state_dir;
 mod supervisor;
 pub(crate) mod threads;
 mod tools;
 pub(crate) use tools::ToolCall;
+#[cfg(feature = "test-util")]
+pub mod test_util;
 pub(crate) mod transcript;
 
 use std::{
@@ -235,6 +235,8 @@ impl Workspace {
                 blobs: &blobs,
                 db: &db,
                 reservations: &reservations,
+                #[cfg(feature = "test-util")]
+                blob_find_gate: None,
             }
             .run()
             .await

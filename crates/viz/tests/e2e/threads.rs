@@ -100,12 +100,58 @@ async fn provider_failures_settle_without_resending_the_prompt() -> Result<()> {
                 attempt_count(&daemon, prompt)? == 1,
                 "{prompt} did not fail on exactly one invocation: {end:?}"
             );
+            if prompt.ends_with("-tool") {
+                let entries = all_entries(&client, thread).await?;
+                ensure!(
+                    !tool_calls(&entries, "failure-tool").is_empty(),
+                    "{prompt} discarded the output committed before its failure"
+                );
+            }
         }
         Ok(())
     })
     .await;
     stop(&mut server).await?;
     result.context("failure classification test timed out")?
+}
+
+/// A harness refusal settles failed with its structured failure while keeping
+/// its answer and stop reason.
+#[tokio::test]
+async fn a_refusal_keeps_its_answer_and_structured_failure() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let run = send(&client, thread, "refuse").await?;
+        let (settled, end) = wait_failed(&client, thread, run).await?;
+        ensure!(
+            settled.failure == end.failure,
+            "the refused run and its end entry disagree"
+        );
+        let failure = end
+            .failure
+            .as_ref()
+            .context("the refusal had no structured failure")?;
+        ensure!(
+            failure.reason == RunFailureReason::Refused
+                && failure.certainty == RunFailureCertainty::Completed,
+            "the refusal was classified as {failure:?}"
+        );
+        ensure!(
+            end.stop_reason == Some(StopReason::Refusal),
+            "the refusal lost its stop reason: {end:?}"
+        );
+        ensure!(
+            end.answer.as_deref() == Some("I can't help with that."),
+            "the refusal lost its answer: {end:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("refusal test timed out")?
 }
 
 /// Steering a followed turn waits until its open tools finish before the
@@ -1257,6 +1303,95 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
     result.context("late-response stop test timed out")?
 }
 
+/// Stopping a thread withdraws the question its harness is waiting on, so the
+/// pending request disappears from both thread state and the request list.
+#[tokio::test]
+async fn a_stop_withdraws_a_pending_question() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let _run = send(&client, thread, "ask").await?;
+        let _request = wait_pending_request(&client, thread).await?;
+        let stopped = client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::Turn,
+            })
+            .await?;
+        ensure!(
+            stopped
+                .run
+                .as_ref()
+                .is_some_and(|run| run.state == RunState::Running),
+            "the stop did not address the running attempt: {stopped:?}"
+        );
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            state.requests.is_empty(),
+            "the stopped question stayed pending: {:?}",
+            state.requests
+        );
+        let page = client
+            .request(&ListRequests {
+                thread,
+                after: None,
+                limit: Some(10),
+            })
+            .await?;
+        ensure!(
+            page.requests.is_empty(),
+            "the stopped question is still listed: {page:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("stop question withdrawal test timed out")?
+}
+
+/// A run stopped before its harness could settle recovers cancelled, not
+/// interrupted, after a crash.
+#[tokio::test]
+async fn a_stopped_run_recovers_cancelled_after_a_crash() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let endpoint = daemon.endpoint();
+    let client = connect(&mut server, &endpoint).await?;
+    let thread = client.request(&LaunchThread::default()).await?.thread;
+    let path = daemon.root.path().join("stubborn");
+    let run = send(&client, thread, &format!("stubborn {}", path.display())).await?;
+    wait_file(&path.with_extension("started")).await?;
+    client
+        .request(&StopThread {
+            thread,
+            scope: StopScope::Run { run },
+        })
+        .await?;
+    server.kill().await?;
+    server.wait().await?;
+    let mut restarted = daemon.spawn()?;
+    let client = connect(&mut restarted, &endpoint).await?;
+    let outcome = client
+        .request(&WaitThread {
+            until: WaitUntil::Done,
+            thread,
+            run: Some(run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    ensure!(
+        outcome
+            .run
+            .as_ref()
+            .is_some_and(|run| run.state == RunState::Cancelled),
+        "the stopped run recovered as {outcome:?}"
+    );
+    stop(&mut restarted).await?;
+    Ok(())
+}
+
 /// A stop whose harness ignores cancellation re-delivers `session/cancel`
 /// until the grace expires, then settles the turn cancelled and lets the
 /// thread start a fresh session for its next prompt.
@@ -2051,7 +2186,7 @@ async fn opaque_tool_metadata_keeps_the_tool_hydratable() -> Result<()> {
             "the projected metadata tool lost its full-payload marker"
         );
         ensure!(
-            serde_json::to_vec(&committed)?.len() <= limits::ENTRY_WIRE_BUDGET,
+            encode(&committed)?.len() <= limits::ENTRY_WIRE_BUDGET,
             "the committed metadata tool exceeded the entry budget"
         );
         let EntryData::Transcript(transcript) = &committed.data else {

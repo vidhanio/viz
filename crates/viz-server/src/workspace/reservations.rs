@@ -10,6 +10,8 @@
 //! on each path; a [`Reservation`] releases its path when dropped, which covers
 //! every early return and failure, and hands it to the next queued caller.
 
+#[cfg(feature = "test-util")]
+use std::path::Path;
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -58,12 +60,12 @@ enum Message {
     },
     Release(PathBuf),
     /// Holds the next grant of a path until [`Message::Open`].
-    #[cfg(test)]
+    #[cfg(feature = "test-util")]
     Gate {
         path: PathBuf,
         events: mpsc::UnboundedSender<Gated>,
     },
-    #[cfg(test)]
+    #[cfg(feature = "test-util")]
     Open(PathBuf),
 }
 
@@ -84,6 +86,23 @@ impl Reservations {
     /// Reserves `path`, waiting for every earlier holder to release it.
     pub(crate) async fn acquire(&self, path: PathBuf) -> Result<Reservation, ReservationError> {
         self.request(path, Contention::Wait).await
+    }
+
+    /// Gates `path`: its next grant is held until [`Gate::open`].
+    #[cfg(feature = "test-util")]
+    pub(crate) fn gate(&self, path: PathBuf) -> Gate {
+        let (events, receiver) = mpsc::unbounded_channel();
+        self.0
+            .send(Message::Gate {
+                path: path.clone(),
+                events,
+            })
+            .expect("the reservation owner is running");
+        Gate {
+            path,
+            reservations: self.0.clone(),
+            events: receiver,
+        }
     }
 
     async fn request(
@@ -115,7 +134,7 @@ impl Reservations {
         let mut owner = Owner {
             reservations,
             held: HashMap::new(),
-            #[cfg(test)]
+            #[cfg(feature = "test-util")]
             gates: HashMap::new(),
         };
         while let Some(message) = inbox.recv().await {
@@ -126,9 +145,9 @@ impl Reservations {
                     reply,
                 } => owner.acquire(path, contention, reply),
                 Message::Release(path) => owner.release(path),
-                #[cfg(test)]
+                #[cfg(feature = "test-util")]
                 Message::Gate { path, events } => owner.gate(path, events),
-                #[cfg(test)]
+                #[cfg(feature = "test-util")]
                 Message::Open(path) => owner.open(&path),
             }
         }
@@ -142,7 +161,7 @@ impl Reservations {
 struct Owner {
     reservations: mpsc::WeakUnboundedSender<Message>,
     held: HashMap<PathBuf, VecDeque<Reply>>,
-    #[cfg(test)]
+    #[cfg(feature = "test-util")]
     gates: HashMap<PathBuf, GateState>,
 }
 
@@ -150,7 +169,7 @@ impl Owner {
     fn acquire(&mut self, path: PathBuf, contention: Contention, reply: Reply) {
         let Some(waiters) = self.held.get_mut(&path) else {
             self.held.insert(path.clone(), VecDeque::new());
-            #[cfg(test)]
+            #[cfg(feature = "test-util")]
             let Some(reply) = self.hold_at_gate(&path, reply) else {
                 return;
             };
@@ -160,7 +179,7 @@ impl Owner {
         match contention {
             Contention::Wait => {
                 waiters.push_back(reply);
-                #[cfg(test)]
+                #[cfg(feature = "test-util")]
                 self.report(&path, Gated::Queued);
             }
             Contention::Fail => {
@@ -193,18 +212,18 @@ impl Owner {
     }
 }
 
-/// A test gate: the next grant of its path is held back, so the path counts
-/// as reserved while its new holder has not yet resumed.
-#[cfg(test)]
+/// A test synchronization gate: the next grant of its path is held so the
+/// path counts as reserved while its new holder has not resumed.
+#[cfg(feature = "test-util")]
 struct GateState {
     events: mpsc::UnboundedSender<Gated>,
     held: Option<Reply>,
 }
 
 /// What happened at a gated path.
-#[cfg(test)]
+#[cfg(feature = "test-util")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Gated {
+pub enum Gated {
     /// A caller was granted the path and is held at the gate.
     Granted,
     /// A caller queued behind the current holder.
@@ -212,55 +231,52 @@ pub(crate) enum Gated {
 }
 
 /// A handle on a gated path; see [`Reservations::gate`].
-#[cfg(test)]
-pub(crate) struct Gate {
+#[cfg(feature = "test-util")]
+pub struct Gate {
     path: PathBuf,
     reservations: mpsc::UnboundedSender<Message>,
     events: mpsc::UnboundedReceiver<Gated>,
 }
 
-#[cfg(test)]
-impl Reservations {
-    /// Gates `path`: its next grant is held until [`Gate::open`], and the gate
-    /// reports that grant and every caller that queues behind it.
-    pub(crate) fn gate(&self, path: PathBuf) -> Gate {
-        let (events, receiver) = mpsc::unbounded_channel();
-        self.0
-            .send(Message::Gate {
-                path: path.clone(),
-                events,
-            })
-            .expect("the reservation owner is running");
-        Gate {
-            path,
-            reservations: self.0.clone(),
-            events: receiver,
-        }
+#[cfg(feature = "test-util")]
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gate")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-util")]
 impl Gate {
     /// The next event at the gated path.
-    pub(crate) async fn next(&mut self) -> Gated {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reservation owner stopped and dropped the gate's sender.
+    pub async fn next(&mut self) -> Gated {
         self.events.recv().await.expect("the gate is installed")
     }
 
     /// Releases the held grant, if any, and removes the gate.
-    pub(crate) fn open(self) {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reservation owner already stopped.
+    pub fn open(self) {
         self.reservations
             .send(Message::Open(self.path))
             .expect("the reservation owner is running");
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-util")]
 impl Owner {
     fn gate(&mut self, path: PathBuf, events: mpsc::UnboundedSender<Gated>) {
         self.gates.insert(path, GateState { events, held: None });
     }
 
-    fn open(&mut self, path: &std::path::Path) {
+    fn open(&mut self, path: &Path) {
         if let Some(GateState {
             held: Some(reply), ..
         }) = self.gates.remove(path)
@@ -270,7 +286,7 @@ impl Owner {
     }
 
     /// Keeps a fresh grant of a gated path at the gate, or hands it back.
-    fn hold_at_gate(&mut self, path: &std::path::Path, reply: Reply) -> Option<Reply> {
+    fn hold_at_gate(&mut self, path: &Path, reply: Reply) -> Option<Reply> {
         match self.gates.get_mut(path) {
             Some(gate) if gate.held.is_none() => {
                 gate.held = Some(reply);
@@ -281,7 +297,7 @@ impl Owner {
         }
     }
 
-    fn report(&self, path: &std::path::Path, event: Gated) {
+    fn report(&self, path: &Path, event: Gated) {
         if let Some(gate) = self.gates.get(path)
             && gate.events.send(event).is_err()
         {
@@ -293,59 +309,5 @@ impl Owner {
 impl Drop for Reservation {
     fn drop(&mut self) {
         drop(self.reservations.send(Message::Release(self.path.clone())));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    /// A waiting caller is served only once the holder releases, a failing
-    /// caller is refused meanwhile, and a waiter that gave up does not keep
-    /// the path from the next one.
-    #[tokio::test]
-    async fn waiters_take_over_in_order_once_the_holder_releases() {
-        let (reservations, owner) = Reservations::new();
-        tokio::spawn(owner);
-        let path = PathBuf::from("/blobs/sha256/ab/abcd");
-        let held = reservations
-            .try_acquire(path.clone())
-            .await
-            .expect("the first reservation is granted");
-
-        assert!(matches!(
-            reservations.try_acquire(path.clone()).await,
-            Err(ReservationError::Busy(_))
-        ));
-        let abandoned = tokio::time::timeout(
-            Duration::from_millis(20),
-            reservations.acquire(path.clone()),
-        )
-        .await;
-        assert!(abandoned.is_err(), "a waiter is not served while held");
-
-        let waiting = tokio::spawn({
-            let reservations = reservations.clone();
-            let path = path.clone();
-            async move { reservations.acquire(path).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
-        drop(held);
-        let next = waiting
-            .await
-            .expect("the waiter joins")
-            .expect("the waiter is served after release");
-        assert!(matches!(
-            reservations.try_acquire(path.clone()).await,
-            Err(ReservationError::Busy(_))
-        ));
-        drop(next);
-        reservations
-            .try_acquire(path)
-            .await
-            .expect("a released path is free");
     }
 }

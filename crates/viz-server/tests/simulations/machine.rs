@@ -29,17 +29,15 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use futures_util::future::join_all;
 use proptest::prelude::*;
+use sqlx::Row as _;
+use uuid::Uuid;
 use viz_protocol::{
     DraftId, IdempotencyKey, OptionChange, OptionValue, Prompt, RunId, RunStatus, SendInput,
-    StopScope, StopThread, ThreadId, WaitEnd, WaitUntil,
+    StopScope, StopThread, ThreadId,
 };
+use viz_server::test_util::TestError;
 
-use super::{RUN_TIMEOUT, Sim};
-use crate::{
-    error::Error,
-    rpc::{CallCtx, Principal},
-    workspace::{StoredId as _, columns::StoredPrompt, threads},
-};
+use super::support::{Sim, failed};
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -137,7 +135,7 @@ fn model_change(deep: bool) -> OptionChange {
     }
 }
 
-fn model_label(deep: bool) -> &'static str {
+const fn model_label(deep: bool) -> &'static str {
     if deep { "Deep" } else { "Echo" }
 }
 
@@ -149,17 +147,19 @@ const HOLD: &str = "hold ";
 /// stored.
 async fn release(sim: &Sim, thread: ThreadId) {
     let prompts = sim
-        .ws
-        .db
         .read(async move |db| {
-            let thread_key = thread.stored();
             let rows =
-                sqlx::query_scalar!("SELECT prompt_json FROM runs WHERE thread = ?1", thread_key)
+                sqlx::query_scalar::<_, String>("SELECT prompt_json FROM runs WHERE thread = ?1")
+                    .bind(thread.as_uuid().into_bytes().to_vec())
                     .fetch_all(&mut *db)
                     .await?;
             rows.into_iter()
-                .map(|json| StoredPrompt::decode(&json).map(|prompt| prompt.text))
-                .collect::<Result<Vec<_>, Error>>()
+                .map(|json| {
+                    serde_json::from_str::<Prompt>(&json)
+                        .map(|prompt| prompt.text)
+                        .map_err(TestError::from)
+                })
+                .collect::<Result<Vec<_>, TestError>>()
         })
         .await
         .expect("read the prompts");
@@ -252,14 +252,13 @@ impl Planned {
     }
 
     async fn perform(self, sim: &Sim, thread: ThreadId, relaunching: bool) -> Reply {
-        let ctx = CallCtx::operator(Principal::Local);
         match self {
             Self::Send {
                 input,
                 token,
                 copies,
             } => {
-                let runs = join_all((0..copies).map(|_| sim.ws.send(&ctx, input.clone()))).await;
+                let runs = join_all((0..copies).map(|_| sim.send(input.clone()))).await;
                 let mut runs = runs.into_iter().map(|sent| sent.expect("send").run);
                 let run = runs.next().expect("a send");
                 assert!(
@@ -274,20 +273,18 @@ impl Planned {
                 })
             }
             Self::Resend { input, run } => {
-                let sent = sim.ws.send(&ctx, input).await.expect("resend");
+                let sent = sim.send(input).await.expect("resend");
                 assert_eq!(sent.run, run, "a key accepted a second run");
                 Reply::Nothing
             }
-            Self::Switch { deep } => match sim
-                .ws
-                .configure(thread, None, vec![model_change(deep)])
-                .await
-            {
-                Ok(()) => Reply::Model(model_label(deep)),
-                // A model switch waits out a pending relaunch.
-                Err(Error::Invalid(_)) if relaunching => Reply::Nothing,
-                Err(error) => panic!("switch the model: {error}"),
-            },
+            Self::Switch { deep } => {
+                match sim.configure(thread, None, vec![model_change(deep)]).await {
+                    Ok(()) => Reply::Model(model_label(deep)),
+                    // A model switch waits out a pending relaunch.
+                    Err(error) if error.is_invalid() && relaunching => Reply::Nothing,
+                    Err(error) => failed(Err(error), "switch the model"),
+                }
+            }
             Self::Relaunch { relay, deep } => {
                 let harness = if relay { "relay" } else { "echo" };
                 let changes = if deep {
@@ -295,19 +292,14 @@ impl Planned {
                 } else {
                     Vec::new()
                 };
-                sim.ws
-                    .configure(thread, Some(harness.to_owned()), changes)
+                sim.configure(thread, Some(harness.to_owned()), changes)
                     .await
                     .expect("relaunch under a harness");
                 // Without a change, the harness launches with its own model.
                 Reply::Relaunched(model_label(deep))
             }
             Self::Stop(scope) => {
-                let stopped = sim
-                    .ws
-                    .stop(StopThread { thread, scope })
-                    .await
-                    .expect("stop");
+                let stopped = sim.stop(StopThread { thread, scope }).await.expect("stop");
                 match stopped.run {
                     Some(run) if run.state.status() == RunStatus::Running => {
                         Reply::StoppedRunning(run.id)
@@ -399,46 +391,51 @@ struct Outcome {
 }
 
 async fn outcome(sim: &Sim, thread: ThreadId) -> Outcome {
-    sim.ws
-        .db
-        .read(async move |db| {
-            let thread_key = thread.stored();
-            let rows = sqlx::query!(
-                "SELECT id, status, model, prompt_json,
-                    prompt_entry IS NOT NULL AS \"recorded!: bool\"
-                 FROM runs WHERE thread = ?1",
-                thread_key
-            )
-            .fetch_all(&mut *db)
-            .await?;
-            let pending = sqlx::query_scalar!(
-                "SELECT count(*) FROM run_requests WHERE thread = ?1 AND state_kind = 'pending'",
-                thread_key
-            )
-            .fetch_one(&mut *db)
-            .await?;
-            let mut runs = Vec::with_capacity(rows.len());
-            let mut transcript = String::new();
-            for row in rows {
-                runs.push(StoredRun {
-                    id: RunId::from_stored(&row.id)?,
-                    status: row.status,
-                    model: row.model,
-                });
-                if row.recorded {
-                    let prompt = StoredPrompt::decode(&row.prompt_json)?;
-                    transcript.push_str(&prompt.text);
-                    transcript.push('\n');
-                }
+    sim.read(async move |db| {
+        let thread_key = thread.as_uuid().into_bytes().to_vec();
+        let rows = sqlx::query(
+            "SELECT id, status, model, prompt_json,
+                prompt_entry IS NOT NULL AS recorded
+             FROM runs WHERE thread = ?1",
+        )
+        .bind(thread_key.as_slice())
+        .fetch_all(&mut *db)
+        .await?;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM run_requests WHERE thread = ?1 AND state_kind = 'pending'",
+        )
+        .bind(thread_key.as_slice())
+        .fetch_one(&mut *db)
+        .await?;
+        let mut runs = Vec::with_capacity(rows.len());
+        let mut transcript = String::new();
+        for row in rows {
+            let id: Vec<u8> = row.try_get("id")?;
+            let status: String = row.try_get("status")?;
+            let model: Option<String> = row.try_get("model")?;
+            let prompt_json: String = row.try_get("prompt_json")?;
+            let recorded: bool = row.try_get("recorded")?;
+            let uuid =
+                Uuid::from_slice(&id).map_err(|error| TestError::internal(error.to_string()))?;
+            runs.push(StoredRun {
+                id: RunId::from_uuid(uuid),
+                status,
+                model,
+            });
+            if recorded {
+                let prompt: Prompt = serde_json::from_str(&prompt_json)?;
+                transcript.push_str(&prompt.text);
+                transcript.push('\n');
             }
-            Ok(Outcome {
-                runs,
-                transcript,
-                pending_questions: pending,
-            })
+        }
+        Ok(Outcome {
+            runs,
+            transcript,
+            pending_questions: pending,
         })
-        .await
-        .expect("read the outcome")
+    })
+    .await
+    .expect("read the outcome")
 }
 
 /// `prompt` without the seeds a new session's prompts carry: a seed quotes
@@ -472,21 +469,16 @@ fn without_seed(prompt: &str) -> String {
 
 async fn run(steps: Vec<Step>) {
     let sim = Sim::echo().await;
-    let thread = sim
-        .seed_thread("echo", threads::SavedSession::default())
-        .await;
+    let thread = sim.seed_thread("echo").await;
     let (mut sim, supervisor) = sim.restart().await;
-    sim.ws.resume(supervisor);
+    sim.resume(supervisor);
     // A switch is checked against the options the session reports.
     let warmup = SendInput {
         thread,
         prompt: Some(Prompt::new("warmup")),
         request_id: None,
     };
-    sim.ws
-        .send(&CallCtx::operator(Principal::Local), warmup)
-        .await
-        .expect("send the warmup");
+    sim.send(warmup).await.expect("send the warmup");
     sim.settle(thread).await;
     let mut promises = Promises::default();
     let mut subscriber = sim.baseline().await;
@@ -497,20 +489,14 @@ async fn run(steps: Vec<Step>) {
                 let (restarted, supervisor) = sim.restart().await;
                 sim = restarted;
                 subscriber = sim.baseline().await;
-                sim.ws.resume(supervisor);
+                sim.resume(supervisor);
             }
         }
         let fresh = sim.baseline().await;
         subscriber.agrees_with(&fresh).await;
     }
     release(&sim, thread).await;
-    let waited = sim
-        .ws
-        .wait_run(thread, None, WaitUntil::Done, RUN_TIMEOUT)
-        .await
-        .expect("wait for the thread");
-    assert_eq!(waited.end, WaitEnd::Done, "the thread did not drain");
-
+    sim.settle(thread).await;
     let outcome = outcome(&sim, thread).await;
     assert_eq!(
         outcome.pending_questions, 0,
@@ -556,7 +542,6 @@ async fn run(steps: Vec<Step>) {
         .collect::<Vec<_>>()
         .join("\n");
     let draft = sim
-        .ws
         .read_draft(DraftId::for_thread(thread))
         .await
         .expect("read the draft")
@@ -576,7 +561,7 @@ async fn run(steps: Vec<Step>) {
     }
     let fresh = sim.baseline().await;
     subscriber.agrees_with(&fresh).await;
-    sim.ws.shutdown().await;
+    sim.shutdown().await;
 }
 
 proptest! {

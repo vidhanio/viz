@@ -206,7 +206,7 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
             "the pending form was not found in thread state"
         );
         ensure!(
-            serde_json::to_vec(&state)?.len() <= limits::PAGE_WIRE_BYTES,
+            encode(&state)?.len() <= limits::PAGE_WIRE_BYTES,
             "the bounded state notification exceeded one page"
         );
         let request = state.requests[0].clone();
@@ -236,7 +236,7 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
         let requests = client.requests();
         let body = viz_client::content::request_body(&requests, thread, request.id).await?;
         ensure!(
-            serde_json::to_vec(&body)?.len() > limits::MAX_MESSAGE_BYTES,
+            encode(&body)?.len() > limits::MAX_MESSAGE_BYTES,
             "the fixture form fits a control frame and does not test the boundary"
         );
         let RequestBody::Question { fields, .. } = &body else {
@@ -288,6 +288,95 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("oversized form test timed out")?
+}
+
+/// Pending questions beyond the bounded thread-state page remain reachable by
+/// following the cursor, and the state notification stays within one page.
+const PAGE_QUESTIONS: usize = 24;
+
+async fn wait_questions(
+    client: &TestClient,
+    thread: ThreadId,
+) -> Result<Vec<viz_client::protocol::RunRequest>> {
+    let deadline = time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let page = client
+            .request(&ListRequests {
+                thread,
+                after: None,
+                limit: Some(u16::try_from(PAGE_QUESTIONS)?),
+            })
+            .await?;
+        if page.requests.len() == PAGE_QUESTIONS {
+            return Ok(page.requests);
+        }
+        ensure!(
+            time::Instant::now() < deadline,
+            "only {} of {PAGE_QUESTIONS} questions arrived",
+            page.requests.len()
+        );
+        time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn pending_questions_beyond_the_state_page_are_reachable_by_cursor() -> Result<()> {
+    use viz_client::protocol::{RequestState, RunRequest};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let _run = send(&client, thread, "ask-pages").await?;
+        let all: Vec<RunRequest> = wait_questions(&client, thread).await?;
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            !state.requests.is_empty() && state.requests.len() < PAGE_QUESTIONS,
+            "the state page carried {} of {PAGE_QUESTIONS} questions",
+            state.requests.len()
+        );
+        let next = state
+            .requests_next
+            .context("a bounded state page lost its continuation cursor")?;
+        ensure!(
+            encode(&state)?.len() <= limits::PAGE_WIRE_BYTES,
+            "the bounded thread state exceeded one page"
+        );
+        let mut seen: std::collections::BTreeSet<_> =
+            state.requests.iter().map(|request| request.id).collect();
+        let mut after = Some(next);
+        while let Some(cursor) = after {
+            let page = client
+                .request(&ListRequests {
+                    thread,
+                    after: Some(cursor),
+                    limit: Some(4),
+                })
+                .await?;
+            ensure!(
+                !page.requests.is_empty(),
+                "a continuation cursor returned an empty page"
+            );
+            seen.extend(page.requests.iter().map(|request| request.id));
+            after = page.next;
+        }
+        ensure!(
+            seen.len() == PAGE_QUESTIONS,
+            "the state page and its cursor reached {} of {PAGE_QUESTIONS} questions",
+            seen.len()
+        );
+        ensure!(
+            all.iter()
+                .all(|request| request.state == RequestState::Pending),
+            "a pending question was not pending"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("question page cursor test timed out")?
 }
 
 /// A request-page read finds the deleted thread without ending the watch

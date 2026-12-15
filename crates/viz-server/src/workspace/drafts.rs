@@ -88,7 +88,7 @@ pub(super) async fn summary(
 
 /// Writes `draft` at a new revision, replacing any earlier save, and returns
 /// the revision.
-async fn write(tx: &mut Tx, draft: &Draft) -> Result<i64, Error> {
+pub(in crate::workspace) async fn write(tx: &mut Tx, draft: &Draft) -> Result<i64, Error> {
     let draft_key = draft.id.stored();
     let prompt = StoredPrompt::of(&draft.prompt)?;
     sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)

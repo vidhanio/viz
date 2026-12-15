@@ -53,9 +53,13 @@ secrecy.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
 
+[features]
+test-util = []
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+viz-server = { path = ".", features = ["test-util"] }
 
 [lints]
 workspace = true

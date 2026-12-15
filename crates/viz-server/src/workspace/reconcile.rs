@@ -289,6 +289,8 @@ impl Workspace {
             blobs: &self.blobs,
             db: &self.db,
             reservations: &self.reservations,
+            #[cfg(feature = "test-util")]
+            blob_find_gate: None,
         };
         if let Err(error) = collection.run().await {
             tracing::warn!(error = %viz_rpc::Report(&error), "collecting workspace files");
@@ -304,6 +306,10 @@ pub(super) struct Collection<'a> {
     pub(super) blobs: &'a BlobStore,
     pub(super) db: &'a Database,
     pub(super) reservations: &'a Reservations,
+    /// Holds the collector between finding stale blob candidates and
+    /// rechecking them, so a test can interleave an upload.
+    #[cfg(feature = "test-util")]
+    pub(super) blob_find_gate: Option<Arc<super::test_util::BlobFindGate>>,
 }
 
 impl Collection<'_> {
@@ -367,6 +373,10 @@ impl Collection<'_> {
             .db
             .read(async move |db| BlobCandidate::find(db, &on_disk, cutoff).await)
             .await?;
+        #[cfg(feature = "test-util")]
+        if let Some(gate) = &self.blob_find_gate {
+            gate.pause().await;
+        }
         self.collect_candidates(candidates, cutoff).await
     }
 
@@ -519,202 +529,5 @@ fn remove_path(path: &Path) -> io::Result<()> {
 fn sweep(path: &Path, label: &str) {
     if let Err(error) = remove_path(path) {
         tracing::warn!(path = %path.display(), %error, "removing {label}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-    use crate::workspace::broadcast::Publication;
-
-    struct Fixture {
-        dir: tempfile::TempDir,
-        scratch: PathBuf,
-        db: Arc<Database>,
-        blobs: BlobStore,
-        reservations: Reservations,
-    }
-
-    impl Fixture {
-        async fn new() -> Self {
-            let dir = tempfile::tempdir().expect("create a state directory");
-            let broadcast = Publication::new("test".to_owned(), &BTreeMap::new());
-            let db = Arc::new(
-                Database::open(&dir.path().join("state.db"), Arc::new(broadcast))
-                    .await
-                    .expect("open the database"),
-            );
-            let (reservations, owner) = Reservations::new();
-            tokio::spawn(owner);
-            let blobs = BlobStore::open(dir.path(), Arc::clone(&db), reservations.clone())
-                .expect("open the blob store");
-            let scratch = dir.path().join("scratch");
-            fs::create_dir_all(&scratch).expect("create the scratch root");
-            Self {
-                dir,
-                scratch,
-                db,
-                blobs,
-                reservations,
-            }
-        }
-
-        fn collection(&self) -> Collection<'_> {
-            Collection {
-                dir: self.dir.path(),
-                scratch: &self.scratch,
-                blobs: &self.blobs,
-                db: &self.db,
-                reservations: &self.reservations,
-            }
-        }
-
-        /// Ages every blob row past the collection window.
-        async fn age_blobs(&self) {
-            self.db
-                .write(move |mut tx| async move {
-                    sqlx::query("UPDATE blobs SET created_at = 1")
-                        .execute(&mut *tx)
-                        .await?;
-                    tx.commit(())
-                })
-                .await
-                .expect("age the blob rows");
-        }
-
-        async fn row_exists(&self, id: &BlobDigest) -> bool {
-            let id = id.as_str().to_owned();
-            self.db
-                .read(async move |db| {
-                    Ok(sqlx::query("SELECT 1 FROM blobs WHERE id = ?1")
-                        .bind(id)
-                        .fetch_optional(&mut *db)
-                        .await?
-                        .is_some())
-                })
-                .await
-                .expect("read the blob row")
-        }
-    }
-
-    fn age(path: &Path) {
-        let old = SystemTime::now() - Duration::from_hours(2);
-        fs::File::open(path)
-            .and_then(|file| file.set_modified(old))
-            .expect("age a file");
-    }
-
-    /// An upload of a digest the collector found unreferenced keeps both its
-    /// row and its bytes, whether it publishes before the collector's final
-    /// check or while the collector owns the digest.
-    #[tokio::test]
-    async fn a_reupload_racing_collection_keeps_its_bytes() {
-        let fixture = Fixture::new().await;
-        let bytes = b"bytes uploaded twice".to_vec();
-        let stored = fixture
-            .blobs
-            .put(bytes.clone(), "text/plain")
-            .await
-            .expect("upload the blob");
-        let id = stored.id;
-        let path = blob_path(fixture.blobs.root(), &id);
-        fixture.age_blobs().await;
-        age(&path);
-        let cutoff = super::super::now() - BLOB_GC_AGE_MS;
-
-        // Found unreferenced on a reader, then uploaded again before the
-        // collector reserves it: the final check sees the refreshed row.
-        let found = fixture
-            .db
-            .read(async move |db| BlobCandidate::find(db, &[], cutoff).await)
-            .await
-            .expect("find candidates");
-        assert_eq!(found.len(), 1);
-        fixture
-            .blobs
-            .put(bytes.clone(), "text/plain")
-            .await
-            .expect("upload the blob again");
-        fixture
-            .collection()
-            .collect_candidates(found, cutoff)
-            .await
-            .expect("collect");
-        assert!(path.exists(), "a refreshed blob lost its bytes");
-        assert!(fixture.row_exists(&id).await);
-
-        // Uploaded while the collector owns the digest: the upload waits for
-        // the unlink, then publishes a complete blob.
-        fixture.age_blobs().await;
-        let owned = fixture
-            .reservations
-            .try_acquire(path.clone())
-            .await
-            .expect("own the digest as the collector does");
-        let upload = tokio::spawn({
-            let (blobs, bytes) = (fixture.blobs.clone(), bytes.clone());
-            async move { blobs.put(bytes, "text/plain").await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!upload.is_finished(), "an upload published an owned digest");
-        let candidate = BlobCandidate::Row(id.clone());
-        let collected = fixture
-            .db
-            .write(move |mut tx| async move {
-                let value = candidate.collect(&mut tx, cutoff).await?;
-                tx.commit(value)
-            })
-            .await
-            .expect("recheck the candidate");
-        assert!(collected);
-        sweep(&path, "unreferenced blob");
-        drop(owned);
-        upload.await.expect("join").expect("upload publishes");
-        assert!(path.exists(), "the upload after collection lost its bytes");
-        assert!(fixture.row_exists(&id).await);
-        assert_eq!(fs::read(&path).expect("read the blob"), bytes);
-    }
-
-    /// A stale scratch directory reserved by an operation adopting it is not
-    /// swept, and once that adoption commits its reference keeps it.
-    #[tokio::test]
-    async fn an_adopted_scratch_directory_survives_collection() {
-        let fixture = Fixture::new().await;
-        let adopted = fixture.scratch.join("adopted");
-        let abandoned = fixture.scratch.join("abandoned");
-        for dir in [&adopted, &abandoned] {
-            fs::create_dir(dir).expect("create a scratch directory");
-            age(dir);
-        }
-
-        let adoption = fixture
-            .reservations
-            .acquire(adopted.clone())
-            .await
-            .expect("reserve the adopted directory");
-        fixture.collection().run().await.expect("collect");
-        assert!(adopted.exists(), "a reserved scratch directory was swept");
-        assert!(!abandoned.exists(), "an unused scratch directory survived");
-
-        let project = adopted.to_str().expect("a UTF-8 path").to_owned();
-        fixture
-            .db
-            .write(move |mut tx| async move {
-                sqlx::query(
-                    "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, 'p', 0)",
-                )
-                .bind(vec![7_u8; 16])
-                .bind(project)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit(())
-            })
-            .await
-            .expect("register the project");
-        drop(adoption);
-        fixture.collection().run().await.expect("collect");
-        assert!(adopted.exists(), "an adopted scratch directory was swept");
     }
 }
