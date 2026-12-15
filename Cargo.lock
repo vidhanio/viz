@@ -5398,6 +5398,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]
@@ -5793,6 +5794,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "viz-config",
  "viz-protocol",
  "viz-rpc",
 ]
@@ -5839,6 +5841,7 @@ name = "viz-git"
 version = "0.1.0"
 dependencies = [
  "ignore",
+ "rustix 1.1.6",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5859,6 +5862,8 @@ dependencies = [
 name = "viz-rpc"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -5869,6 +5874,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "viz-config",
  "viz-protocol",
