@@ -208,7 +208,6 @@ impl Desktop {
                     self.catalog_reply(pending.offline(), tx);
                 }
             }
-            CatalogEffect::Listed => self.fetch_levels(),
             CatalogEffect::Choices(project, Choices::Both, Some(page), worktrees) => {
                 self.model.cache.insert_checkout(
                     (self.model.core.owner().clone(), project),
@@ -353,7 +352,8 @@ impl Desktop {
 
     fn on_session_change(&mut self, change: Change, mut tx: Option<&mut Tx>) {
         match change {
-            Change::Workspace { .. } | Change::Harnesses | Change::Git { .. } => {}
+            Change::Harnesses(_) => self.fetch_levels(),
+            Change::Workspace { .. } | Change::Git { .. } => {}
             Change::ThreadSnapshot { thread, state, .. } => {
                 self.show_thread(thread, false, tx.as_deref_mut());
                 self.model.cache.retain_open_thread(thread);

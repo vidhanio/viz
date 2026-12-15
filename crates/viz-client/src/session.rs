@@ -26,9 +26,9 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use viz_protocol::{
-    Delta, Environment, GitObservation, Harness, Hello, ListEnvironments, ListHarnesses,
-    ListRequests, Notification, Snapshot, ThreadChange, ThreadId, ThreadSnapshot, ThreadState,
-    Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange,
+    Delta, Environment, GitObservation, Harness, Hello, ListEnvironments, ListRequests,
+    Notification, Snapshot, ThreadChange, ThreadId, ThreadSnapshot, ThreadState, Unwatch,
+    UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange,
     WorkspaceSnapshot, limits, rpc::ErrorCode,
 };
 
@@ -216,8 +216,8 @@ pub enum Change {
         /// The latest observation, including failures and watch termination.
         status: GitObservation,
     },
-    /// The server's harness list changed.
-    Harnesses,
+    /// The server's harness catalog changed.
+    Harnesses(Vec<Harness>),
 }
 
 /// Instructions from a [`SessionHandle`] to its connection task.
@@ -750,7 +750,7 @@ impl Session {
     /// Runs one connection from handshake to loss.
     async fn drive(&mut self, connection: Connection, endpoint: &Endpoint) -> Ended {
         let client = connection.client.clone();
-        let established = match self.setup(&client).await {
+        let established = match self.setup(&client, &connection.hello).await {
             Ok(established) => established,
             Err(ended) => return ended,
         };
@@ -796,10 +796,15 @@ impl Session {
     }
 
     /// Establishes baselines, cancelling the attempt if a control replaces it.
-    async fn setup(&mut self, client: &Client) -> std::result::Result<Established, Ended> {
+    async fn setup(
+        &mut self,
+        client: &Client,
+        hello: &Hello,
+    ) -> std::result::Result<Established, Ended> {
         let mut stream = self.stream;
         let mut setup = Box::pin(establish(
             client,
+            hello,
             self.environment.is_none().then_some(client),
             self.selected,
             &mut stream,
@@ -893,10 +898,10 @@ impl Session {
             Notification::GitDelta(delta) => {
                 self.git_delta(state, delta)?;
             }
-            Notification::HarnessesChanged(_) => {
+            Notification::HarnessesChanged(list) => {
                 self.emit(SessionEvent::Change {
                     session: state.session,
-                    change: Change::Harnesses,
+                    change: Change::Harnesses(list.harnesses),
                 });
             }
         }
@@ -1293,20 +1298,16 @@ impl Session {
 /// for a new connection.
 async fn establish(
     client: &Client,
+    hello: &Hello,
     gateway: Option<&Client>,
     selected: Option<WatchRequest>,
     stream: &mut u64,
 ) -> Result<Established> {
-    let (harness_list, environments) =
-        tokio::try_join!(client.request(&ListHarnesses {}), async {
-            match gateway {
-                Some(gateway) => Ok(Some(
-                    gateway.request(&ListEnvironments {}).await?.environments,
-                )),
-                None => Ok(None),
-            }
-        },)?;
-    let harnesses = harness_list.harnesses;
+    let harnesses = hello.harnesses.clone();
+    let environments = match gateway {
+        Some(gateway) => Some(gateway.request(&ListEnvironments {}).await?.environments),
+        None => None,
+    };
     let workspace = workspace_baseline(client).await?;
     let mut selection = selected;
     let thread = match selected {

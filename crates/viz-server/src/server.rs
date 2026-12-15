@@ -284,7 +284,9 @@ impl Server {
                         return Ok(());
                     }
                 };
-                reply::<Hello, _>(&mut frames, id, Ok(self.hello())).await?;
+                if !self.handshake(&mut frames, id).await? {
+                    return Ok(());
+                }
                 return Ok(crate::mcp::serve(Arc::clone(self), ctx, frames.into_inner()).await?);
             }
             Caller::Peer(PeerHello { source, delegation })
@@ -300,8 +302,9 @@ impl Server {
             Caller::Link { source }
                 if config::valid_name(&source) && source != self.environment =>
             {
-                reply::<Hello, _>(&mut frames, id, Ok(self.hello())).await?;
-                self.serve_link(frames.into_inner(), source.into()).await;
+                if self.handshake(&mut frames, id).await? {
+                    self.serve_link(frames.into_inner(), source.into()).await;
+                }
                 return Ok(());
             }
             Caller::Peer(_) | Caller::Link { .. } => {
@@ -310,7 +313,9 @@ impl Server {
                 return Ok(());
             }
         };
-        reply::<Hello, _>(&mut frames, id, Ok(self.hello())).await?;
+        if !self.handshake(&mut frames, id).await? {
+            return Ok(());
+        }
         let stream = frames.into_inner();
         socket::local_session(stream, Arc::clone(self), ctx).await
     }
@@ -452,14 +457,24 @@ impl Server {
         Ok(false)
     }
 
-    fn hello(&self) -> Hello {
-        Hello {
+    /// Replies with this server's [`Hello`], returning whether it was sent.
+    async fn handshake(&self, frames: &mut viz_rpc::Frames<Stream>, id: u64) -> Result<bool> {
+        let result = self.hello().await;
+        let answered = result.is_ok();
+        reply::<Hello, _>(frames, id, result).await?;
+        Ok(answered)
+    }
+
+    async fn hello(&self) -> Result<Hello, Error> {
+        Ok(Hello {
             protocol: PROTOCOL_VERSION,
             version: VERSION.into(),
             environment: self.environment.clone(),
             environment_id: self.workspace.environment_id(),
             host: self.host.clone(),
-        }
+            harnesses: self.workspace.list_harnesses(),
+            bots: self.workspace.list_bots().await?,
+        })
     }
 }
 

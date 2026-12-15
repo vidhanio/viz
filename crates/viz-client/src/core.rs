@@ -448,14 +448,11 @@ impl Core {
         }
         match self.target() {
             Target::Thread(_) => true,
-            Target::Launch(_) | Target::Home => {
-                !self.catalog().listing()
-                    && crate::placement::launch_harness(
-                        launch.and_then(|settings| settings.harness.as_deref()),
-                        self.catalog().harnesses(),
-                    )
-                    .is_some()
-            }
+            Target::Launch(_) | Target::Home => crate::placement::launch_harness(
+                launch.and_then(|settings| settings.harness.as_deref()),
+                self.catalog().harnesses(),
+            )
+            .is_some(),
         }
     }
 
@@ -1026,7 +1023,7 @@ impl Core {
                 ..
             } => self.ingestion.append(entries),
             Change::Workspace { .. }
-            | Change::Harnesses
+            | Change::Harnesses(_)
             | Change::Git { .. }
             | Change::Thread { .. } => crate::thread::Committed::default(),
         };
@@ -1036,7 +1033,10 @@ impl Core {
     fn change(&mut self, change: Change) -> Vec<Effect> {
         match change {
             Change::Workspace { seq, changes } => self.directory(seq, changes),
-            Change::Harnesses => self.request_catalog(Request::List),
+            Change::Harnesses(harnesses) => {
+                self.catalog.replace_harnesses(harnesses.clone());
+                vec![self.watched(Change::Harnesses(harnesses))]
+            }
             Change::ThreadSnapshot {
                 request, thread, ..
             } => {
@@ -1376,6 +1376,8 @@ pub(crate) mod tests {
                 environment: environment.into(),
                 environment_id: EnvironmentId::from_u128(1),
                 host: "test".parse().expect("valid host"),
+                harnesses: Vec::new(),
+                bots: Vec::new(),
             },
             same_host: true,
             environments: None,

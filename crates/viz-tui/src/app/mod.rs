@@ -342,7 +342,8 @@ impl App {
                 ThreadChange::Notice(notice) => self.on_notice(&notice),
                 ThreadChange::Reset => {}
             },
-            Change::Workspace { .. } | Change::Harnesses | Change::Git { .. } => {}
+            Change::Harnesses(_) => self.fetch_levels(),
+            Change::Workspace { .. } | Change::Git { .. } => {}
         }
     }
 
@@ -617,7 +618,6 @@ impl App {
             CatalogEffect::Run(job) => self.fetch("load options", move |client| async move {
                 Ok(Update::Catalog(Box::new(job.run(client).await)))
             }),
-            CatalogEffect::Listed => self.fetch_levels(),
             CatalogEffect::Choices(_, Choices::Worktrees, _, trees) => {
                 options::pick_worktree(self, &trees);
             }
@@ -629,7 +629,7 @@ impl App {
                 match request {
                     Request::Move(..) => "move the thread",
                     Request::Configure(..) => "change the option",
-                    Request::List | Request::Levels(_) => "load harness options",
+                    Request::Levels(_) => "load harness options",
                     Request::Choices(..) => "list checkouts",
                 },
                 &viz_client::catalog::report(&error),

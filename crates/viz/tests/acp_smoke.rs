@@ -35,18 +35,18 @@ use viz_client::{
     core::{Core, Effect, Msg},
     draft::{DraftData, DraftEffect, DraftMsg, Edit, Store, SubmissionEffect, SubmissionMsg},
     protocol::{
-        AnswerRequest, Body, Caller, ConfigOption, ConfigureThread, CreateProject, DeleteThread,
-        Entry, EntryAnchor, EntryData, EntryId, EnvironmentId, EnvironmentList, FormValue, HELLO,
-        Harness, HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId,
-        IdempotencyKey, LaunchIdentity, LaunchThread, Launched, ListEntries, ListEnvironments,
-        ListHarnesses, ListRequests, ListThreads, LiveTurn, Method as _, OptionChange, OptionRole,
-        OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef,
-        ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
-        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
-        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
-        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread,
-        WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode,
-        limits,
+        AnswerRequest, Body, BotDefinition, Caller, ConfigOption, ConfigureThread, CreateProject,
+        DeleteThread, Entry, EntryAnchor, EntryData, EntryId, EnvironmentId, EnvironmentList,
+        FormValue, HELLO, Harness, HarnessOptions, HarnessRequestId, Hello, HelloError,
+        HelloRequest, HostId, IdempotencyKey, LaunchIdentity, LaunchThread, Launched, ListEntries,
+        ListEnvironments, ListRequests, ListThreads, LiveTurn, Method as _, OptionChange,
+        OptionRole, OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause,
+        PromptRef, ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView,
+        RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus,
+        SendInput, SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId,
+        ThreadList, ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd,
+        WaitThread, WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode,
+        encode, limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -139,6 +139,37 @@ impl Daemon {
         Ok(daemon)
     }
 
+    /// A daemon whose echo harness does not start until the returned release
+    /// file exists, so a catalog probe stays in flight until a test allows it.
+    fn gated() -> Result<(Self, PathBuf)> {
+        let daemon = Self::named("gated")?;
+        let root = daemon.root.path();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+        let release = root.join("release-harness");
+        let script = root.join("gated-harness.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nwhile [ ! -e \"$1\" ]; do sleep 0.02; done\nexec python3 \"$2\"\n",
+        )?;
+        let old = format!(
+            "command = \"python3\"\nargs = [ {} ]\n",
+            toml_string(&fixture)?
+        );
+        let config = fs::read_to_string(&daemon.config)?;
+        ensure!(
+            config.contains(&old),
+            "the echo harness declaration was not found"
+        );
+        let new = format!(
+            "command = \"sh\"\nargs = [ {}, {}, {} ]\n",
+            toml_string(&script)?,
+            toml_string(&release)?,
+            toml_string(&fixture)?,
+        );
+        fs::write(&daemon.config, config.replace(&old, &new))?;
+        Ok((daemon, release))
+    }
+
     /// The prompts the v2 echo harness in `cwd` logged to `log`, in order:
     /// `executed`, or `deduplicated` by their idempotency key.
     fn v2_prompts(cwd: &Path, log: &str) -> Result<Vec<String>> {
@@ -193,18 +224,21 @@ impl Daemon {
             let script = root.path().join("broken-harness.sh");
             fs::write(
                 &script,
-                "#!/bin/sh\nprintf 'attempt\\n' >> \"$1\"\n\
+                "#!/bin/sh\n\
+                 if [ \"$(pwd -P)\" = \"$5\" ]; then exit 1; fi\n\
+                 printf 'attempt\\n' >> \"$1\"\n\
                  if [ -e \"$2\" ]; then exec python3 \"$3\"; fi\n\
                  if [ -e \"$4\" ]; then sleep 5; fi\nexit 1\n",
             )?;
             write!(
                 contents,
-                "[server.harnesses.broken]\ncommand = \"sh\"\nargs = [ {}, {}, {}, {}, {} ]\n",
+                "[server.harnesses.broken]\ncommand = \"sh\"\nargs = [ {}, {}, {}, {}, {}, {} ]\n",
                 toml_string(&script)?,
                 toml_string(&root.path().join("attempts"))?,
                 toml_string(&root.path().join("fixed"))?,
                 toml_string(&fixture)?,
                 toml_string(&root.path().join("stall"))?,
+                toml_string(&root.path().canonicalize()?)?,
             )?;
         }
         fs::write(&config, contents)?;
@@ -1357,6 +1391,8 @@ async fn an_unreadable_reply_fails_the_call() -> Result<()> {
                 environment: "fake".into(),
                 environment_id: EnvironmentId::from_u128(1),
                 host: HostId::try_from("00000000-0000-0000-0000-000000000000".to_owned())?,
+                harnesses: Vec::new(),
+                bots: Vec::new(),
             })?)),
         }))?;
         write_raw_frame(&mut stream, &reply).await?;
@@ -1813,7 +1849,7 @@ async fn delegate_through_the_tools(daemon: &Daemon) -> Result<()> {
         ensure!(
             tools
                 == "echo: agent_answer agent_cancel agent_list agent_question agent_send \
-                    agent_show agent_spawn agent_wait environments_list harnesses_list",
+                    agent_show agent_spawn agent_wait environments_list",
             "the harness discovered other tools: {tools:?}"
         );
         let run = send(&client, parent, "delegate").await?;
@@ -4396,35 +4432,68 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
     result.context("the autonomous tool call never showed its terminal output")?
 }
 
-/// A configured harness no session has started yet is checked the first
-/// time it is listed, so its options appear without launching a thread.
+/// The handshake carries the configured harnesses and bots, and a background
+/// harness catalog probe pushes its updated catalog as `harnesses.changed`.
 #[tokio::test]
-async fn listing_a_cold_harness_refreshes_it() -> Result<()> {
-    let daemon = Daemon::new()?;
+async fn hello_carries_catalogs_and_harness_probe_pushes_its_update() -> Result<()> {
+    let (daemon, release) = Daemon::gated()?;
+    daemon.declare("[bots.reviewer]\nname = \"Reviewer\"")?;
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
         let endpoint = daemon.endpoint();
-        let client = connect(&mut server, &endpoint).await?;
+        let mut client = connect(&mut server, &endpoint).await?;
+        let hello = client.hello();
+        let echo = hello
+            .harnesses
+            .iter()
+            .find(|harness| harness.id == "echo")
+            .context("hello did not list the configured harness")?;
+        ensure!(
+            echo.options.is_empty(),
+            "the gated harness was probed before release: {echo:?}"
+        );
+        let bot = hello
+            .bots
+            .iter()
+            .find(|bot| bot.handle.as_str() == "reviewer")
+            .context("hello did not list the configured bot")?;
+        ensure!(
+            matches!(&bot.definition, BotDefinition::Valid(settings) if settings.name == "Reviewer"),
+            "unexpected bot in hello: {bot:?}"
+        );
+
+        // Subscribe to the workspace so the server pushes catalog changes.
+        client.start_session(None).await?;
+        let _ = client.watch_workspace().await?;
+        fs::write(&release, "")?;
         loop {
-            let listed = client.request(&ListHarnesses {}).await?.harnesses;
-            let echo = listed
+            let change = time::timeout(Duration::from_secs(10), client.recv())
+                .await
+                .context("timed out waiting for the harness update")?
+                .context("closed before the harness update arrived")?;
+            let Change::Harnesses(harnesses) = change else {
+                continue;
+            };
+            let echo = harnesses
                 .iter()
                 .find(|harness| harness.id == "echo")
-                .context("the echo harness is not listed")?;
-            if !echo.options.is_empty() {
-                return Ok(());
-            }
-            time::sleep(Duration::from_millis(50)).await;
+                .context("the pushed harness list dropped the echo harness")?;
+            ensure!(
+                !echo.options.is_empty(),
+                "the pushed harness list still has no options: {echo:?}"
+            );
+            return Ok(());
         }
     })
     .await;
     stop(&mut server).await?;
-    result.context("the cold harness was never refreshed")?
+    result.context("hello catalog push test timed out")?
 }
 
-/// Probing a model returns the harness as the server lists it afterwards, with
-/// the model's thinking levels, so a client can replace its copy outright.
+/// Probing a model returns the harness a new connection's `Hello` lists
+/// afterwards, with the model's thinking levels, so a client can replace its
+/// copy outright.
 #[tokio::test]
 async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
     let daemon = Daemon::new()?;
@@ -4460,7 +4529,8 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
             levels(&probed).as_deref() == Some(&["low".to_owned(), "high".to_owned()][..]),
             "the probed harness lacks the model's levels: {probed:?}"
         );
-        let listed = client.request(&ListHarnesses {}).await?.harnesses;
+        let fresh = TestClient::connect(&daemon.endpoint(), None).await?;
+        let listed = &fresh.hello().harnesses;
         ensure!(
             listed.iter().find(|harness| harness.id == "echo") == Some(&probed),
             "the probe returned {probed:?}, but the list holds {listed:?}"
@@ -7171,7 +7241,8 @@ async fn audio_capability_speed_option_and_agent_info_exposed() -> Result<()> {
             "speed option did not update to fast"
         );
 
-        let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
+        let fresh = TestClient::connect(&daemon.endpoint(), None).await?;
+        let harnesses = &fresh.hello().harnesses;
         let echo = harnesses
             .iter()
             .find(|harness| harness.id == "echo")

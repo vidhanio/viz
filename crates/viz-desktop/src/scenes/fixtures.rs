@@ -212,6 +212,8 @@ pub fn connected(
             environment: "local".into(),
             environment_id: EnvironmentId::from_u128(1),
             host: "preview".parse().expect("scene host"),
+            harnesses: Vec::new(),
+            bots: Vec::new(),
         },
         same_host: true,
         environments: Some(vec![Environment {

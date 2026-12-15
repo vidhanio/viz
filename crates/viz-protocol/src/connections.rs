@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Delta, Empty, GitObservation, RunFailure, RunId, ThreadChange, ThreadId, ThreadState,
+    Delta, GitObservation, HarnessList, RunFailure, RunId, ThreadChange, ThreadId, ThreadState,
     WatchGeneration,
 };
 
@@ -76,9 +76,9 @@ pub enum Notification<Thread = ThreadChange, Workspace = WorkspaceChange> {
     GitDelta(Delta<GitObservation>),
     #[serde(rename = "workspace.delta")]
     WorkspaceDelta(Delta<Vec<Workspace>>),
-    /// A harness's status or options changed; list harnesses again.
+    /// The harness catalog changed; carries the current configured harnesses.
     #[serde(rename = "harnesses.changed")]
-    HarnessesChanged(Empty),
+    HarnessesChanged(HarnessList),
 }
 
 /// List the configured server's environment and its peers.

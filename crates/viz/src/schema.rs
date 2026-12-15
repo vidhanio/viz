@@ -42,7 +42,6 @@ macro_rules! schema_rows {
     (@scope OP_PEER) => { &["operator", "peer"] };
     (@scope THREAD) => { &["thread"] };
     (@scope OP_THREAD) => { &["operator", "thread"] };
-    (@scope OP_PEER_THREAD) => { &["operator", "peer", "thread"] };
     (@scope BOT) => { &["bot"] };
     (@scope OP_BOT) => { &["operator", "bot"] };
     (

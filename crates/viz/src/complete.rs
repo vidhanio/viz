@@ -14,8 +14,8 @@ use clap_complete::{
 };
 use serde::{Deserialize, Serialize};
 use viz_client::{
-    Client,
-    protocol::{ListBots, ListEnvironments, ListHarnesses, ListProjects, ListThreads},
+    Client, Connection,
+    protocol::{ListEnvironments, ListProjects, ListThreads},
 };
 
 use crate::{Cli, Setup};
@@ -66,8 +66,12 @@ fn source(id: &str) -> Option<Source> {
 
 /// Threads, newest first, described by their titles.
 fn threads() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let threads = client.request(&ListThreads::default()).await?.threads;
+    query(async |connection| {
+        let threads = connection
+            .client
+            .request(&ListThreads::default())
+            .await?
+            .threads;
         Ok(threads
             .into_iter()
             .map(|thread| candidate(thread.id.to_string(), &thread.title))
@@ -76,19 +80,20 @@ fn threads() -> Vec<CompletionCandidate> {
 }
 
 fn harnesses() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
-        Ok(harnesses
-            .into_iter()
-            .map(|harness| candidate(harness.id, &harness.name))
+    query(async |connection| {
+        Ok(connection
+            .hello
+            .harnesses
+            .iter()
+            .map(|harness| candidate(harness.id.clone(), &harness.name))
             .collect())
     })
 }
 
 /// Model choices offered by any harness.
 fn models() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
+    query(async |connection| {
+        let harnesses = &connection.hello.harnesses;
         let mut models: Vec<_> = harnesses
             .iter()
             .flat_map(|harness| {
@@ -114,8 +119,12 @@ fn models() -> Vec<CompletionCandidate> {
 }
 
 fn environments() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let environments = client.request(&ListEnvironments {}).await?.environments;
+    query(async |connection| {
+        let environments = connection
+            .client
+            .request(&ListEnvironments {})
+            .await?
+            .environments;
         Ok(environments
             .into_iter()
             .map(|environment| CompletionCandidate::new(environment.id))
@@ -124,18 +133,19 @@ fn environments() -> Vec<CompletionCandidate> {
 }
 
 fn bots() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let bots = client.request(&ListBots {}).await?.bots;
-        Ok(bots
-            .into_iter()
+    query(async |connection| {
+        Ok(connection
+            .hello
+            .bots
+            .iter()
             .map(|bot| candidate(bot.handle.to_string(), &bot.path))
             .collect())
     })
 }
 
 fn projects() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let projects = client.request(&ListProjects {}).await?.projects;
+    query(async |connection| {
+        let projects = connection.client.request(&ListProjects {}).await?.projects;
         Ok(projects
             .into_iter()
             .map(|project| candidate(project.name, &project.path))
@@ -147,10 +157,10 @@ fn candidate(value: impl Into<OsString>, help: &str) -> CompletionCandidate {
     CompletionCandidate::new(value).help((!help.is_empty()).then(|| help.to_owned().into()))
 }
 
-/// Runs `request` against the configured server, offering nothing when it is
+/// Runs `read` against the configured server, offering nothing when it is
 /// unreachable or slow: a completion must never hang the shell.
 fn query(
-    request: impl AsyncFnOnce(&Client) -> Result<Vec<CompletionCandidate>, viz_client::Error>,
+    read: impl AsyncFnOnce(&Connection) -> Result<Vec<CompletionCandidate>, viz_client::Error>,
 ) -> Vec<CompletionCandidate> {
     let Ok(endpoint) = Setup::default().endpoint() else {
         return Vec::new();
@@ -162,7 +172,7 @@ fn query(
         .block_on(async {
             tokio::time::timeout(SERVER_TIMEOUT, async {
                 let connection = Client::connect(&endpoint, None).await?;
-                request(&connection.client).await
+                read(&connection).await
             })
             .await
         })

@@ -1,7 +1,7 @@
 //! Launch catalogs, live configuration and checkout menus.
 use viz_protocol::{
-    BranchList, ConfigureThread, Harness, HarnessOptions, ListBranches, ListHarnesses,
-    ListWorktrees, MoveThread, OptionChange, ThreadId, Worktree, WorktreeTarget,
+    BranchList, ConfigureThread, Harness, HarnessOptions, ListBranches, ListWorktrees, MoveThread,
+    OptionChange, ThreadId, Worktree, WorktreeTarget,
 };
 
 use crate::{Client, Error, SessionId, Ticket, placement::LaunchSettings};
@@ -9,8 +9,6 @@ use crate::{Client, Error, SessionId, Ticket, placement::LaunchSettings};
 /// A picker action. Only launch settings can switch harnesses.
 #[derive(Debug, Clone)]
 pub enum Request {
-    /// Refresh the entire launch catalog.
-    List,
     /// Discover one model's thinking levels.
     Levels(HarnessOptions),
     /// Apply a bundle of live option changes.
@@ -41,8 +39,6 @@ pub type Reply = crate::job::Reply<Request, crate::Result<Data>>;
 #[derive(Debug)]
 /// Catalog data returned by the harness or checkout service.
 pub enum Data {
-    /// Available harnesses.
-    List(Vec<Harness>),
     /// Resolved thinking levels.
     Levels(Harness),
     /// Branch and worktree choices.
@@ -56,8 +52,6 @@ pub enum Data {
 pub enum CatalogEffect {
     /// Execute on the session client.
     Run(Job),
-    /// Re-evaluate the launch model against the refreshed list.
-    Listed,
     /// Checkout results in response to the indicated menu request.
     Choices(String, Choices, Option<BranchList>, Vec<Worktree>),
     /// An admitted request failed.
@@ -86,9 +80,6 @@ impl Job {
 impl Request {
     async fn fetch(&self, client: &Client) -> Result<Data, Error> {
         match self {
-            Self::List => Ok(Data::List(
-                client.request(&ListHarnesses {}).await?.harnesses,
-            )),
             Self::Levels(params) => Ok(Data::Levels(client.request(params).await?.harness)),
             Self::Configure(thread, changes, _) => {
                 client
@@ -178,20 +169,16 @@ impl Catalog {
         &self.harnesses
     }
 
+    /// Replaces the harness catalog with the server's latest list.
+    pub(crate) fn replace_harnesses(&mut self, harnesses: Vec<Harness>) {
+        self.harnesses = harnesses;
+    }
+
     /// Whether this picker row is awaiting model-specific settings.
     #[must_use]
     pub fn loading(&self, harness: &str, model: &str) -> bool {
         [&self.probe, &self.configuring].into_iter().flatten().any(|job| matches!(&job.request,
             Request::Levels(key) | Request::Configure(_, _, Some(key)) if key.harness == harness && key.model == model))
-    }
-
-    /// Whether a new launch catalog is pending.
-    #[must_use]
-    pub fn listing(&self) -> bool {
-        matches!(
-            self.probe.as_ref().map(|job| &job.request),
-            Some(Request::List)
-        )
     }
 
     /// Whether a filtered page is pending.
@@ -216,8 +203,7 @@ impl Catalog {
             harness: harness.id.clone(),
             model: model.to_owned(),
         };
-        (!self.listing() && !self.loading(&params.harness, &params.model))
-            .then_some(Request::Levels(params))
+        (!self.loading(&params.harness, &params.model)).then_some(Request::Levels(params))
     }
 
     pub(crate) fn reset_selection(&mut self) {
@@ -229,7 +215,7 @@ impl Catalog {
 
     const fn slot(&mut self, request: &Request) -> &mut Option<Job> {
         match request {
-            Request::List | Request::Levels(_) => &mut self.probe,
+            Request::Levels(_) => &mut self.probe,
             Request::Choices(_, Choices::Page(..)) => &mut self.page,
             Request::Choices(..) => &mut self.choices,
             Request::Move(..) => &mut self.moving,
@@ -259,10 +245,6 @@ impl Catalog {
         }
         match result {
             Err(error) => Some(CatalogEffect::Failed(request, error)),
-            Ok(Data::List(entries)) => {
-                self.harnesses = entries;
-                Some(CatalogEffect::Listed)
-            }
             Ok(Data::Levels(entry)) => {
                 let current = self
                     .harnesses
@@ -324,19 +306,17 @@ mod tests {
                         if before != core.thread() { choices = None; }
                         continue;
                     }
-                    2 => Request::List,
-                    3 | 4 => {
+                    2 | 3 => {
                         let Some(request) = core.catalog().levels(&settings) else { continue; };
                         request
                     }
-                    5 => Request::Choices("/1".into(), Choices::Branches),
-                    6 => Request::Choices("/1".into(), Choices::Worktrees),
+                    4 => Request::Choices("/1".into(), Choices::Branches),
+                    5 => Request::Choices("/1".into(), Choices::Worktrees),
                     _ if !jobs.is_empty() => {
                         let index = key % jobs.len();
                         let job = jobs[index].clone();
                         let name = format!("reply-{index}");
                         let data = match job.request {
-                            Request::List => Data::List(vec![harness(name.clone())]),
                             Request::Levels(_) => Data::Levels(harness(name.clone())),
                             Request::Choices(..) => Data::Choices(None, vec![]),
                             Request::Move(..) | Request::Configure(..) => Data::Done,

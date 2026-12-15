@@ -6,22 +6,21 @@ use std::{future::ready, path::Path, time::Duration};
 
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, Bot, BotCommit, BotHistory,
-    BotHome, BotList, BranchList, BrowseFolders, CancelChild, CancelDelivery, CancelReminder,
-    CancelWork, ChildQuestion, ChildThread, ChildThreads, ChildWaited, ConfigureThread,
-    CreateProject, DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Dream,
-    DreamList, Empty, EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent, FileList,
-    FileRoot, FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList, HarnessOptions,
-    HarnessOptionsResult, LaunchThread, Launched, ListBots, ListBranches, ListChildren, ListDreams,
-    ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListReminders, ListRequests,
-    ListThreads, ListWorktrees, MoveThread, Moved, OpenBotHome, ProjectList, ProjectResult,
-    PutBlob, React, ReadBlob, ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry,
-    ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody, ReadThreadState,
-    Reminder, ReminderList, RemoveProject, RemoveWorktree, RenameProject, Reply, RequestBody,
-    RequestPage, RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits,
-    SearchThreads, SendChild, SendInput, Sent, SetReminder, ShowBot, SpawnChild, StartDream,
-    StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated,
-    ThreadsWaited, TriageThread, Triaged, UpdateThread, WaitChild, WaitResult, WaitThread,
-    WaitThreads, WireBytes, WorktreeList, limits,
+    BotHome, BranchList, BrowseFolders, CancelChild, CancelDelivery, CancelReminder, CancelWork,
+    ChildQuestion, ChildThread, ChildThreads, ChildWaited, ConfigureThread, CreateProject,
+    DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Dream, DreamList, Empty,
+    EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent, FileList, FileRoot,
+    FolderEntries, ForkThread, GitDiff, GitStatus, HarnessOptions, HarnessOptionsResult,
+    LaunchThread, Launched, ListBranches, ListChildren, ListDreams, ListEntries, ListEnvironments,
+    ListProjects, ListReminders, ListRequests, ListThreads, ListWorktrees, MoveThread, Moved,
+    OpenBotHome, ProjectList, ProjectResult, PutBlob, React, ReadBlob, ReadBotHistory, ReadChild,
+    ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus,
+    ReadRequestBody, ReadThreadState, Reminder, ReminderList, RemoveProject, RemoveWorktree,
+    RenameProject, Reply, RequestBody, RequestPage, RetrySetup, RevertBot, Revisioned, SaveDraft,
+    SearchFiles, SearchHits, SearchThreads, SendChild, SendInput, Sent, SetReminder, ShowBot,
+    SpawnChild, StartDream, StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult,
+    ThreadUpdated, ThreadsWaited, TriageThread, Triaged, UpdateThread, WaitChild, WaitResult,
+    WaitThread, WaitThreads, WireBytes, WorktreeList, limits,
 };
 
 use super::{CallCtx, Handle, bounded, page_limit, whole};
@@ -368,18 +367,6 @@ impl Handle<RemoveProject> for Server {
     }
 }
 
-impl Handle<ListHarnesses> for Server {
-    fn handle(
-        &self,
-        _: &CallCtx,
-        _: ListHarnesses,
-    ) -> impl Future<Output = Result<HarnessList, Error>> {
-        ready(Ok(HarnessList {
-            harnesses: self.workspace.list_harnesses(),
-        }))
-    }
-}
-
 impl Handle<HarnessOptions> for Server {
     async fn handle(
         &self,
@@ -558,14 +545,6 @@ impl Handle<RemoveWorktree> for Server {
 impl Handle<MoveThread> for Server {
     async fn handle(&self, _: &CallCtx, input: MoveThread) -> Result<Moved, Error> {
         self.workspace.move_thread(input).await
-    }
-}
-
-impl Handle<ListBots> for Server {
-    async fn handle(&self, _: &CallCtx, _: ListBots) -> Result<BotList, Error> {
-        Ok(BotList {
-            bots: self.workspace.list_bots().await?,
-        })
     }
 }
 

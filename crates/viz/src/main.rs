@@ -114,7 +114,7 @@ enum Command {
     /// List harnesses and their options.
     Harness {
         #[command(subcommand)]
-        command: operation::HarnessOperation,
+        command: catalog::HarnessCommand,
         #[command(flatten)]
         options: ClientOptions,
     },

@@ -94,12 +94,10 @@ pub struct DiscordSettings {
     pub token: TokenSource,
 }
 
-/// Where a bot's token is read from. An inline token is readable by anyone
-/// who can read the bot's repository and its history.
+/// Where a bot's token is read from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenSource {
-    Inline,
     File { path: String },
     Env { name: String },
 }
@@ -155,21 +153,6 @@ pub struct BotCommit {
     pub summary: String,
     /// Unix seconds.
     pub at: i64,
-}
-
-/// List this environment's bots.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "cli", derive(clap::Args))]
-#[expect(
-    clippy::empty_structs_with_brackets,
-    reason = "empty params read as an empty JSON object"
-)]
-pub struct ListBots {}
-
-/// Bots returned by `bots.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BotList {
-    pub bots: Vec<Bot>,
 }
 
 /// Show a bot.

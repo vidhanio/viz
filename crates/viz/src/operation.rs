@@ -73,9 +73,8 @@ mod tests {
     use serde::{Serialize, de::DeserializeOwned};
     use serde_json::Value;
     use viz_client::protocol::{
-        BotHandle, DeleteThread, ForkThread, HarnessOptions, ListBots, ListEnvironments,
-        ListHarnesses, ListProjects, ReadBotHistory, RemoveWorktree, RetrySetup, RevertBot,
-        ShowBot, ThreadId,
+        BotHandle, DeleteThread, ForkThread, HarnessOptions, ListEnvironments, ListProjects,
+        ReadBotHistory, RemoveWorktree, RetrySetup, RevertBot, ShowBot, ThreadId,
     };
 
     /// The command line that says what `wire` says, written from the
@@ -150,14 +149,12 @@ mod tests {
         ) {
             let handle = handle?;
             agrees(&ListEnvironments {})?;
-            agrees(&ListHarnesses {})?;
             agrees(&HarnessOptions { harness, model })?;
             agrees(&RetrySetup { thread })?;
             agrees(&ForkThread { thread, title })?;
             agrees(&DeleteThread { thread, remove_worktree })?;
             agrees(&ListProjects {})?;
             agrees(&RemoveWorktree { path, force })?;
-            agrees(&ListBots {})?;
             agrees(&ShowBot { handle: handle.clone() })?;
             agrees(&ReadBotHistory { handle: handle.clone(), limit })?;
             agrees(&RevertBot { handle, revision })?;

@@ -15,9 +15,9 @@ use tokio::{
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, DirectoryPage, Empty, Encoded, GitObservation, Notification, Snapshot, ThreadChange,
-    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace,
-    WorkspaceChange, limits,
+    Delta, DirectoryPage, Empty, Encoded, GitObservation, HarnessList, Notification, Snapshot,
+    ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit,
+    WatchWorkspace, WorkspaceChange, limits,
     rpc::{RequestFrame, ServerFrame},
 };
 
@@ -473,7 +473,8 @@ impl Subscriptions {
         let records = match change {
             Change::Committed(batch) => batch.records,
             Change::Harnesses if scope.is_none() => {
-                return wire.send_note(&Notification::HarnessesChanged(Empty {}));
+                let harnesses = self.server.workspace.list_harnesses();
+                return wire.send_note(&Notification::HarnessesChanged(HarnessList { harnesses }));
             }
             Change::Harnesses => return Ok(()),
         };

@@ -6,10 +6,10 @@ use clap::Subcommand;
 use viz_client::{
     editor::Editor,
     protocol::{
-        Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CancelReminder,
-        DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamState, ListBots,
-        ListDreams, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
-        ReminderState, RevertBot, ScheduleTiming, ShowBot, StartDream, TokenSource, UnsentState,
+        Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, CancelReminder,
+        DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamState, ListDreams,
+        ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList, ReminderState,
+        RevertBot, ScheduleTiming, ShowBot, StartDream, TokenSource, UnsentState,
     },
 };
 
@@ -30,6 +30,8 @@ pub enum BotCommand {
         /// when omitted.
         file: Option<String>,
     },
+    /// List this environment's bots and their retained repositories.
+    List,
     #[command(flatten)]
     Operation(BotOperation),
 }
@@ -38,8 +40,16 @@ impl BotCommand {
     pub async fn run(self, context: &Context) -> Result<Exit> {
         match self {
             Self::Edit { handle, file } => Self::edit(context, handle, file).await,
+            Self::List => Self::list(context),
             Self::Operation(operation) => operation.run(context).await,
         }
+    }
+
+    fn list(context: &Context) -> Result<Exit> {
+        let bots = &context.hello.bots;
+        context.print(bots, |out| {
+            bots.iter().try_for_each(|bot| write_bot(out, bot))
+        })
     }
 
     async fn edit(context: &Context, handle: BotHandle, file: Option<String>) -> Result<Exit> {
@@ -99,9 +109,6 @@ fn write_bot(out: &mut dyn io::Write, bot: &Bot) -> io::Result<()> {
 
 fn write_discord(out: &mut dyn io::Write, bot: &Bot, discord: &DiscordSettings) -> io::Result<()> {
     let token = match &discord.token {
-        TokenSource::Inline => {
-            "inline (readable by anyone who can read this repository)".to_owned()
-        }
         TokenSource::File { path } => format!("from {path}"),
         TokenSource::Env { name } => format!("from ${name}"),
     };
@@ -173,21 +180,6 @@ fn write_dream(out: &mut dyn io::Write, dream: &Dream) -> io::Result<()> {
         DreamState::Discarded => "discarded".to_owned(),
     };
     writeln!(out, "{}  {state}", dream.id)
-}
-
-impl Leaf for ListBots {
-    type Args = Self;
-
-    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
-        ready(Ok(*args))
-    }
-
-    fn present(_: Self, _: Self, response: BotList, context: &Context) -> Result<Exit> {
-        let bots = response.bots;
-        context.print(&bots, |out| {
-            bots.iter().try_for_each(|bot| write_bot(out, bot))
-        })
-    }
 }
 
 impl Leaf for ShowBot {

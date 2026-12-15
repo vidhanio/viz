@@ -87,7 +87,6 @@ macro_rules! tools {
     };
     (@tool $params:ty, THREAD) => { tools!(@of $params) };
     (@tool $params:ty, OP_THREAD) => { tools!(@of $params) };
-    (@tool $params:ty, OP_PEER_THREAD) => { tools!(@of $params) };
     (@tool $params:ty, BOT) => { tools!(@of $params) };
     (@tool $params:ty, OP_BOT) => { tools!(@of $params) };
     (@tool $params:ty, $scope:ident) => {{

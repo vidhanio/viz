@@ -5,9 +5,9 @@
 //! in the background, one at a time per harness, when a catalog was never
 //! fetched or is an hour old; a failed refresh is retried after five minutes.
 //! One task owns the reports and publishes each revision to readers; every
-//! update arrives over its channel, and a changed report is announced so
-//! clients list harnesses again. Whether a harness can run is not tracked: a
-//! turn that fails says why in its own transcript.
+//! update arrives over its channel, and a changed report is announced with
+//! the updated catalog. Whether a harness can run is not tracked: a turn that
+//! fails says why in its own transcript.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -94,6 +94,47 @@ impl Reported {
 
     const fn failed(&mut self, at: i64) {
         self.failed_at = Some(at);
+    }
+
+    /// Applies a model probe result. A newer refresh or live session that
+    /// landed while the probe ran keeps its catalog, gaining only the model
+    /// profiles and identity the probe learned.
+    fn probed(&mut self, catalog: Option<Catalog>, revision: u64) -> bool {
+        let Some(catalog) = catalog else {
+            return false;
+        };
+        if self.revision == revision {
+            let info_changed = catalog
+                .agent_info()
+                .is_some_and(|info| self.agent_info.as_ref() != Some(info));
+            let catalog_changed = self.catalog.as_ref() != Some(&catalog);
+            if !catalog_changed && !info_changed {
+                return false;
+            }
+            if let Some(info) = catalog.agent_info() {
+                self.agent_info = Some(info.clone());
+            }
+            self.catalog = Some(catalog);
+            self.revision += 1;
+            return true;
+        }
+        let catalog_changed = if let Some(current) = self.catalog.as_mut() {
+            current.merge_missing(&catalog)
+        } else {
+            self.catalog = Some(catalog.clone());
+            true
+        };
+        let info_changed = catalog
+            .agent_info()
+            .is_some_and(|info| self.agent_info.as_ref() != Some(info));
+        if info_changed {
+            self.agent_info = catalog.agent_info().cloned();
+        }
+        let changed = catalog_changed || info_changed;
+        if changed {
+            self.revision += 1;
+        }
+        changed
     }
 
     fn harness(&self, workspace: &Workspace, id: &str, config: &HarnessConfig) -> Harness {
@@ -275,26 +316,7 @@ impl CatalogsOwner {
         revision: u64,
     ) -> (Reported, bool) {
         let reported = self.reports.entry(harness.to_owned()).or_default();
-        let changed = if reported.revision == revision
-            && let Some(catalog) = catalog
-        {
-            let info_changed = catalog
-                .agent_info()
-                .is_some_and(|info| reported.agent_info.as_ref() != Some(info));
-            let catalog_changed = reported.catalog.as_ref() != Some(&catalog);
-            if catalog_changed || info_changed {
-                if let Some(info) = catalog.agent_info() {
-                    reported.agent_info = Some(info.clone());
-                }
-                reported.catalog = Some(catalog);
-                reported.revision += 1;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let changed = reported.probed(catalog, revision);
         let reported = reported.clone();
         self.publish();
         (reported, changed)
@@ -424,8 +446,8 @@ impl Workspace {
     /// learning them from the harness when the catalog lacks them.
     ///
     /// The entry is read after the catalog update, so it is the same
-    /// snapshot the next list returns; a learned profile is also announced,
-    /// so every client relists.
+    /// snapshot a client receives; a learned profile is also announced with
+    /// the updated catalog.
     pub(crate) async fn probe_model(&self, name: &str, model: &str) -> Result<Harness, Error> {
         let (_, config) = self.harness(Some(name))?;
         let (revision, stored) = self.catalog.snapshot(name);

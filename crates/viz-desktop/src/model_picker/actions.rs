@@ -55,10 +55,6 @@ pub enum PickerKey {
 }
 
 impl Desktop {
-    pub(crate) fn load_harnesses(&mut self) {
-        self.request_catalog(Request::List, None);
-    }
-
     pub(crate) fn fetch_levels(&mut self) {
         if let Some(draft) = self.model.selection.new_thread()
             && let Some(request) = self.model.core.catalog().levels(&draft.launch)
@@ -89,7 +85,7 @@ impl Desktop {
                 tx.scroll_center_in_instant(MODEL_LIST, selected.row_key());
             }
         }
-        self.load_harnesses();
+        self.fetch_levels();
         self.finish_mutation(tx, true);
     }
 

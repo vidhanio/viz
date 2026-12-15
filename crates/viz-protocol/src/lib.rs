@@ -33,11 +33,11 @@ mod uri;
 
 pub use binding::{InvalidBinding, ThreadBinding};
 pub use bots::{
-    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSchedule, BotSettings,
-    CancelReminder, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamSettings,
-    DreamState, InvalidMessageRef, ListBots, ListDreams, ListReminders, MessageRef, OpenBotHome,
-    React, ReadBotHistory, Reminder, ReminderList, ReminderState, Reply, RevertBot, ScheduleTiming,
-    SetReminder, ShowBot, StartDream, TokenSource, UnsentPart, UnsentState,
+    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotSchedule, BotSettings, CancelReminder,
+    DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamSettings, DreamState,
+    InvalidMessageRef, ListDreams, ListReminders, MessageRef, OpenBotHome, React, ReadBotHistory,
+    Reminder, ReminderList, ReminderState, Reply, RevertBot, ScheduleTiming, SetReminder, ShowBot,
+    StartDream, TokenSource, UnsentPart, UnsentState,
 };
 pub use catalog::{
     AgentInfo, CheckoutHead, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree,
@@ -83,11 +83,11 @@ pub use requests::{
     BlobContent, BlobInfo, BranchList, CancelWork, ConfigureThread, CreateProject, DeleteThread,
     Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot, FileSearchKind,
     FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult, LineWindow,
-    ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread, Moved,
-    OptionChange, Patch, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadEntry, ReadFile,
-    ReadFileBytes, ReadRequestBody, RemoveProject, RemoveWorktree, RenameProject, RequestPage,
-    RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread, Stopped, ThreadDeleted,
-    UpdateThread, Worktree, WorktreeList,
+    ListBranches, ListProjects, ListRequests, ListWorktrees, MoveThread, Moved, OptionChange,
+    Patch, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadEntry, ReadFile, ReadFileBytes,
+    ReadRequestBody, RemoveProject, RemoveWorktree, RenameProject, RequestPage, RetrySetup,
+    SearchFiles, SendInput, Sent, StopScope, StopThread, Stopped, ThreadDeleted, UpdateThread,
+    Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -112,7 +112,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 56;
+pub const PROTOCOL_VERSION: u32 = 57;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -171,7 +171,6 @@ const PEER: MethodScope = MethodScope::PEER;
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER);
 const THREAD: MethodScope = MethodScope::THREAD;
 const OP_THREAD: MethodScope = MethodScope::OPERATOR.union(MethodScope::THREAD);
-const OP_PEER_THREAD: MethodScope = OP_PEER.union(MethodScope::THREAD);
 const BOT: MethodScope = MethodScope::BOT;
 const OP_BOT: MethodScope = MethodScope::OPERATOR.union(MethodScope::BOT);
 
@@ -238,11 +237,9 @@ macro_rules! operations {
                 Delete: service $crate::DeleteThread => "thread.delete", ThreadDeleted, OP, plain;
             }
             cli "harness" HarnessOperation {
-                List: service $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER_THREAD, plain;
                 Options: service $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER, plain;
             }
             cli "bot" BotOperation {
-                List: service $crate::ListBots => "bots.list", BotList, OP, plain;
                 Show: service $crate::ShowBot => "bot.show", Bot, OP, plain;
 
                 History: service $crate::ReadBotHistory => "bot.history", BotHistory, OP, plain;
@@ -450,4 +447,8 @@ pub struct Hello {
     pub environment_id: EnvironmentId,
     /// Identity of the machine serving workspace paths.
     pub host: HostId,
+    /// Configured ACP harnesses, as last reported.
+    pub harnesses: Vec<Harness>,
+    /// Configured bots and their retained repositories.
+    pub bots: Vec<Bot>,
 }

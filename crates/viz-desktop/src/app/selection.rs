@@ -148,10 +148,10 @@ impl Desktop {
         if !self.model.connected() {
             return;
         }
-        self.load_harnesses();
         self.model.selection.switch = PaneSwitch::Fade;
         self.clear_pane();
         self.present_launch(thread);
+        self.fetch_levels();
         if let Some(tx) = tx.as_deref_mut() {
             tx.focus("draft", false);
         }
@@ -170,8 +170,8 @@ impl Desktop {
         };
         self.model.selection.switch = PaneSwitch::Fade;
         self.clear_pane();
-        self.load_harnesses();
         self.present_launch(waiting.thread);
+        self.fetch_levels();
         tx.focus("draft", false);
         self.finish_mutation(Some(tx), false);
     }

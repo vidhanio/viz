@@ -233,6 +233,30 @@ impl Catalog {
         self.profiles.iter().any(|profile| profile.model == model)
     }
 
+    /// Adds the model profiles and agent identity `other` learned that this
+    /// catalog lacks, keeping its own options and profiles where both have
+    /// them. Returns whether anything was added.
+    pub fn merge_missing(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for profile in &other.profiles {
+            if !self
+                .profiles
+                .iter()
+                .any(|known| known.model == profile.model)
+            {
+                self.profiles.push(profile.clone());
+                changed = true;
+            }
+        }
+        if self.agent_info.is_none()
+            && let Some(info) = &other.agent_info
+        {
+            self.agent_info = Some(info.clone());
+            changed = true;
+        }
+        changed
+    }
+
     /// Thinking option reported for this model, if one was offered.
     #[must_use]
     pub fn thinking_for(&self, model: &str) -> Option<ConfigOption> {

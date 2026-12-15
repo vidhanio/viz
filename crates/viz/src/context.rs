@@ -11,7 +11,10 @@ use std::{
 use clap::Args;
 use serde::Serialize;
 use tokio::time::Instant;
-use viz_client::{Client, Connection, Endpoint, protocol::Method};
+use viz_client::{
+    Client, Connection, Endpoint,
+    protocol::{Hello, Method},
+};
 
 use crate::error::Result;
 
@@ -82,6 +85,8 @@ pub struct ClientOptions {
 #[derive(Debug, Clone)]
 pub struct Context {
     pub client: Client,
+    /// The handshake's static descriptor of this environment.
+    pub hello: Hello,
     /// Whether the server shares this machine, so its paths name local files.
     pub same_host: bool,
     pub json: bool,
@@ -101,6 +106,7 @@ impl Context {
     pub fn new(connection: Connection, options: &ClientOptions, endpoint: Endpoint) -> Self {
         Self {
             client: connection.client,
+            hello: connection.hello,
             same_host: connection.same_host,
             json: options.json,
             endpoint,
@@ -131,6 +137,7 @@ impl Context {
             if let Ok(connection) = Client::connect(&self.endpoint, self.selection.as_deref()).await
             {
                 self.client = connection.client;
+                self.hello = connection.hello;
             }
         }
     }

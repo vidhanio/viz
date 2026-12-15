@@ -302,18 +302,7 @@ pub struct RemoveProject {
     pub project: String,
 }
 
-/// List the harnesses this environment runs, and their options.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[cfg_attr(feature = "cli", derive(clap::Args))]
-#[expect(
-    clippy::empty_structs_with_brackets,
-    reason = "empty params read as an empty JSON object"
-)]
-pub struct ListHarnesses {}
-
-/// ACP runners returned by `harnesses.list`.
+/// The configured ACP runners, carried by `Hello` and `harnesses.changed`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HarnessList {
     /// Configured ACP runners.
@@ -330,8 +319,8 @@ pub struct HarnessOptions {
     pub model: String,
 }
 
-/// The runner as `harnesses.list` would return it after learning the model's
-/// options. Clients replace their copy of this harness with it.
+/// The runner after learning the model's options. Clients replace their copy
+/// of this harness with it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HarnessOptionsResult {
     /// The runner's catalog entry, including the model's thinking levels.

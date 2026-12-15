@@ -10,11 +10,11 @@ use viz_client::{
     protocol::{
         AnswerRequest, Body, CancelWork, ConfigureThread, DeleteDraft, DeleteThread, Draft,
         DraftBody, DraftId, DraftWritten, Empty, Entry, EntryAnchor, EntryData, EntryPage,
-        ForkThread, HarnessRequestId, Launched, ListEntries, ListHarnesses, ListThreads,
-        MoveThread, Moved, OptionChange, OptionControl, OptionValue, Patch, Prompt, ReadDraft,
-        ReadThreadState, RetrySetup, RunId, SaveDraft, SearchHits, SearchThreads, SendInput,
-        StopScope, StopThread, Stopped, ThreadDeleted, ThreadId, ThreadList, ThreadState,
-        ThreadUpdated, TriageAction, TriageThread, UpdateThread, WorkItem, WorktreeTarget,
+        ForkThread, HarnessRequestId, Launched, ListEntries, ListThreads, MoveThread, Moved,
+        OptionChange, OptionControl, OptionValue, Patch, Prompt, ReadDraft, ReadThreadState,
+        RetrySetup, RunId, SaveDraft, SearchHits, SearchThreads, SendInput, StopScope, StopThread,
+        Stopped, ThreadDeleted, ThreadId, ThreadList, ThreadState, ThreadUpdated, TriageAction,
+        TriageThread, UpdateThread, WorkItem, WorktreeTarget,
     },
     time::now_ms,
     triage::ThreadTriage as _,
@@ -764,13 +764,11 @@ impl Leaf for ConfigureThread {
         let thread = args.thread;
         let (on, options) = if let Some(harness) = &args.harness {
             let options = context
-                .client
-                .request(&ListHarnesses {})
-                .await?
+                .hello
                 .harnesses
-                .into_iter()
+                .iter()
                 .find(|listed| listed.id == *harness)
-                .map(|listed| listed.options)
+                .map(|listed| listed.options.clone())
                 .unwrap_or_default();
             (format!("harness {harness}"), options)
         } else {

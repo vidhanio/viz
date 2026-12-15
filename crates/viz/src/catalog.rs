@@ -2,28 +2,38 @@
 
 use std::{future::ready, io};
 
+use clap::Subcommand;
 use viz_client::protocol::{
-    EnvironmentList, Harness, HarnessList, HarnessOptions, HarnessOptionsResult, ListEnvironments,
-    ListHarnesses,
+    EnvironmentList, Harness, HarnessOptions, HarnessOptionsResult, ListEnvironments,
 };
 
 use crate::{
     context::{Context, Exit, WireName as _, WriteText},
     error::Result,
-    operation::Leaf,
+    operation::{HarnessOperation, Leaf},
 };
 
-impl Leaf for ListHarnesses {
-    type Args = Self;
+/// `viz harness`.
+#[derive(Debug, Subcommand)]
+pub enum HarnessCommand {
+    /// List configured harnesses and their options.
+    List,
+    #[command(flatten)]
+    Operation(HarnessOperation),
+}
 
-    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
-        ready(Ok(*args))
+impl HarnessCommand {
+    pub async fn run(self, context: &Context) -> Result<Exit> {
+        match self {
+            Self::List => Self::list(context),
+            Self::Operation(operation) => operation.run(context).await,
+        }
     }
 
-    fn present(_: Self, _: Self, response: HarnessList, context: &Context) -> Result<Exit> {
-        let harnesses = response.harnesses;
-        context.print(&harnesses, |out| {
-            for harness in &harnesses {
+    fn list(context: &Context) -> Result<Exit> {
+        let harnesses = &context.hello.harnesses;
+        context.print(harnesses, |out| {
+            for harness in harnesses {
                 harness.write_text(out)?;
             }
             Ok(())

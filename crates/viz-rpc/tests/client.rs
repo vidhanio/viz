@@ -31,6 +31,8 @@ async fn concurrent_calls_wait_for_writer_capacity() -> Result<(), Box<dyn std::
                     environment: "test".into(),
                     environment_id: EnvironmentId::from_u128(1),
                     host: HostId::try_from("test".to_owned()).expect("valid host id"),
+                    harnesses: Vec::new(),
+                    bots: Vec::new(),
                 })
                 .expect("encode hello"),
             )),
