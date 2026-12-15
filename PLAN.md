@@ -211,7 +211,7 @@ Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`
 | Wave | State | Scope |
 |---|---|---|
 | **W0 · Reset spec** | ✅ | Rewrite `AGENTS.md` + `PLAN.md`; clean abandoned W2 branches |
-| **W1 · Protocol, RPC & crate consolidation** | ◐ | Consolidate 13 → 10 crates; ~25 JSON RPCs + 6 events; `[u32 len][json]`; keep `tailnet.rs`, delete `mux.rs`/`postcard`; park `viz-tui` & `viz-desktop` as minimal compiling stubs; update `arch.rs` |
+| **W1 · Protocol, RPC & crate consolidation** | ✅ | Consolidate 13 → 10 crates; JSON RPCs + 6 events over `LengthDelimitedCodec`; keep `tailnet.rs`, delete `mux.rs`/`postcard`; slim `viz-git`/`viz-config`. Downstream crates (`viz-acp`, `viz-server`, `viz-client`, `viz-tui`, `viz-desktop`, `viz`) intentionally left broken until their wave rewrites them |
 | **W2 · Fresh `viz-acp`, slim `viz-git`, fresh `viz-server`** | — | Direct `HarnessEvent` ACP; strip bot/watch bloat from `viz-git`; 7-table SQLite + ~4.5k-LOC `viz-server` (threads, streaming, subagents, ~500-LOC bots/Discord/timers); focused E2E suite |
 | **W3 · Thin `viz-client`, CLI & fullscreen Vim `viz-tui`** | — | Direct `WorkspaceClient` + `drafts.json` + `@`/`/` + themes; slim `viz` CLI; guarded alternate-screen Vim `viz-tui` |
 | **W4 · Direct Rune `viz-desktop` + `nix build`** | — | Clean 3-pane Rune + `rune-kit-core` desktop, headless light/dark snapshots, `app-audit`, full `just verify` + `just build` |
