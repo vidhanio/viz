@@ -1,18 +1,18 @@
 //! Pure folding of committed server entries, live ACP turn deltas, anchored
 //! pagination splices, and lazily hydrated entries into [`Transcript`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use viz_protocol::{
     Body, Compaction, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, Plan, PlanContent,
-    Prompt, RunEnd, Segment, SessionMessageRecord, StopReason, TaskOutcome, ThreadId, ToolCall,
-    TranscriptEntry,
+    Prompt, RunEnd, Segment, SessionMessageRecord, StopReason, TaskOutcome, TextKind, ThreadId,
+    ToolCall, TranscriptEntry,
 };
 
 use super::{
-    CompactionRow, EntryProvenance, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow,
-    RunSummaryRow, SessionMessageRow, TaskResultRow, TimelineItem, ToolBadge, ToolRow, Transcript,
-    User, tool::project_tool,
+    CompactionRow, EntryProvenance, LeadingPrefix, LiveEntryMeta, LiveToolOverlay, MediaRow,
+    PlanRow, RunSummaryRow, SessionMessageRow, TaskResultRow, TextSegment, TimelineItem, ToolBadge,
+    ToolProgress, ToolRow, Transcript, User, tool::project_tool,
 };
 use crate::present;
 
@@ -24,8 +24,8 @@ impl Transcript {
     }
 
     /// Monotonic revision of the committed item at `index`, bumped on creation
-    /// and every in-place mutation (coalesced segment, `ToolUpdate`, `Plan` or
-    /// `Compaction` revision, hydration, or abandonment).
+    /// and every in-place mutation (coalesced segment, prose or tool revision,
+    /// `Plan`/`Compaction` revision, hydration, or abandonment).
     #[must_use]
     pub fn item_rev(&self, index: usize) -> u64 {
         self.item_revs.get(index).copied().unwrap_or(0)
@@ -186,16 +186,25 @@ impl Transcript {
         let Some(turn) = delta.turn.filter(|turn| {
             !self.ended_run && self.acp_turn.as_ref().is_none_or(|active| active == turn)
         }) else {
-            if !self.acp_partial.is_empty() || self.live_turn.is_some() {
+            let overlays_changed = self.clear_live_tool_overlays();
+            let tail_changed = !self.acp_partial.is_empty() || self.live_turn.is_some();
+            if tail_changed {
                 self.acp_partial.clear();
                 self.live_meta.clear();
                 self.live_turn = None;
+            }
+            if overlays_changed {
+                self.bump_committed_full_rev();
+            }
+            if tail_changed || overlays_changed {
                 self.bump_live_rev();
             }
             return;
         };
 
+        let mut mutated = false;
         if self.live_turn.as_deref() != Some(turn.as_str()) {
+            mutated |= self.clear_live_tool_overlays();
             self.acp_partial.clear();
             self.live_meta.clear();
             self.live_turn = Some(turn.clone());
@@ -203,6 +212,7 @@ impl Transcript {
 
         if !delta.remove.is_empty() {
             let removing: HashSet<&str> = delta.remove.iter().map(String::as_str).collect();
+            mutated |= self.clear_removed_live_tools(&removing);
             self.retain_live(|meta, _| !removing.contains(meta.wire_key.as_str()));
         }
 
@@ -222,40 +232,52 @@ impl Transcript {
         }
 
         for entry in &delta.upsert {
-            self.upsert_live_entry(&turn, entry);
+            mutated |= self.upsert_live_entry(&turn, entry);
         }
 
         self.sort_live_entries();
         self.refresh_leading_live_text_prefix();
+        if mutated {
+            self.bump_committed_full_rev();
+        }
         self.bump_live_rev();
     }
 
     /// Replaces the live uncommitted ACP tail from a full [`LiveTurn`]
     /// snapshot (used on initial watch snapshot and scene fixtures).
     pub fn sync_acp(&mut self, live: Option<&LiveTurn>) {
+        let mut mutated = self.clear_live_tool_overlays();
         self.acp_partial.clear();
         self.live_meta.clear();
         let Some(live) = live.filter(|live| {
             !self.ended_run && self.acp_turn.as_ref().is_none_or(|turn| turn == &live.turn)
         }) else {
             self.live_turn = None;
+            if mutated {
+                self.bump_committed_full_rev();
+            }
             self.bump_live_rev();
             return;
         };
         self.live_turn = Some(live.turn.clone());
         for entry in &live.entries {
-            self.upsert_live_entry(&live.turn, entry);
+            mutated |= self.upsert_live_entry(&live.turn, entry);
         }
         self.sort_live_entries();
         self.refresh_leading_live_text_prefix();
+        if mutated {
+            self.bump_committed_full_rev();
+        }
         self.bump_live_rev();
     }
 
     /// Prunes live entries that were superseded by newly committed entries in
-    /// [`Self::items`] and updates any merged committed-text prefix.
-    fn reconcile_live_after_commit(&mut self) {
+    /// [`Self::items`], merging live terminal progress into open committed
+    /// tools, and updates any merged committed-text prefix. Returns whether a
+    /// committed tool changed.
+    fn reconcile_live_after_commit(&mut self) -> bool {
         if self.acp_partial.is_empty() {
-            return;
+            return false;
         }
         if self.ended_run
             || self
@@ -264,14 +286,28 @@ impl Transcript {
                 .zip(self.live_turn.as_ref())
                 .is_some_and(|(active, live)| active != live)
         {
+            let mutated = self.clear_live_tool_overlays();
             self.acp_partial.clear();
             self.live_meta.clear();
             self.live_turn = None;
             self.bump_live_rev();
-            return;
+            return mutated;
         }
+        let live_tools = self.prune_superseded_live();
+        self.refresh_leading_live_text_prefix();
+        let mut mutated = false;
+        for (wire_key, record) in live_tools {
+            mutated |= self.update_live_tool(&wire_key, &record);
+        }
+        mutated
+    }
+
+    /// Drops live entries whose committed rows are loaded, collecting any
+    /// committed tool snapshots whose terminal progress must be merged.
+    fn prune_superseded_live(&mut self) -> Vec<(String, ToolCall)> {
         let committed_text = self.acp_text_index;
         let committed_tools = &self.committed_turn_tools;
+        let mut live_tools = Vec::new();
         let mut keep = 0usize;
         for i in 0..self.acp_partial.len() {
             let remove = match &self.acp_partial[i] {
@@ -279,7 +315,14 @@ impl Transcript {
                     .is_some_and(|committed| {
                         text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= committed)
                     }),
-                TimelineItem::Tool(tool) => committed_tools.contains(&tool.record.id),
+                TimelineItem::Tool(tool) => {
+                    if committed_tools.contains_key(&tool.record.id) {
+                        live_tools.push((self.live_meta[i].wire_key.clone(), tool.record.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                }
                 TimelineItem::SessionMessage(message) => {
                     self.items[self.acp_start..].iter().any(|item| {
                         matches!(
@@ -311,7 +354,148 @@ impl Transcript {
             self.live_meta.truncate(keep);
             self.bump_live_rev();
         }
-        self.refresh_leading_live_text_prefix();
+        live_tools
+    }
+
+    /// Layers live terminal progress over an open committed tool and updates
+    /// its row for display without losing the committed snapshot underneath.
+    fn update_live_tool(&mut self, wire_key: &str, record: &ToolCall) -> bool {
+        let Some(&entry_id) = self.committed_turn_tools.get(&record.id) else {
+            return false;
+        };
+        let Some(&index) = self.entry_indices.get(&entry_id) else {
+            return false;
+        };
+        let Some(TimelineItem::Tool(tool)) = self.items.get(index) else {
+            return false;
+        };
+        if !matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
+            return false;
+        }
+        let base = self.live_tool_overlays.get(&entry_id).map_or_else(
+            || ToolProgress::of(&tool.record),
+            |overlay| overlay.base.clone(),
+        );
+        let current = ToolProgress::of(&tool.record);
+        let live = ToolProgress::of(record);
+        let displayed = base.merged_with(&live);
+        if displayed == current && !self.live_tool_overlays.contains_key(&entry_id) {
+            return false;
+        }
+        let overlay = self
+            .live_tool_overlays
+            .entry(entry_id)
+            .or_insert_with(|| LiveToolOverlay {
+                wire_key: wire_key.to_owned(),
+                base: base.clone(),
+                live: live.clone(),
+            });
+        wire_key.clone_into(&mut overlay.wire_key);
+        overlay.live = live;
+        if displayed == current {
+            return false;
+        }
+        self.write_tool_progress(index, &displayed)
+    }
+
+    /// Writes a tool row's terminal-output projection, reporting a mutation.
+    fn write_tool_progress(&mut self, index: usize, progress: &ToolProgress) -> bool {
+        {
+            let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index) else {
+                return false;
+            };
+            if ToolProgress::of(&tool.record) == *progress {
+                return false;
+            }
+            progress.apply_to(&mut tool.record);
+            let was_abandoned = tool.status == ToolBadge::Abandoned;
+            let provenance = tool.provenance;
+            let key = tool.key.clone();
+            let mut updated = project_tool(None, &tool.record, provenance);
+            updated.key = key;
+            if was_abandoned && matches!(updated.status, ToolBadge::Pending | ToolBadge::Running) {
+                updated.status = ToolBadge::Abandoned;
+            }
+            **tool = updated;
+        }
+        self.touch_item(index);
+        true
+    }
+
+    /// Drops one live overlay and restores its committed tool terminals.
+    fn restore_live_tool_overlay(&mut self, entry_id: EntryId) -> bool {
+        let Some(overlay) = self.live_tool_overlays.remove(&entry_id) else {
+            return false;
+        };
+        let Some(&index) = self.entry_indices.get(&entry_id) else {
+            return false;
+        };
+        self.write_tool_progress(index, &overlay.base)
+    }
+
+    /// Drops every live tool overlay, restoring committed tool terminals.
+    fn clear_live_tool_overlays(&mut self) -> bool {
+        let ids: Vec<EntryId> = self.live_tool_overlays.keys().copied().collect();
+        let mut mutated = false;
+        for id in ids {
+            mutated |= self.restore_live_tool_overlay(id);
+        }
+        mutated
+    }
+
+    /// Drops overlays whose live wire keys left the live turn.
+    fn clear_removed_live_tools(&mut self, removing: &HashSet<&str>) -> bool {
+        let ids: Vec<EntryId> = self
+            .live_tool_overlays
+            .iter()
+            .filter(|(_, overlay)| removing.contains(overlay.wire_key.as_str()))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut mutated = false;
+        for id in ids {
+            mutated |= self.restore_live_tool_overlay(id);
+        }
+        mutated
+    }
+
+    /// Updates a saved committed base after a committed tool update or
+    /// hydration, then re-applies its live terminal overlay if still open.
+    fn sync_tool_overlay_after_commit(&mut self, entry_id: EntryId, index: usize) -> bool {
+        let Some(overlay) = self.live_tool_overlays.get(&entry_id) else {
+            return false;
+        };
+        let Some(TimelineItem::Tool(tool)) = self.items.get(index) else {
+            return false;
+        };
+        if !matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
+            self.live_tool_overlays.remove(&entry_id);
+            return false;
+        }
+        let live = overlay.live.clone();
+        let base = ToolProgress::of(&tool.record);
+        let displayed = base.merged_with(&live);
+        let current = ToolProgress::of(&tool.record);
+        if let Some(overlay) = self.live_tool_overlays.get_mut(&entry_id) {
+            overlay.base = base;
+        }
+        if displayed == current {
+            return false;
+        }
+        self.write_tool_progress(index, &displayed)
+    }
+
+    /// Re-applies saved overlays after a refold kept the same entry ids.
+    fn reapply_live_tool_overlays(&mut self) -> bool {
+        let ids: Vec<EntryId> = self.live_tool_overlays.keys().copied().collect();
+        let mut mutated = false;
+        for id in ids {
+            if let Some(&index) = self.entry_indices.get(&id) {
+                mutated |= self.sync_tool_overlay_after_commit(id, index);
+            } else {
+                self.live_tool_overlays.remove(&id);
+            }
+        }
+        mutated
     }
 
     /// Enforces the invariant that only `acp_partial[0]` may carry a merged
@@ -332,9 +516,9 @@ impl Transcript {
         else {
             return;
         };
-        let (thinking, live_message) = match first_item {
-            TimelineItem::Text { message, .. } => (false, message.as_str()),
-            TimelineItem::Thinking { message, .. } => (true, message.as_str()),
+        let (kind, live_message) = match first_item {
+            TimelineItem::Text { message, .. } => (TextKind::Text, message.as_str()),
+            TimelineItem::Thinking { message, .. } => (TextKind::Thought, message.as_str()),
             TimelineItem::User(_)
             | TimelineItem::Tool(_)
             | TimelineItem::Plan(_)
@@ -348,7 +532,7 @@ impl Transcript {
             | TimelineItem::TurnEnd(_) => return,
         };
         let Some(committed) =
-            preceding_committed_text(&self.items, self.acp_start, thinking, live_message)
+            preceding_committed_text(&self.items, self.acp_start, kind, live_message)
         else {
             strip_committed_prefix(first_item, first_meta);
             return;
@@ -387,7 +571,7 @@ impl Transcript {
         &mut self,
         entry: &TranscriptEntry,
         segment: &Segment,
-        thinking: bool,
+        kind: TextKind,
         existing_idx: Option<usize>,
     ) {
         if self
@@ -408,19 +592,19 @@ impl Transcript {
                 &entry.key,
                 segment,
                 prefix_len,
-                thinking,
+                kind,
             ) {
                 return;
             }
             self.acp_partial[idx] =
-                TimelineItem::from_segment(entry.key.clone(), segment.clone(), thinking);
+                TimelineItem::from_segment(entry.key.clone(), segment.clone(), kind);
             self.live_meta[idx].committed_prefix_len = 0;
             return;
         }
         self.acp_partial.push(TimelineItem::from_segment(
             entry.key.clone(),
             segment.clone(),
-            thinking,
+            kind,
         ));
         self.live_meta.push(LiveEntryMeta {
             wire_key: entry.key.clone(),
@@ -429,23 +613,26 @@ impl Transcript {
         });
     }
 
-    fn upsert_live_entry(&mut self, turn: &str, entry: &TranscriptEntry) {
+    fn upsert_live_entry(&mut self, turn: &str, entry: &TranscriptEntry) -> bool {
         let existing_idx = self
             .live_meta
             .iter()
             .position(|meta| meta.wire_key == entry.key);
         match &entry.body {
-            Body::Text(segment) | Body::Thought(segment) => {
-                let thinking = matches!(&entry.body, Body::Thought(_));
-                self.upsert_live_text(entry, segment, thinking, existing_idx);
+            Body::Text(segment) => {
+                self.upsert_live_text(entry, segment, TextKind::Text, existing_idx);
+            }
+            Body::Thought(segment) => {
+                self.upsert_live_text(entry, segment, TextKind::Thought, existing_idx);
             }
             Body::Tool(record) => {
-                if self.committed_turn_tools.contains(&record.id) {
+                if self.committed_turn_tools.contains_key(&record.id) {
+                    let mutated = self.update_live_tool(&entry.key, record);
                     if let Some(idx) = existing_idx {
                         self.acp_partial.remove(idx);
                         self.live_meta.remove(idx);
                     }
-                    return;
+                    return mutated;
                 }
                 let parsed = TimelineItem::Tool(Box::new(project_tool(
                     Some(turn),
@@ -485,6 +672,7 @@ impl Transcript {
                 self.upsert_live_session_message(existing_idx, entry, message);
             }
         }
+        false
     }
 
     fn upsert_live_session_message(
@@ -638,7 +826,7 @@ impl Transcript {
             if !self.seen_entries.insert(entry.id) {
                 continue;
             }
-            self.last_entry = Some(self.last_entry.map_or(entry.id, |last| last.max(entry.id)));
+            self.last_seq = Some(self.last_seq.map_or(entry.seq, |last| last.max(entry.seq)));
             appended = true;
             mutated_existing |= self.fold_entry(entry);
             if !entry.reactions.is_empty() {
@@ -646,7 +834,7 @@ impl Transcript {
             }
         }
         if appended {
-            self.reconcile_live_after_commit();
+            mutated_existing |= self.reconcile_live_after_commit();
             if mutated_existing {
                 self.bump_committed_full_rev();
             } else {
@@ -659,47 +847,87 @@ impl Transcript {
     ///
     /// Returns `None` when the entry still has to be folded normally, and
     /// `Some(mutated)` when it was consumed here, where `mutated` reports an
-    /// in-place tool or reaction update.
+    /// in-place prose, tool, compaction, or reaction update.
     fn apply_revision_change(&mut self, entry: &Entry) -> Option<bool> {
         if entry.rev == 0 {
             return None;
         }
-        if self.has_entry(entry.id) {
-            let revision = self.revisions.entry(entry.id).or_default();
-            if *revision >= entry.rev {
+        if !self.has_entry(entry.id) {
+            if self.last_seq.is_some_and(|last| entry.seq < last) {
+                let staged = self
+                    .older_upserts
+                    .entry(entry.id)
+                    .or_insert_with(|| entry.clone());
+                if staged.rev < entry.rev {
+                    *staged = entry.clone();
+                }
                 return Some(false);
             }
-            *revision = entry.rev;
-            let raw = self.leading_raw.iter_mut().find(|raw| raw.id == entry.id);
-            if let EntryData::Transcript(TranscriptEntry {
-                body: Body::Tool(record),
+            self.revisions.insert(entry.id, entry.rev);
+            return None;
+        }
+        let revision = self.revisions.entry(entry.id).or_default();
+        if *revision >= entry.rev {
+            return Some(false);
+        }
+        *revision = entry.rev;
+        self.update_leading_raw(entry);
+        self.update_revised_item(entry);
+        self.update_reactions(entry);
+        Some(true)
+    }
+
+    fn update_leading_raw(&mut self, entry: &Entry) {
+        let Some(raw) = self.leading_raw.iter_mut().find(|raw| raw.id == entry.id) else {
+            return;
+        };
+        match &entry.data {
+            EntryData::Transcript(TranscriptEntry {
+                body: Body::Tool(_) | Body::Text(_) | Body::Thought(_) | Body::Compaction(_),
                 ..
-            }) = &entry.data
-            {
-                if let Some(raw) = raw {
-                    raw.clone_from(entry);
-                }
-                self.update_tool(entry.id, entry.id, record, entry.full);
-            } else if let Some(raw) = raw {
+            }) => raw.clone_from(entry),
+            EntryData::Transcript(_)
+            | EntryData::Prompt { .. }
+            | EntryData::Run(_)
+            | EntryData::Continued
+            | EntryData::Resumed
+            | EntryData::TaskResult { .. }
+            | EntryData::Reply { .. } => {
                 // Preserve hydrated content across a reaction-only revision.
                 raw.rev = entry.rev;
                 raw.reactions.clone_from(&entry.reactions);
             }
-            self.update_reactions(entry);
-            return Some(true);
         }
-        if self.last_entry.is_some_and(|last| entry.id < last) {
-            let staged = self
-                .older_upserts
-                .entry(entry.id)
-                .or_insert_with(|| entry.clone());
-            if staged.rev < entry.rev {
-                *staged = entry.clone();
-            }
-            return Some(false);
+    }
+
+    fn update_revised_item(&mut self, entry: &Entry) {
+        match &entry.data {
+            EntryData::Transcript(TranscriptEntry {
+                body: Body::Tool(record),
+                ..
+            }) => self.update_tool(entry.id, record, entry.full),
+            EntryData::Transcript(TranscriptEntry {
+                key,
+                body: Body::Text(segment),
+                ..
+            }) => self.update_text(entry.id, key, segment, TextKind::Text),
+            EntryData::Transcript(TranscriptEntry {
+                key,
+                body: Body::Thought(segment),
+                ..
+            }) => self.update_text(entry.id, key, segment, TextKind::Thought),
+            EntryData::Transcript(TranscriptEntry {
+                body: Body::Compaction(compaction),
+                ..
+            }) => self.update_compaction(entry.id, entry.full, compaction),
+            EntryData::Transcript(_)
+            | EntryData::Prompt { .. }
+            | EntryData::Run(_)
+            | EntryData::Continued
+            | EntryData::Resumed
+            | EntryData::TaskResult { .. }
+            | EntryData::Reply { .. } => {}
         }
-        self.revisions.insert(entry.id, entry.rev);
-        None
     }
 
     /// Applies revisions to an independently paged window. Entries beyond the
@@ -726,31 +954,26 @@ impl Transcript {
     ///
     /// When the existing window began mid-turn (only possible if a single turn
     /// exceeded page budget), only that leading incomplete turn's raw entries
-    /// are re-folded together with `page`.
-    ///
-    /// `ToolUpdate`s this window holds for tools on the new page are replayed
-    /// onto them. When `page` ends inside a run that this window does not
-    /// continue (this window starts on a turn boundary), that run never
-    /// recorded its end, so its pending and running tools settle as
-    /// abandoned instead of spinning forever above the newer turns.
+    /// are re-folded together with `page`. When `page` ends inside a run that
+    /// this window does not continue (this window starts on a turn boundary),
+    /// that run never recorded its end, so its pending and running tools
+    /// settle as abandoned instead of spinning forever above the newer turns.
     pub fn prepend(&mut self, page: &EntryPage) {
         self.before = page.before;
         if page.entries.is_empty() {
             self.bump_committed_full_rev();
             return;
         }
-        let newer_orphans = std::mem::take(&mut self.orphan_updates);
         let resolved = self.resolve_page(page);
         let prefix = self.build_prepend_prefix(resolved.as_ref().unwrap_or(page));
 
         if self.items.is_empty() {
-            self.replace_with_prefix(prefix, newer_orphans);
+            self.replace_with_prefix(prefix);
             return;
         }
         let prefix_run = (prefix.acp_turn.is_some() && !prefix.ended_run)
             .then(|| prefix.run_start.min(prefix.acp_start));
         let shift = self.merge_prefix(prefix);
-        self.adopt_orphans(newer_orphans);
         if let Some(run_start) = prefix_run {
             self.abandon_prefix_run(run_start, shift);
         }
@@ -774,22 +997,23 @@ impl Transcript {
     }
 
     /// Installs an older prefix when no committed items were loaded yet.
-    fn replace_with_prefix(
-        &mut self,
-        mut prefix: Self,
-        newer_orphans: HashMap<EntryId, OrphanUpdate>,
-    ) {
+    fn replace_with_prefix(&mut self, mut prefix: Self) {
         prefix.acp_partial = std::mem::take(&mut self.acp_partial);
         prefix.live_meta = std::mem::take(&mut self.live_meta);
         prefix.live_turn = self.live_turn.take();
+        prefix.live_tool_overlays = std::mem::take(&mut self.live_tool_overlays);
+        prefix.reapply_live_tool_overlays();
         prefix.committed_full_rev = self.committed_full_rev;
         prefix.committed_append_rev = self.committed_append_rev;
         prefix.live_rev = self.live_rev;
         prefix.reconcile_live_after_commit();
         prefix.bump_committed_full_rev();
         prefix.older_upserts = std::mem::take(&mut self.older_upserts);
+        prefix.last_seq = match (prefix.last_seq, self.last_seq) {
+            (Some(current), Some(older)) => Some(current.max(older)),
+            (current, older) => current.or(older),
+        };
         *self = prefix;
-        self.adopt_orphans(newer_orphans);
     }
 
     /// Merges an older prefix in front of the loaded items and shifts every
@@ -807,7 +1031,12 @@ impl Transcript {
         }
         self.seen_entries.extend(prefix.seen_entries);
         self.revisions.extend(prefix.revisions);
+        self.last_seq = match (self.last_seq, prefix.last_seq) {
+            (Some(current), Some(older)) => Some(current.max(older)),
+            (current, older) => current.or(older),
+        };
         self.entry_indices.extend(prefix.entry_indices);
+        self.text_segments.extend(prefix.text_segments);
         self.message_rows.extend(prefix.message_rows);
         self.reactions.extend(prefix.reactions);
         self.leading_raw = prefix.leading_raw;
@@ -826,8 +1055,6 @@ impl Transcript {
         let mut combined_revs = prefix.item_revs;
         combined_revs.append(&mut self.item_revs);
         self.item_revs = combined_revs;
-
-        self.orphan_updates = prefix.orphan_updates;
         shift
     }
 
@@ -857,6 +1084,7 @@ impl Transcript {
         let removed_items = self.leading_item_count.min(self.items.len());
         for item in self.items.drain(..removed_items) {
             self.reactions.remove(item.key());
+            self.text_segments.remove(item.key());
         }
         self.item_revs.drain(..removed_items);
         self.run_start = self.run_start.saturating_sub(removed_items);
@@ -907,18 +1135,6 @@ impl Transcript {
         transcript
     }
 
-    /// Applies `newer` orphaned `ToolUpdate`s whose targets are now loaded
-    /// and keeps the rest, letting `newer` win over older orphans.
-    fn adopt_orphans(&mut self, newer: HashMap<EntryId, OrphanUpdate>) {
-        for (target, (payload, record, full)) in newer {
-            if self.entry_indices.contains_key(&target) {
-                self.update_tool(target, payload, &record, full);
-            } else {
-                self.orphan_updates.insert(target, (payload, record, full));
-            }
-        }
-    }
-
     /// Applies hydration only while the projected row matches the downloaded
     /// revision.
     pub fn apply_hydration(&mut self, id: EntryId, rev: u64, data: EntryData) -> bool {
@@ -930,8 +1146,8 @@ impl Transcript {
     ///
     /// Only an item that still names `id` as its partial entry is replaced.
     /// [`Self::entry_indices`] maps every entry merged into an item (each
-    /// plan revision, each `ToolUpdate`), so a slow reply for a superseded
-    /// revision cannot overwrite the newer state with an older payload.
+    /// plan revision), so a slow reply for a superseded revision cannot
+    /// overwrite the newer state with an older payload.
     /// Returns `true` when an item was updated.
     pub fn apply_loaded_entry(&mut self, id: EntryId, data: EntryData) -> bool {
         if let Some(raw) = self.leading_raw.iter_mut().find(|raw| raw.id == id) {
@@ -941,26 +1157,31 @@ impl Transcript {
         let Some(&index) = self.entry_indices.get(&id) else {
             return false;
         };
-        let Some(item) = self
-            .items
-            .get_mut(index)
-            .filter(|item| item.partial_entry().is_some_and(|(entry, _)| entry == id))
-        else {
-            return false;
+        let changed = {
+            let Some(item) = self
+                .items
+                .get_mut(index)
+                .filter(|item| item.partial_entry().is_some_and(|(entry, _)| entry == id))
+            else {
+                return false;
+            };
+            hydrate_item(item, id, data)
         };
-        let changed = hydrate_item(item, id, data);
         if changed {
             self.touch_item(index);
+        }
+        let refreshed = self.sync_tool_overlay_after_commit(id, index);
+        if changed || refreshed {
             self.bump_committed_full_rev();
         }
-        changed
+        changed || refreshed
     }
 
     /// Folds one committed entry into [`Self::items`], returning `true` if an
-    /// earlier committed item was mutated in place (`ToolUpdate`,
-    /// plan/compaction merge) rather than purely appended.
+    /// earlier committed item was mutated in place (plan/compaction merge)
+    /// rather than purely appended.
     fn fold_entry(&mut self, entry: &Entry) -> bool {
-        let is_turn_start = viz_protocol::starts_turn(&entry.data);
+        let is_turn_start = entry.data.starts_turn();
         let record_leading = self.record_leading(entry, is_turn_start);
 
         let Entry { id, full, data, .. } = entry;
@@ -981,15 +1202,8 @@ impl Transcript {
                 self.fold_task_result(entry, *thread, text, outcome.clone());
                 false
             }
-            EntryData::ToolUpdate { entry, record } => {
-                self.update_tool(*entry, *id, record, *full);
-                true
-            }
             EntryData::Transcript(entry) => self.transcript_entry(*id, *full, entry),
-            EntryData::Run(end) => {
-                self.finish_run(*id, end);
-                false
-            }
+            EntryData::Run(end) => self.finish_run(*id, end),
             EntryData::Reply { quote, text, .. } => {
                 self.fold_reply(*id, quote, text);
                 false
@@ -1087,12 +1301,18 @@ impl Transcript {
         entry: &TranscriptEntry,
     ) -> bool {
         match &entry.body {
-            Body::Text(segment) | Body::Thought(segment) => {
-                self.commit_text(&entry.key, segment, matches!(entry.body, Body::Thought(_)));
-                if let Some(item) = self.items.last() {
-                    self.entry_indices.insert(id, self.items.len() - 1);
-                    self.message_rows.insert(id, item.key().to_owned());
-                }
+            Body::Text(segment) => {
+                let index = self.commit_text(id, &entry.key, segment, TextKind::Text);
+                let key = self.items[index].key().to_owned();
+                self.entry_indices.insert(id, index);
+                self.message_rows.insert(id, key);
+                false
+            }
+            Body::Thought(segment) => {
+                let index = self.commit_text(id, &entry.key, segment, TextKind::Thought);
+                let key = self.items[index].key().to_owned();
+                self.entry_indices.insert(id, index);
+                self.message_rows.insert(id, key);
                 false
             }
             Body::Tool(record) => {
@@ -1119,7 +1339,7 @@ impl Transcript {
             record,
             EntryProvenance::stored(id, full),
         );
-        self.committed_turn_tools.insert(record.id.clone());
+        self.committed_turn_tools.insert(record.id.clone(), id);
         self.message_rows.insert(id, tool.key.clone());
         let index = self.push_item(TimelineItem::Tool(Box::new(tool)));
         self.entry_indices.insert(id, index);
@@ -1222,14 +1442,12 @@ impl Transcript {
         ) {
             let index = self.acp_start + offset;
             if let TimelineItem::Compaction(existing) = &mut self.items[index] {
-                existing.provenance = projected.provenance;
-                existing.data.status = projected.data.status;
-                existing.data.summary = projected.data.summary;
-                existing.data.error = projected.data.error;
-                existing.data.tokens_before =
-                    projected.data.tokens_before.or(existing.tokens_before);
-                existing.data.tokens_after = projected.data.tokens_after.or(existing.tokens_after);
-                existing.data.ended_at = projected.data.ended_at;
+                let key = existing.key.clone();
+                existing.absorb_compaction(CompactionRow::from_wire(
+                    key,
+                    projected.provenance,
+                    compaction,
+                ));
                 self.message_rows.insert(id, existing.key.clone());
                 self.entry_indices.insert(id, index);
                 self.touch_item(index);
@@ -1242,6 +1460,22 @@ impl Transcript {
             self.entry_indices.insert(id, index);
             false
         }
+    }
+
+    fn update_compaction(&mut self, id: EntryId, full: Option<u64>, compaction: &Compaction) {
+        let Some(&index) = self.entry_indices.get(&id) else {
+            return;
+        };
+        let Some(TimelineItem::Compaction(existing)) = self.items.get_mut(index) else {
+            return;
+        };
+        let key = existing.key.clone();
+        existing.absorb_compaction(CompactionRow::from_wire(
+            key,
+            EntryProvenance::stored(id, full),
+            compaction,
+        ));
+        self.touch_item(index);
     }
 
     fn fold_committed_session_message(
@@ -1284,7 +1518,8 @@ impl Transcript {
         }
     }
 
-    fn finish_run(&mut self, id: EntryId, end: &RunEnd) {
+    fn finish_run(&mut self, id: EntryId, end: &RunEnd) -> bool {
+        let mut mutated = self.clear_live_tool_overlays();
         let RunAggregate {
             prose_parts,
             last_prose,
@@ -1292,6 +1527,9 @@ impl Transcript {
             ended_at,
             abandoned,
         } = self.aggregate_run();
+        if !abandoned.is_empty() {
+            mutated = true;
+        }
         for idx in abandoned {
             self.touch_item(idx);
         }
@@ -1319,6 +1557,7 @@ impl Transcript {
                 ended_at,
             }));
         }
+        mutated
     }
 
     /// Settles abandoned tools and gathers prose and timestamps for the run's
@@ -1412,20 +1651,12 @@ impl Transcript {
         });
     }
 
-    fn update_tool(
-        &mut self,
-        target: EntryId,
-        payload_id: EntryId,
-        record: &ToolCall,
-        full: Option<u64>,
-    ) {
-        let Some(&index) = self.entry_indices.get(&target) else {
-            self.orphan_updates
-                .insert(target, (payload_id, record.clone(), full));
+    fn update_tool(&mut self, id: EntryId, record: &ToolCall, full: Option<u64>) {
+        let Some(&index) = self.entry_indices.get(&id) else {
             return;
         };
         if let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index) {
-            let mut updated = project_tool(None, record, EntryProvenance::stored(payload_id, full));
+            let mut updated = project_tool(None, record, EntryProvenance::stored(id, full));
             if tool.status == ToolBadge::Abandoned
                 && matches!(updated.status, ToolBadge::Pending | ToolBadge::Running)
             {
@@ -1433,12 +1664,74 @@ impl Transcript {
             }
             updated.key.clone_from(&tool.key);
             **tool = updated;
-            self.entry_indices.insert(payload_id, index);
-            self.touch_item(index);
         }
+        self.sync_tool_overlay_after_commit(id, index);
+        self.touch_item(index);
+    }
+
+    fn update_text(&mut self, id: EntryId, key: &str, segment: &Segment, kind: TextKind) {
+        let Some(&index) = self.entry_indices.get(&id) else {
+            return;
+        };
+        let Some(item_key) = self.items.get(index).map(|item| item.key().to_owned()) else {
+            return;
+        };
+        let (first, single, range) = {
+            let Some(segments) = self.text_segments.get_mut(&item_key) else {
+                return;
+            };
+            let Some(position) = segments.iter().position(|part| part.entry == id) else {
+                return;
+            };
+            let range = segments[position].range.clone();
+            let old_len = range.end - range.start;
+            let new_len = segment.text.len();
+            segments[position].range = range.start..range.start + new_len;
+            if new_len >= old_len {
+                let delta = new_len - old_len;
+                for part in &mut segments[position + 1..] {
+                    part.range.start += delta;
+                    part.range.end += delta;
+                }
+            } else {
+                let delta = old_len - new_len;
+                for part in &mut segments[position + 1..] {
+                    part.range.start -= delta;
+                    part.range.end -= delta;
+                }
+            }
+            (position == 0, segments.len() == 1, range)
+        };
+        let Some(parts) = self
+            .items
+            .get_mut(index)
+            .and_then(|item| item.text_parts_mut(kind))
+        else {
+            return;
+        };
+        parts.text.replace_range(range, &segment.text);
+        if first {
+            key.clone_into(parts.key);
+            if !segment.message.is_empty() {
+                segment.message.clone_into(parts.message);
+            }
+            *parts.started_at = segment.started_at;
+            if single {
+                *parts.ended_at = segment.ended_at;
+            } else {
+                *parts.ended_at = max_opt(*parts.ended_at, segment.ended_at);
+            }
+        } else {
+            if parts.message.is_empty() && !segment.message.is_empty() {
+                segment.message.clone_into(parts.message);
+            }
+            *parts.ended_at = max_opt(*parts.ended_at, segment.ended_at);
+        }
+        self.touch_item(index);
     }
 
     fn start(&mut self, id: EntryId, steered: bool) {
+        self.clear_live_tool_overlays();
         self.acp_turn = Some(id.to_string());
         if !steered || self.ended_run {
             self.run_start = self.items.len();
@@ -1450,51 +1743,81 @@ impl Transcript {
         self.plan = None;
     }
 
-    fn commit_text(&mut self, key: &str, segment: &Segment, thinking: bool) {
+    fn commit_text(&mut self, id: EntryId, key: &str, segment: &Segment, kind: TextKind) -> usize {
         self.acp_text_index = text_index(key);
         if self.items.len() > self.acp_start {
             let last_idx = self.items.len() - 1;
-            let merged = match (thinking, self.items.get_mut(last_idx)) {
-                (
-                    true,
-                    Some(TimelineItem::Thinking {
-                        message: prev_msg,
-                        text: prev,
-                        started_at: ps,
-                        ended_at: pe,
-                        ..
-                    }),
-                )
-                | (
-                    false,
-                    Some(TimelineItem::Text {
-                        message: prev_msg,
-                        text: prev,
-                        started_at: ps,
-                        ended_at: pe,
-                        ..
-                    }),
-                ) if same_message(prev_msg, &segment.message) => {
-                    if prev_msg.is_empty() && !segment.message.is_empty() {
-                        prev_msg.clone_from(&segment.message);
+            let item_key = self.items[last_idx].key().to_owned();
+            let start = self.items[last_idx]
+                .text_parts_mut(kind)
+                .filter(|parts| same_message(parts.message, &segment.message))
+                .map(|parts| {
+                    if parts.message.is_empty() && !segment.message.is_empty() {
+                        parts.message.clone_from(&segment.message);
                     }
-                    prev.push_str(&segment.text);
-                    *ps = min_opt(*ps, segment.started_at);
-                    *pe = max_opt(*pe, segment.ended_at);
-                    true
-                }
-                _ => false,
-            };
-            if merged {
+                    let start = parts.text.len();
+                    parts.text.push_str(&segment.text);
+                    *parts.started_at = min_opt(*parts.started_at, segment.started_at);
+                    *parts.ended_at = max_opt(*parts.ended_at, segment.ended_at);
+                    start
+                });
+            if let Some(start) = start {
+                self.text_segments
+                    .entry(item_key)
+                    .or_default()
+                    .push(TextSegment {
+                        entry: id,
+                        range: start..start + segment.text.len(),
+                    });
                 self.touch_item(last_idx);
-                return;
+                return last_idx;
             }
         }
-        self.push_item(TimelineItem::from_segment(
+        let index = self.push_item(TimelineItem::from_segment(
             key.to_owned(),
             segment.clone(),
-            thinking,
+            kind,
         ));
+        self.text_segments.insert(
+            key.to_owned(),
+            vec![TextSegment {
+                entry: id,
+                range: 0..segment.text.len(),
+            }],
+        );
+        index
+    }
+}
+
+impl ToolProgress {
+    fn of(record: &ToolCall) -> Self {
+        Self {
+            terminals: record.terminals.clone(),
+            exit: record.exit.clone(),
+            display_output: record.display_output.clone(),
+        }
+    }
+
+    fn apply_to(&self, record: &mut ToolCall) {
+        record.terminals.clone_from(&self.terminals);
+        record.exit.clone_from(&self.exit);
+        record.display_output.clone_from(&self.display_output);
+    }
+
+    fn merged_with(&self, live: &Self) -> Self {
+        let mut terminals = self.terminals.clone();
+        for terminal in &live.terminals {
+            if let Some(existing) = terminals.iter_mut().find(|known| known.id == terminal.id) {
+                existing.clone_from(terminal);
+            } else {
+                terminals.push(terminal.clone());
+            }
+        }
+        Self {
+            terminals,
+            exit: live.exit.clone().or_else(|| self.exit.clone()),
+            display_output: live.display_output.clone(),
+        }
     }
 }
 
@@ -1512,7 +1835,6 @@ fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
             user.provenance = EntryProvenance::stored(id, None);
             true
         }
-        EntryData::ToolUpdate { record, .. } => hydrate_tool(item, id, &record),
         EntryData::TaskResult {
             thread,
             text,
@@ -1608,49 +1930,17 @@ fn apply_live_text(
     wire_key: &str,
     segment: &Segment,
     prefix_len: usize,
-    thinking: bool,
+    kind: TextKind,
 ) -> bool {
-    let same_kind = match item {
-        TimelineItem::Text { .. } => !thinking,
-        TimelineItem::Thinking { .. } => thinking,
-        TimelineItem::User(_)
-        | TimelineItem::Tool(_)
-        | TimelineItem::Plan(_)
-        | TimelineItem::Compaction(_)
-        | TimelineItem::Media(_)
-        | TimelineItem::SessionMessage(_)
-        | TimelineItem::Continued { .. }
-        | TimelineItem::TurnStatus { .. }
-        | TimelineItem::TaskResult(_)
-        | TimelineItem::Notice { .. }
-        | TimelineItem::TurnEnd(_) => false,
-    };
-    if !same_kind {
-        return false;
-    }
-    let (TimelineItem::Text {
-        key,
-        message,
-        text,
-        started_at,
-        ended_at,
-    }
-    | TimelineItem::Thinking {
-        key,
-        message,
-        text,
-        started_at,
-        ended_at,
-    }) = item
-    else {
+    let Some(parts) = item.text_parts_mut(kind) else {
         return false;
     };
-    wire_key.clone_into(key);
-    segment.message.clone_into(message);
-    *started_at = segment.started_at;
-    *ended_at = segment.ended_at;
-    text.truncate(prefix_len.min(text.len()));
-    text.push_str(&segment.text);
+    wire_key.clone_into(parts.key);
+    segment.message.clone_into(parts.message);
+    *parts.started_at = segment.started_at;
+    *parts.ended_at = segment.ended_at;
+    parts.text.truncate(prefix_len.min(parts.text.len()));
+    parts.text.push_str(&segment.text);
     true
 }
 
@@ -1692,13 +1982,13 @@ struct CommittedText<'a> {
 fn preceding_committed_text<'a>(
     items: &'a [TimelineItem],
     acp_start: usize,
-    thinking: bool,
+    kind: TextKind,
     live_message: &str,
 ) -> Option<CommittedText<'a>> {
     let settled = items.last().filter(|_| items.len() > acp_start)?;
-    match (thinking, settled) {
+    match (kind, settled) {
         (
-            false,
+            TextKind::Text,
             TimelineItem::Text {
                 key,
                 message,
@@ -1708,7 +1998,7 @@ fn preceding_committed_text<'a>(
             },
         )
         | (
-            true,
+            TextKind::Thought,
             TimelineItem::Thinking {
                 key,
                 message,

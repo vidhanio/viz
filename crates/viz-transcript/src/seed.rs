@@ -8,10 +8,7 @@
 //! compaction whose extent is unknown cuts nothing. So whatever did not fit
 //! is exactly the history up to one entry, which the seed names for paging.
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-};
+use std::{borrow::Cow, collections::HashSet};
 
 use viz_protocol::{
     Body, CompactionStatus, Entry, EntryData, EntryId, PlanContent, PromptCause, ToolCall,
@@ -50,8 +47,7 @@ impl Seed {
             budget,
             room: budget.saturating_sub(fixed + notice(EntryId::from_u128(0)).len()),
             items: Vec::new(),
-            updates: HashMap::new(),
-            covered: None,
+            covered: HashSet::new(),
             end: None,
         }
     }
@@ -67,10 +63,8 @@ pub struct SeedBuilder {
     room: usize,
     /// Rendered items, newest first.
     items: Vec<Item>,
-    /// The latest record of each tool call not yet reached, by its entry.
-    updates: HashMap<EntryId, Box<ToolCall>>,
-    /// The newest entry a completed compaction already told stands for.
-    covered: Option<EntryId>,
+    /// Entries a completed compaction says its summary stands for.
+    covered: HashSet<EntryId>,
     end: Option<End>,
 }
 
@@ -96,16 +90,11 @@ impl SeedBuilder {
             return false;
         }
         let Entry { id, data, .. } = entry;
-        if self.covered.is_some_and(|covered| id <= covered) {
+        if self.covered.contains(&id) {
             self.end = Some(End::Floor);
             return false;
         }
-        if let EntryData::ToolUpdate { entry, record } = data {
-            // Read newest first, the first update seen is the latest.
-            self.updates.entry(entry).or_insert(record);
-            return true;
-        }
-        if let Some((role, body)) = item_body(id, &data, &mut self.updates) {
+        if let Some((role, body)) = item_body(&data) {
             let text = format!("\n[{role} entry={id}]\n{}\n", quote(&body));
             if text.len() > self.room {
                 self.end = Some(End::Omitted(id));
@@ -120,7 +109,7 @@ impl SeedBuilder {
             && !compaction.summary.trim().is_empty()
             && let Some(covers) = compaction.covered_through
         {
-            self.covered = Some(self.covered.map_or(covers, |covered| covered.max(covers)));
+            self.covered.insert(covers);
         }
         true
     }
@@ -188,11 +177,7 @@ fn quote(text: &str) -> String {
     quoted
 }
 
-fn item_body<'a>(
-    id: EntryId,
-    data: &'a EntryData,
-    updates: &mut HashMap<EntryId, Box<ToolCall>>,
-) -> Option<(&'static str, Cow<'a, str>)> {
+fn item_body(data: &EntryData) -> Option<(&'static str, Cow<'_, str>)> {
     let (role, text) = match data {
         EntryData::Prompt { prompt, cause } => (
             match cause {
@@ -210,13 +195,7 @@ fn item_body<'a>(
         }
         EntryData::Transcript(transcript) => match &transcript.body {
             Body::Text(segment) => ("assistant", Cow::Borrowed(segment.text.as_str())),
-            Body::Tool(record) => {
-                let latest = updates.remove(&id);
-                (
-                    "tool",
-                    Cow::Owned(tool_body(latest.as_deref().unwrap_or(record))),
-                )
-            }
+            Body::Tool(record) => ("tool", Cow::Owned(tool_body(record))),
             Body::Plan(plan) => {
                 let text = match &plan.content {
                     PlanContent::Items { entries } => Cow::Owned(
@@ -243,7 +222,7 @@ fn item_body<'a>(
                 return None;
             }
         },
-        EntryData::ToolUpdate { .. } | EntryData::Continued | EntryData::Resumed => return None,
+        EntryData::Continued | EntryData::Resumed => return None,
     };
     (!text.trim().is_empty()).then_some((role, text))
 }

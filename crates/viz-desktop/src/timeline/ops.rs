@@ -1225,7 +1225,6 @@ fn entry_preview_text(entry: &EntryData) -> Option<String> {
             | viz_client::protocol::Body::Thought(_)
             | viz_client::protocol::Body::Media(_) => return None,
         },
-        EntryData::ToolUpdate { record, .. } => record,
         EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => return None,
     };
     tool.full_output_text().or_else(|| {

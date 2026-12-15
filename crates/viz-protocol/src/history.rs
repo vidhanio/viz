@@ -4,7 +4,7 @@ use std::{borrow::Cow, fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{EntryId, ThreadId, ToolCall, TranscriptEntry};
+use super::{EntryId, ThreadId, TranscriptEntry};
 
 /// Content digest and presentation metadata for a named attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,8 +81,8 @@ pub struct ListEntries {
     pub limit: Option<u16>,
 }
 
-/// A page of transcript entries, in ascending id order, with cursors for older
-/// (`before`) and newer (`after`) history.
+/// A page of transcript entries, in ascending commit-sequence order, with
+/// cursors for older (`before`) and newer (`after`) history.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EntryPage {
     pub entries: Vec<Entry>,
@@ -106,8 +106,11 @@ pub enum ReactionAuthor {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Entry {
     pub id: EntryId,
-    /// Revision of this row, incremented on tool replacements and reaction
-    /// changes.
+    /// Strictly increasing commit position within the thread, ordered across
+    /// every writer to the thread.
+    pub seq: u64,
+    /// Revision of this row, incremented on in-place prose or tool revisions
+    /// and reaction changes.
     pub rev: u64,
     /// Full stored JSON byte size when this entry was trimmed for wire
     /// projection; retrieve the complete stored row via `ReadEntry`.
@@ -125,11 +128,6 @@ pub enum EntryData {
         cause: PromptCause,
     },
     Transcript(TranscriptEntry),
-    /// Replaces a tool record at its original transcript position.
-    ToolUpdate {
-        entry: EntryId,
-        record: Box<ToolCall>,
-    },
     Run(RunEnd),
     /// The agent continued on its own after its turn ended: the start of an
     /// unprompted run, in place of a prompt.
@@ -154,6 +152,17 @@ pub enum EntryData {
         quote: String,
         text: String,
     },
+}
+
+impl EntryData {
+    /// Whether this entry data begins a durable turn.
+    #[must_use]
+    pub const fn starts_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { .. } | Self::Continued | Self::Resumed | Self::TaskResult { .. }
+        )
+    }
 }
 
 /// What sent a prompt.

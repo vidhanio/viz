@@ -47,7 +47,7 @@ impl Workspace {
                     quote: quote(&mut tx, &to).await?,
                     text,
                 };
-                let entry = PreparedEntry::inline(&reply)?
+                let entry = PreparedEntry::inline(EntryId::new(), &reply)?
                     .insert(&mut tx, ThreadId::from_stored(&home)?, None)
                     .await?;
                 let EntryData::Reply { text, .. } = reply else {
@@ -77,7 +77,7 @@ async fn quote(db: &mut SqliteConnection, to: &[u8]) -> Result<String, Error> {
                 String::new()
             }
         }
-        EntryData::ToolUpdate { .. } | EntryData::Continued | EntryData::Resumed => String::new(),
+        EntryData::Continued | EntryData::Resumed => String::new(),
     };
     let line = text
         .lines()

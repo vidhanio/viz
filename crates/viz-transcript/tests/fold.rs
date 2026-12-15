@@ -4,9 +4,9 @@ use std::collections::HashSet;
 
 use proptest::prelude::*;
 use viz_protocol::{
-    Body, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, Plan, PlanContent, PlanEntry,
-    PlanPriority, PlanStatus, Prompt, Segment, ToolCall, ToolCallStatus, ToolPayload,
-    TranscriptEntry,
+    Body, Compaction, CompactionStatus, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn,
+    Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Prompt, Segment, Terminal, ToolCall,
+    ToolCallStatus, ToolPayload, TranscriptEntry,
 };
 use viz_transcript::{TimelineItem, ToolBadge, Transcript};
 
@@ -14,11 +14,12 @@ const fn id(n: u128) -> EntryId {
     EntryId::from_u128(n)
 }
 
-const fn entry(n: u128, data: EntryData) -> Entry {
+fn entry(n: u128, data: EntryData) -> Entry {
     Entry {
         reactions: Vec::new(),
         rev: 0,
         id: id(n),
+        seq: u64::try_from(n).unwrap_or_default(),
         full: None,
         data,
     }
@@ -56,6 +57,30 @@ fn text_chunk(key: &str, order: u64, message: &str, text: &str) -> TranscriptEnt
     }
 }
 
+fn compaction(
+    status: CompactionStatus,
+    summary: &str,
+    covered_through: Option<EntryId>,
+    tokens_after: Option<u64>,
+    ended_at: i64,
+) -> TranscriptEntry {
+    TranscriptEntry {
+        key: "t:1".into(),
+        order: 1,
+        body: Body::Compaction(Compaction {
+            id: "compact-1".into(),
+            status,
+            summary: summary.into(),
+            covered_through,
+            error: None,
+            tokens_before: Some(100),
+            tokens_after,
+            started_at: 10,
+            ended_at,
+        }),
+    }
+}
+
 fn tool_call(call_id: &str, status: ToolCallStatus, output: Option<&str>) -> ToolCall {
     ToolCall {
         payload: ToolPayload::Other { summary: None },
@@ -77,6 +102,57 @@ fn tool_call(call_id: &str, status: ToolCallStatus, output: Option<&str>) -> Too
         review: None,
         meta: None,
     }
+}
+
+fn terminal(output: &str) -> Terminal {
+    Terminal {
+        id: "term-1".into(),
+        output: output.into(),
+        truncated: false,
+        exit: None,
+    }
+}
+
+fn tool_transcript(full: Option<u64>) -> Transcript {
+    let prompt = entry(
+        1,
+        EntryData::Prompt {
+            prompt: Prompt::new("run"),
+            cause: viz_protocol::PromptCause::User,
+        },
+    );
+    let committed = Entry {
+        full,
+        ..entry(
+            2,
+            EntryData::Transcript(tool("t:1", 1, "call-1", ToolCallStatus::InProgress, None)),
+        )
+    };
+    Transcript::from_entries([&prompt, &committed], None)
+}
+
+fn live_tool(output: &str) -> LiveTurn {
+    let mut call = tool_call("call-1", ToolCallStatus::InProgress, None);
+    call.terminals.push(terminal(output));
+    LiveTurn {
+        turn: id(1).to_string(),
+        entries: vec![TranscriptEntry {
+            key: "t:1".into(),
+            order: 1,
+            body: Body::Tool(Box::new(call)),
+        }],
+    }
+}
+
+#[expect(
+    clippy::panic,
+    reason = "test helper asserts the committed tool row shape"
+)]
+fn tool_row(transcript: &Transcript) -> &viz_transcript::ToolRow {
+    let TimelineItem::Tool(row) = &transcript.items[1] else {
+        panic!("expected tool, got {:?}", transcript.items[1]);
+    };
+    row
 }
 
 fn tool(
@@ -463,41 +539,411 @@ fn coalesces_split_message_across_prepended_page_boundary() {
 }
 
 #[test]
-fn replays_orphaned_tool_updates_when_older_page_loads() {
-    let mut update = entry(
-        3,
-        EntryData::ToolUpdate {
-            entry: id(1),
-            record: Box::new(tool_call("call-1", ToolCallStatus::Completed, Some("done"))),
-        },
+fn applies_in_place_tool_revision_with_rev_incrementing() {
+    let mut transcript = Transcript::default();
+    let original = entry(
+        1,
+        EntryData::Transcript(tool(
+            "t:0",
+            0,
+            "call-1",
+            ToolCallStatus::InProgress,
+            Some("running"),
+        )),
     );
-    update.full = Some(2_000);
-    let mut transcript = Transcript::from_entries([&update], Some(id(3)));
+    transcript.append([&original]);
+    let before = transcript.item_rev(0);
+    let mut revised = Entry {
+        rev: 1,
+        full: Some(2_000),
+        ..original.clone()
+    };
+    if let EntryData::Transcript(TranscriptEntry {
+        body: Body::Tool(record),
+        ..
+    }) = &mut revised.data
+    {
+        record.status = ToolCallStatus::Completed;
+        record.display_output = Some("done".into());
+    }
+    transcript.append([&revised]);
 
-    transcript.prepend(&EntryPage {
-        entries: vec![entry(
-            1,
-            EntryData::Transcript(tool(
-                "t:0",
-                0,
-                "call-1",
-                ToolCallStatus::InProgress,
-                Some("running"),
-            )),
-        )],
-        before: None,
-        after: None,
-    });
-    assert!(
-        matches!(&transcript.items[0], TimelineItem::Tool(_)),
-        "expected tool"
-    );
+    assert_eq!(transcript.items.len(), 1);
+    assert_eq!(transcript.entry_revision(id(1)), Some(1));
+    assert!(transcript.item_rev(0) > before);
     let TimelineItem::Tool(tool_row) = &transcript.items[0] else {
-        return;
+        panic!("expected tool, got {:?}", transcript.items[0]);
     };
     assert_eq!(tool_row.status, ToolBadge::Done);
     assert_eq!(tool_row.output, "done");
-    assert_eq!(transcript.items[0].partial_entry(), Some((id(3), 2_000)));
+    assert_eq!(transcript.items[0].partial_entry(), Some((id(1), 2_000)));
+}
+
+#[test]
+fn applies_in_place_prose_revisions_including_merged_segments() {
+    let mut transcript = Transcript::default();
+    let prompt = entry(
+        1,
+        EntryData::Prompt {
+            prompt: Prompt::new("show"),
+            cause: viz_protocol::PromptCause::User,
+        },
+    );
+    transcript.append([&prompt]);
+    let first = entry(
+        2,
+        EntryData::Transcript(text_chunk("t:0", 0, "t:0", "before ")),
+    );
+    transcript.append([&first]);
+    let before = transcript.item_rev(1);
+    let revised = Entry {
+        rev: 1,
+        ..entry(
+            2,
+            EntryData::Transcript(text_chunk("t:0", 0, "t:0", "before the crash")),
+        )
+    };
+    transcript.append([&revised]);
+    assert_eq!(transcript.items.len(), 2);
+    assert_eq!(transcript.entry_revision(id(2)), Some(1));
+    assert!(transcript.item_rev(1) > before);
+    assert_text(&transcript.items[1], "before the crash");
+
+    let merged = entry(
+        3,
+        EntryData::Transcript(text_chunk("t:1", 1, "t:0", " after")),
+    );
+    transcript.append([&merged]);
+    assert_eq!(transcript.items.len(), 2);
+    assert_text(&transcript.items[1], "before the crash after");
+
+    let revised_merged = Entry {
+        rev: 1,
+        ..entry(
+            3,
+            EntryData::Transcript(text_chunk("t:1", 1, "t:0", " after all")),
+        )
+    };
+    transcript.append([&revised_merged]);
+    assert_eq!(transcript.items.len(), 2);
+    assert_text(&transcript.items[1], "before the crash after all");
+}
+
+#[test]
+fn revises_first_coalesced_prose_segment_without_dropping_later_text() {
+    let mut transcript = Transcript::default();
+    let prompt = entry(
+        1,
+        EntryData::Prompt {
+            prompt: Prompt::new("show"),
+            cause: viz_protocol::PromptCause::User,
+        },
+    );
+    let first = entry(
+        2,
+        EntryData::Transcript(text_chunk("t:0", 0, "t:0", "first ")),
+    );
+    let second = entry(
+        3,
+        EntryData::Transcript(text_chunk("t:1", 1, "t:0", "second")),
+    );
+    transcript.append([&prompt, &first, &second]);
+    assert_eq!(transcript.items.len(), 2);
+    assert_text(&transcript.items[1], "first second");
+    let before = transcript.item_rev(1);
+
+    let reaction_bump = Entry {
+        rev: 1,
+        ..first.clone()
+    };
+    transcript.append([&reaction_bump]);
+    assert_text(&transcript.items[1], "first second");
+    assert!(transcript.item_rev(1) > before);
+    assert_eq!(transcript.entry_revision(id(2)), Some(1));
+
+    let longer = Entry {
+        rev: 2,
+        ..entry(
+            2,
+            EntryData::Transcript(text_chunk("t:0", 0, "t:0", "revised longer first ")),
+        )
+    };
+    transcript.append([&longer]);
+    assert_text(&transcript.items[1], "revised longer first second");
+    assert_eq!(transcript.entry_revision(id(2)), Some(2));
+
+    let shorter = Entry {
+        rev: 3,
+        ..entry(2, EntryData::Transcript(text_chunk("t:0", 0, "t:0", "x ")))
+    };
+    transcript.append([&shorter]);
+    assert_text(&transcript.items[1], "x second");
+    assert_eq!(transcript.entry_revision(id(2)), Some(3));
+}
+
+#[test]
+fn revises_in_progress_compaction_in_place_and_replays_leading_raw() {
+    let started = entry(
+        2,
+        EntryData::Transcript(compaction(CompactionStatus::InProgress, "", None, None, 10)),
+    );
+    let mut transcript = Transcript::from_entries([&started], Some(id(2)));
+    let before = transcript.item_rev(0);
+    let completed = Entry {
+        rev: 1,
+        full: Some(4_000),
+        ..entry(
+            2,
+            EntryData::Transcript(compaction(
+                CompactionStatus::Completed,
+                "compacted",
+                Some(id(1)),
+                Some(20),
+                20,
+            )),
+        )
+    };
+    transcript.append([&completed]);
+    assert_eq!(transcript.items.len(), 1);
+    assert_eq!(transcript.entry_revision(id(2)), Some(1));
+    assert!(transcript.item_rev(0) > before);
+    let TimelineItem::Compaction(row) = &transcript.items[0] else {
+        panic!("expected compaction, got {:?}", transcript.items[0]);
+    };
+    assert_eq!(row.status, CompactionStatus::Completed);
+    assert_eq!(row.summary, "compacted");
+    assert_eq!(row.covered_through, Some(id(1)));
+    assert_eq!(row.tokens_after, Some(20));
+    assert_eq!(transcript.items[0].partial_entry(), Some((id(2), 4_000)));
+
+    // Re-folding the leading incomplete turn from the prepended page must use
+    // the revision kept in `leading_raw`, not the stale start snapshot.
+    let prompt = entry(
+        1,
+        EntryData::Prompt {
+            prompt: Prompt::new("do it"),
+            cause: viz_protocol::PromptCause::User,
+        },
+    );
+    transcript.prepend(&EntryPage {
+        entries: vec![prompt],
+        before: None,
+        after: None,
+    });
+    assert_eq!(transcript.items.len(), 2);
+    let TimelineItem::Compaction(row) = &transcript.items[1] else {
+        panic!(
+            "expected refolded compaction, got {:?}",
+            transcript.items[1]
+        );
+    };
+    assert_eq!(row.status, CompactionStatus::Completed);
+    assert_eq!(row.summary, "compacted");
+    assert_eq!(row.covered_through, Some(id(1)));
+}
+
+#[test]
+fn live_terminal_progress_survives_hydration_at_same_rev() {
+    let mut transcript = tool_transcript(Some(2_000));
+    transcript.sync_acp(Some(&live_tool("live progress\n")));
+    assert_eq!(
+        tool_row(&transcript).record.terminals[0].output,
+        "live progress\n"
+    );
+    let mut stored = tool_call("call-1", ToolCallStatus::InProgress, None);
+    stored.terminals.push(terminal("committed progress\n"));
+    let data = EntryData::Transcript(TranscriptEntry {
+        key: "t:1".into(),
+        order: 1,
+        body: Body::Tool(Box::new(stored)),
+    });
+    assert!(transcript.apply_hydration(id(2), 0, data));
+    assert_eq!(transcript.items[1].partial_entry(), None);
+    let row = tool_row(&transcript);
+    assert_eq!(row.record.terminals[0].output, "live progress\n");
+    assert!(row.output.contains("live progress"));
+}
+
+#[test]
+fn clearing_live_overlay_restores_committed_tool_terminals() {
+    let mut transcript = tool_transcript(None);
+    let live = live_tool("live progress\n");
+    transcript.sync_acp(Some(&live));
+    assert_eq!(
+        tool_row(&transcript).record.terminals[0].output,
+        "live progress\n"
+    );
+    transcript.sync_acp(None);
+    assert_eq!(transcript.acp_partial.len(), 0, "live tail must clear");
+    let row = tool_row(&transcript);
+    assert_eq!(row.record.terminals.len(), 0, "committed terminals restore");
+    assert!(!row.output.contains("live progress"));
+
+    transcript.sync_acp(Some(&live));
+    assert_eq!(
+        tool_row(&transcript).record.terminals[0].output,
+        "live progress\n"
+    );
+    transcript.apply_live_delta(LiveDelta {
+        turn: Some(id(1).to_string()),
+        upsert: Vec::new(),
+        append: Vec::new(),
+        remove: vec!["t:1".into()],
+    });
+    assert_eq!(
+        tool_row(&transcript).record.terminals.len(),
+        0,
+        "removing the live tool restores committed terminals"
+    );
+}
+
+#[test]
+fn prepending_committed_tool_preserves_live_overlay_base() {
+    let mut transcript = Transcript::default();
+    transcript.sync_acp(Some(&live_tool("live progress\n")));
+    assert_eq!(transcript.acp_partial.len(), 1);
+
+    let prompt = entry(
+        1,
+        EntryData::Prompt {
+            prompt: Prompt::new("run"),
+            cause: viz_protocol::PromptCause::User,
+        },
+    );
+    let committed = Entry {
+        full: Some(2_000),
+        ..entry(
+            2,
+            EntryData::Transcript(tool("t:1", 1, "call-1", ToolCallStatus::InProgress, None)),
+        )
+    };
+    transcript.prepend(&EntryPage {
+        entries: vec![prompt, committed],
+        before: None,
+        after: None,
+    });
+    assert_eq!(transcript.acp_partial.len(), 0);
+    assert_eq!(
+        tool_row(&transcript).record.terminals[0].output,
+        "live progress\n"
+    );
+
+    let mut stored = tool_call("call-1", ToolCallStatus::InProgress, None);
+    stored.terminals.push(terminal("committed progress\n"));
+    let data = EntryData::Transcript(TranscriptEntry {
+        key: "t:1".into(),
+        order: 1,
+        body: Body::Tool(Box::new(stored)),
+    });
+    assert!(transcript.apply_hydration(id(2), 0, data));
+    assert_eq!(
+        tool_row(&transcript).record.terminals[0].output,
+        "live progress\n",
+        "hydration must not overwrite live terminal overlay created during prepend"
+    );
+
+    transcript.sync_acp(None);
+    assert_eq!(
+        tool_row(&transcript).record.terminals[0].output,
+        "committed progress\n",
+        "clearing live overlay must restore the committed terminal base"
+    );
+}
+
+#[test]
+fn prepending_committed_tool_clears_overlay_without_hydration() {
+    let mut transcript = Transcript::default();
+    transcript.sync_acp(Some(&live_tool("live progress\n")));
+
+    let prompt = entry(
+        1,
+        EntryData::Prompt {
+            prompt: Prompt::new("run"),
+            cause: viz_protocol::PromptCause::User,
+        },
+    );
+    let committed = entry(
+        2,
+        EntryData::Transcript(tool("t:1", 1, "call-1", ToolCallStatus::InProgress, None)),
+    );
+    transcript.prepend(&EntryPage {
+        entries: vec![prompt, committed],
+        before: None,
+        after: None,
+    });
+    assert_eq!(
+        tool_row(&transcript).record.terminals[0].output,
+        "live progress\n"
+    );
+
+    transcript.sync_acp(None);
+    assert_eq!(
+        tool_row(&transcript).record.terminals.len(),
+        0,
+        "clearing live overlay immediately after prepend must restore the empty committed base"
+    );
+    assert!(!tool_row(&transcript).output.contains("live progress"));
+}
+
+#[test]
+fn buffers_older_revision_by_commit_sequence_not_entry_id() {
+    let newer = entry(
+        2,
+        EntryData::Transcript(tool(
+            "t:1",
+            1,
+            "newer",
+            ToolCallStatus::InProgress,
+            Some("new"),
+        )),
+    );
+    let mut transcript = Transcript::from_entries([&newer], Some(id(2)));
+    let older = Entry {
+        seq: 1,
+        ..entry(
+            3,
+            EntryData::Transcript(tool(
+                "t:0",
+                0,
+                "older",
+                ToolCallStatus::InProgress,
+                Some("before"),
+            )),
+        )
+    };
+    let revised = Entry {
+        rev: 1,
+        full: Some(100),
+        data: EntryData::Transcript(tool(
+            "t:0",
+            0,
+            "older",
+            ToolCallStatus::Completed,
+            Some("done"),
+        )),
+        ..older.clone()
+    };
+    transcript.append([&revised]);
+    assert_eq!(
+        transcript.items.len(),
+        1,
+        "an older revision must wait for its page even with a larger EntryId"
+    );
+    transcript.prepend(&EntryPage {
+        entries: vec![older],
+        before: None,
+        after: None,
+    });
+    assert_eq!(transcript.items.len(), 2);
+    let TimelineItem::Tool(old) = &transcript.items[0] else {
+        panic!("expected older tool, got {:?}", transcript.items[0]);
+    };
+    assert_eq!(old.status, ToolBadge::Done);
+    assert_eq!(old.output, "done");
+    let TimelineItem::Tool(new) = &transcript.items[1] else {
+        panic!("expected newer tool, got {:?}", transcript.items[1]);
+    };
+    assert_eq!(new.status, ToolBadge::Running);
 }
 
 #[test]
@@ -551,6 +997,7 @@ fn deduplicates_plan_revisions_and_ignores_stale_hydration() {
         reactions: Vec::new(),
         rev: 0,
         id: id(u128::from(entry_n)),
+        seq: entry_n,
         full,
         data: EntryData::Transcript(TranscriptEntry {
             key: format!("t:{entry_n}"),
@@ -659,13 +1106,13 @@ fn plan_removed_clears_matching_plan_and_preserves_other_indices() {
     );
     let remove_unknown = make_plan(3, "missing", PlanContent::Removed);
     let remove_a = make_plan(4, "plan-a", PlanContent::Removed);
-    let update_tool = entry(
-        5,
-        EntryData::ToolUpdate {
-            entry: id(2),
-            record: Box::new(tool_call("c1", ToolCallStatus::Completed, Some("ok"))),
-        },
-    );
+    let update_tool = Entry {
+        rev: 1,
+        ..entry(
+            2,
+            EntryData::Transcript(tool("t:1", 1, "c1", ToolCallStatus::Completed, Some("ok"))),
+        )
+    };
 
     transcript.append([&plan_a, &tool_entry, &remove_unknown]);
     assert_eq!(transcript.items.len(), 2);

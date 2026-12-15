@@ -32,8 +32,7 @@ pub(super) fn blobs(data: &wire::EntryData) -> Vec<wire::BlobDigest> {
             | wire::Body::Compaction(_)
             | wire::Body::SessionMessage(_) => Vec::new(),
         },
-        wire::EntryData::ToolUpdate { .. }
-        | wire::EntryData::Run(_)
+        wire::EntryData::Run(_)
         | wire::EntryData::Continued
         | wire::EntryData::Resumed
         | wire::EntryData::TaskResult { .. }

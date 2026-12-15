@@ -932,7 +932,6 @@ impl Workspace {
                             {
                                 BoundAttempt::settle_running(
                                     &mut tx,
-                                    thread,
                                     run,
                                     Settlement::orphaned(),
                                     runs::Watched::Unwatched,

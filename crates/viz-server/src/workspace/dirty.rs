@@ -11,10 +11,9 @@ use std::collections::BTreeSet;
 use viz_protocol::{DraftId, EntryId, RunId, ThreadId};
 
 /// A projection one transaction changed. Records are published in this
-/// order.
+/// order (after any dirty entries, which publish in SQLite `seq` order).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Key {
-    Entry(EntryId),
     Project(String),
     /// A thread's directory summary.
     Summary(ThreadId),
@@ -56,6 +55,9 @@ pub(super) enum CheckoutPaths {
 /// The projections and work owners one transaction's writes touched.
 #[derive(Debug, Default)]
 pub(super) struct Dirty {
+    /// Entry rows touched in this transaction; projected in SQLite `seq` order
+    /// before other keys so watch streams match pagination order.
+    pub(super) entries: BTreeSet<EntryId>,
     pub(super) keys: BTreeSet<Key>,
     pub(super) work: BTreeSet<Work>,
     pub(super) checkout_paths: CheckoutPaths,
@@ -69,7 +71,7 @@ impl Dirty {
 
     /// An entry's content or reactions.
     pub(super) fn entry(&mut self, entry: EntryId) {
-        self.keys.insert(Key::Entry(entry));
+        self.entries.insert(entry);
     }
 
     /// A project's row.

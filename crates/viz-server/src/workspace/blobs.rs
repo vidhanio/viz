@@ -291,7 +291,7 @@ impl BlobStore {
         live: Option<&mut LiveTurn>,
     ) -> Result<(), Error> {
         for output in entries {
-            if let Output::Entry(entry) = output
+            if let Output::Entry { entry, .. } = output
                 && let Body::Media(media) = &mut entry.body
             {
                 self.extract_one_media(media).await?;

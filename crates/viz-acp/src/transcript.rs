@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use agent_client_protocol::schema::MaybeUndefined;
+use viz_protocol::EntryId;
 
 use crate::{
     Body, Compaction, CompactionStatus, Entry, LiveTurn, Media, ObservedUpdate, Plan, PlanContent,
@@ -23,26 +24,21 @@ const TEXT_RUN: usize = 4096;
 /// holds.
 #[derive(Debug, Clone)]
 pub enum Output {
-    Entry(Box<Entry>),
+    Entry { id: EntryId, entry: Box<Entry> },
     ToolPatch(Box<ToolPatch>),
-}
-
-impl From<Entry> for Output {
-    fn from(entry: Entry) -> Self {
-        Self::Entry(Box::new(entry))
-    }
 }
 
 /// One uncommitted entry's identity and typed payload.
 #[derive(Debug, Clone)]
 struct Pending<T> {
+    id: EntryId,
     key: String,
     order: u64,
     body: T,
 }
 
 impl<T: IntoBody + Clone> Pending<T> {
-    /// The preview entry a live turn shows.
+    /// The entry a live turn shows.
     fn entry(&self) -> Entry {
         Entry {
             key: self.key.clone(),
@@ -51,12 +47,23 @@ impl<T: IntoBody + Clone> Pending<T> {
         }
     }
 
-    /// The committed entry, consuming the pending payload.
-    fn into_entry(self) -> Entry {
-        Entry {
-            key: self.key,
-            order: self.order,
-            body: self.body.into_body(),
+    /// A complete committed snapshot under this entry's stable id.
+    fn output(&self) -> Output {
+        Output::Entry {
+            id: self.id,
+            entry: Box::new(self.entry()),
+        }
+    }
+
+    /// A complete committed snapshot, consuming the pending payload.
+    fn into_output(self) -> Output {
+        Output::Entry {
+            id: self.id,
+            entry: Box::new(Entry {
+                key: self.key,
+                order: self.order,
+                body: self.body.into_body(),
+            }),
         }
     }
 }
@@ -222,7 +229,35 @@ impl Transcript {
         {
             self.observe(update, observed_at, sighting, &mut output);
         }
-        output
+        Self::coalesce_patches(output)
+    }
+
+    /// Coalesces reports for the same tool call within one batch, keeping the
+    /// first report's identity and the last report's time.
+    fn coalesce_patches(output: Vec<Output>) -> Vec<Output> {
+        let mut positions: HashMap<String, usize> = HashMap::new();
+        let mut merged: Vec<Output> = Vec::with_capacity(output.len());
+        for output in output {
+            let Output::ToolPatch(patch) = output else {
+                merged.push(output);
+                continue;
+            };
+            if let Some(&index) = positions.get(&patch.id) {
+                let ToolPatch {
+                    fields,
+                    observed_at,
+                    ..
+                } = *patch;
+                if let Output::ToolPatch(existing) = &mut merged[index] {
+                    existing.fields.merge(fields);
+                    existing.observed_at = observed_at;
+                }
+                continue;
+            }
+            positions.insert(patch.id.clone(), merged.len());
+            merged.push(Output::ToolPatch(patch));
+        }
+        merged
     }
 
     #[expect(
@@ -309,7 +344,7 @@ impl Transcript {
                 self.compaction_update(update, observed_at, output);
             }
             SessionUpdate::CompactionSummaryChunk(chunk) => {
-                self.summary_chunk(chunk, observed_at);
+                self.summary_chunk(chunk, observed_at, output);
             }
             SessionUpdate::SessionMessage(message) => {
                 self.session_message(message, output);
@@ -338,15 +373,16 @@ impl Transcript {
         }
         if sighting == Sighting::New {
             self.patched_tools.remove(&id);
-            self.tool_boundary(output);
             self.report_tool(id, fields, observed_at, output);
             return;
         }
         self.track_patch(&id, fields.status(), output);
+        self.flush_pending(output);
         let order = self.next_order;
         self.next_order += 1;
         let patch = ToolPatch {
             id,
+            patch_id: EntryId::new(),
             key: format!("{}:{order}", self.turn),
             order,
             fields,
@@ -391,16 +427,22 @@ impl Transcript {
         );
     }
 
-    fn summary_chunk(&mut self, chunk: CompactionSummaryChunk, observed_at: i64) {
+    fn summary_chunk(
+        &mut self,
+        chunk: CompactionSummaryChunk,
+        observed_at: i64,
+        output: &mut Vec<Output>,
+    ) {
         let id = chunk.compaction_id.0.to_string();
         if self.finished_compactions.contains(&id) {
             return;
         }
-        let index = self.compaction_index(id, observed_at);
+        let index = self.compaction_index(id, observed_at, output);
         self.compactions[index]
             .body
             .summary
             .push_str(&text_of(vec![chunk.content]));
+        output.push(self.compactions[index].output());
     }
 
     fn compaction_update(
@@ -421,25 +463,36 @@ impl Transcript {
         }
         let (meta_before, meta_after) = compaction_meta(update.meta);
         let latest_usage = self.latest_usage;
-        let index = self.compaction_index(id, observed_at);
+        let index = self.compaction_index(id, observed_at, output);
         let compaction = &mut self.compactions[index].body;
         compaction.status = status;
         apply_compaction_tokens(compaction, meta_before, meta_after, latest_usage);
         apply_compaction_text(compaction, update.summary, update.error);
-        if status != CompactionStatus::InProgress {
+        if status == CompactionStatus::InProgress {
+            output.push(self.compactions[index].output());
+        } else {
             self.commit_compaction(index, output);
         }
     }
 
     /// The index of the compaction with this id, started when first seen.
-    fn compaction_index(&mut self, id: String, observed_at: i64) -> usize {
+    fn compaction_index(
+        &mut self,
+        id: String,
+        observed_at: i64,
+        output: &mut Vec<Output>,
+    ) -> usize {
         let latest_usage = self.latest_usage;
-        let index = self
+        let index = if let Some(index) = self
             .compactions
             .iter()
             .position(|pending| pending.body.id == id)
-            .unwrap_or_else(|| {
-                let pending = self.next_pending(Compaction {
+        {
+            index
+        } else {
+            let pending = self.next_pending(
+                output,
+                Compaction {
                     id,
                     status: CompactionStatus::InProgress,
                     summary: String::new(),
@@ -451,26 +504,26 @@ impl Transcript {
                     tokens_after: None,
                     started_at: observed_at,
                     ended_at: observed_at,
-                });
-                self.compactions.push(pending);
-                self.compactions.len() - 1
-            });
+                },
+            );
+            self.compactions.push(pending);
+            self.compactions.len() - 1
+        };
         self.compactions[index].body.ended_at = observed_at;
         index
     }
 
     fn commit_compaction(&mut self, index: usize, output: &mut Vec<Output>) {
-        self.commit_text(output);
-        self.commit_session_messages(output);
+        self.flush_pending(output);
         let pending = self.compactions.remove(index);
         self.finished_compactions.insert(pending.body.id.clone());
-        output.push(Output::from(pending.into_entry()));
+        output.push(pending.into_output());
     }
 
     fn session_message(&mut self, message: SessionMessage, output: &mut Vec<Output>) {
         self.commit_text(output);
         let id = message.message_id.0.to_string();
-        let index = self.session_message_index(id);
+        let index = self.session_message_index(id, output);
         let record = &mut self.session_messages[index].body;
         patch_session_id(&mut record.sender_session_id, message.sender_session_id);
         patch_session_id(
@@ -488,46 +541,51 @@ impl Transcript {
     fn session_message_chunk(&mut self, chunk: SessionMessageChunk, output: &mut Vec<Output>) {
         self.commit_text(output);
         let id = chunk.message_id.0.to_string();
-        let index = self.session_message_index(id);
+        let index = self.session_message_index(id, output);
         let piece = text_of(vec![chunk.content]);
         self.session_messages[index].body.text.push_str(&piece);
     }
 
-    fn session_message_index(&mut self, id: String) -> usize {
-        self.session_messages
+    fn session_message_index(&mut self, id: String, output: &mut Vec<Output>) -> usize {
+        if let Some(index) = self
+            .session_messages
             .iter()
             .position(|pending| pending.body.id == id)
-            .unwrap_or_else(|| {
-                let record = self.committed_session_messages.get(&id).cloned().unwrap_or(
-                    SessionMessageRecord {
-                        id,
-                        sender_session_id: None,
-                        recipient_session_id: None,
-                        text: String::new(),
-                    },
-                );
-                let pending = self.next_pending(record);
-                self.session_messages.push(pending);
-                self.session_messages.len() - 1
-            })
+        {
+            return index;
+        }
+        let record =
+            self.committed_session_messages
+                .get(&id)
+                .cloned()
+                .unwrap_or(SessionMessageRecord {
+                    id,
+                    sender_session_id: None,
+                    recipient_session_id: None,
+                    text: String::new(),
+                });
+        let pending = self.next_pending(output, record);
+        self.session_messages.push(pending);
+        self.session_messages.len() - 1
     }
 
     fn commit_session_messages(&mut self, output: &mut Vec<Output>) {
         for pending in self.session_messages.drain(..) {
             self.committed_session_messages
                 .insert(pending.body.id.clone(), pending.body.clone());
-            output.push(Output::from(pending.into_entry()));
+            output.push(pending.into_output());
         }
     }
 
-    /// The uncommitted entries in start order.
+    /// The uncommitted entries in start order. Compactions are committed at
+    /// start, so they are not part of the live overlay.
     #[must_use]
     pub fn live(&self) -> LiveTurn {
         let mut entries: Vec<_> = self
             .tools
             .iter()
+            .filter(|pending| !pending.body.status.is_settled())
             .map(Pending::entry)
-            .chain(self.compactions.iter().map(Pending::entry))
             .chain(self.session_messages.iter().map(Pending::entry))
             .chain(self.text.iter().map(Pending::entry))
             .collect();
@@ -541,42 +599,62 @@ impl Transcript {
     /// Whether this turn is still waiting for any known call to settle.
     #[must_use]
     pub fn has_open_tools(&self) -> bool {
-        !self.tools.is_empty() || !self.patched_tools.is_empty()
+        self.tools
+            .iter()
+            .any(|pending| !pending.body.status.is_settled())
+            || !self.patched_tools.is_empty()
     }
 
     /// Commits current prose and unfinished tools as they stand.
     pub fn finish(&mut self) -> Vec<Output> {
         self.patched_tools.clear();
         let mut output = Vec::new();
-        self.commit_session_messages(&mut output);
-        self.commit_text(&mut output);
+        self.flush_pending(&mut output);
         output.extend(
             self.tools
                 .drain(..)
-                .map(|pending| Output::from(pending.into_entry())),
+                .filter(|pending| !pending.body.status.is_settled())
+                .map(Pending::into_output),
         );
-        output.extend(
-            self.compactions
-                .drain(..)
-                .map(|pending| Output::from(pending.into_entry())),
-        );
+        output.extend(self.compactions.drain(..).map(Pending::into_output));
         output
     }
 
-    fn next_entry(&mut self, body: Body) -> Entry {
+    /// The current streamed prose segment, committed under its stable id on
+    /// every publish.
+    #[must_use]
+    pub fn checkpoint(&self) -> Option<Output> {
+        let pending = self.text.as_ref()?;
+        (pending.body.kind == TextKind::Text).then(|| pending.output())
+    }
+
+    /// Commits every earlier uncommitted item before a new entry id is
+    /// minted, keeping entry ids and commit order monotonic.
+    fn flush_pending(&mut self, output: &mut Vec<Output>) {
+        self.commit_text(output);
+        self.commit_session_messages(output);
+    }
+
+    fn next_output(&mut self, output: &mut Vec<Output>, body: Body) -> Output {
+        self.flush_pending(output);
         let order = self.next_order;
         self.next_order += 1;
-        Entry {
-            key: format!("{}:{order}", self.turn),
-            order,
-            body,
+        Output::Entry {
+            id: EntryId::new(),
+            entry: Box::new(Entry {
+                key: format!("{}:{order}", self.turn),
+                order,
+                body,
+            }),
         }
     }
 
-    fn next_pending<T>(&mut self, body: T) -> Pending<T> {
+    fn next_pending<T>(&mut self, output: &mut Vec<Output>, body: T) -> Pending<T> {
+        self.flush_pending(output);
         let order = self.next_order;
         self.next_order += 1;
         Pending {
+            id: EntryId::new(),
             key: format!("{}:{order}", self.turn),
             order,
             body,
@@ -644,16 +722,16 @@ impl Transcript {
             self.message = None;
         }
         let ContentBlock::Text(content) = content else {
-            self.commit_text(output);
-            output.push(
-                self.next_entry(Body::Media(Box::new(Media {
+            let media = self.next_output(
+                output,
+                Body::Media(Box::new(Media {
                     block: block(content),
                     blob: None,
                     source: kind,
                     at: observed_at,
-                })))
-                .into(),
+                })),
             );
+            output.push(media);
             return;
         };
         if kind == TextKind::Text {
@@ -675,7 +753,8 @@ impl Transcript {
         let mut current = self.text.take();
         let mut remaining = text;
         while !remaining.is_empty() {
-            let pending = current.get_or_insert_with(|| self.new_segment(kind, observed_at));
+            let pending =
+                current.get_or_insert_with(|| self.new_segment(kind, observed_at, output));
             let segment = &mut pending.body.segment;
             let room = TEXT_RUN.saturating_sub(segment.text.len()).max(1);
             let split = text_split(remaining, room);
@@ -685,22 +764,30 @@ impl Transcript {
             remaining = tail;
             let full = segment.text.len() >= TEXT_RUN;
             if full && let Some(committed) = current.take() {
-                output.push(Output::from(committed.into_entry()));
+                output.push(committed.into_output());
             }
         }
         self.text = current;
     }
 
-    fn new_segment(&mut self, kind: TextKind, observed_at: i64) -> Pending<TextSegment> {
-        let mut pending = self.next_pending(TextSegment {
-            kind,
-            segment: Segment {
-                text: String::new(),
-                message: String::new(),
-                started_at: Some(observed_at),
-                ended_at: Some(observed_at),
+    fn new_segment(
+        &mut self,
+        kind: TextKind,
+        observed_at: i64,
+        output: &mut Vec<Output>,
+    ) -> Pending<TextSegment> {
+        let mut pending = self.next_pending(
+            output,
+            TextSegment {
+                kind,
+                segment: Segment {
+                    text: String::new(),
+                    message: String::new(),
+                    started_at: Some(observed_at),
+                    ended_at: Some(observed_at),
+                },
             },
-        });
+        );
         let message = self
             .message
             .get_or_insert_with(|| (kind, pending.key.clone()));
@@ -709,8 +796,7 @@ impl Transcript {
     }
 
     fn tool_boundary(&mut self, output: &mut Vec<Output>) {
-        self.commit_text(output);
-        self.commit_session_messages(output);
+        self.flush_pending(output);
         self.message = None;
         self.streaming = None;
         if !self.answer.is_empty() {
@@ -725,36 +811,29 @@ impl Transcript {
         observed_at: i64,
         output: &mut Vec<Output>,
     ) {
-        let index = self
-            .tools
-            .iter()
-            .position(|pending| pending.body.id == id)
-            .unwrap_or_else(|| {
-                let pending = self.next_pending(ToolCall::new(id));
-                self.tools.push(pending);
-                self.tools.len() - 1
-            });
-        let call = &mut self.tools[index].body;
-        ToolPatch::report(call, fields, observed_at);
-        let settled = call.status.is_settled();
-        if settled {
-            self.commit_text(output);
-            output.push(Output::from(self.tools.remove(index).into_entry()));
+        let index = if let Some(index) = self.tools.iter().position(|pending| pending.body.id == id)
+        {
+            index
+        } else {
+            self.tool_boundary(output);
+            let pending = self.next_pending(output, ToolCall::new(id));
+            self.tools.push(pending);
+            self.tools.len() - 1
+        };
+        ToolPatch::report(&mut self.tools[index].body, fields, observed_at);
+        if self.tools[index].body.status.is_settled() {
+            self.flush_pending(output);
         }
+        output.push(self.tools[index].output());
     }
 
     fn plan(&mut self, plan: Plan, output: &mut Vec<Output>) {
-        self.commit_text(output);
-        self.commit_session_messages(output);
-        output.push(self.next_entry(Body::Plan(plan)).into());
+        let output_entry = self.next_output(output, Body::Plan(plan));
+        output.push(output_entry);
     }
 
     fn commit_text(&mut self, output: &mut Vec<Output>) {
-        output.extend(
-            self.text
-                .take()
-                .map(|pending| Output::from(pending.into_entry())),
-        );
+        output.extend(self.text.take().map(Pending::into_output));
     }
 }
 

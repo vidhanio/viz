@@ -13,7 +13,6 @@ mod catalog;
 mod connections;
 mod drafts;
 mod encoding;
-mod fold;
 mod folders;
 mod form;
 mod git;
@@ -55,7 +54,6 @@ pub use drafts::{DeleteDraft, Draft, DraftBody, DraftSummary, DraftWritten, Read
 pub use encoding::{
     Encoded, Json, JsonNumber, JsonObject, JsonValue, WireBytes, decode, encode, encoded_len,
 };
-pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField};
 pub use git::{
@@ -113,7 +111,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 59;
+pub const PROTOCOL_VERSION: u32 = 61;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";

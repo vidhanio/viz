@@ -6,8 +6,8 @@ use std::{borrow::Cow, path::Path};
 use agent_client_protocol::schema::MaybeUndefined;
 use serde_json::Value;
 use viz_protocol::{
-    ContentBlock, ContentKind, Exit, FileOperation, FileTarget, Location, Review, SearchMatch,
-    Terminal, ToolCall, ToolCallStatus, ToolContent, ToolPayload,
+    ContentBlock, ContentKind, EntryId, Exit, FileOperation, FileTarget, Location, Review,
+    SearchMatch, Terminal, ToolCall, ToolCallStatus, ToolContent, ToolPayload,
 };
 
 use crate::schema::{
@@ -116,6 +116,42 @@ impl ToolFields {
             ..Self::default()
         }
     }
+
+    /// Folds a later report for the same call into this one.
+    pub(crate) fn merge(&mut self, later: Self) {
+        if later.title.is_some() {
+            self.title = later.title;
+        }
+        if later.name.is_some() {
+            self.name = later.name;
+        }
+        if later.kind.is_some() {
+            self.kind = later.kind;
+        }
+        if later.status.is_some() {
+            self.status = later.status;
+        }
+        match later.content {
+            Some(content) => {
+                self.content = Some(content);
+                self.appended = later.appended;
+            }
+            None => self.appended.extend(later.appended),
+        }
+        if later.locations.is_some() {
+            self.locations = later.locations;
+        }
+        if later.raw_input.is_some() {
+            self.raw_input = later.raw_input;
+        }
+        if later.raw_output.is_some() {
+            self.raw_output = later.raw_output;
+        }
+        if let Some(meta) = later.meta {
+            self.meta.get_or_insert_default().extend(meta);
+        }
+        self.terminals.extend(later.terminals);
+    }
 }
 
 impl From<ToolCallUpdate> for ToolFields {
@@ -153,6 +189,8 @@ fn defined<T>(value: MaybeUndefined<T>) -> Option<T> {
 #[derive(Debug, Clone)]
 pub struct ToolPatch {
     pub id: String,
+    /// Stable identity of this report batch, so replaying it is idempotent.
+    pub patch_id: EntryId,
     /// Identity used if this report is the first one persisted for the call.
     pub key: String,
     pub order: u64,

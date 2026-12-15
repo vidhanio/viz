@@ -461,7 +461,6 @@ impl Transcript {
             }
             EntryData::Continued => writeln!(out, "\n[continued]"),
             EntryData::Resumed => writeln!(out, "\n[resumed]"),
-            EntryData::ToolUpdate { .. } => Ok(()),
         }
     }
 

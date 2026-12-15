@@ -287,7 +287,6 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
                     | Body::SessionMessage(_) => None,
                 },
                 EntryData::Prompt { .. }
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -701,7 +700,6 @@ async fn handoff_seed_honors_compaction_covered_through() -> Result<()> {
                         EntryData::Prompt { prompt, .. } if prompt.text == text => Some(entry.id),
                         EntryData::Prompt { .. }
                         | EntryData::Transcript(_)
-                        | EntryData::ToolUpdate { .. }
                         | EntryData::Run(_)
                         | EntryData::Continued
                         | EntryData::Resumed
@@ -721,7 +719,6 @@ async fn handoff_seed_honors_compaction_covered_through() -> Result<()> {
                     }) => Some((entry.id, compaction)),
                     EntryData::Transcript(_)
                     | EntryData::Prompt { .. }
-                    | EntryData::ToolUpdate { .. }
                     | EntryData::Run(_)
                     | EntryData::Continued
                     | EntryData::Resumed
@@ -786,7 +783,6 @@ async fn handoff_seed_honors_compaction_covered_through() -> Result<()> {
                 }) if entry.id == unknown_compaction => Some(compaction.covered_through),
                 EntryData::Transcript(_)
                 | EntryData::Prompt { .. }
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -1271,7 +1267,6 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
                 EntryData::Run(end) => Some(end),
                 EntryData::Prompt { .. }
                 | EntryData::Transcript(_)
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Continued
                 | EntryData::Resumed
                 | EntryData::TaskResult { .. }
@@ -1466,21 +1461,29 @@ async fn partial_prose_survives_a_crash_once() -> Result<()> {
             request_id: None,
         })
         .await?;
-    let wait_for_text = async |expected: &str| -> Result<EntryId> {
+    let wait_for_text = async |expected: &str| -> Result<(EntryId, u64)> {
         loop {
             let entries = all_entries(&client, thread).await?;
             if let [(id, text)] = prose_segments(&entries).as_slice()
                 && *text == expected
             {
-                return Ok(*id);
+                let rev = entries
+                    .iter()
+                    .find(|entry| entry.id == *id)
+                    .map_or(0, |entry| entry.rev);
+                return Ok((*id, rev));
             }
             time::sleep(Duration::from_millis(20)).await;
         }
     };
     let checkpoints = time::timeout(Duration::from_secs(10), async {
-        let id = wait_for_text("before ").await?;
+        let (id, rev) = wait_for_text("before ").await?;
         fs::write(&releases[0], "")?;
-        ensure!(wait_for_text("before the crash").await? == id);
+        let (same, later) = wait_for_text("before the crash").await?;
+        ensure!(
+            same == id && later > rev,
+            "the prose checkpoint changed id or did not increment its revision: {id}@{rev} -> {same}@{later}"
+        );
         Ok::<_, anyhow::Error>(id)
     })
     .await;
@@ -1500,6 +1503,282 @@ async fn partial_prose_survives_a_crash_once() -> Result<()> {
         "unexpected recovered prose: {prose:?}"
     );
     Ok(())
+}
+
+fn has_in_progress_compaction(entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            EntryData::Transcript(TranscriptEntry {
+                body: Body::Compaction(compaction),
+                ..
+            }) if compaction.status == viz_client::protocol::CompactionStatus::InProgress
+        )
+    })
+}
+
+fn overlap_has_tool(entries: &[Entry], title: &str) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            EntryData::Transcript(TranscriptEntry {
+                body: Body::Tool(call),
+                ..
+            }) if call.title == title
+        )
+    })
+}
+
+fn overlap_has_prose(entries: &[Entry], needle: &str) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            EntryData::Transcript(TranscriptEntry {
+                body: Body::Text(segment),
+                ..
+            }) if segment.text.contains(needle)
+        )
+    })
+}
+
+fn overlap_release_gate(
+    gates: &mut [bool; 4],
+    gate: &Path,
+    index: usize,
+    ready: bool,
+) -> Result<()> {
+    if ready && !gates[index] {
+        gates[index] = true;
+        fs::write(format!("{}.{index}", gate.display()), "")?;
+    }
+    Ok(())
+}
+
+/// A thought followed by an in-progress compaction commits in `EntryId` order,
+/// the completed compaction updates the in-progress entry in place, and the
+/// live overlay never duplicates it.
+#[tokio::test]
+async fn streamed_compaction_updates_in_place_without_a_live_duplicate() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = writer.request(&LaunchThread::default()).await?.thread;
+        let Some(Change::ThreadSnapshot { state, .. }) = viewer.watch_thread(thread).await? else {
+            bail!("missing thread baseline");
+        };
+        let mut watched = viz_transcript::Transcript::from_entries(
+            &state.page.entries,
+            state.page.before,
+        );
+        let gate = daemon.root.path().join("stream-compact");
+        send(
+            &writer,
+            thread,
+            &format!("stream-compact {}", gate.display()),
+        )
+        .await?;
+        let mut committed_ids = Vec::new();
+        let mut released = false;
+        loop {
+            let change = time::timeout(Duration::from_secs(10), viewer.recv())
+                .await
+                .context("timed out waiting for the streamed compaction")?
+                .context("thread watch closed before the turn ended")?;
+            let Change::Thread {
+                change: ThreadChange::Upsert(entries),
+                ..
+            } = change
+            else {
+                continue;
+            };
+            record_entry_ids(&mut committed_ids, &entries);
+            watched.append(&entries);
+            if !released && has_in_progress_compaction(&entries) {
+                let state = writer.request(&ReadThreadState { thread }).await?.state;
+                ensure!(
+                    state
+                        .live
+                        .as_ref()
+                        .is_none_or(|live| !live.entries.iter().any(|entry| matches!(entry.body, Body::Compaction(_)))),
+                    "the live overlay duplicated a committed compaction: {:?}",
+                    state.live
+                );
+                fs::write(&gate, "")?;
+                released = true;
+            }
+            if entries
+                .iter()
+                .any(|entry| matches!(entry.data, EntryData::Run(_)))
+            {
+                break;
+            }
+        }
+        ensure!(released, "the in-progress compaction never committed");
+        let fresh_entries = paginated_entries(&writer, thread, 2).await?;
+        let fresh = viz_transcript::Transcript::from_entries(&fresh_entries, None);
+        let fresh_ids: Vec<EntryId> = fresh_entries.iter().map(|entry| entry.id).collect();
+        ensure!(
+            committed_ids == fresh_ids,
+            "watch order {committed_ids:?} differed from fresh pagination order {fresh_ids:?}"
+        );
+        ensure!(
+            watched.items == fresh.items,
+            "watched transcript {:?} differed from fresh fold {:?}",
+            watched.items,
+            fresh.items
+        );
+        let compactions: Vec<_> = fresh
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                viz_transcript::TimelineItem::Compaction(compaction) => Some(compaction),
+                viz_transcript::TimelineItem::User(_)
+                | viz_transcript::TimelineItem::Text { .. }
+                | viz_transcript::TimelineItem::Thinking { .. }
+                | viz_transcript::TimelineItem::Tool(_)
+                | viz_transcript::TimelineItem::Plan(_)
+                | viz_transcript::TimelineItem::Media(_)
+                | viz_transcript::TimelineItem::SessionMessage(_)
+                | viz_transcript::TimelineItem::Continued { .. }
+                | viz_transcript::TimelineItem::TurnStatus { .. }
+                | viz_transcript::TimelineItem::TaskResult(_)
+                | viz_transcript::TimelineItem::Notice { .. }
+                | viz_transcript::TimelineItem::TurnEnd(_) => None,
+            })
+            .collect();
+        ensure!(
+            compactions.len() == 1
+                && compactions[0].status == viz_client::protocol::CompactionStatus::Completed
+                && compactions[0].summary == "streamed gist",
+            "the compaction was not updated in place: {compactions:?}"
+        );
+        let thought = fresh.items.iter().position(|item| {
+            matches!(
+                item,
+                viz_transcript::TimelineItem::Thinking { text, .. }
+                    if text.contains("thinking before compaction")
+            )
+        });
+        let compaction = fresh
+            .items
+            .iter()
+            .position(|item| matches!(item, viz_transcript::TimelineItem::Compaction(_)));
+        ensure!(
+            thought.is_some() && thought < compaction,
+            "the thought did not commit before the compaction: thought={thought:?}, compaction={compaction:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("streamed compaction test timed out")?
+}
+
+/// Overlapping long tools with prose between them commit in `EntryId` order:
+/// a continuously watched transcript and freshly paginated history fold to
+/// the exact same entry order.
+#[tokio::test]
+async fn overlapping_tools_keep_commit_order_and_paginated_order_identical() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = writer.request(&LaunchThread::default()).await?.thread;
+        let Some(Change::ThreadSnapshot { state, .. }) = viewer.watch_thread(thread).await? else {
+            bail!("missing thread baseline");
+        };
+        let mut watched = viz_transcript::Transcript::from_entries(
+            &state.page.entries,
+            state.page.before,
+        );
+        let gate = daemon.root.path().join("overlap");
+        send(&writer, thread, &format!("overlap {}", gate.display())).await?;
+
+        let mut gates = [false; 4];
+        let mut committed_ids = Vec::new();
+        loop {
+            let change = time::timeout(Duration::from_secs(10), viewer.recv())
+                .await
+                .context("timed out waiting for overlapping output")?
+                .context("thread watch closed before the turn ended")?;
+            let Change::Thread {
+                change: ThreadChange::Upsert(entries),
+                ..
+            } = change
+            else {
+                continue;
+            };
+            record_entry_ids(&mut committed_ids, &entries);
+            watched.append(&entries);
+            for (index, ready) in [
+                (0, overlap_has_tool(&entries, "first long tool")),
+                (1, overlap_has_prose(&entries, "between tools")),
+                (2, overlap_has_tool(&entries, "second long tool")),
+                (3, overlap_has_tool(&entries, "first long tool done")),
+            ] {
+                overlap_release_gate(&mut gates, &gate, index, ready)?;
+            }
+            if entries
+                .iter()
+                .any(|entry| matches!(entry.data, EntryData::Run(_)))
+            {
+                break;
+            }
+        }
+        ensure!(
+            gates.iter().all(|&released| released),
+            "not all overlap gates were released: {gates:?}"
+        );
+
+        let fresh_entries = paginated_entries(&writer, thread, 2).await?;
+        let fresh = viz_transcript::Transcript::from_entries(&fresh_entries, None);
+        let fresh_ids: Vec<EntryId> = fresh_entries.iter().map(|entry| entry.id).collect();
+        ensure!(
+            committed_ids == fresh_ids,
+            "watch commit order {committed_ids:?} differed from fresh pagination order {fresh_ids:?}"
+        );
+        ensure!(
+            watched.items == fresh.items,
+            "watched transcript {:?} differed from fresh fold {:?}",
+            watched.items,
+            fresh.items
+        );
+        let position = |matches: &dyn Fn(&viz_transcript::TimelineItem) -> bool| {
+            fresh.items.iter().position(matches)
+        };
+        let first = position(&|item| {
+            matches!(
+                item,
+                viz_transcript::TimelineItem::Tool(tool) if tool.record.id == "overlap-a"
+            )
+        })
+        .context("the first overlapping tool is missing")?;
+        let prose = position(&|item| {
+            matches!(
+                item,
+                viz_transcript::TimelineItem::Text { text, .. } if text.contains("between tools")
+            )
+        })
+        .context("the intervening prose is missing")?;
+        let second = position(&|item| {
+            matches!(
+                item,
+                viz_transcript::TimelineItem::Tool(tool) if tool.record.id == "overlap-b"
+            )
+        })
+        .context("the second overlapping tool is missing")?;
+        ensure!(
+            first < prose && prose < second,
+            "entries are not in start order: first={first}, prose={prose}, second={second}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("overlapping tools test timed out")?
 }
 
 /// Threads run at once, while a thread's second input waits for its running
@@ -1736,6 +2015,30 @@ async fn a_reconnected_thread_matches_fresh_history_after_a_multipage_outage() -
             loaded_entries.splice(0..0, page.entries);
             before = page.before;
         }
+        let revised: Vec<_> = loaded_entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Transcript(TranscriptEntry {
+                        body: Body::Tool(call),
+                        ..
+                    }) if call.id == "journal-original"
+                )
+            })
+            .collect();
+        ensure!(
+            revised.len() == 1
+                && matches!(
+                    &revised[0].data,
+                    EntryData::Transcript(TranscriptEntry {
+                        body: Body::Tool(call),
+                        ..
+                    }) if call.title == "after disconnect"
+                )
+                && revised[0].rev >= 1,
+            "the revised tool was not stored once in place with a bumped rev: {revised:?}"
+        );
         let loaded = Transcript::from_entries(&loaded_entries, None);
 
         let mut fresh = Transcript::default();
@@ -4106,7 +4409,6 @@ async fn empty_compaction_summary_does_not_drop_earlier_history() -> Result<()> 
                     EntryData::Prompt { prompt, .. } if prompt.text == text => Some(entry.id),
                     EntryData::Prompt { .. }
                     | EntryData::Transcript(_)
-                    | EntryData::ToolUpdate { .. }
                     | EntryData::Run(_)
                     | EntryData::Continued
                     | EntryData::Resumed
@@ -4126,7 +4428,6 @@ async fn empty_compaction_summary_does_not_drop_earlier_history() -> Result<()> 
                 }) => Some(compaction),
                 EntryData::Transcript(_)
                 | EntryData::Prompt { .. }
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -4192,7 +4493,6 @@ async fn forked_compaction_remaps_covered_through() -> Result<()> {
                             }) => Some((entry.id, compaction.covered_through)),
                             EntryData::Transcript(_)
                             | EntryData::Prompt { .. }
-                            | EntryData::ToolUpdate { .. }
                             | EntryData::Run(_)
                             | EntryData::Continued
                             | EntryData::Resumed
@@ -4203,7 +4503,6 @@ async fn forked_compaction_remaps_covered_through() -> Result<()> {
                 }
                 EntryData::Transcript(_)
                 | EntryData::Prompt { .. }
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -4228,7 +4527,6 @@ async fn forked_compaction_remaps_covered_through() -> Result<()> {
                 EntryData::Prompt { prompt, .. } if prompt.text == "compact" => Some(entry.id),
                 EntryData::Prompt { .. }
                 | EntryData::Transcript(_)
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -4245,7 +4543,6 @@ async fn forked_compaction_remaps_covered_through() -> Result<()> {
                 }) => Some(compaction.covered_through),
                 EntryData::Transcript(_)
                 | EntryData::Prompt { .. }
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -4285,7 +4582,6 @@ async fn final_output_entries_sort_before_their_run_end() -> Result<()> {
                 EntryData::Run(_) => Some(entry.id),
                 EntryData::Prompt { .. }
                 | EntryData::Transcript(_)
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Continued
                 | EntryData::Resumed
                 | EntryData::TaskResult { .. }
@@ -4301,7 +4597,6 @@ async fn final_output_entries_sort_before_their_run_end() -> Result<()> {
                 }) if segment.text == answer => Some(entry.id),
                 EntryData::Transcript(_)
                 | EntryData::Prompt { .. }
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -4345,7 +4640,6 @@ async fn forked_spilled_compaction_remaps_its_full_payload() -> Result<()> {
                 }
                 EntryData::Prompt { .. }
                 | EntryData::Transcript(_)
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
@@ -4408,7 +4702,6 @@ async fn forked_spilled_compaction_remaps_its_full_payload() -> Result<()> {
                 }
                 EntryData::Prompt { .. }
                 | EntryData::Transcript(_)
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed

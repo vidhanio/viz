@@ -466,8 +466,10 @@ impl Workspace {
                      WHERE e.thread = ?1
                        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread = ?1
                                        AND r.status IN ('queued', 'running'))
-                       AND e.id > coalesce((SELECT max(through) FROM dreams WHERE bot = ?2), x'')
-                     ORDER BY e.id DESC LIMIT 1",
+                       AND e.seq > coalesce((SELECT max(through_entry.seq) FROM dreams d
+                                            JOIN entries through_entry ON through_entry.id = d.through AND through_entry.thread = ?1
+                                            WHERE d.bot = ?2), 0)
+                     ORDER BY e.seq DESC LIMIT 1",
                     thread_key,
                     handle
                 )
@@ -479,8 +481,10 @@ impl Workspace {
                        AND json_extract(e.data, '$.transcript.body.compaction.status') = 'completed'
                        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread = ?1
                                        AND r.status IN ('queued', 'running'))
-                       AND e.id > coalesce((SELECT max(through) FROM dreams WHERE bot = ?2), x'')
-                     ORDER BY e.id DESC LIMIT 1",
+                       AND e.seq > coalesce((SELECT max(through_entry.seq) FROM dreams d
+                                            JOIN entries through_entry ON through_entry.id = d.through AND through_entry.thread = ?1
+                                            WHERE d.bot = ?2), 0)
+                     ORDER BY e.seq DESC LIMIT 1",
                     thread_key,
                     handle
                 )
@@ -711,10 +715,12 @@ impl Workspace {
         self.db
             .write(move |mut tx| async move {
                 let key = id.stored();
-                let since = last_integrated(&mut tx, &bot).await?;
                 let home = home_of(&mut tx, &bot).await?;
                 let (told, through) = match home {
-                    Some(home) => retell(&mut tx, home, since).await?,
+                    Some(home) => {
+                        let since = last_integrated(&mut tx, &bot, home).await?;
+                        retell(&mut tx, home, since).await?
+                    }
                     None => (None, None),
                 };
                 let checkout = threads::Checkout {
@@ -812,17 +818,23 @@ impl Workspace {
     }
 }
 
-/// The newest home entry the bot's last integrated dream was told of.
+/// The newest entry in `home` that `bot`'s last integrated dream was told of.
+/// An obsolete cursor from a previously deleted home is treated as absent.
 async fn last_integrated(
     db: &mut SqliteConnection,
     bot: &BotHandle,
+    home: ThreadId,
 ) -> Result<Option<EntryId>, Error> {
     let bot = bot.as_str();
+    let home = home.stored();
     let through = sqlx::query_scalar!(
-        "SELECT through FROM dreams WHERE bot = ?1 AND state = 'integrated'
-           AND through IS NOT NULL
-         ORDER BY id DESC LIMIT 1",
-        bot
+        "SELECT d.through FROM dreams d
+         JOIN entries e ON e.id = d.through AND e.thread = ?2
+         WHERE d.bot = ?1 AND d.state = 'integrated'
+           AND d.through IS NOT NULL
+         ORDER BY d.id DESC LIMIT 1",
+        bot,
+        home
     )
     .fetch_optional(&mut *db)
     .await?
@@ -848,7 +860,7 @@ async fn retell(
 ) -> Result<(Option<String>, Option<EntryId>), Error> {
     let home_key = home.stored();
     let newest = sqlx::query_scalar!(
-        "SELECT id FROM entries WHERE thread = ?1 ORDER BY id DESC LIMIT 1",
+        "SELECT id FROM entries WHERE thread = ?1 ORDER BY seq DESC LIMIT 1",
         home_key
     )
     .fetch_optional(&mut *db)

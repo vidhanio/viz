@@ -402,6 +402,7 @@ impl Tx {
         value: T,
     ) -> Result<Commit<T>, Error> {
         let Dirty {
+            entries,
             keys,
             work,
             checkout_paths,
@@ -416,6 +417,23 @@ impl Tx {
             db: &mut self.transaction,
             live: &self.live,
         };
+        if !entries.is_empty() {
+            let mut changed = Vec::with_capacity(entries.len());
+            for id in entries {
+                if let Some(entry) = super::transcript::changed_entry(snapshot.db, id).await? {
+                    changed.push(entry);
+                }
+            }
+            changed.sort_by_key(|(_, entry)| entry.seq);
+            for (thread, entry) in changed {
+                seq += 1;
+                records.push(Record::encode(
+                    seq,
+                    Some(thread),
+                    Payload::Thread(ThreadChange::Upsert(vec![entry])),
+                )?);
+            }
+        }
         for key in keys {
             if let Some((thread, payload)) = broadcast.project(&mut snapshot, key).await? {
                 seq += 1;

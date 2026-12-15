@@ -252,6 +252,7 @@ pub(super) fn history(entries: impl IntoIterator<Item = EntryData>) -> Vec<Entry
             reactions: Vec::new(),
             rev: 0,
             id: EntryId::from_u128(u128::from(id)),
+            seq: id,
             full: None,
             data,
         })

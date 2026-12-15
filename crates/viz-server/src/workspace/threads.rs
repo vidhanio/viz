@@ -1532,8 +1532,9 @@ pub(super) async fn activities(
     let rows = sqlx::query!(
         "SELECT t.id,
             EXISTS (SELECT 1 FROM runs_working WHERE thread = t.id) AS \"working!: bool\",
-            (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL
-                ORDER BY end_entry DESC LIMIT 1) AS last,
+            (SELECT r.status FROM runs r JOIN entries e ON e.id = r.end_entry
+                WHERE r.thread = t.id AND r.end_entry IS NOT NULL
+                ORDER BY e.seq DESC LIMIT 1) AS last,
             (SELECT count(DISTINCT child) FROM delegated_runs
                 WHERE parent = t.id AND status IN ('pending', 'running'))
                 AS \"waiting_on!: i64\",

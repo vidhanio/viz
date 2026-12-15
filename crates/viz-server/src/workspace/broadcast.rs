@@ -138,16 +138,6 @@ impl Publication {
                 };
                 return Ok(Some((Some(thread), Payload::Thread(change))));
             }
-            Key::Entry(entry) => {
-                return Ok(transcript::changed_entry(at.db, entry).await?.map(
-                    |(thread, entry)| {
-                        (
-                            Some(thread),
-                            Payload::Thread(ThreadChange::Upsert(vec![entry])),
-                        )
-                    },
-                ));
-            }
             Key::Draft(draft) => drafts::summary(at.db, draft).await?.map_or(
                 WorkspaceChange::DraftRemoved { draft },
                 |draft| WorkspaceChange::DraftSummaryUpsert {

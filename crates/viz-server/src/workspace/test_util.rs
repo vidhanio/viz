@@ -937,8 +937,11 @@ impl Sim {
         batch: viz_acp::OutputBatch,
         live: Option<LiveTurn>,
     ) -> Result<(), TestError> {
+        assert_eq!(
+            attempt.0.thread, thread,
+            "a publish binds the attempt's own thread"
+        );
         let binding = super::runtime::RunBinding {
-            thread,
             attempt: attempt.0,
             session,
         };

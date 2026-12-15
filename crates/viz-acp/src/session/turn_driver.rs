@@ -122,13 +122,11 @@ pub struct FinalOutput {
 
 /// One batch of a turn's output.
 ///
-/// A turn numbers its batches from 1 in the order it produces them and keeps
-/// each until the caller acknowledges committing it. A batch that comes again
-/// is one whose acknowledgement was lost: a caller that records the highest
-/// number it committed recognizes it.
+/// A turn keeps each batch until the caller acknowledges committing it. A
+/// batch that comes again is one whose acknowledgement was lost; its entries
+/// carry stable entry ids, so committing it again is idempotent.
 #[derive(Debug, Clone)]
 pub struct OutputBatch {
-    pub number: u64,
     /// Entries in commit order.
     pub entries: Vec<Output>,
     /// Session state to persist with the entries, when it changed.
@@ -175,8 +173,6 @@ where
 /// acknowledged committing.
 struct Outbox<'a, P> {
     publish: &'a mut P,
-    /// How many batches the turn has produced.
-    produced: u64,
     unacknowledged: VecDeque<OutputBatch>,
 }
 
@@ -184,16 +180,13 @@ impl<'a, P: Publish> Outbox<'a, P> {
     const fn new(publish: &'a mut P) -> Self {
         Self {
             publish,
-            produced: 0,
             unacknowledged: VecDeque::new(),
         }
     }
 
-    /// Numbers what `batch` carries as the turn's next batch.
+    /// Seals `batch` as the turn's next unacknowledged output.
     fn seal(&mut self, batch: Batch, delivered: Option<DeliveredPrompt>) {
-        self.produced += 1;
         self.unacknowledged.push_back(OutputBatch {
-            number: self.produced,
             entries: batch.entries,
             snapshot: batch.snapshot,
             accepted: batch.accepted,
@@ -258,12 +251,12 @@ struct Ran<E> {
     reason = "`Session` impls split between `bound_session` lifecycle/options and `turn_driver` turn driving; the bound handle lives there"
 )]
 impl Session {
-    /// Runs one prompt turn. `publish` receives its output in numbered
-    /// batches, about every 75 ms, with the live tail that follows each and a
-    /// snapshot when session state changed. The final batch, and any whose
-    /// commit failed, are returned in [`Finished::output`] instead, so the
-    /// caller can commit them with the settlement. A failed commit ends the
-    /// turn. A v2 prompt carries the turn's identity as its idempotency key.
+    /// Runs one prompt turn. `publish` receives its output in batches, about
+    /// every 75 ms, with the live tail that follows each and a snapshot when
+    /// session state changed. The final batch, and any whose commit failed,
+    /// are returned in [`Finished::output`] instead, so the caller can commit
+    /// them with the settlement. A failed commit ends the turn. A v2 prompt
+    /// carries the turn's identity as its idempotency key.
     ///
     /// # Errors
     ///
@@ -765,11 +758,12 @@ impl Session {
     ) -> Result<Action<M::End>> {
         output.absorb(self.drain(M::QUEUE).await?);
         let had_pending = !output.pending.is_empty();
-        let entries = if had_pending {
+        let mut entries = if had_pending {
             output.transcript.apply(mem::take(&mut output.pending))
         } else {
             Vec::new()
         };
+        entries.extend(output.transcript.checkpoint());
         let mut batch = self
             .prepare(
                 entries,

@@ -5,8 +5,8 @@
 use sqlx::Row as _;
 use viz_acp::{DeliveredPrompt, FinalOutput, Finished, Outcome, Output, OutputBatch};
 use viz_protocol::{
-    Body, RequestBody, RunId, RunStatus, Segment, StopReason, StopScope, StopThread, ThreadId,
-    TranscriptEntry,
+    Body, EntryId, RequestBody, RunId, RunStatus, Segment, StopReason, StopScope, StopThread,
+    ThreadId, TranscriptEntry,
 };
 use viz_server::test_util::TestError;
 
@@ -44,17 +44,19 @@ fn final_output() -> FinalOutput {
     FinalOutput {
         session: "session".to_owned(),
         batches: vec![OutputBatch {
-            number: 1,
-            entries: vec![Output::Entry(Box::new(TranscriptEntry {
-                key: "answer".to_owned(),
-                order: 0,
-                body: Body::Text(Segment {
-                    text: "the answer".to_owned(),
-                    message: "answer".to_owned(),
-                    started_at: None,
-                    ended_at: None,
+            entries: vec![Output::Entry {
+                id: EntryId::new(),
+                entry: Box::new(TranscriptEntry {
+                    key: "answer".to_owned(),
+                    order: 0,
+                    body: Body::Text(Segment {
+                        text: "the answer".to_owned(),
+                        message: "answer".to_owned(),
+                        started_at: None,
+                        ended_at: None,
+                    }),
                 }),
-            }))],
+            }],
             snapshot: None,
             accepted: None,
             delivered: None,

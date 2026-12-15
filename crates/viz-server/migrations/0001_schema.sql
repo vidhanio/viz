@@ -226,10 +226,6 @@ CREATE TABLE runs (
     -- continued if it already ran. It is a run of the same thread, so the
     -- two leave together when the thread is deleted, the only way a run is.
     retries BLOB CHECK (length(retries) = 16),
-    -- How many of its turn's numbered output batches are committed. The turn
-    -- holds a batch until its commit is acknowledged, so a batch numbered at
-    -- or below this is one whose acknowledgement was lost.
-    published INTEGER NOT NULL DEFAULT 0 CHECK (published >= 0),
     -- The ACP session and message a v2 harness accepted the run's prompt
     -- as. A v1 harness never confirms a prompt, so its runs have none.
     accepted_session TEXT,
@@ -299,7 +295,7 @@ CREATE TABLE runs (
         AND json_array_length(prompt_json, '$.refs') = 0
         AND prompt_entry IS NULL AND end_entry IS NULL
         AND answer IS NULL AND segment IS NULL AND delivery IS NULL AND steers IS NULL
-        AND published = 0 AND accepted_message IS NULL AND failure_reason IS NULL
+        AND accepted_message IS NULL AND failure_reason IS NULL
         AND usage_context_used IS NULL AND usage_total_tokens IS NULL
         AND usage_cost_amount IS NULL AND stop_requested_at IS NULL
     )),
@@ -339,23 +335,15 @@ SELECT id, thread FROM runs
    AND kind NOT IN ('configure', 'switch', 'open', 'repo');
 
 -- Prompt runs the harness shows it took: it completed, a v2 harness accepted
--- it, or it published output. What a segment's session has seen follows from
+-- it, or it delivered output. What a segment's session has seen follows from
 -- these.
 CREATE VIEW runs_taken AS
 SELECT id, thread, segment, seq FROM runs
  WHERE kind NOT IN ('configure', 'switch', 'open', 'repo')
-   AND (status = 'completed' OR accepted_message IS NOT NULL OR published > 0);
+   AND (status = 'completed' OR accepted_message IS NOT NULL OR delivered_message IS NOT NULL);
 
 -- A run that ended keeps how it ended; recovery and settlement only move a
 -- run forward, and the first settlement wins.
--- Output commits only to the attempt still running, and only forward.
-CREATE TRIGGER runs_publish_while_running
-BEFORE UPDATE OF published ON runs
-WHEN new.published <> old.published
- AND (old.status <> 'running' OR new.published < old.published)
-BEGIN
-    SELECT RAISE(ABORT, 'output commits only forward to a running run');
-END;
 
 -- A resume retries only a prompt that was interrupted, and keeps the link it
 -- was queued with.
@@ -883,19 +871,18 @@ CREATE TABLE entries (
     tool_call TEXT,
     payload_blob TEXT REFERENCES blobs(id),
     payload_bytes INTEGER,
+    -- The last ToolPatch identity applied to a tool entry, so replaying a
+    -- batch whose acknowledgement was lost skips it.
+    last_patch BLOB CHECK (last_patch IS NULL OR length(last_patch) = 16),
     CHECK ((payload_blob IS NULL) = (payload_bytes IS NULL)
        AND (payload_bytes IS NULL OR payload_bytes > 0))
 ) STRICT;
 
--- Each prose segment keeps its identity from the first checkpoint through settlement.
-CREATE UNIQUE INDEX entries_prose ON entries(thread, json_extract(data, '$.transcript.key'))
-    WHERE json_type(data, '$.transcript.body.text') IS NOT NULL;
-CREATE INDEX entries_thread ON entries(thread, id);
-CREATE INDEX entries_tool ON entries(thread, tool_session, tool_call, id DESC)
+CREATE INDEX entries_thread ON entries(thread, seq);
+CREATE INDEX entries_tool ON entries(thread, tool_session, tool_call, seq DESC)
     WHERE tool_session IS NOT NULL;
-CREATE INDEX entries_thread_visible ON entries(thread, id) WHERE kind != 'tool_update';
 CREATE INDEX entries_payload_blob ON entries(payload_blob) WHERE payload_blob IS NOT NULL;
-CREATE INDEX entries_thread_turn_starts ON entries(thread, id)
+CREATE INDEX entries_thread_turn_starts ON entries(thread, seq)
     WHERE kind IN ('prompt', 'continued', 'resumed', 'task_result');
 
 CREATE VIRTUAL TABLE search_entries USING fts5(text);

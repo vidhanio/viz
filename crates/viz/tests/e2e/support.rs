@@ -1203,7 +1203,6 @@ pub async fn latest_run_end(client: &TestClient, thread: ThreadId) -> Result<Run
             EntryData::Run(end) => Some(end),
             EntryData::Prompt { .. }
             | EntryData::Transcript(_)
-            | EntryData::ToolUpdate { .. }
             | EntryData::Continued
             | EntryData::Resumed
             | EntryData::TaskResult { .. }
@@ -1474,7 +1473,6 @@ pub async fn occurrences(client: &TestClient, home: ThreadId) -> Result<Vec<jiff
             } if name == "tick" => Some(*at),
             EntryData::Prompt { .. }
             | EntryData::Transcript(_)
-            | EntryData::ToolUpdate { .. }
             | EntryData::Run(_)
             | EntryData::Continued
             | EntryData::Resumed
@@ -2756,6 +2754,41 @@ pub async fn all_entries(writer: &TestClient, thread: ThreadId) -> Result<Vec<En
     }
 }
 
+pub async fn paginated_entries(
+    client: &TestClient,
+    thread: ThreadId,
+    limit: u16,
+) -> Result<Vec<Entry>> {
+    let mut pages = Vec::new();
+    let mut anchor = EntryAnchor::Latest;
+    loop {
+        let page = client
+            .request(&ListEntries {
+                thread,
+                anchor,
+                limit: Some(limit),
+            })
+            .await?;
+        let before = page.before;
+        pages.push(page);
+        let Some(entry) = before else { break };
+        anchor = EntryAnchor::Before { entry };
+    }
+    let mut entries = Vec::new();
+    for page in pages.iter().rev() {
+        entries.extend(page.entries.iter().cloned());
+    }
+    Ok(entries)
+}
+
+pub fn record_entry_ids(committed: &mut Vec<EntryId>, entries: &[Entry]) {
+    for entry in entries {
+        if !committed.contains(&entry.id) {
+            committed.push(entry.id);
+        }
+    }
+}
+
 pub fn meta_tool_entry(entries: &[Entry]) -> Option<&Entry> {
     entries.iter().find(|entry| {
         let EntryData::Transcript(transcript) = &entry.data else {
@@ -2823,8 +2856,7 @@ pub fn tool_calls<'a>(entries: &'a [Entry], id: &str) -> Vec<&'a ToolCall> {
                     None
                 }
             }
-            EntryData::ToolUpdate { .. }
-            | EntryData::Prompt { .. }
+            EntryData::Prompt { .. }
             | EntryData::Run(_)
             | EntryData::Continued
             | EntryData::Resumed

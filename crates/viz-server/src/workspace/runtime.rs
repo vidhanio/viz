@@ -24,7 +24,7 @@ use super::{
     sessions::{Bound, PresenceUpdate, ReportedSnapshot, persist_snapshot},
     supervisor::{ThreadInbox, Turn},
     threads,
-    transcript::{PreparedEntry, Publication, Publisher},
+    transcript::{PreparedEntry, Publisher},
 };
 use crate::{
     acp::{
@@ -85,7 +85,6 @@ impl Workspace {
         }
         let control = session.control();
         let binding = RunBinding {
-            thread,
             attempt,
             session: session.id(),
         };
@@ -159,7 +158,6 @@ impl Workspace {
             |output| (output.session, output.batches),
         );
         let binding = RunBinding {
-            thread,
             attempt,
             session: &session,
         };
@@ -189,32 +187,24 @@ impl Workspace {
             // Stage the turn's final output first: entry ids sort commits, so
             // every output entry must precede its run's end entry.
             let staged = self.stage(binding, batches, None).await?;
-            let natural_end =
-                PreparedEntry::stage(&self.blobs, &NewEntry::Run(settlement.end.clone())).await?;
+            let natural_end = PreparedEntry::stage(
+                &self.blobs,
+                EntryId::new(),
+                &NewEntry::Run(settlement.end.clone()),
+            )
+            .await?;
             let unresolved = turn.unresolved.clone();
             let ws = Arc::clone(self);
             self.db
                 .write(move |mut tx| async move {
-                    let committed = match staged {
-                        Some(staged) => staged.commit(&mut tx, &ws.catalog, presence).await?,
-                        // Settled already, by recovery: only the turn's
-                        // bookkeeping is left.
-                        None => PublishResult::Fenced,
-                    };
+                    let committed = staged.commit(&mut tx, &ws.catalog, presence).await?;
                     if committed == PublishResult::Committed {
                         for id in unresolved {
                             super::requests::withdraw_gone(&mut tx, thread, id, false).await?;
                         }
                         let watched = Watched::of(tx.is_watched(thread));
                         attempt
-                            .settle_run(
-                                &mut tx,
-                                thread,
-                                settlement,
-                                natural_end,
-                                watched,
-                                delivered,
-                            )
+                            .settle_run(&mut tx, settlement, natural_end, watched, delivered)
                             .await?;
                     }
                     tx.set_live(thread, None);
@@ -248,7 +238,10 @@ impl Workspace {
         };
         let mut natural = Settlement::orphaned();
         natural.end.checkpoint = checkpoint.clone();
-        let prepared = match PreparedEntry::inline(&NewEntry::Run(natural.end.clone())) {
+        let prepared = match PreparedEntry::inline(
+            EntryId::new(),
+            &NewEntry::Run(natural.end.clone()),
+        ) {
             Ok(prepared) => prepared,
             Err(staging) => {
                 tracing::error!(%thread, %run, error = %viz_rpc::report(&staging), "staging an abandoned run");
@@ -263,7 +256,7 @@ impl Workspace {
                 }
                 let watched = Watched::of(tx.is_watched(thread));
                 attempt
-                    .settle_run(&mut tx, thread, natural, prepared, watched, None)
+                    .settle_run(&mut tx, natural, prepared, watched, None)
                     .await?;
                 tx.set_live(thread, None);
                 tx.commit(())
@@ -397,7 +390,6 @@ impl Workspace {
         };
         let id = session.id().to_owned();
         let binding = RunBinding {
-            thread,
             attempt,
             session: &id,
         };
@@ -428,8 +420,8 @@ impl Workspace {
     }
 
     /// Commits a turn's output batches and shows its live tail to watchers.
-    /// A batch already committed is a repeat whose acknowledgement was lost;
-    /// output from a run that has settled is dropped.
+    /// A batch offered again upserts the same entry ids; output from a run
+    /// that has settled is dropped by the fence.
     pub(super) async fn publish(
         self: &Arc<Self>,
         binding: RunBinding<'_>,
@@ -437,13 +429,11 @@ impl Workspace {
         mut live: Option<viz_acp::LiveTurn>,
         presence: PresenceUpdate,
     ) -> Result<(), Error> {
-        let Some(staged) = self.stage(binding, batches, live.as_mut()).await? else {
-            return Ok(());
-        };
+        let staged = self.stage(binding, batches, live.as_mut()).await?;
         let ws = Arc::clone(self);
         self.db
             .write(move |mut tx| async move {
-                let thread = staged.thread;
+                let thread = staged.attempt.thread;
                 if staged.commit(&mut tx, &ws.catalog, presence).await? == PublishResult::Committed
                 {
                     tx.set_live(thread, live);
@@ -457,8 +447,8 @@ impl Workspace {
     /// seen when the turn began, through the turn's real prompt entry; failed,
     /// incomplete, or blank summaries cover nothing.
     fn set_compaction_cutoff(entries: &mut [Output], turn: Option<EntryId>) {
-        for entry in entries {
-            if let Output::Entry(entry) = entry
+        for output in entries {
+            if let Output::Entry { entry, .. } = output
                 && let Body::Compaction(compaction) = &mut entry.body
             {
                 compaction.covered_through = if compaction.status == CompactionStatus::Completed
@@ -472,51 +462,31 @@ impl Workspace {
         }
     }
 
-    /// Removes the bounded prose preview from the live overlay and returns it
-    /// for committed staging; an uncommitted batch drops it as before.
-    fn live_outputs(live: Option<&mut viz_acp::LiveTurn>, committed: bool) -> Vec<Output> {
-        let Some(preview) = live else {
-            return Vec::new();
-        };
-        let entries: Vec<Output> = preview
-            .entries
-            .extract_if(.., |entry| matches!(entry.body, Body::Text(_)))
-            .map(Output::from)
-            .collect();
-        if committed { entries } else { Vec::new() }
+    /// Removes the prose preview from the live overlay; the adapter commits
+    /// the same segment under its stable id with the batch's entries.
+    fn strip_live_prose(live: Option<&mut viz_acp::LiveTurn>) {
+        if let Some(preview) = live {
+            preview
+                .entries
+                .retain(|entry| !matches!(entry.body, Body::Text(_)));
+        }
     }
 
-    /// Stages the batches of the run's output that are not committed yet, or
-    /// Stages the batches of the run's output that are not committed yet, or
-    /// `None` once the run has settled.
+    /// Stages the batches of the run's output for one fenced write.
     async fn stage(
         &self,
         binding: RunBinding<'_>,
         batches: Vec<OutputBatch>,
         mut live: Option<&mut viz_acp::LiveTurn>,
-    ) -> Result<Option<Unpublished>, Error> {
-        let RunBinding {
-            thread,
-            attempt,
-            session,
-        } = binding;
-        let Some(progress) = self
-            .db
-            .read(async move |db| attempt.published(db).await)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let seen = progress.batches;
-        let mut through = seen;
+    ) -> Result<Unpublished, Error> {
+        let RunBinding { attempt, session } = binding;
+        let thread = attempt.thread;
+        let turn = self.db.read(async move |db| attempt.turn(db).await).await?;
         let mut entries = Vec::new();
         let mut snapshot = None;
         let mut accepted = None;
         let mut delivered = None;
-        let mut latest = None;
-        for batch in batches.into_iter().filter(|batch| batch.number > seen) {
-            through = batch.number;
-            latest = batch.delivered.or(latest);
+        for batch in batches {
             if batch.accepted.is_some() || !batch.entries.is_empty() {
                 delivered = batch.delivered.or(delivered);
             }
@@ -525,31 +495,22 @@ impl Workspace {
             snapshot = batch.snapshot.or(snapshot);
             accepted = batch.accepted.or(accepted);
         }
-        // Each ACP publish includes the current bounded prose segment. Store
-        // it under the same batch fence as completed entries and leave only
-        // uncommitted bodies in the live overlay.
-        let preview = Self::live_outputs(live.as_deref_mut(), through > seen);
-        if !preview.is_empty() {
-            delivered = delivered.or(latest);
-            entries.extend(preview);
-        }
-        Self::set_compaction_cutoff(&mut entries, progress.turn);
+        let mut entries = Publisher::coalesce(entries);
+        Self::strip_live_prose(live.as_deref_mut());
+        Self::set_compaction_cutoff(&mut entries, turn);
         self.blobs.extract_media(&mut entries, live).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
             publisher.push(self, thread, session, entry).await?;
         }
-        Ok(Some(Unpublished {
-            thread,
+        Ok(Unpublished {
             attempt,
             session: session.to_owned(),
-            seen,
-            through,
             publications: publisher.finish(),
             snapshot,
             accepted,
             delivered,
-        }))
+        })
     }
 }
 
@@ -557,22 +518,15 @@ impl Workspace {
 /// attempt is still running, and the ACP session that produced it.
 #[derive(Clone, Copy)]
 pub(super) struct RunBinding<'a> {
-    pub(super) thread: ThreadId,
     pub(super) attempt: BoundAttempt,
     pub(super) session: &'a str,
 }
 
-/// A run's output batches after the ones already committed, staged for one
-/// write.
+/// A run's output staged for one fenced write.
 struct Unpublished {
-    thread: ThreadId,
     attempt: BoundAttempt,
     session: String,
-    /// How many batches were committed when these were staged.
-    seen: u64,
-    /// The number of the last batch staged.
-    through: u64,
-    publications: Vec<Publication>,
+    publications: Vec<PreparedEntry>,
     snapshot: Option<SessionSnapshot>,
     /// The message a v2 harness accepted the run's prompt as.
     accepted: Option<String>,
@@ -582,19 +536,14 @@ struct Unpublished {
 
 impl Unpublished {
     /// Commits the staged output if its attempt still runs in its open
-    /// segment with the batches seen committed, returning whether it did.
+    /// segment, returning whether it did.
     async fn commit(
         self,
         tx: &mut Tx,
         catalog: &Catalogs,
         presence: PresenceUpdate,
     ) -> Result<PublishResult, Error> {
-        if self
-            .attempt
-            .advance_published(tx, self.seen, self.through)
-            .await?
-            == PublishResult::Fenced
-        {
+        if self.attempt.fence(tx).await? == PublishResult::Fenced {
             return Ok(PublishResult::Fenced);
         }
         if let Some(delivered) = self.delivered {
@@ -602,15 +551,17 @@ impl Unpublished {
         }
         if let Some(snapshot) = self.snapshot {
             let report = ReportedSnapshot { snapshot, presence };
-            persist_snapshot(tx, self.thread, report, None, catalog).await?;
+            persist_snapshot(tx, self.attempt.thread, report, None, catalog).await?;
         }
         if let Some(message) = &self.accepted {
             self.attempt
                 .record_acceptance(tx, &self.session, message)
                 .await?;
         }
-        for publication in self.publications {
-            publication.publish(tx, self.thread, &self.session).await?;
+        for prepared in self.publications {
+            prepared
+                .upsert(tx, self.attempt.thread, Some(&self.session))
+                .await?;
         }
         Ok(PublishResult::Committed)
     }

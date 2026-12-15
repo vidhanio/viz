@@ -12,13 +12,13 @@ use sqlx::SqliteConnection;
 use viz_protocol::{
     BlobDigest, Body, Compaction, ContentBlock, ContentKind, EntryAnchor, EntryData, EntryId,
     LiveTurn, Media, Plan, PlanContent, Segment, SessionMessageRecord, ThreadId, ToolCall,
-    ToolContent, ToolDiff, TranscriptEntry, limits, starts_turn,
+    ToolContent, ToolDiff, TranscriptEntry, limits,
 };
 use viz_transcript::Seed;
 
 use super::{Workspace, db::Tx, entry_store, threads::require_thread};
 use crate::{
-    acp::Output,
+    acp::{Output, ToolPatch},
     error::Error,
     wire::{Entry, EntryPage, NewEntry, SearchHit},
     workspace::{
@@ -32,7 +32,6 @@ const fn kind(data: &NewEntry) -> &'static str {
     match data {
         NewEntry::Prompt { .. } => "prompt",
         NewEntry::Transcript(_) => "transcript",
-        NewEntry::ToolUpdate { .. } => "tool_update",
         NewEntry::Run(_) => "run",
         NewEntry::Continued => "continued",
         NewEntry::Resumed => "resumed",
@@ -58,10 +57,12 @@ pub(in crate::workspace) struct PreparedEntry {
     payload: Option<SpilledPayload>,
     /// The blobs the full entry names, for `blob_refs`.
     blobs: Vec<BlobDigest>,
+    /// The last `ToolPatch` identity this entry records, when it stores one.
+    last_patch: Option<EntryId>,
 }
 
 impl PreparedEntry {
-    pub(in crate::workspace) fn inline(data: &NewEntry) -> Result<Self, Error> {
+    pub(in crate::workspace) fn inline(id: EntryId, data: &NewEntry) -> Result<Self, Error> {
         let tool_call = match data {
             NewEntry::Transcript(TranscriptEntry {
                 body: Body::Tool(call),
@@ -69,7 +70,6 @@ impl PreparedEntry {
             }) => Some(call.id.clone()),
             NewEntry::Transcript(_)
             | NewEntry::Prompt { .. }
-            | NewEntry::ToolUpdate { .. }
             | NewEntry::Run(_)
             | NewEntry::Continued
             | NewEntry::Resumed
@@ -77,13 +77,14 @@ impl PreparedEntry {
             | NewEntry::Reply { .. } => None,
         };
         Ok(Self {
-            id: EntryId::new(),
+            id,
             data: entry_store::encode(data)?,
             kind: kind(data),
             tool_call,
             search_text: indexed_text(data).map(str::to_owned),
             payload: None,
             blobs: entry_store::blobs(data),
+            last_patch: None,
         })
     }
 
@@ -94,9 +95,10 @@ impl PreparedEntry {
 
     pub(in crate::workspace) async fn stage(
         blobs: &BlobStore,
+        id: EntryId,
         data: &NewEntry,
     ) -> Result<Self, Error> {
-        let mut prepared = Self::inline(data)?;
+        let mut prepared = Self::inline(id, data)?;
         if prepared.data.len() > limits::ENTRY_WIRE_BUDGET {
             let mut projected = data.clone();
             project_data(&mut projected, limits::ENTRY_WIRE_BUDGET);
@@ -133,11 +135,12 @@ impl PreparedEntry {
         let thread_key = thread.stored();
         let blob = self.payload_id();
         let size = self.payload_bytes();
+        let patch_key = self.last_patch.map(StoredId::stored);
         let tool_session = session.filter(|_| self.tool_call.is_some());
         let seq = sqlx::query_scalar!(
             "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
-                payload_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                payload_bytes, last_patch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              RETURNING seq AS \"seq!: i64\"",
             id_key,
             thread_key,
@@ -147,6 +150,7 @@ impl PreparedEntry {
             self.tool_call,
             blob,
             size,
+            patch_key,
         )
         .fetch_one(&mut **tx)
         .await?;
@@ -156,6 +160,70 @@ impl PreparedEntry {
             index(tx, seq, &text).await?;
         }
         Ok(id)
+    }
+
+    /// Commits this entry under its id: inserts it when absent, or updates
+    /// its row in place with `rev = rev + 1` when its content changed.
+    pub(super) async fn upsert(
+        self,
+        tx: &mut Tx,
+        thread: ThreadId,
+        session: Option<&str>,
+    ) -> Result<(), Error> {
+        let id = self.id;
+        let id_key = id.stored();
+        let existing = sqlx::query!(
+            "SELECT thread, data, payload_blob, payload_bytes, last_patch FROM entries
+             WHERE id = ?1",
+            id_key,
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = existing else {
+            self.insert(tx, thread, session).await?;
+            return Ok(());
+        };
+        if ThreadId::from_stored(&row.thread)? != thread {
+            return Err(Error::corrupt(format_args!(
+                "entry {id} belongs to another thread"
+            )));
+        }
+        let patch_key = self.last_patch.map(StoredId::stored);
+        if row.data == self.data
+            && row.payload_blob.as_deref() == self.payload_id()
+            && row.payload_bytes == self.payload_bytes()
+            && (patch_key.is_none() || row.last_patch == patch_key)
+        {
+            return Ok(());
+        }
+        let thread_key = thread.stored();
+        let data = self.data.as_str();
+        let blob = self.payload_id();
+        let size = self.payload_bytes();
+        let seq = sqlx::query_scalar!(
+            "UPDATE entries SET data = ?2, rev = rev + 1, payload_blob = ?3, payload_bytes = ?4,
+                    last_patch = COALESCE(?5, last_patch)
+             WHERE id = ?1 AND thread = ?6
+             RETURNING seq AS \"seq!: i64\"",
+            id_key,
+            data,
+            blob,
+            size,
+            patch_key.as_deref(),
+            thread_key,
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Error::corrupt("missing transcript entry"))?;
+        tx.dirty.entry(id);
+        self.name_blobs(tx, id).await?;
+        if let Some(text) = &self.search_text {
+            sqlx::query!("DELETE FROM search_entries WHERE rowid = ?1", seq)
+                .execute(&mut **tx)
+                .await?;
+            index(tx, seq, text).await?;
+        }
+        Ok(())
     }
 
     /// Records the blobs this entry names and its spilled payload against
@@ -194,43 +262,41 @@ impl PreparedEntry {
     }
 }
 
+/// Whether a cloned entry reuses or rewrites its spilled payload blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClonedPayload {
+    Reuse,
+    Rewrite,
+}
+
 /// Remaps a cloned entry's stored JSON: a compaction's covered entry follows
 /// the cloned entry ids, and disappears when its target is outside the slice.
-/// Also reports whether a spilled compaction payload must be rewritten too.
 fn clone_entry_data(
     data: String,
     map: &HashMap<EntryId, EntryId>,
-) -> Result<(String, bool), Error> {
+) -> Result<(String, ClonedPayload), Error> {
     match entry_store::decode(data.as_bytes())? {
-        EntryData::Transcript(mut entry) if matches!(entry.body, Body::Compaction(_)) => {
-            let remapped = match &mut entry.body {
-                Body::Compaction(compaction) if compaction.covered_through.is_some() => {
-                    compaction.covered_through = compaction
-                        .covered_through
-                        .and_then(|covered| map.get(&covered).copied());
-                    true
-                }
-                Body::Compaction(_)
-                | Body::Thought(_)
-                | Body::Media(_)
-                | Body::Text(_)
-                | Body::Tool(_)
-                | Body::Plan(_)
-                | Body::SessionMessage(_) => false,
+        EntryData::Transcript(mut entry) => {
+            let Body::Compaction(compaction) = &mut entry.body else {
+                return Ok((data, ClonedPayload::Reuse));
             };
+            if compaction.covered_through.is_none() {
+                return Ok((data, ClonedPayload::Reuse));
+            }
+            compaction.covered_through = compaction
+                .covered_through
+                .and_then(|covered| map.get(&covered).copied());
             Ok((
                 entry_store::encode(&EntryData::Transcript(entry))?,
-                remapped,
+                ClonedPayload::Rewrite,
             ))
         }
-        EntryData::Transcript(_)
-        | EntryData::Prompt { .. }
-        | EntryData::ToolUpdate { .. }
+        EntryData::Prompt { .. }
         | EntryData::Run(_)
         | EntryData::Continued
         | EntryData::Resumed
         | EntryData::TaskResult { .. }
-        | EntryData::Reply { .. } => Ok((data, false)),
+        | EntryData::Reply { .. } => Ok((data, ClonedPayload::Reuse)),
     }
 }
 
@@ -274,7 +340,7 @@ pub(in crate::workspace) async fn append_answer_text(
     thread: ThreadId,
     text: &str,
 ) -> Result<(), Error> {
-    let entry = PreparedEntry::inline(&EntryData::Transcript(TranscriptEntry {
+    let data = EntryData::Transcript(TranscriptEntry {
         key: "answer".to_owned(),
         order: 0,
         body: Body::Text(Segment {
@@ -283,12 +349,13 @@ pub(in crate::workspace) async fn append_answer_text(
             started_at: None,
             ended_at: None,
         }),
-    }))?;
+    });
+    let entry = PreparedEntry::inline(EntryId::new(), &data)?;
     entry.insert(tx, thread, None).await?;
     Ok(())
 }
 
-/// Clones all visible entries of `source` into `dest`, preserving order, blob
+/// Clones all entries of `source` into `dest`, preserving order, blob
 /// references, spilled payload references, and full-text search index entries.
 /// Returns a map from source `EntryId` to newly allocated destination
 /// `EntryId`.
@@ -308,10 +375,11 @@ pub(in crate::workspace) async fn clone_entries(
     let source_key = source.stored();
     let dest_key = dest.stored();
     let rows = sqlx::query!(
-        "SELECT seq, id, tool_session, data, rev, kind, tool_call, payload_blob, payload_bytes
+        "SELECT seq, id, tool_session, data, rev, kind, tool_call, payload_blob, payload_bytes,
+            last_patch
          FROM entries
-         WHERE thread = ?1 AND kind <> 'tool_update'
-         ORDER BY id ASC",
+         WHERE thread = ?1
+         ORDER BY seq ASC",
         source_key,
     )
     .fetch_all(&mut *db)
@@ -322,9 +390,9 @@ pub(in crate::workspace) async fn clone_entries(
         let new_id = EntryId::new();
         let new_key = new_id.stored();
         let tool_session = row.tool_session.as_ref().and(session_id);
-        let (data, spilled_compaction) = clone_entry_data(row.data, &map)?;
+        let (data, cloned_payload) = clone_entry_data(row.data, &map)?;
         let (payload_blob, payload_bytes) = match (&row.payload_blob, row.payload_bytes) {
-            (Some(blob), Some(bytes)) if spilled_compaction => {
+            (Some(blob), Some(bytes)) if cloned_payload == ClonedPayload::Rewrite => {
                 let (blob, bytes) =
                     rewrite_compaction_payload(db, blobs, blob, bytes, &map).await?;
                 (Some(blob), Some(bytes))
@@ -337,10 +405,11 @@ pub(in crate::workspace) async fn clone_entries(
                 ));
             }
         };
+        let last_patch = row.last_patch.as_deref();
         let new_seq = sqlx::query_scalar!(
             "INSERT INTO entries (id, thread, tool_session, data, rev, kind, tool_call,
-                payload_blob, payload_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                payload_blob, payload_bytes, last_patch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              RETURNING seq AS \"seq!: i64\"",
             new_key,
             dest_key,
@@ -351,6 +420,7 @@ pub(in crate::workspace) async fn clone_entries(
             row.tool_call,
             payload_blob,
             payload_bytes,
+            last_patch,
         )
         .fetch_one(&mut *db)
         .await?;
@@ -455,52 +525,55 @@ pub(super) async fn entry_payload(
     ))
 }
 
-/// One transcript output, staged and ready to commit with
-/// [`Publication::publish`].
-pub(in crate::workspace) struct Publication {
-    target: Destination,
-    prepared: PreparedEntry,
-}
-
-enum Destination {
-    Entry(Box<NewEntry>),
-    Revision(EntryId),
-}
-
-/// The tool entry a report revises.
-enum Target {
-    /// Committed before this batch, with its stored id and current record.
-    Stored(EntryId, TranscriptEntry),
-    /// Created earlier in this batch: the report folds into it before it is
-    /// written, so it never needs an id before commit.
-    Pending(usize),
-}
-
-/// Stages a batch of harness output for one write, folding tool reports into
-/// the tool entries they revise.
+/// Stages a batch of harness output for one write.
 ///
-/// New entries get their ids when [`Publication::publish`] inserts them, on
-/// the writer: transcript order is commit order, so a watch that has seen an
-/// entry has seen every entry committed before it. Only a thread's own worker
-/// writes its tool entries, so the stored entry a report revises can be read
-/// before the write that publishes the revision.
+/// Entries keep the ids the adapter minted for them; repeated snapshots for
+/// the same entry id collapse to the last one in the batch, and a batch
+/// offered again upserts the same rows instead of duplicating them. Tool
+/// reports for calls committed before this batch merge into their stored
+/// record; the last applied patch id makes their replay a no-op.
 #[derive(Default)]
 pub(in crate::workspace) struct Publisher {
-    tools: HashMap<String, Target>,
-    staged: Vec<Publication>,
+    entries: HashMap<EntryId, usize>,
+    tools: HashMap<String, ToolEntry>,
+    staged: Vec<PreparedEntry>,
+}
+
+/// A tool entry's current stored or staged snapshot.
+struct ToolEntry {
+    id: EntryId,
+    entry: TranscriptEntry,
+    last_patch: Option<EntryId>,
 }
 
 impl Publisher {
+    /// Keeps only the latest snapshot of each entry id, at its first position,
+    /// before any entry is serialized or its payload staged.
+    pub(in crate::workspace) fn coalesce(outputs: Vec<Output>) -> Vec<Output> {
+        let mut positions: HashMap<EntryId, usize> = HashMap::new();
+        let mut coalesced = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            let Output::Entry { id, .. } = &output else {
+                coalesced.push(output);
+                continue;
+            };
+            let id = *id;
+            if let Some(&index) = positions.get(&id) {
+                coalesced[index] = output;
+            } else {
+                positions.insert(id, coalesced.len());
+                coalesced.push(output);
+            }
+        }
+        coalesced
+    }
+
     /// The staged publications, in output order.
-    pub(in crate::workspace) fn finish(self) -> Vec<Publication> {
+    pub(in crate::workspace) fn finish(self) -> Vec<PreparedEntry> {
         self.staged
     }
 
     /// Stages one output.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "pushing an entry indexes tools and stages its payload"
-    )]
     pub(in crate::workspace) async fn push(
         &mut self,
         workspace: &Workspace,
@@ -508,86 +581,104 @@ impl Publisher {
         session: &str,
         output: Output,
     ) -> Result<(), Error> {
-        let blobs = &workspace.blobs;
-        let report = match output {
-            Output::Entry(entry) => return self.push_entry(blobs, *entry).await,
-            Output::ToolPatch(report) => report,
-        };
-        if !self.tools.contains_key(&report.id)
-            && let Some(target) = stored_tool(workspace, thread, session, &report.id).await?
-        {
-            self.tools.insert(report.id.clone(), target);
-        }
-        match self.tools.get_mut(&report.id) {
-            Some(Target::Pending(index)) => {
-                let index = *index;
-                let Publication {
-                    target: Destination::Entry(original),
-                    prepared,
-                } = &mut self.staged[index]
-                else {
-                    return Err(Error::corrupt(
-                        "a pending tool target is not a staged entry",
-                    ));
-                };
-                let NewEntry::Transcript(TranscriptEntry {
-                    body: Body::Tool(record),
-                    ..
-                }) = original.as_mut()
-                else {
-                    return Err(Error::corrupt("a pending tool target is not a tool"));
-                };
-                let updated = report.apply((**record).clone());
-                if updated != **record {
-                    **record = updated;
-                    *prepared = PreparedEntry::stage(blobs, original).await?;
+        match output {
+            Output::Entry { id, entry } => {
+                let entry = *entry;
+                let prepared = PreparedEntry::stage(
+                    &workspace.blobs,
+                    id,
+                    &NewEntry::Transcript(entry.clone()),
+                )
+                .await?;
+                self.stage_entry(id, prepared);
+                if let Body::Tool(call) = &entry.body {
+                    let last_patch = self
+                        .tools
+                        .get(&call.id)
+                        .and_then(|staged| staged.last_patch);
+                    self.tools.insert(
+                        call.id.clone(),
+                        ToolEntry {
+                            id,
+                            entry,
+                            last_patch,
+                        },
+                    );
                 }
             }
-            Some(Target::Stored(prior, original)) => {
-                let Body::Tool(record) = &mut original.body else {
-                    return Err(Error::corrupt("a stored tool target is not a tool"));
-                };
-                let updated = report.apply((**record).clone());
-                if updated == **record {
-                    return Ok(());
-                }
-                let title = (updated.title != record.title).then(|| updated.title.clone());
-                **record = updated;
-                let mut prepared =
-                    PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone())).await?;
-                prepared.search_text = title;
-                self.staged.push(Publication {
-                    target: Destination::Revision(*prior),
-                    prepared,
-                });
-            }
-            None => {
-                let (key, order, id) = (report.key.clone(), report.order, report.id.clone());
-                let record = report.apply(ToolCall::new(id));
-                let entry = TranscriptEntry {
-                    key,
-                    order,
-                    body: Body::Tool(Box::new(record)),
-                };
-                self.push_entry(blobs, entry).await?;
+            Output::ToolPatch(report) => {
+                self.push_patch(workspace, thread, session, report).await?;
             }
         }
         Ok(())
     }
 
-    async fn push_entry(&mut self, blobs: &BlobStore, entry: TranscriptEntry) -> Result<(), Error> {
-        if let Body::Tool(call) = &entry.body {
-            self.tools
-                .insert(call.id.clone(), Target::Pending(self.staged.len()));
+    /// Places `prepared` at the position of any earlier snapshot of `id`.
+    fn stage_entry(&mut self, id: EntryId, prepared: PreparedEntry) {
+        if let Some(&index) = self.entries.get(&id) {
+            self.staged[index] = prepared;
+        } else {
+            let index = self.staged.len();
+            self.staged.push(prepared);
+            self.entries.insert(id, index);
         }
-        let data = Box::new(NewEntry::Transcript(entry));
-        let prepared = PreparedEntry::stage(blobs, &data).await?;
-        self.staged.push(Publication {
-            target: Destination::Entry(data),
-            prepared,
-        });
+    }
+
+    async fn push_patch(
+        &mut self,
+        workspace: &Workspace,
+        thread: ThreadId,
+        session: &str,
+        report: Box<ToolPatch>,
+    ) -> Result<(), Error> {
+        let call_id = report.id.clone();
+        if !self.tools.contains_key(&call_id) {
+            let target = stored_tool(workspace, thread, session, &call_id)
+                .await?
+                .unwrap_or_else(|| ToolEntry {
+                    id: EntryId::new(),
+                    entry: TranscriptEntry {
+                        key: report.key.clone(),
+                        order: report.order,
+                        body: Body::Tool(Box::new(ToolCall::new(call_id.clone()))),
+                    },
+                    last_patch: None,
+                });
+            self.tools.insert(call_id.clone(), target);
+        }
+        let patch_id = report.patch_id;
+        let (id, updated) = {
+            let target = self
+                .tools
+                .get_mut(&call_id)
+                .ok_or_else(|| Error::corrupt("missing staged tool target"))?;
+            if target.last_patch == Some(patch_id) {
+                return Ok(());
+            }
+            let Body::Tool(record) = &mut target.entry.body else {
+                return Err(Error::corrupt("a staged tool target is not a tool"));
+            };
+            let updated = report.apply((**record).clone());
+            if updated == **record {
+                return Ok(());
+            }
+            **record = updated;
+            target.last_patch = Some(patch_id);
+            (target.id, target.entry.clone())
+        };
+        let mut prepared =
+            PreparedEntry::stage(&workspace.blobs, id, &NewEntry::Transcript(updated)).await?;
+        prepared.last_patch = Some(patch_id);
+        self.stage_entry(id, prepared);
         Ok(())
     }
+}
+
+struct StoredToolRow {
+    id: EntryId,
+    last_patch: Option<EntryId>,
+    payload: EntryPayload,
+    file: Option<BlobFile>,
 }
 
 /// The latest stored entry for tool call `call` in `session`, if it is a tool
@@ -597,22 +688,51 @@ async fn stored_tool(
     thread: ThreadId,
     session: &str,
     call: &str,
-) -> Result<Option<Target>, Error> {
+) -> Result<Option<ToolEntry>, Error> {
+    let Some(row) = stored_tool_row(workspace, thread, session, call).await? else {
+        return Ok(None);
+    };
+    let StoredToolRow {
+        id,
+        last_patch,
+        payload,
+        file,
+    } = row;
+    Ok(match payload.read(file).await? {
+        NewEntry::Transcript(entry) if matches!(entry.body, Body::Tool(_)) => Some(ToolEntry {
+            id,
+            entry,
+            last_patch,
+        }),
+        NewEntry::Transcript(_)
+        | NewEntry::Prompt { .. }
+        | NewEntry::Run(_)
+        | NewEntry::Continued
+        | NewEntry::Resumed
+        | NewEntry::TaskResult { .. }
+        | NewEntry::Reply { .. } => None,
+    })
+}
+
+async fn stored_tool_row(
+    workspace: &Workspace,
+    thread: ThreadId,
+    session: &str,
+    call: &str,
+) -> Result<Option<StoredToolRow>, Error> {
     let (session, call) = (session.to_owned(), call.to_owned());
     let blobs = workspace.blobs.clone();
-    let previous = workspace
+    workspace
         .db
         .read(async move |db| {
             let thread_key = thread.stored();
-            let session_value = session;
-            let call_value = call;
             let prior = sqlx::query!(
-                "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
+                "SELECT id, data, payload_blob, payload_bytes, last_patch FROM entries
                  WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
-                 ORDER BY id DESC LIMIT 1",
+                 ORDER BY seq DESC LIMIT 1",
                 thread_key,
-                session_value,
-                call_value,
+                session,
+                call,
             )
             .fetch_optional(&mut *db)
             .await?;
@@ -629,101 +749,25 @@ async fn stored_tool(
                             .payload_bytes
                             .map(|size| u64::try_from(size).map_err(Error::corrupt))
                             .transpose()?,
-                        rev: row.rev.cast_unsigned(),
+                        rev: 0,
                     };
-                    let entry = EntryId::from_stored(&row.id)?;
+                    let id = EntryId::from_stored(&row.id)?;
+                    let last_patch = row
+                        .last_patch
+                        .as_deref()
+                        .map(EntryId::from_stored)
+                        .transpose()?;
                     let file = payload.open(&blobs)?;
-                    Ok((entry, payload, file))
+                    Ok(StoredToolRow {
+                        id,
+                        last_patch,
+                        payload,
+                        file,
+                    })
                 })
                 .transpose()
         })
-        .await?;
-    let Some((previous, payload, file)) = previous else {
-        return Ok(None);
-    };
-    Ok(match payload.read(file).await? {
-        NewEntry::Transcript(entry) if matches!(entry.body, Body::Tool(_)) => {
-            Some(Target::Stored(previous, entry))
-        }
-        NewEntry::Transcript(_)
-        | NewEntry::Prompt { .. }
-        | NewEntry::ToolUpdate { .. }
-        | NewEntry::Run(_)
-        | NewEntry::Continued
-        | NewEntry::Resumed
-        | NewEntry::TaskResult { .. }
-        | NewEntry::Reply { .. } => None,
-    })
-}
-
-impl Publication {
-    pub(in crate::workspace) async fn publish(
-        self,
-        tx: &mut Tx,
-        thread: ThreadId,
-        session: &str,
-    ) -> Result<(), Error> {
-        let prepared = self.prepared;
-        let id = match self.target {
-            Destination::Revision(id) => id,
-            Destination::Entry(entry) => {
-                // Resolve on the writer: a checkpoint and its completion can
-                // arrive together when the outbox retries a batch.
-                let prior = if let NewEntry::Transcript(TranscriptEntry {
-                    key,
-                    body: Body::Text(_),
-                    ..
-                }) = entry.as_ref()
-                {
-                    let thread_key = thread.stored();
-                    sqlx::query!(
-                        "SELECT id, data FROM entries
-                         WHERE thread = ?1 AND json_extract(data, '$.transcript.key') = ?2
-                           AND json_type(data, '$.transcript.body.text') IS NOT NULL",
-                        thread_key,
-                        key,
-                    )
-                    .fetch_optional(&mut **tx)
-                    .await?
-                } else {
-                    None
-                };
-                let Some(row) = prior else {
-                    prepared.insert(tx, thread, Some(session)).await?;
-                    return Ok(());
-                };
-                if row.data == prepared.data {
-                    return Ok(());
-                }
-                EntryId::from_stored(&row.id)?
-            }
-        };
-        let blob_value = prepared.payload_id();
-        let bytes_value = prepared.payload_bytes();
-        let id_key = id.stored();
-        let prepared_data = prepared.data.as_str();
-        let seq = sqlx::query_scalar!(
-            "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
-                    rev = rev + 1
-                 WHERE id = ?1 RETURNING seq AS \"seq!: i64\"",
-            id_key,
-            prepared_data,
-            blob_value,
-            bytes_value,
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| Error::corrupt("missing transcript entry"))?;
-        tx.dirty.entry(id);
-        prepared.name_blobs(tx, id).await?;
-        if let Some(text) = &prepared.search_text {
-            sqlx::query!("DELETE FROM search_entries WHERE rowid = ?1", seq)
-                .execute(&mut **tx)
-                .await?;
-            index(tx, seq, text).await?;
-        }
-        Ok(())
-    }
+        .await
 }
 
 fn indexed_text(data: &NewEntry) -> Option<&str> {
@@ -737,10 +781,7 @@ fn indexed_text(data: &NewEntry) -> Option<&str> {
             Body::SessionMessage(message) => &message.text,
             Body::Plan(_) | Body::Media(_) => return None,
         },
-        NewEntry::ToolUpdate { .. }
-        | NewEntry::Run(_)
-        | NewEntry::Continued
-        | NewEntry::Resumed => return None,
+        NewEntry::Run(_) | NewEntry::Continued | NewEntry::Resumed => return None,
     })
 }
 
@@ -772,6 +813,7 @@ enum Direction {
 /// An entry row, before its stored encoding is decoded.
 #[derive(Debug, sqlx::FromRow)]
 struct SizedRow {
+    seq: i64,
     id: Vec<u8>,
     data: String,
     payload_bytes: Option<i64>,
@@ -788,6 +830,7 @@ impl SizedRow {
         Ok((
             Entry {
                 id,
+                seq: u64::try_from(self.seq).map_err(Error::corrupt)?,
                 reactions: serde_json::from_str(&self.reactions).map_err(Error::corrupt)?,
                 rev: self.rev.cast_unsigned(),
                 full: self
@@ -809,6 +852,25 @@ pub(in crate::workspace) struct Span {
     pub(in crate::workspace) before: Option<EntryId>,
 }
 
+/// The commit sequence of `entry` within `thread`.
+async fn entry_seq(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    entry: EntryId,
+) -> Result<u64, Error> {
+    let thread_key = thread.stored();
+    let entry_key = entry.stored();
+    let seq = sqlx::query_scalar!(
+        "SELECT seq FROM entries WHERE thread = ?1 AND id = ?2",
+        thread_key,
+        entry_key,
+    )
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
+    u64::try_from(seq).map_err(Error::corrupt)
+}
+
 /// A seed of `thread`'s history within `span`, under `header`, read back a
 /// page at a time from its newest entry until it is full.
 pub(in crate::workspace) async fn seed(
@@ -819,15 +881,22 @@ pub(in crate::workspace) async fn seed(
 ) -> Result<Option<Seed>, Error> {
     const PAGE: usize = 64;
     let mut builder = Seed::builder(header, Seed::MAX_BYTES);
-    let mut anchor = span.before;
+    let after = match span.after {
+        Some(entry) => Some(entry_seq(db, thread, entry).await?),
+        None => None,
+    };
+    let mut anchor = match span.before {
+        Some(entry) => Some(entry_seq(db, thread, entry).await?),
+        None => None,
+    };
     loop {
         let page = visible(&mut *db, thread, anchor, Direction::Back, false, PAGE).await?;
         let full = page.len() < PAGE;
         for (entry, _) in page {
-            if span.after.is_some_and(|after| entry.id <= after) {
+            if after.is_some_and(|after| entry.seq <= after) {
                 return Ok(builder.finish());
             }
-            anchor = Some(entry.id);
+            anchor = Some(entry.seq);
             if !builder.push(entry) {
                 return Ok(builder.finish());
             }
@@ -841,7 +910,7 @@ pub(in crate::workspace) async fn seed(
 /// Reads up to `limit` visible entries next to `anchor` (exclusive when
 /// reading back, inclusive when `inclusive`), with each entry's stored size.
 ///
-/// The comparison and order are a closed pair chosen by the direction; the
+/// The comparison and order are a closed pair over commit sequence; the
 /// projection is the same constant query.
 #[expect(
     clippy::too_many_arguments,
@@ -850,37 +919,40 @@ pub(in crate::workspace) async fn seed(
 async fn visible(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    anchor: Option<EntryId>,
+    anchor: Option<u64>,
     direction: Direction,
     inclusive: bool,
     limit: usize,
 ) -> Result<Vec<(Entry, u64)>, Error> {
     let sql: &'static str = match (direction, inclusive) {
         (Direction::Back, false) => {
-            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
-             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id < ?2)
-             ORDER BY id DESC LIMIT ?3"
+            "SELECT seq, id, data, payload_bytes, rev, reactions FROM entry_history
+             WHERE thread = ?1 AND (?2 IS NULL OR seq < ?2)
+             ORDER BY seq DESC LIMIT ?3"
         }
         (Direction::Back, true) => {
-            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
-             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id <= ?2)
-             ORDER BY id DESC LIMIT ?3"
+            "SELECT seq, id, data, payload_bytes, rev, reactions FROM entry_history
+             WHERE thread = ?1 AND (?2 IS NULL OR seq <= ?2)
+             ORDER BY seq DESC LIMIT ?3"
         }
         (Direction::Forward, false) => {
-            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
-             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id > ?2)
-             ORDER BY id ASC LIMIT ?3"
+            "SELECT seq, id, data, payload_bytes, rev, reactions FROM entry_history
+             WHERE thread = ?1 AND (?2 IS NULL OR seq > ?2)
+             ORDER BY seq ASC LIMIT ?3"
         }
         (Direction::Forward, true) => {
-            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
-             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id >= ?2)
-             ORDER BY id ASC LIMIT ?3"
+            "SELECT seq, id, data, payload_bytes, rev, reactions FROM entry_history
+             WHERE thread = ?1 AND (?2 IS NULL OR seq >= ?2)
+             ORDER BY seq ASC LIMIT ?3"
         }
     };
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let anchor = anchor
+        .map(|seq| i64::try_from(seq).map_err(Error::corrupt))
+        .transpose()?;
     let rows = sqlx::query_as::<_, SizedRow>(sql)
         .bind(thread.stored())
-        .bind(anchor.map(StoredId::stored))
+        .bind(anchor)
         .bind(limit)
         .fetch_all(db)
         .await?;
@@ -893,8 +965,8 @@ pub(in crate::workspace) async fn changed_entry(
 ) -> Result<Option<(ThreadId, Entry)>, Error> {
     let id_key = id.stored();
     let row = sqlx::query!(
-        "SELECT id, data, payload_bytes, rev, thread, reactions AS \"reactions!: String\" FROM entry_history
-         WHERE id = ?1 AND kind != 'tool_update'",
+        "SELECT seq, id, data, payload_bytes, rev, thread, reactions AS \"reactions!: String\" FROM entry_history
+         WHERE id = ?1",
         id_key,
     )
     .fetch_optional(db)
@@ -904,6 +976,7 @@ pub(in crate::workspace) async fn changed_entry(
     };
     let thread = ThreadId::from_stored(&row.thread)?;
     let (mut entry, stored) = SizedRow {
+        seq: row.seq,
         id: row.id,
         data: row.data,
         payload_bytes: row.payload_bytes,
@@ -941,7 +1014,7 @@ fn fill(
 }
 
 const fn is_turn_start(entry: &Entry) -> bool {
-    starts_turn(&entry.data)
+    entry.data.starts_turn()
 }
 
 /// A page cut short of a turn's start ends at the last turn start it holds, so
@@ -957,7 +1030,7 @@ fn align_to_turn(back: &mut Vec<Entry>) {
 async fn has_visible(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    from: EntryId,
+    from: u64,
     direction: Direction,
 ) -> Result<bool, Error> {
     Ok(!visible(db, thread, Some(from), direction, false, 1)
@@ -991,7 +1064,11 @@ async fn page_back(
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let fetched = visible(db, thread, before, Direction::Back, false, limit + 1).await?;
+    let anchor = match before {
+        Some(entry) => Some(entry_seq(db, thread, entry).await?),
+        None => None,
+    };
+    let fetched = visible(db, thread, anchor, Direction::Back, false, limit + 1).await?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
     let has_older = fill(fetched, limit, budget, 0, &mut entries);
     if has_older {
@@ -1002,7 +1079,7 @@ async fn page_back(
         .then(|| entries.first().map(|entry| entry.id))
         .flatten();
     let newer = match (before, entries.last()) {
-        (Some(_), Some(last)) if has_visible(db, thread, last.id, Direction::Forward).await? => {
+        (Some(_), Some(last)) if has_visible(db, thread, last.seq, Direction::Forward).await? => {
             Some(last.id)
         }
         _ => None,
@@ -1021,10 +1098,11 @@ async fn page_forward(
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
+    let anchor = entry_seq(db, thread, after).await?;
     let fetched = visible(
         db,
         thread,
-        Some(after),
+        Some(anchor),
         Direction::Forward,
         false,
         limit + 1,
@@ -1033,7 +1111,7 @@ async fn page_forward(
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
     let has_newer = fill(fetched, limit, budget, 0, &mut entries);
     let older = match entries.first() {
-        Some(first) if has_visible(db, thread, first.id, Direction::Back).await? => Some(first.id),
+        Some(first) if has_visible(db, thread, first.seq, Direction::Back).await? => Some(first.id),
         _ => None,
     };
     let newer = has_newer
@@ -1058,27 +1136,24 @@ async fn page_around(
     budget: usize,
 ) -> Result<EntryPage, Error> {
     let thread_key = thread.stored();
-    let target_key = target.stored();
-    let turn_start: Option<Vec<u8>> = sqlx::query_scalar!(
-        "SELECT id FROM entries
-         WHERE thread = ?1 AND id <= ?2
+    let target_seq = entry_seq(db, thread, target).await?;
+    let target_key = i64::try_from(target_seq).map_err(Error::corrupt)?;
+    let turn_start: Option<i64> = sqlx::query_scalar!(
+        "SELECT seq FROM entries
+         WHERE thread = ?1 AND seq <= ?2
            AND kind IN ('prompt', 'continued', 'resumed', 'task_result')
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY seq DESC LIMIT 1",
         thread_key,
         target_key,
     )
     .fetch_optional(&mut *db)
     .await?;
-    let turn_start = turn_start
-        .as_deref()
-        .map(EntryId::from_stored)
-        .transpose()?;
     let half_limit = limit / 2;
     let half_budget = (budget / 2).max(limits::ENTRY_WIRE_BUDGET);
     let fetched = visible(
         db,
         thread,
-        Some(target),
+        Some(target_seq),
         Direction::Back,
         false,
         half_limit + 1,
@@ -1086,7 +1161,8 @@ async fn page_around(
     .await?;
     let mut back = Vec::with_capacity(fetched.len().min(half_limit));
     // The target's own turn is kept whole, up to the full budget.
-    let in_turn = |entry: &Entry| turn_start.is_some_and(|start| entry.id >= start);
+    let in_turn =
+        |entry: &Entry| turn_start.is_some_and(|start| entry.seq >= start.cast_unsigned());
     let mut back_bytes = 0;
     let mut has_older = fetched.len() > half_limit;
     for (mut entry, stored) in fetched.into_iter().take(half_limit) {
@@ -1109,7 +1185,7 @@ async fn page_around(
     let fetched = visible(
         db,
         thread,
-        Some(target),
+        Some(target_seq),
         Direction::Forward,
         true,
         forward_limit + 1,
@@ -1117,13 +1193,15 @@ async fn page_around(
     .await?;
     let has_newer = fill(fetched, forward_limit, budget, back_bytes, &mut back);
     let older = match back.first() {
-        Some(first) if has_older || has_visible(db, thread, first.id, Direction::Back).await? => {
+        Some(first) if has_older || has_visible(db, thread, first.seq, Direction::Back).await? => {
             Some(first.id)
         }
         _ => None,
     };
     let newer = match back.last() {
-        Some(last) if has_newer || has_visible(db, thread, last.id, Direction::Forward).await? => {
+        Some(last)
+            if has_newer || has_visible(db, thread, last.seq, Direction::Forward).await? =>
+        {
             Some(last.id)
         }
         _ => None,
@@ -1165,7 +1243,7 @@ pub(crate) async fn search(
                 COALESCE(snippet(search_entries, 0, char(1), char(2), '…', 32), '')
                     AS \"snippet!: String\"
          FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
-         WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.id DESC LIMIT ?2",
+         WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.seq DESC LIMIT ?2",
         terms_value,
         limit_value,
     )
@@ -1274,7 +1352,6 @@ fn typed_preview(data: &mut EntryData, budget: usize) -> bool {
     let over = !fits(data, budget);
     match data {
         EntryData::Transcript(segment) => project_transcript(segment, budget),
-        EntryData::ToolUpdate { record, .. } => tool_preview(record, budget),
         EntryData::Prompt { prompt, .. } => {
             if !over {
                 return false;
@@ -1326,10 +1403,6 @@ fn minimal_data(data: &EntryData) -> EntryData {
             cause: cause.clone(),
         },
         EntryData::Transcript(segment) => EntryData::Transcript(minimal_segment(segment)),
-        EntryData::ToolUpdate { entry, record } => EntryData::ToolUpdate {
-            entry: *entry,
-            record: Box::new(minimal_tool(record)),
-        },
         EntryData::Run(end) => EntryData::Run(viz_protocol::RunEnd {
             stop_reason: end.stop_reason.clone(),
             error: None,

@@ -1192,7 +1192,7 @@ impl PromptHead {
         let start = match self.start {
             QueuedStart::Existing(entry) => StagedStart::Existing(entry),
             QueuedStart::NeedsStaging(data) => {
-                StagedStart::Prepared(PreparedEntry::stage(blobs, &data).await?)
+                StagedStart::Prepared(PreparedEntry::stage(blobs, EntryId::new(), &data).await?)
             }
         };
         Ok(PromptHead {
@@ -1297,7 +1297,7 @@ impl PromptHead<StagedStart> {
                 "only a failed run may settle before it is claimed",
             ));
         }
-        let entry = PreparedEntry::inline(&NewEntry::Run(end.clone()))?
+        let entry = PreparedEntry::inline(EntryId::new(), &NewEntry::Run(end.clone()))?
             .insert(tx, thread, None)
             .await?;
         let failure = end.failure.as_ref();
@@ -1354,7 +1354,7 @@ pub(super) async fn begin_unprompted(
     thread: ThreadId,
     segment: SegmentId,
 ) -> Result<(BoundAttempt, EntryId), Error> {
-    let entry = PreparedEntry::inline(&NewEntry::Continued)?
+    let entry = PreparedEntry::inline(EntryId::new(), &NewEntry::Continued)?
         .insert(tx, thread, None)
         .await?;
     let saved = StoredThread::require(tx, thread).await?.saved_session();
@@ -1386,7 +1386,14 @@ pub(super) async fn begin_unprompted(
     }
     tx.dirty.run(thread);
     threads::touch(tx, thread, threads::on_agent_activity).await?;
-    Ok((BoundAttempt { run, segment }, entry))
+    Ok((
+        BoundAttempt {
+            run,
+            segment,
+            thread,
+        },
+        entry,
+    ))
 }
 
 /// Whether a fence admitted a write or found the attempt had been fenced off.
@@ -1427,15 +1434,16 @@ pub(super) struct ClaimBinding {
     pub(super) segment: SegmentId,
 }
 
-/// A running run bound to the segment whose session executes it. Every output
-/// commit and settlement carries one, and SQL fences them by the attempt's
-/// `id`, `status = 'running'`, its exact non-NULL `segment`, and that
-/// segment still being open: a task left from an earlier segment commits
-/// nothing.
+/// A running run bound to its thread and the segment whose session executes
+/// it. Every output commit and settlement carries one, and SQL fences them by
+/// the attempt's `id`, `thread`, `status = 'running'`, its exact non-NULL
+/// `segment`, and that segment still being open: a task left from an earlier
+/// segment or another thread commits nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BoundAttempt {
     pub(super) run: RunId,
     pub(super) segment: SegmentId,
+    pub(super) thread: ThreadId,
 }
 
 impl BoundAttempt {
@@ -1482,7 +1490,11 @@ impl BoundAttempt {
             )));
         }
         tx.dirty.run(thread);
-        Ok(Self { run, segment })
+        Ok(Self {
+            run,
+            segment,
+            thread,
+        })
     }
 
     /// `run`'s bound attempt while it runs: for owners that end the run
@@ -1492,23 +1504,23 @@ impl BoundAttempt {
         run: RunId,
     ) -> Result<Option<Self>, Error> {
         let run_key = run.stored();
-        let segment = sqlx::query_scalar!(
-            "SELECT segment FROM runs WHERE id = ?1 AND status = 'running'",
+        let row = sqlx::query!(
+            "SELECT thread, segment FROM runs WHERE id = ?1 AND status = 'running'",
             run_key
         )
         .fetch_optional(db)
         .await?;
-        segment
-            .map(|segment| {
-                let segment = segment.ok_or_else(|| {
-                    Error::corrupt(format_args!("running run {run} has no bound segment"))
-                })?;
-                Ok(Self {
-                    run,
-                    segment: SegmentId::from_stored(&segment)?,
-                })
+        row.map(|row| {
+            let segment = row.segment.ok_or_else(|| {
+                Error::corrupt(format_args!("running run {run} has no bound segment"))
+            })?;
+            Ok(Self {
+                run,
+                segment: SegmentId::from_stored(&segment)?,
+                thread: ThreadId::from_stored(&row.thread)?,
             })
-            .transpose()
+        })
+        .transpose()
     }
 
     /// Records which frozen message the harness took as soon as acceptance or
@@ -1524,14 +1536,16 @@ impl BoundAttempt {
         };
         let run_key = self.run.stored();
         let segment_key = self.segment.stored();
+        let thread_key = self.thread.stored();
         let row = sqlx::query!(
             "SELECT delivered_message AS delivered, delivery AS \"delivery!\" FROM runs
-             WHERE id = ?1 AND status = 'running' AND segment = ?2
+             WHERE id = ?1 AND status = 'running' AND segment = ?2 AND thread = ?3
                AND EXISTS (SELECT 1 FROM segments s
                            WHERE s.id = ?2 AND s.thread = runs.thread
                              AND s.closed_at IS NULL)",
             run_key,
             segment_key,
+            thread_key,
         )
         .fetch_optional(&mut **tx)
         .await?;
@@ -1548,13 +1562,14 @@ impl BoundAttempt {
         }
         let recorded = sqlx::query!(
             "UPDATE runs SET delivered_message = ?2
-             WHERE id = ?1 AND status = 'running' AND segment = ?3
+             WHERE id = ?1 AND status = 'running' AND segment = ?3 AND thread = ?4
                AND EXISTS (SELECT 1 FROM segments s
                            WHERE s.id = ?3 AND s.thread = runs.thread
                              AND s.closed_at IS NULL)",
             run_key,
             label,
             segment_key,
+            thread_key,
         )
         .execute(&mut **tx)
         .await?;
@@ -1592,6 +1607,7 @@ impl BoundAttempt {
         let run = self.run;
         let run_key = run.stored();
         let segment_key = self.segment.stored();
+        let thread_key = self.thread.stored();
         let answer_value = end.answer.clone();
         let error_value = end.error.clone();
         let entry_key = entry.stored();
@@ -1611,7 +1627,7 @@ impl BoundAttempt {
              usage_output_tokens = ?12, usage_thought_tokens = ?13, usage_cached_read_tokens = ?14,
              usage_cached_write_tokens = ?15, failure_reason = ?16, failure_certainty = ?17,
              retry_at = ?18, checkpoint = ?19
-             WHERE id = ?1 AND status = 'running' AND segment = ?20
+             WHERE id = ?1 AND status = 'running' AND segment = ?20 AND thread = ?21
                AND EXISTS (SELECT 1 FROM segments s
                            WHERE s.id = ?20 AND s.thread = runs.thread
                              AND s.closed_at IS NULL)",
@@ -1635,6 +1651,7 @@ impl BoundAttempt {
             retry_at,
             checkpoint,
             segment_key,
+            thread_key,
         )
         .execute(&mut *db)
         .await?;
@@ -1648,72 +1665,54 @@ impl BoundAttempt {
         Ok(())
     }
 
-    /// This attempt's committed output while it runs, or `None` once it has
-    /// settled or its segment closed.
-    pub(super) async fn published(
-        &self,
-        db: &mut SqliteConnection,
-    ) -> Result<Option<Published>, Error> {
+    /// Whether this attempt still runs in its open segment, the fence every
+    /// output commit and settlement checks inside the writer transaction.
+    pub(super) async fn fence(&self, db: &mut SqliteConnection) -> Result<PublishResult, Error> {
         let run_key = self.run.stored();
         let segment_key = self.segment.stored();
-        let row = sqlx::query!(
-            "SELECT r.published, r.prompt_entry, e.kind AS \"turn_kind?\"
-             FROM runs r
-             LEFT JOIN entries e ON e.id = r.prompt_entry
-             WHERE r.id = ?1 AND r.status = 'running' AND r.segment = ?2
-               AND EXISTS (SELECT 1 FROM segments s
-                           WHERE s.id = r.segment AND s.thread = r.thread
-                             AND s.closed_at IS NULL)",
+        let thread_key = self.thread.stored();
+        let running = sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM runs r JOIN segments s
+                 ON s.id = r.segment AND s.thread = r.thread
+               WHERE r.id = ?1 AND r.status = 'running' AND r.segment = ?2
+                 AND r.thread = ?3 AND s.closed_at IS NULL) AS \"running!: bool\"",
             run_key,
             segment_key,
+            thread_key,
         )
-        .fetch_optional(db)
+        .fetch_one(db)
         .await?;
-        row.map(|row| {
-            let turn = match (&row.prompt_entry, row.turn_kind.as_deref()) {
-                (Some(entry), Some(kind)) if !matches!(kind, "continued" | "resumed") => {
-                    Some(EntryId::from_stored(entry)?)
-                }
-                (None | Some(_), _) => None,
-            };
-            Ok(Published {
-                batches: u64::try_from(row.published).map_err(Error::corrupt)?,
-                turn,
-            })
-        })
-        .transpose()
-    }
-
-    /// Records `through` as committed while `seen` were committed, fenced by
-    /// this attempt still running in its open segment.
-    pub(super) async fn advance_published(
-        &self,
-        db: &mut SqliteConnection,
-        seen: u64,
-        through: u64,
-    ) -> Result<PublishResult, Error> {
-        let run_key = self.run.stored();
-        let segment_key = self.segment.stored();
-        let seen = i64::try_from(seen).map_err(Error::corrupt)?;
-        let through = i64::try_from(through).map_err(Error::corrupt)?;
-        let advanced = sqlx::query!(
-            "UPDATE runs SET published = ?3
-             WHERE id = ?1 AND status = 'running' AND segment = ?4 AND published = ?2
-               AND EXISTS (SELECT 1 FROM segments s
-                           WHERE s.id = ?4 AND s.thread = runs.thread
-                             AND s.closed_at IS NULL)",
-            run_key,
-            seen,
-            through,
-            segment_key,
-        )
-        .execute(db)
-        .await?;
-        Ok(if advanced.rows_affected() == 1 {
+        Ok(if running {
             PublishResult::Committed
         } else {
             PublishResult::Fenced
         })
+    }
+
+    /// The newest entry this attempt's session had seen when its turn began,
+    /// when the turn is a prompt: the entry a compaction in it covers through.
+    pub(super) async fn turn(&self, db: &mut SqliteConnection) -> Result<Option<EntryId>, Error> {
+        let run_key = self.run.stored();
+        let thread_key = self.thread.stored();
+        let row = sqlx::query!(
+            "SELECT r.prompt_entry, e.kind AS \"turn_kind?\"
+             FROM runs r
+             LEFT JOIN entries e ON e.id = r.prompt_entry
+             WHERE r.id = ?1 AND r.thread = ?2",
+            run_key,
+            thread_key,
+        )
+        .fetch_optional(db)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        match (&row.prompt_entry, row.turn_kind.as_deref()) {
+            (Some(entry), Some(kind)) if !matches!(kind, "continued" | "resumed") => {
+                Ok(Some(EntryId::from_stored(entry)?))
+            }
+            (None | Some(_), _) => Ok(None),
+        }
     }
 
     /// Records that a v2 harness accepted this run's prompt as `message` in
@@ -1726,9 +1725,10 @@ impl BoundAttempt {
     ) -> Result<(), Error> {
         let run_key = self.run.stored();
         let segment_key = self.segment.stored();
+        let thread_key = self.thread.stored();
         let recorded = sqlx::query!(
             "UPDATE runs SET accepted_session = ?2, accepted_message = ?3
-             WHERE id = ?1 AND status = 'running' AND segment = ?4
+             WHERE id = ?1 AND status = 'running' AND segment = ?4 AND thread = ?5
                AND EXISTS (SELECT 1 FROM segments s
                            WHERE s.id = ?4 AND s.thread = runs.thread
                              AND s.closed_at IS NULL)",
@@ -1736,6 +1736,7 @@ impl BoundAttempt {
             session,
             message,
             segment_key,
+            thread_key,
         )
         .execute(db)
         .await?;
@@ -1776,7 +1777,6 @@ impl BoundAttempt {
     pub(super) async fn settle_run(
         &self,
         tx: &mut Tx,
-        thread: ThreadId,
         natural: Settlement,
         natural_end: PreparedEntry,
         watched: Watched,
@@ -1786,11 +1786,12 @@ impl BoundAttempt {
             // The commit still happened before the stop won; whoever sees the
             // run settle must see it too.
             settlement.end.checkpoint = natural.end.checkpoint.clone();
-            let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-            self.settle(tx, thread, settlement, prepared, watched, delivered)
+            let prepared =
+                PreparedEntry::inline(EntryId::new(), &NewEntry::Run(settlement.end.clone()))?;
+            self.settle(tx, settlement, prepared, watched, delivered)
                 .await
         } else {
-            self.settle(tx, thread, natural, natural_end, watched, delivered)
+            self.settle(tx, natural, natural_end, watched, delivered)
                 .await
         }
     }
@@ -1800,7 +1801,6 @@ impl BoundAttempt {
     /// a stop, recovery, or a turn whose own settlement failed.
     pub(super) async fn settle_running(
         tx: &mut Tx,
-        thread: ThreadId,
         run: RunId,
         natural: Settlement,
         watched: Watched,
@@ -1808,9 +1808,9 @@ impl BoundAttempt {
         let attempt = Self::running(tx, run)
             .await?
             .ok_or_else(|| Error::corrupt(format_args!("run {run} is not running to settle")))?;
-        let prepared = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
+        let prepared = PreparedEntry::inline(EntryId::new(), &NewEntry::Run(natural.end.clone()))?;
         attempt
-            .settle_run(tx, thread, natural, prepared, watched, None)
+            .settle_run(tx, natural, prepared, watched, None)
             .await
     }
 
@@ -1821,12 +1821,12 @@ impl BoundAttempt {
     async fn settle(
         &self,
         tx: &mut Tx,
-        thread: ThreadId,
         settlement: Settlement,
         prepared: PreparedEntry,
         watched: Watched,
         delivered: Option<DeliveredPrompt>,
     ) -> Result<(), Error> {
+        let thread = self.thread;
         if let Some(delivered) = delivered {
             self.record_delivered(tx, delivered).await?;
         }
@@ -1880,6 +1880,7 @@ impl BoundAttempt {
         let run = self.run;
         let run_key = run.stored();
         let segment_key = self.segment.stored();
+        let thread_key = self.thread.stored();
         let ended_status = encode_status(ended);
         let error_value = error;
         let failure_reason = failure.map(|failure| failure_name(failure.reason));
@@ -1893,7 +1894,7 @@ impl BoundAttempt {
              usage_output_tokens = NULL, usage_thought_tokens = NULL,
              usage_cached_read_tokens = NULL, usage_cached_write_tokens = NULL,
              failure_reason = ?4, failure_certainty = ?5, retry_at = ?6, checkpoint = ?7
-             WHERE id = ?1 AND status = 'running' AND segment = ?8
+             WHERE id = ?1 AND status = 'running' AND segment = ?8 AND thread = ?9
                AND EXISTS (SELECT 1 FROM segments s
                            WHERE s.id = ?8 AND s.thread = runs.thread
                              AND s.closed_at IS NULL)
@@ -1906,6 +1907,7 @@ impl BoundAttempt {
             retry_at,
             checkpoint,
             segment_key,
+            thread_key,
         )
         .fetch_optional(&mut **tx)
         .await?;
@@ -2032,15 +2034,6 @@ pub(super) async fn steer_requested(db: &mut SqliteConnection, run: RunId) -> Re
         != 0)
 }
 
-/// A running attempt's committed output, as its next batches build on it.
-pub(super) struct Published {
-    /// How many of its output batches are committed.
-    pub(super) batches: u64,
-    /// Its prompt entry: the newest entry its session has seen at the start
-    /// of the turn, which a compaction in the turn covers through.
-    pub(super) turn: Option<EntryId>,
-}
-
 /// A resume is the third silent interruption if the last two turns were
 /// interrupted, the second was itself a resume, and no agent transcript or
 /// tool update was committed since the first began. A fresh prompt starts
@@ -2050,17 +2043,20 @@ async fn resume_limit_reached(db: &mut SqliteConnection, thread: ThreadId) -> Re
     let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
         r#"WITH recent AS (
-               SELECT kind, status, prompt_entry, end_entry FROM runs
-               WHERE thread = ?1 AND end_entry IS NOT NULL
-               ORDER BY end_entry DESC LIMIT 2
+               SELECT r.kind, r.status, r.prompt_entry, e.seq AS end_seq
+               FROM runs r JOIN entries e ON e.id = r.end_entry
+               WHERE r.thread = ?1 AND r.end_entry IS NOT NULL
+               ORDER BY e.seq DESC LIMIT 2
            )
            SELECT EXISTS (
-               SELECT 1 FROM recent first JOIN recent second ON first.end_entry < second.end_entry
+               SELECT 1 FROM recent first JOIN recent second ON first.end_seq < second.end_seq
                WHERE first.status = 'interrupted' AND second.status = 'interrupted'
                  AND second.kind = 'resume'
                  AND NOT EXISTS (
-                     SELECT 1 FROM entries WHERE thread = ?1 AND id > first.prompt_entry
-                       AND kind IN ('transcript', 'tool_update')
+                     SELECT 1 FROM entries
+                     WHERE thread = ?1 AND kind = 'transcript'
+                       AND seq > (SELECT prompt.seq FROM entries prompt
+                                  WHERE prompt.thread = ?1 AND prompt.id = first.prompt_entry)
                  )
            ) AS "reached!: bool""#,
         thread_key,
@@ -2117,11 +2113,11 @@ pub(super) async fn recover_with(
             settlement.end.error = Some(
                 "Stopped resuming after 3 interruptions without progress. Send a message to continue.".into(),
             );
-            BoundAttempt::settle_running(tx, thread, run, settlement, Watched::Unwatched).await?;
+            BoundAttempt::settle_running(tx, run, settlement, Watched::Unwatched).await?;
             <Workspace as BotHooks>::on_settled(tx, BotEvent::GaveUp { run }).await?;
             continue;
         }
-        BoundAttempt::settle_running(tx, thread, run, settlement, Watched::Unwatched).await?;
+        BoundAttempt::settle_running(tx, run, settlement, Watched::Unwatched).await?;
         let retries = retry_target(origin, row.accepted, run, row.retries.as_deref())?;
         if row.stopped == 0 && !undeclared_bot {
             let continuation = enqueue(

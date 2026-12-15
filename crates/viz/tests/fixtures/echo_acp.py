@@ -293,6 +293,10 @@ def dispatch(method, params):
                 "status": "completed",
                 "summary": [{"type": "text", "text": "kept the gist"}],
             })
+        if prompt.startswith("stream-compact "):
+            stream_compact(params["sessionId"], prompt.removeprefix("stream-compact "))
+        if prompt.startswith("interleave-reply "):
+            interleave_reply(params["sessionId"], prompt.removeprefix("interleave-reply "))
         if prompt == "compact-empty":
             update(params["sessionId"], {
                 "sessionUpdate": "compaction_update",
@@ -309,6 +313,12 @@ def dispatch(method, params):
             })
         if prompt.startswith("paced "):
             paced(params["sessionId"], prompt.removeprefix("paced "))
+        if prompt.startswith("overlap "):
+            overlap(params["sessionId"], prompt.removeprefix("overlap "))
+        if prompt.startswith("seed-tool "):
+            seed_tool(params["sessionId"], int(prompt.removeprefix("seed-tool ")))
+        if prompt.startswith("append-tool "):
+            append_tool(params["sessionId"], prompt.removeprefix("append-tool "))
         if prompt == "background":
             background(params["sessionId"])
         if prompt.startswith("stubborn "):
@@ -714,6 +724,69 @@ def paced(session_id, gate, steps=6):
         })
 
 
+def overlap(session_id, gate):
+    """Starts two overlapping long tools with intervening prose, gated so a
+    watcher commits each step before the next begins."""
+    update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "overlap-a",
+        "title": "first long tool",
+        "kind": "execute",
+        "status": "in_progress",
+    })
+    hold(f"{gate}.0")
+    update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "between tools"},
+    })
+    hold(f"{gate}.1")
+    update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "overlap-b",
+        "title": "second long tool",
+        "kind": "execute",
+        "status": "in_progress",
+    })
+    hold(f"{gate}.2")
+    update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "overlap-a",
+        "title": "first long tool done",
+        "status": "completed",
+    })
+    hold(f"{gate}.3")
+    update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "overlap-b",
+        "title": "second long tool done",
+        "status": "completed",
+    })
+
+
+def seed_tool(session_id, size):
+    """Commits a completed tool carrying `size` bytes of output."""
+    update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "append-tool",
+        "title": "append tool",
+        "kind": "execute",
+        "status": "completed",
+        "content": [
+            {"type": "content", "content": {"type": "text", "text": "A" * size}}
+        ],
+    })
+
+
+def append_tool(session_id, gate):
+    """Appends one streamed content chunk to a tool from an earlier turn."""
+    update(session_id, {
+        "sessionUpdate": "tool_call_content_chunk",
+        "toolCallId": "append-tool",
+        "content": {"type": "content", "content": {"type": "text", "text": "B"}},
+    })
+    hold(gate)
+
+
 def call(method, params, request_id):
     """Sends a request to viz and returns its result. The fixture reads
     stdin in order, so nothing else may be in flight."""
@@ -758,6 +831,42 @@ def hold(path):
     open(f"{path}.started", "w").close()
     while not os.path.exists(path):
         time.sleep(0.01)
+
+
+def interleave_reply(session_id, gate):
+    """Streams a thought, waits until the test sees it live, commits an
+    independent bot reply through the MCP tool, then waits again before
+    finishing the turn."""
+    update(session_id, {
+        "sessionUpdate": "agent_thought_chunk",
+        "content": {"type": "text", "text": "pending interleaved thought"},
+    })
+    hold(f"{gate}-thought")
+    reply = mcp_call(session_id, "reply", {"text": "independent reply"})
+    if reply.startswith("error: "):
+        raise ValueError(reply)
+    hold(f"{gate}-reply")
+
+
+def stream_compact(session_id, gate):
+    """Streams a thought before an in-progress compaction, holds until the
+    test releases it, then completes the same compaction."""
+    update(session_id, {
+        "sessionUpdate": "agent_thought_chunk",
+        "content": {"type": "text", "text": "thinking before compaction"},
+    })
+    update(session_id, {
+        "sessionUpdate": "compaction_update",
+        "compactionId": "stream-compaction",
+        "status": "in_progress",
+    })
+    hold(gate)
+    update(session_id, {
+        "sessionUpdate": "compaction_update",
+        "compactionId": "stream-compaction",
+        "status": "completed",
+        "summary": [{"type": "text", "text": "streamed gist"}],
+    })
 
 
 def after_tool(session_id, release):
@@ -1459,6 +1568,10 @@ def v2_prompt(request):
     exit_after = None
     if command == "tool-stream":
         v2_tool_stream(session)
+    elif command.startswith("seed-tool "):
+        seed_tool(session, int(command.removeprefix("seed-tool ")))
+    elif command.startswith("append-tool "):
+        append_tool(session, command.removeprefix("append-tool "))
     elif command == "diff":
         v2_diff(session)
     elif command.startswith("cancellable "):

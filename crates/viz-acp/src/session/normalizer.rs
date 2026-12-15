@@ -646,7 +646,7 @@ impl State {
         let lookup = |id: &str| self.terminals.get(id).map(|record| record.snapshot(id));
         for output in &mut batch.entries {
             match output {
-                Output::Entry(entry) => {
+                Output::Entry { entry, .. } => {
                     if let Body::Tool(tool) = &mut entry.body {
                         crate::tool::fill_terminals(tool, lookup);
                     }
@@ -777,7 +777,7 @@ impl State {
     fn track_tools(&mut self, entries: &[Output], reopened: &mut HashSet<String>) {
         for output in entries {
             match output {
-                Output::Entry(entry) => {
+                Output::Entry { entry, .. } => {
                     if let Body::Tool(tool) = &entry.body {
                         self.set_tool_open(&tool.id, !tool.status.is_settled());
                     }

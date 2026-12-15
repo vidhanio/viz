@@ -1,10 +1,9 @@
 //! What a turn produced: the entries a caller stores and renders.
 //!
-//! Every [`TranscriptEntry`] has a key that stays the same from its first live
-//! appearance to its commit, so a client can animate and diff it. Keys are
-//! `<turn>:<n>`, where `n` counts up in the order things started. A long tool
-//! call can be committed after text that started later;
-//! [`TranscriptEntry::order`] recovers the start order.
+//! Every [`TranscriptEntry`] has a streaming key `<turn>:<n>`, where `n` counts
+//! up in the order things started. The enclosing entry, live item, or adapter
+//! output carries the stable `EntryId` shared across in-place revisions; a long
+//! tool call's [`TranscriptEntry::order`] recovers its start order.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +12,7 @@ use crate::{EntryId, PlanEntry, ToolCall};
 /// One part of a turn's output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptEntry {
-    /// Stable identity, shared by the live and the committed entry.
+    /// Streaming identity, shared by the live and the committed entry.
     pub key: String,
     /// Where the entry started relative to the others of its turn.
     pub order: u64,

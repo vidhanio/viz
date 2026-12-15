@@ -1420,6 +1420,127 @@ instructions = { file = "base.md" }"#,
     result.context("bot home test timed out")?
 }
 
+fn has_pending_thought(live: Option<&LiveTurn>) -> bool {
+    let Some(live) = live else {
+        return false;
+    };
+    live.entries.iter().any(|entry| {
+        matches!(
+            &entry.body,
+            Body::Thought(segment) if segment.text.contains("pending interleaved thought")
+        )
+    })
+}
+
+/// A pending thought and an independently committed bot reply keep commit
+/// order across watched and freshly paginated history even when the reply's
+/// `EntryId` sorts after the earlier-minted thought's id.
+#[tokio::test]
+async fn a_watched_reply_after_a_pending_thought_matches_fresh_pagination() -> Result<()> {
+    let daemon = Daemon::new()?;
+    daemon.declare("[bots.keeper]")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        let Some(Change::ThreadSnapshot { state, .. }) = viewer.watch_thread(home).await? else {
+            bail!("missing home baseline");
+        };
+        let mut watched = viz_transcript::Transcript::from_entries(
+            &state.page.entries,
+            state.page.before,
+        );
+        let gate = daemon.root.path().join("interleave");
+        let thought_gate = daemon.root.path().join("interleave-thought");
+        let reply_gate = daemon.root.path().join("interleave-reply");
+        send(
+            &writer,
+            home,
+            &format!("interleave-reply {}", gate.display()),
+        )
+        .await?;
+        wait_file(&thought_gate.with_extension("started")).await?;
+        wait_for_state(&writer, home, Duration::from_secs(10), |state| {
+            has_pending_thought(state.live.as_ref())
+        })
+        .await?;
+        fs::write(&thought_gate, "")?;
+        let mut committed_ids = Vec::new();
+        let mut released_reply = false;
+        loop {
+            let change = time::timeout(Duration::from_secs(10), viewer.recv())
+                .await
+                .context("timed out waiting for the interleaved reply")?
+                .context("home watch closed before the turn ended")?;
+            let Change::Thread {
+                change: ThreadChange::Upsert(entries),
+                ..
+            } = change
+            else {
+                continue;
+            };
+            record_entry_ids(&mut committed_ids, &entries);
+            watched.append(&entries);
+            if !released_reply
+                && entries
+                    .iter()
+                    .any(|entry| matches!(entry.data, EntryData::Reply { .. }))
+            {
+                fs::write(&reply_gate, "")?;
+                released_reply = true;
+            }
+            if entries
+                .iter()
+                .any(|entry| matches!(entry.data, EntryData::Run(_)))
+            {
+                break;
+            }
+        }
+        ensure!(released_reply, "the independent bot reply never committed");
+        let fresh_entries = paginated_entries(&writer, home, 2).await?;
+        let fresh = viz_transcript::Transcript::from_entries(&fresh_entries, None);
+        let fresh_ids: Vec<EntryId> = fresh_entries.iter().map(|entry| entry.id).collect();
+        ensure!(
+            committed_ids == fresh_ids,
+            "watch order {committed_ids:?} differed from fresh pagination order {fresh_ids:?}"
+        );
+        ensure!(
+            watched.items == fresh.items,
+            "watched transcript {:?} differed from fresh fold {:?}",
+            watched.items,
+            fresh.items
+        );
+        let reply = fresh_entries
+            .iter()
+            .find(|entry| matches!(entry.data, EntryData::Reply { .. }))
+            .context("fresh history lost the independent reply")?;
+        let thought = fresh_entries
+            .iter()
+            .find(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Transcript(TranscriptEntry {
+                        body: Body::Thought(segment),
+                        ..
+                    }) if segment.text.contains("pending interleaved thought")
+                )
+            })
+            .context("fresh history lost the pending thought")?;
+        ensure!(
+            thought.id < reply.id && reply.seq < thought.seq,
+            "the reply did not commit before the earlier-minted thought: thought={thought:?}, reply={reply:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("bot reply interleaving test timed out")?
+}
+
 /// A bot's reminder is its own: only its home's agent can set one. It fires
 /// once into the home as a prompt sent by the reminder, unless a cancel
 /// commits first, and one that came due while the server was down fires
@@ -1953,7 +2074,6 @@ async fn a_rejected_prompt_keeps_pending_owner_reactions_for_the_next_turn() -> 
             .find_map(|entry| match &entry.data {
                 EntryData::Prompt { .. } => Some(entry.id),
                 EntryData::Transcript(_)
-                | EntryData::ToolUpdate { .. }
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed

@@ -9,13 +9,14 @@ mod tool;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 pub use seed::{Seed, SeedBuilder};
 use viz_protocol::{
-    Compaction, Entry, EntryId, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch, Segment,
-    SessionMessageRecord, StopReason, ThreadId, ToolCall, ToolPayload,
+    Compaction, Entry, EntryId, Exit, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch,
+    Segment, SessionMessageRecord, StopReason, Terminal, TextKind, ThreadId, ToolCall, ToolPayload,
 };
 
 use crate::present::ToolAction;
@@ -36,6 +37,23 @@ pub(crate) struct LiveEntryMeta {
     pub(crate) committed_prefix_len: usize,
 }
 
+/// Terminal-output fields a live tool snapshot contributes to a committed
+/// tool row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolProgress {
+    pub(crate) terminals: Vec<Terminal>,
+    pub(crate) exit: Option<Exit>,
+    pub(crate) display_output: Option<String>,
+}
+
+/// Live terminal progress layered over a committed open tool's stored row.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveToolOverlay {
+    pub(crate) wire_key: String,
+    pub(crate) base: ToolProgress,
+    pub(crate) live: ToolProgress,
+}
+
 /// Tracks whether newly appended entries can still belong to a leading
 /// incomplete turn at the start of the oldest loaded page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,19 +68,15 @@ pub(crate) enum LeadingPrefix {
     TurnSeen,
 }
 
-/// A `ToolUpdate` held for a tool entry outside the loaded window:
-/// `(update entry, record, full bytes)`.
-pub(crate) type OrphanUpdate = (EntryId, ToolCall, Option<u64>);
-
 /// A thread's folded transcript window and reconciled live uncommitted ACP
 /// tail.
 ///
 /// Adjacent `Body::Text` and `Body::Thought` segments belonging to the same
 /// streamed message are coalesced without a separator (both among committed
-/// entries and across the committed/live boundary), `ToolUpdate`s are folded in
-/// place (or buffered as orphans until their older page loads), repeated `Plan`
-/// and `Compaction` revisions update in place, and older pages splice cleanly
-/// across mid-turn boundaries.
+/// entries and across the committed/live boundary), in-place revisions of
+/// prose and tools update their rows, repeated `Plan` and `Compaction`
+/// revisions update in place, and older pages splice cleanly across mid-turn
+/// boundaries.
 #[expect(
     clippy::partial_pub_fields,
     reason = "render caches read the public revision counters and item list while fold bookkeeping stays crate-private"
@@ -73,8 +87,8 @@ pub struct Transcript {
     /// replacing a detached history window always triggers a full row rebuild.
     pub instance: u64,
     /// Monotonic revision bumped when committed history is reset, prepended, or
-    /// mutated in place (hydration, `ToolUpdate`, in-place plan/compaction
-    /// merge), requiring committed prefix rows to re-index.
+    /// mutated in place (hydration, in-place prose/tool/plan/compaction
+    /// revisions), requiring committed prefix rows to re-index.
     pub committed_full_rev: u64,
     /// Monotonic revision bumped when committed entries are appended strictly
     /// at the tail, allowing already-settled prefix turns to stay untouched.
@@ -95,17 +109,24 @@ pub struct Transcript {
     pub(crate) seen_entries: HashSet<EntryId>,
     pub(crate) revisions: HashMap<EntryId, u64>,
     pub(crate) older_upserts: HashMap<EntryId, Entry>,
-    pub(crate) last_entry: Option<EntryId>,
+    /// Highest commit sequence folded into [`Self::items`].
+    pub(crate) last_seq: Option<u64>,
     /// Multiple entries can share one row, including the final prose and run
     /// end.
     pub(crate) reactions: HashMap<String, BTreeMap<EntryId, Vec<viz_protocol::EntryReaction>>>,
     pub(crate) message_rows: BTreeMap<EntryId, String>,
     /// O(1) index from committed [`EntryId`] to its slot in [`Self::items`],
-    /// eliminating linear scans on `ToolUpdate` and content-plane hydration.
+    /// eliminating linear scans on revisions and content-plane hydration.
     pub(crate) entry_indices: HashMap<EntryId, usize>,
-    /// Tool call ids already committed in the active turn (`acp_start..`),
-    /// giving O(1) deduplication when reconciling live entries.
-    pub(crate) committed_turn_tools: HashSet<String>,
+    /// The contributing segments of each coalesced committed text row, keyed
+    /// by the row's item key. A revision replaces only its own segment.
+    pub(crate) text_segments: HashMap<String, Vec<TextSegment>>,
+    /// Committed tool calls in the active turn (`acp_start..`), mapped to
+    /// their entry ids for O(1) deduplication and live terminal overlays.
+    pub(crate) committed_turn_tools: HashMap<String, EntryId>,
+    /// Terminal progress observed from live snapshots for open committed
+    /// tools, kept separate from each row's committed terminals.
+    pub(crate) live_tool_overlays: HashMap<EntryId, LiveToolOverlay>,
     pub(crate) plan: Option<(Option<String>, usize)>,
     pub(crate) ended_run: bool,
     pub(crate) acp_turn: Option<String>,
@@ -132,9 +153,6 @@ pub struct Transcript {
     pub(crate) leading_item_count: usize,
     /// Leading-turn boundary state machine.
     pub(crate) leading_prefix: LeadingPrefix,
-    /// Latest `ToolUpdate` per target tool entry that is not loaded yet,
-    /// as `(update entry, record, full bytes)`.
-    pub(crate) orphan_updates: HashMap<EntryId, OrphanUpdate>,
 }
 
 impl Default for Transcript {
@@ -151,11 +169,13 @@ impl Default for Transcript {
             seen_entries: HashSet::new(),
             revisions: HashMap::new(),
             older_upserts: HashMap::new(),
-            last_entry: None,
+            last_seq: None,
             reactions: HashMap::new(),
             message_rows: BTreeMap::new(),
             entry_indices: HashMap::new(),
-            committed_turn_tools: HashSet::new(),
+            text_segments: HashMap::new(),
+            committed_turn_tools: HashMap::new(),
+            live_tool_overlays: HashMap::new(),
             plan: None,
             ended_run: false,
             acp_turn: None,
@@ -168,7 +188,6 @@ impl Default for Transcript {
             leading_raw: Vec::new(),
             leading_item_count: 0,
             leading_prefix: LeadingPrefix::Empty,
-            orphan_updates: HashMap::new(),
         }
     }
 }
@@ -292,25 +311,73 @@ impl TimelineItem {
         provenance.partial_entry()
     }
 
-    pub(crate) fn from_segment(key: String, segment: Segment, thinking: bool) -> Self {
-        if thinking {
-            Self::Thinking {
+    pub(crate) fn from_segment(key: String, segment: Segment, kind: TextKind) -> Self {
+        match kind {
+            TextKind::Text => Self::Text {
                 key,
                 message: segment.message,
                 text: segment.text,
                 started_at: segment.started_at,
                 ended_at: segment.ended_at,
-            }
-        } else {
-            Self::Text {
+            },
+            TextKind::Thought => Self::Thinking {
                 key,
                 message: segment.message,
                 text: segment.text,
                 started_at: segment.started_at,
                 ended_at: segment.ended_at,
-            }
+            },
         }
     }
+
+    /// The mutable text fields of this item when it has `kind`.
+    pub(crate) const fn text_parts_mut(&mut self, kind: TextKind) -> Option<TextParts<'_>> {
+        match (kind, self) {
+            (
+                TextKind::Text,
+                Self::Text {
+                    key,
+                    message,
+                    text,
+                    started_at,
+                    ended_at,
+                },
+            )
+            | (
+                TextKind::Thought,
+                Self::Thinking {
+                    key,
+                    message,
+                    text,
+                    started_at,
+                    ended_at,
+                },
+            ) => Some(TextParts {
+                key,
+                message,
+                text,
+                started_at,
+                ended_at,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// One segment of a coalesced committed text row.
+#[derive(Debug, Clone)]
+pub(crate) struct TextSegment {
+    pub(crate) entry: EntryId,
+    pub(crate) range: Range<usize>,
+}
+
+/// Mutable fields of a committed prose or thinking row.
+pub(crate) struct TextParts<'a> {
+    pub(crate) key: &'a mut String,
+    pub(crate) message: &'a mut String,
+    pub(crate) text: &'a mut String,
+    pub(crate) started_at: &'a mut Option<i64>,
+    pub(crate) ended_at: &'a mut Option<i64>,
 }
 
 /// Source of a timeline payload. A trimmed payload always has a stored entry to
@@ -389,6 +456,32 @@ impl<T: Clone> EntryRow<T> {
             provenance,
             data: data.clone(),
         }
+    }
+}
+
+impl EntryRow<Compaction> {
+    /// Applies a newer committed revision of the same compaction in place.
+    pub(crate) fn absorb_compaction(&mut self, newer: Self) {
+        let Compaction {
+            status,
+            summary,
+            covered_through,
+            error,
+            tokens_before,
+            tokens_after,
+            started_at,
+            ended_at,
+            ..
+        } = newer.data;
+        self.provenance = newer.provenance;
+        self.data.status = status;
+        self.data.summary = summary;
+        self.data.covered_through = covered_through.or(self.data.covered_through);
+        self.data.error = error;
+        self.data.tokens_before = tokens_before.or(self.data.tokens_before);
+        self.data.tokens_after = tokens_after.or(self.data.tokens_after);
+        self.data.started_at = started_at;
+        self.data.ended_at = ended_at;
     }
 }
 

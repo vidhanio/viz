@@ -49,9 +49,9 @@ proptest! {
         let mut entries = Vec::new();
         // Each eligible entry since the latest floor, with its role.
         let mut eligible = Vec::new();
-        let mut last_tool = None;
         for (index, (kind, text, size)) in rows.into_iter().enumerate() {
             let id = EntryId::from_u128(index as u128 + 1);
+            let seq = u64::try_from(index + 1).unwrap_or_default();
             let visible = !text.trim().is_empty();
             let segment = || Segment {
                 text: text.clone(),
@@ -62,16 +62,9 @@ proptest! {
             let (data, role) = match kind {
                 0 => (EntryData::Prompt { prompt: viz_protocol::Prompt::new(text), cause: PromptCause::User }, Some("user")),
                 1 => (transcript(Body::Text(segment())), Some("assistant")),
-                2 => {
-                    last_tool = Some(id);
-                    (transcript(Body::Tool(tool("initial", "🦀".repeat(size)))), Some("tool"))
-                }
-                3 => (
-                    EntryData::ToolUpdate {
-                        entry: last_tool.unwrap_or(id),
-                        record: tool("updated", "é".repeat(size)),
-                    },
-                    None,
+                2 | 3 => (
+                    transcript(Body::Tool(tool("initial", "🦀".repeat(size)))),
+                    Some("tool"),
                 ),
                 4 | 5 => {
                     // A completed summary is usable only when nonblank; its
@@ -129,7 +122,7 @@ proptest! {
             if let Some(role) = role.filter(|role| *role == "tool" || visible) {
                 eligible.push((id, role));
             }
-            entries.push(Entry { reactions: Vec::new(), id, data, rev: 0, full: None });
+            entries.push(Entry { reactions: Vec::new(), id, seq, data, rev: 0, full: None });
         }
 
         let Some(seed) = seed(&header, &entries, budget) else {
@@ -157,6 +150,7 @@ proptest! {
         let entry = Entry {
             reactions: Vec::new(),
             id: EntryId::from_u128(1),
+            seq: 1,
             data: EntryData::Prompt {
                 prompt: viz_protocol::Prompt::new(text),
                 cause: PromptCause::User,
@@ -181,7 +175,7 @@ proptest! {
     }
 
     #[test]
-    fn uses_latest_tool_at_original_position(length in 700..2400_usize) {
+    fn uses_current_tool_record_at_its_original_position(length in 700..2400_usize) {
         let original = EntryId::from_u128(1);
         let mut latest = tool("final title", format!("discarded prefix{}end", "🦀".repeat(length)));
         latest.status = ToolCallStatus::Completed;
@@ -189,23 +183,29 @@ proptest! {
             path: "src/touched.rs".into(),
             location: viz_protocol::Location { line: None, end_line: None },
         });
-        let data = [
-            transcript(Body::Tool(tool("original title", String::new()))),
-            EntryData::Prompt { prompt: viz_protocol::Prompt::new("after the tool"), cause: PromptCause::User },
-            EntryData::ToolUpdate { entry: original, record: tool("intermediate title", String::new()) },
-            EntryData::ToolUpdate { entry: original, record: latest },
+        let entries = [
+            Entry {
+                reactions: Vec::new(),
+                id: original,
+                seq: 1,
+                data: transcript(Body::Tool(latest)),
+                rev: 1,
+                full: None,
+            },
+            Entry {
+                reactions: Vec::new(),
+                id: EntryId::from_u128(2),
+                seq: 2,
+                data: EntryData::Prompt { prompt: viz_protocol::Prompt::new("after the tool"), cause: PromptCause::User },
+                rev: 0,
+                full: None,
+            },
         ];
-        let entries: Vec<_> = data.into_iter().enumerate().map(|(index, data)| Entry {
-            reactions: Vec::new(),
-            id: EntryId::from_u128(index as u128 + 1), data, rev: 0, full: None,
-        }).collect();
 
         let Some(seed) = seed("New harness", &entries, usize::MAX) else {
             return Err(TestCaseError::fail("the history went unrendered"));
         };
         prop_assert_eq!(seed.included, [original, entries[1].id]);
-        prop_assert!(!seed.text.contains("original title"));
-        prop_assert!(!seed.text.contains("intermediate title"));
         prop_assert!(!seed.text.contains("discarded prefix"));
         let expected = format!(
             "final title (Done)\nsrc/touched.rs\n{}end\n\n[user entry={}]",
@@ -220,6 +220,7 @@ fn said(id: u128, text: &str) -> Entry {
     Entry {
         reactions: Vec::new(),
         id: EntryId::from_u128(id),
+        seq: u64::try_from(id).unwrap_or_default(),
         data: EntryData::Prompt {
             prompt: viz_protocol::Prompt::new(text),
             cause: PromptCause::User,
@@ -235,6 +236,7 @@ fn compacted(id: u128, summary: &str, covered_through: Option<u128>) -> Entry {
     Entry {
         reactions: Vec::new(),
         id: EntryId::from_u128(id),
+        seq: u64::try_from(id).unwrap_or_default(),
         data: transcript(Body::Compaction(Compaction {
             id: String::new(),
             status: CompactionStatus::Completed,
