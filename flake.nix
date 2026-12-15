@@ -54,6 +54,7 @@
               extensions = [
                 "rust-src"
                 "rust-analyzer"
+                "llvm-tools"
               ];
             }
           );
@@ -213,7 +214,7 @@
               // {
                 cargoArtifacts = workspaceArtifacts;
                 pnameSuffix = "-clippy";
-                # Match `cargo xtask verify`: debug assertions enable the
+                # Match `just verify`: debug assertions enable the
                 # desktop scene fixtures that `--all-targets` compiles.
                 CARGO_PROFILE = "dev";
                 nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
@@ -221,15 +222,15 @@
                   pkgs.sqlx-cli
                 ];
                 preBuild = sqlxPreBuild;
-                # Match `cargo xtask verify`: unified workspace Clippy with
+                # Match `just verify`: unified workspace Clippy with
                 # `[workspace.lints]` and root `clippy.toml`, headless `viz`
                 # Clippy, and unused crate dependencies for library targets and
-                # the binary-only `viz` and `xtask`.
+                # the binary-only `viz`.
                 buildPhaseCargoCommand = ''
                   cargoWithProfile clippy --locked --workspace --all-targets --no-deps -- --deny warnings
                   cargoWithProfile clippy --locked -p viz --no-default-features --all-targets --no-deps -- --deny warnings
                   cargoWithProfile clippy --locked --workspace --lib --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
-                  cargoWithProfile clippy --locked -p viz -p xtask --bins --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
+                  cargoWithProfile clippy --locked -p viz --bins --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
                 '';
               }
             );
@@ -239,7 +240,9 @@
             packages = [
               pkgs.cargo-edit
               pkgs.cargo-deny
+              pkgs.cargo-llvm-cov
               pkgs.cargo-nextest
+              pkgs.just
               pkgs.rustPlatform.bindgenHook
               pkgs.clang
               pkgs.mold

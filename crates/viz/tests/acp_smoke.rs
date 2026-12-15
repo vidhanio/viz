@@ -95,6 +95,17 @@ struct Daemon {
     database: PathBuf,
 }
 
+/// Creates an isolated `viz` subprocess command while forwarding LLVM coverage
+/// profile output when running under `cargo llvm-cov`.
+fn viz_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_viz"));
+    command.env_clear();
+    if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    command
+}
+
 impl Daemon {
     fn new() -> Result<Self> {
         Self::named("smoke")
@@ -245,10 +256,9 @@ impl Daemon {
     /// Runs the `viz` CLI from the daemon's root, which is also `HOME`, so a
     /// launch without `--project` gets the server's scratch folder.
     async fn cli_status(&self, args: &[&str]) -> Result<std::process::Output> {
-        Command::new(env!("CARGO_BIN_EXE_viz"))
+        viz_command()
             .args(args)
             .current_dir(self.root.path())
-            .env_clear()
             .env("VIZ_SOCKET", self.socket.as_path())
             .env("HOME", self.root.path())
             .env("XDG_CONFIG_HOME", self.root.path())
@@ -262,12 +272,11 @@ impl Daemon {
     /// daemon's config, and calls `agent_list` through it. Returns how it
     /// exited, its reply, and what it reported.
     async fn mcp(&self, binding: &str) -> Result<(std::process::ExitStatus, String, String)> {
-        let mut relay = Command::new(env!("CARGO_BIN_EXE_viz"))
+        let mut relay = viz_command()
             .arg("--config")
             .arg(&self.config)
             .arg("mcp")
             .current_dir(self.root.path())
-            .env_clear()
             .env("HOME", self.root.path())
             .env("XDG_RUNTIME_DIR", self.root.path())
             .env("VIZ_BINDING", binding)
@@ -304,12 +313,11 @@ impl Daemon {
     }
 
     fn command(&self) -> Result<Command> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_viz"));
+        let mut command = viz_command();
         command
             .arg("server")
             .arg("--config")
             .arg(&self.config)
-            .env_clear()
             .env(
                 "PATH",
                 env::var_os("PATH").context("Python 3 must be on PATH")?,
@@ -3609,10 +3617,9 @@ async fn completion_offers_live_values_by_argument() -> Result<()> {
             (&["viz", "harness", "options", ""][..], "echo"),
             (&["viz", "thread", "list", "--on", ""][..], "smoke"),
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_viz"))
+            let output = viz_command()
                 .arg("--")
                 .args(words)
-                .env_clear()
                 .env("COMPLETE", "nushell")
                 .env("VIZ_SOCKET", daemon.socket.as_path())
                 .env("HOME", daemon.root.path())
@@ -5686,11 +5693,10 @@ async fn daemon_restart_restores_selection() -> Result<()> {
 #[tokio::test]
 async fn a_client_starts_the_server() -> Result<()> {
     let daemon = Daemon::new()?;
-    let output = Command::new(env!("CARGO_BIN_EXE_viz"))
+    let output = viz_command()
         .arg("--config")
         .arg(&daemon.config)
         .args(["thread", "list"])
-        .env_clear()
         .env(
             "PATH",
             env::var_os("PATH").context("Python 3 must be on PATH")?,
@@ -8330,9 +8336,8 @@ async fn tui_diagnostics_go_to_a_log_while_it_owns_the_terminal() -> Result<()> 
     let state = daemon.root.path().join("tui-state");
     let pty = Pty::open(100, 30)?;
     let mut screen = pty.screen()?;
-    let mut tui = Command::new(env!("CARGO_BIN_EXE_viz"))
+    let mut tui = viz_command()
         .current_dir(daemon.root.path())
-        .env_clear()
         .env("VIZ_SOCKET", daemon.socket.as_path())
         .env("HOME", daemon.root.path())
         .env("XDG_CONFIG_HOME", daemon.root.path())
@@ -8378,9 +8383,8 @@ async fn tui_restores_input_after_display_write_failure() -> Result<()> {
     let input = Pty::open(100, 30)?;
     let display = Pty::open(100, 30)?;
     let original = tcgetattr(&input.master)?;
-    let mut tui = Command::new(env!("CARGO_BIN_EXE_viz"))
+    let mut tui = viz_command()
         .current_dir(daemon.root.path())
-        .env_clear()
         .env("VIZ_SOCKET", daemon.socket.as_path())
         .env("HOME", daemon.root.path())
         .env("TERM", "xterm-256color")

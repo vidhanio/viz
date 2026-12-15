@@ -21,7 +21,6 @@ This file is the single architectural source of truth (no separate `docs/` direc
 | `viz-desktop` | Rune desktop app: design system (`theme`, `motion`, `keymap`, widgets, icons), transient UI state + view + widget controllers | `viz-server` |
 | `viz-tui` | Ratatui terminal frontend (transient UI state + view) | `viz-server` |
 | `viz` | Single binary: CLI, daemon entrypoint, desktop/TUI launch, `tests/arch.rs`, E2E/simulation tests | — |
-| `xtask` | Developer and agent verification entrypoint (`cargo xtask verify`) | Workspace library crates |
 
 Crate guides: [crates/viz-server/AGENTS.md](crates/viz-server/AGENTS.md) (migrations, sandboxes) · [crates/viz-desktop/AGENTS.md](crates/viz-desktop/AGENTS.md) (Rune UI, headless scenes) · [config.example.toml](config.example.toml).
 
@@ -54,8 +53,9 @@ Push every invariant as high as possible:
 Run everything inside the Nix dev shell (`direnv exec . ...`):
 
 ```sh
-cargo xtask verify                # treefmt, unified workspace clippy, unused_crate_dependencies, arch + crate tests
-cargo xtask verify -p <crate>     # focused verification for one or more crates
+just verify                # treefmt, unified workspace clippy, unused_crate_dependencies, arch + crate tests
+just verify -p <crate>     # focused verification for one or more crates
+just cov                   # LLVM source-based coverage via cargo-llvm-cov (`just cov-html`, `just cov-lcov`, `just cov-smoke`)
 ```
 
 Before the final commit of a wave, also run `nix build .#viz` (`git add` new files first so the flake sees them). For manual daemon testing, always use `scripts/sandbox` (never touch the real daemon or `~/.local/state/viz`).
