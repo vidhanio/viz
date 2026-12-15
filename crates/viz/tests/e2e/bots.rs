@@ -807,7 +807,16 @@ async fn a_rejected_prompt_keeps_pending_owner_reactions_for_the_next_turn() -> 
         }
 
         let rejected = send(&client, home, "reject-before-run").await?;
-        wait_failed(&client, home, rejected).await?;
+        let (_, end) = wait_failed(&client, home, rejected).await?;
+        ensure!(
+            end.failure.as_ref().is_some_and(|failure| {
+                failure.certainty == RunFailureCertainty::RejectedBeforeExecution
+            }) && end
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("rejected before execution")),
+            "expected pre-execution rejection from reject-before-run, got: {end:?}"
+        );
         let told: Option<Vec<u8>> = {
             use sqlx::Connection as _;
             let mut db = sqlx::SqliteConnection::connect(&url).await?;

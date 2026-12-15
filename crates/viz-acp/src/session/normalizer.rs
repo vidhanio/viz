@@ -125,6 +125,12 @@ enum TurnDelivery {
     ActiveOrIdle,
 }
 
+/// Whether `update` emits transcript content (prose, tool calls, plans,
+/// compactions, or session messages) as opposed to control or session state.
+pub(super) const fn emits_content(update: &SessionUpdate) -> bool {
+    matches!(classify(update).1, TurnDelivery::ActiveOrIdle)
+}
+
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"

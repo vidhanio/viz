@@ -18,7 +18,7 @@ use super::{
     bound_session::{Session, SessionSnapshot},
     normalizer::{
         Batch, Begin, BeginTurn, Foreground, QueueKind, SessionCommand, UPDATE_CAPACITY,
-        stop_reason,
+        emits_content, stop_reason,
     },
 };
 use crate::{
@@ -591,7 +591,7 @@ impl Session {
         guard.settled = result.settled();
         drop(guard);
         self.note_prompt_activity(saw_update || matches!(result, PromptEnd::Idle { .. }));
-        let delivered = delivered_evidence(&result, emitted).then_some(delivered);
+        let delivered = result.delivered_evidence(emitted).then_some(delivered);
         let (outcome, settled) = self
             .finish_prompt(PromptFinish {
                 result,
@@ -713,11 +713,9 @@ impl Session {
         output: &mut TurnOutput<'_, '_, impl Publish>,
     ) -> Result<Option<Signal>> {
         let updates = self.drain(source).await?;
-        if updates.is_empty() {
+        if !output.absorb(updates) {
             return Ok(None);
         }
-        output.saw_update = true;
-        output.pending.extend(updates);
         Ok(Some(if output.pending.len() >= UPDATE_CAPACITY {
             Signal::BatchReady
         } else {
@@ -731,38 +729,30 @@ impl Session {
         &self,
         mut ended: Result<M::End>,
         cancelling: bool,
-        output: TurnOutput<'_, '_, P>,
+        mut output: TurnOutput<'_, '_, P>,
     ) -> Ran<M::End> {
-        let TurnOutput {
-            transcript,
-            mut pending,
-            reopened,
-            mut saw_update,
-            outbox,
-            delivered,
-            mut emitted,
-            ..
-        } = output;
-        let finished = async {
-            let before = pending.len();
-            pending.extend(self.drain(M::QUEUE).await?);
-            saw_update |= pending.len() > before;
-            let mut entries = transcript.apply(pending);
-            entries.extend(transcript.finish());
-            self.prepare(entries, None, reopened).await
+        let finished = match self.drain(M::QUEUE).await {
+            Ok(updates) => {
+                output.absorb(updates);
+                let mut entries = output.transcript.apply(mem::take(&mut output.pending));
+                entries.extend(output.transcript.finish());
+                self.prepare(entries, None, mem::take(&mut output.reopened))
+                    .await
+            }
+            Err(error) => Err(error),
         };
-        match finished.await {
+        match finished {
             Ok(batch) => {
-                emitted |= batch.contents_emitted();
-                outbox.seal(batch, delivered);
+                let delivered = output.batch_delivered(&batch);
+                output.outbox.seal(batch, delivered);
             }
             Err(error) => ended = Err(error),
         }
         Ran {
             ended,
             cancelling,
-            saw_update,
-            emitted,
+            saw_update: output.post_dispatch.saw_any(),
+            emitted: output.emitted,
         }
     }
 
@@ -773,9 +763,7 @@ impl Session {
         output: &mut TurnOutput<'_, '_, P>,
         turn: &mut Turn<M>,
     ) -> Result<Action<M::End>> {
-        let before = output.pending.len();
-        output.pending.extend(self.drain(M::QUEUE).await?);
-        output.saw_update |= output.pending.len() > before;
+        output.absorb(self.drain(M::QUEUE).await?);
         let had_pending = !output.pending.is_empty();
         let entries = if had_pending {
             output.transcript.apply(mem::take(&mut output.pending))
@@ -792,9 +780,9 @@ impl Session {
         output.reopened = mem::take(&mut batch.reopened);
         let foreground = batch.foreground;
         if had_pending || batch.snapshot.is_some() || batch.accepted.is_some() {
-            output.emitted |= batch.contents_emitted();
+            let delivered = output.batch_delivered(&batch);
             let live = batch.live.take();
-            output.outbox.seal(batch, output.delivered);
+            output.outbox.seal(batch, delivered);
             self.publish_during_turn(output.outbox.flush(live), output.cancel, turn)
                 .await?;
         }
@@ -988,6 +976,39 @@ struct StartedPrompt {
     pending: Vec<ObservedUpdate>,
 }
 
+/// Updates received after this turn began, distinct from buffered idle output
+/// drained into `pending` at `begin()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostDispatch {
+    /// No post-dispatch update has arrived yet.
+    None,
+    /// Only non-content session or control updates arrived after dispatch.
+    Control,
+    /// At least one transcript-content update arrived after dispatch.
+    Content,
+}
+
+impl PostDispatch {
+    fn observe(&mut self, updates: &[ObservedUpdate]) {
+        if updates.is_empty() {
+            return;
+        }
+        if updates.iter().any(|item| emits_content(&item.update)) {
+            *self = Self::Content;
+        } else if *self == Self::None {
+            *self = Self::Control;
+        }
+    }
+
+    const fn saw_any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    const fn saw_content(self) -> bool {
+        matches!(self, Self::Content)
+    }
+}
+
 /// A turn's output between its batches: the transcript it folds into, the
 /// updates not folded yet, and where sealed batches go.
 struct TurnOutput<'a, 'p, P> {
@@ -996,13 +1017,13 @@ struct TurnOutput<'a, 'p, P> {
     /// Calls an earlier turn opened that this turn reported on and that are
     /// still open.
     reopened: HashSet<String>,
-    /// Whether any update reached this turn.
-    saw_update: bool,
+    /// What updates reached this turn after it began.
+    post_dispatch: PostDispatch,
     cancel: &'a CancellationToken,
     outbox: &'a mut Outbox<'p, P>,
     /// Which prompt produced this output, if it came from one.
     delivered: Option<DeliveredPrompt>,
-    /// Output entries or live prose were produced during this attempt.
+    /// Output entries or live prose were produced from post-dispatch updates.
     emitted: bool,
 }
 
@@ -1018,11 +1039,35 @@ impl<'a, 'p, P> TurnOutput<'a, 'p, P> {
             transcript,
             pending,
             reopened: HashSet::new(),
-            saw_update: false,
+            post_dispatch: PostDispatch::None,
             cancel,
             outbox,
             delivered,
             emitted: false,
+        }
+    }
+
+    /// Records post-dispatch updates drained from the turn queue, returning
+    /// whether any arrived.
+    fn absorb(&mut self, updates: Vec<ObservedUpdate>) -> bool {
+        if updates.is_empty() {
+            return false;
+        }
+        self.post_dispatch.observe(&updates);
+        self.pending.extend(updates);
+        true
+    }
+
+    /// Updates post-dispatch emission state for `batch` and returns the
+    /// delivered prompt marker only when `batch` carries acceptance or
+    /// post-dispatch content (never for pre-dispatch idle output alone).
+    fn batch_delivered(&mut self, batch: &Batch) -> Option<DeliveredPrompt> {
+        let post_dispatch_emitted = self.post_dispatch.saw_content() && batch.contents_emitted();
+        self.emitted |= post_dispatch_emitted;
+        if batch.accepted.is_some() || post_dispatch_emitted {
+            self.delivered
+        } else {
+            None
         }
     }
 }
@@ -1042,18 +1087,22 @@ impl PromptEnd {
             Self::Unaccepted(_) | Self::Lost { .. } => false,
         }
     }
-}
 
-/// Whether the prompt actually reached execution: accepted by a v2 harness,
-/// emitted output, or completed at idle without an error. A prompt rejected or
-/// unsent with nothing emitted never consumes its frozen context.
-const fn delivered_evidence(result: &PromptEnd, emitted: bool) -> bool {
-    match result {
-        PromptEnd::Idle { idle, accepted } => {
-            *accepted || emitted || !matches!(idle.stop_reason, Some(schema::StopReason::Error(_)))
+    /// Whether the prompt actually reached execution: accepted by a v2 harness,
+    /// emitted post-dispatch output, or completed at idle without an error. A
+    /// prompt rejected by the harness or unsent without post-dispatch output
+    /// never consumes its frozen context.
+    const fn delivered_evidence(&self, emitted: bool) -> bool {
+        match self {
+            Self::Idle { idle, accepted } => {
+                *accepted
+                    || emitted
+                    || !matches!(idle.stop_reason, Some(schema::StopReason::Error(_)))
+            }
+            Self::Lost { accepted, .. } => *accepted || emitted,
+            Self::Rejected(_) => false,
+            Self::Unaccepted(_) => emitted,
         }
-        PromptEnd::Lost { accepted, .. } => *accepted || emitted,
-        PromptEnd::Rejected(_) | PromptEnd::Unaccepted(_) => emitted,
     }
 }
 
