@@ -19,6 +19,8 @@ pub enum AgentCommand {
     },
     /// Wait for a subagent to finish or block on a question.
     Wait(WaitArgs),
+    /// Send a follow-up prompt to a subagent.
+    Send(SendArgs),
     /// Answer a subagent's pending question.
     Answer(AnswerCmdArgs),
     /// Cancel a subagent's running turn.
@@ -34,6 +36,7 @@ impl AgentCommand {
             Self::List(args) => Self::list(context, args).await,
             Self::Show { child } => Self::show(context, child).await,
             Self::Wait(args) => Self::wait(context, args).await,
+            Self::Send(args) => Self::send(context, args).await,
             Self::Answer(args) => Self::answer(context, args).await,
             Self::Cancel { child } => Self::cancel(context, child).await,
         }
@@ -106,6 +109,25 @@ impl AgentCommand {
             .await
     }
 
+    async fn send(context: &Context, args: SendArgs) -> Result<Exit> {
+        let text = args.prompt.join(" ");
+        if text.trim().is_empty() {
+            return Err(Error::InvalidInput("subagent prompt is empty".into()));
+        }
+        let response = context
+            .request(Request::AgentSend {
+                child: context.child_ref(args.child),
+                text,
+                attachments: Vec::new(),
+            })
+            .await?;
+        let Response::Turn(turn) = response else {
+            return Err(Error::unexpected("agent.send", &response));
+        };
+        context.print(&turn)?;
+        Ok(Exit::Success)
+    }
+
     async fn answer(context: &Context, args: AnswerCmdArgs) -> Result<Exit> {
         let (request_id, answer) = args.answer.resolve()?;
         let response = context
@@ -171,6 +193,13 @@ pub struct WaitArgs {
     /// Give up after this many seconds.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
+}
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// Subagent thread identifier.
+    child: ThreadId,
+    /// Follow-up prompt text.
+    prompt: Vec<String>,
 }
 #[derive(Debug, Args)]
 pub struct AnswerCmdArgs {
