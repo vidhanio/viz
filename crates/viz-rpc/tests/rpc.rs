@@ -182,6 +182,7 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
                             updated_at: 0,
                         },
                         options: std::collections::BTreeMap::default(),
+                        permissions: viz_rpc::protocol::PermissionPolicy::Ask,
                         available_options: Vec::new(),
                         commands: Vec::new(),
                         pending_question: None,

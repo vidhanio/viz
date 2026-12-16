@@ -14,9 +14,9 @@ use tempfile::TempDir;
 use viz_protocol::{
     AttachmentData, AttachmentInput, BotInfo, EntryCursor, EntryData, EntryId, ErrorCode,
     FileContent, FileEntry, FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus, GitTarget,
-    GitWorktree, Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
-    SearchHit, ThreadDetail, ThreadId, Timer, TurnId, TurnOrigin, TurnStatus, TurnSummary,
-    WorkspaceSnapshot,
+    GitWorktree, HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch, PermissionPolicy,
+    Request, Response, RpcError, SearchHit, ThreadDetail, ThreadId, Timer, TurnId, TurnOrigin,
+    TurnStatus, TurnSummary, WorkspaceSnapshot,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{
@@ -274,7 +274,10 @@ fn file_browse(root: &Path, path: Option<&str>) -> Request {
 )]
 async fn handshake_snapshot_catalog_and_socket_permissions() {
     let sandbox = Sandbox::new();
-    sandbox.configure("projects = [\"/srv/pinned\"]", "");
+    sandbox.configure(
+        "projects = [\"/srv/pinned\"]",
+        "[server.harnesses.echo]\ncommand = \"echo-acp\"\n\n[bots.sample]\n",
+    );
     let work = sandbox.root().join("work");
     fs::create_dir_all(&work).expect("create work directory");
     let store = sandbox.open_store().await;
@@ -313,7 +316,16 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
     );
     let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
     assert_eq!(snapshot.pinned_repos, vec!["/srv/pinned"]);
-    assert_eq!(snapshot.harnesses, Vec::new());
+    assert_eq!(
+        snapshot.harnesses,
+        vec![HarnessInfo {
+            id: "echo".to_owned(),
+            name: "echo".to_owned(),
+            default: true,
+            options: Vec::new(),
+            commands: Vec::new(),
+        }]
+    );
     assert_eq!(
         snapshot.bots,
         vec![BotInfo {
@@ -332,8 +344,7 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
         },
     )
     .await;
-    assert_eq!(error.code, ErrorCode::Unavailable);
-    assert!(error.message.contains("not implemented"));
+    assert_eq!(error.code, ErrorCode::NotFound);
     server.shutdown().await;
 }
 
@@ -398,8 +409,6 @@ async fn thread_update_move_cancel_queued_and_delete() {
     fs::create_dir_all(&moved).expect("create moved directory");
     let store = sandbox.open_store().await;
     let thread_id = make_thread(&store, &work.to_string_lossy(), "Original", None).await;
-    let turn_a = enqueue(&store, &thread_id, "a").await;
-    let turn_b = enqueue(&store, &thread_id, "b").await;
     drop(store);
     let (server, client) = sandbox.start().await;
 
@@ -416,6 +425,7 @@ async fn thread_update_move_cancel_queued_and_delete() {
                 "thinking".to_owned(),
                 OptionValue::Boolean(true),
             )])),
+            permissions: Some(PermissionPolicy::Allow),
         },
     )
     .await
@@ -425,12 +435,14 @@ async fn thread_update_move_cancel_queued_and_delete() {
             updated.summary.title.as_str(),
             updated.summary.archived,
             updated.summary.harness.as_deref(),
+            updated.permissions,
             updated.options.get("thinking").cloned(),
         ),
         (
             "Renamed",
             true,
             Some("echo"),
+            PermissionPolicy::Allow,
             Some(OptionValue::Boolean(true))
         )
     );
@@ -448,13 +460,40 @@ async fn thread_update_move_cancel_queued_and_delete() {
         ErrorCode::InvalidInput,
     )
     .await;
+
+    let store = sandbox.open_store().await;
+    let turn_a = enqueue(&store, &thread_id, "a").await;
+    let turn_b = enqueue(&store, &thread_id, "b").await;
+    drop(store);
+    expect_code(
+        &client,
+        Request::ThreadUpdate {
+            id: thread_id.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Set("other".to_owned()),
+            model: Patch::Unchanged,
+            options: None,
+            permissions: None,
+        },
+        ErrorCode::Conflict,
+    )
+    .await;
     assert_eq!(
         rpc_ok(&client, cancel_queued(&thread_id, &turn_a.id)).await,
         Response::Ok
     );
-    let remaining = detail(&client, &thread_id).await;
-    assert_eq!(remaining.queued_turns.len(), 1);
-    assert_eq!(remaining.queued_turns[0].id, turn_b.id);
+    let drained = detail(&client, &thread_id).await;
+    assert_eq!(drained.queued_turns, Vec::new());
+    assert!(drained.running_turn.is_none());
+    let store = sandbox.open_store().await;
+    let turns = store.list_turns(thread_id.clone()).await.expect("turns");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].status, TurnStatus::Cancelled);
+    assert_eq!(turns[1].id, turn_b.id);
+    assert_eq!(turns[1].status, TurnStatus::Failed);
+    drop(store);
     expect_code(
         &client,
         cancel_queued(&thread_id, &turn_a.id),
@@ -707,6 +746,7 @@ async fn file_handlers_read_browse_and_confine_paths() {
 )]
 async fn attachment_search_and_timer_handlers() {
     let sandbox = Sandbox::new();
+    sandbox.configure("", "[bots.keeper]\n[bots.other]\n");
     let work = sandbox.root().join("work");
     fs::create_dir_all(&work).expect("create work directory");
     let store = sandbox.open_store().await;
@@ -772,6 +812,18 @@ async fn attachment_search_and_timer_handlers() {
             prompt: prompt.to_owned(),
             reply_to: None,
         };
+    expect_code(
+        &client,
+        remind("ghost", 100, "ghost", None),
+        ErrorCode::InvalidInput,
+    )
+    .await;
+    expect_code(
+        &client,
+        remind("keeper", 100, "bad cron", Some("0 0 * * * *")),
+        ErrorCode::InvalidInput,
+    )
+    .await;
     let _second = rpc_ok(&client, remind("keeper", 200, "second", None))
         .await
         .timer();

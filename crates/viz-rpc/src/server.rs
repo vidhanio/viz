@@ -160,11 +160,27 @@ impl Responder {
         id: u64,
         result: std::result::Result<Response, RpcError>,
     ) -> Result<()> {
-        let frame = response_frame(id, result)?;
+        let _sent = self.reply_checked(id, result).await?;
+        Ok(())
+    }
+
+    /// Sends a response like [`Self::reply`], reporting whether the original
+    /// response was sent rather than replaced by an oversized-frame error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the connection writer has already stopped.
+    pub async fn reply_checked(
+        &self,
+        id: u64,
+        result: std::result::Result<Response, RpcError>,
+    ) -> Result<bool> {
+        let (frame, sent) = response_frame(id, result)?;
         self.outgoing
             .send(frame)
             .await
-            .map_err(|_closed| Error::Closed("client connection closed".into()))
+            .map_err(|_closed| Error::Closed("client connection closed".into()))?;
+        Ok(sent)
     }
 
     /// Sends a successful [`Response`] for request `id`.
@@ -186,15 +202,19 @@ impl Responder {
     }
 }
 
-fn response_frame(id: u64, result: std::result::Result<Response, RpcError>) -> Result<Bytes> {
+fn response_frame(
+    id: u64,
+    result: std::result::Result<Response, RpcError>,
+) -> Result<(Bytes, bool)> {
     match encode_message(&WireMessage::Response { id, result }) {
-        Ok(frame) => Ok(frame),
+        Ok(frame) => Ok((frame, true)),
         Err(error) => {
             let error = RpcError::internal(format!("response could not be sent: {error}"));
-            encode_message(&WireMessage::Response {
+            let frame = encode_message(&WireMessage::Response {
                 id,
                 result: Err(error),
-            })
+            })?;
+            Ok((frame, false))
         }
     }
 }

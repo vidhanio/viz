@@ -1,6 +1,7 @@
 //! Daemon lifecycle: configuration, listeners, and graceful shutdown.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, DirBuilder, File, Permissions},
     io::{self, ErrorKind},
     net::SocketAddr,
@@ -15,23 +16,32 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     task::JoinSet,
     time::{sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use viz_acp::HarnessConfig;
 use viz_config::{Component, ConfigFile, SocketPath, StateRoot, Tailnet, default_socket};
-use viz_rpc::{Connection, IncomingRequest, Responder};
+use viz_protocol::{Event, HarnessInfo, Request};
+use viz_rpc::{Connection, EventSender, IncomingRequest};
 
 use crate::{
-    rpc::Rpc,
+    bots::{self, Bots},
+    rpc::{Caller, Rpc},
     store::{Store, StoreError},
+    threads::{
+        BotSeed, DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Threads, ThreadsConfig, ThreadsError,
+        TurnTyping,
+    },
 };
 
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 const MAX_IN_FLIGHT_REQUESTS: usize = 32;
+/// Long waits get their own bound so they never occupy the request slots.
+const MAX_IN_FLIGHT_WAITS: usize = 256;
 
 /// Why the server could not start or keep running.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +50,10 @@ pub enum ServeError {
     Config(#[from] viz_config::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Bots(#[from] bots::Error),
+    #[error(transparent)]
+    Threads(#[from] ThreadsError),
     #[error("{0}")]
     Refused(String),
 }
@@ -92,6 +106,10 @@ impl Server {
     ///
     /// # Errors
     /// Returns [`ServeError`] on invalid configuration or startup failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "startup wiring reads in order from config to spawned tasks"
+    )]
     pub async fn start(config: Option<&Path>) -> Result<Self, ServeError> {
         let mut file = ConfigFile::load(config)?;
         let mut settings: ServerSettings = file.section(Component::Server)?;
@@ -124,17 +142,62 @@ impl Server {
             )),
             None => None,
         };
+        let harnesses = std::mem::take(&mut settings.harnesses);
+        let default_harness = settings.default_harness.take().or_else(|| {
+            (harnesses.len() == 1)
+                .then(|| harnesses.keys().next().cloned())
+                .flatten()
+        });
+        let harness_catalog = harnesses
+            .iter()
+            .map(|(id, config)| HarnessInfo {
+                id: id.clone(),
+                name: config.name.clone().unwrap_or_else(|| id.clone()),
+                default: default_harness.as_deref() == Some(id.as_str()),
+                options: Vec::new(),
+                commands: Vec::new(),
+            })
+            .collect();
+        let bot_permissions = bots::permissions(config)?;
         let store = Store::open(state_dir.join("viz.sqlite")).await?;
         let interrupted = store.mark_running_interrupted().await?;
         if interrupted > 0 {
             tracing::info!(interrupted, "marked running turns interrupted");
         }
-        let rpc = Arc::new(Rpc::new(store, environment.0, pinned_repos));
+        let (finished, finished_events) = mpsc::unbounded_channel();
+        let threads = Threads::new(
+            store.clone(),
+            ThreadsConfig {
+                harnesses,
+                default_harness,
+                bot_permissions,
+                finished: Some(finished),
+                idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                cancel_grace: DEFAULT_CANCEL_GRACE,
+            },
+        );
+        let bots = Bots::open(config, &state, store.clone(), &threads).await?;
+        let hooks = Arc::new(bots.clone());
+        let typing = Arc::clone(&hooks) as Arc<dyn TurnTyping>;
+        let seed: Arc<dyn BotSeed> = hooks;
+        threads.set_hooks(Some(typing), Some(seed));
+        threads.drain_all().await?;
+        let rpc = Arc::new(Rpc::new(
+            store,
+            environment.0,
+            pinned_repos,
+            threads.clone(),
+            harness_catalog,
+            bots.clone(),
+        ));
         let server = Self {
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
             _state_lock: state_lock,
         };
+        server
+            .tasks
+            .spawn(bots.run(threads, finished_events, server.cancel.clone()));
         server.spawn_listeners(
             Listeners {
                 unix,
@@ -287,31 +350,68 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (connection, driver) = Connection::split(stream);
-    let (mut requests, responder, _events) = connection.into_parts();
+    let (mut requests, responder, events) = connection.into_parts();
+    let connection_cancel = cancel.child_token();
+    let caller = Caller::new(responder, events.clone(), connection_cancel.clone());
+    spawn_workspace_events(rpc.workspace_events(), events, connection_cancel.clone());
     tokio::pin!(driver);
     tokio::select! {
         () = cancel.cancelled() => {}
         () = &mut driver => {}
-        () = dispatch_requests(&mut requests, responder, rpc) => {}
+        () = dispatch_requests(&mut requests, rpc, caller) => {}
     }
+    connection_cancel.cancel();
+}
+
+fn spawn_workspace_events(
+    mut events: broadcast::Receiver<Event>,
+    sender: EventSender,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                received = events.recv() => match received {
+                    Ok(event) => if sender.send(event).await.is_err() {
+                        break;
+                    },
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "workspace event stream lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
 }
 
 async fn dispatch_requests(
     requests: &mut mpsc::Receiver<IncomingRequest>,
-    responder: Responder,
     rpc: Arc<Rpc>,
+    caller: Caller,
 ) {
     let mut inflight = JoinSet::new();
+    let mut waits = JoinSet::new();
     while let Some(incoming) = requests.recv().await {
-        let responder = responder.clone();
         let rpc = Arc::clone(&rpc);
-        inflight.spawn(async move {
-            let result = rpc.handle(incoming.request).await;
-            let _sent = responder.reply(incoming.id, result).await;
-        });
-        while inflight.len() >= MAX_IN_FLIGHT_REQUESTS {
-            let _finished = inflight.join_next().await;
+        let caller = caller.clone();
+        if matches!(
+            &incoming.request,
+            Request::ThreadWait { .. } | Request::AgentWait { .. }
+        ) {
+            waits.spawn(async move { rpc.handle(incoming, &caller).await });
+            while waits.len() >= MAX_IN_FLIGHT_WAITS {
+                let _finished = waits.join_next().await;
+            }
+        } else {
+            inflight.spawn(async move { rpc.handle(incoming, &caller).await });
+            while inflight.len() >= MAX_IN_FLIGHT_REQUESTS {
+                let _finished = inflight.join_next().await;
+            }
         }
+        while waits.try_join_next().is_some() {}
+        while inflight.try_join_next().is_some() {}
     }
 }
 
@@ -337,6 +437,9 @@ struct ServerSettings {
     socket: Option<SocketPath>,
     state_dir: Option<PathBuf>,
     tailnet: Option<Tailnet>,
+    #[serde(default)]
+    harnesses: BTreeMap<String, HarnessConfig>,
+    default_harness: Option<String>,
 }
 
 async fn prepare_listener(

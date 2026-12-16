@@ -1,24 +1,80 @@
 //! Dispatch over the typed JSON RPC protocol.
 
-use std::path::{Path, PathBuf};
-
-use viz_git::Repository;
-use viz_protocol::{
-    BotInfo, EntryCursor, GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget,
-    GitWorktree, Hello, PROTOCOL_VERSION, Patch, Request, Response, RpcError, ThreadDetail,
-    ThreadId, Timer, TimerId, TurnStatus, WorkspaceSnapshot,
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
+use tokio::sync::{Mutex, broadcast};
+use tokio_util::sync::CancellationToken;
+use viz_git::Repository;
+use viz_protocol::{
+    EntryCursor, GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget,
+    GitWorktree, HarnessInfo, Hello, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
+    ThreadId, Timer, TimerId, WorkspaceSnapshot,
+};
+use viz_rpc::{EventSender, IncomingRequest, Responder};
+
 use crate::{
+    bots::Bots,
     files,
     store::{Store, StoreError, StoredThread, ThreadPatch},
-    threads::Threads,
+    threads::{Subscription, Threads, ThreadsError, TurnInput},
 };
 
 /// Default page size for `thread.entries`.
 const DEFAULT_ENTRY_LIMIT: u32 = 100;
 /// Default result count for `search`.
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
+
+/// Per-connection delivery state for RPC handlers that push events.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    responder: Responder,
+    events: EventSender,
+    subscriptions: Arc<Mutex<HashMap<ThreadId, CancellationToken>>>,
+    cancel: CancellationToken,
+}
+
+impl Caller {
+    #[must_use]
+    pub fn new(responder: Responder, events: EventSender, cancel: CancellationToken) -> Self {
+        Self {
+            responder,
+            events,
+            subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            cancel,
+        }
+    }
+
+    /// Sends the response for request `id`, ignoring a closed connection.
+    pub async fn reply(&self, id: u64, result: Result<Response, RpcError>) {
+        let _sent = self.responder.reply(id, result).await;
+    }
+
+    /// Returns a new forwarding token for `thread_id`, cancelling any previous
+    /// subscription to the same thread on this connection.
+    async fn replace_subscription(&self, thread_id: ThreadId) -> CancellationToken {
+        let token = self.cancel.child_token();
+        let previous = {
+            let mut subscriptions = self.subscriptions.lock().await;
+            subscriptions.insert(thread_id, token.clone())
+        };
+        if let Some(previous) = previous {
+            previous.cancel();
+        }
+        token
+    }
+
+    async fn unsubscribe(&self, thread_id: &ThreadId) {
+        let token = self.subscriptions.lock().await.remove(thread_id);
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+}
 
 /// Shared RPC dispatcher for one server process.
 #[derive(Debug)]
@@ -27,25 +83,117 @@ pub struct Rpc {
     environment: String,
     pinned_repos: Vec<String>,
     threads: Threads,
+    harnesses: Vec<HarnessInfo>,
+    bots: Bots,
 }
 
 impl Rpc {
-    /// Builds a dispatcher over the server's store and static catalog.
-    pub const fn new(store: Store, environment: String, pinned_repos: Vec<String>) -> Self {
+    /// Builds a dispatcher over the server's store and static catalogs.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the dispatcher owns the static catalogs used by every RPC"
+    )]
+    pub const fn new(
+        store: Store,
+        environment: String,
+        pinned_repos: Vec<String>,
+        threads: Threads,
+        harnesses: Vec<HarnessInfo>,
+        bots: Bots,
+    ) -> Self {
         Self {
             store,
             environment,
             pinned_repos,
-            threads: Threads,
+            threads,
+            harnesses,
+            bots,
         }
     }
 
-    /// Routes one wire request to its handler.
+    /// Workspace events every connection forwards to its client.
+    #[must_use]
+    pub fn workspace_events(&self) -> broadcast::Receiver<viz_protocol::Event> {
+        self.threads.workspace_events()
+    }
+
+    /// Handles one wire request and sends its reply on `caller`.
+    pub async fn handle(&self, incoming: IncomingRequest, caller: &Caller) {
+        let IncomingRequest { id, request } = incoming;
+        if let Request::ThreadSubscribe { id: thread_id } = request {
+            self.subscribe(id, thread_id, caller).await;
+            return;
+        }
+        if let Request::ThreadUnsubscribe { id: thread_id } = request {
+            caller.unsubscribe(&thread_id).await;
+            caller.reply(id, Ok(Response::Ok)).await;
+            return;
+        }
+        caller.reply(id, self.dispatch(request).await).await;
+    }
+
+    async fn subscribe(&self, request_id: u64, thread_id: ThreadId, caller: &Caller) {
+        let subscription = match self.threads.subscribe(thread_id.clone()).await {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                caller.reply(request_id, Err(threads_error(error))).await;
+                return;
+            }
+        };
+        let Subscription {
+            detail,
+            page,
+            prefix,
+            mut events,
+        } = subscription;
+        let baseline = Response::ThreadSubscribed {
+            detail: Box::new(detail),
+            entries: page.entries,
+            turns: page.turns,
+            has_more: page.has_more,
+        };
+        let sent = match caller
+            .responder
+            .reply_checked(request_id, Ok(baseline))
+            .await
+        {
+            Ok(sent) => sent,
+            Err(_closed) => return,
+        };
+        if !sent {
+            return;
+        }
+        let cancel = caller.replace_subscription(thread_id).await;
+        let event_sender = caller.events.clone();
+        tokio::spawn(async move {
+            if let Some(prefix) = prefix
+                && event_sender.send(prefix).await.is_err()
+            {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    received = events.recv() => match received {
+                        Ok(event) => if event_sender.send(event).await.is_err() {
+                            break;
+                        },
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "thread subscription lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one exhaustive dispatch match over every protocol request"
     )]
-    pub async fn handle(&self, request: Request) -> Result<Response, RpcError> {
+    async fn dispatch(&self, request: Request) -> Result<Response, RpcError> {
         match request {
             Request::Hello { protocol_version } => {
                 if protocol_version != PROTOCOL_VERSION {
@@ -60,17 +208,99 @@ impl Rpc {
                 }))
             }
             Request::WorkspaceSnapshot => self.workspace_snapshot().await,
-            Request::ThreadLaunch { .. } => Err(self.threads.not_implemented("thread.launch")),
-            Request::ThreadGet { id } => {
-                let stored = self.require_thread(&id).await?;
-                self.thread_response(stored).await
+            Request::ThreadLaunch {
+                cwd,
+                parent,
+                title,
+                worktree_branch,
+                harness,
+                model,
+                options,
+                permissions,
+                prompt,
+                attachments,
+            } => {
+                if prompt.is_none() && !attachments.is_empty() {
+                    return Err(RpcError::invalid_input(
+                        "attachments require an initial prompt",
+                    ));
+                }
+                if worktree_branch.is_some() {
+                    return Err(RpcError::unavailable(
+                        "managed worktrees are not implemented yet",
+                    ));
+                }
+                let path = Path::new(&cwd);
+                if !path.is_absolute() {
+                    return Err(RpcError::invalid_input(
+                        "working directory must be an absolute path",
+                    ));
+                }
+                require_directory(path).await?;
+                let repo = Repository::main_root(path)
+                    .await
+                    .map_err(git_error)?
+                    .map_or_else(|| cwd.clone(), |root| path_string(&root));
+                let mut thread = crate::store::NewThread::new(cwd, repo);
+                thread.title = title.unwrap_or_default();
+                thread.harness = harness;
+                thread.model = model;
+                thread.options = options;
+                thread.permissions = permissions;
+                thread.parent = parent;
+                let stored = self
+                    .threads
+                    .launch(thread, None)
+                    .await
+                    .map_err(threads_error)?;
+                if let Some(text) = prompt {
+                    let references = self
+                        .store_attachments(stored.summary.id.clone(), &attachments)
+                        .await?;
+                    let input = TurnInput {
+                        prompt: viz_protocol::Prompt {
+                            text,
+                            attachments: references,
+                        },
+                        origin: viz_protocol::TurnOrigin::User,
+                        reply_to: None,
+                    };
+                    self.threads
+                        .send(stored.summary.id.clone(), input)
+                        .await
+                        .map_err(threads_error)?;
+                }
+                self.thread_detail(stored.summary.id).await
             }
+            Request::ThreadGet { id } => self.thread_detail(id).await,
             Request::ThreadEntries { id, cursor, limit } => {
                 self.thread_entries(id, cursor, limit).await
             }
-            Request::ThreadSend { .. } => Err(self.threads.not_implemented("thread.send")),
-            Request::ThreadStop { .. } => Err(self.threads.not_implemented("thread.stop")),
-            Request::ThreadSteer { .. } => Err(self.threads.not_implemented("thread.steer")),
+            Request::ThreadSend {
+                id,
+                text,
+                attachments,
+            } => {
+                self.require_thread(&id).await?;
+                let references = self.store_attachments(id.clone(), &attachments).await?;
+                let input = TurnInput {
+                    prompt: viz_protocol::Prompt {
+                        text,
+                        attachments: references,
+                    },
+                    origin: viz_protocol::TurnOrigin::User,
+                    reply_to: None,
+                };
+                let turn = self.threads.send(id, input).await.map_err(threads_error)?;
+                Ok(Response::Turn(turn))
+            }
+            Request::ThreadStop { id } => {
+                self.threads.stop(id).await.map_err(threads_error)?;
+                Ok(Response::Ok)
+            }
+            Request::ThreadSteer { .. } => {
+                Err(RpcError::unavailable("ACP v1 cannot steer a running turn"))
+            }
             Request::ThreadUpdate {
                 id,
                 title,
@@ -79,6 +309,7 @@ impl Rpc {
                 harness,
                 model,
                 options,
+                permissions,
             } => {
                 let patch = ThreadPatch {
                     title,
@@ -87,52 +318,68 @@ impl Rpc {
                     harness,
                     model,
                     options,
+                    permissions,
                     session_id: Patch::Unchanged,
                 };
-                let stored = self
-                    .store
-                    .update_thread(id, patch)
+                self.threads
+                    .update(id.clone(), patch)
                     .await
-                    .map_err(store_error)?;
-                self.thread_response(stored).await
+                    .map_err(threads_error)?;
+                self.thread_detail(id).await
             }
             Request::ThreadMove { id, cwd } => self.thread_move(id, cwd).await,
-            Request::ThreadFork { .. } => Err(self.threads.not_implemented("thread.fork")),
+            Request::ThreadFork { .. } => {
+                Err(RpcError::unavailable("thread.fork is not implemented yet"))
+            }
             Request::ThreadDelete { id } => {
                 if self
-                    .store
+                    .threads
                     .delete_thread(id.clone())
                     .await
-                    .map_err(store_error)?
+                    .map_err(threads_error)?
                 {
                     Ok(Response::Ok)
                 } else {
                     Err(RpcError::not_found(format!("no thread {id}")))
                 }
             }
-            Request::ThreadWait { .. } => Err(self.threads.not_implemented("thread.wait")),
+            Request::ThreadWait { id, timeout_ms } => {
+                let timeout = timeout_ms.map(Duration::from_millis);
+                let outcome = self
+                    .threads
+                    .wait(id, timeout)
+                    .await
+                    .map_err(threads_error)?;
+                Ok(Response::Wait { outcome })
+            }
             Request::ThreadCancelQueued { id, turn_id } => {
-                self.require_thread(&id).await?;
-                match self.store.cancel_queued_turn(id, turn_id).await {
-                    Ok(()) => Ok(Response::Ok),
-                    Err(StoreError::Invalid(message)) => Err(RpcError::conflict(message)),
-                    Err(error) => Err(store_error(error)),
-                }
+                self.threads
+                    .cancel_queued(id, turn_id)
+                    .await
+                    .map_err(threads_error)?;
+                Ok(Response::Ok)
             }
-            Request::ThreadSubscribe { .. } => {
-                Err(self.threads.not_implemented("thread.subscribe"))
+            Request::ThreadSubscribe { .. } | Request::ThreadUnsubscribe { .. } => Err(
+                RpcError::internal("thread subscription was not handled by the connection"),
+            ),
+            Request::QuestionAnswer {
+                thread_id,
+                request_id,
+                answer,
+            } => {
+                self.threads
+                    .answer_question(thread_id, request_id, answer)
+                    .await
+                    .map_err(threads_error)?;
+                Ok(Response::Ok)
             }
-            Request::ThreadUnsubscribe { .. } => {
-                Err(self.threads.not_implemented("thread.unsubscribe"))
-            }
-            Request::QuestionAnswer { .. } => Err(self.threads.not_implemented("question.answer")),
-            Request::AgentSpawn { .. } => Err(self.threads.not_implemented("agent.spawn")),
-            Request::AgentList { .. } => Err(self.threads.not_implemented("agent.list")),
-            Request::AgentShow { .. } => Err(self.threads.not_implemented("agent.show")),
-            Request::AgentSend { .. } => Err(self.threads.not_implemented("agent.send")),
-            Request::AgentWait { .. } => Err(self.threads.not_implemented("agent.wait")),
-            Request::AgentAnswer { .. } => Err(self.threads.not_implemented("agent.answer")),
-            Request::AgentCancel { .. } => Err(self.threads.not_implemented("agent.cancel")),
+            Request::AgentSpawn { .. } => Err(unavailable("agent.spawn")),
+            Request::AgentList { .. } => Err(unavailable("agent.list")),
+            Request::AgentShow { .. } => Err(unavailable("agent.show")),
+            Request::AgentSend { .. } => Err(unavailable("agent.send")),
+            Request::AgentWait { .. } => Err(unavailable("agent.wait")),
+            Request::AgentAnswer { .. } => Err(unavailable("agent.answer")),
+            Request::AgentCancel { .. } => Err(unavailable("agent.cancel")),
             Request::GitStatus { target } => self.git_status(target).await,
             Request::GitDiff { target, path } => self.git_diff(target, path).await,
             Request::GitBranches { target } => self.git_branches(target).await,
@@ -174,6 +421,9 @@ impl Rpc {
                 prompt,
                 reply_to,
             } => {
+                self.bots
+                    .validate_reminder(&bot, recurrence.as_deref())
+                    .map_err(|error| RpcError::invalid_input(error.to_string()))?;
                 let timer = self
                     .store
                     .add_timer(Timer {
@@ -212,25 +462,37 @@ impl Rpc {
 
     async fn workspace_snapshot(&self) -> Result<Response, RpcError> {
         let threads = self.store.list_threads().await.map_err(store_error)?;
-        let bots = threads
-            .iter()
-            .filter_map(|thread| {
-                let handle = thread.bot.as_deref()?;
-                Some(BotInfo {
-                    handle: handle.to_owned(),
-                    name: handle.to_owned(),
-                    home_thread: thread.id.clone(),
-                    avatar: None,
-                    discord_connected: false,
-                })
-            })
-            .collect();
         Ok(Response::WorkspaceSnapshot(WorkspaceSnapshot {
             threads,
             pinned_repos: self.pinned_repos.clone(),
-            harnesses: Vec::new(),
-            bots,
+            harnesses: self.harnesses.clone(),
+            bots: self.bots.catalog(),
         }))
+    }
+
+    async fn thread_detail(&self, id: ThreadId) -> Result<Response, RpcError> {
+        self.threads
+            .detail(id)
+            .await
+            .map(|detail| Response::Thread(Box::new(detail)))
+            .map_err(threads_error)
+    }
+
+    async fn store_attachments(
+        &self,
+        thread_id: ThreadId,
+        attachments: &[viz_protocol::AttachmentInput],
+    ) -> Result<Vec<viz_protocol::AttachmentRef>, RpcError> {
+        let mut references = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            references.push(
+                self.store
+                    .put_attachment(thread_id.clone(), attachment)
+                    .await
+                    .map_err(store_error)?,
+            );
+        }
+        Ok(references)
     }
 
     async fn thread_entries(
@@ -264,12 +526,11 @@ impl Rpc {
             .await
             .map_err(git_error)?
             .map_or_else(|| cwd.clone(), |root| path_string(&root));
-        let stored = self
-            .store
-            .move_thread(id, &cwd, &repo)
+        self.threads
+            .move_thread(id.clone(), cwd, repo)
             .await
-            .map_err(store_error)?;
-        self.thread_response(stored).await
+            .map_err(threads_error)?;
+        self.thread_detail(id).await
     }
 
     async fn git_status(&self, target: GitTarget) -> Result<Response, RpcError> {
@@ -338,32 +599,6 @@ impl Rpc {
             .await
             .map_err(store_error)?
             .ok_or_else(|| RpcError::not_found(format!("no thread {id}")))
-    }
-
-    async fn thread_response(&self, stored: StoredThread) -> Result<Response, RpcError> {
-        let turns = self
-            .store
-            .active_turns(stored.summary.id.clone())
-            .await
-            .map_err(store_error)?;
-        let mut running_turn = None;
-        let mut queued_turns = Vec::new();
-        for turn in turns {
-            if turn.status == TurnStatus::Running {
-                running_turn = Some(turn);
-            } else {
-                queued_turns.push(turn);
-            }
-        }
-        Ok(Response::Thread(Box::new(ThreadDetail {
-            summary: stored.summary,
-            options: stored.options,
-            available_options: Vec::new(),
-            commands: Vec::new(),
-            pending_question: None,
-            running_turn,
-            queued_turns,
-        })))
     }
 
     async fn open_repository(&self, target: &GitTarget) -> Result<Repository, RpcError> {
@@ -450,6 +685,24 @@ const fn change_kind(state: viz_git::FileState) -> GitChangeKind {
 
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn threads_error(error: ThreadsError) -> RpcError {
+    match error {
+        ThreadsError::Store(StoreError::Invalid(message)) | ThreadsError::Conflict(message) => {
+            RpcError::conflict(message)
+        }
+        ThreadsError::Store(error) => store_error(error),
+        ThreadsError::Acp(error) => RpcError::unavailable(error.to_string()),
+        ThreadsError::NoQuestion(id) => RpcError::not_found(format!("no pending question {id}")),
+        ThreadsError::InvalidAnswer(message) => RpcError::invalid_input(message),
+        ThreadsError::Execution(message) => RpcError::internal(message),
+        ThreadsError::Closed => RpcError::unavailable("thread executor stopped"),
+    }
+}
+
+fn unavailable(method: &str) -> RpcError {
+    RpcError::unavailable(format!("{method} is not implemented yet"))
 }
 
 fn store_error(error: StoreError) -> RpcError {
