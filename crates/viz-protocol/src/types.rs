@@ -9,6 +9,9 @@ use crate::ids::{EntryId, RequestId, ThreadId, TimerId, TurnId};
 /// Wire protocol version spoken by v5 servers and clients.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum decoded size in bytes of one attachment (10 MiB).
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Tailnet admission refusal reason reported by `tailscaled` `whois` checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
