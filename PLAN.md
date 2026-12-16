@@ -273,6 +273,6 @@ Actual = raw `src/` lines (comments included) on `slim/v5` after W3. Budgets wer
 - **Usage limits are untested against real providers** (agents may not touch credentials). First real `viz usage` / TUI `/usage` run will show whether Claude/Codex/OpenCode/Antigravity shapes match; fix parsers from real output.
 - **Discord bridge has no automated coverage** (chunking, reply filtering, delivery gating): no public seam and no mocking of Discord. Decide whether to add a small public seam or accept manual testing.
 - **`thread.steer`** is still on the wire but always rejected (ACP v1 has no steer) — candidate for deletion.
-- **Nushell completions** were dropped from packaging (clap has no built-in Nushell support) — restore via `clap_complete_nushell` if wanted.
+- **Shell completions → dynamic, incl. Nushell** (in progress on `viz/completions`): clap_complete `CompleteEnv` for all shells; own small `EnvCompleter` for Nushell 0.116+ (`@complete` on a `def --wrapped viz`, named `place` input, `{value, description}` records) since clap's Nushell support (PR #5841) is unmerged; config-derived harness/environment and live thread-id value completers; Nushell module shipped in `share/nushell/vendor/autoload/viz.nu`.
 - **Flaky under heavy parallel load:** `tui_pty_editor_empty_visual_falls_back_to_editor`, `thread_lag_closes_the_connection` (deflake in progress on `viz/deflake-tests`).
 - TUI Markdown block styling beyond code/headings/lists and rich compaction rows were deferred.
