@@ -177,7 +177,7 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 
 **Still to evaluate (decide before W3):**
 - ~~TUI Vim composer~~ → **decided:** `tui-textarea-2` (maintained fork; ratatui 0.30) + a small composer-owned Vim reducer (~550–850 LOC). `edtui` rejected (no counts/operator+motion, poor soft-wrap). See [docs/evals/tui-editor.md](docs/evals/tui-editor.md).
-- Shared syntax highlighter for TUI + desktop (`syntect`/`two-face` vs tree-sitter-based).
+- ~~Shared syntax highlighter~~ → **decided:** `rune-highlights` (already linked via `rune-kit-core`; pure Rust, +0 on desktop, ~3 ms/10k lines, incremental sessions) behind a ~100-LOC role-mapping `viz-client::highlight` module; `syntect`+`two-face` is the fallback. See [docs/evals/highlighter.md](docs/evals/highlighter.md).
 
 ---
 
