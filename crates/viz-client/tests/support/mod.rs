@@ -169,6 +169,7 @@ pub const fn sample_detail(summary: ThreadSummary) -> ThreadDetail {
     ThreadDetail {
         summary,
         options: BTreeMap::new(),
+        permissions: viz_client::protocol::PermissionPolicy::Ask,
         available_options: Vec::new(),
         commands: Vec::new(),
         pending_question: None,
