@@ -8,56 +8,17 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-viz-rpc.workspace = true
-sqlx.workspace = true
 base64.workspace = true
-blake3.workspace = true
-futures-util = { workspace = true, features = ["std"] }
-infer.workspace = true
-jiff.workspace = true
-croner.workspace = true
-listenfd.workspace = true
-mime_guess.workspace = true
-notify.workspace = true
-sd-notify.workspace = true
-serde = { workspace = true, features = ["derive"] }
-schemars.workspace = true
+hex.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
-tokio-stream = { version = "0.1", features = ["sync"] }
-tokio = { workspace = true, features = [
-  "fs",
-  "io-util",
-  "io-std",
-  "macros",
-  "net",
-  "process",
-  "rt-multi-thread",
-  "signal",
-  "sync",
-  "time",
-] }
-tokio-util = { workspace = true, features = ["rt"] }
-toml.workspace = true
-tracing.workspace = true
-uuid = { workspace = true, features = ["v4", "v7", "serde"] }
-viz-acp.workspace = true
-viz-git.workspace = true
 viz-protocol.workspace = true
-viz-config.workspace = true
-secrecy.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "process"] }
-
-[features]
-test-util = []
 
 [dev-dependencies]
-proptest.workspace = true
 tempfile.workspace = true
-viz-server = { path = ".", features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
