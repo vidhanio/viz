@@ -11,6 +11,8 @@ mod search;
 mod thread;
 #[cfg(feature = "tui")]
 mod tui;
+mod usage;
+
 use std::{
     future::Future,
     io::{self, Write as _},
@@ -96,6 +98,8 @@ enum ClientCommand {
         #[command(subcommand)]
         command: agent::AgentCommand,
     },
+    /// Show subscription usage limits for configured harnesses.
+    Usage(usage::UsageArgs),
 }
 
 impl ClientCommand {
@@ -107,6 +111,7 @@ impl ClientCommand {
             Self::Search(args) => args.run(context).await,
             Self::Remind { command } => command.run(context).await,
             Self::Agent { command } => command.run(context).await,
+            Self::Usage(args) => args.run(context).await,
         }
     }
 }

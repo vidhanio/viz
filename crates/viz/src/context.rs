@@ -111,6 +111,13 @@ impl Context {
         self.output.print(value)
     }
 
+    pub fn print_ok(
+        &self,
+        line: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
+    ) -> Result<()> {
+        self.output.ok(line)
+    }
+
     pub fn print_entries(&self, response: &Response) -> Result<()> {
         let Response::Entries { entries, .. } = response else {
             return Err(Error::unexpected("thread.entries", response));
@@ -121,6 +128,11 @@ impl Context {
     #[must_use]
     pub fn environment(&self) -> &str {
         &self.hello.environment
+    }
+
+    #[must_use]
+    pub const fn is_json(&self) -> bool {
+        self.output.is_json()
     }
 
     #[must_use]

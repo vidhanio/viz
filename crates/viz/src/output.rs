@@ -4,7 +4,8 @@ use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
     ChildSummary, Entry, EntryData, GitDiff, GitStatus, HarnessInfo, Question, Response, SearchHit,
-    ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, WaitOutcome,
+    SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, UsageStatus,
+    WaitOutcome,
 };
 
 use crate::error::Result;
@@ -16,6 +17,11 @@ impl Output {
     #[must_use]
     pub const fn new(json: bool) -> Self {
         Self { json }
+    }
+
+    #[must_use]
+    pub const fn is_json(self) -> bool {
+        self.json
     }
 
     fn write_json<T: Serialize + ?Sized>(value: &T) -> Result<()> {
@@ -271,5 +277,59 @@ impl Text for GitDiff {
         } else {
             out.write_all(self.patch.as_bytes())
         }
+    }
+}
+
+impl Text for SubscriptionUsage {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        let plan = self
+            .plan
+            .as_deref()
+            .map_or_else(String::new, |plan| format!(" ({plan})"));
+        let status = match &self.status {
+            UsageStatus::Available => String::new(),
+            UsageStatus::Stale { message } => format!("  stale: {message}"),
+            UsageStatus::Unsupported { message } => message.as_deref().map_or_else(
+                || "  unsupported".to_owned(),
+                |message| format!("  unsupported: {message}"),
+            ),
+            UsageStatus::Unavailable { message } => format!("  unavailable: {message}"),
+        };
+        writeln!(out, "{}{plan}{status}", self.provider.display_name())?;
+        for window in &self.windows {
+            write!(
+                out,
+                "  {:<20} {:>5.1}% used",
+                window.label, window.used_percent
+            )?;
+            if let Some(resets_at) = window.resets_at {
+                write!(out, "  resets {}", reset_label(resets_at))?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}
+
+fn reset_label(resets_at: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        });
+    let remaining = resets_at.saturating_sub(now);
+    if remaining <= 0 {
+        return "now".to_owned();
+    }
+    let minutes = remaining / 60_000;
+    let days = minutes / (24 * 60);
+    let hours = (minutes / 60) % 24;
+    let mins = minutes % 60;
+    if days > 0 {
+        format!("in {days}d {hours}h")
+    } else if hours > 0 {
+        format!("in {hours}h {mins}m")
+    } else {
+        format!("in {mins}m")
     }
 }

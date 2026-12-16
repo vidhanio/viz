@@ -582,6 +582,22 @@ fn thread_fork_and_worktree_launch() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn usage_reports_empty_subscriptions_without_providers() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    ensure_eq(
+        &sandbox.json(&["usage"])?,
+        &json!([]),
+        "usage subscriptions",
+    )?;
+    ensure_eq(
+        &sandbox.json(&["usage", "--refresh"])?,
+        &json!([]),
+        "refreshed subscriptions",
+    )?;
+    Ok(())
+}
+
 fn git(work: &str, args: &[&str]) -> Result<()> {
     let mut command = Command::new("git");
     command.current_dir(work).args(args);
