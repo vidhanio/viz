@@ -1070,34 +1070,45 @@ async fn rejects_invalid_environment_identifiers() {
 }
 
 #[tokio::test]
-async fn rejects_pre_v5_database_with_actionable_error() {
+async fn rejects_mismatched_database_schema_with_actionable_error() {
     let sandbox = Sandbox::new();
     let database = sandbox.state.join("test/viz.sqlite");
     fs::create_dir_all(database.parent().expect("database parent")).expect("create state dir");
-    fs::File::create(&database).expect("create old database file");
+    fs::File::create(&database).expect("create foreign database file");
     {
         use sqlx::Connection as _;
         let mut connection =
             sqlx::SqliteConnection::connect(&format!("sqlite:{}", database.display()))
                 .await
-                .expect("create old database");
+                .expect("create foreign database");
+        // A database whose applied migration 1 differs from ours (e.g. an
+        // older viz schema) fails sqlx's checksum validation.
         sqlx::query(
-            "CREATE TABLE environment (id BLOB PRIMARY KEY, created_at INTEGER NOT NULL) STRICT",
+            "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+             installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, \
+             checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)",
         )
         .execute(&mut connection)
         .await
-        .expect("create old environment table");
-        connection.close().await.expect("close old database");
+        .expect("create migrations table");
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (1, 'schema', TRUE, x'00', 0)",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("record foreign migration");
+        connection.close().await.expect("close foreign database");
     }
     let error = Server::start(Some(&sandbox.config))
         .await
-        .expect_err("pre-v5 database must be rejected");
+        .expect_err("mismatched database must be rejected");
     let message = error.to_string();
-    assert!(message.contains("pre-v5"), "{message}");
+    assert!(message.contains("does not match"), "{message}");
     assert!(message.contains("move or delete"), "{message}");
     assert!(!sandbox.socket.exists());
 
-    fs::remove_file(&database).expect("remove old database");
+    fs::remove_file(&database).expect("remove foreign database");
     let (server, _client) = sandbox.start().await;
     server.shutdown().await;
 }

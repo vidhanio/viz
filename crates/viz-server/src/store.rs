@@ -46,9 +46,9 @@ pub enum StoreError {
     #[error("applying SQLite migrations")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error(
-        "old viz state database at {path}: it was created by a pre-v5 viz and cannot be read by this version; move or delete the old state directory ({directory}) and restart viz"
+        "state database at {path} does not match this viz's schema; move or delete the state directory ({directory}) and restart viz"
     )]
-    LegacyState {
+    SchemaMismatch {
         /// The incompatible database file.
         path: PathBuf,
         /// The state directory that contains it.
@@ -71,14 +71,14 @@ pub enum StoreError {
 }
 
 impl StoreError {
-    fn legacy_state(path: &Path) -> Self {
-        Self::LegacyState {
+    fn schema_mismatch(path: &Path) -> Self {
+        Self::SchemaMismatch {
             path: path.to_owned(),
             directory: path.parent().unwrap_or(path).to_owned(),
         }
     }
 
-    const fn is_legacy_migration(error: &sqlx::migrate::MigrateError) -> bool {
+    const fn is_schema_mismatch(error: &sqlx::migrate::MigrateError) -> bool {
         matches!(
             error,
             sqlx::migrate::MigrateError::VersionMissing(_)
@@ -279,30 +279,9 @@ impl Store {
                 path: path.to_owned(),
                 source,
             })?;
-        let legacy_schema: i64 = sqlx::query_scalar!(
-            r#"SELECT EXISTS(
-                SELECT 1 FROM sqlite_master
-                WHERE type = 'table'
-                  AND (
-                    name IN (
-                        'environment', 'projects', 'segments', 'runs', 'reminders',
-                        'schedule_firings', 'discord_messages', 'discord_destinations',
-                        'discord_outbox', 'reactions', 'discord_reactions', 'dreams',
-                        'run_requests', 'drafts', 'blobs', 'blob_refs', 'receipts',
-                        'delegated_runs', 'unbound_checkouts'
-                    )
-                    OR (name = 'threads' AND sql LIKE '%user_title%')
-                  )
-            )"#
-        )
-        .fetch_one(&pool)
-        .await?;
-        if legacy_schema != 0 {
-            return Err(StoreError::legacy_state(path));
-        }
         if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
-            if StoreError::is_legacy_migration(&error) {
-                return Err(StoreError::legacy_state(path));
+            if StoreError::is_schema_mismatch(&error) {
+                return Err(StoreError::schema_mismatch(path));
             }
             return Err(StoreError::Migrate(error));
         }

@@ -687,7 +687,7 @@ impl From<StoreError> for RpcError {
             StoreError::Conflict(message) => Self::conflict(message),
             other @ (StoreError::Open { .. }
             | StoreError::Migrate(_)
-            | StoreError::LegacyState { .. }
+            | StoreError::SchemaMismatch { .. }
             | StoreError::Database(_)
             | StoreError::Json(_)
             | StoreError::Corrupt(_)) => Self::internal(other.to_string()),
