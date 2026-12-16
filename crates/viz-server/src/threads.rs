@@ -1024,6 +1024,9 @@ impl Actor {
     }
 
     async fn submit_prompt(&mut self, input: PromptInput, allow_reopen: bool) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
         let (result, session_id) = match &mut self.harness {
             Harness::Ready { session, .. } => {
                 (session.prompt(input), Some(session.id().to_owned()))
