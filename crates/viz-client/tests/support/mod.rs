@@ -305,7 +305,9 @@ async fn serve_connection(
     data_rx: watch::Receiver<ServerData>,
     ready_tx: mpsc::UnboundedSender<ConnectionControl>,
 ) {
-    let (mut requests, responder, events) = Connection::spawn(stream).into_parts();
+    let (connection, driver) = Connection::split(stream);
+    tokio::spawn(driver);
+    let (mut requests, responder, events) = connection.into_parts();
     let (close_tx, mut close_rx) = oneshot::channel();
     if ready_tx
         .send(ConnectionControl {
