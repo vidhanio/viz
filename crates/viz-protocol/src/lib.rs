@@ -16,8 +16,9 @@ pub use crate::{
         Hello, MAX_ATTACHMENT_BYTES, NoticeLevel, OptionCategory, OptionChoice, OptionKind,
         OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind, PermissionPolicy,
         Prompt, Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption,
-        Refusal, SearchHit, SlashCommand, ThreadDeleted, ThreadDetail, ThreadLiveState, ThreadRef,
-        ThreadStatus, ThreadSummary, Timer, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnOrigin,
-        TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome, WorkspaceSnapshot, WorktreeMode,
+        Refusal, SearchHit, SlashCommand, SubscriptionProvider, SubscriptionUsage, ThreadDeleted,
+        ThreadDetail, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer, ToolCall,
+        ToolDiff, ToolKind, ToolStatus, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage,
+        UsageStatus, UsageWindow, UsageWindowKind, WaitOutcome, WorkspaceSnapshot, WorktreeMode,
     },
 };

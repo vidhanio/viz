@@ -34,6 +34,7 @@ use crate::{
     bots::{self, Bots},
     rpc::Rpc,
     store::{Store, StoreError},
+    subscriptions::Subscriptions,
     threads::{
         DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, ThreadsError,
     },
@@ -155,6 +156,8 @@ impl Server {
                 .then(|| harnesses.keys().next().cloned())
                 .flatten()
         });
+        let subscription_providers =
+            Subscriptions::providers_for(harnesses.keys().map(String::as_str));
         let harnesses = Harnesses {
             configs: harnesses,
             default: default_harness,
@@ -175,11 +178,6 @@ impl Server {
         if interrupted > 0 {
             tracing::info!(interrupted, "marked running turns interrupted");
         }
-        let worktrees_dir = state.environment("worktrees");
-        let worktrees = ManagedWorktrees::open(worktrees_dir.clone())
-            .await
-            .map_err(|source| io_error("creating worktrees directory", &worktrees_dir, &source))?;
-        worktrees.sweep(&store.list_threads().await?).await;
         let worktrees_dir = state.environment("worktrees");
         let worktrees = ManagedWorktrees::open(worktrees_dir.clone())
             .await
@@ -210,6 +208,13 @@ impl Server {
             cancel.clone(),
             tasks.clone(),
         )?;
+        threads.drain_all().await?;
+        let subscriptions = Subscriptions::spawn(
+            subscription_providers,
+            threads.workspace_sender(),
+            cancel.clone(),
+            &tasks,
+        );
         let rpc = Arc::new(Rpc::new(
             store,
             environment.0,
@@ -219,6 +224,7 @@ impl Server {
             bots.clone(),
             agents,
             worktrees,
+            subscriptions,
         ));
         let server = Self {
             cancel,
@@ -230,7 +236,6 @@ impl Server {
             Arc::clone(&rpc),
             server.cancel.clone(),
         ));
-        threads.drain_all().await?;
         server.tasks.spawn(bots.run(
             threads,
             discord_replies,

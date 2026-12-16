@@ -352,6 +352,10 @@ impl Threads {
         self.workspace.subscribe()
     }
 
+    pub(crate) fn workspace_sender(&self) -> broadcast::Sender<Event> {
+        self.workspace.clone()
+    }
+
     async fn command<R>(
         &self,
         thread_id: ThreadId,

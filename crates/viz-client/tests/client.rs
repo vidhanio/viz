@@ -14,7 +14,8 @@ use viz_client::{
     ConnectionStatus, WorkspaceClient,
     protocol::{
         DeltaKind, Entry, EntryData, EntryId, Event, NoticeLevel, Question, Request, RpcError,
-        SlashCommand, ThreadId, ThreadLiveState, ThreadStatus, TurnId, TurnStatus, Usage,
+        SlashCommand, SubscriptionProvider, SubscriptionUsage, ThreadId, ThreadLiveState,
+        ThreadStatus, TurnId, TurnStatus, Usage, UsageStatus, UsageWindow, UsageWindowKind,
     },
 };
 
@@ -1309,4 +1310,60 @@ async fn rapid_close_reopen_discards_buffered_events_before_baseline() {
         request,
         Request::ThreadSubscribe { id } if id == &closing_id
     )));
+}
+
+fn sample_subscription(used_percent: f32) -> SubscriptionUsage {
+    SubscriptionUsage {
+        provider: SubscriptionProvider::Claude,
+        plan: Some("max".into()),
+        status: UsageStatus::Available,
+        windows: vec![UsageWindow {
+            kind: UsageWindowKind::Session,
+            label: "5h".into(),
+            used_percent,
+            window_mins: Some(300),
+            resets_at: Some(1_800_000_000_000),
+        }],
+        checked_at: Some(1_700_000_000_000),
+    }
+}
+
+#[tokio::test]
+async fn subscriptions_snapshot_event_and_refresh() {
+    let thread = sample_thread(ThreadId::new(), "Usage");
+    let mut data = ServerData::new(thread);
+    let initial = sample_subscription(10.0);
+    data.snapshot.subscriptions = vec![initial.clone()];
+    let mut server = TestServer::start(data.clone());
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    let state = wait_for(&client, |state| !state.workspace.subscriptions().is_empty()).await;
+    assert_eq!(state.workspace.subscriptions(), [initial]);
+
+    let updated = sample_subscription(55.0);
+    control
+        .push(Event::SubscriptionsChanged {
+            subscriptions: vec![updated.clone()],
+        })
+        .await;
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .subscriptions()
+            .first()
+            .and_then(|usage| usage.windows.first())
+            .is_some_and(|window| (window.used_percent - 55.0).abs() < f32::EPSILON)
+    })
+    .await;
+    assert_eq!(
+        state.workspace.subscriptions(),
+        std::slice::from_ref(&updated)
+    );
+
+    let mut refreshed_data = data;
+    refreshed_data.snapshot.subscriptions = vec![updated.clone()];
+    server.update(refreshed_data);
+    let refreshed = client.refresh_subscriptions().await.expect("refresh");
+    assert_eq!(refreshed, vec![updated]);
 }

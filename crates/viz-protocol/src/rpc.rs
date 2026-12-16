@@ -11,8 +11,8 @@ use crate::{
         AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
         FileEntry, GitBranch, GitDiff, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
         NoticeLevel, OptionValue, Patch, PermissionPolicy, QuestionAnswer, SearchHit, SlashCommand,
-        ThreadDeleted, ThreadDetail, ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome,
-        WorkspaceSnapshot, WorktreeMode,
+        SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadLiveState, ThreadRef, Timer,
+        TurnSummary, WaitOutcome, WorkspaceSnapshot, WorktreeMode,
     },
 };
 
@@ -148,9 +148,12 @@ pub enum Request {
         protocol_version: u32,
     },
     /// Fetch the full workspace snapshot (threads, pinned repositories,
-    /// harnesses, bots).
+    /// harnesses, bots, subscriptions).
     #[serde(rename = "workspace.snapshot")]
     WorkspaceSnapshot,
+    /// Force a fresh probe of subscription usage limits.
+    #[serde(rename = "subscriptions.refresh")]
+    SubscriptionsRefresh,
     /// Create a new thread and optionally submit an initial prompt.
     ///
     /// A peer creating a remote child supplies the explicit `cwd` chosen for
@@ -485,6 +488,11 @@ pub enum Response {
     Hello(Hello),
     /// Reply to [`Request::WorkspaceSnapshot`].
     WorkspaceSnapshot(WorkspaceSnapshot),
+    /// Reply to [`Request::SubscriptionsRefresh`].
+    Subscriptions {
+        /// Latest subscription usage limits.
+        subscriptions: Vec<SubscriptionUsage>,
+    },
     /// Reply to thread creation, fetch, update, move, or fork.
     Thread(Box<ThreadDetail>),
     /// Reply to [`Request::ThreadDelete`].
@@ -613,5 +621,10 @@ pub enum Event {
         level: NoticeLevel,
         /// Human-readable message.
         message: String,
+    },
+    /// Subscription usage limits changed; replaces the previous list.
+    SubscriptionsChanged {
+        /// Complete current subscription usage list.
+        subscriptions: Vec<SubscriptionUsage>,
     },
 }

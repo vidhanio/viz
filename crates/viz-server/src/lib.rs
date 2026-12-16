@@ -8,6 +8,7 @@ mod fork;
 mod rpc;
 pub mod server;
 pub mod store;
+pub mod subscriptions;
 pub mod threads;
 pub mod tools;
 pub mod worktrees;

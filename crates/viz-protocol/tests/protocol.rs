@@ -14,9 +14,10 @@ use viz_protocol::{
     OptionKind, OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind,
     PermissionPolicy, Prompt, Question, QuestionAnswer, QuestionField, QuestionFieldKind,
     QuestionOption, Refusal, Request, RequestId, Response, RpcError, SearchHit, SlashCommand,
-    ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary,
-    Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
-    TurnStatus, TurnSummary, Usage, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    SubscriptionProvider, SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState,
+    ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind,
+    ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, UsageStatus,
+    UsageWindow, UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -137,6 +138,33 @@ fn sample_harness() -> HarnessInfo {
             name: "compact".into(),
             description: Some("Compact conversation context".into()),
         }],
+    }
+}
+
+fn sample_subscription() -> SubscriptionUsage {
+    SubscriptionUsage {
+        provider: SubscriptionProvider::Claude,
+        plan: Some("max".into()),
+        status: UsageStatus::Stale {
+            message: "HTTP 429".into(),
+        },
+        windows: vec![
+            UsageWindow {
+                kind: UsageWindowKind::Session,
+                label: "5h".into(),
+                used_percent: 42.5,
+                window_mins: Some(300),
+                resets_at: Some(1_700_000_000_000),
+            },
+            UsageWindow {
+                kind: UsageWindowKind::Weekly,
+                label: "weekly".into(),
+                used_percent: 12.0,
+                window_mins: Some(10_080),
+                resets_at: None,
+            },
+        ],
+        checked_at: Some(1_700_000_000_000),
     }
 }
 
@@ -379,6 +407,7 @@ fn all_requests_responses_and_events_roundtrip() {
             "hello",
         ),
         (Request::WorkspaceSnapshot, "workspace.snapshot"),
+        (Request::SubscriptionsRefresh, "subscriptions.refresh"),
         (
             Request::ThreadLaunch {
                 cwd: "/repo".into(),
@@ -698,7 +727,11 @@ fn all_requests_responses_and_events_roundtrip() {
             pinned_repos: vec!["/repo".into()],
             harnesses: vec![sample_harness()],
             bots: vec![bot],
+            subscriptions: vec![sample_subscription()],
         }),
+        Response::Subscriptions {
+            subscriptions: vec![sample_subscription()],
+        },
         Response::Thread(Box::new(ThreadDetail {
             summary: sample_thread_summary(),
             options,
@@ -887,6 +920,9 @@ fn all_requests_responses_and_events_roundtrip() {
             level: NoticeLevel::Warning,
             message: "Harness restarted".into(),
         },
+        Event::SubscriptionsChanged {
+            subscriptions: vec![sample_subscription()],
+        },
     ];
 
     for event in events {
@@ -1061,4 +1097,31 @@ proptest! {
         let decoded: WireMessage = serde_json::from_str(&encoded).expect("decode");
         prop_assert_eq!(decoded, message);
     }
+}
+
+#[test]
+fn subscription_wire_names_match_provider_brand_ids() {
+    for (provider, id) in [
+        (SubscriptionProvider::Claude, "claude"),
+        (SubscriptionProvider::OpenAi, "openai"),
+        (SubscriptionProvider::OpenCode, "opencode"),
+        (SubscriptionProvider::Antigravity, "antigravity"),
+    ] {
+        assert_eq!(provider.id(), id);
+        assert_eq!(
+            serde_json::to_value(provider).expect("serialize provider"),
+            json!(id)
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(UsageStatus::Unsupported { message: None }).expect("status"),
+        json!({"state": "unsupported", "message": null})
+    );
+    assert_eq!(
+        serde_json::to_value(UsageStatus::Stale {
+            message: "offline".into()
+        })
+        .expect("status"),
+        json!({"state": "stale", "message": "offline"})
+    );
 }

@@ -7,7 +7,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AttachmentInput, Entry, EntryCursor, ErrorCode, Event, FileEntry, Hello, NoticeLevel,
-    PROTOCOL_VERSION, Request, Response, ThreadDetail, ThreadId, TurnSummary, WorkspaceSnapshot,
+    PROTOCOL_VERSION, Request, Response, SubscriptionUsage, ThreadDetail, ThreadId, TurnSummary,
+    WorkspaceSnapshot,
 };
 use viz_rpc::{Client, Endpoint};
 
@@ -204,6 +205,23 @@ impl WorkspaceClient {
                 .changed()
                 .await
                 .map_err(|_closed| Error::NotConnected)?;
+        }
+    }
+
+    /// Forces a fresh subscription usage probe and returns the updated list.
+    /// The server also pushes [`Event::SubscriptionsChanged`] to all
+    /// connections, which updates [`Workspace::subscriptions`].
+    ///
+    /// # Errors
+    /// Returns transport, server, or connection-state errors.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "unexpected responses are reported as protocol errors"
+    )]
+    pub async fn refresh_subscriptions(&self) -> Result<Vec<SubscriptionUsage>> {
+        match self.request(Request::SubscriptionsRefresh).await? {
+            Response::Subscriptions { subscriptions } => Ok(subscriptions),
+            other => Err(unexpected("subscriptions.refresh", &other)),
         }
     }
 
@@ -859,6 +877,10 @@ impl ConnectionTask {
             }
             Event::Notice { level, message } => {
                 let _sent = self.notices.send(Notice { level, message });
+            }
+            Event::SubscriptionsChanged { subscriptions } => {
+                self.workspace.apply_subscriptions(subscriptions);
+                self.publish();
             }
         }
     }

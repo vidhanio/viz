@@ -7,8 +7,8 @@ use std::{
 
 use viz_protocol::{
     BotInfo, DeltaKind, Entry, EntryCursor, EntryId, HarnessInfo, HarnessOption, SlashCommand,
-    ThreadDetail, ThreadId, ThreadLiveState, ThreadStatus, ThreadSummary, TurnStatus, TurnSummary,
-    WorkspaceSnapshot,
+    SubscriptionUsage, ThreadDetail, ThreadId, ThreadLiveState, ThreadStatus, ThreadSummary,
+    TurnStatus, TurnSummary, WorkspaceSnapshot,
 };
 
 use crate::turns::{TurnGroup, contains_turn, find_turn, group_turns};
@@ -337,6 +337,20 @@ impl Workspace {
         self.snapshot
             .as_deref()
             .map_or(&[], |snapshot| snapshot.bots.as_slice())
+    }
+
+    /// Subscription usage limits from the latest snapshot or update event.
+    #[must_use]
+    pub fn subscriptions(&self) -> &[SubscriptionUsage] {
+        self.snapshot
+            .as_deref()
+            .map_or(&[], |snapshot| snapshot.subscriptions.as_slice())
+    }
+
+    pub(crate) fn apply_subscriptions(&mut self, subscriptions: Vec<SubscriptionUsage>) {
+        if let Some(snapshot) = &mut self.snapshot {
+            Arc::make_mut(snapshot).subscriptions = subscriptions;
+        }
     }
 
     /// Summary for one thread from the latest snapshot.

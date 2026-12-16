@@ -184,6 +184,7 @@ pub fn sample_snapshot(threads: Vec<ThreadSummary>, bots: Vec<BotInfo>) -> Works
         pinned_repos: Vec::new(),
         harnesses: vec![sample_harness()],
         bots,
+        subscriptions: Vec::new(),
     }
 }
 
@@ -364,6 +365,9 @@ async fn reply(
             version: "0.5.0".into(),
         })),
         Request::WorkspaceSnapshot => Ok(Response::WorkspaceSnapshot(data.snapshot.clone())),
+        Request::SubscriptionsRefresh => Ok(Response::Subscriptions {
+            subscriptions: data.snapshot.subscriptions.clone(),
+        }),
         Request::ThreadGet { id: thread_id } => data.threads.get(&thread_id).map_or_else(
             || Err(RpcError::not_found("missing thread")),
             |thread| Ok(Response::Thread(Box::new(thread.detail.clone()))),

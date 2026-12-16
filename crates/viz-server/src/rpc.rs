@@ -20,6 +20,7 @@ use crate::{
     files,
     fork::{Error as ForkError, Fork, ForkRequest},
     store::{Store, StoreError, StoredThread, ThreadPatch},
+    subscriptions::{Subscriptions, SubscriptionsError},
     threads::{Subscription, Threads, ThreadsError, TurnInput},
     worktrees::{Error as WorktreesError, ManagedWorktrees},
 };
@@ -40,6 +41,7 @@ pub struct Rpc {
     bots: Bots,
     agents: Agents,
     worktrees: ManagedWorktrees,
+    subscriptions: Subscriptions,
 }
 
 impl Rpc {
@@ -58,6 +60,7 @@ impl Rpc {
         bots: Bots,
         agents: Agents,
         worktrees: ManagedWorktrees,
+        subscriptions: Subscriptions,
     ) -> Self {
         Self {
             store,
@@ -68,6 +71,7 @@ impl Rpc {
             bots,
             agents,
             worktrees,
+            subscriptions,
         }
     }
 
@@ -119,6 +123,12 @@ impl Rpc {
                 }))
             }
             Request::WorkspaceSnapshot => self.workspace_snapshot().await,
+            Request::SubscriptionsRefresh => self
+                .subscriptions
+                .refresh()
+                .await
+                .map(|subscriptions| Response::Subscriptions { subscriptions })
+                .map_err(subscriptions_error),
             Request::ThreadLaunch {
                 cwd,
                 parent,
@@ -467,11 +477,17 @@ impl Rpc {
                 thread.status = *status;
             }
         }
+        let subscriptions = self
+            .subscriptions
+            .snapshot()
+            .await
+            .map_err(subscriptions_error)?;
         Ok(Response::WorkspaceSnapshot(WorkspaceSnapshot {
             threads,
             pinned_repos: self.pinned_repos.clone(),
             harnesses: self.harnesses.clone(),
             bots: self.bots.catalog(),
+            subscriptions,
         }))
     }
 
@@ -739,6 +755,12 @@ fn agent_error(error: agents::Error) -> RpcError {
         agents::Error::NotFound(message) => RpcError::not_found(message),
         agents::Error::Unavailable(message) => RpcError::unavailable(message),
         agents::Error::Internal(message) => RpcError::internal(message),
+    }
+}
+
+fn subscriptions_error(error: SubscriptionsError) -> RpcError {
+    match error {
+        SubscriptionsError::Closed => RpcError::unavailable(error.to_string()),
     }
 }
 
