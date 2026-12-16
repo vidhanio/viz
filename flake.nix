@@ -120,6 +120,8 @@
                     --bash <($out/bin/viz completions bash) \
                     --fish <($out/bin/viz completions fish) \
                     --zsh <($out/bin/viz completions zsh)
+                  mkdir -p "$out/share/nushell/vendor/autoload"
+                  "$out/bin/viz" completions nushell > "$out/share/nushell/vendor/autoload/viz.nu"
                 '';
                 postFixup = ''
                   wrapProgram "$out/bin/viz" --prefix PATH : "${lib.makeBinPath runtimeBins}"

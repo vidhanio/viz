@@ -1,7 +1,9 @@
 use clap::Args;
+use clap_complete::ArgValueCompleter;
 use viz_protocol::{Request, Response, ThreadId};
 
 use crate::{
+    completers::Value as CompletionValue,
     context::Context,
     error::{Error, Exit, Result},
 };
@@ -11,7 +13,7 @@ pub struct SearchArgs {
     #[arg(required = true)]
     query: Vec<String>,
     /// Restrict search to this thread.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
     thread: Option<ThreadId>,
     /// At most this many matches.
     #[arg(short = 'n', long, default_value_t = 20)]

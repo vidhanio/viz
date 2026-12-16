@@ -49,7 +49,7 @@ Status: early.
 
 - **Terminal**: see below.
 - **CLI**: everything the clients do, for scripts and agents. `viz send` pipes a prompt and stdin to a thread and prints the answer; `viz thread new | list | show | read | send | wait | stop | update | archive | unarchive | delete | move | configure | search | draft | answer | retry-setup` works with any thread; `viz project add | list | rename | remove | branches | worktrees | remove-worktree | status | diff | files` reads projects with or without threads; `viz harness list | options` and `viz env list` show the catalog; `viz status` and `viz config` show connection details. Every command takes `--json` (snake_case) and `--on <environment>`; starts take `--key` so a retry never runs twice; waits end in one outcome (completed, failed, cancelled, interrupted, question, timed out, not found, unreachable) with its own exit status (`viz --help`).
-- **Shell completions** for bash, zsh, fish, elvish, and PowerShell via `viz completions <shell>`. The Nix package installs them; elsewhere, generate them with `viz completions <shell>`.
+- **Shell completions** are dynamic for bash, zsh, fish, elvish, PowerShell, and Nushell: `viz completions <shell>` prints the registration script (`COMPLETE=<shell> viz` emits it directly). The Nix package installs bash/fish/zsh completion scripts and a Nushell autoload module.
 - Clients keep a disposable replica rebuilt from the server, and reconnect with backoff and replay after a dropped connection or server restart.
 
 ### Server and operations

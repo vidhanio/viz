@@ -4,10 +4,12 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
+use clap_complete::ArgValueCompleter;
 use serde::Serialize;
 use viz_protocol::{GitTarget, Request, Response, ThreadId, WorkspaceSnapshot};
 
 use crate::{
+    completers::Value as CompletionValue,
     context::Context,
     error::{Error, Exit, Result},
     output::Text,
@@ -69,6 +71,7 @@ impl RepoCommand {
 #[derive(Debug, Args)]
 pub struct TargetArgs {
     /// Thread ID or directory; defaults to the current directory.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     target: Option<String>,
 }
 impl TargetArgs {

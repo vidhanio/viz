@@ -1,5 +1,7 @@
 mod agent;
 mod catalog;
+mod completers;
+mod completions;
 mod context;
 mod error;
 mod mcp;
@@ -18,11 +20,13 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Args, CommandFactory as _, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use clap_complete::ArgValueCompleter;
 use tracing_subscriber::EnvFilter;
 use viz_protocol::ThreadId;
 
 use crate::{
+    completers::Value as CompletionValue,
     context::Context,
     error::{EXIT_STATUS, Error, Exit, Result},
 };
@@ -36,7 +40,12 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     /// Connect to this environment from `[environments]` instead of local.
-    #[arg(long = "on", global = true, value_name = "ENVIRONMENT")]
+    #[arg(
+        long = "on",
+        global = true,
+        value_name = "ENVIRONMENT",
+        add = ArgValueCompleter::new(CompletionValue::Environment)
+    )]
     on: Option<String>,
     #[command(subcommand)]
     command: Command,
@@ -50,7 +59,7 @@ enum Command {
     /// Print shell completions to stdout.
     Completions {
         /// Shell to generate completions for.
-        shell: clap_complete::Shell,
+        shell: completions::Shell,
     },
     /// List this machine and configured peer environments.
     Env {
@@ -60,7 +69,7 @@ enum Command {
     /// Serve this thread's viz tools over MCP on stdin and stdout.
     Mcp {
         /// Thread identifier these tools act as.
-        #[arg(long)]
+        #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
         thread: ThreadId,
     },
     #[command(flatten)]
@@ -116,12 +125,13 @@ impl ClientCommand {
 #[derive(Debug, Args)]
 struct TuiArgs {
     /// Open this thread.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
     thread: Option<ThreadId>,
     /// Initial prompt for a new thread.
     prompt: Vec<String>,
 }
 fn main() -> ExitCode {
+    completions::complete();
     let cli = Cli::parse();
     match run(cli) {
         Ok(exit) => exit.into(),
@@ -161,7 +171,7 @@ fn run(cli: Cli) -> Result<Exit> {
             run_tui(config, args.thread, prompt)
         }
         Command::Completions { shell } => {
-            print_completions(shell)?;
+            shell.write_registration(&mut io::stdout())?;
             Ok(Exit::Success)
         }
         Command::Env { command } => command.run(config.as_deref(), json),
@@ -188,13 +198,6 @@ fn block_on(future: impl Future<Output = Result<Exit>>) -> Result<Exit> {
         .build()
         .map_err(Error::Runtime)?;
     runtime.block_on(future)
-}
-fn print_completions(shell: clap_complete::Shell) -> Result<()> {
-    let mut command = Cli::command();
-    let mut buffer = Vec::new();
-    clap_complete::generate(shell, &mut command, "viz", &mut buffer);
-    io::stdout().write_all(&buffer)?;
-    Ok(())
 }
 fn init_logging(default: &str) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));

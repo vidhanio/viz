@@ -1,7 +1,9 @@
 use clap::{Args, Subcommand};
+use clap_complete::ArgValueCompleter;
 use viz_protocol::{Request, Response, ThreadId, WorktreeMode};
 
 use crate::{
+    completers::Value as CompletionValue,
     context::Context,
     error::{Error, Exit, Result},
     thread::AnswerArgs,
@@ -15,6 +17,7 @@ pub enum AgentCommand {
     /// Show one subagent's status.
     Show {
         /// Subagent thread identifier.
+        #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
         child: ThreadId,
     },
     /// Wait for a subagent to finish or block on a question.
@@ -26,6 +29,7 @@ pub enum AgentCommand {
     /// Cancel a subagent's running turn.
     Cancel {
         /// Subagent thread identifier.
+        #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
         child: ThreadId,
     },
 }
@@ -156,13 +160,13 @@ impl AgentCommand {
 #[derive(Debug, Args)]
 pub struct SpawnArgs {
     /// Parent thread identifier.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
     parent: ThreadId,
     /// Optional title.
     #[arg(long)]
     title: Option<String>,
     /// Harness identifier.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(CompletionValue::Harness))]
     harness: Option<String>,
     /// Model identifier.
     #[arg(long)]
@@ -175,7 +179,7 @@ pub struct SpawnArgs {
     key: Option<String>,
     /// Target environment for the child; local to the connected daemon by
     /// default.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(CompletionValue::Environment))]
     env: Option<String>,
     /// Task prompt.
     prompt: Vec<String>,
@@ -183,12 +187,13 @@ pub struct SpawnArgs {
 #[derive(Debug, Args)]
 pub struct ListArgs {
     /// Parent thread identifier.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
     parent: ThreadId,
 }
 #[derive(Debug, Args)]
 pub struct WaitArgs {
     /// Subagent thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     child: ThreadId,
     /// Give up after this many seconds.
     #[arg(long, value_name = "SECONDS")]
@@ -197,6 +202,7 @@ pub struct WaitArgs {
 #[derive(Debug, Args)]
 pub struct SendArgs {
     /// Subagent thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     child: ThreadId,
     /// Follow-up prompt text.
     prompt: Vec<String>,
@@ -204,6 +210,7 @@ pub struct SendArgs {
 #[derive(Debug, Args)]
 pub struct AnswerCmdArgs {
     /// Subagent thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     child: ThreadId,
     #[command(flatten)]
     answer: AnswerArgs,

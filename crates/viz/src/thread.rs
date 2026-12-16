@@ -4,12 +4,14 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
+use clap_complete::ArgValueCompleter;
 use viz_protocol::{
     EntryCursor, PermissionPolicy, QuestionAnswer, Request, RequestId, Response, ThreadId,
     tools::AnswerInput,
 };
 
 use crate::{
+    completers::Value as CompletionValue,
     context::Context,
     error::{Error, Exit, Result},
 };
@@ -22,6 +24,7 @@ pub enum ThreadCommand {
     /// Show one thread's status, options, and pending question.
     Show {
         /// Thread identifier.
+        #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
         thread: ThreadId,
     },
     /// Print a thread's transcript.
@@ -33,6 +36,7 @@ pub enum ThreadCommand {
     /// Stop a thread's running turn.
     Stop {
         /// Thread identifier.
+        #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
         thread: ThreadId,
     },
     /// Fork a thread into a new thread with a copy of its transcript.
@@ -40,6 +44,7 @@ pub enum ThreadCommand {
     /// Answer a pending question or permission request.
     Answer {
         /// Thread identifier.
+        #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
         thread: ThreadId,
         #[command(flatten)]
         answer: AnswerArgs,
@@ -200,7 +205,7 @@ pub struct LaunchArgs {
     #[arg(long)]
     worktree_branch: Option<String>,
     /// Harness identifier.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(CompletionValue::Harness))]
     harness: Option<String>,
     /// Model identifier.
     #[arg(long)]
@@ -222,6 +227,7 @@ impl LaunchArgs {
 #[derive(Debug, Args)]
 pub struct ForkArgs {
     /// Source thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     thread: ThreadId,
     /// Copy entries up to and including this sequence number.
     #[arg(long)]
@@ -245,6 +251,7 @@ pub struct ListArgs {
 #[derive(Debug, Args)]
 pub struct ReadArgs {
     /// Thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     thread: ThreadId,
     /// At most this many entries, newest.
     #[arg(short = 'n', long, default_value_t = 100)]
@@ -253,6 +260,7 @@ pub struct ReadArgs {
 #[derive(Debug, Args)]
 pub struct SendArgs {
     /// Thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     thread: ThreadId,
     /// Prompt text; reads piped stdin when empty.
     prompt: Vec<String>,
@@ -276,6 +284,7 @@ impl SendArgs {
 #[derive(Debug, Args)]
 pub struct WaitArgs {
     /// Thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
     thread: ThreadId,
     /// Give up after this many seconds.
     #[arg(long, value_name = "SECONDS")]
