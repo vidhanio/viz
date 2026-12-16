@@ -11,8 +11,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fmt,
     future::Future,
+    ops::ControlFlow,
     path::PathBuf,
     pin::Pin,
     sync::Arc,
@@ -23,20 +23,24 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::Instant,
 };
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::{
     Attachment, Error as AcpError, Events, HarnessConfig, HarnessEvent, InvalidAnswer,
     PendingQuestion, PromptInput, Session, SessionSetup, TurnEnd,
 };
 use viz_protocol::{
-    DeltaKind, Entry, EntryCursor, EntryData, EntryId, Event, HarnessOption, NoticeLevel, Patch,
+    DeltaKind, Entry, EntryCursor, EntryData, EntryId, Event, HarnessOption, NoticeLevel,
     PermissionKind, PermissionPolicy, Prompt, Question, QuestionAnswer, RequestId, SlashCommand,
-    ThreadDetail, ThreadId, ThreadLiveState, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
-    TurnSummary, Usage, WaitOutcome,
+    ThreadDetail, ThreadId, ThreadLiveState, ThreadStatus, Timer, TurnId, TurnOrigin, TurnOutcome,
+    TurnStatus, TurnSummary, Usage, WaitOutcome,
 };
 
-use crate::store::{
-    EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store, StoreError, StoredThread, ThreadPatch,
-    TurnCompletion,
+use crate::{
+    bots::{Bots, TurnFinished, TypingGuard},
+    store::{
+        EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store, StoreError, StoredThread,
+        ThreadPatch, TurnCompletion,
+    },
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -47,62 +51,33 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
-/// Something that lives for as long as a running turn, such as a Discord
-/// typing indicator.
-pub trait TypingGuard: Send + Sync {}
-
-/// Creates the per-turn side effect for a turn with a Discord reply target.
-pub trait TurnTyping: Send + Sync {
-    fn guard(&self, thread: &ThreadId, reply_to: &str) -> Option<Box<dyn TypingGuard>>;
+/// Configured harnesses and their default permission policies.
+#[derive(Debug, Clone, Default)]
+pub struct Harnesses {
+    pub configs: BTreeMap<String, HarnessConfig>,
+    pub default: Option<String>,
 }
 
-/// Supplies the bot briefing for a fresh session of a bot home thread.
-pub trait BotSeed: Send + Sync {
-    #[expect(
-        clippy::type_complexity,
-        reason = "one boxed future keeps the hook object-safe"
-    )]
-    fn briefing(
-        &self,
-        thread: ThreadId,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>>;
+impl Harnesses {
+    #[must_use]
+    pub fn config(&self, id: &str) -> Option<&HarnessConfig> {
+        self.configs.get(id)
+    }
+
+    /// The configured policy for `harness`, falling back to the default
+    /// harness.
+    #[must_use]
+    pub fn permission(&self, harness: Option<&str>) -> Option<PermissionPolicy> {
+        let id = harness.or(self.default.as_deref())?;
+        self.configs.get(id).map(|config| config.permissions)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ThreadsConfig {
-    pub harnesses: BTreeMap<String, HarnessConfig>,
-    pub default_harness: Option<String>,
-    pub bot_permissions: BTreeMap<String, PermissionPolicy>,
-    pub finished: Option<mpsc::UnboundedSender<TurnFinished>>,
+    pub harnesses: Harnesses,
     pub idle_timeout: Duration,
     pub cancel_grace: Duration,
-}
-
-/// Hooks installed after construction so bots can own them without Threads
-/// owning bots. Both are set once at startup.
-#[derive(Default)]
-pub struct Hooks {
-    typing: std::sync::RwLock<Option<Arc<dyn TurnTyping>>>,
-    bot_seed: std::sync::RwLock<Option<Arc<dyn BotSeed>>>,
-}
-
-impl Hooks {
-    fn typing(&self) -> Option<Arc<dyn TurnTyping>> {
-        self.typing.read().ok().and_then(|typing| typing.clone())
-    }
-
-    fn bot_seed(&self) -> Option<Arc<dyn BotSeed>> {
-        self.bot_seed.read().ok().and_then(|seed| seed.clone())
-    }
-}
-
-impl fmt::Debug for Hooks {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hooks")
-            .field("typing", &self.typing().is_some())
-            .field("bot_seed", &self.bot_seed().is_some())
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -110,19 +85,6 @@ pub struct TurnInput {
     pub prompt: Prompt,
     pub origin: TurnOrigin,
     pub reply_to: Option<String>,
-}
-
-struct AnswerRequest {
-    request_id: RequestId,
-    answer: QuestionAnswer,
-}
-#[derive(Debug, Clone)]
-pub struct TurnFinished {
-    pub thread_id: ThreadId,
-    pub turn: TurnSummary,
-    pub reply_to: Option<String>,
-    pub answer: Option<String>,
-    pub outcome: TurnOutcome,
 }
 
 #[derive(Debug)]
@@ -163,69 +125,55 @@ pub struct Threads {
     registry: mpsc::Sender<RegistryMessage>,
     workspace: broadcast::Sender<Event>,
     settings: Arc<ThreadsConfig>,
-    hooks: Arc<Hooks>,
+    bots: Bots,
 }
 
 impl Threads {
     #[must_use]
-    pub fn new(store: Store, config: ThreadsConfig) -> Self {
+    pub fn new(
+        store: Store,
+        config: ThreadsConfig,
+        bots: Bots,
+        cancel: CancellationToken,
+        tasks: TaskTracker,
+    ) -> Self {
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
         let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
         let settings = Arc::new(config);
-        let hooks = Arc::new(Hooks::default());
         let manager = Registry {
             store: store.clone(),
             settings: Arc::clone(&settings),
-            hooks: Arc::clone(&hooks),
+            bots: bots.clone(),
             workspace: workspace.clone(),
             actors: HashMap::new(),
+            cancel,
+            tasks,
         };
-        tokio::spawn(manager.run(requests));
+        manager.spawn(requests);
         Self {
             store,
             registry,
             workspace,
             settings,
-            hooks,
+            bots,
         }
     }
 
-    /// Installs the bot-owned typing and briefing hooks.
-    pub fn set_hooks(
-        &self,
-        typing: Option<Arc<dyn TurnTyping>>,
-        bot_seed: Option<Arc<dyn BotSeed>>,
-    ) {
-        if let Ok(mut slot) = self.hooks.typing.write() {
-            *slot = typing;
-        }
-        if let Ok(mut slot) = self.hooks.bot_seed.write() {
-            *slot = bot_seed;
-        }
-    }
-
-    pub async fn launch(
-        &self,
-        mut thread: NewThread,
-        prompt: Option<TurnInput>,
-    ) -> ThreadResult<StoredThread> {
+    pub async fn launch(&self, mut thread: NewThread) -> ThreadResult<StoredThread> {
         if thread.permissions.is_none() {
             let bot = thread
                 .bot
-                .as_ref()
-                .and_then(|bot| self.settings.bot_permissions.get(bot));
-            let harness = thread
-                .harness
                 .as_deref()
-                .or(self.settings.default_harness.as_deref());
-            let fleet = harness.and_then(|id| self.settings.harnesses.get(id));
-            let fallback = fleet.map(|config| config.permissions);
-            thread.permissions = Some(bot.copied().or(fallback).unwrap_or_default());
+                .and_then(|bot| self.bots.permission(bot));
+            let harness = self
+                .settings
+                .harnesses
+                .permission(thread.harness.as_deref());
+            thread.permissions = Some(bot.or(harness).unwrap_or_default());
         }
         let stored = self.store.create_thread(thread).await?;
-        self.emit_workspace(Event::ThreadsChanged);
-        if let Some(input) = prompt {
-            self.send(stored.summary.id.clone(), input).await?;
+        if self.workspace.send(Event::ThreadsChanged).is_err() {
+            tracing::trace!("workspace event dropped: no subscribers");
         }
         Ok(stored)
     }
@@ -254,7 +202,22 @@ impl Threads {
         answer: QuestionAnswer,
     ) -> ThreadResult<()> {
         self.command(thread_id, |reply| Command::Answer {
-            request: AnswerRequest { request_id, answer },
+            request_id,
+            answer,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn fire_timer(
+        &self,
+        thread_id: ThreadId,
+        timer: Timer,
+        next_due_at: Option<i64>,
+    ) -> ThreadResult<Option<TurnSummary>> {
+        self.command(thread_id, |reply| Command::FireTimer {
+            timer,
+            next_due_at,
             reply,
         })
         .await
@@ -276,7 +239,16 @@ impl Threads {
     }
 
     pub async fn detail(&self, thread_id: ThreadId) -> ThreadResult<ThreadDetail> {
-        Ok(self.subscribe(thread_id).await?.detail)
+        self.command(thread_id, Command::Detail).await
+    }
+
+    pub async fn statuses(&self) -> ThreadResult<BTreeMap<ThreadId, ThreadStatus>> {
+        let (reply, response) = oneshot::channel();
+        self.registry
+            .send(RegistryMessage::Statuses { reply })
+            .await
+            .map_err(|_closed| ThreadsError::Closed)?;
+        response.await.map_err(|_closed| ThreadsError::Closed)
     }
 
     pub async fn update(&self, id: ThreadId, patch: ThreadPatch) -> ThreadResult<StoredThread> {
@@ -307,7 +279,11 @@ impl Threads {
 
     pub async fn drain_all(&self) -> ThreadResult<()> {
         for thread_id in self.store.queued_threads().await? {
-            self.send_command(thread_id, Command::Drain).await?;
+            self.handle(thread_id)
+                .await?
+                .send(Command::Drain)
+                .await
+                .map_err(|_closed| ThreadsError::Closed)?;
         }
         Ok(())
     }
@@ -331,14 +307,6 @@ impl Threads {
         response.await.map_err(|_closed| ThreadsError::Closed)?
     }
 
-    async fn send_command(&self, thread_id: ThreadId, command: Command) -> ThreadResult<()> {
-        self.handle(thread_id)
-            .await?
-            .send(command)
-            .await
-            .map_err(|_closed| ThreadsError::Closed)
-    }
-
     async fn handle(&self, thread_id: ThreadId) -> ThreadResult<mpsc::Sender<Command>> {
         let (reply, response) = oneshot::channel();
         self.registry
@@ -350,12 +318,6 @@ impl Threads {
             .map_err(|_closed| ThreadsError::Closed)?
             .map_err(ThreadsError::from)
     }
-
-    fn emit_workspace(&self, event: Event) {
-        if self.workspace.send(event).is_err() {
-            tracing::trace!("workspace event dropped: no subscribers");
-        }
-    }
 }
 
 enum RegistryMessage {
@@ -364,33 +326,70 @@ enum RegistryMessage {
         reply: oneshot::Sender<StoreResult<mpsc::Sender<Command>>>,
     },
     Remove(ThreadId),
+    Statuses {
+        reply: oneshot::Sender<BTreeMap<ThreadId, ThreadStatus>>,
+    },
 }
 
 struct Registry {
     store: Store,
     settings: Arc<ThreadsConfig>,
-    hooks: Arc<Hooks>,
+    bots: Bots,
     workspace: broadcast::Sender<Event>,
     actors: HashMap<ThreadId, mpsc::Sender<Command>>,
+    cancel: CancellationToken,
+    tasks: TaskTracker,
 }
+
 impl Registry {
+    fn spawn(self, requests: mpsc::Receiver<RegistryMessage>) {
+        let tasks = self.tasks.clone();
+        tasks.spawn(self.run(requests));
+    }
+
     async fn run(mut self, mut requests: mpsc::Receiver<RegistryMessage>) {
-        while let Some(message) = requests.recv().await {
-            match message {
-                RegistryMessage::Handle { thread_id, reply } => {
-                    deliver(reply, self.handle(thread_id).await);
-                }
-                RegistryMessage::Remove(thread_id) => {
-                    self.actors.remove(&thread_id);
+        loop {
+            tokio::select! {
+                () = self.cancel.cancelled() => break,
+                message = requests.recv() => {
+                    let Some(message) = message else { break };
+                    match message {
+                        RegistryMessage::Handle { thread_id, reply } => {
+                            deliver(reply, self.handle(thread_id).await);
+                        }
+                        RegistryMessage::Remove(thread_id) => {
+                            self.actors.remove(&thread_id);
+                        }
+                        RegistryMessage::Statuses { reply } => {
+                            let mut statuses = BTreeMap::new();
+                            for (thread_id, commands) in &self.actors {
+                                if commands.is_closed() {
+                                    continue;
+                                }
+                                let (status, response) = oneshot::channel();
+                                if commands.send(Command::Status(status)).await.is_err() {
+                                    continue;
+                                }
+                                if let Ok(Ok(status)) = response.await {
+                                    statuses.insert(thread_id.clone(), status);
+                                }
+                            }
+                            if reply.send(statuses).is_err() {
+                                tracing::trace!("status requester went away");
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
-        self.actors.retain(|_, commands| !commands.is_closed());
         if let Some(commands) = self.actors.get(&thread_id) {
-            return Ok(commands.clone());
+            if !commands.is_closed() {
+                return Ok(commands.clone());
+            }
+            self.actors.remove(&thread_id);
         }
         let Some(stored) = self.store.get_thread(thread_id.clone()).await? else {
             return Err(StoreError::NoThread(thread_id));
@@ -401,7 +400,7 @@ impl Registry {
             thread_id: thread_id.clone(),
             store: self.store.clone(),
             settings: Arc::clone(&self.settings),
-            hooks: Arc::clone(&self.hooks),
+            bots: self.bots.clone(),
             workspace: self.workspace.clone(),
             commands: command_rx,
             events,
@@ -414,17 +413,20 @@ impl Registry {
             cancel_deadline: None,
             idle_deadline: None,
             last_turn: None,
+            status: stored.summary.status,
             permissions: stored.permissions,
+            session_id: stored.session_id,
             options: Vec::new(),
             slash_commands: Vec::new(),
             halted: None,
-            shutdown: false,
+            cancel: self.cancel.clone(),
         };
-        tokio::spawn(actor.run());
+        self.tasks.clone().spawn(actor.run());
         self.actors.insert(thread_id, commands.clone());
         Ok(commands)
     }
 }
+
 enum Command {
     Send {
         input: TurnInput,
@@ -436,11 +438,19 @@ enum Command {
         reply: Reply<TurnSummary>,
     },
     Answer {
-        request: AnswerRequest,
+        request_id: RequestId,
+        answer: QuestionAnswer,
         reply: Reply<()>,
+    },
+    FireTimer {
+        timer: Timer,
+        next_due_at: Option<i64>,
+        reply: Reply<Option<TurnSummary>>,
     },
     Wait(Reply<WaitOutcome>),
     Observe(Reply<Subscription>),
+    Detail(Reply<ThreadDetail>),
+    Status(Reply<ThreadStatus>),
     Drain,
     Update {
         patch: ThreadPatch,
@@ -453,7 +463,8 @@ enum Command {
     },
     Delete(Reply<bool>),
 }
-type OpenFuture = Pin<Box<dyn Future<Output = Result<(Session, Events), String>> + Send + Sync>>;
+type OpenFuture =
+    Pin<Box<dyn Future<Output = Result<(Session, Events, PromptInput), String>> + Send>>;
 #[expect(
     clippy::large_enum_variant,
     reason = "the actor owns its ready session directly"
@@ -466,9 +477,7 @@ enum Harness {
 struct Running {
     started: StartedTurn,
     answer: Option<String>,
-    typing: Option<Box<dyn TypingGuard>>,
-    input: Option<PromptInput>,
-    retried: bool,
+    typing: Option<TypingGuard>,
 }
 struct Block {
     entry: EntryId,
@@ -478,20 +487,16 @@ struct Block {
 }
 enum Wake {
     Command(Option<Command>),
-    Opened(Result<(Session, Events), String>),
+    Opened(Result<(Session, Events, PromptInput), String>),
     Event(Option<HarnessEvent>),
     Timer,
-}
-enum PromptResult {
-    Accepted,
-    Reopen,
-    Failed,
+    Stop,
 }
 struct Actor {
     thread_id: ThreadId,
     store: Store,
     settings: Arc<ThreadsConfig>,
-    hooks: Arc<Hooks>,
+    bots: Bots,
     workspace: broadcast::Sender<Event>,
     commands: mpsc::Receiver<Command>,
     events: broadcast::Sender<Event>,
@@ -504,11 +509,13 @@ struct Actor {
     cancel_deadline: Option<Instant>,
     idle_deadline: Option<Instant>,
     last_turn: Option<TurnOutcome>,
+    status: ThreadStatus,
     permissions: PermissionPolicy,
+    session_id: Option<String>,
     options: Vec<HarnessOption>,
     slash_commands: Vec<SlashCommand>,
     halted: Option<String>,
-    shutdown: bool,
+    cancel: CancellationToken,
 }
 impl Actor {
     async fn run(mut self) {
@@ -519,31 +526,36 @@ impl Actor {
                 .min();
             let wake = {
                 let Self {
-                    harness, commands, ..
+                    harness,
+                    commands,
+                    cancel,
+                    ..
                 } = &mut self;
                 let timer = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now));
                 match harness {
                     Harness::Opening(future) => tokio::select! {
+                        () = cancel.cancelled() => Wake::Stop,
                         command = commands.recv() => Wake::Command(command),
                         opened = future.as_mut() => Wake::Opened(opened),
                         () = timer, if deadline.is_some() => Wake::Timer,
                     },
                     Harness::Ready { events, .. } => tokio::select! {
+                        () = cancel.cancelled() => Wake::Stop,
                         command = commands.recv() => Wake::Command(command),
                         event = events.recv() => Wake::Event(event),
                         () = timer, if deadline.is_some() => Wake::Timer,
                     },
                     Harness::Closed => tokio::select! {
+                        () = cancel.cancelled() => Wake::Stop,
                         command = commands.recv() => Wake::Command(command),
                         () = timer, if deadline.is_some() => Wake::Timer,
                     },
                 }
             };
             match wake {
-                Wake::Command(None) => break,
+                Wake::Stop | Wake::Command(None) => break,
                 Wake::Command(Some(command)) => {
-                    self.handle_command(command).await;
-                    if self.shutdown {
+                    if self.handle_command(command).await.is_break() {
                         break;
                     }
                 }
@@ -579,14 +591,25 @@ impl Actor {
         }
     }
 
-    async fn handle_command(&mut self, command: Command) {
+    async fn handle_command(&mut self, command: Command) -> ControlFlow<()> {
         match command {
             Command::Send { input, reply } => deliver(reply, self.on_send(input).await),
             Command::Stop(reply) => deliver(reply, self.on_stop().await),
             Command::CancelQueued { turn_id, reply } => deliver(reply, self.unqueue(turn_id).await),
-            Command::Answer { request, reply } => deliver(reply, self.on_answer(request)),
+            Command::Answer {
+                request_id,
+                answer,
+                reply,
+            } => deliver(reply, self.on_answer(request_id, answer)),
+            Command::FireTimer {
+                timer,
+                next_due_at,
+                reply,
+            } => deliver(reply, self.on_fire_timer(timer, next_due_at).await),
             Command::Wait(reply) => self.on_wait(reply).await,
             Command::Observe(reply) => deliver(reply, self.on_observe().await),
+            Command::Detail(reply) => deliver(reply, self.thread_detail().await),
+            Command::Status(reply) => deliver(reply, Ok(self.live_state().status())),
             Command::Drain => self.advance().await,
             Command::Update { patch, reply } => deliver(reply, self.update(patch).await),
             Command::Move { cwd, repo, reply } => {
@@ -594,10 +617,14 @@ impl Actor {
             }
             Command::Delete(reply) => {
                 let result = self.on_delete().await;
-                self.shutdown = result.is_ok();
+                let deleted = result.is_ok();
                 deliver(reply, result);
+                if deleted {
+                    return ControlFlow::Break(());
+                }
             }
         }
+        ControlFlow::Continue(())
     }
 
     async fn on_send(&mut self, input: TurnInput) -> ThreadResult<TurnSummary> {
@@ -609,6 +636,25 @@ impl Actor {
             .store
             .enqueue_turn(id, input.prompt, input.origin, input.reply_to.as_deref())
             .await?;
+        self.after_enqueue(queued).await
+    }
+
+    async fn on_fire_timer(
+        &mut self,
+        timer: Timer,
+        next_due_at: Option<i64>,
+    ) -> ThreadResult<Option<TurnSummary>> {
+        if let Some(reason) = &self.halted {
+            return Err(ThreadsError::Execution(reason.clone()));
+        }
+        let id = self.thread_id.clone();
+        let Some(queued) = self.store.fire_timer(id, &timer, next_due_at).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.after_enqueue(queued).await?))
+    }
+
+    async fn after_enqueue(&mut self, queued: TurnSummary) -> ThreadResult<TurnSummary> {
         self.emit_turn(queued.clone());
         self.workspace_changed();
         if self.running.is_none() {
@@ -651,8 +697,7 @@ impl Actor {
         Ok(cancelled)
     }
 
-    fn on_answer(&mut self, request: AnswerRequest) -> ThreadResult<()> {
-        let AnswerRequest { request_id, answer } = request;
+    fn on_answer(&mut self, request_id: RequestId, answer: QuestionAnswer) -> ThreadResult<()> {
         let Some(pending) = self.questions.remove(&request_id) else {
             return Err(ThreadsError::NoQuestion(request_id));
         };
@@ -681,46 +726,38 @@ impl Actor {
         if let Some(reason) = &self.halted {
             return deliver(reply, Err(ThreadsError::Execution(reason.clone())));
         }
-        let id = self.thread_id.clone();
-        match self.store.has_queued_turns(id.clone()).await {
-            Ok(true) => {
-                self.waiters.push(reply);
-                self.advance().await;
-            }
-            Ok(false) => {
-                let outcome = self.store.last_outcome(id).await;
-                deliver(reply, outcome.map_err(ThreadsError::from));
-            }
-            Err(error) => deliver(reply, Err(error.into())),
-        }
+        self.waiters.retain(|waiter| !waiter.is_closed());
+        self.waiters.push(reply);
+        self.advance().await;
     }
 
-    async fn on_observe(&self) -> ThreadResult<Subscription> {
-        let events = self.events.subscribe();
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without making opening futures Sync"
+    )]
+    async fn thread_detail(&mut self) -> ThreadResult<ThreadDetail> {
         let id = self.thread_id.clone();
         let Some(stored) = self.store.get_thread(id.clone()).await? else {
             return Err(StoreError::NoThread(id).into());
         };
         let mut running_turn = None;
         let mut queued_turns = Vec::new();
-        for turn in self.store.active_turns(id.clone()).await? {
+        for turn in self.store.active_turns(id).await? {
             if turn.status == TurnStatus::Running {
                 running_turn = Some(turn);
             } else {
                 queued_turns.push(turn);
             }
         }
-        let page = self
-            .store
-            .read_entries(id, EntryCursor::Latest, MAX_PAGE_SIZE)
-            .await?;
         let pending_question = self
             .questions
             .values()
             .next()
             .map(|pending| pending.question().clone());
-        let detail = ThreadDetail {
-            summary: stored.summary,
+        let mut summary = stored.summary;
+        summary.status = self.live_state().status();
+        Ok(ThreadDetail {
+            summary,
             options: stored.options,
             permissions: stored.permissions,
             available_options: self.options.clone(),
@@ -728,7 +765,16 @@ impl Actor {
             pending_question,
             running_turn,
             queued_turns,
-        };
+        })
+    }
+
+    async fn on_observe(&mut self) -> ThreadResult<Subscription> {
+        let events = self.events.subscribe();
+        let detail = self.thread_detail().await?;
+        let page = self
+            .store
+            .read_entries(self.thread_id.clone(), EntryCursor::Latest, MAX_PAGE_SIZE)
+            .await?;
         let block = self.block.as_ref().filter(|block| block.sent > 0);
         let prefix = block.map(|block| Event::StreamDelta {
             thread_id: self.thread_id.clone(),
@@ -751,9 +797,17 @@ impl Actor {
             return Err(busy_conflict());
         }
         let id = self.thread_id.clone();
-        let updated = self.store.update_thread(id, patch).await?;
+        let mut updated = self.store.update_thread(id.clone(), patch).await?;
         if changed {
             self.drop_session();
+            self.session_id = None;
+            updated.session_id = None;
+            if let Err(error) = self.store.set_session_id(id, None).await {
+                self.emit(Event::Notice {
+                    level: NoticeLevel::Error,
+                    message: format!("could not clear session id: {error}"),
+                });
+            }
         }
         self.permissions = updated.permissions;
         if self.permissions == PermissionPolicy::Allow && !self.questions.is_empty() {
@@ -764,6 +818,11 @@ impl Actor {
     }
 
     async fn relocate(&mut self, cwd: String, repo: String) -> ThreadResult<StoredThread> {
+        if self.bots.is_home(&self.thread_id) {
+            return Err(ThreadsError::Conflict(
+                "configured bot home threads cannot move".to_owned(),
+            ));
+        }
         if self.busy().await? {
             return Err(busy_conflict());
         }
@@ -777,27 +836,45 @@ impl Actor {
         Ok(updated)
     }
 
-    async fn on_delete(&self) -> ThreadResult<bool> {
+    async fn on_delete(&mut self) -> ThreadResult<bool> {
+        if self.bots.is_home(&self.thread_id) {
+            return Err(ThreadsError::Conflict(
+                "configured bot home threads cannot be deleted".to_owned(),
+            ));
+        }
         if self.busy().await? {
             return Err(busy_conflict());
         }
         let deleted = self.store.delete_thread(self.thread_id.clone()).await?;
-        if deleted {
-            self.emit_workspace(Event::ThreadDeleted {
-                id: self.thread_id.clone(),
-            });
+        if deleted
+            && self
+                .workspace
+                .send(Event::ThreadDeleted {
+                    id: self.thread_id.clone(),
+                })
+                .is_err()
+        {
+            tracing::trace!("workspace event dropped: no subscribers");
         }
         Ok(deleted)
     }
 
-    async fn busy(&self) -> StoreResult<bool> {
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without making opening futures Sync"
+    )]
+    async fn busy(&mut self) -> StoreResult<bool> {
         if self.running.is_some() {
             return Ok(true);
         }
         self.store.has_pending_turns(self.thread_id.clone()).await
     }
 
-    async fn thread(&self) -> StoreResult<StoredThread> {
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without making opening futures Sync"
+    )]
+    async fn thread(&mut self) -> StoreResult<StoredThread> {
         let id = self.thread_id.clone();
         let stored = self.store.get_thread(id.clone()).await?;
         stored.ok_or_else(|| StoreError::NoThread(id))
@@ -823,17 +900,14 @@ impl Actor {
     }
 
     async fn start_claimed(&mut self, started: StartedTurn) -> bool {
-        let typing = started.reply_to.as_deref().and_then(|reply_to| {
-            self.hooks
-                .typing()
-                .and_then(|typing| typing.guard(&self.thread_id, reply_to))
-        });
+        let typing = started
+            .reply_to
+            .as_deref()
+            .and_then(|reply_to| self.bots.typing(&self.thread_id, reply_to));
         self.running = Some(Running {
             started: started.clone(),
             answer: None,
             typing,
-            input: None,
-            retried: false,
         });
         self.emit_turn(started.summary.clone());
         self.emit_live(None, None);
@@ -856,17 +930,23 @@ impl Actor {
                 return false;
             }
         }
-        if let Err(message) = self.prepare_input().await {
-            self.fail_running(message).await;
-            return false;
-        }
         if matches!(&self.harness, Harness::Ready { .. }) {
-            match self.submit_prompt().await {
-                PromptResult::Accepted => return true,
-                PromptResult::Failed => return false,
-                PromptResult::Reopen => {}
-            }
-        } else if !matches!(&self.harness, Harness::Closed) {
+            let input = match prepare_input(
+                self.store.clone(),
+                self.thread_id.clone(),
+                started.summary.prompt.clone(),
+            )
+            .await
+            {
+                Ok(input) => input,
+                Err(message) => {
+                    self.fail_running(message).await;
+                    return false;
+                }
+            };
+            return self.submit_prompt(input, true).await;
+        }
+        if matches!(&self.harness, Harness::Opening(_)) {
             return true;
         }
         if let Err(message) = self.start_opening().await {
@@ -876,64 +956,42 @@ impl Actor {
         true
     }
 
-    async fn prepare_input(&mut self) -> Result<(), String> {
-        let Some(running) = &self.running else {
-            return Err("no running turn".to_owned());
-        };
-        if running.input.is_some() {
-            return Ok(());
-        }
-        let prompt = running.started.summary.prompt.clone();
-        let id = self.thread_id.clone();
-        let contents = self
-            .store
-            .attachments(id, &prompt.attachments)
-            .await
-            .map_err(|error| error.to_string())?;
-        let attachments = contents
-            .into_iter()
-            .map(|contents| Attachment {
-                name: contents.name,
-                mime: contents.mime,
-                data: contents.data,
-            })
-            .collect();
-        if let Some(running) = &mut self.running {
-            running.input = Some(PromptInput {
-                text: prompt.text,
-                attachments,
-            });
-        }
-        Ok(())
-    }
-
     async fn start_opening(&mut self) -> Result<(), String> {
-        let turn_id = self
+        let running = self
             .running
             .as_ref()
-            .map(|running| running.started.summary.id.clone())
             .ok_or_else(|| "no running turn".to_owned())?;
+        let prompt = running.started.summary.prompt.clone();
+        let turn_id = running.started.summary.id.clone();
         let stored = self.thread().await.map_err(|error| error.to_string())?;
         let harness_id = stored
             .summary
             .harness
             .clone()
-            .or_else(|| self.settings.default_harness.clone());
-        let harness_id = harness_id.ok_or_else(|| "thread has no harness configured".to_owned())?;
-        let config = self.settings.harnesses.get(&harness_id).cloned();
-        let config = config.ok_or_else(|| format!("unknown harness {harness_id:?}"))?;
-        let seed = self.seed(&turn_id).await?;
-        let setup = SessionSetup {
-            cwd: PathBuf::from(&stored.summary.cwd),
-            resume: stored.session_id.clone(),
-            seed,
-            model: stored.summary.model.clone(),
-            options: stored.options.clone(),
+            .or_else(|| self.settings.harnesses.default.clone())
+            .ok_or_else(|| "thread has no harness configured".to_owned())?;
+        let config = self
+            .settings
+            .harnesses
+            .config(&harness_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown harness {harness_id:?}"))?;
+        let store = self.store.clone();
+        let bots = self.bots.clone();
+        let thread_id = self.thread_id.clone();
+        let mut setup = SessionSetup {
+            cwd: PathBuf::from(stored.summary.cwd),
+            resume: stored.session_id,
+            seed: None,
+            model: stored.summary.model,
+            options: stored.options,
             tools: None,
         };
         let future = Box::pin(async move {
+            let input = prepare_input(store.clone(), thread_id.clone(), prompt).await?;
+            setup.seed = seed(&store, &bots, &thread_id, &turn_id).await?;
             match tokio::time::timeout(OPEN_TIMEOUT, Session::open(&config, setup)).await {
-                Ok(Ok(opened)) => Ok(opened),
+                Ok(Ok((session, events))) => Ok((session, events, input)),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_elapsed) => Err(format!("opening harness {harness_id:?} timed out")),
             }
@@ -942,37 +1000,7 @@ impl Actor {
         Ok(())
     }
 
-    /// Seed for a fresh session: the bot briefing followed by conversation
-    /// history, both omitted when empty.
-    async fn seed(&self, turn_id: &TurnId) -> Result<Option<String>, String> {
-        let mut parts = Vec::new();
-        if let Some(source) = self.hooks.bot_seed()
-            && let Some(seed) = source.briefing(self.thread_id.clone()).await?
-        {
-            parts.push(seed);
-        }
-        let history = self
-            .store
-            .transcript_seed(self.thread_id.clone(), Some(turn_id))
-            .await
-            .map_err(|error| error.to_string())?;
-        if let Some(history) = history {
-            parts.push(history);
-        }
-        Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
-    }
-
-    async fn submit_prompt(&mut self) -> PromptResult {
-        let Some(input) = self
-            .running
-            .as_ref()
-            .and_then(|running| running.input.clone())
-        else {
-            self.fail_running("prompt input was not prepared".to_owned())
-                .await;
-            return PromptResult::Failed;
-        };
-        let retried = self.running.as_ref().is_some_and(|running| running.retried);
+    async fn submit_prompt(&mut self, input: PromptInput, allow_reopen: bool) -> bool {
         let (result, session_id) = match &mut self.harness {
             Harness::Ready { session, .. } => {
                 (session.prompt(input), Some(session.id().to_owned()))
@@ -982,28 +1010,47 @@ impl Actor {
         match result {
             Ok(()) => {
                 if let Some(session_id) = session_id {
-                    let id = self.thread_id.clone();
-                    let _persisted = self.store.set_session_id(id, session_id).await;
-                    self.workspace_changed();
+                    self.persist_session(session_id).await;
                 }
-                PromptResult::Accepted
+                true
             }
-            Err(AcpError::Exited) if !retried => {
+            Err(AcpError::Exited) if allow_reopen => {
                 self.drop_session();
-                if let Some(running) = &mut self.running {
-                    running.retried = true;
+                if let Err(message) = self.start_opening().await {
+                    self.fail_running(message).await;
+                    return false;
                 }
-                PromptResult::Reopen
+                true
             }
             Err(error) => {
                 self.fail_running(error.to_string()).await;
-                PromptResult::Failed
+                false
             }
         }
     }
 
-    async fn handle_opened(&mut self, result: Result<(Session, Events), String>) {
-        let (session, events) = match result {
+    async fn persist_session(&mut self, session_id: String) {
+        if self.session_id.as_deref() == Some(session_id.as_str()) {
+            return;
+        }
+        match self
+            .store
+            .set_session_id(self.thread_id.clone(), Some(&session_id))
+            .await
+        {
+            Ok(()) => {
+                self.session_id = Some(session_id);
+                self.workspace_changed();
+            }
+            Err(error) => self.emit(Event::Notice {
+                level: NoticeLevel::Error,
+                message: format!("could not persist session id: {error}"),
+            }),
+        }
+    }
+
+    async fn handle_opened(&mut self, result: Result<(Session, Events, PromptInput), String>) {
+        let (session, events, input) = match result {
             Ok(opened) => opened,
             Err(message) => {
                 self.harness = Harness::Closed;
@@ -1012,15 +1059,8 @@ impl Actor {
             }
         };
         self.harness = Harness::Ready { session, events };
-        match self.submit_prompt().await {
-            PromptResult::Accepted => {}
-            PromptResult::Reopen => {
-                if let Err(message) = self.start_opening().await {
-                    self.fail_running(message).await;
-                    self.advance().await;
-                }
-            }
-            PromptResult::Failed => self.advance().await,
+        if !self.submit_prompt(input, false).await {
+            self.advance().await;
         }
     }
 
@@ -1040,7 +1080,6 @@ impl Actor {
             started,
             answer,
             typing,
-            ..
         }) = self.running.take()
         else {
             return;
@@ -1060,17 +1099,16 @@ impl Actor {
                 self.last_turn = summary.status.outcome();
                 self.emit_turn(summary.clone());
                 self.workspace_changed();
-                if let Some(hook) = &self.settings.finished {
-                    let outcome = summary.status.outcome().unwrap_or(TurnOutcome::Completed);
-                    let notification = TurnFinished {
-                        thread_id: self.thread_id.clone(),
-                        turn: summary,
-                        reply_to: started.reply_to,
-                        answer,
-                        outcome,
-                    };
-                    let _sent = hook.send(notification);
+                if self.bots.is_home(&self.thread_id)
+                    && let Err(error) = self.bots.commit_home(&self.thread_id, &summary).await
+                {
+                    tracing::warn!(%error, thread = %self.thread_id, "committing bot home");
                 }
+                self.bots.finished(TurnFinished {
+                    turn: summary,
+                    reply_to: started.reply_to,
+                    answer,
+                });
             }
             Err(error) => {
                 self.terminal_failure(format!("could not finish turn: {error}"));
@@ -1227,7 +1265,11 @@ impl Actor {
         self.advance().await;
     }
 
-    async fn persist_entry(&self, entry_id: EntryId, data: EntryData) -> StoreResult<Entry> {
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without making opening futures Sync"
+    )]
+    async fn persist_entry(&mut self, entry_id: EntryId, data: EntryData) -> StoreResult<Entry> {
         let turn_id = self
             .running
             .as_ref()
@@ -1282,6 +1324,12 @@ impl Actor {
     }
 
     fn on_question(&mut self, pending: PendingQuestion) {
+        if self.cancel_deadline.is_some() {
+            if pending.answer(QuestionAnswer::Cancel).is_err() {
+                tracing::debug!("question withdrew while cancellation was pending");
+            }
+            return;
+        }
         let Some(pending) = self.auto_answer(pending) else {
             return;
         };
@@ -1322,7 +1370,11 @@ impl Actor {
         }
     }
 
-    async fn on_title(&self, title: &str) {
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without making opening futures Sync"
+    )]
+    async fn on_title(&mut self, title: &str) {
         if !title.is_empty()
             && self
                 .store
@@ -1349,13 +1401,21 @@ impl Actor {
     }
 
     fn emit_live(
-        &self,
+        &mut self,
         available_options: Option<Vec<HarnessOption>>,
         commands: Option<Vec<SlashCommand>>,
     ) {
+        let state = self.live_state();
+        let status = state.status();
+        if status != self.status {
+            self.status = status;
+            if self.workspace.send(Event::ThreadsChanged).is_err() {
+                tracing::trace!("workspace event dropped: no subscribers");
+            }
+        }
         let event = Event::ThreadLive {
             thread_id: self.thread_id.clone(),
-            state: self.live_state(),
+            state,
             available_options,
             commands,
         };
@@ -1373,15 +1433,58 @@ impl Actor {
     }
 
     fn workspace_changed(&self) {
-        self.emit_workspace(Event::ThreadsChanged);
-    }
-
-    fn emit_workspace(&self, event: Event) {
-        if self.workspace.send(event).is_err() {
+        if self.workspace.send(Event::ThreadsChanged).is_err() {
             tracing::trace!("workspace event dropped: no subscribers");
         }
     }
 }
+async fn prepare_input(
+    store: Store,
+    thread_id: ThreadId,
+    prompt: Prompt,
+) -> Result<PromptInput, String> {
+    let contents = store
+        .attachments(thread_id, &prompt.attachments)
+        .await
+        .map_err(|error| error.to_string())?;
+    let attachments = contents
+        .into_iter()
+        .map(|contents| Attachment {
+            name: contents.name,
+            mime: contents.mime,
+            data: contents.data,
+        })
+        .collect();
+    Ok(PromptInput {
+        text: prompt.text,
+        attachments,
+    })
+}
+
+async fn seed(
+    store: &Store,
+    bots: &Bots,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+) -> Result<Option<String>, String> {
+    let mut parts = Vec::new();
+    if let Some(briefing) = bots
+        .seed(thread_id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        parts.push(briefing);
+    }
+    if let Some(history) = store
+        .transcript_seed(thread_id.clone(), Some(turn_id))
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        parts.push(history);
+    }
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
+}
+
 fn allow_once(question: &Question) -> Option<QuestionAnswer> {
     let Question::Permission { options, .. } = question else {
         return None;
@@ -1397,20 +1500,12 @@ fn busy_conflict() -> ThreadsError {
     ThreadsError::Conflict("thread is active or has queued turns".to_owned())
 }
 fn patch_affects_session(current: &StoredThread, patch: &ThreadPatch) -> bool {
-    apply_patch(current.summary.harness.clone(), patch.harness.clone()) != current.summary.harness
-        || apply_patch(current.summary.model.clone(), patch.model.clone()) != current.summary.model
+    patch.harness.clone().apply(current.summary.harness.clone()) != current.summary.harness
+        || patch.model.clone().apply(current.summary.model.clone()) != current.summary.model
         || patch
             .options
             .as_ref()
             .is_some_and(|options| options != &current.options)
-        || apply_patch(current.session_id.clone(), patch.session_id.clone()) != current.session_id
-}
-fn apply_patch<T>(current: Option<T>, patch: Patch<T>) -> Option<T> {
-    match patch {
-        Patch::Unchanged => current,
-        Patch::Clear => None,
-        Patch::Set(value) => Some(value),
-    }
 }
 fn deliver<T>(sender: oneshot::Sender<T>, value: T) {
     if sender.send(value).is_err() {

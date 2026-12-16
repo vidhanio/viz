@@ -5,28 +5,34 @@ mod timers;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::Future,
     path::Path,
-    pin::Pin,
 };
 
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_config::{ConfigRoot, StateRoot};
-use viz_protocol::{BotInfo, PermissionPolicy, Prompt, ThreadId, Timer, TimerId, TurnOrigin};
+use viz_protocol::{BotInfo, PermissionPolicy, ThreadId, Timer, TurnStatus, TurnSummary};
 
 use self::{
     config::{Declaration, Declarations, Instructions},
     home::BotHome,
 };
 pub use self::{
-    discord::{DISCORD_MESSAGE_CHARS, chunks, deliver_answer},
+    discord::{DISCORD_MESSAGE_CHARS, TypingGuard, chunks, deliver_answer},
     timers::{TIMER_INTERVAL, parse_recurrence},
 };
 use crate::{
     store::{NewThread, Store, StoreError},
-    threads::{BotSeed, Threads, ThreadsError, TurnFinished, TurnInput, TurnTyping, TypingGuard},
+    threads::{Harnesses, Threads},
 };
+
+/// One durably finished home turn awaiting Discord delivery.
+#[derive(Debug, Clone)]
+pub struct TurnFinished {
+    pub turn: TurnSummary,
+    pub reply_to: Option<String>,
+    pub answer: Option<String>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -34,8 +40,6 @@ pub enum Error {
     Config(#[from] viz_config::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error(transparent)]
-    Threads(#[from] ThreadsError),
     #[error("{0}")]
     Bot(String),
 }
@@ -49,6 +53,7 @@ impl Error {
 #[derive(Debug, Clone)]
 struct Bot {
     name: String,
+    permissions: Option<PermissionPolicy>,
     home: BotHome,
     thread: ThreadId,
     instructions: Option<String>,
@@ -60,24 +65,13 @@ pub struct Bots {
     by_handle: BTreeMap<String, Bot>,
     root: ConfigRoot,
     store: Store,
-}
-
-/// Loads the configured per-bot permission policy defaults before the thread
-/// actor is built.
-///
-/// # Errors
-/// Returns [`Error`] when the `[bots]` table cannot be read or a handle is
-/// invalid.
-pub fn permissions(explicit: Option<&Path>) -> Result<BTreeMap<String, PermissionPolicy>, Error> {
-    Ok(Declarations::load(explicit)?
-        .iter()
-        .filter_map(|(handle, declaration)| Some((handle.to_owned(), declaration.permissions?)))
-        .collect())
+    finished: mpsc::UnboundedSender<TurnFinished>,
 }
 
 impl Bots {
     /// Loads bots, prepares homes, ensures home threads, and syncs schedules.
-    /// `name`, `harness`, and `model` are creation defaults for new threads.
+    /// `name`, `harness`, `model`, and `permissions` are creation defaults for
+    /// new home threads.
     ///
     /// # Errors
     /// Returns [`Error`] when config, files, credentials, store, schedules, or
@@ -86,11 +80,12 @@ impl Bots {
         explicit: Option<&Path>,
         state: &StateRoot,
         store: Store,
-        threads: &Threads,
-    ) -> Result<Self, Error> {
+        harnesses: &Harnesses,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<TurnFinished>), Error> {
         let declarations = Declarations::load(explicit)?;
         let root = ConfigRoot::resolve(explicit)?;
         let existing = store.list_threads().await?;
+        let (finished, events) = mpsc::unbounded_channel();
         let mut by_handle = BTreeMap::new();
         for (handle, declaration) in declarations.iter() {
             let home = BotHome::new(state, handle);
@@ -102,7 +97,7 @@ impl Bots {
                 .find(|summary| summary.bot.as_deref() == Some(handle))
             {
                 Some(summary) => summary.id.clone(),
-                None => create_home_thread(threads, handle, declaration, &home).await?,
+                None => create_home_thread(&store, handle, declaration, &home, harnesses).await?,
             };
             let instructions = match &declaration.instructions {
                 Some(Instructions::Text(text)) => Some(text.clone()),
@@ -125,6 +120,7 @@ impl Bots {
                         .name
                         .clone()
                         .unwrap_or_else(|| handle.to_owned()),
+                    permissions: declaration.permissions,
                     home,
                     thread,
                     instructions,
@@ -136,9 +132,10 @@ impl Bots {
             by_handle,
             root,
             store,
+            finished,
         };
         sync_schedules(&bots.store, &declarations, now_ms()).await?;
-        Ok(bots)
+        Ok((bots, events))
     }
 
     /// Configured bots and their live Discord connection state.
@@ -156,6 +153,26 @@ impl Bots {
             .collect()
     }
 
+    /// Declared permission policy for `handle`, if any.
+    #[must_use]
+    pub fn permission(&self, handle: &str) -> Option<PermissionPolicy> {
+        self.by_handle.get(handle).and_then(|bot| bot.permissions)
+    }
+
+    /// Whether `thread` is the configured home of a bot.
+    #[must_use]
+    pub fn is_home(&self, thread: &ThreadId) -> bool {
+        self.bot_by_thread(thread).is_some()
+    }
+
+    /// The Discord typing guard for `thread`'s reply channel, if connected.
+    #[must_use]
+    pub fn typing(&self, thread: &ThreadId, reply_to: &str) -> Option<TypingGuard> {
+        self.bot_by_thread(thread)
+            .and_then(|(_, bot)| bot.discord.as_ref())
+            .and_then(|discord| discord.typing(reply_to))
+    }
+
     /// Returns the fresh-session seed for bot home `thread`, if any.
     ///
     /// # Errors
@@ -171,12 +188,53 @@ impl Bots {
             .map_err(io_error(handle, "reading session seed"))
     }
 
+    /// Commits a home thread's dirty files, if it is a configured bot home.
+    ///
+    /// # Errors
+    /// Returns [`Error`] when the home repository cannot be committed.
+    pub async fn commit_home(&self, thread: &ThreadId, turn: &TurnSummary) -> Result<(), Error> {
+        let Some((handle, bot)) = self.bot_by_thread(thread) else {
+            return Ok(());
+        };
+        bot.home
+            .commit(&format!("Home turn {}", turn.id))
+            .await
+            .map(|_commit| ())
+            .map_err(|error| Error::bot(handle, format!("committing home: {error}")))
+    }
+
+    /// Queues one completed turn for asynchronous Discord delivery.
+    pub fn finished(&self, notification: TurnFinished) {
+        if self.finished.send(notification).is_err() {
+            tracing::debug!("finished bot turn without a delivery consumer");
+        }
+    }
+
+    /// Cancels a dynamic reminder, refusing config-managed schedules.
+    ///
+    /// # Errors
+    /// Returns [`Error`] when `id` names a config-managed schedule or the
+    /// store cannot delete it.
+    pub async fn cancel_reminder(&self, id: viz_protocol::TimerId) -> Result<bool, Error> {
+        if timers::is_schedule(&id) {
+            return Err(Error::Bot(
+                "config-managed schedules cannot be cancelled".to_owned(),
+            ));
+        }
+        Ok(self.store.delete_timer(id).await?)
+    }
+
     /// Validates a `bot.remind` request before inserting its timer.
     ///
     /// # Errors
-    /// Returns [`Error`] when `bot` is unknown or `recurrence` is not
-    /// five-field cron.
-    pub fn validate_reminder(&self, bot: &str, recurrence: Option<&str>) -> Result<(), Error> {
+    /// Returns [`Error`] when `bot` is unknown, `recurrence` is not five-field
+    /// cron, or `reply_to` is not a nonzero Discord channel id.
+    pub fn validate_reminder(
+        &self,
+        bot: &str,
+        recurrence: Option<&str>,
+        reply_to: Option<&str>,
+    ) -> Result<(), Error> {
         if !self.by_handle.contains_key(bot) {
             return Err(Error::bot(bot, "not configured"));
         }
@@ -184,6 +242,9 @@ impl Bots {
             parse_recurrence(expression).map_err(|error| {
                 Error::bot(bot, format!("invalid recurrence {expression:?}: {error}"))
             })?;
+        }
+        if let Some(channel) = reply_to {
+            discord::validate_channel(bot, channel)?;
         }
         Ok(())
     }
@@ -196,17 +257,18 @@ impl Bots {
     /// Returns [`Error`] when the store cannot read due timers.
     pub async fn tick(&self, threads: &Threads, now_ms: i64) -> Result<(), Error> {
         for timer in self.store.due_timers(now_ms).await? {
-            self.fire_timer(threads, timer, now_ms).await;
+            self.fire_due(threads, timer, now_ms).await;
         }
         Ok(())
     }
 
-    /// Runs the 30-second timer loop and finished-turn handling until shutdown.
+    /// Runs the timer loop and one asynchronous Discord delivery consumer.
     pub async fn run(
         self,
         threads: Threads,
         mut finished: mpsc::UnboundedReceiver<TurnFinished>,
         shutdown: CancellationToken,
+        tasks: TaskTracker,
     ) {
         for (handle, bot) in &self.by_handle {
             if let Some(discord) = &bot.discord {
@@ -217,9 +279,20 @@ impl Bots {
                         threads: threads.clone(),
                     },
                     shutdown.clone(),
+                    &tasks,
                 );
             }
         }
+        let delivery = self.clone();
+        let delivery_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = delivery_shutdown.cancelled() => break,
+                    Some(event) = finished.recv() => delivery.deliver(&event).await,
+                }
+            }
+        });
         let mut ticks = tokio::time::interval(TIMER_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -228,7 +301,6 @@ impl Bots {
                 _ = ticks.tick() => if let Err(error) = self.tick(&threads, now_ms()).await {
                     tracing::warn!(%error, "firing bot timers");
                 },
-                Some(event) = finished.recv() => self.handle_finished(&event).await,
             }
         }
     }
@@ -240,107 +312,69 @@ impl Bots {
             .map(|(handle, bot)| (handle.as_str(), bot))
     }
 
-    async fn fire_timer(&self, threads: &Threads, timer: Timer, now_ms: i64) {
+    async fn fire_due(&self, threads: &Threads, timer: Timer, now_ms: i64) {
         let Some(thread) = self.by_handle.get(&timer.bot).map(|bot| bot.thread.clone()) else {
             tracing::warn!(bot = %timer.bot, "timer has no configured bot");
             return;
         };
-        let Some(recurrence) = timer.recurrence.as_deref() else {
-            self.fire_turn(threads, thread, &timer, None).await;
-            return;
-        };
-        let cron = match parse_recurrence(recurrence) {
-            Ok(cron) => cron,
-            Err(error) => {
-                tracing::warn!(%error, timer = %timer.id, "invalid timer recurrence");
-                self.skip_timer(&timer, None).await;
-                return;
-            }
-        };
-        let next = timers::next_due(&cron, now_ms);
-        if now_ms.saturating_sub(timer.due_at) > timers::STALE_AFTER_MS {
-            self.skip_timer(&timer, next).await;
-        } else {
-            self.fire_turn(threads, thread, &timer, next).await;
-        }
-    }
-
-    async fn fire_turn(
-        &self,
-        threads: &Threads,
-        thread: ThreadId,
-        timer: &Timer,
-        next_due_at: Option<i64>,
-    ) {
-        match self.store.advance_timer(timer, next_due_at).await {
-            Ok(true) => {
-                let input = TurnInput {
-                    prompt: Prompt {
-                        text: timer.prompt.clone(),
-                        attachments: Vec::new(),
-                    },
-                    origin: TurnOrigin::Timer,
-                    reply_to: timer.reply_to.clone(),
-                };
-                if let Err(error) = threads.send(thread, input).await {
-                    tracing::warn!(%error, bot = %timer.bot, "queueing timer turn");
+        let next_due_at = match timer.recurrence.as_deref() {
+            None => None,
+            Some(expression) => match parse_recurrence(expression) {
+                Ok(cron) => {
+                    let next = timers::next_due(&cron, now_ms);
+                    if now_ms.saturating_sub(timer.due_at) > timers::STALE_AFTER_MS {
+                        if let Err(error) = self.store.advance_timer(&timer, next).await {
+                            tracing::warn!(%error, timer = %timer.id, "skipping stale timer");
+                        }
+                        return;
+                    }
+                    next
                 }
-            }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(%error, bot = %timer.bot, "firing timer"),
+                Err(error) => {
+                    tracing::warn!(%error, timer = %timer.id, "invalid timer recurrence");
+                    if let Err(error) = self.store.advance_timer(&timer, None).await {
+                        tracing::warn!(%error, timer = %timer.id, "skipping invalid timer");
+                    }
+                    return;
+                }
+            },
+        };
+        if let Err(error) = threads.fire_timer(thread, timer.clone(), next_due_at).await {
+            tracing::warn!(%error, bot = %timer.bot, "firing timer");
         }
     }
 
-    async fn skip_timer(&self, timer: &Timer, next_due_at: Option<i64>) {
-        if let Err(error) = self.store.advance_timer(timer, next_due_at).await {
-            tracing::warn!(%error, timer = %timer.id, "advancing timer");
-        }
-    }
-
-    async fn handle_finished(&self, finished: &TurnFinished) {
-        let Some((handle, bot)) = self.bot_by_thread(&finished.thread_id) else {
+    async fn deliver(&self, finished: &TurnFinished) {
+        let Some((handle, bot)) = self.bot_by_thread(&finished.turn.thread_id) else {
             return;
         };
-        let message = format!("Home turn {}", finished.turn.id);
-        if let Err(error) = bot.home.commit(&message).await {
-            tracing::warn!(%error, bot = %handle, "committing bot home");
-        }
-        if let (Some(channel), Some(answer), Some(discord)) = (
-            finished.reply_to.as_deref(),
-            finished.answer.as_deref(),
-            bot.discord.as_ref(),
-        ) && let Err(error) = deliver_answer(&discord.http, channel, answer).await
-        {
+        let Some((channel, answer)) = delivery_message(finished) else {
+            return;
+        };
+        let Some(discord) = bot.discord.as_ref() else {
+            return;
+        };
+        if let Err(error) = deliver_answer(&discord.http, channel, answer).await {
             tracing::warn!(%error, bot = %handle, "delivering Discord answer");
         }
     }
 }
 
-impl BotSeed for Bots {
-    fn briefing(
-        &self,
-        thread: ThreadId,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
-        Box::pin(async move {
-            Self::seed(self, &thread)
-                .await
-                .map_err(|error| error.to_string())
-        })
+/// The Discord reply for `finished`, only when its turn completed.
+#[must_use]
+pub fn delivery_message(finished: &TurnFinished) -> Option<(&str, &str)> {
+    if finished.turn.status != TurnStatus::Completed {
+        return None;
     }
-}
-
-impl TurnTyping for Bots {
-    fn guard(&self, thread: &ThreadId, reply_to: &str) -> Option<Box<dyn TypingGuard>> {
-        let bot = self.by_handle.values().find(|bot| &bot.thread == thread)?;
-        bot.discord.as_ref()?.typing(reply_to)
-    }
+    Some((finished.reply_to.as_deref()?, finished.answer.as_deref()?))
 }
 
 async fn create_home_thread(
-    threads: &Threads,
+    store: &Store,
     handle: &str,
     declaration: &Declaration,
     home: &BotHome,
+    harnesses: &Harnesses,
 ) -> Result<ThreadId, Error> {
     let cwd = home.path().display().to_string();
     let repo = viz_git::Repository::main_root(home.path())
@@ -355,8 +389,13 @@ async fn create_home_thread(
     thread.harness.clone_from(&declaration.harness);
     thread.model.clone_from(&declaration.model);
     thread.bot = Some(handle.to_owned());
-    thread.permissions = declaration.permissions;
-    Ok(threads.launch(thread, None).await?.summary.id)
+    thread.permissions = Some(
+        declaration
+            .permissions
+            .or_else(|| harnesses.permission(declaration.harness.as_deref()))
+            .unwrap_or_default(),
+    );
+    Ok(store.create_thread(thread).await?.summary.id)
 }
 
 fn schedule_error(
@@ -387,7 +426,7 @@ async fn sync_schedules(
             let due_at = timers::next_due(&cron, now_ms)
                 .ok_or_else(|| schedule_error(handle, schedule, "no future occurrence"))?;
             let timer = Timer {
-                id: TimerId::for_schedule(handle, &schedule.name),
+                id: timers::schedule_timer_id(handle, &schedule.name),
                 bot: handle.to_owned(),
                 due_at,
                 recurrence: Some(schedule.cron.clone()),
@@ -404,7 +443,7 @@ async fn sync_schedules(
         store.upsert_timer(timer).await?;
     }
     for timer in store.list_timers(None).await? {
-        if timer.id.is_schedule() && !desired.contains(&timer.id) {
+        if timers::is_schedule(&timer.id) && !desired.contains(&timer.id) {
             store.delete_timer(timer.id).await?;
         }
     }

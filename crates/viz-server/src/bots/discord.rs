@@ -10,17 +10,27 @@ use serenity::{
     },
     async_trait,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_config::{ExposeSecret as _, SecretString};
 use viz_protocol::{Prompt, ThreadId, TurnOrigin};
 
 use super::{Error, config::DiscordDecl};
-use crate::threads::{Threads, TurnInput, TypingGuard};
+use crate::threads::{Threads, TurnInput};
 
 pub const DISCORD_MESSAGE_CHARS: usize = 2000;
 const NO_REPLY: &str = "NO_REPLY";
 
-impl TypingGuard for Typing {}
+/// A live Discord typing indicator; dropping it stops the indicator.
+#[derive(Debug)]
+pub struct TypingGuard(Option<Typing>);
+
+impl Drop for TypingGuard {
+    fn drop(&mut self) {
+        if let Some(typing) = self.0.take() {
+            let _stopped = typing.stop();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct Bridge {
@@ -66,20 +76,30 @@ impl Bridge {
         self.connected.load(Ordering::Relaxed)
     }
 
-    pub(super) fn typing(&self, channel: &str) -> Option<Box<dyn TypingGuard>> {
-        let id = channel.parse::<u64>().ok()?;
-        Some(Box::new(self.http.start_typing(ChannelId::new(id))))
+    pub(super) fn typing(&self, channel: &str) -> Option<TypingGuard> {
+        let channel = channel.parse::<ChannelId>().ok()?;
+        Some(TypingGuard(Some(self.http.start_typing(channel))))
     }
 
-    pub(super) fn start(&self, target: Target, shutdown: CancellationToken) {
+    pub(super) fn start(&self, target: Target, shutdown: CancellationToken, tasks: &TaskTracker) {
         let handler = Handler {
             owner: self.owner,
             connected: Arc::clone(&self.connected),
             target,
         };
         let token = self.token.expose_secret().to_owned();
-        tokio::spawn(async move { connect(token, handler, shutdown).await });
+        tasks.spawn(async move { connect(token, handler, shutdown).await });
     }
+}
+
+/// Rejects a reply target that is not a nonzero Discord channel id.
+pub(super) fn validate_channel(handle: &str, channel: &str) -> Result<(), Error> {
+    channel.parse::<ChannelId>().map(|_| ()).map_err(|error| {
+        Error::bot(
+            handle,
+            format!("invalid Discord channel {channel:?}: {error}"),
+        )
+    })
 }
 
 /// Posts `answer` to `channel` in chunks, skipping empty replies and
@@ -92,8 +112,8 @@ pub async fn deliver_answer(http: &Http, channel: &str, answer: &str) -> Result<
     if text.is_empty() || text == NO_REPLY {
         return Ok(());
     }
-    let channel: ChannelId = channel
-        .parse()
+    let channel = channel
+        .parse::<ChannelId>()
         .map_err(|error| format!("invalid Discord channel {channel:?}: {error}"))?;
     for part in chunks(text) {
         channel

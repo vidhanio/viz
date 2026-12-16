@@ -582,6 +582,15 @@ def dispatch(method, params):
             meta_tool(params["sessionId"])
         if prompt.startswith("journal "):
             journal(params["sessionId"], prompt.removeprefix("journal "))
+        if prompt.startswith("churn "):
+            fields = prompt.removeprefix("churn ").split()
+            count = int(fields[0])
+            size = int(fields[1]) if len(fields) > 1 else 1
+            for step in range(count):
+                update(params["sessionId"], {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"{step}:" + "x" * size},
+                })
         if prompt.startswith("partial-prose "):
             gate = prompt.removeprefix("partial-prose ")
             for step, piece in enumerate(("before ", "the crash")):

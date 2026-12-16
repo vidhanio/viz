@@ -11,18 +11,21 @@ use std::{
 use serenity::all::Http;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::HarnessConfig;
 use viz_config::StateRoot;
 use viz_git::Repository;
-use viz_protocol::{PermissionPolicy, Prompt, ThreadId, Timer, TimerId, TurnOrigin, TurnStatus};
+use viz_protocol::{
+    PermissionPolicy, Prompt, ThreadId, Timer, TimerId, TurnId, TurnOrigin, TurnStatus, TurnSummary,
+};
 use viz_server::{
     bots::{
-        Bots, DISCORD_MESSAGE_CHARS, Error as BotError, chunks, deliver_answer, parse_recurrence,
+        Bots, DISCORD_MESSAGE_CHARS, Error as BotError, TurnFinished, chunks, deliver_answer,
+        delivery_message, parse_recurrence,
     },
     store::Store,
     threads::{
-        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Threads, ThreadsConfig, TurnFinished, TurnInput,
+        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, TurnInput,
     },
 };
 
@@ -36,7 +39,7 @@ struct Fixture {
     config: PathBuf,
     state_root: StateRoot,
     store: Store,
-    threads: Threads,
+    harnesses: Harnesses,
 }
 
 impl Fixture {
@@ -46,13 +49,16 @@ impl Fixture {
         let store = Store::open(dir.path().join("viz.sqlite"))
             .await
             .expect("open store");
-        let threads = threads_for(store.clone(), None);
+        let harnesses = Harnesses {
+            configs: BTreeMap::from([("echo".to_owned(), harness())]),
+            default: Some("echo".to_owned()),
+        };
         let fixture = Self {
             config: dir.path().join("config.toml"),
             dir,
             state_root,
             store,
-            threads,
+            harnesses,
         };
         fixture.write_config(config);
         fixture
@@ -66,18 +72,32 @@ impl Fixture {
         fs::write(&self.config, text).expect("write config");
     }
 
-    async fn try_open(&self) -> Result<Bots, BotError> {
+    async fn try_open(&self) -> Result<(Bots, mpsc::UnboundedReceiver<TurnFinished>), BotError> {
         Bots::open(
             Some(&self.config),
             &self.state_root,
             self.store.clone(),
-            &self.threads,
+            &self.harnesses,
         )
         .await
     }
 
     async fn open(&self) -> Bots {
-        self.try_open().await.expect("open bots")
+        self.try_open().await.expect("open bots").0
+    }
+
+    fn threads(&self, bots: &Bots) -> Threads {
+        Threads::new(
+            self.store.clone(),
+            ThreadsConfig {
+                harnesses: self.harnesses.clone(),
+                idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                cancel_grace: DEFAULT_CANCEL_GRACE,
+            },
+            bots.clone(),
+            CancellationToken::new(),
+            TaskTracker::new(),
+        )
     }
 
     async fn home_thread(&self, handle: &str) -> ThreadId {
@@ -90,14 +110,10 @@ impl Fixture {
             .expect("bot home thread")
             .id
     }
-
-    fn threads_with_finished(&self, finished: mpsc::UnboundedSender<TurnFinished>) -> Threads {
-        threads_for(self.store.clone(), Some(finished))
-    }
 }
 
-fn threads_for(store: Store, finished: Option<mpsc::UnboundedSender<TurnFinished>>) -> Threads {
-    let harness = HarnessConfig {
+fn harness() -> HarnessConfig {
+    HarnessConfig {
         name: None,
         command: "env".to_owned(),
         args: ["python3", FIXTURE].map(str::to_owned).to_vec(),
@@ -105,18 +121,7 @@ fn threads_for(store: Store, finished: Option<mpsc::UnboundedSender<TurnFinished
         model: None,
         effort: None,
         permissions: PermissionPolicy::Ask,
-    };
-    Threads::new(
-        store,
-        ThreadsConfig {
-            harnesses: BTreeMap::from([("echo".to_owned(), harness)]),
-            default_harness: Some("echo".to_owned()),
-            bot_permissions: BTreeMap::new(),
-            finished,
-            idle_timeout: DEFAULT_IDLE_TIMEOUT,
-            cancel_grace: DEFAULT_CANCEL_GRACE,
-        },
-    )
+    }
 }
 
 fn prompt(text: &str) -> TurnInput {
@@ -183,6 +188,10 @@ prompt = "Check in."
     assert_eq!(schedule.reply_to, None);
     assert!(schedule.due_at > before && schedule.due_at <= now + 60_000);
     let timer_id = schedule.id.clone();
+    assert!(
+        bots.cancel_reminder(timer_id.clone()).await.is_err(),
+        "config schedule must not be cancellable"
+    );
 
     let home_thread = fixture.home_thread("keeper").await;
     let home = fixture
@@ -236,7 +245,7 @@ prompt = "Check in again."
     let dynamic = timer("keeper", now + 1_000_000, Some("0 * * * *"), "Dynamic");
     fixture
         .store
-        .add_timer(dynamic.clone())
+        .upsert_timer(dynamic.clone())
         .await
         .expect("add dynamic timer");
     fixture.write_config("[bots.keeper]\nname = \"Keeper\"\n");
@@ -249,10 +258,11 @@ prompt = "Check in again."
 async fn cancelled_timer_is_not_consumed_or_resurrected() {
     let fixture = Fixture::new("[bots.keeper]\nname = \"Keeper\"\n").await;
     let bots = fixture.open().await;
+    let threads = fixture.threads(&bots);
     let home = fixture.home_thread("keeper").await;
     fixture
         .store
-        .add_timer(timer(
+        .upsert_timer(timer(
             "keeper",
             1_000,
             Some("* * * * *"),
@@ -284,9 +294,7 @@ async fn cancelled_timer_is_not_consumed_or_resurrected() {
             .await
             .expect("advance cancelled")
     );
-    bots.tick(&fixture.threads, 10_000)
-        .await
-        .expect("tick cancelled");
+    bots.tick(&threads, 10_000).await.expect("tick cancelled");
     assert_eq!(
         fixture.store.list_turns(home).await.expect("list turns"),
         Vec::new()
@@ -301,26 +309,22 @@ async fn cancelled_timer_is_not_consumed_or_resurrected() {
 async fn one_shot_timer_fires_once_even_overdue() {
     let fixture = Fixture::new("[bots.keeper]\nname = \"Keeper\"\n").await;
     let bots = fixture.open().await;
+    let threads = fixture.threads(&bots);
     let home = fixture.home_thread("keeper").await;
     fixture
         .store
-        .add_timer(timer("keeper", 1_000, None, "Water plants."))
+        .upsert_timer(timer("keeper", 1_000, None, "Water plants."))
         .await
         .expect("add timer");
 
-    bots.tick(&fixture.threads, 500)
-        .await
-        .expect("tick before due");
+    bots.tick(&threads, 500).await.expect("tick before due");
     assert_eq!(
         fixture.store.list_turns(home.clone()).await.expect("turns"),
         Vec::new()
     );
 
-    bots.tick(&fixture.threads, 10_000)
-        .await
-        .expect("tick overdue");
-    fixture
-        .threads
+    bots.tick(&threads, 10_000).await.expect("tick overdue");
+    threads
         .wait(home.clone(), Some(Duration::from_secs(20)))
         .await
         .expect("wait for timer turn");
@@ -334,9 +338,7 @@ async fn one_shot_timer_fires_once_even_overdue() {
         Vec::new()
     );
 
-    bots.tick(&fixture.threads, 20_000)
-        .await
-        .expect("tick again");
+    bots.tick(&threads, 20_000).await.expect("tick again");
     assert_eq!(
         fixture.store.list_turns(home).await.expect("turns").len(),
         1
@@ -347,17 +349,17 @@ async fn one_shot_timer_fires_once_even_overdue() {
 async fn recurring_timer_fires_when_poll_is_late() {
     let fixture = Fixture::new("[bots.keeper]\nname = \"Keeper\"\n").await;
     let bots = fixture.open().await;
+    let threads = fixture.threads(&bots);
     let home = fixture.home_thread("keeper").await;
     let now = 1_700_000_030_000;
     fixture
         .store
-        .add_timer(timer("keeper", now - 5_000, Some("* * * * *"), "Ping."))
+        .upsert_timer(timer("keeper", now - 5_000, Some("* * * * *"), "Ping."))
         .await
         .expect("add timer");
 
-    bots.tick(&fixture.threads, now).await.expect("tick late");
-    fixture
-        .threads
+    bots.tick(&threads, now).await.expect("tick late");
+    threads
         .wait(home.clone(), Some(Duration::from_secs(20)))
         .await
         .expect("wait for timer turn");
@@ -367,7 +369,7 @@ async fn recurring_timer_fires_when_poll_is_late() {
     let timers = fixture.store.list_timers(None).await.expect("list timers");
     assert_eq!(timers.len(), 1);
     assert_eq!(timers[0].due_at, 1_700_000_040_000);
-    bots.tick(&fixture.threads, now).await.expect("tick again");
+    bots.tick(&threads, now).await.expect("tick again");
     assert_eq!(
         fixture
             .store
@@ -383,16 +385,17 @@ async fn recurring_timer_fires_when_poll_is_late() {
 async fn missed_recurring_timer_is_skipped_until_next_occurrence() {
     let fixture = Fixture::new("[bots.keeper]\nname = \"Keeper\"\n").await;
     let bots = fixture.open().await;
+    let threads = fixture.threads(&bots);
     let home = fixture.home_thread("keeper").await;
     let now = 1_700_000_030_000;
     let next = 1_700_000_040_000;
     fixture
         .store
-        .add_timer(timer("keeper", 1_000, Some("* * * * *"), "Ping."))
+        .upsert_timer(timer("keeper", 1_000, Some("* * * * *"), "Ping."))
         .await
         .expect("add timer");
 
-    bots.tick(&fixture.threads, now).await.expect("tick missed");
+    bots.tick(&threads, now).await.expect("tick missed");
     assert_eq!(
         fixture
             .store
@@ -405,9 +408,8 @@ async fn missed_recurring_timer_is_skipped_until_next_occurrence() {
     assert_eq!(timers.len(), 1);
     assert_eq!(timers[0].due_at, next);
 
-    bots.tick(&fixture.threads, next).await.expect("tick next");
-    fixture
-        .threads
+    bots.tick(&threads, next).await.expect("tick next");
+    threads
         .wait(home.clone(), Some(Duration::from_secs(20)))
         .await
         .expect("wait for timer turn");
@@ -479,15 +481,22 @@ instructions = { file = "keeper.md" }
 async fn reminder_validation_checks_bot_and_five_field_recurrence() {
     let fixture = Fixture::new("[bots.keeper]\nname = \"Keeper\"\n").await;
     let bots = fixture.open().await;
-    bots.validate_reminder("keeper", None).expect("one-shot");
-    bots.validate_reminder("keeper", Some("*/5 * * * *"))
+    bots.validate_reminder("keeper", None, None)
+        .expect("one-shot");
+    bots.validate_reminder("keeper", Some("*/5 * * * *"), None)
         .expect("five-field recurrence");
-    bots.validate_reminder("keeper", Some("0 0 * * * *"))
+    bots.validate_reminder("keeper", Some("0 0 * * * *"), None)
         .expect_err("seconds rejected");
-    bots.validate_reminder("keeper", Some("not cron"))
+    bots.validate_reminder("keeper", Some("not cron"), None)
         .expect_err("invalid recurrence");
-    bots.validate_reminder("missing", None)
+    bots.validate_reminder("missing", None, None)
         .expect_err("unknown bot");
+    bots.validate_reminder("keeper", None, Some("0"))
+        .expect_err("zero Discord channel rejected");
+    bots.validate_reminder("keeper", None, Some("not-a-channel"))
+        .expect_err("non-numeric Discord channel rejected");
+    bots.validate_reminder("keeper", None, Some("123456789012345678"))
+        .expect("valid Discord channel");
     parse_recurrence("0 0 * * * *").expect_err("seconds rejected by parser");
     parse_recurrence("*/5 * * * *").expect("five-field parser accepts");
 
@@ -558,7 +567,7 @@ async fn unavailable_discord_token_disables_only_that_bridge() {
         "[bots.keeper]\n[bots.keeper.discord]\nowner = \"123456789012345678\"\ntoken = {{ file = {:?} }}\n",
         missing.display().to_string()
     ));
-    let bots = fixture
+    let (bots, _finished) = fixture
         .try_open()
         .await
         .expect("unavailable Discord token must not fail startup");
@@ -570,20 +579,21 @@ async fn unavailable_discord_token_disables_only_that_bridge() {
 async fn unconfigured_bot_due_timers_are_left_untouched() {
     let fixture = Fixture::new("[bots.keeper]\nname = \"Keeper\"\n").await;
     let bots = fixture.open().await;
+    let threads = fixture.threads(&bots);
     let one_shot = timer("ghost", 1_000, None, "One.");
     let recurring = timer("ghost", 1_000, Some("* * * * *"), "Every.");
     fixture
         .store
-        .add_timer(one_shot)
+        .upsert_timer(one_shot)
         .await
         .expect("add one-shot");
     fixture
         .store
-        .add_timer(recurring)
+        .upsert_timer(recurring)
         .await
         .expect("add recurring");
     let before = fixture.store.list_timers(None).await.expect("timers");
-    bots.tick(&fixture.threads, 10_000).await.expect("tick");
+    bots.tick(&threads, 10_000).await.expect("tick");
     assert_eq!(
         fixture.store.list_timers(None).await.expect("timers"),
         before
@@ -633,7 +643,8 @@ async fn discord_chunking_and_reply_filtering() {
 #[tokio::test]
 async fn home_commit_is_best_effort_and_clean_homes_untouched() {
     let fixture = Fixture::new("[bots.clean]\n[bots.dirty]\n").await;
-    let bots = fixture.open().await;
+    let (bots, finished) = fixture.try_open().await.expect("open bots");
+    let threads = fixture.threads(&bots);
     let clean = fixture.state_root.environment("bots").join("clean");
     let dirty = fixture.state_root.environment("bots").join("dirty");
     let clean_thread = fixture.home_thread("clean").await;
@@ -649,10 +660,13 @@ async fn home_commit_is_best_effort_and_clean_homes_untouched() {
     fs::write(dirty.join("SOUL.md"), "Changed.\n").expect("write dirty SOUL.md");
     let dirty_repo = init_home_repo(&dirty).await;
 
-    let (finished_tx, finished) = mpsc::unbounded_channel();
-    let threads = fixture.threads_with_finished(finished_tx);
     let shutdown = CancellationToken::new();
-    let running = tokio::spawn(bots.run(threads.clone(), finished, shutdown.clone()));
+    let running = tokio::spawn(bots.run(
+        threads.clone(),
+        finished,
+        shutdown.clone(),
+        TaskTracker::new(),
+    ));
     let clean_turn = threads
         .send(clean_thread.clone(), prompt("clean home"))
         .await
@@ -699,6 +713,117 @@ async fn init_home_repo(home: &Path) -> Repository {
     repo
 }
 
+#[tokio::test]
+async fn failed_timer_enqueue_leaves_the_timer_eligible() {
+    let fixture = Fixture::new("[bots.keeper]\n").await;
+    let (bots, _finished) = fixture.try_open().await.expect("open bots");
+    let threads = fixture.threads(&bots);
+    let home = fixture.home_thread("keeper").await;
+    let due = timer("keeper", 1_000, None, "Water plants.");
+    fixture
+        .store
+        .upsert_timer(due.clone())
+        .await
+        .expect("add timer");
+    fixture
+        .store
+        .delete_thread(home)
+        .await
+        .expect("delete home behind the actor");
+
+    bots.tick(&threads, 10_000).await.expect("tick");
+    assert_eq!(
+        fixture.store.list_timers(None).await.expect("timers"),
+        vec![due]
+    );
+}
+
+#[test]
+fn discord_delivery_requires_successful_completion() {
+    let turn = TurnSummary {
+        id: TurnId::new(),
+        thread_id: ThreadId::new(),
+        seq: 1,
+        status: TurnStatus::Failed,
+        prompt: Prompt {
+            text: "crash".to_owned(),
+            attachments: Vec::new(),
+        },
+        origin: TurnOrigin::Discord,
+        error: Some("harness crashed".to_owned()),
+        usage: None,
+        created_at: 0,
+        ended_at: Some(1),
+    };
+    let mut finished = TurnFinished {
+        turn,
+        reply_to: Some("dm-1".to_owned()),
+        answer: Some("partial output".to_owned()),
+    };
+    assert!(delivery_message(&finished).is_none());
+
+    finished.turn.status = TurnStatus::Completed;
+    assert_eq!(
+        delivery_message(&finished),
+        Some(("dm-1", "partial output"))
+    );
+    finished.reply_to = None;
+    assert!(delivery_message(&finished).is_none());
+}
+
+#[tokio::test]
+async fn home_commit_precedes_the_next_home_turn() {
+    let fixture = Fixture::new("[bots.keeper]\n").await;
+    let (bots, _finished) = fixture.try_open().await.expect("open bots");
+    let threads = fixture.threads(&bots);
+    let home = fixture.state_root.environment("bots").join("keeper");
+    let repo = init_home_repo(&home).await;
+
+    let first = threads
+        .send(fixture.home_thread("keeper").await, prompt("remember one"))
+        .await
+        .expect("first turn");
+    threads
+        .wait(first.thread_id.clone(), Some(Duration::from_secs(20)))
+        .await
+        .expect("first finished");
+    let second = threads
+        .send(first.thread_id.clone(), prompt("remember two"))
+        .await
+        .expect("second turn");
+    threads
+        .wait(second.thread_id.clone(), Some(Duration::from_secs(20)))
+        .await
+        .expect("second finished");
+
+    let commits = repo.log(10).await.expect("log");
+    let first_commit = commits
+        .iter()
+        .find(|commit| commit.summary == format!("Home turn {}", first.id))
+        .expect("first home commit");
+    let second_commit = commits
+        .iter()
+        .find(|commit| commit.summary == format!("Home turn {}", second.id))
+        .expect("second home commit");
+    let first_memory = committed_file(&home, &first_commit.revision, "MEMORY.md");
+    let second_memory = committed_file(&home, &second_commit.revision, "MEMORY.md");
+    assert!(first_memory.contains("one"), "{first_memory}");
+    assert!(!first_memory.contains("two"), "{first_memory}");
+    assert!(second_memory.contains("one"), "{second_memory}");
+    assert!(second_memory.contains("two"), "{second_memory}");
+}
+
+fn committed_file(home: &Path, revision: &str, path: &str) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(home)
+        .args(["show", &format!("{revision}:{path}")])
+        .output()
+        .expect("show committed file");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 async fn wait_for_commit(repo: &Repository, expected: &str) -> viz_git::Commit {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -718,9 +843,8 @@ async fn wait_for_commit(repo: &Repository, expected: &str) -> viz_git::Commit {
 #[tokio::test]
 async fn bot_permission_defaults_reach_the_home_thread() {
     let fixture = Fixture::new("[bots.keeper]\npermissions = \"allow\"\n").await;
-    let declared = viz_server::bots::permissions(Some(&fixture.config)).expect("permissions");
-    assert_eq!(declared.get("keeper"), Some(&PermissionPolicy::Allow));
-    let _bots = fixture.open().await;
+    let bots = fixture.open().await;
+    assert_eq!(bots.permission("keeper"), Some(PermissionPolicy::Allow));
     let home = fixture.home_thread("keeper").await;
     assert_eq!(
         fixture

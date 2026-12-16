@@ -8,10 +8,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
     time::Duration,
 };
 
@@ -19,17 +15,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{broadcast, mpsc};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::HarnessConfig;
+use viz_config::StateRoot;
 use viz_protocol::{
-    AttachmentInput, DeltaKind, EntryData, Event, NoticeLevel, Patch, PermissionKind,
-    PermissionPolicy, Prompt, Question, QuestionAnswer, RequestId, ThreadId, ThreadLiveState,
-    TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome,
+    AttachmentInput, AttachmentRef, DeltaKind, EntryData, Event, NoticeLevel, Patch,
+    PermissionKind, PermissionPolicy, Prompt, Question, QuestionAnswer, RequestId, ThreadId,
+    ThreadLiveState, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome,
 };
 use viz_server::{
+    bots::{Bots, TurnFinished},
     store::{NewThread, Store, StoreError, ThreadPatch},
     threads::{
-        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Subscription, Threads, ThreadsConfig,
-        ThreadsError, TurnFinished, TurnInput, TurnTyping, TypingGuard,
+        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Subscription, Threads,
+        ThreadsConfig, ThreadsError, TurnInput,
     },
 };
 
@@ -57,19 +56,63 @@ fn fixture(vars: &[&str]) -> HarnessConfig {
     }
 }
 
-fn harnesses(vars: &[&str]) -> BTreeMap<String, HarnessConfig> {
-    BTreeMap::from([("echo".to_owned(), fixture(vars))])
+fn harnesses(vars: &[&str]) -> Harnesses {
+    Harnesses {
+        configs: BTreeMap::from([("echo".to_owned(), fixture(vars))]),
+        default: Some("echo".to_owned()),
+    }
 }
 
 fn config(vars: &[&str]) -> ThreadsConfig {
     ThreadsConfig {
         harnesses: harnesses(vars),
-        default_harness: Some("echo".to_owned()),
-        bot_permissions: BTreeMap::new(),
-        finished: None,
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         cancel_grace: DEFAULT_CANCEL_GRACE,
     }
+}
+
+trait PutAttachment {
+    async fn put_attachment(
+        &self,
+        thread_id: ThreadId,
+        input: &AttachmentInput,
+    ) -> Result<AttachmentRef, StoreError>;
+}
+
+impl PutAttachment for Store {
+    async fn put_attachment(
+        &self,
+        thread_id: ThreadId,
+        input: &AttachmentInput,
+    ) -> Result<AttachmentRef, StoreError> {
+        let batch = Self::validate_attachments(std::slice::from_ref(input))?;
+        Ok(self
+            .put_attachments(thread_id, &batch)
+            .await?
+            .pop()
+            .expect("validated attachment"))
+    }
+}
+
+async fn runtime(
+    dir: &Path,
+    store: Store,
+    config: ThreadsConfig,
+) -> (Threads, mpsc::UnboundedReceiver<TurnFinished>) {
+    let config_path = dir.join("bots.toml");
+    std::fs::write(&config_path, "").expect("write bot config");
+    let state = StateRoot::new(Some(dir.join("bots-state"))).expect("state root");
+    let (bots, finished) = Bots::open(Some(&config_path), &state, store.clone(), &config.harnesses)
+        .await
+        .expect("open bots");
+    let threads = Threads::new(
+        store,
+        config,
+        bots,
+        CancellationToken::new(),
+        TaskTracker::new(),
+    );
+    (threads, finished)
 }
 
 fn user(text: &str) -> TurnInput {
@@ -93,6 +136,7 @@ struct Sandbox {
     dir: TempDir,
     store: Store,
     threads: Threads,
+    finished: mpsc::UnboundedReceiver<TurnFinished>,
     cwd: PathBuf,
 }
 
@@ -110,11 +154,12 @@ impl Sandbox {
             .expect("open store");
         let mut threads_config = config(vars);
         tweak(&mut threads_config);
-        let threads = Threads::new(store.clone(), threads_config);
+        let (threads, finished) = runtime(dir.path(), store.clone(), threads_config).await;
         Self {
             dir,
             store,
             threads,
+            finished,
             cwd,
         }
     }
@@ -129,7 +174,7 @@ impl Sandbox {
         let mut thread = self.thread();
         thread.title = title.to_owned();
         self.threads
-            .launch(thread, None)
+            .launch(thread)
             .await
             .expect("launch thread")
             .summary
@@ -502,11 +547,7 @@ async fn deltas_stream_before_durable_entries_and_do_not_write_sqlite() {
 
 #[tokio::test]
 async fn stop_cancels_the_running_turn() {
-    let (finished_tx, mut finished) = mpsc::unbounded_channel();
-    let sandbox = Sandbox::open_config(&[], move |config| {
-        config.finished = Some(finished_tx);
-    })
-    .await;
+    let mut sandbox = Sandbox::open(&[]).await;
     let thread_id = sandbox.launch("stop").await;
     let mut subscription = sandbox
         .threads
@@ -534,12 +575,11 @@ async fn stop_cancels_the_running_turn() {
         turn_statuses(&sandbox.store, &thread_id).await,
         [TurnStatus::Cancelled]
     );
-    let notification = tokio::time::timeout(PATIENCE, finished.recv())
+    let notification = tokio::time::timeout(PATIENCE, sandbox.finished.recv())
         .await
         .expect("turn finished before timeout")
         .expect("finished stream open");
     assert_eq!(notification.turn.status, TurnStatus::Cancelled);
-    assert_eq!(notification.outcome, TurnOutcome::Cancelled);
     assert_eq!(notification.answer.as_deref(), Some("waiting"));
     assert_eq!(notification.reply_to, None);
 }
@@ -616,12 +656,13 @@ async fn wait_times_out_while_the_turn_is_still_running() {
     let sandbox = Sandbox::open(&[]).await;
     let gate = sandbox.gate("timeout");
     let thread = sandbox.thread();
-    let stored = sandbox
-        .threads
-        .launch(thread, Some(user(&format!("hold {}", gate.display()))))
-        .await
-        .expect("launch");
+    let stored = sandbox.threads.launch(thread).await.expect("launch");
     let thread_id = stored.summary.id;
+    sandbox
+        .threads
+        .send(thread_id.clone(), user(&format!("hold {}", gate.display())))
+        .await
+        .expect("send");
     sandbox.wait_for(&started(&gate)).await;
     assert_eq!(
         sandbox
@@ -803,11 +844,7 @@ async fn switching_model_clears_the_session_id_and_reopens() {
 
 #[tokio::test]
 async fn bot_origin_and_reply_target_survive_turn_finished() {
-    let (finished_tx, mut finished) = mpsc::unbounded_channel();
-    let sandbox = Sandbox::open_config(&[], move |config| {
-        config.finished = Some(finished_tx);
-    })
-    .await;
+    let mut sandbox = Sandbox::open(&[]).await;
     let thread_id = sandbox.launch("bot").await;
     sandbox
         .threads
@@ -824,15 +861,13 @@ async fn bot_origin_and_reply_target_survive_turn_finished() {
         )
         .await
         .expect("send");
-    let notification: TurnFinished = tokio::time::timeout(PATIENCE, finished.recv())
+    let notification: TurnFinished = tokio::time::timeout(PATIENCE, sandbox.finished.recv())
         .await
         .expect("finished notification")
         .expect("finished stream open");
-    assert_eq!(notification.thread_id, thread_id);
     assert_eq!(notification.turn.thread_id, thread_id);
     assert_eq!(notification.turn.status, TurnStatus::Completed);
     assert_eq!(notification.turn.origin, TurnOrigin::Discord);
-    assert_eq!(notification.outcome, TurnOutcome::Completed);
     assert_eq!(notification.reply_to.as_deref(), Some("channel-1"));
     assert_eq!(notification.answer.as_deref(), Some("echo: from discord"));
     assert!(
@@ -862,18 +897,10 @@ async fn crash_with_queued_successor_retries_once_and_runs_successor() {
     let store = Store::open(dir.path().join("viz.sqlite"))
         .await
         .expect("open store");
-    let (finished_tx, mut finished) = mpsc::unbounded_channel();
-    let mut threads_config = config(&[&log_var]);
-    threads_config.finished = Some(finished_tx);
-    let threads = Threads::new(store.clone(), threads_config);
+    let (threads, mut finished) = runtime(dir.path(), store.clone(), config(&[&log_var])).await;
     let mut thread = NewThread::new(cwd.to_string_lossy(), cwd.to_string_lossy());
     thread.harness = Some("echo".to_owned());
-    let thread_id = threads
-        .launch(thread, None)
-        .await
-        .expect("launch")
-        .summary
-        .id;
+    let thread_id = threads.launch(thread).await.expect("launch").summary.id;
     let _ = send(&threads, &thread_id, "crash").await;
     let _ = send(&threads, &thread_id, "session-id").await;
     let (status, answer, error) = completed(wait_settled(&threads, &thread_id).await);
@@ -901,12 +928,12 @@ async fn crash_with_queued_successor_retries_once_and_runs_successor() {
         .await
         .expect("first completion")
         .expect("finished open");
-    assert_eq!(first.outcome, TurnOutcome::Failed);
     let second = tokio::time::timeout(PATIENCE, finished.recv())
         .await
         .expect("second completion")
         .expect("finished open");
-    assert_eq!(second.outcome, TurnOutcome::Completed);
+    assert_eq!(first.turn.status, TurnStatus::Failed);
+    assert_eq!(second.turn.status, TurnStatus::Completed);
     assert!(
         tokio::time::timeout(Duration::from_millis(100), finished.recv())
             .await
@@ -956,7 +983,7 @@ async fn restart_drains_queued_turns_after_marking_running_interrupted() {
         .expect("started");
     assert_eq!(started.summary.id, first.id);
     assert_eq!(store.mark_running_interrupted().await.expect("mark"), 1);
-    let threads = Threads::new(store.clone(), config(&[&log_var]));
+    let (threads, _finished) = runtime(dir.path(), store.clone(), config(&[&log_var])).await;
     threads.drain_all().await.expect("drain all");
     assert_eq!(
         wait_settled(&threads, &thread_id).await,
@@ -989,15 +1016,11 @@ async fn stop_during_held_open_cancels_locally_and_runs_next_turn() {
     let store = Store::open(dir.path().join("viz.sqlite"))
         .await
         .expect("open store");
-    let threads = Threads::new(store.clone(), config(&[&hold_var, &log_var]));
+    let (threads, _finished) =
+        runtime(dir.path(), store.clone(), config(&[&hold_var, &log_var])).await;
     let mut thread = NewThread::new(cwd.to_string_lossy(), cwd.to_string_lossy());
     thread.harness = Some("echo".to_owned());
-    let thread_id = threads
-        .launch(thread, None)
-        .await
-        .expect("launch")
-        .summary
-        .id;
+    let thread_id = threads.launch(thread).await.expect("launch").summary.id;
     let _ = send(&threads, &thread_id, "first").await;
     let created = tokio::time::timeout(PATIENCE, async {
         while !started(&hold).exists() {
@@ -1506,7 +1529,8 @@ async fn cold_wait_after_trailing_queued_cancel_matches_warm_wait() {
             error: None,
         }
     );
-    let restarted = Threads::new(sandbox.store.clone(), config(&[]));
+    let (restarted, _finished) =
+        runtime(sandbox.dir.path(), sandbox.store.clone(), config(&[])).await;
     let cold = restarted
         .wait(thread_id.clone(), Some(PATIENCE))
         .await
@@ -1541,7 +1565,8 @@ async fn multi_block_final_answer_is_last_text_block_and_cold_wait_agrees() {
         })
         .collect();
     assert_eq!(text_blocks, ["one two ", "three"]);
-    let restarted = Threads::new(sandbox.store.clone(), config(&[]));
+    let (restarted, _finished) =
+        runtime(sandbox.dir.path(), sandbox.store.clone(), config(&[])).await;
     assert_eq!(
         restarted
             .wait(thread_id, Some(PATIENCE))
@@ -1641,15 +1666,10 @@ async fn seeds_exclude_thoughts_tools_and_current_turn() {
     let store = Store::open(dir.path().join("viz.sqlite"))
         .await
         .expect("open store");
-    let threads = Threads::new(store.clone(), config(&[&log_var]));
+    let (threads, _finished) = runtime(dir.path(), store.clone(), config(&[&log_var])).await;
     let mut thread = NewThread::new(cwd.to_string_lossy(), cwd.to_string_lossy());
     thread.harness = Some("echo".to_owned());
-    let thread_id = threads
-        .launch(thread, None)
-        .await
-        .expect("launch")
-        .summary
-        .id;
+    let thread_id = threads.launch(thread).await.expect("launch").summary.id;
     let _ = send(&threads, &thread_id, "mixed").await;
     let _ = wait_settled(&threads, &thread_id).await;
     let _ = threads
@@ -1783,15 +1803,10 @@ async fn durable_prompt_entry_failure_prevents_submission() {
     let store = Store::open(dir.path().join("viz.sqlite"))
         .await
         .expect("open store");
-    let threads = Threads::new(store.clone(), config(&[&log_var]));
+    let (threads, _finished) = runtime(dir.path(), store.clone(), config(&[&log_var])).await;
     let mut thread = NewThread::new(cwd.to_string_lossy(), cwd.to_string_lossy());
     thread.harness = Some("echo".to_owned());
-    let thread_id = threads
-        .launch(thread, None)
-        .await
-        .expect("launch")
-        .summary
-        .id;
+    let thread_id = threads.launch(thread).await.expect("launch").summary.id;
     let raw = sqlx::SqlitePool::connect(&format!(
         "sqlite://{}",
         dir.path().join("viz.sqlite").display()
@@ -1824,7 +1839,7 @@ async fn harness_title_and_options_are_retained_after_load() {
     let sandbox = Sandbox::open(&["ECHO_ACP_RESUME=load"]).await;
     let thread_id = sandbox
         .threads
-        .launch(sandbox.thread(), None)
+        .launch(sandbox.thread())
         .await
         .expect("launch")
         .summary
@@ -1870,11 +1885,7 @@ async fn harness_title_and_options_are_retained_after_load() {
 
 #[tokio::test]
 async fn durable_terminal_failure_reports_notice_halts_and_keeps_successor_queued() {
-    let (finished_tx, mut finished_rx) = mpsc::unbounded_channel();
-    let sandbox = Sandbox::open_config(&[], move |config| {
-        config.finished = Some(finished_tx);
-    })
-    .await;
+    let mut sandbox = Sandbox::open(&[]).await;
     let thread_id = sandbox.launch("terminal").await;
     let mut subscription = sandbox
         .threads
@@ -1912,7 +1923,7 @@ async fn durable_terminal_failure_reports_notice_halts_and_keeps_successor_queue
         Ok(outcome) => panic!("expected execution failure, got {outcome:?}"),
     }
     assert!(
-        finished_rx.try_recv().is_err(),
+        sandbox.finished.try_recv().is_err(),
         "no terminal completion hook"
     );
     let turns = sandbox
@@ -2034,6 +2045,7 @@ async fn permission_policy_allow_auto_answers_permission_but_not_form() {
     let sandbox = Sandbox::open_config(&[], |config| {
         config
             .harnesses
+            .configs
             .get_mut("echo")
             .expect("echo harness")
             .permissions = PermissionPolicy::Allow;
@@ -2151,40 +2163,54 @@ async fn permission_policy_change_mid_thread_and_config_defaults() {
     let (status, answer, _) = completed(wait_settled(&sandbox.threads, &thread_id).await);
     assert_eq!(status, TurnOutcome::Completed);
     assert_eq!(answer.as_deref(), Some("echo: outcome=allow"));
+}
 
-    let defaults = Sandbox::open_config(&[], |config| {
+#[tokio::test]
+async fn permission_question_during_cancellation_is_discarded() {
+    let sandbox = Sandbox::open_config(&[], |config| {
         config
-            .bot_permissions
-            .insert("helper".to_owned(), PermissionPolicy::Allow);
+            .harnesses
+            .configs
+            .get_mut("echo")
+            .expect("echo harness")
+            .permissions = PermissionPolicy::Allow;
     })
     .await;
-    let mut bot_thread = defaults.thread();
-    bot_thread.bot = Some("helper".to_owned());
-    let bot_stored = defaults
+    let thread_id = sandbox.launch("cancel-question").await;
+    let mut subscription = sandbox
         .threads
-        .launch(bot_thread, None)
+        .subscribe(thread_id.clone())
         .await
-        .expect("launch bot thread");
-    assert_eq!(bot_stored.permissions, PermissionPolicy::Allow);
-    let _ = send(&defaults.threads, &bot_stored.summary.id, "approve-choices").await;
-    let (status, answer, _) =
-        completed(wait_settled(&defaults.threads, &bot_stored.summary.id).await);
-    assert_eq!(status, TurnOutcome::Completed);
-    assert_eq!(answer.as_deref(), Some("echo: outcome=allow"));
-    defaults
+        .expect("subscribe");
+    let _ = send(&sandbox.threads, &thread_id, "ask-while-cancelling").await;
+    loop {
+        if let Event::StreamDelta { chunk, .. } = next_event(&mut subscription).await
+            && chunk.contains("waiting")
+        {
+            break;
+        }
+    }
+    sandbox.threads.stop(thread_id.clone()).await.expect("stop");
+    let (status, _, _) = completed(wait_settled(&sandbox.threads, &thread_id).await);
+    assert_eq!(status, TurnOutcome::Cancelled);
+    let detail = sandbox
         .threads
-        .delete_thread(bot_stored.summary.id.clone())
+        .subscribe(thread_id.clone())
         .await
-        .expect("delete bot thread");
-    let mut explicit = defaults.thread();
-    explicit.bot = Some("helper".to_owned());
-    explicit.permissions = Some(PermissionPolicy::Ask);
-    let explicit_stored = defaults
-        .threads
-        .launch(explicit, None)
-        .await
-        .expect("launch explicit thread");
-    assert_eq!(explicit_stored.permissions, PermissionPolicy::Ask);
+        .expect("subscribe after stop")
+        .detail;
+    assert!(detail.pending_question.is_none());
+    let events = drain_events(&mut subscription);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::ThreadLive {
+                state: ThreadLiveState::WaitingQuestion { .. },
+                ..
+            }
+        )),
+        "question resurfaced during cancellation: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -2211,65 +2237,4 @@ async fn permission_question_is_withdrawn_on_stop() {
     );
     let (status, _, _) = completed(wait_settled(&sandbox.threads, &thread_id).await);
     assert_eq!(status, TurnOutcome::Cancelled);
-}
-
-struct CountGuard(Arc<AtomicUsize>);
-
-impl Drop for CountGuard {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-impl TypingGuard for CountGuard {}
-
-struct CountTyping {
-    created: Arc<AtomicUsize>,
-    dropped: Arc<AtomicUsize>,
-}
-
-impl TurnTyping for CountTyping {
-    fn guard(&self, _thread: &ThreadId, _reply_to: &str) -> Option<Box<dyn TypingGuard>> {
-        self.created.fetch_add(1, Ordering::Relaxed);
-        Some(Box::new(CountGuard(Arc::clone(&self.dropped))))
-    }
-}
-
-#[tokio::test]
-async fn discord_turns_own_a_typing_guard_for_their_whole_run() {
-    let sandbox = Sandbox::open(&[]).await;
-    let thread_id = sandbox.launch("typing").await;
-    let created = Arc::new(AtomicUsize::new(0));
-    let dropped = Arc::new(AtomicUsize::new(0));
-    sandbox.threads.set_hooks(
-        Some(Arc::new(CountTyping {
-            created: Arc::clone(&created),
-            dropped: Arc::clone(&dropped),
-        })),
-        None,
-    );
-
-    sandbox
-        .threads
-        .send(
-            thread_id.clone(),
-            TurnInput {
-                prompt: Prompt {
-                    text: "mixed".to_owned(),
-                    attachments: Vec::new(),
-                },
-                origin: TurnOrigin::Discord,
-                reply_to: Some("dm-channel".to_owned()),
-            },
-        )
-        .await
-        .expect("send discord turn");
-    let _ = wait_settled(&sandbox.threads, &thread_id).await;
-    assert_eq!(created.load(Ordering::Relaxed), 1);
-    assert_eq!(dropped.load(Ordering::Relaxed), 1);
-
-    send(&sandbox.threads, &thread_id, "mixed").await;
-    let _ = wait_settled(&sandbox.threads, &thread_id).await;
-    assert_eq!(created.load(Ordering::Relaxed), 1);
-    assert_eq!(dropped.load(Ordering::Relaxed), 1);
 }

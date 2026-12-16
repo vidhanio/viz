@@ -12,16 +12,16 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
-    AttachmentData, AttachmentInput, BotInfo, EntryCursor, EntryData, EntryId, ErrorCode,
-    FileContent, FileEntry, FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus, GitTarget,
-    GitWorktree, HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch, PermissionPolicy,
-    Request, Response, RpcError, SearchHit, ThreadDetail, ThreadId, Timer, TurnId, TurnOrigin,
-    TurnStatus, TurnSummary, WorkspaceSnapshot,
+    AttachmentData, AttachmentInput, AttachmentRef, BotInfo, EntryCursor, EntryData, EntryId,
+    ErrorCode, FileContent, FileEntry, FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus,
+    GitTarget, GitWorktree, HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch,
+    PermissionPolicy, Request, Response, RpcError, SearchHit, ThreadDetail, ThreadId, Timer,
+    TurnId, TurnOrigin, TurnStatus, TurnSummary, WorkspaceSnapshot,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{
     ServeError, Server,
-    store::{NewThread, Store},
+    store::{NewThread, Store, StoreError},
 };
 
 struct Sandbox {
@@ -163,6 +163,29 @@ async fn detail(client: &Client, id: &ThreadId) -> ThreadDetail {
 fn assert_refused(error: &ServeError, needle: &str) {
     assert!(matches!(error, ServeError::Refused(_)), "{error}");
     assert!(error.to_string().contains(needle), "{error}");
+}
+
+trait PutAttachment {
+    async fn put_attachment(
+        &self,
+        thread_id: ThreadId,
+        input: &AttachmentInput,
+    ) -> Result<AttachmentRef, StoreError>;
+}
+
+impl PutAttachment for Store {
+    async fn put_attachment(
+        &self,
+        thread_id: ThreadId,
+        input: &AttachmentInput,
+    ) -> Result<AttachmentRef, StoreError> {
+        let batch = Self::validate_attachments(std::slice::from_ref(input))?;
+        Ok(self
+            .put_attachments(thread_id, &batch)
+            .await?
+            .pop()
+            .expect("validated attachment"))
+    }
 }
 
 async fn make_thread(store: &Store, cwd: &str, title: &str, bot: Option<&str>) -> ThreadId {
@@ -528,6 +551,51 @@ async fn thread_update_move_cancel_queued_and_delete() {
 }
 
 #[tokio::test]
+async fn configured_bot_home_cannot_move_or_delete() {
+    let sandbox = Sandbox::new();
+    sandbox.configure("", "[bots.keeper]\n");
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let (server, client) = sandbox.start().await;
+    let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
+    let home = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "keeper")
+        .expect("bot catalog entry")
+        .home_thread
+        .clone();
+    expect_code(&client, thread_move(&home, &work), ErrorCode::Conflict).await;
+    expect_code(
+        &client,
+        Request::ThreadDelete { id: home.clone() },
+        ErrorCode::Conflict,
+    )
+    .await;
+    let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
+    assert!(
+        snapshot
+            .bots
+            .iter()
+            .any(|bot| bot.handle == "keeper" && bot.home_thread == home)
+    );
+    let timer = rpc_ok(
+        &client,
+        Request::BotRemind {
+            bot: "keeper".to_owned(),
+            due_at: 1_700_000_000_000,
+            recurrence: None,
+            prompt: "Check home.".to_owned(),
+            reply_to: Some("123456789012345678".to_owned()),
+        },
+    )
+    .await
+    .timer();
+    assert_eq!(timer.bot, "keeper");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "git handler coverage around one repository"
@@ -821,6 +889,18 @@ async fn attachment_search_and_timer_handlers() {
     expect_code(
         &client,
         remind("keeper", 100, "bad cron", Some("0 0 * * * *")),
+        ErrorCode::InvalidInput,
+    )
+    .await;
+    expect_code(
+        &client,
+        Request::BotRemind {
+            bot: "keeper".to_owned(),
+            due_at: 100,
+            recurrence: None,
+            prompt: "bad target".to_owned(),
+            reply_to: Some("0".to_owned()),
+        },
         ErrorCode::InvalidInput,
     )
     .await;

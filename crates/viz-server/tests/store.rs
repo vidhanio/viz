@@ -77,6 +77,29 @@ const fn usage() -> Usage {
     }
 }
 
+trait PutAttachment {
+    async fn put_attachment(
+        &self,
+        thread_id: ThreadId,
+        input: &AttachmentInput,
+    ) -> Result<AttachmentRef, StoreError>;
+}
+
+impl PutAttachment for Store {
+    async fn put_attachment(
+        &self,
+        thread_id: ThreadId,
+        input: &AttachmentInput,
+    ) -> Result<AttachmentRef, StoreError> {
+        let batch = Self::validate_attachments(std::slice::from_ref(input))?;
+        Ok(self
+            .put_attachments(thread_id, &batch)
+            .await?
+            .pop()
+            .expect("validated attachment"))
+    }
+}
+
 async fn create_thread(store: &Store, title: &str) -> StoredThread {
     let mut thread = NewThread::new("/tmp/work", "/tmp/work");
     thread.title = title.to_owned();
@@ -203,7 +226,6 @@ async fn thread_update_patch_semantics() {
                 model: Patch::Set("opus".to_owned()),
                 options: Some(options.clone()),
                 permissions: None,
-                session_id: Patch::Set("sess-1".to_owned()),
             },
         )
         .await
@@ -214,7 +236,7 @@ async fn thread_update_patch_semantics() {
     assert_eq!(patched.summary.harness, None);
     assert_eq!(patched.summary.model.as_deref(), Some("opus"));
     assert_eq!(patched.options, options);
-    assert_eq!(patched.session_id.as_deref(), Some("sess-1"));
+    assert_eq!(patched.session_id.as_deref(), Some("sess-0"));
     let unchanged = store
         .update_thread(
             id.clone(),
@@ -228,7 +250,44 @@ async fn thread_update_patch_semantics() {
     assert_eq!(unchanged.summary.title, "Again");
     assert_eq!(unchanged.summary.model.as_deref(), Some("opus"));
     assert_eq!(unchanged.options, options);
-    assert_eq!(unchanged.session_id.as_deref(), Some("sess-1"));
+    assert_eq!(unchanged.session_id.as_deref(), Some("sess-0"));
+}
+
+#[tokio::test]
+async fn session_id_update_is_narrow() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let mut thread = NewThread::new("/tmp/work", "/tmp/work");
+    thread.title = "narrow".to_owned();
+    thread.options = BTreeMap::from([("model".to_owned(), OptionValue::Select("opus".to_owned()))]);
+    thread.session_id = Some("old".to_owned());
+    let id = store
+        .create_thread(thread)
+        .await
+        .expect("create thread")
+        .summary
+        .id;
+    let before = store
+        .get_thread(id.clone())
+        .await
+        .expect("get thread")
+        .expect("thread");
+    store
+        .set_session_id(id.clone(), Some("new"))
+        .await
+        .expect("set session");
+    let after = store
+        .get_thread(id.clone())
+        .await
+        .expect("get thread")
+        .expect("thread");
+    assert_eq!(after.session_id.as_deref(), Some("new"));
+    assert_eq!(after.summary.updated_at, before.summary.updated_at);
+    assert_eq!(after.options, before.options);
+    assert_eq!(after.permissions, before.permissions);
+    assert!(matches!(
+        store.set_session_id(ThreadId::new(), Some("missing")).await,
+        Err(StoreError::NoThread(_))
+    ));
 }
 
 #[tokio::test]
@@ -1012,15 +1071,15 @@ async fn attachment_cap_boundary() {
 async fn timers_lifecycle() {
     let TestStore { dir: _dir, store } = TestStore::open().await;
     let first = store
-        .add_timer(timer("bot", 100, "first"))
+        .upsert_timer(timer("bot", 100, "first"))
         .await
         .expect("add first timer");
     let mut second_input = timer("bot", 50, "second");
     second_input.recurrence = Some("0 * * * *".to_owned());
     second_input.reply_to = Some("dm-1".to_owned());
-    let second = store.add_timer(second_input).await.expect("add second");
+    let second = store.upsert_timer(second_input).await.expect("add second");
     let third = store
-        .add_timer(timer("other", 200, "third"))
+        .upsert_timer(timer("other", 200, "third"))
         .await
         .expect("add third");
     let expected: Vec<Timer> = vec![second.clone(), first.clone()];

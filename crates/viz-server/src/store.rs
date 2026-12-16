@@ -115,7 +115,6 @@ pub struct ThreadPatch {
     pub model: Patch<String>,
     pub options: Option<BTreeMap<String, OptionValue>>,
     pub permissions: Option<PermissionPolicy>,
-    pub session_id: Patch<String>,
 }
 
 /// One page of transcript entries and the turn summaries they reference.
@@ -126,9 +125,10 @@ pub struct EntryPage {
     pub has_more: bool,
 }
 
-/// Decoded contents of one stored prompt attachment.
+/// Validated raw attachment contents, before or after storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttachmentContents {
+pub struct StoredAttachment {
+    pub digest: String,
     pub name: String,
     pub mime: String,
     pub data: Vec<u8>,
@@ -272,17 +272,8 @@ impl Store {
         let title = patch.title.unwrap_or(current.title);
         let archived = patch.archived.unwrap_or(current.archived != 0);
         let unread = patch.unread.unwrap_or(current.unread != 0);
-        let previous_harness = current.harness.clone();
-        let previous_model = current.model.clone();
-        let harness = apply_patch(current.harness, patch.harness);
-        let model = apply_patch(current.model, patch.model);
-        let switched = harness != previous_harness || model != previous_model;
-        let session_id = match patch.session_id {
-            Patch::Unchanged if switched => None,
-            Patch::Unchanged => current.session_id,
-            Patch::Clear => None,
-            Patch::Set(id) => Some(id),
-        };
+        let harness = patch.harness.apply(current.harness);
+        let model = patch.model.apply(current.model);
         let options_json = match patch.options {
             Some(options) => serde_json::to_string(&options)?,
             None => current.options_json,
@@ -293,21 +284,19 @@ impl Store {
         let permissions_text = enum_text(&permissions)?;
         sqlx::query(
             "UPDATE threads SET title = ?1, harness = ?2, model = ?3, options_json = ?4,
-             permissions = ?5, session_id = ?6, archived = ?7, unread = ?8,
+             permissions = ?5, archived = ?6, unread = ?7,
              updated_at = CASE
                  WHEN title IS NOT ?1 OR harness IS NOT ?2 OR model IS NOT ?3
-                   OR options_json IS NOT ?4 OR permissions IS NOT ?5
-                   OR session_id IS NOT ?6 OR archived IS NOT ?7
-                 THEN ?9 ELSE updated_at
+                   OR options_json IS NOT ?4 OR permissions IS NOT ?5 OR archived IS NOT ?6
+                 THEN ?8 ELSE updated_at
              END
-             WHERE id = ?10",
+             WHERE id = ?9",
         )
         .bind(&title)
         .bind(harness.as_deref())
         .bind(model.as_deref())
         .bind(&options_json)
         .bind(&permissions_text)
-        .bind(session_id.as_deref())
         .bind(i64::from(archived))
         .bind(i64::from(unread))
         .bind(now_ms())
@@ -380,40 +369,10 @@ impl Store {
         origin: TurnOrigin,
         reply_to: Option<&str>,
     ) -> Result<TurnSummary, StoreError> {
-        let prompt_json = serde_json::to_string(&prompt)?;
-        let turn_id = TurnId::new();
-        let created_at = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if touch_thread(&mut tx, thread_id.as_str(), created_at).await? == 0 {
-            return Err(StoreError::NoThread(thread_id));
-        }
-        let seq: i64 = sqlx::query_scalar(
-            "INSERT INTO turns
-             (id, thread_id, status, prompt_json, origin, reply_to, created_at)
-             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6)
-             RETURNING seq",
-        )
-        .bind(turn_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(&prompt_json)
-        .bind(enum_text(&origin)?)
-        .bind(reply_to)
-        .bind(created_at)
-        .fetch_one(&mut *tx)
-        .await?;
+        let summary = insert_turn(&mut tx, thread_id, prompt, origin, reply_to).await?;
         tx.commit().await?;
-        Ok(TurnSummary {
-            id: turn_id,
-            thread_id,
-            seq,
-            status: TurnStatus::Queued,
-            prompt,
-            origin,
-            error: None,
-            usage: None,
-            created_at,
-            ended_at: None,
-        })
+        Ok(summary)
     }
 
     /// Starts the oldest queued turn of `thread_id` when no turn is running.
@@ -725,19 +684,6 @@ impl Store {
         ids.iter().map(|id| parse_thread_id(id)).collect()
     }
 
-    /// Whether a thread has a queued turn.
-    /// # Errors
-    /// Returns [`StoreError`] on database failure.
-    pub async fn has_queued_turns(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1 AND status = 'queued')",
-        )
-        .bind(thread_id.as_str())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(exists)
-    }
-
     /// Whether a thread has a running or queued turn.
     /// # Errors
     /// Returns [`StoreError`] on database failure.
@@ -771,19 +717,24 @@ impl Store {
             .await
     }
 
-    /// Records a thread's native session id.
+    /// Records a thread's native session id without touching other metadata.
     /// # Errors
-    /// Returns [`StoreError`] on database or encoding failure.
+    /// Returns [`StoreError::NoThread`] when the thread is missing, or another
+    /// [`StoreError`] on database failure.
     pub async fn set_session_id(
         &self,
         thread_id: ThreadId,
-        session_id: String,
-    ) -> Result<StoredThread, StoreError> {
-        let patch = ThreadPatch {
-            session_id: Patch::Set(session_id),
-            ..ThreadPatch::default()
-        };
-        self.update_thread(thread_id, patch).await
+        session_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query("UPDATE threads SET session_id = ?1 WHERE id = ?2")
+            .bind(session_id)
+            .bind(thread_id.as_str())
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NoThread(thread_id));
+        }
+        Ok(())
     }
 
     /// Sets the title only when the thread still has no title.
@@ -914,55 +865,79 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
     }
 
-    /// Stores an attachment for a thread and returns its content reference.
-    /// The first metadata stored for a thread and digest wins.
+    /// Decodes and validates an attachment batch before any thread exists.
     /// # Errors
-    /// Returns [`StoreError::Invalid`] when the payload is invalid base64 or
-    /// exceeds [`MAX_ATTACHMENT_BYTES`], or another [`StoreError`] on database
-    /// failure.
-    pub async fn put_attachment(
+    /// Returns [`StoreError::Invalid`] when a payload is invalid base64 or
+    /// exceeds [`MAX_ATTACHMENT_BYTES`].
+    pub fn validate_attachments(
+        inputs: &[AttachmentInput],
+    ) -> Result<Vec<StoredAttachment>, StoreError> {
+        inputs
+            .iter()
+            .map(|input| {
+                if input.data_base64.len() > max_attachment_encoded_bytes() {
+                    return Err(attachment_too_large());
+                }
+                let bytes = STANDARD.decode(&input.data_base64).map_err(|error| {
+                    StoreError::Invalid(format!("invalid attachment base64: {error}"))
+                })?;
+                let size = u64::try_from(bytes.len())
+                    .map_err(|_error| StoreError::Invalid("attachment size overflow".to_owned()))?;
+                if size > MAX_ATTACHMENT_BYTES {
+                    return Err(attachment_too_large());
+                }
+                Ok(StoredAttachment {
+                    digest: hex::encode(Sha256::digest(&bytes)),
+                    name: input.name.clone(),
+                    mime: input.mime.clone(),
+                    data: bytes,
+                })
+            })
+            .collect()
+    }
+
+    /// Stores a validated attachment batch for a thread and returns their
+    /// content references. The first metadata stored for a digest wins.
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn put_attachments(
         &self,
         thread_id: ThreadId,
-        input: &AttachmentInput,
-    ) -> Result<AttachmentRef, StoreError> {
-        if input.data_base64.len() > max_attachment_encoded_bytes() {
-            return Err(attachment_too_large());
+        attachments: &[StoredAttachment],
+    ) -> Result<Vec<AttachmentRef>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut references = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            let _ = sqlx::query(
+                "INSERT OR IGNORE INTO attachments (thread_id, digest, mime, name, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(thread_id.as_str())
+            .bind(&attachment.digest)
+            .bind(&attachment.mime)
+            .bind(&attachment.name)
+            .bind(&attachment.data)
+            .execute(&mut *tx)
+            .await?;
+            let row = sqlx::query_as::<_, AttachmentRefRow>(
+                "SELECT mime, name, length(data) AS size FROM attachments
+                 WHERE thread_id = ?1 AND digest = ?2",
+            )
+            .bind(thread_id.as_str())
+            .bind(&attachment.digest)
+            .fetch_one(&mut *tx)
+            .await?;
+            references.push(AttachmentRef {
+                digest: attachment.digest.clone(),
+                name: row.name,
+                mime: row.mime,
+                size: u64::try_from(row.size).map_err(|_error| {
+                    StoreError::Corrupt("attachment size is negative".to_owned())
+                })?,
+            });
         }
-        let bytes = STANDARD
-            .decode(&input.data_base64)
-            .map_err(|error| StoreError::Invalid(format!("invalid attachment base64: {error}")))?;
-        let size = u64::try_from(bytes.len())
-            .map_err(|_error| StoreError::Invalid("attachment size overflow".to_owned()))?;
-        if size > MAX_ATTACHMENT_BYTES {
-            return Err(attachment_too_large());
-        }
-        let digest = hex::encode(Sha256::digest(&bytes));
-        let _ = sqlx::query(
-            "INSERT OR IGNORE INTO attachments (thread_id, digest, mime, name, data)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(thread_id.as_str())
-        .bind(&digest)
-        .bind(&input.mime)
-        .bind(&input.name)
-        .bind(&bytes)
-        .execute(&self.pool)
-        .await?;
-        let row = sqlx::query_as::<_, AttachmentRefRow>(
-            "SELECT mime, name, length(data) AS size FROM attachments
-             WHERE thread_id = ?1 AND digest = ?2",
-        )
-        .bind(thread_id.as_str())
-        .bind(&digest)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(AttachmentRef {
-            digest,
-            name: row.name,
-            mime: row.mime,
-            size: u64::try_from(row.size)
-                .map_err(|_error| StoreError::Corrupt("attachment size is negative".to_owned()))?,
-        })
+        tx.commit().await?;
+        Ok(references)
     }
 
     /// Reads a stored attachment payload for a thread.
@@ -994,59 +969,36 @@ impl Store {
         }))
     }
 
-    /// Loads and decodes the stored attachments referenced by a prompt.
+    /// Loads the raw stored attachments referenced by a prompt.
     /// # Errors
-    /// Returns [`StoreError::Invalid`] when an attachment is missing or its
-    /// stored base64 is corrupt, or another [`StoreError`] on database failure.
+    /// Returns [`StoreError::Invalid`] when an attachment is missing, or
+    /// another [`StoreError`] on database failure.
     pub async fn attachments(
         &self,
         thread_id: ThreadId,
         refs: &[AttachmentRef],
-    ) -> Result<Vec<AttachmentContents>, StoreError> {
+    ) -> Result<Vec<StoredAttachment>, StoreError> {
         let mut contents = Vec::with_capacity(refs.len());
         for reference in refs {
-            let Some(data) = self
-                .get_attachment(thread_id.clone(), &reference.digest)
-                .await?
-            else {
-                return Err(StoreError::Invalid(format!(
-                    "attachment {} is missing",
-                    reference.digest
-                )));
-            };
-            let bytes = STANDARD.decode(&data.data_base64).map_err(|error| {
-                StoreError::Invalid(format!(
-                    "attachment {} is invalid: {error}",
-                    reference.digest
-                ))
+            let row = sqlx::query_as::<_, AttachmentRow>(
+                "SELECT mime, name, data FROM attachments
+                 WHERE thread_id = ?1 AND digest = ?2",
+            )
+            .bind(thread_id.as_str())
+            .bind(&reference.digest)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                StoreError::Invalid(format!("attachment {} is missing", reference.digest))
             })?;
-            contents.push(AttachmentContents {
-                name: data.name,
-                mime: data.mime,
-                data: bytes,
+            contents.push(StoredAttachment {
+                digest: reference.digest.clone(),
+                name: row.name,
+                mime: row.mime,
+                data: row.data,
             });
         }
         Ok(contents)
-    }
-
-    /// Adds a timer row.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] on database failure.
-    pub async fn add_timer(&self, timer: Timer) -> Result<Timer, StoreError> {
-        sqlx::query(
-            "INSERT INTO timers (id, bot, due_at, recurrence, prompt, reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .bind(timer.id.as_str())
-        .bind(&timer.bot)
-        .bind(timer.due_at)
-        .bind(timer.recurrence.as_deref())
-        .bind(&timer.prompt)
-        .bind(timer.reply_to.as_deref())
-        .execute(&self.pool)
-        .await?;
-        Ok(timer)
     }
 
     /// Inserts a timer row or replaces the row with the same id.
@@ -1130,6 +1082,41 @@ impl Store {
         Ok(changed)
     }
 
+    /// Consumes the observed due timer and queues its turn in one transaction.
+    ///
+    /// The timer is deleted when `next_due_at` is `None`, otherwise its
+    /// `due_at` is advanced. Both match the observed `due_at`, so a cancelled
+    /// or already-consumed timer returns `None` without inserting a turn.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database or encoding failure.
+    pub async fn fire_timer(
+        &self,
+        thread_id: ThreadId,
+        timer: &Timer,
+        next_due_at: Option<i64>,
+    ) -> Result<Option<TurnSummary>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !consume_timer(&mut tx, timer, next_due_at).await? {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let prompt = Prompt {
+            text: timer.prompt.clone(),
+            attachments: Vec::new(),
+        };
+        let summary = insert_turn(
+            &mut tx,
+            thread_id,
+            prompt,
+            TurnOrigin::Timer,
+            timer.reply_to.as_deref(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(summary))
+    }
+
     /// Records a subagent link, returning the existing row when the dedup key
     /// was already used by this parent.
     /// # Errors
@@ -1204,6 +1191,7 @@ macro_rules! thread_row_select {
             "EXISTS (SELECT 1 FROM turns r WHERE r.thread_id = t.id AND r.status = 'running') AS running, ",
             "(SELECT r.status FROM turns r WHERE r.thread_id = t.id ",
             "AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted') ",
+            "AND (r.status <> 'cancelled' OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = r.id)) ",
             "ORDER BY r.seq DESC LIMIT 1) AS last_status FROM threads t ",
             $tail
         )
@@ -1213,14 +1201,6 @@ macro_rules! thread_row_select {
 const THREAD_BY_ID_SQL: &str = thread_row_select!("WHERE t.id = ?1");
 const LIST_THREADS_SQL: &str = thread_row_select!("ORDER BY t.updated_at DESC, t.id ASC");
 const THREAD_METADATA_BY_ID_SQL: &str = "SELECT * FROM threads WHERE id = ?1";
-
-fn apply_patch(current: Option<String>, patch: Patch<String>) -> Option<String> {
-    match patch {
-        Patch::Unchanged => current,
-        Patch::Clear => None,
-        Patch::Set(value) => Some(value),
-    }
-}
 
 async fn fetch_thread_rows(
     conn: &mut SqliteConnection,
@@ -1296,6 +1276,47 @@ fn page_entries(
         entries.reverse();
     }
     Ok((entries, has_more))
+}
+
+async fn insert_turn(
+    conn: &mut SqliteConnection,
+    thread_id: ThreadId,
+    prompt: Prompt,
+    origin: TurnOrigin,
+    reply_to: Option<&str>,
+) -> Result<TurnSummary, StoreError> {
+    let prompt_json = serde_json::to_string(&prompt)?;
+    let turn_id = TurnId::new();
+    let created_at = now_ms();
+    if touch_thread(conn, thread_id.as_str(), created_at).await? == 0 {
+        return Err(StoreError::NoThread(thread_id));
+    }
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO turns
+         (id, thread_id, status, prompt_json, origin, reply_to, created_at)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6)
+         RETURNING seq",
+    )
+    .bind(turn_id.as_str())
+    .bind(thread_id.as_str())
+    .bind(&prompt_json)
+    .bind(enum_text(&origin)?)
+    .bind(reply_to)
+    .bind(created_at)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(TurnSummary {
+        id: turn_id,
+        thread_id,
+        seq,
+        status: TurnStatus::Queued,
+        prompt,
+        origin,
+        error: None,
+        usage: None,
+        created_at,
+        ended_at: None,
+    })
 }
 
 async fn consume_timer(
