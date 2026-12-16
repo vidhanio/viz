@@ -284,7 +284,7 @@ pub enum Request {
         turn_id: TurnId,
     },
     /// Subscribe this connection to live entries and stream deltas for a
-    /// thread.
+    /// thread, returning the current detail and latest entries page.
     #[serde(rename = "thread.subscribe")]
     ThreadSubscribe {
         /// Target thread identifier.
@@ -489,6 +489,22 @@ pub enum Response {
         /// direction.
         has_more: bool,
     },
+    /// Reply to [`Request::ThreadSubscribe`].
+    ///
+    /// Carries the thread detail and latest entry page from the same actor
+    /// step that registered the subscription. Events for later changes follow
+    /// this response on the connection, so applying them to the installed
+    /// baseline is ordered and requires no separate detail or entries fetch.
+    ThreadSubscribed {
+        /// Current full live thread details.
+        detail: Box<ThreadDetail>,
+        /// Latest transcript entries ordered ascending by sequence number.
+        entries: Vec<Entry>,
+        /// Summaries for turns referenced by `entries`.
+        turns: Vec<TurnSummary>,
+        /// Whether older entries exist before `entries`.
+        has_more: bool,
+    },
     /// Reply to [`Request::ThreadSend`] or [`Request::AgentSend`].
     Turn(TurnSummary),
     /// Reply to [`Request::ThreadWait`] or [`Request::AgentWait`].
@@ -541,7 +557,7 @@ pub enum Response {
 }
 
 /// Asynchronous push event sent by the server over an active connection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     /// Workspace thread summaries or pinned repositories changed; clients
@@ -557,6 +573,8 @@ pub enum Event {
         /// Inserted or updated entry.
         entry: Entry,
     },
+    /// A turn summary was created or changed (enqueue, start, or finish).
+    TurnUpserted(TurnSummary),
     /// Ephemeral coalesced streaming output chunk (not persisted to SQLite).
     StreamDelta {
         /// Owning thread identifier.

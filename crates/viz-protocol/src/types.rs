@@ -352,6 +352,8 @@ pub struct ThreadDetail {
 pub struct TurnSummary {
     /// Turn identifier.
     pub id: TurnId,
+    /// Owning thread identifier.
+    pub thread_id: ThreadId,
     /// Monotonic database sequence number.
     pub seq: i64,
     /// Current lifecycle status.

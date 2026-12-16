@@ -134,6 +134,7 @@ fn sample_thread_summary() -> ThreadSummary {
 fn sample_turn_summary() -> TurnSummary {
     TurnSummary {
         id: TurnId::from_uuid(Uuid::from_u128(3)),
+        thread_id: ThreadId::from_uuid(Uuid::from_u128(1)),
         seq: 7,
         status: TurnStatus::Completed,
         prompt: Prompt {
@@ -681,6 +682,22 @@ fn all_requests_responses_and_events_roundtrip() {
             turns: vec![sample_turn_summary()],
             has_more: false,
         },
+        Response::ThreadSubscribed {
+            detail: Box::new(ThreadDetail {
+                summary: sample_thread_summary(),
+                options: BTreeMap::new(),
+                available_options: sample_harness().options,
+                commands: sample_harness().commands,
+                pending_question: None,
+                running_turn: Some(sample_running_turn()),
+                queued_turns: Vec::new(),
+            }),
+            entries: vec![sample_entry(EntryData::Text {
+                text: "Done".into(),
+            })],
+            turns: vec![sample_turn_summary()],
+            has_more: true,
+        },
         Response::Turn(sample_turn_summary()),
         Response::Wait {
             outcome: WaitOutcome::Completed {
@@ -813,6 +830,7 @@ fn all_requests_responses_and_events_roundtrip() {
                 text: "Thinking".into(),
             }),
         },
+        Event::TurnUpserted(sample_turn_summary()),
         Event::StreamDelta {
             thread_id: thread_id.clone(),
             entry_id,

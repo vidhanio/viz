@@ -367,6 +367,7 @@ impl Store {
         tx.commit().await?;
         Ok(TurnSummary {
             id: turn_id,
+            thread_id,
             seq,
             status: TurnStatus::Queued,
             prompt,
@@ -1153,6 +1154,7 @@ struct TurnRow {
 impl TurnRow {
     fn into_summary(self) -> Result<TurnSummary, StoreError> {
         let id = parse_turn_id(&self.id)?;
+        let thread_id = parse_thread_id(&self.thread_id)?;
         let prompt: Prompt = serde_json::from_str(&self.prompt_json)?;
         let origin: TurnOrigin = enum_from_sql(&self.origin)?;
         let usage = self
@@ -1162,6 +1164,7 @@ impl TurnRow {
             .transpose()?;
         Ok(TurnSummary {
             id,
+            thread_id,
             seq: self.seq,
             status: enum_from_sql(&self.status)?,
             prompt,
