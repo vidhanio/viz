@@ -158,10 +158,3 @@ missing_debug_implementations = "warn"
 unsafe_code = "deny"
 unused_qualifications = "warn"
 
-[patch.crates-io]
-naga = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-parley_engine = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-wgpu = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-winit = { git = "https://github.com/anomalyco/rune", branch = "dev" }

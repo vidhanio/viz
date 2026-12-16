@@ -15,4 +15,4 @@ Follow the root [AGENTS.md](../../AGENTS.md) first.
   VIZ_SCENE_THEME=github cargo run -p viz -- desktop --snap out-light.png --scene <name>
   ```
 
-- **Rune pin.** Every Rune dependency and `[patch.crates-io]` entry follows Rune's `dev` branch, pinned in `Cargo.lock`.
+- **Rune pin.** Every Rune dependency follows Rune's `dev` branch (never rewritten), pinned in `Cargo.lock`. Rune ships no vendored forks, so no `[patch.crates-io]` entries.
