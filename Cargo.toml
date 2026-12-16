@@ -147,3 +147,12 @@ wildcard_enum_match_arm = "warn"
 missing_debug_implementations = "warn"
 unsafe_code = "deny"
 unused_qualifications = "warn"
+
+# Full DWARF for every dependency made `just verify` link ~30 test binaries of
+# hundreds of MB each (RAM spikes, ~20 GB target/ per run). Line tables keep
+# useful backtraces; dependencies carry no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
