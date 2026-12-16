@@ -181,6 +181,15 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 - ~~TUI Vim composer~~ → **decided:** `tui-textarea-2` (maintained fork; ratatui 0.30) + a small composer-owned Vim reducer (~550–850 LOC). `edtui` rejected (no counts/operator+motion, poor soft-wrap). See [docs/evals/tui-editor.md](docs/evals/tui-editor.md).
 - ~~Shared syntax highlighter~~ → **decided:** `rune-highlights` (already linked via `rune-kit-core`; pure Rust, +0 on desktop, ~3 ms/10k lines, incremental sessions) behind a ~100-LOC role-mapping `viz-client::highlight` module; `syntect`+`two-face` is the fallback. See [docs/evals/highlighter.md](docs/evals/highlighter.md).
 
+### ACP permissions (full support)
+
+viz never auto-approves on the harness's behalf. ACP `session/request_permission` is a first-class, in-memory pending question:
+
+- **Protocol:** `Question` becomes a data-carrying enum — `Permission { tool: EntryId, title, options: [PermissionChoice { id, label, kind: AllowOnce | AllowAlways | RejectOnce | RejectAlways }] }` (linked to the tool-call entry so clients show the command / diff being approved) or `Form { message, fields }` (ACP elicitation). Answers: `Permission { option_id }`, `Accept { fields }`, `Decline`, `Cancel`. Selection is by option id only; "always" choices are remembered by the harness, not by viz.
+- **Server:** the thread actor holds pending permission requests in memory (vanish on restart with the harness, like all questions), publishes them via `ThreadLive::WaitingQuestion` / subscribe baselines, resolves them from `question.answer` (users) or `agent.answer` (parent agents answering their subagents). Turn cancel / exit withdraws them.
+- **Policy:** one per-thread `permissions` setting — `ask` (default) or `allow` (server answers AllowOnce immediately, for unattended bots/subagents); defaults configurable per harness / bot in `config.toml`, overridable per thread (`thread.update`). Harness-native modes (e.g. Claude `acceptEdits`/`bypassPermissions`, Codex sandbox modes) stay ordinary harness options. No viz-side rule engine.
+- **Clients:** permission prompt shows the tool call (command, path, diff) with keyboard shortcuts (TUI: `y` allow once, `a` allow always, `n` reject, `Esc` cancel) and buttons on desktop; a thread waiting on permission is highlighted in the sidebar and raises a notification.
+
 ### Subscription usage & brand icons (planned; design pending research)
 
 - **Usage limits (inspired by T3 Code):** show remaining usage for the owner's AI subscriptions — **Claude**, **OpenAI (Codex/ChatGPT)**, **OpenCode**, **Google Antigravity** — e.g. 5-hour / weekly windows with used % and reset time. Server-side per environment, **in memory only** (refreshed on a timer and/or from harness usage events; no SQLite), exposed to clients via the workspace snapshot / a push event, rendered in TUI + desktop. Exact sources per provider: see `docs/evals/usage-limits-and-icons.md` (in progress).
