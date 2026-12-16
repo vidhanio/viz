@@ -119,6 +119,11 @@ impl Context {
     }
 
     #[must_use]
+    pub fn environment(&self) -> &str {
+        &self.hello.environment
+    }
+
+    #[must_use]
     pub fn child_ref(&self, thread: ThreadId) -> ThreadRef {
         ThreadRef {
             env: self.hello.environment.clone(),
