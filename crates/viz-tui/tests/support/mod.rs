@@ -360,6 +360,19 @@ pub struct TestDaemon {
 }
 
 impl TestDaemon {
+    /// Coverage instrumentation environment inherited by spawned harnesses;
+    /// empty outside coverage runs.
+    fn coverage_env() -> Vec<(String, String)> {
+        std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                let value = value.into_string().ok()?;
+                (name == "LLVM_PROFILE_FILE" || name.starts_with("CARGO_LLVM_COV"))
+                    .then_some((name, value))
+            })
+            .collect()
+    }
+
     pub async fn start(envs: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
@@ -372,8 +385,12 @@ impl TestDaemon {
         let state = root.join("state");
         let config = root.join("config.toml");
         let fixture = Path::new(FIXTURE).canonicalize().expect("fixture path");
-        let mut args = envs
-            .iter()
+        let mut args = Self::coverage_env()
+            .into_iter()
+            .chain(
+                envs.iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+            )
             .map(|(key, value)| {
                 serde_json::to_string(&format!("{key}={value}")).expect("toml string")
             })

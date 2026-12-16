@@ -18,6 +18,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 const STARTUP: Duration = Duration::from_secs(15);
+const SHUTDOWN: Duration = Duration::from_secs(5);
 
 pub struct Sandbox {
     dir: TempDir,
@@ -63,13 +64,29 @@ impl Sandbox {
         }
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.join("config.toml");
+        let mut harness_args = Self::coverage_env()
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>();
+        harness_args.push("python3".to_owned());
+        harness_args.push(
+            fixture
+                .to_str()
+                .context("fixture path is not UTF-8")?
+                .to_owned(),
+        );
+        let harness_args = harness_args
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join(", ");
         let text = format!(
             "[server]\nenvironment = {}\nsocket = {}\nstate_dir = {}\n\n\
-             [server.harnesses.echo]\nname = \"Echo fixture\"\ncommand = \"python3\"\nargs = [{}]\n",
+             [server.harnesses.echo]\nname = \"Echo fixture\"\ncommand = \"env\"\nargs = [{}]\n",
             serde_json::to_string(environment)?,
             toml_string(&socket)?,
             toml_string(&state)?,
-            toml_string(&fixture)?,
+            harness_args,
         );
         fs::write(&config, text).context("write sandbox config")?;
         let log = root.join("server.log");
@@ -100,6 +117,46 @@ impl Sandbox {
         daemon.kill().context("kill daemon")?;
         daemon.wait().context("reap daemon")?;
         Ok(())
+    }
+
+    /// Coverage instrumentation environment inherited by child processes;
+    /// empty outside coverage runs.
+    fn coverage_env() -> Vec<(String, String)> {
+        std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                let value = value.into_string().ok()?;
+                (name == "LLVM_PROFILE_FILE" || name.starts_with("CARGO_LLVM_COV"))
+                    .then_some((name, value))
+            })
+            .collect()
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "SIGTERM requests a graceful daemon exit so coverage profiles flush"
+    )]
+    fn stop_daemon(&mut self) {
+        let Some(mut daemon) = self.daemon.take() else {
+            return;
+        };
+        if let Ok(pid) = i32::try_from(daemon.id()) {
+            // SAFETY: `pid` belongs to the live child still owned by this
+            // sandbox.
+            let _ignored = unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        let deadline = Instant::now() + SHUTDOWN;
+        loop {
+            match daemon.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                _ => break,
+            }
+        }
+        let _ignored = daemon.kill();
+        let _ignored = daemon.wait();
     }
 
     pub fn restart(&mut self) -> Result<()> {
@@ -145,6 +202,9 @@ impl Sandbox {
         command.env("XDG_RUNTIME_DIR", root.join("xdg-runtime"));
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
+        }
+        for (name, value) in Self::coverage_env() {
+            command.env(name, value);
         }
         command
     }
@@ -369,10 +429,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if let Some(mut daemon) = self.daemon.take() {
-            drop(daemon.kill());
-            drop(daemon.wait());
-        }
+        self.stop_daemon();
     }
 }
 

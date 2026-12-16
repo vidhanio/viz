@@ -36,6 +36,19 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    /// Coverage instrumentation environment inherited by spawned harnesses;
+    /// empty outside coverage runs.
+    pub fn coverage_env() -> Vec<(String, String)> {
+        std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                let value = value.into_string().ok()?;
+                (name == "LLVM_PROFILE_FILE" || name.starts_with("CARGO_LLVM_COV"))
+                    .then_some((name, value))
+            })
+            .collect()
+    }
+
     pub fn new(extra: &str) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().to_path_buf();
@@ -82,7 +95,18 @@ impl Daemon {
 }
 
 pub fn echo_harness(env: &str) -> String {
-    format!("[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n{env}")
+    let mut args = Daemon::coverage_env()
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>();
+    args.push("python3".to_owned());
+    args.push(FIXTURE.to_owned());
+    let args = args
+        .iter()
+        .map(|arg| serde_json::to_string(arg).expect("harness arg string"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[server.harnesses.echo]\ncommand = \"env\"\nargs = [{args}]\n{env}")
 }
 
 pub fn secret_file(path: &Path, value: &str) -> PathBuf {
