@@ -7,6 +7,9 @@ result-*
 target/
 node_modules/
 
+# local design docs and evals
+docs/
+
 # local state when running from the repo
 .env
 *.sqlite
