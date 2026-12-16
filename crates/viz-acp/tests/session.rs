@@ -713,6 +713,19 @@ async fn questions_asked_while_replaying_are_cancelled() {
 }
 
 #[tokio::test]
+async fn cancelling_while_idle_does_not_cancel_the_next_turn() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    assert_eq!(text(&harnessed.turn("hello").await), "echo: hello");
+    harnessed.session.cancel().expect("cancel while idle");
+    harnessed.prompt("approve-choices");
+    let pending = harnessed.question().await;
+    pending
+        .answer(accept("choice", json!("allow")))
+        .expect("question is answerable");
+    assert_eq!(text(&harnessed.finish().await), "echo: outcome=allow");
+}
+
+#[tokio::test]
 async fn cancel_ends_the_running_turn() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     harnessed.prompt("wait-cancel");

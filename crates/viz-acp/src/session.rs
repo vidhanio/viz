@@ -548,6 +548,7 @@ impl Session {
     /// the harness is gone.
     pub fn prompt(&mut self, input: PromptInput) -> Result<(), Error> {
         self.gate.start()?;
+        self.link.inbox.send(Inbound::TurnStarted);
         let text = match self.seed.take() {
             Some(seed) => format!(
                 "<context>\nThis conversation continues from an earlier session whose \

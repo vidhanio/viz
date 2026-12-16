@@ -188,6 +188,7 @@ pub enum Inbound {
         CreateElicitationRequest,
         Responder<CreateElicitationResponse>,
     ),
+    TurnStarted,
     Cancel,
     Withdrawn(RequestId),
     Resolved(RequestId),
@@ -282,7 +283,7 @@ pub struct Adapter {
     compactions: HashMap<CompactionId, Compacting>,
     usage: Usage,
     baseline: Option<Tokens>,
-    turn_cancel: CancellationToken,
+    turn_cancel: Option<CancellationToken>,
     open_questions: Vec<RequestId>,
     done: bool,
 }
@@ -304,7 +305,7 @@ impl Adapter {
             compactions: HashMap::new(),
             usage: Usage::default(),
             baseline: None,
-            turn_cancel: CancellationToken::new(),
+            turn_cancel: None,
             open_questions: Vec::new(),
             done: false,
         };
@@ -371,7 +372,9 @@ impl Adapter {
             return;
         }
         self.stop.cancel();
-        self.turn_cancel.cancel();
+        if let Some(turn) = self.turn_cancel.take() {
+            turn.cancel();
+        }
         self.open_questions.clear();
         let interrupted = self.gate.close();
         self.terminate(message, interrupted);
@@ -392,7 +395,12 @@ impl Adapter {
             Inbound::Options(options) => self.options(&options),
             Inbound::Permission(request, responder) => self.permission(request, responder),
             Inbound::Elicitation(request, responder) => self.elicitation(request, responder),
-            Inbound::Cancel => self.withdraw_questions(),
+            Inbound::TurnStarted => self.turn_cancel = Some(CancellationToken::new()),
+            Inbound::Cancel => {
+                if self.turn_cancel.is_some() {
+                    self.withdraw_questions();
+                }
+            }
             Inbound::Withdrawn(id) => self.withdrawn(id),
             Inbound::Resolved(id) => self.open_questions.retain(|open| open != &id),
             Inbound::TurnDone(result) => self.turn_done(result),
@@ -414,7 +422,9 @@ impl Adapter {
     }
 
     fn withdraw_questions(&mut self) {
-        self.turn_cancel.cancel();
+        if let Some(turn) = &self.turn_cancel {
+            turn.cancel();
+        }
         for id in std::mem::take(&mut self.open_questions) {
             self.emit(HarnessEvent::Withdrawn(id));
             if self.done {
@@ -689,14 +699,23 @@ impl Adapter {
         responder: Responder<T>,
         cancelled: fn() -> T,
     ) {
-        let reason = if !matches!(self.stage, Stage::Ready(_)) {
-            Some("before the session was open")
-        } else if self.turn_cancel.is_cancelled() {
-            Some("after the turn was cancelled")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
+        let Some(turn) = self
+            .turn_cancel
+            .as_ref()
+            .filter(|token| !token.is_cancelled())
+            .cloned()
+        else {
+            let reason = if !matches!(self.stage, Stage::Ready(_)) {
+                "before the session was open"
+            } else if self
+                .turn_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                "after the turn was cancelled"
+            } else {
+                "outside a running turn"
+            };
             let message = format!(
                 "the harness asked \"{}\" {reason}; the question was cancelled",
                 pending.question().message
@@ -707,7 +726,7 @@ impl Adapter {
             });
             Self::respond(responder, cancelled());
             return;
-        }
+        };
         let id = pending.question().id.clone();
         self.emit(HarnessEvent::Question(pending));
         if self.done {
@@ -715,7 +734,6 @@ impl Adapter {
             return;
         }
         self.open_questions.push(id.clone());
-        let turn = self.turn_cancel.clone();
         let inbox = WeakInbox {
             tx: self.inbox.clone(),
             overload: self.overload.clone(),
@@ -788,7 +806,7 @@ impl Adapter {
             self.fail(OVERLOAD.to_owned());
             return;
         }
-        self.turn_cancel = CancellationToken::new();
+        self.turn_cancel = None;
         self.gate.finish();
         if self
             .events

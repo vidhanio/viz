@@ -63,13 +63,42 @@ pub struct HarnessConfig {
     pub effort: Option<String>,
 }
 
+/// Signals the harness process group once and disarms, so a reaped group id
+/// is never signalled again.
+#[cfg(unix)]
+#[derive(Debug)]
+struct GroupKill(Option<Pid>);
+
+#[cfg(unix)]
+impl GroupKill {
+    fn new(pgid: u32) -> Self {
+        Self(i32::try_from(pgid).ok().and_then(Pid::from_raw))
+    }
+
+    fn kill(&mut self) {
+        if let Some(group) = self.0.take()
+            && let Err(error) = kill_process_group(group, Signal::KILL)
+        {
+            tracing::debug!(%error, "harness process group was already gone");
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 /// A running harness process group and the task collecting its stderr.
 /// Dropping it kills the whole group; only [`Session`](crate::Session) starts
 /// one.
 #[derive(Debug)]
 pub struct Process {
+    #[cfg(unix)]
+    group: GroupKill,
     child: Option<Child>,
-    pgid: u32,
     stderr: JoinHandle<String>,
 }
 
@@ -108,13 +137,15 @@ impl Process {
         };
         let mut child = command.spawn().map_err(spawn_error)?;
         let missing = || spawn_error(std::io::Error::other("stdio was not piped"));
-        let pgid = child.id().unwrap_or_default();
+        #[cfg(unix)]
+        let group = GroupKill::new(child.id().unwrap_or_default());
         let stdin = child.stdin.take().ok_or_else(missing)?;
         let stdout = child.stdout.take().ok_or_else(missing)?;
         let stderr = child.stderr.take().ok_or_else(missing)?;
         let process = Self {
+            #[cfg(unix)]
+            group,
             child: Some(child),
-            pgid,
             stderr: tokio::spawn(Self::stderr_tail(stderr)),
         };
         Ok((process, stdin, stdout))
@@ -180,13 +211,8 @@ impl Process {
     }
 
     #[cfg(unix)]
-    pub fn start_kill(&self) {
-        if let Ok(raw) = i32::try_from(self.pgid)
-            && let Some(group) = Pid::from_raw(raw)
-            && let Err(error) = kill_process_group(group, Signal::KILL)
-        {
-            tracing::debug!(%error, "harness process group was already gone");
-        }
+    pub fn start_kill(&mut self) {
+        self.group.kill();
     }
 
     #[cfg(not(unix))]
@@ -199,6 +225,7 @@ impl Process {
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for Process {
     fn drop(&mut self) {
         if self.child.is_some() {
