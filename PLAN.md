@@ -190,10 +190,17 @@ viz never auto-approves on the harness's behalf. ACP `session/request_permission
 - **Policy:** one per-thread `permissions` setting — `ask` (default) or `allow` (server answers AllowOnce immediately, for unattended bots/subagents); defaults configurable per harness / bot in `config.toml`, overridable per thread (`thread.update`). Harness-native modes (e.g. Claude `acceptEdits`/`bypassPermissions`, Codex sandbox modes) stay ordinary harness options. No viz-side rule engine.
 - **Clients:** permission prompt shows the tool call (command, path, diff) with keyboard shortcuts (TUI: `y` allow once, `a` allow always, `n` reject, `Esc` cancel) and buttons on desktop; a thread waiting on permission is highlighted in the sidebar and raises a notification.
 
-### Subscription usage & brand icons (planned; design pending research)
+### Subscription usage & brand icons
 
-- **Usage limits (inspired by T3 Code):** show remaining usage for the owner's AI subscriptions — **Claude**, **OpenAI (Codex/ChatGPT)**, **OpenCode**, **Google Antigravity** — e.g. 5-hour / weekly windows with used % and reset time. Server-side per environment, **in memory only** (refreshed on a timer and/or from harness usage events; no SQLite), exposed to clients via the workspace snapshot / a push event, rendered in TUI + desktop. Exact sources per provider: see `docs/evals/usage-limits-and-icons.md` (in progress).
-- **Brand icons:** replace the monochrome harness glyphs with the **official full-color** marks from each project's site/press kit, for a small maintained list matching the owner's setup: harnesses `agy`, `claude`, `codex`, `dsh`, `omp`, `opencode`, `pi`, and subscription providers Claude/Anthropic, OpenAI, OpenCode, Antigravity. Vendored SVGs shared by frontends, generic fallback glyph for anything else.
+Research: [docs/evals/usage-limits-and-icons.md](docs/evals/usage-limits-and-icons.md) (how T3 Code does it, per-provider sources, brand terms).
+
+- **Usage limits** — one in-memory `subscriptions` service per environment in `viz-server` (5-minute refresh + manual `subscriptions.refresh`, plus pushes from harness events; keeps last-good values; no SQLite, no config table). Wire: `WorkspaceSnapshot.subscriptions` + `Event::SubscriptionsChanged`. Each provider yields windows (`5h`, `weekly`, …) with used %, resets-at. Sources:
+  - **Claude:** OAuth usage endpoint with Claude Code's own credentials (undocumented → tolerate shape drift, keep last-good) and `rate_limit` events from the harness when present.
+  - **OpenAI/Codex:** official `codex app-server` `account/rateLimits/read` + `account/rateLimits/updated`.
+  - **OpenCode:** documented `GET https://opencode.ai/inference/go/v1/usage` with the configured key.
+  - **Antigravity:** only the official `agy usage --json` (ToS forbids using its credentials directly).
+  - Desktop: sidebar-footer popover (brand mark, bars with pace tick, reset countdown); TUI: `/usage` view. Budget ~800–1,050 LOC total; one HTTPS client dependency (`reqwest` + rustls).
+- **Brand icons** — official marks for `agy`, `claude`, `codex`/OpenAI, `dsh` (DeepSeek), `omp`, `opencode`, `pi` (+ providers), vendored once as normalized SVGs with a `SOURCES.md` (source URL + terms) in a shared location both frontends use (desktop renders via Rune `Icon::svg` — needs literal `fill="#…"` attributes, not CSS; TUI rasterizes for Kitty graphics). Full-color where the brand offers it; OpenAI and OpenCode only ship monochrome/two-tone marks → theme-specific light/dark variants. Unknown ids fall back to the generic glyph. ~150–250 LOC plus assets.
 
 ---
 
