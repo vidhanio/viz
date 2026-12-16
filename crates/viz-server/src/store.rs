@@ -229,7 +229,7 @@ impl Store {
     /// Returns [`StoreError`] if the insert violates a constraint or fails.
     pub async fn create_thread(&self, thread: NewThread) -> Result<StoredThread, StoreError> {
         let mut conn = self.pool.acquire().await?;
-        insert_thread(&mut conn, thread).await
+        insert_thread(&mut conn, thread).await?.into_stored()
     }
 
     /// Atomically creates a local child thread, its parent link, and the
@@ -275,7 +275,7 @@ impl Store {
         if !exists {
             return Err(StoreError::NoThread(parent_id));
         }
-        let stored = insert_thread(&mut tx, thread).await?;
+        let stored = insert_thread(&mut tx, thread).await?.into_stored()?;
         let link = ChildLink {
             parent_id,
             child: ThreadRef {
@@ -309,6 +309,66 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(ChildCreate::Created(link))
+    }
+
+    /// Inserts a new thread row and copies the source transcript through
+    /// `up_to_seq` with fresh entry ids and referenced attachments in one
+    /// transaction.
+    /// # Errors
+    /// Returns [`StoreError::NoThread`] when `source` does not exist, or
+    /// another [`StoreError`] on database or encoding failure.
+    pub async fn fork_thread(
+        &self,
+        source: ThreadId,
+        thread: NewThread,
+        up_to_seq: Option<i64>,
+    ) -> Result<StoredThread, StoreError> {
+        let thread_id = thread.id.clone();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if fetch_thread_rows(&mut tx, source.as_str()).await?.is_none() {
+            return Err(StoreError::NoThread(source));
+        }
+        let row = insert_thread(&mut tx, thread).await?;
+        let entries = sqlx::query_as::<_, EntryRow>(
+            "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+             WHERE thread_id = ?1 AND (?2 IS NULL OR seq <= ?2) ORDER BY seq ASC",
+        )
+        .bind(source.as_str())
+        .bind(up_to_seq)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut attachments = Vec::new();
+        for entry in entries {
+            let data: EntryData = serde_json::from_str(&entry.data_json)?;
+            remember_attachments(&data, &mut attachments);
+            let entry_id = EntryId::new();
+            let seq: i64 = sqlx::query_scalar(
+                "INSERT INTO entries (id, thread_id, turn_id, data_json, created_at)
+                 VALUES (?1, ?2, NULL, ?3, ?4) RETURNING seq",
+            )
+            .bind(entry_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(&entry.data_json)
+            .bind(entry.created_at)
+            .fetch_one(&mut *tx)
+            .await?;
+            let text = search_text(&data);
+            replace_entry_fts(&mut tx, seq, text.as_deref()).await?;
+        }
+        for digest in &attachments {
+            sqlx::query(
+                "INSERT OR IGNORE INTO attachments (thread_id, digest, mime, name, data)
+                 SELECT ?1, digest, mime, name, data FROM attachments
+                 WHERE thread_id = ?2 AND digest = ?3",
+            )
+            .bind(thread_id.as_str())
+            .bind(source.as_str())
+            .bind(digest)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        row.into_stored()
     }
 
     /// Fetches one thread by id, or `None` when it does not exist.
@@ -435,8 +495,10 @@ impl Store {
     }
 
     /// Moves a thread to a new working directory and derived repository key.
+    /// A thread owning a managed worktree cannot move out of it.
     /// # Errors
-    /// Returns [`StoreError::NoThread`] when `id` does not exist, or another
+    /// Returns [`StoreError::NoThread`] when `id` does not exist,
+    /// [`StoreError::Invalid`] when moving out of an owned worktree, or another
     /// [`StoreError`] on database or decoding failure.
     pub async fn move_thread(
         &self,
@@ -448,6 +510,13 @@ impl Store {
         let Some(current) = fetch_thread_row(&mut tx, id.as_str()).await? else {
             return Err(StoreError::NoThread(id));
         };
+        if let Some(worktree) = current.worktree.as_deref()
+            && !Path::new(cwd).starts_with(worktree)
+        {
+            return Err(StoreError::Invalid(
+                "thread owning a managed worktree cannot move out of it".to_owned(),
+            ));
+        }
         let session_id = if current.cwd == cwd {
             current.session_id
         } else {
@@ -1414,6 +1483,45 @@ const THREAD_BY_ID_SQL: &str = thread_row_select!("WHERE t.id = ?1");
 const LIST_THREADS_SQL: &str = thread_row_select!("ORDER BY t.updated_at DESC, t.id ASC");
 const THREAD_METADATA_BY_ID_SQL: &str = "SELECT * FROM threads WHERE id = ?1";
 
+async fn insert_thread(
+    conn: &mut SqliteConnection,
+    thread: NewThread,
+) -> Result<ThreadRow, StoreError> {
+    let options_json = serde_json::to_string(&thread.options)?;
+    let permissions = enum_text(&thread.permissions.unwrap_or_default())?;
+    let parent_env = thread.parent.as_ref().map(|parent| parent.env.as_str());
+    let parent_id = thread
+        .parent
+        .as_ref()
+        .map(|parent| parent.thread_id.as_str());
+    let now = now_ms();
+    let row = sqlx::query_as::<_, ThreadRow>(
+        "INSERT INTO threads
+         (id, title, repo, cwd, worktree, harness, model, options_json, permissions,
+          session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?15)
+         RETURNING *",
+    )
+    .bind(thread.id.as_str())
+    .bind(&thread.title)
+    .bind(&thread.repo)
+    .bind(&thread.cwd)
+    .bind(thread.worktree.as_deref())
+    .bind(thread.harness.as_deref())
+    .bind(thread.model.as_deref())
+    .bind(&options_json)
+    .bind(&permissions)
+    .bind(thread.session_id.as_deref())
+    .bind(parent_env)
+    .bind(parent_id)
+    .bind(thread.bot.as_deref())
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(row)
+}
+
 async fn fetch_thread_rows(
     conn: &mut SqliteConnection,
     id: &str,
@@ -1488,45 +1596,6 @@ fn page_entries(
         entries.reverse();
     }
     Ok((entries, has_more))
-}
-
-async fn insert_thread(
-    conn: &mut SqliteConnection,
-    thread: NewThread,
-) -> Result<StoredThread, StoreError> {
-    let options_json = serde_json::to_string(&thread.options)?;
-    let permissions = enum_text(&thread.permissions.unwrap_or_default())?;
-    let parent_env = thread.parent.as_ref().map(|parent| parent.env.as_str());
-    let parent_id = thread
-        .parent
-        .as_ref()
-        .map(|parent| parent.thread_id.as_str());
-    let now = now_ms();
-    let row = sqlx::query_as::<_, ThreadRow>(
-        "INSERT INTO threads
-         (id, title, repo, cwd, worktree, harness, model, options_json, permissions,
-          session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?15)
-         RETURNING *",
-    )
-    .bind(thread.id.as_str())
-    .bind(&thread.title)
-    .bind(&thread.repo)
-    .bind(&thread.cwd)
-    .bind(thread.worktree.as_deref())
-    .bind(thread.harness.as_deref())
-    .bind(thread.model.as_deref())
-    .bind(&options_json)
-    .bind(&permissions)
-    .bind(thread.session_id.as_deref())
-    .bind(parent_env)
-    .bind(parent_id)
-    .bind(thread.bot.as_deref())
-    .bind(now)
-    .bind(now)
-    .fetch_one(&mut *conn)
-    .await?;
-    row.into_stored()
 }
 
 async fn upsert_entry_conn(
@@ -1993,6 +2062,17 @@ fn enum_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
 fn enum_from_sql<T: DeserializeOwned>(value: &str) -> Result<T, StoreError> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(|error| StoreError::Corrupt(format!("invalid stored enum {value:?}: {error}")))
+}
+
+fn remember_attachments(data: &EntryData, into: &mut Vec<String>) {
+    let EntryData::Prompt { attachments, .. } = data else {
+        return;
+    };
+    for attachment in attachments {
+        if !into.contains(&attachment.digest) {
+            into.push(attachment.digest.clone());
+        }
+    }
 }
 
 fn seed_line(data: &EntryData) -> Option<String> {

@@ -10,8 +10,8 @@ use std::{
 
 use tempfile::TempDir;
 use viz_protocol::{
-    ErrorCode, OptionValue, Patch, PermissionPolicy, Request, Response, ThreadDeleted,
-    ThreadDetail, WaitOutcome,
+    AttachmentInput, ErrorCode, OptionValue, Patch, PermissionPolicy, Request, Response,
+    ThreadDeleted, ThreadDetail, WaitOutcome,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::Server;
@@ -343,7 +343,11 @@ async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
 }
 
 #[tokio::test]
-async fn startup_sweep_removes_orphan_directories_only() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one restart sweep covers empty, nonempty, referenced, Git-known, and broken checkouts"
+)]
+async fn startup_sweep_removes_only_empty_orphan_directories() {
     let sandbox = Sandbox::new();
     let repo = sandbox.root().join("repo");
     init_repo(&repo);
@@ -351,12 +355,32 @@ async fn startup_sweep_removes_orphan_directories_only() {
     let referenced =
         thread(rpc_ok(&client, launch_worktree(&repo, "referenced", "Referenced")).await);
     let referenced_path = PathBuf::from(referenced.summary.cwd.clone());
+    let dirty = thread(rpc_ok(&client, launch_worktree(&repo, "dirty", "Dirty")).await);
+    let dirty_path = PathBuf::from(dirty.summary.cwd.clone());
+    fs::write(dirty_path.join("scratch.txt"), "uncommitted\n").expect("dirty worktree");
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete {
+                id: dirty.summary.id.clone(),
+            },
+        )
+        .await,
+    );
+    assert!(
+        matches!(&outcome, ThreadDeleted::Kept { .. }),
+        "dirty worktree must be kept: {outcome:?}"
+    );
     server.shutdown().await;
 
+    fs::write(dirty_path.join(".git"), "gitdir: /nonexistent/worktree\n")
+        .expect("break worktree git link");
     let root = sandbox.worktrees_root().join("repo");
-    let orphan = root.join("orphan");
-    fs::create_dir_all(&orphan).expect("create orphan directory");
-    fs::write(orphan.join("leftover.txt"), "stale\n").expect("write orphan file");
+    let empty_orphan = root.join("empty-orphan");
+    fs::create_dir_all(&empty_orphan).expect("create empty orphan directory");
+    let nonempty_orphan = root.join("nonempty-orphan");
+    fs::create_dir_all(&nonempty_orphan).expect("create nonempty orphan directory");
+    fs::write(nonempty_orphan.join("leftover.txt"), "stale\n").expect("write leftover file");
     let known = root.join("known");
     git(
         &repo,
@@ -372,9 +396,20 @@ async fn startup_sweep_removes_orphan_directories_only() {
     );
 
     let (server, client) = sandbox.start().await;
-    assert!(!orphan.exists(), "orphan directory must be swept");
+    assert!(
+        !empty_orphan.exists(),
+        "empty orphan directory must be swept"
+    );
+    assert!(
+        nonempty_orphan.join("leftover.txt").is_file(),
+        "nonempty orphan directory must stay"
+    );
     assert!(known.join(".git").exists(), "git-known worktree must stay");
     assert!(referenced_path.is_dir(), "referenced worktree must stay");
+    assert!(
+        dirty_path.join("scratch.txt").is_file(),
+        "dirty checkout with a broken Git link must stay"
+    );
     let _ = client;
     server.shutdown().await;
 }
@@ -496,6 +531,22 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
         entries
             .iter()
             .any(|entry| matches!(&entry.data, viz_protocol::EntryData::Text { text } if text == "echo: hello"))
+    );
+    let Response::SearchHits { hits } = rpc_ok(
+        &client,
+        Request::Search {
+            query: "hello".to_owned(),
+            thread_id: Some(forked.summary.id.clone()),
+            limit: Some(10),
+        },
+    )
+    .await
+    else {
+        panic!("expected search response");
+    };
+    assert!(
+        hits.iter().any(|hit| hit.thread_id == forked.summary.id),
+        "forked transcript must be indexed: {hits:?}"
     );
 
     rpc_ok(
@@ -632,5 +683,191 @@ async fn fork_with_worktree_branch_creates_an_isolated_worktree() {
         "fork/work"
     );
     assert_ne!(forked.summary.id, source.summary.id);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn moving_an_owned_worktree_thread_is_rejected() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let (server, client) = sandbox.start().await;
+    let owned = thread(rpc_ok(&client, launch_worktree(&repo, "owned", "Owned")).await);
+    let worktree = PathBuf::from(owned.summary.cwd.clone());
+    let outside = sandbox.root().join("outside");
+    fs::create_dir(&outside).expect("create outside directory");
+    let error = rpc_err(
+        &client,
+        Request::ThreadMove {
+            id: owned.summary.id.clone(),
+            cwd: outside.to_string_lossy().into_owned(),
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let shown = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadGet {
+                id: owned.summary.id.clone(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(shown.summary.cwd, worktree.to_string_lossy());
+    assert_eq!(
+        shown.summary.worktree.as_deref(),
+        Some(worktree.to_string_lossy().as_ref())
+    );
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete {
+                id: owned.summary.id,
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        outcome,
+        ThreadDeleted::Removed {
+            path: worktree.to_string_lossy().into_owned(),
+        }
+    );
+    assert!(!worktree.exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::wildcard_enum_match_arm,
+    reason = "one fork attachment workflow reads in order and extracts a prompt digest"
+)]
+async fn fork_copies_referenced_attachments_and_survives_source_delete() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create working directory");
+    let (server, client) = sandbox.start().await;
+    let source = thread(rpc_ok(&client, launch(&work, "Source")).await);
+    let source_id = source.summary.id.clone();
+    rpc_ok(
+        &client,
+        Request::ThreadSend {
+            id: source_id.clone(),
+            text: "see attached".to_owned(),
+            attachments: vec![AttachmentInput {
+                name: "note.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                data_base64: "aGk=".to_owned(),
+            }],
+        },
+    )
+    .await;
+    let outcome = wait_outcome(
+        rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: source_id.clone(),
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await,
+    );
+    assert!(
+        matches!(outcome, WaitOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let Response::Entries { entries, .. } = rpc_ok(
+        &client,
+        Request::ThreadEntries {
+            id: source_id.clone(),
+            cursor: viz_protocol::EntryCursor::Latest,
+            limit: Some(50),
+        },
+    )
+    .await
+    else {
+        panic!("expected source entries response");
+    };
+    let digest = entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            viz_protocol::EntryData::Prompt { attachments, .. } => attachments
+                .first()
+                .map(|attachment| attachment.digest.clone()),
+            _ => None,
+        })
+        .expect("source prompt attachment digest");
+    let forked = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadFork {
+                id: source_id.clone(),
+                up_to_seq: None,
+                title: Some("Fork".to_owned()),
+                worktree_branch: None,
+            },
+        )
+        .await,
+    );
+    rpc_ok(&client, Request::ThreadDelete { id: source_id }).await;
+    let Response::Entries { entries, .. } = rpc_ok(
+        &client,
+        Request::ThreadEntries {
+            id: forked.summary.id.clone(),
+            cursor: viz_protocol::EntryCursor::Latest,
+            limit: Some(50),
+        },
+    )
+    .await
+    else {
+        panic!("expected fork entries response");
+    };
+    assert!(
+        entries.iter().any(|entry| matches!(
+            &entry.data,
+            viz_protocol::EntryData::Prompt { attachments, .. }
+                if attachments.iter().any(|attachment| attachment.digest == digest)
+        )),
+        "fork prompt must keep its attachment reference: {entries:?}"
+    );
+    let Response::Attachment(data) = rpc_ok(
+        &client,
+        Request::AttachmentGet {
+            thread_id: forked.summary.id.clone(),
+            digest,
+        },
+    )
+    .await
+    else {
+        panic!("expected attachment response");
+    };
+    assert_eq!(data.name, "note.txt");
+    assert_eq!(data.mime, "text/plain");
+    assert_eq!(data.data_base64, "aGk=");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn plain_launch_and_move_cannot_acquire_a_managed_worktree() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let (server, client) = sandbox.start().await;
+    let owner = thread(rpc_ok(&client, launch_worktree(&repo, "owner", "Owner")).await);
+    let worktree = PathBuf::from(owner.summary.cwd.clone());
+    let error = rpc_err(&client, launch(&worktree, "Plain")).await;
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    let normal = thread(rpc_ok(&client, launch(&repo, "Normal")).await);
+    let error = rpc_err(
+        &client,
+        Request::ThreadMove {
+            id: normal.summary.id,
+            cwd: worktree.to_string_lossy().into_owned(),
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::Conflict);
     server.shutdown().await;
 }

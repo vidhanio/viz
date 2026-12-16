@@ -18,7 +18,6 @@ use crate::{
     agents::{self, Agents},
     bots::Bots,
     files,
-    fork::{Error as ForkError, Fork, ForkRequest},
     store::{Store, StoreError, StoredThread, ThreadPatch},
     subscriptions::{Subscriptions, SubscriptionsError},
     threads::{Subscription, Threads, ThreadsError},
@@ -211,20 +210,35 @@ impl Rpc {
                 title,
                 worktree_branch,
             } => {
-                let stored = Fork::new(
-                    self.store.clone(),
-                    self.threads.clone(),
-                    self.worktrees.clone(),
-                )
-                .create(ForkRequest {
-                    source: id,
-                    up_to_seq,
-                    title,
-                    worktree_branch,
-                })
-                .await
-                .map_err(fork_error)?;
-                self.thread_detail(stored.summary.id).await
+                let source = self.require_thread(&id).await?;
+                let launched = self
+                    .threads
+                    .launch_shared(crate::threads::Launch {
+                        thread_id: None,
+                        turn_id: None,
+                        cwd: source.summary.cwd.clone(),
+                        parent: None,
+                        title: title.unwrap_or_else(|| source.summary.title.clone()),
+                        worktree_branch,
+                        harness: source.summary.harness.clone(),
+                        model: source.summary.model.clone(),
+                        options: source.options,
+                        permissions: Some(source.permissions),
+                        prompt: None,
+                        attachments: Vec::new(),
+                        kind: crate::threads::LaunchKind::Fork {
+                            source: id,
+                            up_to_seq,
+                        },
+                        dedup_key: None,
+                    })
+                    .await?;
+                match launched {
+                    crate::threads::Launched::Thread(detail) => Ok(Response::Thread(detail)),
+                    crate::threads::Launched::Child(_) => {
+                        Err(RpcError::internal("thread fork returned a child link"))
+                    }
+                }
             }
             Request::ThreadDelete { id } => {
                 let stored = self.require_thread(&id).await?;
@@ -460,6 +474,19 @@ impl Rpc {
             ));
         }
         require_directory(path).await?;
+        if self.worktrees.contains(path) {
+            let current = self.require_thread(&id).await?;
+            let owned = current
+                .summary
+                .worktree
+                .as_deref()
+                .is_some_and(|worktree| path.starts_with(worktree));
+            if !owned {
+                return Err(RpcError::conflict(
+                    "managed worktrees cannot be acquired by move",
+                ));
+            }
+        }
         let repo = Repository::main_root(path)
             .await
             .map_err(git_error)?
@@ -625,18 +652,9 @@ impl From<WorktreesError> for RpcError {
     fn from(error: WorktreesError) -> Self {
         match error {
             WorktreesError::Git(error) => git_error(error),
-            WorktreesError::Io(error) => Self::internal(error.to_string()),
             WorktreesError::InvalidInput(message) => Self::invalid_input(message),
             WorktreesError::Conflict(message) => Self::conflict(message),
         }
-    }
-}
-
-fn fork_error(error: ForkError) -> RpcError {
-    match error {
-        ForkError::Store(error) => error.into(),
-        ForkError::Threads(error) => error.into(),
-        ForkError::Worktrees(error) => error.into(),
     }
 }
 

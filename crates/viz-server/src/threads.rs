@@ -85,11 +85,15 @@ pub struct ThreadsConfig {
     pub worktrees: Option<ManagedWorktrees>,
 }
 
-/// Whether a shared launch creates an ordinary thread or an atomic local child.
-#[derive(Debug, Clone, Copy)]
+/// What a shared launch commits after resolving the thread's checkout.
+#[derive(Debug, Clone)]
 pub(crate) enum LaunchKind {
     Thread,
     Child,
+    Fork {
+        source: ThreadId,
+        up_to_seq: Option<i64>,
+    },
 }
 
 /// Input for the worktree-aware thread launch shared by RPC, fork, and
@@ -279,10 +283,15 @@ impl Threads {
     pub async fn launch(&self, mut thread: NewThread) -> ThreadResult<StoredThread> {
         self.apply_default_permissions(&mut thread);
         let stored = self.store.create_thread(thread).await?;
+        self.publish_thread_created();
+        Ok(stored)
+    }
+
+    /// Broadcasts a committed newly created thread to workspace clients.
+    pub(crate) fn publish_thread_created(&self) {
         if self.workspace.send(Event::ThreadsChanged).is_err() {
             tracing::trace!("workspace event dropped: no subscribers");
         }
-        Ok(stored)
     }
 
     /// Creates an ordinary thread or atomic local child through the one
@@ -296,7 +305,7 @@ impl Threads {
         reason = "one launch path validates, creates the worktree, and starts the thread"
     )]
     pub(crate) async fn launch_shared(&self, launch: Launch) -> Result<Launched, RpcError> {
-        if matches!(launch.kind, LaunchKind::Thread)
+        if matches!(&launch.kind, LaunchKind::Thread)
             && let Some(id) = launch.thread_id.clone()
             && self.store.get_thread(id.clone()).await?.is_some()
         {
@@ -331,6 +340,14 @@ impl Threads {
             ));
         }
         require_directory(path).await?;
+        if worktree_branch.is_none()
+            && let Some(worktrees) = self.settings.worktrees.as_ref()
+            && worktrees.contains(path)
+        {
+            return Err(RpcError::invalid_input(
+                "managed worktrees must be created with worktree_branch",
+            ));
+        }
         let (cwd, worktree, repo, created) = if let Some(branch) = worktree_branch {
             let worktrees = self
                 .settings
@@ -418,6 +435,22 @@ impl Threads {
                         Err(error.into())
                     }
                 }
+            }
+            LaunchKind::Fork { source, up_to_seq } => {
+                let stored = match self.store.fork_thread(source, thread, up_to_seq).await {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        if let Some(created) = &created {
+                            created.discard().await;
+                        }
+                        return Err(error.into());
+                    }
+                };
+                drop(created);
+                self.publish_thread_created();
+                Ok(Launched::Thread(Box::new(
+                    self.detail(stored.summary.id).await?,
+                )))
             }
         }
     }
@@ -521,9 +554,7 @@ impl Threads {
             )
             .await?;
         if let ChildCreate::Created(link) = &created {
-            if self.workspace.send(Event::ThreadsChanged).is_err() {
-                tracing::trace!("workspace event dropped: no subscribers");
-            }
+            self.publish_thread_created();
             if let Err(error) = self.drain(link.child.thread_id.clone()).await {
                 tracing::warn!(%error, thread = %link.child.thread_id, "starting child turn");
             }

@@ -4,7 +4,6 @@
 mod agents;
 pub mod bots;
 mod files;
-mod fork;
 mod rpc;
 pub mod server;
 pub mod store;

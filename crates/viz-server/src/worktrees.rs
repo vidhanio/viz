@@ -1,9 +1,9 @@
 //! Managed Git worktrees under `$STATE/worktrees/`.
 //!
 //! Git owns worktree registration and branch checkout. This module owns the
-//! directory layout, worktree creation for a thread launch or fork, removal
-//! after a thread is deleted, and the startup sweep of plain orphan
-//! directories.
+//! directory layout, worktree creation and removal, and the shallow
+//! empty-directory sweep. A thread owns a worktree only through its `worktree`
+//! field; plain launches and moves cannot acquire paths under the root.
 
 use std::path::{Path, PathBuf};
 
@@ -17,8 +17,6 @@ const SLUG_MAX: usize = 40;
 pub enum Error {
     #[error(transparent)]
     Git(#[from] viz_git::Error),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
     #[error("{0}")]
     InvalidInput(String),
     #[error("{0}")]
@@ -117,148 +115,87 @@ impl ManagedWorktrees {
         }
     }
 
-    /// Removes a deleted thread's managed worktree when it is clean.
+    /// Removes a deleted thread's owned worktree when it is clean.
     ///
-    /// A worktree shared with another thread, containing local changes, or
-    /// failing removal is kept and reported. The branch is always kept.
+    /// Only the thread whose `worktree` field names a managed checkout owns
+    /// it. A worktree shared with another thread, dirty, or failing removal is
+    /// kept and reported. The branch is always kept.
     pub async fn after_thread_deleted(
         &self,
         summary: &ThreadSummary,
         remaining: &[ThreadSummary],
     ) -> ThreadDeleted {
-        let Some(path) = self.managed_worktree(&summary.cwd).await else {
+        let Some(path) = summary
+            .worktree
+            .as_deref()
+            .map(Path::new)
+            .filter(|path| self.contains(path))
+        else {
             return ThreadDeleted::NoWorktree;
         };
         let path_text = path.to_string_lossy().into_owned();
         if remaining
             .iter()
-            .any(|thread| Self::thread_references(thread, &path))
+            .any(|thread| Self::thread_references(thread, path))
         {
-            return ThreadDeleted::Kept {
-                path: path_text,
-                reason: "another thread uses this worktree".to_owned(),
-            };
+            return Self::kept(path_text, "another thread uses this worktree");
         }
-        let repository = match Repository::open(&path).await {
+        let repository = match Repository::open(path).await {
             Ok(repository) => repository,
-            Err(error) => {
-                return ThreadDeleted::Kept {
-                    path: path_text,
-                    reason: format!("cannot open worktree: {error}"),
-                };
-            }
+            Err(error) => return Self::kept(path_text, format!("cannot open worktree: {error}")),
         };
         match repository.status().await {
             Ok(status) if !status.is_clean() => {
-                return ThreadDeleted::Kept {
-                    path: path_text,
-                    reason: "worktree has local changes".to_owned(),
-                };
+                return Self::kept(path_text, "worktree has local changes");
             }
             Ok(_) => {}
             Err(error) => {
-                return ThreadDeleted::Kept {
-                    path: path_text,
-                    reason: format!("cannot inspect worktree: {error}"),
-                };
+                return Self::kept(path_text, format!("cannot inspect worktree: {error}"));
             }
         }
-        match repository.remove_worktree(&path).await {
+        match repository.remove_worktree(path).await {
             Ok(()) => ThreadDeleted::Removed { path: path_text },
-            Err(error) => ThreadDeleted::Kept {
-                path: path_text,
-                reason: error.to_string(),
-            },
+            Err(error) => Self::kept(path_text, error.to_string()),
         }
     }
 
-    /// Removes plain orphan directories under the root that no thread
-    /// references and that Git does not know as a checkout.
+    /// Removes only shallow empty orphan directories under the root.
+    ///
+    /// `remove_dir` refuses nonempty, referenced, and ambiguous directories,
+    /// leaving Git-known and user leftovers untouched.
     pub async fn sweep(&self, threads: &[ThreadSummary]) {
-        let mut repositories = match tokio::fs::read_dir(&self.root).await {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::warn!(path = %self.root.display(), %error, "reading managed worktree root");
-                return;
-            }
+        let Ok(mut repositories) = tokio::fs::read_dir(&self.root).await else {
+            return;
         };
-        loop {
-            let repository_dir = match repositories.next_entry().await {
-                Ok(Some(entry)) => entry.path(),
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::warn!(path = %self.root.display(), %error, "listing managed worktrees");
-                    break;
-                }
-            };
-            let is_dir = tokio::fs::symlink_metadata(&repository_dir)
-                .await
-                .is_ok_and(|metadata| metadata.is_dir());
-            if is_dir {
-                self.sweep_repository(&repository_dir, threads).await;
-            }
-        }
-    }
-
-    async fn sweep_repository(&self, repository_dir: &Path, threads: &[ThreadSummary]) {
-        let mut entries = match tokio::fs::read_dir(repository_dir).await {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::warn!(path = %repository_dir.display(), %error, "listing repository worktrees");
-                return;
-            }
-        };
-        let mut kept = 0_usize;
-        loop {
-            let path = match entries.next_entry().await {
-                Ok(Some(entry)) => entry.path(),
-                Ok(None) => break,
-                Err(error) => {
-                    kept = kept.saturating_add(1);
-                    tracing::warn!(path = %repository_dir.display(), %error, "listing repository worktrees");
-                    break;
-                }
-            };
-            let is_dir = tokio::fs::symlink_metadata(&path)
-                .await
-                .is_ok_and(|metadata| metadata.is_dir());
-            if !is_dir
-                || threads
-                    .iter()
-                    .any(|thread| Self::thread_references(thread, &path))
-                || Repository::open(&path).await.is_ok()
-            {
-                kept = kept.saturating_add(1);
+        while let Ok(Some(repository)) = repositories.next_entry().await {
+            let repository = repository.path();
+            let Ok(mut entries) = tokio::fs::read_dir(&repository).await else {
                 continue;
-            }
-            match tokio::fs::remove_dir_all(&path).await {
-                Ok(()) => {
-                    tracing::info!(path = %path.display(), "removed orphan worktree directory");
-                }
-                Err(error) => {
-                    kept = kept.saturating_add(1);
-                    tracing::warn!(path = %path.display(), %error, "removing orphan worktree directory");
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if !Self::references(threads, &path) && tokio::fs::remove_dir(&path).await.is_ok() {
+                    tracing::info!(path = %path.display(), "removed empty worktree directory");
                 }
             }
-        }
-        if kept == 0
-            && let Err(error) = tokio::fs::remove_dir(repository_dir).await
-        {
-            tracing::debug!(path = %repository_dir.display(), %error, "removing empty repository directory");
+            if !Self::references(threads, &repository)
+                && tokio::fs::remove_dir(&repository).await.is_ok()
+            {
+                tracing::info!(path = %repository.display(), "removed empty repository directory");
+            }
         }
     }
 
-    async fn managed_worktree(&self, cwd: &str) -> Option<PathBuf> {
-        let cwd = Path::new(cwd);
-        if !self.contains(cwd) {
-            return None;
+    fn kept(path: String, reason: impl Into<String>) -> ThreadDeleted {
+        ThreadDeleted::Kept {
+            path,
+            reason: reason.into(),
         }
-        let repository = Repository::open(cwd).await.ok()?;
-        let checkout = repository.checkout()?;
-        self.contains(checkout).then(|| checkout.to_path_buf())
     }
 
-    fn contains(&self, path: &Path) -> bool {
+    /// Whether `path` lies under the managed worktree root.
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
         path.starts_with(&self.root)
     }
 
@@ -270,6 +207,12 @@ impl ManagedWorktrees {
         self.root
             .join(slug(&name, "repo"))
             .join(slug(branch, "worktree"))
+    }
+
+    fn references(threads: &[ThreadSummary], path: &Path) -> bool {
+        threads
+            .iter()
+            .any(|thread| Self::thread_references(thread, path))
     }
 
     fn thread_references(thread: &ThreadSummary, path: &Path) -> bool {
