@@ -553,7 +553,7 @@ async fn thread_live_applies_question_options_and_commands() {
         state.workspace.thread(&thread_id).is_some()
     })
     .await;
-    let question = Question {
+    let question = Question::Form {
         id: viz_client::protocol::RequestId::new(),
         message: "Approve?".into(),
         fields: Vec::new(),
