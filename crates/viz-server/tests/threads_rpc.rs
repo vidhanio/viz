@@ -14,8 +14,8 @@ use tokio::{
 };
 use viz_protocol::{
     AttachmentInput, EntryData, ErrorCode, Event, Prompt, Question, QuestionAnswer, Request,
-    Response, RpcError, ThreadDetail, ThreadStatus, TurnOrigin, TurnStatus, WaitOutcome,
-    WireMessage,
+    Response, RpcError, ThreadDetail, ThreadStatus, TurnOrigin, TurnOutcome, TurnStatus,
+    WaitOutcome, WireMessage,
 };
 use viz_rpc::{Client, Error as RpcClientError, decode_message, encode_message};
 use viz_server::{Server, store::Store};
@@ -64,6 +64,12 @@ impl Sandbox {
 
     fn root(&self) -> &Path {
         self.dir.path()
+    }
+
+    fn extend_config(&self, extra: &str) {
+        let mut text = fs::read_to_string(&self.config).expect("read config");
+        text.push_str(extra);
+        fs::write(&self.config, text).expect("write config");
     }
 
     async fn start(&self) -> (Server, Client) {
@@ -236,7 +242,7 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
             .await,
         ),
         WaitOutcome::Completed {
-            status: viz_protocol::TurnOutcome::Completed,
+            status: TurnOutcome::Completed,
             answer: Some("echo: color red".to_owned()),
             error: None,
         }
@@ -333,6 +339,154 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let error = rpc_err(&client, Request::ThreadGet { id: thread_id }).await;
     assert_eq!(error.code, ErrorCode::NotFound);
     server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one stalled bot-home commit exercises snapshot and stop responsiveness"
+)]
+async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sandbox = Sandbox::new(true);
+    sandbox.extend_config("\n[bots.keeper]\nharness = \"echo\"\n");
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let (server, client) = sandbox.start().await;
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    let home = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "keeper")
+        .expect("bot catalog entry")
+        .home_thread
+        .clone();
+    let home_path = sandbox.state.join("bots/keeper");
+    let status = std::process::Command::new("git")
+        .arg("init")
+        .args(["--quiet", "--initial-branch=main"])
+        .arg(&home_path)
+        .status()
+        .expect("git init");
+    assert!(status.success());
+    for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com")] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&home_path)
+            .args(["config", key, value])
+            .status()
+            .expect("git config");
+        assert!(status.success());
+    }
+    let commit_gate = sandbox.root().join("commit-gate");
+    let commit_started = sandbox.root().join("commit-started");
+    let filter = sandbox.root().join("stall-filter.sh");
+    fs::write(
+        &filter,
+        format!(
+            "#!/bin/sh\ntouch {commit_started:?}\nwhile [ ! -f {commit_gate:?} ]; \
+             do sleep 0.01; done\ncat\n"
+        ),
+    )
+    .expect("write filter");
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod filter");
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&home_path)
+        .args(["config", "filter.stall.clean"])
+        .arg(&filter)
+        .status()
+        .expect("configure filter");
+    assert!(status.success());
+    fs::write(home_path.join(".gitattributes"), "MEMORY.md filter=stall\n")
+        .expect("write gitattributes");
+
+    rpc_ok(
+        &client,
+        Request::ThreadSend {
+            id: home.clone(),
+            text: "remember blocked".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    tokio::time::timeout(PATIENCE, async {
+        while !commit_started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("home commit started");
+
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(2),
+        rpc_ok(&client, Request::WorkspaceSnapshot),
+    )
+    .await
+    .expect("snapshot is not blocked by the home commit");
+    assert!(matches!(snapshot, Response::WorkspaceSnapshot(_)));
+
+    let stop_gate = sandbox.root().join("stop-hold");
+    let unrelated = thread(
+        rpc_ok(
+            &client,
+            launch(&work, &format!("hold {}", stop_gate.display())),
+        )
+        .await,
+    );
+    let stop_started = PathBuf::from(format!("{}.started", stop_gate.display()));
+    tokio::time::timeout(PATIENCE, async {
+        while !stop_started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unrelated held turn started");
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(2),
+        rpc_ok(
+            &client,
+            Request::ThreadStop {
+                id: unrelated.summary.id,
+            },
+        ),
+    )
+    .await
+    .expect("unrelated stop is not blocked");
+    assert!(matches!(stopped, Response::Ok));
+
+    let mut saturated = UnixStream::connect(&sandbox.socket)
+        .await
+        .expect("ordinary saturation connection");
+    for id in 1..=33 {
+        write_frame(
+            &mut saturated,
+            &WireMessage::Request {
+                id,
+                request: Request::ThreadGet { id: home.clone() },
+            },
+        )
+        .await;
+    }
+    let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut saturated))
+        .await
+        .expect("rejected ordinary request answers promptly");
+    let WireMessage::Response { id: 33, result } = frame else {
+        panic!("expected ordinary saturation rejection, got {frame:?}");
+    };
+    assert_eq!(
+        result.expect_err("ordinary saturation rejects").code,
+        ErrorCode::Unavailable
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("shutdown cancels the stalled home commit");
+    fs::write(&commit_gate, "go").expect("release home commit");
 }
 
 #[tokio::test]
@@ -586,6 +740,65 @@ async fn invalid_launch_attachment_leaves_no_thread() {
 }
 
 #[tokio::test]
+async fn failed_thread_stays_error_after_restart_and_materialization() {
+    let sandbox = Sandbox::new(true);
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let (server, client) = sandbox.start().await;
+    let launched = thread(rpc_ok(&client, launch(&work, "crash")).await);
+    let thread_id = launched.summary.id;
+    let WaitOutcome::Completed { status, .. } = wait_outcome(
+        rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: thread_id.clone(),
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await,
+    ) else {
+        panic!("expected completed wait outcome");
+    };
+    assert_eq!(status, TurnOutcome::Failed);
+    server.shutdown().await;
+
+    let server = Server::start(Some(&sandbox.config))
+        .await
+        .expect("restart server");
+    let client = Client::connect_unix(&sandbox.socket)
+        .await
+        .expect("reconnect client");
+    let status = |snapshot: viz_protocol::WorkspaceSnapshot| {
+        snapshot
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .map(|thread| thread.status)
+    };
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(status(snapshot), Some(ThreadStatus::Error));
+    let detail = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadGet {
+                id: thread_id.clone(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(detail.summary.status, ThreadStatus::Error);
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(status(snapshot), Some(ThreadStatus::Error));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_stops_the_old_actor_before_restart() {
     let sandbox = Sandbox::new(true);
     let work = sandbox.root().join("work");
@@ -818,8 +1031,105 @@ async fn unsubscribe_ack_stops_thread_events() {
     server.shutdown().await;
 }
 
+fn shrink_receive_buffer(stream: &UnixStream) {
+    rustix::net::sockopt::set_socket_recv_buffer_size(stream, 1024)
+        .expect("shrink socket receive buffer");
+}
+
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one lag workflow reads in order")]
 async fn thread_lag_closes_the_connection() {
+    let sandbox = Sandbox::new(true);
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let (server, client) = sandbox.start().await;
+    let launched = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadLaunch {
+                cwd: work.to_string_lossy().into_owned(),
+                parent: None,
+                title: None,
+                worktree_branch: None,
+                harness: Some("echo".to_owned()),
+                model: None,
+                options: BTreeMap::new(),
+                permissions: None,
+                prompt: None,
+                attachments: Vec::new(),
+            },
+        )
+        .await,
+    );
+    let thread_id = launched.summary.id;
+    // 1000 distinct 32-byte tool entries stay far below the frame cap. A tiny
+    // receive buffer makes the connection owner backpressure while the
+    // subscriber is not reading, so the broadcast receiver must report Lagged.
+    let mut raw = UnixStream::connect(&sandbox.socket)
+        .await
+        .expect("raw connection");
+    shrink_receive_buffer(&raw);
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 1,
+            request: Request::ThreadSubscribe {
+                id: thread_id.clone(),
+            },
+        },
+    )
+    .await;
+    read_until_response(&mut raw, 1).await;
+    rpc_ok(
+        &client,
+        Request::ThreadSend {
+            id: thread_id.clone(),
+            text: "entries 1000 32".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(180),
+        rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: thread_id,
+                timeout_ms: Some(120_000),
+            },
+        ),
+    )
+    .await
+    .expect("entry workload finished");
+    let outcome = wait_outcome(outcome);
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+
+    let mut buffer = [0_u8; 8192];
+    let closed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match raw.read(&mut buffer).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("lagged connection closes");
+    assert!(closed);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_thread_event_closes_the_connection() {
     let sandbox = Sandbox::new(true);
     let work = sandbox.root().join("work");
     fs::create_dir(&work).expect("create work directory");
@@ -861,12 +1171,12 @@ async fn thread_lag_closes_the_connection() {
         &client,
         Request::ThreadSend {
             id: thread_id,
-            text: "churn 600 65536".to_owned(),
+            text: "churn 1 34000000".to_owned(),
             attachments: Vec::new(),
         },
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut buffer = [0_u8; 8192];
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -878,7 +1188,7 @@ async fn thread_lag_closes_the_connection() {
         }
     })
     .await
-    .expect("lagged connection closes");
+    .expect("oversized connection closes");
     assert!(closed);
     server.shutdown().await;
 }
@@ -976,7 +1286,7 @@ async fn startup_interrupts_running_and_drains_queued_turns() {
             .await,
         ),
         WaitOutcome::Completed {
-            status: viz_protocol::TurnOutcome::Completed,
+            status: TurnOutcome::Completed,
             answer: Some("echo: second".to_owned()),
             error: None,
         }

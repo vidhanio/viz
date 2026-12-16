@@ -20,7 +20,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -36,7 +36,7 @@ use viz_protocol::{
 };
 
 use crate::{
-    bots::{Bots, TurnFinished, TypingGuard},
+    bots::{Bots, TypingGuard},
     store::{
         EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store, StoreError, StoredThread,
         ThreadPatch, TurnCompletion,
@@ -331,12 +331,17 @@ enum RegistryMessage {
     },
 }
 
+struct ActorHandle {
+    commands: mpsc::Sender<Command>,
+    status: watch::Receiver<ThreadStatus>,
+}
+
 struct Registry {
     store: Store,
     settings: Arc<ThreadsConfig>,
     bots: Bots,
     workspace: broadcast::Sender<Event>,
-    actors: HashMap<ThreadId, mpsc::Sender<Command>>,
+    actors: HashMap<ThreadId, ActorHandle>,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -361,19 +366,13 @@ impl Registry {
                             self.actors.remove(&thread_id);
                         }
                         RegistryMessage::Statuses { reply } => {
-                            let mut statuses = BTreeMap::new();
-                            for (thread_id, commands) in &self.actors {
-                                if commands.is_closed() {
-                                    continue;
-                                }
-                                let (status, response) = oneshot::channel();
-                                if commands.send(Command::Status(status)).await.is_err() {
-                                    continue;
-                                }
-                                if let Ok(Ok(status)) = response.await {
-                                    statuses.insert(thread_id.clone(), status);
-                                }
-                            }
+                            let statuses = self
+                                .actors
+                                .iter()
+                                .map(|(thread_id, actor)| {
+                                    (thread_id.clone(), *actor.status.borrow())
+                                })
+                                .collect();
                             if reply.send(statuses).is_err() {
                                 tracing::trace!("status requester went away");
                             }
@@ -385,9 +384,9 @@ impl Registry {
     }
 
     async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
-        if let Some(commands) = self.actors.get(&thread_id) {
-            if !commands.is_closed() {
-                return Ok(commands.clone());
+        if let Some(actor) = self.actors.get(&thread_id) {
+            if !actor.commands.is_closed() {
+                return Ok(actor.commands.clone());
             }
             self.actors.remove(&thread_id);
         }
@@ -396,6 +395,7 @@ impl Registry {
         };
         let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (status_tx, status_rx) = watch::channel(stored.summary.status);
         let actor = Actor {
             thread_id: thread_id.clone(),
             store: self.store.clone(),
@@ -412,8 +412,10 @@ impl Registry {
             stream_due: None,
             cancel_deadline: None,
             idle_deadline: None,
-            last_turn: None,
+            last_turn: (stored.summary.status == ThreadStatus::Error)
+                .then_some(TurnOutcome::Failed),
             status: stored.summary.status,
+            status_tx,
             permissions: stored.permissions,
             session_id: stored.session_id,
             options: Vec::new(),
@@ -422,7 +424,13 @@ impl Registry {
             cancel: self.cancel.clone(),
         };
         self.tasks.clone().spawn(actor.run());
-        self.actors.insert(thread_id, commands.clone());
+        self.actors.insert(
+            thread_id,
+            ActorHandle {
+                commands: commands.clone(),
+                status: status_rx,
+            },
+        );
         Ok(commands)
     }
 }
@@ -450,7 +458,6 @@ enum Command {
     Wait(Reply<WaitOutcome>),
     Observe(Reply<Subscription>),
     Detail(Reply<ThreadDetail>),
-    Status(Reply<ThreadStatus>),
     Drain,
     Update {
         patch: ThreadPatch,
@@ -510,6 +517,7 @@ struct Actor {
     idle_deadline: Option<Instant>,
     last_turn: Option<TurnOutcome>,
     status: ThreadStatus,
+    status_tx: watch::Sender<ThreadStatus>,
     permissions: PermissionPolicy,
     session_id: Option<String>,
     options: Vec<HarnessOption>,
@@ -609,7 +617,6 @@ impl Actor {
             Command::Wait(reply) => self.on_wait(reply).await,
             Command::Observe(reply) => deliver(reply, self.on_observe().await),
             Command::Detail(reply) => deliver(reply, self.thread_detail().await),
-            Command::Status(reply) => deliver(reply, Ok(self.live_state().status())),
             Command::Drain => self.advance().await,
             Command::Update { patch, reply } => deliver(reply, self.update(patch).await),
             Command::Move { cwd, repo, reply } => {
@@ -726,9 +733,18 @@ impl Actor {
         if let Some(reason) = &self.halted {
             return deliver(reply, Err(ThreadsError::Execution(reason.clone())));
         }
-        self.waiters.retain(|waiter| !waiter.is_closed());
-        self.waiters.push(reply);
-        self.advance().await;
+        match self.store.has_queued_turns(self.thread_id.clone()).await {
+            Ok(true) => {
+                self.waiters.retain(|waiter| !waiter.is_closed());
+                self.waiters.push(reply);
+                self.advance().await;
+            }
+            Ok(false) => {
+                let outcome = self.store.last_outcome(self.thread_id.clone()).await;
+                deliver(reply, outcome.map_err(ThreadsError::from));
+            }
+            Err(error) => deliver(reply, Err(error.into())),
+        }
     }
 
     #[expect(
@@ -791,30 +807,30 @@ impl Actor {
     }
 
     async fn update(&mut self, patch: ThreadPatch) -> ThreadResult<StoredThread> {
-        let current = self.thread().await?;
-        let changed = patch_affects_session(&current, &patch);
-        if changed && self.busy().await? {
-            return Err(busy_conflict());
-        }
-        let id = self.thread_id.clone();
-        let mut updated = self.store.update_thread(id.clone(), patch).await?;
-        if changed {
+        let updated = self
+            .store
+            .update_thread(self.thread_id.clone(), patch)
+            .await
+            .map_err(|error| match error {
+                StoreError::Invalid(message) => ThreadsError::Conflict(message),
+                other @ (StoreError::Open { .. }
+                | StoreError::Migrate(_)
+                | StoreError::Database(_)
+                | StoreError::Json(_)
+                | StoreError::Corrupt(_)
+                | StoreError::NoThread(_)
+                | StoreError::NoTurn(_)) => other.into(),
+            })?;
+        if updated.execution_changed {
             self.drop_session();
-            self.session_id = None;
-            updated.session_id = None;
-            if let Err(error) = self.store.set_session_id(id, None).await {
-                self.emit(Event::Notice {
-                    level: NoticeLevel::Error,
-                    message: format!("could not clear session id: {error}"),
-                });
-            }
         }
-        self.permissions = updated.permissions;
+        self.session_id.clone_from(&updated.thread.session_id);
+        self.permissions = updated.thread.permissions;
         if self.permissions == PermissionPolicy::Allow && !self.questions.is_empty() {
             self.auto_answer_questions();
         }
         self.workspace_changed();
-        Ok(updated)
+        Ok(updated.thread)
     }
 
     async fn relocate(&mut self, cwd: String, repo: String) -> ThreadResult<StoredThread> {
@@ -832,6 +848,7 @@ impl Actor {
         if updated.summary.cwd != current.summary.cwd || updated.session_id != current.session_id {
             self.drop_session();
         }
+        self.session_id.clone_from(&updated.session_id);
         self.workspace_changed();
         Ok(updated)
     }
@@ -881,10 +898,13 @@ impl Actor {
     }
 
     async fn advance(&mut self) {
-        if self.halted.is_some() || self.running.is_some() {
+        if self.halted.is_some() || self.running.is_some() || self.cancel.is_cancelled() {
             return;
         }
         loop {
+            if self.cancel.is_cancelled() {
+                return;
+            }
             let started = match self.store.start_next_turn(self.thread_id.clone()).await {
                 Ok(Some(started)) => started,
                 Ok(None) => return self.settle_idle().await,
@@ -929,6 +949,9 @@ impl Actor {
                     .await;
                 return false;
             }
+        }
+        if self.cancel.is_cancelled() {
+            return true;
         }
         if matches!(&self.harness, Harness::Ready { .. }) {
             let input = match prepare_input(
@@ -1099,16 +1122,19 @@ impl Actor {
                 self.last_turn = summary.status.outcome();
                 self.emit_turn(summary.clone());
                 self.workspace_changed();
-                if self.bots.is_home(&self.thread_id)
-                    && let Err(error) = self.bots.commit_home(&self.thread_id, &summary).await
-                {
-                    tracing::warn!(%error, thread = %self.thread_id, "committing bot home");
+                if self.bots.is_home(&self.thread_id) {
+                    let commit = self.bots.commit_home(&self.thread_id, &summary);
+                    tokio::select! {
+                        () = self.cancel.cancelled() => {}
+                        result = commit => if let Err(error) = result {
+                            tracing::warn!(%error, thread = %self.thread_id, "committing bot home");
+                        }
+                    }
                 }
-                self.bots.finished(TurnFinished {
-                    turn: summary,
-                    reply_to: started.reply_to,
-                    answer,
-                });
+                if !self.cancel.is_cancelled() {
+                    self.bots
+                        .finished(&summary, started.reply_to.as_deref(), answer.as_deref());
+                }
             }
             Err(error) => {
                 self.terminal_failure(format!("could not finish turn: {error}"));
@@ -1409,6 +1435,7 @@ impl Actor {
         let status = state.status();
         if status != self.status {
             self.status = status;
+            let _previous = self.status_tx.send_replace(status);
             if self.workspace.send(Event::ThreadsChanged).is_err() {
                 tracing::trace!("workspace event dropped: no subscribers");
             }
@@ -1498,14 +1525,6 @@ fn allow_once(question: &Question) -> Option<QuestionAnswer> {
 }
 fn busy_conflict() -> ThreadsError {
     ThreadsError::Conflict("thread is active or has queued turns".to_owned())
-}
-fn patch_affects_session(current: &StoredThread, patch: &ThreadPatch) -> bool {
-    patch.harness.clone().apply(current.summary.harness.clone()) != current.summary.harness
-        || patch.model.clone().apply(current.summary.model.clone()) != current.summary.model
-        || patch
-            .options
-            .as_ref()
-            .is_some_and(|options| options != &current.options)
 }
 fn deliver<T>(sender: oneshot::Sender<T>, value: T) {
     if sender.send(value).is_err() {

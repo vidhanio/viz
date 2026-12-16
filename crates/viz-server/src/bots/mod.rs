@@ -26,13 +26,15 @@ use crate::{
     threads::{Harnesses, Threads},
 };
 
-/// One durably finished home turn awaiting Discord delivery.
+/// One deliverable Discord reply, already filtered and bounded.
 #[derive(Debug, Clone)]
-pub struct TurnFinished {
-    pub turn: TurnSummary,
-    pub reply_to: Option<String>,
-    pub answer: Option<String>,
+pub struct DiscordReply {
+    pub handle: String,
+    pub channel: String,
+    pub answer: String,
 }
+
+const DELIVERY_CAPACITY: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -65,7 +67,7 @@ pub struct Bots {
     by_handle: BTreeMap<String, Bot>,
     root: ConfigRoot,
     store: Store,
-    finished: mpsc::UnboundedSender<TurnFinished>,
+    replies: mpsc::Sender<DiscordReply>,
 }
 
 impl Bots {
@@ -81,11 +83,11 @@ impl Bots {
         state: &StateRoot,
         store: Store,
         harnesses: &Harnesses,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<TurnFinished>), Error> {
+    ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         let root = ConfigRoot::resolve(explicit)?;
         let existing = store.list_threads().await?;
-        let (finished, events) = mpsc::unbounded_channel();
+        let (replies, events) = mpsc::channel(DELIVERY_CAPACITY);
         let mut by_handle = BTreeMap::new();
         for (handle, declaration) in declarations.iter() {
             let home = BotHome::new(state, handle);
@@ -132,7 +134,7 @@ impl Bots {
             by_handle,
             root,
             store,
-            finished,
+            replies,
         };
         sync_schedules(&bots.store, &declarations, now_ms()).await?;
         Ok((bots, events))
@@ -203,10 +205,29 @@ impl Bots {
             .map_err(|error| Error::bot(handle, format!("committing home: {error}")))
     }
 
-    /// Queues one completed turn for asynchronous Discord delivery.
-    pub fn finished(&self, notification: TurnFinished) {
-        if self.finished.send(notification).is_err() {
-            tracing::debug!("finished bot turn without a delivery consumer");
+    /// Queues a completed Discord reply when one is deliverable.
+    pub fn finished(&self, turn: &TurnSummary, reply_to: Option<&str>, answer: Option<&str>) {
+        let Some((handle, bot)) = self.bot_by_thread(&turn.thread_id) else {
+            return;
+        };
+        if bot.discord.is_none() {
+            return;
+        }
+        let Some((channel, answer)) = delivery_message(turn, reply_to, answer) else {
+            return;
+        };
+        match self.replies.try_send(DiscordReply {
+            handle: handle.to_owned(),
+            channel: channel.to_owned(),
+            answer: answer.to_owned(),
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(bot = %handle, "Discord delivery queue full; dropping reply");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("finished Discord reply without a delivery consumer");
+            }
         }
     }
 
@@ -266,7 +287,7 @@ impl Bots {
     pub async fn run(
         self,
         threads: Threads,
-        mut finished: mpsc::UnboundedReceiver<TurnFinished>,
+        mut replies: mpsc::Receiver<DiscordReply>,
         shutdown: CancellationToken,
         tasks: TaskTracker,
     ) {
@@ -289,7 +310,7 @@ impl Bots {
             loop {
                 tokio::select! {
                     () = delivery_shutdown.cancelled() => break,
-                    Some(event) = finished.recv() => delivery.deliver(&event).await,
+                    Some(reply) = replies.recv() => delivery.deliver(reply, &delivery_shutdown).await,
                 }
             }
         });
@@ -344,29 +365,38 @@ impl Bots {
         }
     }
 
-    async fn deliver(&self, finished: &TurnFinished) {
-        let Some((handle, bot)) = self.bot_by_thread(&finished.turn.thread_id) else {
-            return;
-        };
-        let Some((channel, answer)) = delivery_message(finished) else {
+    async fn deliver(&self, reply: DiscordReply, shutdown: &CancellationToken) {
+        let Some(bot) = self.by_handle.get(&reply.handle) else {
             return;
         };
         let Some(discord) = bot.discord.as_ref() else {
             return;
         };
-        if let Err(error) = deliver_answer(&discord.http, channel, answer).await {
-            tracing::warn!(%error, bot = %handle, "delivering Discord answer");
+        let delivery = deliver_answer(&discord.http, &reply.channel, &reply.answer);
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            result = delivery => if let Err(error) = result {
+                tracing::warn!(%error, bot = %reply.handle, "delivering Discord answer");
+            }
         }
     }
 }
 
-/// The Discord reply for `finished`, only when its turn completed.
+/// The Discord reply for a completed turn, if a destination and message exist.
 #[must_use]
-pub fn delivery_message(finished: &TurnFinished) -> Option<(&str, &str)> {
-    if finished.turn.status != TurnStatus::Completed {
+pub fn delivery_message<'a>(
+    turn: &TurnSummary,
+    reply_to: Option<&'a str>,
+    answer: Option<&'a str>,
+) -> Option<(&'a str, &'a str)> {
+    if turn.status != TurnStatus::Completed {
         return None;
     }
-    Some((finished.reply_to.as_deref()?, finished.answer.as_deref()?))
+    let answer = answer?;
+    if !discord::has_message(answer) {
+        return None;
+    }
+    Some((reply_to?, answer))
 }
 
 async fn create_home_thread(

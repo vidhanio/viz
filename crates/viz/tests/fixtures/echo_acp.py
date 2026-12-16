@@ -582,6 +582,23 @@ def dispatch(method, params):
             meta_tool(params["sessionId"])
         if prompt.startswith("journal "):
             journal(params["sessionId"], prompt.removeprefix("journal "))
+        if prompt.startswith("entries "):
+            fields = prompt.removeprefix("entries ").split()
+            count = int(fields[0])
+            size = int(fields[1]) if len(fields) > 1 else 1
+            for step in range(count):
+                update(params["sessionId"], {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"entry-{step}",
+                    "title": f"entry {step}",
+                    "kind": "execute",
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": {"type": "text", "text": "x" * size},
+                    }],
+                })
+                time.sleep(0.01)
         if prompt.startswith("churn "):
             fields = prompt.removeprefix("churn ").split()
             count = int(fields[0])

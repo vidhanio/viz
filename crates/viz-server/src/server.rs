@@ -172,7 +172,7 @@ impl Server {
         }
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
-        let (bots, finished_events) = Bots::open(config, &state, store.clone(), &harnesses).await?;
+        let (bots, discord_replies) = Bots::open(config, &state, store.clone(), &harnesses).await?;
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {
@@ -200,7 +200,7 @@ impl Server {
         };
         server.tasks.spawn(bots.run(
             threads,
-            finished_events,
+            discord_replies,
             server.cancel.clone(),
             server.tasks.clone(),
         ));
@@ -459,16 +459,31 @@ impl ConnectionOwner {
                 if wait {
                     return self.admit_wait(id, request, rpc, responder).await;
                 }
-                self.inflight.spawn(async move {
-                    rpc.handle(IncomingRequest { id, request }, &responder)
-                        .await;
-                });
-                while self.inflight.len() >= MAX_IN_FLIGHT_REQUESTS {
-                    let _finished = self.inflight.join_next().await;
-                }
+                return self.admit_ordinary(id, request, rpc, responder).await;
             }
         }
+        ControlFlow::Continue(())
+    }
+
+    async fn admit_ordinary(
+        &mut self,
+        id: u64,
+        request: Request,
+        rpc: Arc<Rpc>,
+        responder: Responder,
+    ) -> ControlFlow<()> {
         while self.inflight.try_join_next().is_some() {}
+        if self.inflight.len() < MAX_IN_FLIGHT_REQUESTS {
+            self.inflight.spawn(async move {
+                rpc.handle(IncomingRequest { id, request }, &responder)
+                    .await;
+            });
+            return ControlFlow::Continue(());
+        }
+        let error = RpcError::unavailable("too many concurrent requests");
+        if self.responder.reply(id, Err(error)).await.is_err() {
+            return ControlFlow::Break(());
+        }
         ControlFlow::Continue(())
     }
 

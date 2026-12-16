@@ -20,6 +20,11 @@ use crate::threads::{Threads, TurnInput};
 pub const DISCORD_MESSAGE_CHARS: usize = 2000;
 const NO_REPLY: &str = "NO_REPLY";
 
+pub(super) fn has_message(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && text != NO_REPLY
+}
+
 /// A live Discord typing indicator; dropping it stops the indicator.
 #[derive(Debug)]
 pub struct TypingGuard(Option<Typing>);
@@ -109,7 +114,7 @@ pub(super) fn validate_channel(handle: &str, channel: &str) -> Result<(), Error>
 /// Returns an error when the channel ID is invalid or a post fails.
 pub async fn deliver_answer(http: &Http, channel: &str, answer: &str) -> Result<(), String> {
     let text = answer.trim();
-    if text.is_empty() || text == NO_REPLY {
+    if !has_message(text) {
         return Ok(());
     }
     let channel = channel
@@ -192,11 +197,18 @@ async fn connect(token: String, handler: Handler, shutdown: CancellationToken) {
     let bot = handler.target.bot.clone();
     let connected = Arc::clone(&handler.connected);
     let builder = Client::builder(&token, GatewayIntents::DIRECT_MESSAGES).event_handler(handler);
-    let mut client = match builder.await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(%error, %bot, "connecting Discord");
+    let mut client = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {
+            connected.store(false, Ordering::Relaxed);
             return;
+        }
+        built = builder => match built {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(%error, %bot, "connecting Discord");
+                return;
+            }
         }
     };
     let shards = Arc::clone(&client.shard_manager);

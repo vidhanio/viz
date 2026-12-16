@@ -104,8 +104,7 @@ pub struct StoredThread {
     pub created_at: i64,
 }
 
-/// Patch for updating thread metadata, mirroring `ThreadUpdate` plus the
-/// persisted session id.
+/// Patch for updating thread metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadPatch {
     pub title: Option<String>,
@@ -115,6 +114,15 @@ pub struct ThreadPatch {
     pub model: Patch<String>,
     pub options: Option<BTreeMap<String, OptionValue>>,
     pub permissions: Option<PermissionPolicy>,
+}
+
+/// The committed result of a thread metadata update.
+#[derive(Debug, Clone)]
+pub struct ThreadUpdate {
+    /// The updated thread row.
+    pub thread: StoredThread,
+    /// Whether execution settings changed and invalidated the session.
+    pub execution_changed: bool,
 }
 
 /// One page of transcript entries and the turn summaries they reference.
@@ -260,11 +268,15 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError::NoThread`] when `id` does not exist, or another
     /// [`StoreError`] on database or encoding failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "metadata and session invalidation stay in one transaction"
+    )]
     pub async fn update_thread(
         &self,
         id: ThreadId,
         patch: ThreadPatch,
-    ) -> Result<StoredThread, StoreError> {
+    ) -> Result<ThreadUpdate, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(current) = fetch_thread_rows(&mut tx, id.as_str()).await? else {
             return Err(StoreError::NoThread(id));
@@ -272,11 +284,33 @@ impl Store {
         let title = patch.title.unwrap_or(current.title);
         let archived = patch.archived.unwrap_or(current.archived != 0);
         let unread = patch.unread.unwrap_or(current.unread != 0);
-        let harness = patch.harness.apply(current.harness);
-        let model = patch.model.apply(current.model);
+        let harness = patch.harness.apply(current.harness.clone());
+        let model = patch.model.apply(current.model.clone());
         let options_json = match patch.options {
             Some(options) => serde_json::to_string(&options)?,
-            None => current.options_json,
+            None => current.options_json.clone(),
+        };
+        let execution_changed = harness != current.harness
+            || model != current.model
+            || options_json != current.options_json;
+        if execution_changed {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1
+                 AND status IN ('running', 'queued'))",
+            )
+            .bind(id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            if pending {
+                return Err(StoreError::Invalid(
+                    "thread is active or has queued turns".to_owned(),
+                ));
+            }
+        }
+        let session_id = if execution_changed {
+            None
+        } else {
+            current.session_id.clone()
         };
         let permissions = patch
             .permissions
@@ -284,19 +318,21 @@ impl Store {
         let permissions_text = enum_text(&permissions)?;
         sqlx::query(
             "UPDATE threads SET title = ?1, harness = ?2, model = ?3, options_json = ?4,
-             permissions = ?5, archived = ?6, unread = ?7,
+             permissions = ?5, session_id = ?6, archived = ?7, unread = ?8,
              updated_at = CASE
                  WHEN title IS NOT ?1 OR harness IS NOT ?2 OR model IS NOT ?3
-                   OR options_json IS NOT ?4 OR permissions IS NOT ?5 OR archived IS NOT ?6
-                 THEN ?8 ELSE updated_at
+                   OR options_json IS NOT ?4 OR permissions IS NOT ?5
+                   OR session_id IS NOT ?6 OR archived IS NOT ?7
+                 THEN ?9 ELSE updated_at
              END
-             WHERE id = ?9",
+             WHERE id = ?10",
         )
         .bind(&title)
         .bind(harness.as_deref())
         .bind(model.as_deref())
         .bind(&options_json)
         .bind(&permissions_text)
+        .bind(session_id.as_deref())
         .bind(i64::from(archived))
         .bind(i64::from(unread))
         .bind(now_ms())
@@ -307,7 +343,10 @@ impl Store {
         let row = row.ok_or_else(|| StoreError::Corrupt("updated thread vanished".to_owned()))?;
         let stored = row.into_stored()?;
         tx.commit().await?;
-        Ok(stored)
+        Ok(ThreadUpdate {
+            thread: stored,
+            execution_changed,
+        })
     }
 
     /// Permanently deletes a thread and everything cascading from it.
@@ -691,6 +730,19 @@ impl Store {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1
              AND status IN ('running', 'queued'))",
+        )
+        .bind(thread_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Whether a thread has a queued turn.
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn has_queued_turns(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1 AND status = 'queued')",
         )
         .bind(thread_id.as_str())
         .fetch_one(&self.pool)

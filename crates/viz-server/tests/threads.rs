@@ -24,7 +24,7 @@ use viz_protocol::{
     ThreadLiveState, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome,
 };
 use viz_server::{
-    bots::{Bots, TurnFinished},
+    bots::{Bots, DiscordReply},
     store::{NewThread, Store, StoreError, ThreadPatch},
     threads::{
         DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Subscription, Threads,
@@ -98,7 +98,7 @@ async fn runtime(
     dir: &Path,
     store: Store,
     config: ThreadsConfig,
-) -> (Threads, mpsc::UnboundedReceiver<TurnFinished>) {
+) -> (Threads, mpsc::Receiver<DiscordReply>) {
     let config_path = dir.join("bots.toml");
     std::fs::write(&config_path, "").expect("write bot config");
     let state = StateRoot::new(Some(dir.join("bots-state"))).expect("state root");
@@ -136,7 +136,7 @@ struct Sandbox {
     dir: TempDir,
     store: Store,
     threads: Threads,
-    finished: mpsc::UnboundedReceiver<TurnFinished>,
+    _finished: mpsc::Receiver<DiscordReply>,
     cwd: PathBuf,
 }
 
@@ -159,7 +159,7 @@ impl Sandbox {
             dir,
             store,
             threads,
-            finished,
+            _finished: finished,
             cwd,
         }
     }
@@ -547,7 +547,7 @@ async fn deltas_stream_before_durable_entries_and_do_not_write_sqlite() {
 
 #[tokio::test]
 async fn stop_cancels_the_running_turn() {
-    let mut sandbox = Sandbox::open(&[]).await;
+    let sandbox = Sandbox::open(&[]).await;
     let thread_id = sandbox.launch("stop").await;
     let mut subscription = sandbox
         .threads
@@ -575,13 +575,6 @@ async fn stop_cancels_the_running_turn() {
         turn_statuses(&sandbox.store, &thread_id).await,
         [TurnStatus::Cancelled]
     );
-    let notification = tokio::time::timeout(PATIENCE, sandbox.finished.recv())
-        .await
-        .expect("turn finished before timeout")
-        .expect("finished stream open");
-    assert_eq!(notification.turn.status, TurnStatus::Cancelled);
-    assert_eq!(notification.answer.as_deref(), Some("waiting"));
-    assert_eq!(notification.reply_to, None);
 }
 
 #[tokio::test]
@@ -843,51 +836,6 @@ async fn switching_model_clears_the_session_id_and_reopens() {
 }
 
 #[tokio::test]
-async fn bot_origin_and_reply_target_survive_turn_finished() {
-    let mut sandbox = Sandbox::open(&[]).await;
-    let thread_id = sandbox.launch("bot").await;
-    sandbox
-        .threads
-        .send(
-            thread_id.clone(),
-            TurnInput {
-                prompt: Prompt {
-                    text: "from discord".to_owned(),
-                    attachments: Vec::new(),
-                },
-                origin: TurnOrigin::Discord,
-                reply_to: Some("channel-1".to_owned()),
-            },
-        )
-        .await
-        .expect("send");
-    let notification: TurnFinished = tokio::time::timeout(PATIENCE, sandbox.finished.recv())
-        .await
-        .expect("finished notification")
-        .expect("finished stream open");
-    assert_eq!(notification.turn.thread_id, thread_id);
-    assert_eq!(notification.turn.status, TurnStatus::Completed);
-    assert_eq!(notification.turn.origin, TurnOrigin::Discord);
-    assert_eq!(notification.reply_to.as_deref(), Some("channel-1"));
-    assert_eq!(notification.answer.as_deref(), Some("echo: from discord"));
-    assert!(
-        sandbox
-            .store
-            .read_all_entries(thread_id)
-            .await
-            .expect("read entries")
-            .iter()
-            .any(|entry| matches!(
-                &entry.data,
-                EntryData::Prompt {
-                    origin: TurnOrigin::Discord,
-                    ..
-                }
-            ))
-    );
-}
-
-#[tokio::test]
 async fn crash_with_queued_successor_retries_once_and_runs_successor() {
     let dir = TempDir::new().expect("temporary directory");
     let cwd = dir.path().join("work");
@@ -897,7 +845,7 @@ async fn crash_with_queued_successor_retries_once_and_runs_successor() {
     let store = Store::open(dir.path().join("viz.sqlite"))
         .await
         .expect("open store");
-    let (threads, mut finished) = runtime(dir.path(), store.clone(), config(&[&log_var])).await;
+    let (threads, _finished) = runtime(dir.path(), store.clone(), config(&[&log_var])).await;
     let mut thread = NewThread::new(cwd.to_string_lossy(), cwd.to_string_lossy());
     thread.harness = Some("echo".to_owned());
     let thread_id = threads.launch(thread).await.expect("launch").summary.id;
@@ -923,22 +871,6 @@ async fn crash_with_queued_successor_retries_once_and_runs_successor() {
             .session_id
             .as_deref(),
         Some(session.as_str())
-    );
-    let first = tokio::time::timeout(PATIENCE, finished.recv())
-        .await
-        .expect("first completion")
-        .expect("finished open");
-    let second = tokio::time::timeout(PATIENCE, finished.recv())
-        .await
-        .expect("second completion")
-        .expect("finished open");
-    assert_eq!(first.turn.status, TurnStatus::Failed);
-    assert_eq!(second.turn.status, TurnStatus::Completed);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), finished.recv())
-            .await
-            .is_err(),
-        "no extra completion"
     );
     let logged = prompt_log(&log);
     assert_eq!(logged.len(), 2, "{logged:?}");
@@ -1331,6 +1263,17 @@ async fn move_update_delete_conflicts_and_idle_owner_mutations() {
         std::fs::read_to_string(moved_cwd.join("MEMORY.md")).expect("new cwd memory"),
         "moved\n"
     );
+    assert!(
+        sandbox
+            .store
+            .get_thread(thread_id.clone())
+            .await
+            .expect("get moved thread")
+            .expect("moved thread")
+            .session_id
+            .is_some(),
+        "the session opened after relocation must be persisted"
+    );
 
     let subscription = sandbox
         .threads
@@ -1621,6 +1564,35 @@ async fn idle_expiry_drops_harness_and_resumes_stored_session() {
 }
 
 #[tokio::test]
+async fn idle_waits_do_not_retain_the_harness() {
+    let sandbox = Sandbox::open_config(&["ECHO_ACP_RESUME=load"], |config| {
+        config.idle_timeout = Duration::from_millis(80);
+    })
+    .await;
+    let thread_id = sandbox.launch("idle-wait").await;
+    let _ = send(&sandbox.threads, &thread_id, "session-id").await;
+    let _ = wait_settled(&sandbox.threads, &thread_id).await;
+    for _ in 0..20 {
+        let outcome = sandbox
+            .threads
+            .wait(thread_id.clone(), Some(Duration::from_secs(1)))
+            .await
+            .expect("idle wait");
+        assert!(matches!(outcome, WaitOutcome::Completed { .. }));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = send(&sandbox.threads, &thread_id, "restored-by").await;
+    let (status, answer, error) = completed(wait_settled(&sandbox.threads, &thread_id).await);
+    assert_eq!(status, TurnOutcome::Completed);
+    assert_eq!(error, None);
+    assert_eq!(
+        answer.as_deref(),
+        Some("echo: restored=load"),
+        "idle waits kept the harness alive past its deadline"
+    );
+}
+
+#[tokio::test]
 async fn stop_ignoring_cancel_grace_terminates_turn_and_next_reopens() {
     let sandbox = Sandbox::open_config(&[], |config| {
         config.cancel_grace = Duration::from_millis(100);
@@ -1885,7 +1857,7 @@ async fn harness_title_and_options_are_retained_after_load() {
 
 #[tokio::test]
 async fn durable_terminal_failure_reports_notice_halts_and_keeps_successor_queued() {
-    let mut sandbox = Sandbox::open(&[]).await;
+    let sandbox = Sandbox::open(&[]).await;
     let thread_id = sandbox.launch("terminal").await;
     let mut subscription = sandbox
         .threads
@@ -1922,10 +1894,6 @@ async fn durable_terminal_failure_reports_notice_halts_and_keeps_successor_queue
         Err(other) => panic!("expected execution failure, got {other:?}"),
         Ok(outcome) => panic!("expected execution failure, got {outcome:?}"),
     }
-    assert!(
-        sandbox.finished.try_recv().is_err(),
-        "no terminal completion hook"
-    );
     let turns = sandbox
         .store
         .list_turns(thread_id.clone())

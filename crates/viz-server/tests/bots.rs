@@ -20,7 +20,7 @@ use viz_protocol::{
 };
 use viz_server::{
     bots::{
-        Bots, DISCORD_MESSAGE_CHARS, Error as BotError, TurnFinished, chunks, deliver_answer,
+        Bots, DISCORD_MESSAGE_CHARS, DiscordReply, Error as BotError, chunks, deliver_answer,
         delivery_message, parse_recurrence,
     },
     store::Store,
@@ -72,7 +72,7 @@ impl Fixture {
         fs::write(&self.config, text).expect("write config");
     }
 
-    async fn try_open(&self) -> Result<(Bots, mpsc::UnboundedReceiver<TurnFinished>), BotError> {
+    async fn try_open(&self) -> Result<(Bots, mpsc::Receiver<DiscordReply>), BotError> {
         Bots::open(
             Some(&self.config),
             &self.state_root,
@@ -740,7 +740,7 @@ async fn failed_timer_enqueue_leaves_the_timer_eligible() {
 
 #[test]
 fn discord_delivery_requires_successful_completion() {
-    let turn = TurnSummary {
+    let mut turn = TurnSummary {
         id: TurnId::new(),
         thread_id: ThreadId::new(),
         seq: 1,
@@ -755,20 +755,18 @@ fn discord_delivery_requires_successful_completion() {
         created_at: 0,
         ended_at: Some(1),
     };
-    let mut finished = TurnFinished {
-        turn,
-        reply_to: Some("dm-1".to_owned()),
-        answer: Some("partial output".to_owned()),
-    };
-    assert!(delivery_message(&finished).is_none());
+    let channel = Some("dm-1");
+    let answer = Some("partial output");
+    assert!(delivery_message(&turn, channel, answer).is_none());
 
-    finished.turn.status = TurnStatus::Completed;
+    turn.status = TurnStatus::Completed;
     assert_eq!(
-        delivery_message(&finished),
+        delivery_message(&turn, channel, answer),
         Some(("dm-1", "partial output"))
     );
-    finished.reply_to = None;
-    assert!(delivery_message(&finished).is_none());
+    assert!(delivery_message(&turn, None, answer).is_none());
+    assert!(delivery_message(&turn, channel, Some("NO_REPLY")).is_none());
+    assert!(delivery_message(&turn, channel, Some(" \n ")).is_none());
 }
 
 #[tokio::test]

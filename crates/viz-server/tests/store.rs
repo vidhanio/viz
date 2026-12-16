@@ -9,7 +9,7 @@ use viz_protocol::{
 };
 use viz_server::store::{
     EntryPage, MAX_PAGE_SIZE, NewThread, Store, StoreError, StoredThread, ThreadPatch,
-    TurnCompletion,
+    ThreadUpdate, TurnCompletion,
 };
 
 struct TestStore {
@@ -215,7 +215,10 @@ async fn thread_update_patch_semantics() {
         .summary
         .id;
     let options = BTreeMap::from([("model".to_owned(), OptionValue::Select("opus".to_owned()))]);
-    let patched = store
+    let ThreadUpdate {
+        thread: patched,
+        execution_changed,
+    } = store
         .update_thread(
             id.clone(),
             ThreadPatch {
@@ -236,7 +239,8 @@ async fn thread_update_patch_semantics() {
     assert_eq!(patched.summary.harness, None);
     assert_eq!(patched.summary.model.as_deref(), Some("opus"));
     assert_eq!(patched.options, options);
-    assert_eq!(patched.session_id.as_deref(), Some("sess-0"));
+    assert!(execution_changed);
+    assert_eq!(patched.session_id, None);
     let unchanged = store
         .update_thread(
             id.clone(),
@@ -246,11 +250,57 @@ async fn thread_update_patch_semantics() {
             },
         )
         .await
-        .expect("update thread");
+        .expect("update thread")
+        .thread;
     assert_eq!(unchanged.summary.title, "Again");
     assert_eq!(unchanged.summary.model.as_deref(), Some("opus"));
     assert_eq!(unchanged.options, options);
-    assert_eq!(unchanged.session_id.as_deref(), Some("sess-0"));
+    assert_eq!(unchanged.session_id, None);
+}
+
+#[tokio::test]
+async fn active_execution_update_rolls_back_settings_and_session() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let mut new_thread = NewThread::new("/tmp/work", "/tmp/work");
+    new_thread.harness = Some("claude".to_owned());
+    new_thread.model = Some("sonnet".to_owned());
+    new_thread.session_id = Some("sess-0".to_owned());
+    let id = store
+        .create_thread(new_thread)
+        .await
+        .expect("create thread")
+        .summary
+        .id;
+    let _turn = enqueue(&store, &id, "work").await;
+    store
+        .start_next_turn(id.clone())
+        .await
+        .expect("start turn")
+        .expect("running turn");
+    let before = store
+        .get_thread(id.clone())
+        .await
+        .expect("get thread")
+        .expect("thread");
+    let error = store
+        .update_thread(
+            id.clone(),
+            ThreadPatch {
+                model: Patch::Set("opus".to_owned()),
+                ..ThreadPatch::default()
+            },
+        )
+        .await
+        .expect_err("active execution update rejected");
+    assert!(matches!(error, StoreError::Invalid(_)));
+    let after = store
+        .get_thread(id)
+        .await
+        .expect("get thread")
+        .expect("thread");
+    assert_eq!(after.summary.model, before.summary.model);
+    assert_eq!(after.session_id, before.session_id);
+    assert_eq!(after.summary.updated_at, before.summary.updated_at);
 }
 
 #[tokio::test]
@@ -304,13 +354,15 @@ async fn thread_patch_skips_updated_at_for_empty_or_unread_only() {
             },
         )
         .await
-        .expect("update thread");
+        .expect("update thread")
+        .thread;
     assert!(unread.summary.unread);
     assert_eq!(unread.summary.updated_at, created.summary.updated_at);
     let empty = store
         .update_thread(created.summary.id.clone(), ThreadPatch::default())
         .await
-        .expect("update thread");
+        .expect("update thread")
+        .thread;
     assert_eq!(empty.summary.updated_at, created.summary.updated_at);
     std::thread::sleep(Duration::from_millis(5));
     let titled = store
@@ -322,7 +374,8 @@ async fn thread_patch_skips_updated_at_for_empty_or_unread_only() {
             },
         )
         .await
-        .expect("update thread");
+        .expect("update thread")
+        .thread;
     assert_eq!(titled.summary.title, "Changed");
     assert!(titled.summary.updated_at > created.summary.updated_at);
 }
