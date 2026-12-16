@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 
 use super::support::Sandbox;
@@ -681,7 +681,7 @@ fn tui_pty_smoke_restores_terminal() -> Result<()> {
     let editor = editor_script();
     let visual = format!("{} rewrite-fixed", editor.display());
     let mut pty = sandbox.spawn_tui_pty(&thread, &[("VISUAL", visual.as_str())])?;
-    pty.wait_output(b"viz", Duration::from_secs(10))?;
+    wait_for_tui_ready(&mut pty)?;
     pty.send(&[0x07])?;
     pty.wait_output(b"edited via editor", Duration::from_secs(10))?;
     pty.send(&[0x11])?;
@@ -733,6 +733,29 @@ fn editor_script() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz-tui/tests/fixtures/editor.sh")
 }
 
+fn wait_for_tui_ready(pty: &mut super::support::PtySession) -> Result<()> {
+    // Guard::enter enables raw mode before entering the alternate screen.
+    pty.wait_output(b"\x1b[?1049h", Duration::from_secs(10))
+}
+
+fn wait_for_draft(draft: &Path, expected: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::read_to_string(draft) {
+            Ok(text) if text == expected => return Ok(()),
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(text) => bail!(
+                "timed out waiting for draft {} == {expected:?}; got {text:?}",
+                draft.display()
+            ),
+            Err(error) => bail!(
+                "timed out waiting for draft {} == {expected:?}: {error}",
+                draft.display()
+            ),
+        }
+    }
+}
+
 fn ensure_pty_editor_success(pty: &mut super::support::PtySession, needle: &[u8]) -> Result<()> {
     pty.wait_output(needle, Duration::from_secs(10))?;
     pty.send(&[0x11])?;
@@ -766,10 +789,11 @@ fn tui_pty_editor_visual_args_beat_editor_and_verify_draft() -> Result<()> {
         ("EXPECT_DRAFT", "before"),
     ];
     let mut pty = sandbox.spawn_tui_pty(&thread, &env)?;
-    pty.wait_output(b"viz", Duration::from_secs(10))?;
+    wait_for_tui_ready(&mut pty)?;
     pty.send(b"before")?;
-    pty.wait_output(b"before", Duration::from_secs(10))?;
+    wait_for_draft(&draft, "before")?;
     pty.send(&[0x07])?;
+    wait_for_draft(&draft, "from-visual")?;
     pty.wait_output(b"from-visual", Duration::from_secs(10))?;
     ensure!(
         !pty.output()
@@ -804,10 +828,11 @@ fn tui_pty_editor_empty_visual_falls_back_to_editor() -> Result<()> {
         ("EXPECT_DRAFT", "original"),
     ];
     let mut pty = sandbox.spawn_tui_pty(&thread, &env)?;
-    pty.wait_output(b"viz", Duration::from_secs(10))?;
+    wait_for_tui_ready(&mut pty)?;
     pty.send(b"original")?;
-    pty.wait_output(b"original", Duration::from_secs(10))?;
+    wait_for_draft(&draft, "original")?;
     pty.send(&[0x07])?;
+    wait_for_draft(&draft, "from-editor")?;
     pty.wait_output(b"from-editor", Duration::from_secs(10))?;
     ensure_eq(
         &fs::read_to_string(&draft).context("read edited draft")?,
@@ -825,12 +850,13 @@ fn tui_pty_editor_nonzero_exit_preserves_original_draft() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
+    let draft = sandbox.draft_path(&thread);
     let editor = editor_script();
     let visual = format!("{} fail-after-write corrupted", editor.display());
     let mut pty = sandbox.spawn_tui_pty(&thread, &[("VISUAL", visual.as_str())])?;
-    pty.wait_output(b"viz", Duration::from_secs(10))?;
+    wait_for_tui_ready(&mut pty)?;
     pty.send(b"original draft")?;
-    pty.wait_output(b"original draft", Duration::from_secs(10))?;
+    wait_for_draft(&draft, "original draft")?;
     pty.send(&[0x07])?;
     pty.wait_output(b"editor:", Duration::from_secs(10))?;
     ensure!(
@@ -850,6 +876,7 @@ fn tui_pty_editor_temp_failure_keeps_composer_and_tui_up() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
+    let draft = sandbox.draft_path(&thread);
     let editor = editor_script();
     let visual = format!("{} rewrite-fixed", editor.display());
     let env = [
@@ -857,9 +884,9 @@ fn tui_pty_editor_temp_failure_keeps_composer_and_tui_up() -> Result<()> {
         ("TMPDIR", "/nonexistent-viz-editor-tmp"),
     ];
     let mut pty = sandbox.spawn_tui_pty(&thread, &env)?;
-    pty.wait_output(b"viz", Duration::from_secs(10))?;
+    wait_for_tui_ready(&mut pty)?;
     pty.send(b"temp draft")?;
-    pty.wait_output(b"temp draft", Duration::from_secs(10))?;
+    wait_for_draft(&draft, "temp draft")?;
     pty.send(&[0x07])?;
     pty.wait_output(b"editor:", Duration::from_secs(10))?;
     pty.send(b"\r")?;

@@ -938,6 +938,8 @@ fn shrink_receive_buffer(stream: &UnixStream) {
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one lag workflow reads in order")]
 async fn thread_lag_closes_the_connection() {
+    const BATCHES: usize = 40;
+    const ENTRIES_PER_BATCH: usize = 30;
     let sandbox = Sandbox::new(true);
     let work = sandbox.root().join("work");
     fs::create_dir(&work).expect("create work directory");
@@ -963,7 +965,7 @@ async fn thread_lag_closes_the_connection() {
         .await,
     );
     let thread_id = launched.summary.id;
-    // 1000 distinct 32-byte tool entries stay far below the frame cap. A tiny
+    // Each 32-byte tool entry event stays far below the frame cap. A tiny
     // receive buffer makes the connection owner backpressure while the
     // subscriber is not reading, so the broadcast receiver must report Lagged.
     let mut raw = UnixStream::connect(&sandbox.socket)
@@ -981,38 +983,42 @@ async fn thread_lag_closes_the_connection() {
     )
     .await;
     read_until_response(&mut raw, 1).await;
-    rpc_ok(
-        &client,
-        Request::ThreadSend {
-            id: thread_id.clone(),
-            text: "entries 1000 32".to_owned(),
-            attachments: Vec::new(),
-        },
-    )
-    .await;
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(180),
+    // Wait for every batch to finish so the harness event queue never holds
+    // more than one batch; only the unread subscription can fall behind.
+    for _ in 0..BATCHES {
         rpc_ok(
             &client,
-            Request::ThreadWait {
-                id: thread_id,
-                timeout_ms: Some(120_000),
+            Request::ThreadSend {
+                id: thread_id.clone(),
+                text: format!("entries {ENTRIES_PER_BATCH} 32"),
+                attachments: Vec::new(),
             },
-        ),
-    )
-    .await
-    .expect("entry workload finished");
-    let outcome = wait_outcome(outcome);
-    assert!(
-        matches!(
-            outcome,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Completed,
-                ..
-            }
-        ),
-        "{outcome:?}"
-    );
+        )
+        .await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(180),
+            rpc_ok(
+                &client,
+                Request::ThreadWait {
+                    id: thread_id.clone(),
+                    timeout_ms: Some(120_000),
+                },
+            ),
+        )
+        .await
+        .expect("entry workload finished");
+        let outcome = wait_outcome(outcome);
+        assert!(
+            matches!(
+                outcome,
+                WaitOutcome::Completed {
+                    status: TurnOutcome::Completed,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
 
     let mut buffer = [0_u8; 8192];
     let closed = tokio::time::timeout(Duration::from_secs(15), async {
