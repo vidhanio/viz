@@ -41,6 +41,7 @@ CREATE TABLE turns (
 ) STRICT;
 CREATE UNIQUE INDEX turns_one_running ON turns(thread_id) WHERE status = 'running';
 CREATE INDEX turns_queue ON turns(thread_id, seq) WHERE status = 'queued';
+CREATE INDEX turns_thread ON turns(thread_id, seq);
 
 -- Unified transcript. Tool calls UPDATE in place by `id`; huge tool outputs truncated once on ingest.
 CREATE TABLE entries (
@@ -53,10 +54,11 @@ CREATE TABLE entries (
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX entries_thread ON entries(thread_id, seq);
+CREATE INDEX entries_turn ON entries(turn_id);
 
-CREATE VIRTUAL TABLE entries_fts USING fts5(text, thread_id UNINDEXED, content='');
+CREATE VIRTUAL TABLE entries_fts USING fts5(text, content='', contentless_delete=1);
 CREATE TRIGGER entries_fts_delete AFTER DELETE ON entries BEGIN
-    INSERT INTO entries_fts(entries_fts, rowid, text, thread_id) VALUES ('delete', old.seq, '', '');
+    DELETE FROM entries_fts WHERE rowid = old.seq;
 END;
 
 -- Thread-owned prompt attachments (images/files). Cleaned up automatically via ON DELETE CASCADE.

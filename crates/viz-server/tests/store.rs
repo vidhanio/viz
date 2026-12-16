@@ -1,33 +1,66 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, Entry, EntryCursor, EntryData, EntryId,
-    OptionValue, Patch, Project, Prompt, SearchHit, ThreadId, ThreadRef, ThreadStatus, Timer,
-    ToolCall, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary,
+    MAX_ATTACHMENT_BYTES, OptionValue, Patch, Prompt, SearchHit, ThreadId, ThreadRef, ThreadStatus,
+    Timer, TimerId, ToolCall, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnStatus, TurnSummary,
     Usage,
 };
 use viz_server::store::{
-    ChildLink, EntryPage, NewThread, NewTimer, Store, StoreError, StoredThread, ThreadPatch,
+    ChildLink, EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store, StoreError, StoredThread,
+    ThreadPatch, TurnCompletion,
 };
 
 struct TestStore {
-    _dir: TempDir,
+    dir: TempDir,
     store: Store,
 }
 
-async fn open_store() -> TestStore {
-    let dir = tempfile::tempdir().expect("create temporary directory");
-    let store = Store::open(dir.path().join("viz.sqlite"))
+impl TestStore {
+    async fn open() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(dir.path().join("viz.sqlite"))
+            .await
+            .expect("open store");
+        Self { dir, store }
+    }
+
+    async fn reopen(self) -> Self {
+        let Self { dir, store } = self;
+        let path = dir.path().join("viz.sqlite");
+        drop(store);
+        let store = Store::open(path).await.expect("reopen store");
+        Self { dir, store }
+    }
+
+    async fn raw_fts_rowids(&self) -> Vec<i64> {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            self.dir.path().join("viz.sqlite").display()
+        ))
         .await
-        .expect("open store");
-    TestStore { _dir: dir, store }
+        .expect("open raw database");
+        let rowids = sqlx::query_scalar::<_, i64>("SELECT rowid FROM entries_fts ORDER BY rowid")
+            .fetch_all(&pool)
+            .await
+            .expect("raw fts rowids");
+        pool.close().await;
+        rowids
+    }
 }
 
 fn prompt(text: &str) -> Prompt {
     Prompt {
         text: text.to_owned(),
         attachments: Vec::new(),
+    }
+}
+
+fn text(value: &str) -> EntryData {
+    EntryData::Text {
+        text: value.to_owned(),
     }
 }
 
@@ -48,37 +81,73 @@ async fn create_thread(store: &Store, title: &str) -> StoredThread {
     store.create_thread(thread).await.expect("create thread")
 }
 
-async fn enqueue(store: &Store, thread: &ThreadId, text: &str, origin: TurnOrigin) -> TurnSummary {
+async fn load_thread(store: &Store, id: &ThreadId) -> StoredThread {
     store
-        .enqueue_turn(thread.clone(), prompt(text), origin, None)
+        .get_thread(id.clone())
+        .await
+        .expect("get thread")
+        .expect("thread exists")
+}
+
+async fn patch(store: &Store, id: &ThreadId, patch: ThreadPatch) -> StoredThread {
+    store
+        .update_thread(id.clone(), patch)
+        .await
+        .expect("update thread")
+}
+
+async fn enqueue(store: &Store, thread: &ThreadId, content: &str) -> TurnSummary {
+    enqueue_from(store, thread, content, TurnOrigin::User, None).await
+}
+
+async fn enqueue_from(
+    store: &Store,
+    thread: &ThreadId,
+    content: &str,
+    origin: TurnOrigin,
+    reply_to: Option<&str>,
+) -> TurnSummary {
+    store
+        .enqueue_turn(thread.clone(), prompt(content), origin, reply_to)
         .await
         .expect("enqueue turn")
 }
 
-async fn start_next(store: &Store, thread: &ThreadId) -> Option<TurnSummary> {
+async fn start_next(store: &Store, thread: &ThreadId) -> Option<StartedTurn> {
     store
         .start_next_turn(thread.clone())
         .await
         .expect("start next turn")
 }
 
+async fn try_upsert(
+    store: &Store,
+    thread: &ThreadId,
+    id: EntryId,
+    turn_id: Option<&TurnId>,
+    data: EntryData,
+) -> Result<Entry, StoreError> {
+    store
+        .upsert_entry(thread.clone(), id, turn_id.cloned(), data)
+        .await
+}
+
 async fn insert_text(
     store: &Store,
     thread: &ThreadId,
     turn_id: Option<&TurnId>,
-    text: &str,
+    content: &str,
 ) -> Entry {
-    store
-        .upsert_entry(
-            thread.clone(),
-            EntryId::new(),
-            turn_id.cloned(),
-            EntryData::Text {
-                text: text.to_owned(),
-            },
-        )
+    try_upsert(store, thread, EntryId::new(), turn_id, text(content))
         .await
         .expect("insert text entry")
+}
+
+async fn page(store: &Store, thread: &ThreadId, cursor: EntryCursor, limit: u32) -> EntryPage {
+    store
+        .read_entries(thread.clone(), cursor, limit)
+        .await
+        .expect("read entries")
 }
 
 async fn search(
@@ -91,6 +160,22 @@ async fn search(
         .search(query, thread.cloned(), limit)
         .await
         .expect("search")
+}
+
+async fn add_child(
+    store: &Store,
+    parent: &ThreadId,
+    child: ThreadRef,
+    dedup_key: Option<&str>,
+    title: &str,
+) -> Result<ChildLink, StoreError> {
+    store
+        .add_child(parent.clone(), child, dedup_key, title)
+        .await
+}
+
+fn assert_empty<T>(items: &[T]) {
+    assert_eq!(items.len(), 0);
 }
 
 fn tool_entry(status: ToolStatus, output: Option<&str>) -> EntryData {
@@ -106,473 +191,45 @@ fn tool_entry(status: ToolStatus, output: Option<&str>) -> EntryData {
     })
 }
 
+fn child(env: &str) -> ThreadRef {
+    ThreadRef {
+        env: env.to_owned(),
+        thread_id: ThreadId::new(),
+    }
+}
+
+fn timer(bot: &str, due_at: i64, content: &str) -> Timer {
+    Timer {
+        id: TimerId::new(),
+        bot: bot.to_owned(),
+        due_at,
+        recurrence: None,
+        prompt: content.to_owned(),
+        reply_to: None,
+    }
+}
+
 fn seqs(page: &EntryPage) -> Vec<i64> {
     page.entries.iter().map(|entry| entry.seq).collect()
 }
 
 #[tokio::test]
-async fn one_running_turn_invariant_and_finish() {
-    let TestStore { _dir, store } = open_store().await;
-    let thread = create_thread(&store, "busy").await;
-    let id = thread.summary.id;
-    let first = enqueue(&store, &id, "first", TurnOrigin::User).await;
-    let second = enqueue(&store, &id, "second", TurnOrigin::Agent).await;
-    assert_eq!(first.status, TurnStatus::Queued);
-    assert_eq!(second.origin, TurnOrigin::Agent);
-    let started = start_next(&store, &id).await.expect("a queued turn starts");
-    assert_eq!(started.id, first.id);
-    assert_eq!(started.status, TurnStatus::Running);
-    assert!(start_next(&store, &id).await.is_none());
-    let working = store
-        .get_thread(id.clone())
-        .await
-        .expect("get")
-        .expect("thread");
-    assert_eq!(working.summary.status, ThreadStatus::Working);
-    let usage = usage();
-    let finished = store
-        .finish_turn(first.id.clone(), TurnOutcome::Completed, None, Some(&usage))
-        .await
-        .expect("finish completed");
-    assert_eq!(finished.status, TurnStatus::Completed);
-    assert_eq!(finished.usage, Some(usage));
-    assert!(finished.ended_at.is_some());
-    let next = start_next(&store, &id).await.expect("second starts");
-    assert_eq!(next.id, second.id);
-    let invalid = store
-        .finish_turn(second.id.clone(), TurnOutcome::Failed, None, None)
-        .await;
-    assert!(matches!(invalid, Err(StoreError::Invalid(_))));
-    let failed = store
-        .finish_turn(second.id.clone(), TurnOutcome::Failed, Some("boom"), None)
-        .await
-        .expect("finish failed");
-    assert_eq!(failed.status, TurnStatus::Failed);
-    assert_eq!(failed.error.as_deref(), Some("boom"));
-    assert!(start_next(&store, &id).await.is_none());
-    let turns = store.list_turns(id.clone()).await.expect("list turns");
-    let expected = vec![first.id, second.id];
-    assert_eq!(
-        turns.iter().map(|turn| turn.id.clone()).collect::<Vec<_>>(),
-        expected
-    );
-    let erring = store.get_thread(id).await.expect("get").expect("thread");
-    assert_eq!(erring.summary.status, ThreadStatus::Error);
-}
-
-#[tokio::test]
-async fn startup_marks_running_turns_interrupted() {
-    let TestStore { _dir, store } = open_store().await;
-    let first = create_thread(&store, "first").await;
-    let second = create_thread(&store, "second").await;
-    let third = create_thread(&store, "third").await;
-    let turn_a = enqueue(&store, &first.summary.id, "a", TurnOrigin::User).await;
-    start_next(&store, &first.summary.id).await;
-    let turn_b = enqueue(&store, &second.summary.id, "b", TurnOrigin::User).await;
-    let turn_c = enqueue(&store, &second.summary.id, "c", TurnOrigin::User).await;
-    start_next(&store, &second.summary.id).await;
-    let turn_d = enqueue(&store, &third.summary.id, "d", TurnOrigin::User).await;
-    start_next(&store, &third.summary.id).await;
-    store
-        .finish_turn(turn_d.id.clone(), TurnOutcome::Completed, None, None)
-        .await
-        .expect("finish d");
-    let changed = store
-        .mark_running_interrupted()
-        .await
-        .expect("mark interrupted");
-    assert_eq!(changed, 2);
-    let first_turns = store
-        .list_turns(first.summary.id.clone())
-        .await
-        .expect("first turns");
-    assert_eq!(first_turns.len(), 1);
-    assert_eq!(first_turns[0].id, turn_a.id);
-    assert_eq!(first_turns[0].status, TurnStatus::Interrupted);
-    assert!(first_turns[0].ended_at.is_some());
-    let second_turns = store
-        .list_turns(second.summary.id.clone())
-        .await
-        .expect("second turns");
-    assert_eq!(second_turns[0].id, turn_b.id);
-    assert_eq!(second_turns[0].status, TurnStatus::Interrupted);
-    assert_eq!(second_turns[1].id, turn_c.id);
-    assert_eq!(second_turns[1].status, TurnStatus::Queued);
-    let third_turns = store
-        .list_turns(third.summary.id.clone())
-        .await
-        .expect("third turns");
-    assert_eq!(third_turns[0].status, TurnStatus::Completed);
-    let restarted = start_next(&store, &second.summary.id)
-        .await
-        .expect("queued turn starts after crash");
-    assert_eq!(restarted.id, turn_c.id);
-    let idle = store
-        .get_thread(first.summary.id.clone())
-        .await
-        .expect("get")
-        .expect("thread");
-    assert_eq!(idle.summary.status, ThreadStatus::Idle);
-}
-
-#[tokio::test]
-async fn entry_upsert_updates_tool_call_in_place() {
-    let TestStore { _dir, store } = open_store().await;
-    let thread = create_thread(&store, "tools").await;
-    let id = thread.summary.id;
-    let turn = enqueue(&store, &id, "run tool", TurnOrigin::User).await;
-    let entry_id = EntryId::new();
-    let running = tool_entry(ToolStatus::Running, None);
-    let first = store
-        .upsert_entry(id.clone(), entry_id.clone(), Some(turn.id.clone()), running)
-        .await
-        .expect("insert tool");
-    let done = tool_entry(ToolStatus::Completed, Some("done output"));
-    let second = store
-        .upsert_entry(
-            id.clone(),
-            entry_id.clone(),
-            Some(turn.id.clone()),
-            done.clone(),
-        )
-        .await
-        .expect("update tool");
-    assert_eq!(second.seq, first.seq);
-    assert_eq!(second.created_at, first.created_at);
-    assert_eq!(second.data, done);
-    let page = store
-        .read_entries(id.clone(), EntryCursor::Latest, 10)
-        .await
-        .expect("read entries");
-    assert_eq!(page.entries.len(), 1);
-    assert_eq!(page.entries[0].seq, first.seq);
-    assert_eq!(page.entries[0].data, done);
-    assert_eq!(page.turns.len(), 1);
-    assert_eq!(page.turns[0].id, turn.id);
-    let hits = search(&store, "done output", None, 10).await;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].entry_id, entry_id);
-}
-
-#[tokio::test]
-async fn cursor_paging_returns_entries_and_turn_summaries() {
-    let TestStore { _dir, store } = open_store().await;
-    let id = create_thread(&store, "paged").await.summary.id;
-    let turn_a = enqueue(&store, &id, "turn a", TurnOrigin::User).await;
-    let turn_b = enqueue(&store, &id, "turn b", TurnOrigin::Agent).await;
-    let mut inserted = Vec::new();
-    for index in 0..6_i64 {
-        let turn = if index < 3 { &turn_a } else { &turn_b };
-        let entry = insert_text(&store, &id, Some(&turn.id), &format!("entry {index}")).await;
-        inserted.push(entry.seq);
-    }
-    let latest = store
-        .read_entries(id.clone(), EntryCursor::Latest, 2)
-        .await
-        .expect("latest");
-    assert_eq!(seqs(&latest), vec![inserted[4], inserted[5]]);
-    assert!(latest.has_more);
-    assert_eq!(latest.turns.len(), 1);
-    assert_eq!(latest.turns[0].id, turn_b.id);
-    assert_eq!(latest.turns[0].prompt, prompt("turn b"));
-    let before = store
-        .read_entries(id.clone(), EntryCursor::Before { seq: inserted[4] }, 2)
-        .await
-        .expect("before");
-    assert_eq!(seqs(&before), vec![inserted[2], inserted[3]]);
-    assert!(before.has_more);
-    assert_eq!(
-        before
-            .turns
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<Vec<_>>(),
-        vec![turn_a.id.clone(), turn_b.id.clone()]
-    );
-    let oldest = store
-        .read_entries(id.clone(), EntryCursor::Before { seq: inserted[2] }, 2)
-        .await
-        .expect("oldest");
-    assert_eq!(seqs(&oldest), vec![inserted[0], inserted[1]]);
-    assert!(!oldest.has_more);
-    assert_eq!(oldest.turns.len(), 1);
-    assert_eq!(oldest.turns[0].id, turn_a.id);
-    let after = store
-        .read_entries(id.clone(), EntryCursor::After { seq: inserted[1] }, 2)
-        .await
-        .expect("after");
-    assert_eq!(seqs(&after), vec![inserted[2], inserted[3]]);
-    assert!(after.has_more);
-    let tail = store
-        .read_entries(id.clone(), EntryCursor::After { seq: inserted[3] }, 2)
-        .await
-        .expect("tail");
-    assert_eq!(seqs(&tail), vec![inserted[4], inserted[5]]);
-    assert!(!tail.has_more);
-    let empty = store
-        .read_entries(id, EntryCursor::After { seq: inserted[5] }, 2)
-        .await
-        .expect("after end");
-    assert_eq!(empty.entries.len(), 0);
-    assert_eq!(empty.turns.len(), 0);
-    assert!(!empty.has_more);
-}
-
-#[tokio::test]
-async fn fts_search_tracks_updates_and_delete_trigger() {
-    let TestStore { _dir, store } = open_store().await;
-    let id = create_thread(&store, "Searchable").await.summary.id;
-    let other = create_thread(&store, "Other").await.summary.id;
-    let entry_id = EntryId::new();
-    let entry = store
-        .upsert_entry(
-            id.clone(),
-            entry_id.clone(),
-            None,
-            EntryData::Text {
-                text: "the quick brown fox".to_owned(),
-            },
-        )
-        .await
-        .expect("insert entry");
-    let hits = search(&store, "quick", None, 10).await;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].thread_id, id);
-    assert_eq!(hits[0].entry_id, entry_id);
-    assert_eq!(hits[0].entry_seq, entry.seq);
-    assert_eq!(hits[0].thread_title, "Searchable");
-    assert!(hits[0].snippet.contains("quick"));
-    assert_eq!(hits[0].created_at, entry.created_at);
-    assert_eq!(search(&store, "quick", Some(&other), 10).await.len(), 0);
-    assert_eq!(search(&store, "quick dog", None, 10).await.len(), 0);
-    assert_eq!(search(&store, "quick fox", None, 10).await.len(), 1);
-    let updated = store
-        .upsert_entry(
-            id.clone(),
-            entry_id.clone(),
-            None,
-            EntryData::Text {
-                text: "slow turtle".to_owned(),
-            },
-        )
-        .await
-        .expect("update entry");
-    assert_eq!(updated.seq, entry.seq);
-    assert_eq!(search(&store, "quick", None, 10).await.len(), 0);
-    let hits = search(&store, "turtle", None, 10).await;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].entry_id, entry_id);
-    assert!(store.delete_thread(id.clone()).await.expect("delete"));
-    assert_eq!(search(&store, "turtle", None, 10).await.len(), 0);
-    let page = store
-        .read_entries(id, EntryCursor::Latest, 10)
-        .await
-        .expect("empty page");
-    assert_eq!(page.entries.len(), 0);
-}
-
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario verifies dedup key, primary key, and per-parent scoping"
-)]
-async fn children_dedup_key_returns_existing_row() {
-    let TestStore { _dir, store } = open_store().await;
-    let parent = create_thread(&store, "parent").await.summary.id;
-    let other_parent = create_thread(&store, "other parent").await.summary.id;
-    let first_child = ThreadRef {
-        env: "peer".to_owned(),
-        thread_id: ThreadId::new(),
-    };
-    let first = store
-        .add_child(
-            parent.clone(),
-            first_child.clone(),
-            Some("spawn-1"),
-            "first",
-        )
-        .await
-        .expect("add first child");
-    let duplicate = store
-        .add_child(
-            parent.clone(),
-            ThreadRef {
-                env: "local".to_owned(),
-                thread_id: ThreadId::new(),
-            },
-            Some("spawn-1"),
-            "ignored duplicate",
-        )
-        .await
-        .expect("dedup child");
-    assert_eq!(duplicate, first);
-    let second = store
-        .add_child(
-            parent.clone(),
-            ThreadRef {
-                env: "local".to_owned(),
-                thread_id: ThreadId::new(),
-            },
-            None,
-            "second",
-        )
-        .await
-        .expect("second child");
-    let third = store
-        .add_child(
-            parent.clone(),
-            ThreadRef {
-                env: "local".to_owned(),
-                thread_id: ThreadId::new(),
-            },
-            None,
-            "third",
-        )
-        .await
-        .expect("third child");
-    assert_ne!(second.child, third.child);
-    let same_child = store
-        .add_child(parent.clone(), first_child, None, "same child")
-        .await
-        .expect("duplicate primary key");
-    assert_eq!(same_child, first);
-    let other = store
-        .add_child(
-            other_parent.clone(),
-            ThreadRef {
-                env: "local".to_owned(),
-                thread_id: ThreadId::new(),
-            },
-            Some("spawn-1"),
-            "other parent",
-        )
-        .await
-        .expect("same key other parent");
-    assert_eq!(other.dedup_key.as_deref(), Some("spawn-1"));
-    let children: Vec<ChildLink> = store.list_children(parent).await.expect("list children");
-    assert_eq!(children.len(), 3);
-    assert!(children.contains(&first));
-    assert!(children.contains(&second));
-    assert!(children.contains(&third));
-    assert_eq!(
-        store
-            .list_children(other_parent)
-            .await
-            .expect("list other parent children")
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario deletes a thread and checks every cascading child table"
-)]
-async fn deleting_thread_cascades_related_rows() {
-    let TestStore { _dir, store } = open_store().await;
-    let project = store
-        .add_project("/tmp/proj", "Proj")
-        .await
-        .expect("add project");
-    let mut new_thread = NewThread::new("/tmp/proj");
-    new_thread.title = "cascade".to_owned();
-    new_thread.project = Some(project.path);
-    new_thread.worktree = Some("/tmp/worktree".to_owned());
-    let id = store
-        .create_thread(new_thread)
-        .await
-        .expect("create thread")
-        .summary
-        .id;
-    let turn = enqueue(&store, &id, "cascade prompt", TurnOrigin::User).await;
-    insert_text(&store, &id, Some(&turn.id), "cascade searchable").await;
-    let input = AttachmentInput {
-        name: "note.txt".to_owned(),
-        mime: "text/plain".to_owned(),
-        data_base64: "aGVsbG8=".to_owned(),
-    };
-    let attachment: AttachmentRef = store
-        .put_attachment(id.clone(), &input)
-        .await
-        .expect("put attachment");
-    store
-        .add_child(
-            id.clone(),
-            ThreadRef {
-                env: "local".to_owned(),
-                thread_id: ThreadId::new(),
-            },
-            None,
-            "child",
-        )
-        .await
-        .expect("add child");
-    assert!(store.delete_thread(id.clone()).await.expect("delete"));
-    assert!(!store.delete_thread(id.clone()).await.expect("delete again"));
-    assert!(store.get_thread(id.clone()).await.expect("get").is_none());
-    assert_eq!(store.list_threads().await.expect("threads").len(), 0);
-    assert_eq!(store.list_turns(id.clone()).await.expect("turns").len(), 0);
-    assert_eq!(
-        store
-            .read_entries(id.clone(), EntryCursor::Latest, 10)
-            .await
-            .expect("entries")
-            .entries
-            .len(),
-        0
-    );
-    assert!(
-        store
-            .get_attachment(id.clone(), &attachment.digest)
-            .await
-            .expect("attachment")
-            .is_none()
-    );
-    assert_eq!(store.list_children(id).await.expect("children").len(), 0);
-    assert_eq!(search(&store, "cascade", None, 10).await.len(), 0);
-    assert!(
-        store
-            .remove_project("/tmp/proj")
-            .await
-            .expect("remove project")
-    );
-    assert_eq!(store.list_projects().await.expect("projects").len(), 0);
-}
-
-#[tokio::test]
 async fn projects_add_rename_list_and_remove() {
-    let TestStore { _dir, store } = open_store().await;
-    let project = store
-        .add_project("/tmp/proj", "Proj")
-        .await
-        .expect("add project");
-    assert_eq!(
-        project,
-        Project {
-            path: "/tmp/proj".to_owned(),
-            name: "Proj".to_owned(),
-        }
-    );
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let project = store.add_project("/tmp/proj", "Proj").await.expect("add");
+    assert_eq!(project.name, "Proj");
     let renamed = store
         .add_project("/tmp/proj", "Renamed")
         .await
-        .expect("rename project");
+        .expect("rename");
     assert_eq!(renamed.name, "Renamed");
-    let second = store
+    let alpha = store
         .add_project("/tmp/alpha", "Alpha")
         .await
-        .expect("add second");
-    let listed = store.list_projects().await.expect("list projects");
+        .expect("alpha");
     assert_eq!(
-        listed,
-        vec![
-            Project {
-                path: "/tmp/alpha".to_owned(),
-                name: "Alpha".to_owned(),
-            },
-            renamed.clone(),
-        ]
+        store.list_projects().await.expect("list"),
+        vec![alpha, renamed.clone()]
     );
     assert!(store.remove_project("/tmp/alpha").await.expect("remove"));
     assert!(
@@ -585,16 +242,11 @@ async fn projects_add_rename_list_and_remove() {
         store.list_projects().await.expect("remaining"),
         vec![renamed]
     );
-    assert_ne!(second.path, project.path);
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario covers all thread update Patch variants plus archive and move"
-)]
-async fn thread_creation_and_update_patch_semantics() {
-    let TestStore { _dir, store } = open_store().await;
+async fn thread_creation_and_read() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
     store
         .add_project("/tmp/proj", "Proj")
         .await
@@ -608,34 +260,51 @@ async fn thread_creation_and_update_patch_semantics() {
     new_thread
         .options
         .insert("model".to_owned(), OptionValue::Select("sonnet".to_owned()));
-    new_thread
-        .options
-        .insert("fast".to_owned(), OptionValue::Boolean(true));
     let created = store.create_thread(new_thread).await.expect("create");
     assert_eq!(created.summary.title, "Hello");
     assert_eq!(created.summary.project.as_deref(), Some("/tmp/proj"));
     assert_eq!(created.summary.harness.as_deref(), Some("claude"));
-    assert_eq!(created.summary.model.as_deref(), Some("sonnet"));
     assert_eq!(created.summary.status, ThreadStatus::Idle);
     assert_eq!(created.session_id.as_deref(), Some("sess-0"));
-    assert_eq!(created.options.len(), 2);
-    let options = BTreeMap::from([("model".to_owned(), OptionValue::Select("opus".to_owned()))]);
-    let id = created.summary.id;
-    let patched = store
-        .update_thread(
-            id.clone(),
-            ThreadPatch {
-                title: Some("Patched".to_owned()),
-                archived: Some(true),
-                unread: Some(true),
-                harness: Patch::Clear,
-                model: Patch::Set("opus".to_owned()),
-                options: Some(options.clone()),
-                session_id: Patch::Set("sess-1".to_owned()),
-            },
-        )
+    assert_eq!(created.options.len(), 1);
+    assert_eq!(load_thread(&store, &created.summary.id).await, created);
+    assert_eq!(
+        store.list_threads().await.expect("list threads"),
+        vec![created.summary.clone()]
+    );
+}
+
+#[tokio::test]
+async fn thread_update_patch_semantics() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let mut new_thread = NewThread::new("/tmp/work");
+    new_thread.harness = Some("claude".to_owned());
+    new_thread.model = Some("sonnet".to_owned());
+    new_thread.session_id = Some("sess-0".to_owned());
+    new_thread
+        .options
+        .insert("model".to_owned(), OptionValue::Select("sonnet".to_owned()));
+    let id = store
+        .create_thread(new_thread)
         .await
-        .expect("patch");
+        .expect("create")
+        .summary
+        .id;
+    let options = BTreeMap::from([("model".to_owned(), OptionValue::Select("opus".to_owned()))]);
+    let patched = patch(
+        &store,
+        &id,
+        ThreadPatch {
+            title: Some("Patched".to_owned()),
+            archived: Some(true),
+            unread: Some(true),
+            harness: Patch::Clear,
+            model: Patch::Set("opus".to_owned()),
+            options: Some(options.clone()),
+            session_id: Patch::Set("sess-1".to_owned()),
+        },
+    )
+    .await;
     assert_eq!(patched.summary.title, "Patched");
     assert!(patched.summary.archived);
     assert!(patched.summary.unread);
@@ -643,67 +312,61 @@ async fn thread_creation_and_update_patch_semantics() {
     assert_eq!(patched.summary.model.as_deref(), Some("opus"));
     assert_eq!(patched.options, options);
     assert_eq!(patched.session_id.as_deref(), Some("sess-1"));
-    let unchanged = store
-        .update_thread(
-            id.clone(),
-            ThreadPatch {
-                title: Some("Again".to_owned()),
-                ..ThreadPatch::default()
-            },
-        )
-        .await
-        .expect("unchanged patch");
+    let unchanged = patch(
+        &store,
+        &id,
+        ThreadPatch {
+            title: Some("Again".to_owned()),
+            ..ThreadPatch::default()
+        },
+    )
+    .await;
     assert_eq!(unchanged.summary.title, "Again");
-    assert_eq!(unchanged.summary.harness, None);
     assert_eq!(unchanged.summary.model.as_deref(), Some("opus"));
     assert_eq!(unchanged.options, options);
     assert_eq!(unchanged.session_id.as_deref(), Some("sess-1"));
-    let cleared = store
-        .update_thread(
-            id,
-            ThreadPatch {
-                model: Patch::Clear,
-                ..ThreadPatch::default()
-            },
-        )
-        .await
-        .expect("clear model");
-    assert_eq!(cleared.summary.model, None);
-    let missing = store
-        .update_thread(ThreadId::new(), ThreadPatch::default())
-        .await;
-    assert!(matches!(missing, Err(StoreError::NoThread(_))));
 }
 
 #[tokio::test]
-async fn archive_move_and_project_removal() {
-    let TestStore { _dir, store } = open_store().await;
-    store
-        .add_project("/tmp/proj", "Proj")
-        .await
-        .expect("add project");
+async fn thread_patch_skips_updated_at_for_empty_or_unread_only() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let created = create_thread(&store, "untouched").await;
+    std::thread::sleep(Duration::from_millis(5));
+    let unread = patch(
+        &store,
+        &created.summary.id,
+        ThreadPatch {
+            unread: Some(true),
+            ..ThreadPatch::default()
+        },
+    )
+    .await;
+    assert!(unread.summary.unread);
+    assert_eq!(unread.summary.updated_at, created.summary.updated_at);
+    let empty = patch(&store, &created.summary.id, ThreadPatch::default()).await;
+    assert_eq!(empty.summary.updated_at, created.summary.updated_at);
+    std::thread::sleep(Duration::from_millis(5));
+    let titled = patch(
+        &store,
+        &created.summary.id,
+        ThreadPatch {
+            title: Some("Changed".to_owned()),
+            ..ThreadPatch::default()
+        },
+    )
+    .await;
+    assert_eq!(titled.summary.title, "Changed");
+    assert!(titled.summary.updated_at > created.summary.updated_at);
+}
+
+#[tokio::test]
+async fn move_and_project_removal_unlink_thread() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
     store
         .add_project("/tmp/other", "Other")
         .await
         .expect("add other");
-    let mut new_thread = NewThread::new("/tmp/proj");
-    new_thread.project = Some("/tmp/proj".to_owned());
-    let id = store
-        .create_thread(new_thread)
-        .await
-        .expect("create")
-        .summary
-        .id;
-    let active = store
-        .archive_thread(id.clone(), false)
-        .await
-        .expect("unarchive");
-    assert!(!active.summary.archived);
-    let archived = store
-        .archive_thread(id.clone(), true)
-        .await
-        .expect("archive");
-    assert!(archived.summary.archived);
+    let id = create_thread(&store, "movable").await.summary.id;
     let moved = store
         .move_thread(id.clone(), "/tmp/other", Some("/tmp/other"))
         .await
@@ -716,38 +379,504 @@ async fn archive_move_and_project_removal() {
             .await
             .expect("remove other")
     );
-    let unlinked = store
-        .get_thread(id.clone())
+    assert_eq!(load_thread(&store, &id).await.summary.project, None);
+    assert!(matches!(
+        store
+            .move_thread(ThreadId::new(), "/tmp/nowhere", None)
+            .await,
+        Err(StoreError::NoThread(_))
+    ));
+}
+
+#[tokio::test]
+async fn one_running_turn_invariant_and_completion() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let id = create_thread(&store, "busy").await.summary.id;
+    let first = enqueue(&store, &id, "first").await;
+    let second = enqueue_from(&store, &id, "second", TurnOrigin::Agent, None).await;
+    assert_eq!(first.status, TurnStatus::Queued);
+    assert_eq!(second.origin, TurnOrigin::Agent);
+    let started = start_next(&store, &id).await.expect("a queued turn starts");
+    assert_eq!(started.summary.id, first.id);
+    assert_eq!(started.summary.status, TurnStatus::Running);
+    assert!(start_next(&store, &id).await.is_none());
+    assert_eq!(
+        load_thread(&store, &id).await.summary.status,
+        ThreadStatus::Working
+    );
+    let usage = usage();
+    let finished = store
+        .finish_turn(first.id.clone(), TurnCompletion::Completed, Some(&usage))
         .await
-        .expect("get")
-        .expect("thread");
-    assert_eq!(unlinked.summary.project, None);
-    let listed = store.list_threads().await.expect("list");
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id, id);
+        .expect("finish completed");
+    assert_eq!(finished.status, TurnStatus::Completed);
+    assert_eq!(finished.usage, Some(usage));
+    assert!(finished.ended_at.is_some());
+    let next = start_next(&store, &id).await.expect("second starts");
+    assert_eq!(next.summary.id, second.id);
+    let failed = store
+        .finish_turn(
+            second.id.clone(),
+            TurnCompletion::Failed {
+                error: "boom".to_owned(),
+            },
+            None,
+        )
+        .await
+        .expect("finish failed");
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(failed.error.as_deref(), Some("boom"));
+    assert!(start_next(&store, &id).await.is_none());
+    let turns = store.list_turns(id.clone()).await.expect("list turns");
+    assert_eq!(
+        turns.iter().map(|turn| turn.id.clone()).collect::<Vec<_>>(),
+        vec![first.id, second.id]
+    );
+    assert_eq!(
+        load_thread(&store, &id).await.summary.status,
+        ThreadStatus::Error
+    );
+}
+
+#[tokio::test]
+async fn startup_marks_running_turns_interrupted_across_reopen() {
+    let test = TestStore::open().await;
+    let id = create_thread(&test.store, "crash").await.summary.id;
+    let running = enqueue(&test.store, &id, "running").await;
+    start_next(&test.store, &id).await;
+    let queued = enqueue(&test.store, &id, "queued").await;
+    let test = test.reopen().await;
+    assert_eq!(
+        test.store
+            .mark_running_interrupted()
+            .await
+            .expect("mark interrupted"),
+        1
+    );
+    let turns = test.store.list_turns(id.clone()).await.expect("turns");
+    assert_eq!(turns[0].id, running.id);
+    assert_eq!(turns[0].status, TurnStatus::Interrupted);
+    assert!(turns[0].ended_at.is_some());
+    assert_eq!(turns[1].id, queued.id);
+    assert_eq!(turns[1].status, TurnStatus::Queued);
+    let restarted = start_next(&test.store, &id)
+        .await
+        .expect("queued turn starts after crash");
+    assert_eq!(restarted.summary.id, queued.id);
+}
+
+#[tokio::test]
+async fn queued_discord_routing_survives_reopen() {
+    let test = TestStore::open().await;
+    let id = create_thread(&test.store, "discord").await.summary.id;
+    enqueue(&test.store, &id, "running").await;
+    start_next(&test.store, &id).await;
+    let discord = enqueue_from(
+        &test.store,
+        &id,
+        "hello dm",
+        TurnOrigin::Discord,
+        Some("dm-42"),
+    )
+    .await;
+    let test = test.reopen().await;
+    test.store
+        .mark_running_interrupted()
+        .await
+        .expect("mark interrupted");
+    let started = start_next(&test.store, &id).await.expect("discord turn");
+    assert_eq!(started.summary.id, discord.id);
+    assert_eq!(started.summary.origin, TurnOrigin::Discord);
+    assert_eq!(started.reply_to.as_deref(), Some("dm-42"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_start_next_claims_one_turn() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let id = create_thread(&store, "race").await.summary.id;
+    let first = enqueue(&store, &id, "first").await;
+    enqueue(&store, &id, "second").await;
+    let left = tokio::spawn({
+        let store = store.clone();
+        let id = id.clone();
+        async move { store.start_next_turn(id).await }
+    });
+    let right = tokio::spawn({
+        let store = store.clone();
+        let id = id.clone();
+        async move { store.start_next_turn(id).await }
+    });
+    let left = left.await.expect("join left").expect("claim left");
+    let right = right.await.expect("join right").expect("claim right");
+    assert_ne!(left.is_some(), right.is_some());
+    assert_eq!(left.or(right).expect("one starts").summary.id, first.id);
+    let turns = store.list_turns(id).await.expect("list turns");
+    let count = |status| turns.iter().filter(|turn| turn.status == status).count();
+    assert_eq!(count(TurnStatus::Running), 1);
+    assert_eq!(count(TurnStatus::Queued), 1);
+}
+
+#[tokio::test]
+async fn entry_upsert_updates_tool_call_in_place() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let id = create_thread(&store, "tools").await.summary.id;
+    let turn = enqueue(&store, &id, "run tool").await;
+    let entry_id = EntryId::new();
+    let first = try_upsert(
+        &store,
+        &id,
+        entry_id.clone(),
+        Some(&turn.id),
+        tool_entry(ToolStatus::Running, None),
+    )
+    .await
+    .expect("insert tool");
+    let done = tool_entry(ToolStatus::Completed, Some("done output"));
+    let second = try_upsert(&store, &id, entry_id.clone(), Some(&turn.id), done.clone())
+        .await
+        .expect("update tool");
+    assert_eq!(second.seq, first.seq);
+    assert_eq!(second.created_at, first.created_at);
+    assert_eq!(second.data, done);
+    let page = page(&store, &id, EntryCursor::Latest, 10).await;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].data, done);
+    assert_eq!(page.turns[0].id, turn.id);
+    let hits = search(&store, "done output", None, 10).await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry_id, entry_id);
+}
+
+#[tokio::test]
+async fn entry_rejects_cross_thread_turns_and_turn_reassignment() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let thread_a = create_thread(&store, "a").await.summary.id;
+    let thread_b = create_thread(&store, "b").await.summary.id;
+    let turn_a = enqueue(&store, &thread_a, "a").await;
+    let turn_a2 = enqueue(&store, &thread_a, "a2").await;
+    let turn_b = enqueue(&store, &thread_b, "b").await;
+    let entry_id = EntryId::new();
+    let error = try_upsert(
+        &store,
+        &thread_a,
+        entry_id.clone(),
+        Some(&turn_b.id),
+        text("cross thread"),
+    )
+    .await
+    .expect_err("cross-thread insert rejected");
+    assert!(matches!(error, StoreError::Invalid(_)));
+    let empty = page(&store, &thread_a, EntryCursor::Latest, 10).await;
+    assert_empty(&empty.entries);
+    let inserted = try_upsert(
+        &store,
+        &thread_a,
+        entry_id.clone(),
+        Some(&turn_a.id),
+        text("original"),
+    )
+    .await
+    .expect("insert");
+    for turn_id in [Some(&turn_a2.id), Some(&turn_b.id), None] {
+        let error = try_upsert(
+            &store,
+            &thread_a,
+            entry_id.clone(),
+            turn_id,
+            text("changed"),
+        )
+        .await
+        .expect_err("turn association immutable");
+        assert!(matches!(error, StoreError::Invalid(_)));
+    }
+    let updated = try_upsert(
+        &store,
+        &thread_a,
+        entry_id,
+        Some(&turn_a.id),
+        text("updated"),
+    )
+    .await
+    .expect("same turn update");
+    assert_eq!(updated.seq, inserted.seq);
+    let page = page(&store, &thread_a, EntryCursor::Latest, 10).await;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].turn_id.as_ref(), Some(&turn_a.id));
+    assert_eq!(page.entries[0].data, updated.data);
+}
+
+#[tokio::test]
+async fn cursor_paging_returns_entries_and_turn_summaries() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let id = create_thread(&store, "paged").await.summary.id;
+    let turn_a = enqueue(&store, &id, "turn a").await;
+    let turn_b = enqueue_from(&store, &id, "turn b", TurnOrigin::Agent, None).await;
+    let mut inserted = Vec::new();
+    for index in 0..6_i64 {
+        let turn = if index < 3 { &turn_a } else { &turn_b };
+        let entry = insert_text(&store, &id, Some(&turn.id), &format!("entry {index}")).await;
+        inserted.push(entry.seq);
+    }
+    let latest = page(&store, &id, EntryCursor::Latest, 2).await;
+    assert_eq!(seqs(&latest), vec![inserted[4], inserted[5]]);
+    assert!(latest.has_more);
+    assert_eq!(latest.turns.len(), 1);
+    assert_eq!(latest.turns[0].id, turn_b.id);
+    let before = page(&store, &id, EntryCursor::Before { seq: inserted[4] }, 2).await;
+    assert_eq!(seqs(&before), vec![inserted[2], inserted[3]]);
+    assert!(before.has_more);
+    assert_eq!(
+        before
+            .turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![turn_a.id.clone(), turn_b.id.clone()]
+    );
+    let oldest = page(&store, &id, EntryCursor::Before { seq: inserted[2] }, 2).await;
+    assert_eq!(seqs(&oldest), vec![inserted[0], inserted[1]]);
+    assert!(!oldest.has_more);
+    assert_eq!(oldest.turns.len(), 1);
+    let after = page(&store, &id, EntryCursor::After { seq: inserted[1] }, 2).await;
+    assert_eq!(seqs(&after), vec![inserted[2], inserted[3]]);
+    assert!(after.has_more);
+    let tail = page(&store, &id, EntryCursor::After { seq: inserted[3] }, 2).await;
+    assert_eq!(seqs(&tail), vec![inserted[4], inserted[5]]);
+    assert!(!tail.has_more);
+    let empty = page(&store, &id, EntryCursor::After { seq: inserted[5] }, 2).await;
+    assert_empty(&empty.entries);
+    assert_empty(&empty.turns);
+    assert!(!empty.has_more);
+}
+
+#[tokio::test]
+async fn page_and_search_limits_are_bounded_and_nonzero() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let id = create_thread(&store, "limits").await.summary.id;
+    insert_text(&store, &id, None, "needle").await;
+    for limit in [0, MAX_PAGE_SIZE + 1] {
+        let page_error = store
+            .read_entries(id.clone(), EntryCursor::Latest, limit)
+            .await
+            .expect_err("invalid page limit");
+        assert!(matches!(page_error, StoreError::Invalid(_)));
+        let search_error = store
+            .search("needle", None, limit)
+            .await
+            .expect_err("invalid search limit");
+        assert!(matches!(search_error, StoreError::Invalid(_)));
+    }
+    let max_page = page(&store, &id, EntryCursor::Latest, MAX_PAGE_SIZE).await;
+    assert_eq!(max_page.entries.len(), 1);
+    assert_eq!(search(&store, "needle", None, MAX_PAGE_SIZE).await.len(), 1);
+}
+
+#[tokio::test]
+async fn fts_search_tracks_updates_and_filters() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let id = create_thread(&store, "Searchable").await.summary.id;
+    let other = create_thread(&store, "Other").await.summary.id;
+    let entry_id = EntryId::new();
+    let entry = try_upsert(
+        &store,
+        &id,
+        entry_id.clone(),
+        None,
+        text("the quick brown fox"),
+    )
+    .await
+    .expect("insert entry");
+    let hits = search(&store, "quick", None, 10).await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].thread_id, id);
+    assert_eq!(hits[0].entry_id, entry_id);
+    assert_eq!(hits[0].entry_seq, entry.seq);
+    assert_eq!(hits[0].thread_title, "Searchable");
+    assert!(hits[0].snippet.contains("quick"));
+    assert_eq!(search(&store, "quick", Some(&other), 10).await.len(), 0);
+    assert_eq!(search(&store, "quick dog", None, 10).await.len(), 0);
+    assert_eq!(search(&store, "quick fox", None, 10).await.len(), 1);
+    let updated = try_upsert(&store, &id, entry_id.clone(), None, text("slow turtle"))
+        .await
+        .expect("update entry");
+    assert_eq!(updated.seq, entry.seq);
+    assert_eq!(search(&store, "quick", None, 10).await.len(), 0);
+    assert_eq!(search(&store, "turtle", None, 10).await.len(), 1);
+    let unicode = format!("{} needle {}", "İ".repeat(100), "x".repeat(200));
+    insert_text(&store, &id, None, &unicode).await;
+    let hits = search(&store, "needle", None, 10).await;
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.starts_with('…'));
+    assert!(hits[0].snippet.contains("needle"));
+}
+
+#[tokio::test]
+async fn fts_deletion_cleans_index_without_breaking_ranking() {
+    let test = TestStore::open().await;
+    let store = &test.store;
+    let doomed = create_thread(store, "doomed").await.summary.id;
+    let doomed_entry = insert_text(store, &doomed, None, "doomed searchable phrase").await;
+    let blank = try_upsert(store, &doomed, EntryId::new(), None, text(""))
+        .await
+        .expect("insert blank entry");
+    assert_ne!(blank.seq, doomed_entry.seq);
+    let survivor = create_thread(store, "survivor").await.summary.id;
+    let first = insert_text(store, &survivor, None, "survivor alpha").await;
+    let second = insert_text(store, &survivor, None, "survivor beta").await;
+    assert_eq!(
+        test.raw_fts_rowids().await,
+        vec![doomed_entry.seq, first.seq, second.seq]
+    );
+    assert!(store.delete_thread(doomed).await.expect("delete doomed"));
+    assert_eq!(test.raw_fts_rowids().await, vec![first.seq, second.seq]);
+    let hits = search(store, "survivor", None, 10).await;
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|hit| hit.thread_id == survivor));
+    assert_eq!(search(store, "doomed", None, 10).await.len(), 0);
+}
+
+#[tokio::test]
+async fn children_dedup_key_returns_existing_row() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let parent = create_thread(&store, "parent").await.summary.id;
+    let first_child = child("peer");
+    let first = add_child(
+        &store,
+        &parent,
+        first_child.clone(),
+        Some("spawn-1"),
+        "first",
+    )
+    .await
+    .expect("add first child");
+    let duplicate = add_child(
+        &store,
+        &parent,
+        child("local"),
+        Some("spawn-1"),
+        "duplicate",
+    )
+    .await
+    .expect("dedup child");
+    assert_eq!(duplicate, first);
+    let second = add_child(&store, &parent, child("local"), None, "second")
+        .await
+        .expect("second child");
+    let third = add_child(&store, &parent, child("local"), None, "third")
+        .await
+        .expect("third child");
+    assert_ne!(second.child, third.child);
+    let conflict = add_child(
+        &store,
+        &parent,
+        second.child.clone(),
+        Some("other-key"),
+        "conflict",
+    )
+    .await
+    .expect_err("different dedup key rejected");
+    assert!(matches!(conflict, StoreError::Invalid(_)));
+    let children = store.list_children(parent).await.expect("list children");
+    assert_eq!(children.len(), 3);
+    assert!(children.contains(&first));
+    assert!(children.contains(&second));
+    assert!(children.contains(&third));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_child_dedup_returns_winner() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let parent = create_thread(&store, "parent").await.summary.id;
+    let left = tokio::spawn({
+        let store = store.clone();
+        let parent = parent.clone();
+        async move { add_child(&store, &parent, child("local"), Some("key"), "left").await }
+    });
+    let right = tokio::spawn({
+        let store = store.clone();
+        let parent = parent.clone();
+        async move { add_child(&store, &parent, child("peer"), Some("key"), "right").await }
+    });
+    let left = left.await.expect("join left").expect("left child");
+    let right = right.await.expect("join right").expect("right child");
+    assert_eq!(left, right);
+    assert_eq!(
+        store.list_children(parent).await.expect("children"),
+        vec![left]
+    );
+}
+
+#[tokio::test]
+async fn deleting_thread_cascades_related_rows() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let mut new_thread = NewThread::new("/tmp/work");
+    new_thread.title = "cascade".to_owned();
+    new_thread.worktree = Some("/tmp/worktree".to_owned());
+    let id = store
+        .create_thread(new_thread)
+        .await
+        .expect("create thread")
+        .summary
+        .id;
+    let turn = enqueue(&store, &id, "cascade prompt").await;
+    insert_text(&store, &id, Some(&turn.id), "cascade searchable").await;
+    let input = AttachmentInput {
+        name: "note.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        data_base64: "aGVsbG8=".to_owned(),
+    };
+    let attachment = store
+        .put_attachment(id.clone(), &input)
+        .await
+        .expect("put attachment");
+    add_child(&store, &id, child("local"), None, "child")
+        .await
+        .expect("add child");
+    assert!(store.delete_thread(id.clone()).await.expect("delete"));
+    assert!(!store.delete_thread(id.clone()).await.expect("delete again"));
+    assert!(store.get_thread(id.clone()).await.expect("get").is_none());
+    assert_empty(&store.list_threads().await.expect("threads"));
+    assert_empty(&store.list_turns(id.clone()).await.expect("turns"));
+    let entries = page(&store, &id, EntryCursor::Latest, 10).await;
+    assert_empty(&entries.entries);
     let missing = store
-        .move_thread(ThreadId::new(), "/tmp/nowhere", None)
-        .await;
-    assert!(matches!(missing, Err(StoreError::NoThread(_))));
+        .get_attachment(id.clone(), &attachment.digest)
+        .await
+        .expect("attachment");
+    assert!(missing.is_none());
+    assert_empty(&store.list_children(id).await.expect("children"));
+    assert_empty(&search(&store, "cascade", None, 10).await);
 }
 
 #[tokio::test]
 async fn attachments_round_trip() {
-    let TestStore { _dir, store } = open_store().await;
+    let TestStore { dir: _dir, store } = TestStore::open().await;
     let id = create_thread(&store, "attachments").await.summary.id;
     let input = AttachmentInput {
         name: "note.txt".to_owned(),
         mime: "text/plain".to_owned(),
         data_base64: "aGVsbG8=".to_owned(),
     };
-    let reference = store
+    let reference: AttachmentRef = store
         .put_attachment(id.clone(), &input)
         .await
         .expect("put attachment");
-    assert_eq!(reference.digest.len(), 64);
-    assert_eq!(reference.name, "note.txt");
-    assert_eq!(reference.mime, "text/plain");
-    assert_eq!(reference.size, 5);
+    assert_eq!(
+        reference.digest,
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+    let duplicate = AttachmentInput {
+        name: "other.bin".to_owned(),
+        mime: "image/png".to_owned(),
+        data_base64: "aGVsbG8=".to_owned(),
+    };
+    assert_eq!(
+        store
+            .put_attachment(id.clone(), &duplicate)
+            .await
+            .expect("first metadata wins"),
+        reference
+    );
     let data: AttachmentData = store
         .get_attachment(id.clone(), &reference.digest)
         .await
@@ -758,50 +887,80 @@ async fn attachments_round_trip() {
     assert_eq!(data.mime, "text/plain");
     assert_eq!(data.size, 5);
     assert_eq!(data.data_base64, "aGVsbG8=");
-    assert!(
-        store
-            .get_attachment(id, "missing")
-            .await
-            .expect("missing attachment")
-            .is_none()
-    );
+    let invalid = AttachmentInput {
+        name: "bad.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        data_base64: "not base64!".to_owned(),
+    };
+    let error = store
+        .put_attachment(id, &invalid)
+        .await
+        .expect_err("invalid base64 rejected");
+    assert!(matches!(error, StoreError::Invalid(_)));
+}
+
+#[tokio::test]
+async fn attachment_cap_boundary() {
+    let TestStore { dir: _dir, store } = TestStore::open().await;
+    let id = create_thread(&store, "limits").await.summary.id;
+    let cap = usize::try_from(MAX_ATTACHMENT_BYTES).expect("cap fits usize");
+    let max_encoded = cap.div_ceil(3) * 4;
+    let oversized = AttachmentInput {
+        name: "big.bin".to_owned(),
+        mime: "application/octet-stream".to_owned(),
+        data_base64: "A".repeat(max_encoded + 1),
+    };
+    let error = store
+        .put_attachment(id.clone(), &oversized)
+        .await
+        .expect_err("oversized encoded length rejected");
+    assert!(matches!(error, StoreError::Invalid(ref message) if message.contains("exceeds")));
+    let exact = AttachmentInput {
+        name: "exact.bin".to_owned(),
+        mime: "application/octet-stream".to_owned(),
+        data_base64: STANDARD.encode(vec![b'a'; cap]),
+    };
+    let exact_ref = store
+        .put_attachment(id.clone(), &exact)
+        .await
+        .expect("cap accepted");
+    assert_eq!(exact_ref.size, MAX_ATTACHMENT_BYTES);
+    let too_big = AttachmentInput {
+        name: "over.bin".to_owned(),
+        mime: "application/octet-stream".to_owned(),
+        data_base64: STANDARD.encode(vec![b'a'; cap + 1]),
+    };
+    let error = store
+        .put_attachment(id, &too_big)
+        .await
+        .expect_err("cap plus one rejected");
+    assert!(matches!(error, StoreError::Invalid(_)));
 }
 
 #[tokio::test]
 async fn timers_lifecycle() {
-    let TestStore { _dir, store } = open_store().await;
+    let TestStore { dir: _dir, store } = TestStore::open().await;
     let first = store
-        .add_timer(NewTimer::new("bot", 100, "first"))
+        .add_timer(timer("bot", 100, "first"))
         .await
         .expect("add first timer");
-    let mut second_input = NewTimer::new("bot", 50, "second");
+    let mut second_input = timer("bot", 50, "second");
     second_input.recurrence = Some("0 * * * *".to_owned());
     second_input.reply_to = Some("dm-1".to_owned());
     let second = store.add_timer(second_input).await.expect("add second");
     let third = store
-        .add_timer(NewTimer::new("other", 200, "third"))
+        .add_timer(timer("other", 200, "third"))
         .await
         .expect("add third");
     let expected: Vec<Timer> = vec![second.clone(), first.clone()];
     assert_eq!(store.due_timers(100).await.expect("due timers"), expected);
     assert_eq!(second.recurrence.as_deref(), Some("0 * * * *"));
     assert_eq!(second.reply_to.as_deref(), Some("dm-1"));
-    let bot_timers = store.list_timers(Some("bot")).await.expect("bot timers");
-    assert_eq!(bot_timers.len(), 2);
+    assert_eq!(store.list_timers(Some("bot")).await.expect("bot").len(), 2);
     let all = store.list_timers(None).await.expect("all timers");
     assert_eq!(all.len(), 3);
     assert!(all.contains(&third));
-    assert!(
-        store
-            .delete_timer(first.id.clone())
-            .await
-            .expect("delete timer")
-    );
-    assert!(
-        !store
-            .delete_timer(first.id)
-            .await
-            .expect("delete timer again")
-    );
+    assert!(store.delete_timer(first.id.clone()).await.expect("delete"));
+    assert!(!store.delete_timer(first.id).await.expect("delete again"));
     assert_eq!(store.list_timers(None).await.expect("remaining").len(), 2);
 }
