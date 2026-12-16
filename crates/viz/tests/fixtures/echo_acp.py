@@ -618,6 +618,23 @@ def dispatch(method, params):
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
             run_tools(params["sessionId"])
+        if prompt == "search-update":
+            update(params["sessionId"], {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "search-update",
+                "title": "oldterm command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"command": "oldterm command"},
+            })
+            update(params["sessionId"], {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "search-update",
+                "title": "newterm command",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": {"command": "newterm command"},
+            })
         if prompt == "tool-kinds":
             tool_kinds(params["sessionId"])
         if prompt == "native-diff":

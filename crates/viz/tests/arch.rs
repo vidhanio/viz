@@ -217,6 +217,10 @@ fn contains_shared_lock(line: &str) -> bool {
 /// constructors, unchecked macros, `raw_sql`, `QueryBuilder`, and their
 /// whitespace/import aliases are rejected by a token scan with no escape hatch.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the self-check matrix covers imports, runtime constructors, and unchecked file macros"
+)]
 fn sqlx_queries_are_compile_time_checked() {
     let root = workspace_root();
     let mut files = Vec::new();
@@ -245,6 +249,18 @@ fn sqlx_queries_are_compile_time_checked() {
         "sqlx::query_unchecked!(\"x\")",
         "sqlx::query_as_unchecked!(\"x\")",
         "sqlx::query_scalar_unchecked!(\"x\")",
+        "sqlx::query_file_unchecked!(\"x\")",
+        "sqlx::query_file_as_unchecked!(\"x\")",
+        "sqlx::query_file_scalar!(\"x\")",
+        "sqlx::query_file_scalar_unchecked!(\"x\")",
+        "use sqlx::{query_file_unchecked};",
+        "use sqlx::{query_file_as_unchecked};",
+        "use sqlx::{query_file_scalar};",
+        "use sqlx::{query_file_scalar_unchecked};",
+        "use sqlx::{query_file_unchecked}; query_file_unchecked!(\"x\")",
+        "use sqlx::{query_file_as_unchecked}; query_file_as_unchecked!(\"x\")",
+        "use sqlx::{query_file_scalar}; query_file_scalar!(\"x\")",
+        "use sqlx::{query_file_scalar_unchecked}; query_file_scalar_unchecked!(\"x\")",
         "sqlx::raw_sql(\"x\")",
         "sqlx::QueryBuilder::new(\"x\")",
         "sqlx::query_with(\"x\", vec![])",
@@ -269,6 +285,7 @@ fn sqlx_queries_are_compile_time_checked() {
         "sqlx::query!(\"UPDATE t SET x = 1\")",
         "sqlx::migrate!(\"./migrations\")",
         "use sqlx::{SqliteConnection, sqlite::SqlitePool};",
+        "use sqlx::{Error, Result, SqliteConnection, sqlite::{SqlitePool, SqliteJournalMode}};",
         "let query = \"select\"; search(query);",
         "let result: sqlx::Result<()> = Ok(());",
     ] {
@@ -281,19 +298,62 @@ fn sqlx_queries_are_compile_time_checked() {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one token scan checks every forbidden SQLx runtime and macro form"
+    clippy::excessive_nesting,
+    reason = "one token scan checks every forbidden SQLx import, runtime, and macro form"
 )]
 fn sqlx_query_violations(source: &str) -> Vec<(usize, String)> {
     let tokens = code_tokens(source);
     let mut violations = Vec::new();
-    let mut in_use = false;
+    let mut skip_until = 0;
     for (index, (token, line)) in tokens.iter().enumerate() {
-        if token == "use" {
-            in_use = true;
+        if index < skip_until {
             continue;
         }
-        if token == ";" {
-            in_use = false;
+        if token == "use" {
+            let end = tokens[index..]
+                .iter()
+                .position(|(token, _)| token == ";")
+                .map_or(tokens.len(), |offset| index + offset);
+            skip_until = end + 1;
+            if tokens[index..end].iter().any(|(token, _)| token == "sqlx") {
+                for (identifier, line) in &tokens[index..end] {
+                    if !identifier
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                    {
+                        continue;
+                    }
+                    let allowed = matches!(
+                        identifier.as_str(),
+                        "use"
+                            | "sqlx"
+                            | "as"
+                            | "self"
+                            | "Error"
+                            | "Result"
+                            | "MigrateError"
+                            | "migrate"
+                            | "sqlite"
+                            | "SqliteConnection"
+                            | "SqlitePool"
+                            | "SqliteConnectOptions"
+                            | "SqliteJournalMode"
+                            | "SqlitePoolOptions"
+                            | "SqliteSynchronous"
+                            | "Connection"
+                            | "Executor"
+                            | "Row"
+                            | "FromRow"
+                            | "Type"
+                            | "Encode"
+                            | "Decode"
+                    );
+                    if !allowed {
+                        violations.push((*line, format!("forbidden SQLx import {identifier}")));
+                    }
+                }
+            }
             continue;
         }
         let banned = matches!(
@@ -308,18 +368,13 @@ fn sqlx_query_violations(source: &str) -> Vec<(usize, String)> {
                 | "query_scalar_unchecked"
                 | "query_file"
                 | "query_file_as"
+                | "query_file_unchecked"
+                | "query_file_as_unchecked"
+                | "query_file_scalar"
+                | "query_file_scalar_unchecked"
         );
         if banned {
             violations.push((*line, token.clone()));
-            continue;
-        }
-        if in_use
-            && matches!(
-                token.as_str(),
-                "query" | "query_as" | "query_scalar" | "raw_sql" | "QueryBuilder"
-            )
-        {
-            violations.push((*line, format!("imported {token}")));
             continue;
         }
         if token == "sqlx"

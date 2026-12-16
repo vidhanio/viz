@@ -12,11 +12,12 @@ mod common;
 use std::{collections::BTreeMap, fs, time::Duration};
 
 use common::{
-    Daemon, echo_harness, launch, rpc_ok, send_turn, thread_detail, wait_for_file, wait_turn,
+    Daemon, echo_harness, launch, rpc_err, rpc_ok, send_turn, thread_detail, wait_for_file,
+    wait_turn,
 };
 use viz_protocol::{
-    Patch, PermissionPolicy, Question, QuestionAnswer, Request, Response, ThreadStatus,
-    TurnOutcome, WaitOutcome,
+    ErrorCode, Event, NoticeLevel, Patch, PermissionPolicy, Question, QuestionAnswer, Request,
+    Response, ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome,
 };
 
 fn waiting_question(outcome: WaitOutcome) -> Question {
@@ -391,5 +392,109 @@ async fn durable_prompt_entry_failure_prevents_submission() {
         fs::read_to_string(&log_path).map_or(true, |text| text.trim().is_empty()),
         "prompt must not reach harness"
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successor_queued() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = client.subscribe_events().expect("events");
+    rpc_ok(&client, Request::ThreadSubscribe { id: thread.clone() }).await;
+    let database = daemon.state.join("test/viz.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+        .await
+        .expect("open raw db connection");
+    sqlx::query(
+        "CREATE TRIGGER deny_finish BEFORE UPDATE OF status ON turns
+         WHEN OLD.status = 'running'
+         BEGIN SELECT RAISE(FAIL, 'terminal write denied'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("create denying trigger");
+    pool.close().await;
+    let gate = daemon.root.join("terminal-hold");
+    let started = std::path::PathBuf::from(format!("{}.started", gate.display()));
+    let held = send_turn(
+        &client,
+        &thread,
+        &format!("hold {}", gate.display()),
+        Vec::new(),
+    )
+    .await;
+    wait_for_file(&started, Duration::from_secs(10)).await;
+    let successor = send_turn(&client, &thread, "successor", Vec::new()).await;
+    assert_eq!(successor.status, TurnStatus::Queued);
+    fs::write(&gate, "go").expect("release held turn");
+    let error = rpc_err(
+        &client,
+        Request::ThreadWait {
+            id: thread.clone(),
+            timeout_ms: Some(10_000),
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(error.message.contains("finish turn"), "{error}");
+
+    let detail = thread_detail(&client, &thread).await;
+    let running = detail.running_turn.expect("failed finish stays running");
+    assert_eq!(running.id, held.id);
+    assert_eq!(running.status, TurnStatus::Running);
+    let queued = detail
+        .queued_turns
+        .iter()
+        .find(|turn| turn.id == successor.id)
+        .expect("successor stays queued");
+    assert_eq!(queued.status, TurnStatus::Queued);
+
+    let mut saw_notice = false;
+    let mut terminal_upsert = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_notice {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("notice before timeout")
+            .expect("event channel open");
+        match event {
+            Event::Notice {
+                level: NoticeLevel::Error,
+                message,
+            } if message.contains("finish turn") => saw_notice = true,
+            Event::TurnUpserted(turn)
+                if turn.thread_id == thread
+                    && !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) =>
+            {
+                terminal_upsert = true;
+            }
+            _ => {}
+        }
+    }
+    while let Ok(event) = events.try_recv() {
+        if let Event::TurnUpserted(turn) = event
+            && turn.thread_id == thread
+            && !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running)
+        {
+            terminal_upsert = true;
+        }
+    }
+    assert!(saw_notice);
+    assert!(!terminal_upsert, "terminal turn event must not be emitted");
+
+    let later = rpc_err(
+        &client,
+        Request::ThreadSend {
+            id: thread.clone(),
+            text: "later".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(later.code, ErrorCode::Internal);
+    assert!(later.message.contains("finish turn"), "{later}");
     server.shutdown().await;
 }

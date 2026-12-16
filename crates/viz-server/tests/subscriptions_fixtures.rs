@@ -11,6 +11,7 @@
 mod common;
 
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     fs,
     net::SocketAddr,
@@ -177,6 +178,25 @@ async fn refresh(client: &Client) -> Vec<SubscriptionUsage> {
         Response::Subscriptions { subscriptions } => subscriptions,
         other => panic!("expected subscriptions: {other:?}"),
     }
+}
+
+async fn queue_refresh(
+    client: &Client,
+    barrier: &viz_protocol::ThreadId,
+) -> JoinHandle<Result<Response, viz_rpc::Error>> {
+    let refresh_client = client.clone();
+    let task =
+        tokio::spawn(async move { refresh_client.call(Request::SubscriptionsRefresh).await });
+    tokio::task::yield_now().await;
+    let subscribed = rpc_ok(
+        client,
+        Request::ThreadSubscribe {
+            id: barrier.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(subscribed, Response::ThreadSubscribed { .. }));
+    task
 }
 
 fn usage(snapshot: &[SubscriptionUsage], provider: SubscriptionProvider) -> &SubscriptionUsage {
@@ -647,17 +667,32 @@ async fn refresh_coalesces_slow_probe_and_acknowledges_during_backoff() {
     let server = daemon.start_server().await;
     fixture.wait_started().await;
     let client = daemon.connect().await;
-    let socket = daemon.socket.clone();
-    let first = tokio::spawn(async move {
-        let client = Client::connect_unix(&socket).await.expect("first client");
-        client.call(Request::SubscriptionsRefresh).await
-    });
-    let socket = daemon.socket.clone();
-    let second = tokio::spawn(async move {
-        let client = Client::connect_unix(&socket).await.expect("second client");
-        client.call(Request::SubscriptionsRefresh).await
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let barrier = match rpc_ok(
+        &client,
+        Request::ThreadLaunch {
+            cwd: work.to_string_lossy().into_owned(),
+            parent: None,
+            thread_id: None,
+            turn_id: None,
+            title: Some("Refresh barrier".to_owned()),
+            worktree_branch: None,
+            harness: Some("claude".to_owned()),
+            model: None,
+            options: BTreeMap::new(),
+            permissions: None,
+            prompt: None,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    {
+        Response::Thread(detail) => detail.summary.id,
+        other => panic!("expected barrier thread: {other:?}"),
+    };
+    let first = queue_refresh(&client, &barrier).await;
+    let second = queue_refresh(&client, &barrier).await;
     fixture.release();
     let left = first.await.expect("first task").expect("first refresh");
     let right = second.await.expect("second task").expect("second refresh");

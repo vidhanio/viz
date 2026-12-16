@@ -17,9 +17,9 @@ use common::{
     rpc_ok, send, send_turn, send_with, thread_detail, wait_turn, wait_until,
 };
 use viz_protocol::{
-    AttachmentData, AttachmentInput, EntryCursor, EntryData, ErrorCode, OptionValue, Patch,
-    PermissionPolicy, Request, Response, SearchHit, ThreadId, ThreadStatus, TurnOutcome,
-    TurnStatus, WaitOutcome, WorktreeMode,
+    AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, OptionValue, Patch,
+    PermissionPolicy, Request, Response, SearchHit, ThreadId, ThreadStatus, ToolCall, ToolKind,
+    ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode,
 };
 
 fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
@@ -46,11 +46,19 @@ async fn get_attachment(client: &viz_rpc::Client, id: &ThreadId, digest: &str) -
 }
 
 async fn search(client: &viz_rpc::Client, query: &str) -> Vec<SearchHit> {
+    search_scoped(client, query, None).await
+}
+
+async fn search_scoped(
+    client: &viz_rpc::Client,
+    query: &str,
+    thread_id: Option<ThreadId>,
+) -> Vec<SearchHit> {
     match rpc_ok(
         client,
         Request::Search {
             query: query.to_owned(),
-            thread_id: None,
+            thread_id,
             limit: Some(50),
         },
     )
@@ -59,6 +67,35 @@ async fn search(client: &viz_rpc::Client, query: &str) -> Vec<SearchHit> {
         Response::SearchHits { hits } => hits,
         other => panic!("expected search hits: {other:?}"),
     }
+}
+
+async fn page(
+    client: &viz_rpc::Client,
+    id: &ThreadId,
+    cursor: EntryCursor,
+    limit: u32,
+) -> (Vec<Entry>, bool, Vec<TurnSummary>) {
+    match rpc_ok(
+        client,
+        Request::ThreadEntries {
+            id: id.clone(),
+            cursor,
+            limit: Some(limit),
+        },
+    )
+    .await
+    {
+        Response::Entries {
+            entries,
+            turns,
+            has_more,
+        } => (entries, has_more, turns),
+        other => panic!("expected entries: {other:?}"),
+    }
+}
+
+fn seqs(entries: &[Entry]) -> Vec<i64> {
+    entries.iter().map(|entry| entry.seq).collect()
 }
 
 #[tokio::test]
@@ -292,22 +329,51 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
         model: None,
         dedup_key: Some("race-key".to_owned()),
     };
+    let database = daemon.state.join("test/viz.sqlite");
+    let mut lock = {
+        use sqlx::Connection as _;
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", database.display()))
+            .await
+            .expect("open lock connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut conn)
+            .await
+            .expect("hold SQLite write lock");
+        conn
+    };
     let left_client = daemon.connect().await;
     let right_client = daemon.connect().await;
-    let (left, right) = tokio::join!(left_client.call(request(1)), right_client.call(request(2)),);
-    let mut winners = Vec::new();
-    let results: [Result<Response, viz_rpc::Error>; 2] = (left, right).into();
-    for result in results {
-        match result {
-            Ok(Response::Child(child)) => winners.push(child.child.thread_id),
-            Ok(other) => panic!("unexpected response: {other:?}"),
-            Err(viz_rpc::Error::Rpc(error)) => assert_eq!(error.code, ErrorCode::Conflict),
-            Err(error) => panic!("unexpected transport error: {error:?}"),
+    let left = left_client.call(request(1));
+    let right = right_client.call(request(2));
+    tokio::pin!(left, right);
+    let conflict = |result: Result<Response, viz_rpc::Error>| match result {
+        Err(viz_rpc::Error::Rpc(error)) => assert_eq!(error.code, ErrorCode::Conflict),
+        other => panic!("expected spawn reservation conflict, got {other:?}"),
+    };
+    let left_conflicted = tokio::select! {
+        result = &mut left => {
+            conflict(result);
+            true
         }
-    }
-    assert_ne!(winners.len(), 0, "one concurrent spawn must win");
-    assert!(winners.iter().all(|id| id == &winners[0]));
-    let child = winners[0].clone();
+        result = &mut right => {
+            conflict(result);
+            false
+        }
+    };
+    sqlx::query("COMMIT")
+        .execute(&mut lock)
+        .await
+        .expect("release SQLite write lock");
+    drop(lock);
+    let winner = if left_conflicted {
+        right.await.expect("remaining keyed spawn")
+    } else {
+        left.await.expect("remaining keyed spawn")
+    };
+    let Response::Child(winner) = winner else {
+        panic!("expected winner child: {winner:?}");
+    };
+    let child = winner.child.thread_id;
     let response = match rpc_ok(
         &client,
         Request::AgentList {
@@ -339,6 +405,19 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
         other => panic!("expected dedup child: {other:?}"),
     };
     assert_eq!(duplicate.child.thread_id, child);
+    let response = match rpc_ok(
+        &client,
+        Request::AgentList {
+            parent_id: parent.clone(),
+        },
+    )
+    .await
+    {
+        Response::Children { children } => children,
+        other => panic!("expected children: {other:?}"),
+    };
+    assert_eq!(response.len(), 1);
+    assert_eq!(response[0].child.thread_id, child);
     server.shutdown().await;
 }
 
@@ -857,5 +936,222 @@ async fn entries_and_search_limits_are_bounded() {
     )
     .await;
     assert!(matches!(response, Response::SearchHits { .. }));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn entry_cursor_paging_returns_entries_and_turn_summaries() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut turns = Vec::new();
+    for text in ["turn a", "turn b", "turn c"] {
+        let turn = send_turn(&client, &thread, text, Vec::new()).await;
+        assert_eq!(
+            completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
+            format!("echo: {text}")
+        );
+        turns.push(turn);
+    }
+    let all = entries(&client, &thread).await;
+    assert_eq!(all.len(), 6, "each turn has a prompt and answer entry");
+    let expected = seqs(&all);
+    assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let (latest, more, summaries) = page(&client, &thread, EntryCursor::Latest, 2).await;
+    assert_eq!(seqs(&latest), expected[4..6]);
+    assert!(more);
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![turns[2].id.clone()]
+    );
+
+    let (before, more, summaries) = page(
+        &client,
+        &thread,
+        EntryCursor::Before { seq: expected[4] },
+        2,
+    )
+    .await;
+    assert_eq!(seqs(&before), expected[2..4]);
+    assert!(more);
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![turns[1].id.clone()]
+    );
+
+    let oldest = page(
+        &client,
+        &thread,
+        EntryCursor::Before { seq: expected[2] },
+        2,
+    )
+    .await;
+    assert_eq!(seqs(&oldest.0), expected[0..2]);
+    assert!(!oldest.1);
+    assert_eq!(
+        oldest
+            .2
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![turns[0].id.clone()]
+    );
+
+    let forward = page(&client, &thread, EntryCursor::After { seq: expected[1] }, 2).await;
+    assert_eq!(seqs(&forward.0), expected[2..4]);
+    assert!(forward.1);
+    assert_eq!(
+        forward
+            .2
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![turns[1].id.clone()]
+    );
+
+    let tail = page(&client, &thread, EntryCursor::After { seq: expected[3] }, 2).await;
+    assert_eq!(seqs(&tail.0), expected[4..6]);
+    assert!(!tail.1);
+    assert_eq!(
+        tail.2
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![turns[2].id.clone()]
+    );
+    assert!(
+        tail.2
+            .iter()
+            .all(|turn| turn.status == TurnStatus::Completed)
+    );
+
+    let empty = page(&client, &thread, EntryCursor::After { seq: expected[5] }, 2).await;
+    assert_eq!(empty.0.len(), 0);
+    assert_eq!(empty.2.len(), 0);
+    assert!(!empty.1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_call_updates_upsert_in_place() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let turn = send_turn(&client, &thread, "tool", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
+        "echo: tool"
+    );
+    let all = entries(&client, &thread).await;
+    assert_eq!(all.len(), 4, "prompt, two tools, and answer");
+    let tools: Vec<(&Entry, &ToolCall)> = all
+        .iter()
+        .filter_map(|entry| match &entry.data {
+            EntryData::Tool(call) => Some((entry, call)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tools.len(),
+        2,
+        "tool updates must replace, not duplicate entries"
+    );
+    let (first_entry, first) = tools[0];
+    assert_eq!(first_entry.turn_id.as_ref(), Some(&turn.id));
+    assert_eq!(first.title, "echo hi");
+    assert_eq!(first.kind, ToolKind::Bash);
+    assert_eq!(first.status, ToolStatus::Completed);
+    assert_eq!(first.command.as_deref(), Some("echo hi"));
+    assert_eq!(first.output.as_deref(), Some("hi"));
+    assert!(!first.truncated);
+    let (second_entry, second) = tools[1];
+    assert_eq!(second.title, "false");
+    assert_eq!(second.status, ToolStatus::Failed);
+    assert_eq!(second.output.as_deref(), Some("exit status 1"));
+    assert!(first_entry.seq < second_entry.seq);
+
+    let hits = search_scoped(&client, "exit status", Some(thread.clone())).await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry_id, second_entry.id);
+    assert_eq!(hits[0].thread_id, thread);
+    assert_eq!(hits[0].thread_title, "Test thread");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn fts_search_replaces_terms_filters_threads_and_bounds_snippets() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let turn = send_turn(&client, &thread, "search-update", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
+        "echo: search-update"
+    );
+    let tool_entry = entries(&client, &thread)
+        .await
+        .into_iter()
+        .find(|entry| matches!(entry.data, EntryData::Tool(_)))
+        .expect("updated tool entry");
+    let tool = match &tool_entry.data {
+        EntryData::Tool(tool) => tool,
+        other => panic!("expected tool entry, got {other:?}"),
+    };
+    assert_eq!(tool.title, "newterm command");
+    assert_eq!(tool.command.as_deref(), Some("newterm command"));
+    assert_eq!(tool.status, ToolStatus::Completed);
+
+    assert_eq!(search(&client, "oldterm").await, Vec::new());
+    let hits = search(&client, "newterm").await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry_id, tool_entry.id);
+    assert!(hits[0].snippet.contains("newterm"), "{}", hits[0].snippet);
+
+    let sibling = launch(&client, &work).await;
+    assert_eq!(
+        completed_answer(&client, &sibling, "newterm sibling").await,
+        "echo: newterm sibling"
+    );
+    let all_hits = search(&client, "newterm").await;
+    assert!(all_hits.iter().any(|hit| hit.thread_id == thread));
+    assert!(all_hits.iter().any(|hit| hit.thread_id == sibling));
+    let first_hits = search_scoped(&client, "newterm", Some(thread.clone())).await;
+    assert_eq!(first_hits.len(), 1);
+    assert_eq!(first_hits[0].entry_id, tool_entry.id);
+    let sibling_hits = search_scoped(&client, "newterm", Some(sibling.clone())).await;
+    assert_ne!(sibling_hits.len(), 0);
+    assert!(sibling_hits.iter().all(|hit| hit.thread_id == sibling));
+
+    let long_thread = launch(&client, &work).await;
+    let long = format!("needle {}", "x".repeat(300));
+    assert_eq!(
+        completed_answer(&client, &long_thread, &long).await,
+        format!("echo: {long}")
+    );
+    let long_hits = search_scoped(&client, "needle", Some(long_thread)).await;
+    let prompt_hit = long_hits
+        .iter()
+        .find(|hit| hit.snippet.starts_with("needle "))
+        .expect("prompt excerpt");
+    assert!(prompt_hit.snippet.ends_with('…'));
+    assert_eq!(prompt_hit.snippet.chars().count(), 161);
+    assert!(
+        long_hits
+            .iter()
+            .all(|hit| hit.snippet.chars().count() <= 161)
+    );
     server.shutdown().await;
 }

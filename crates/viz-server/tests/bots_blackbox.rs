@@ -20,7 +20,8 @@ use common::{
     wait_until,
 };
 use viz_protocol::{
-    EntryData, ErrorCode, Request, Response, ThreadId, Timer, TimerId, TurnOutcome, WaitOutcome,
+    EntryData, ErrorCode, PermissionPolicy, Request, Response, ThreadId, Timer, TimerId,
+    TurnOutcome, WaitOutcome,
 };
 
 fn now_ms() -> i64 {
@@ -590,4 +591,21 @@ async fn await_completion(
 fn commit_exists(home: &std::path::Path, expected: &str) -> bool {
     let log = common::git(home, &["log", "--format=%s"]);
     log.lines().any(|line| line == expected)
+}
+
+#[tokio::test]
+async fn bot_permission_defaults_reach_the_home_thread() {
+    let extra = format!(
+        "{}[bots.keeper]\npermissions = \"allow\"\nharness = \"echo\"\n",
+        echo_harness("")
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let home = home_thread(&client, "keeper").await;
+    let detail = common::thread_detail(&client, &home).await;
+    assert_eq!(detail.permissions, PermissionPolicy::Allow);
+    let turn = send_turn(&client, &home, "approve-choices", Vec::new()).await;
+    let answer = common::completed_answer_from(wait_turn(&client, &home, &turn.id, 20_000).await);
+    assert!(answer.ends_with("outcome=allow"), "{answer}");
+    server.shutdown().await;
 }
