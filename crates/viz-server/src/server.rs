@@ -154,8 +154,7 @@ impl Server {
                 .then(|| harnesses.keys().next().cloned())
                 .flatten()
         });
-        let subscription_providers =
-            Subscriptions::providers_for(harnesses.keys().map(String::as_str));
+        let subscription_harnesses = harnesses.clone();
         let harnesses = Harnesses {
             configs: harnesses,
             default: default_harness,
@@ -210,7 +209,7 @@ impl Server {
         .map_err(ServeError::Refused)?;
         threads.drain_all().await?;
         let subscriptions = Subscriptions::spawn(
-            subscription_providers,
+            &subscription_harnesses,
             threads.workspace_sender(),
             cancel.clone(),
             &tasks,

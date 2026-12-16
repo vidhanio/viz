@@ -426,11 +426,7 @@ impl Rpc {
                 thread.status = *status;
             }
         }
-        let subscriptions = self
-            .subscriptions
-            .snapshot()
-            .await
-            .map_err(subscriptions_error)?;
+        let subscriptions = self.subscriptions.snapshot();
         Ok(Response::WorkspaceSnapshot(WorkspaceSnapshot {
             threads,
             pinned_repos: self.pinned_repos.clone(),

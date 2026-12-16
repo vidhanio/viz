@@ -11,7 +11,7 @@ mod session;
 pub use crate::{
     adapter::{Events, HarnessEvent, TurnEnd},
     error::Error,
-    harness::HarnessConfig,
+    harness::{HarnessConfig, INHERITED_ENV},
     mcp::{McpStdio, McpTools},
     question::{InvalidAnswer, PendingQuestion},
     session::{Attachment, PromptInput, Session, SessionSetup},

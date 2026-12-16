@@ -20,7 +20,8 @@ use viz_protocol::PermissionPolicy;
 
 use crate::Error;
 
-const INHERITED_ENV: &[&str] = &[
+/// Environment variables inherited by harness and usage-probe subprocesses.
+pub const INHERITED_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",

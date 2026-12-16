@@ -1,255 +1,444 @@
 //! In-memory subscription usage service.
 //!
-//! One task owns the latest usage snapshot per configured provider. It probes
-//! every five minutes, on an explicit [`Subscriptions::refresh`], and accepts
-//! sparse pushes from live harness events. Failures keep the last good windows
-//! stamped as [`UsageStatus::Stale`]. No state is persisted.
+//! One task owns the latest snapshot behind a `watch` channel and refreshes it
+//! every five minutes or on manual request. Refreshes during a probe join that
+//! batch; failures keep last-good windows as `Stale`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
+    ffi::OsString,
     path::PathBuf,
     process::Stdio,
-    str::FromStr as _,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture};
-use serde_json::{Map, Value, json};
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
-    sync::{broadcast, mpsc, oneshot},
-    time::{MissedTickBehavior, interval_at, timeout},
+    sync::{broadcast, mpsc, watch},
+    time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{
-    Event, SubscriptionProvider, SubscriptionUsage, UsageStatus, UsageWindow, UsageWindowKind,
+use viz_acp::HarnessConfig;
+use viz_config::ExposeSecret as _;
+use viz_protocol::{Event, SubscriptionProvider, SubscriptionUsage, UsageStatus, UsageWindow};
+
+mod parse;
+pub use self::parse::UsageParser;
+use self::parse::{
+    ClaudeCredentials, CodexAccountReply, CodexResult, OpenCodeAuthEntry, parse_json, parse_value,
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_mins(5);
+const REFRESH_CHANNEL: usize = 4;
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_TIMEOUT: Duration = Duration::from_secs(15);
 const OPENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 const AGY_TIMEOUT: Duration = Duration::from_secs(30);
-const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-const OPENCODE_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
-const CLAUDE_USER_AGENT: &str =
-    concat!("claude-cli/", env!("CARGO_PKG_VERSION"), " (external, cli)");
-const CHECKING_MESSAGE: &str = "usage has not been checked yet";
+const CLAUDE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const OPENCODE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
+const CLAUDE_UA: &str = concat!("claude-cli/", env!("CARGO_PKG_VERSION"), " (external, cli)");
+const CHECKING: &str = "usage has not been checked yet";
 
-/// Outcome of one provider probe or pushed harness update.
+/// Outcome of one provider probe.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProbedUsage {
-    /// Usage windows were obtained.
     Available {
-        /// Plan name reported by the provider, when known.
         plan: Option<String>,
-        /// Normalized windows.
         windows: Vec<UsageWindow>,
     },
-    /// The provider has no usable subscription (signed out, key-only, etc.).
     Unsupported {
-        /// Optional explanation shown to the user.
-        message: Option<String>,
+        reason: UnsupportedReason,
     },
 }
+/// Confirmed reason a provider has no subscription usage to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedReason(&'static str);
+impl UnsupportedReason {
+    pub const API_KEY_LOGIN: Self = Self("API-key login has no ChatGPT rate limits");
+    pub const CREDENTIALS_MISSING: Self = Self("credentials were not found");
+    pub const MAC_KEYCHAIN: Self = Self("macOS Keychain credentials are not read");
+    pub const NOT_SIGNED_IN: Self = Self("is not signed in");
+    pub const SIGN_IN_REQUIRED: Self = Self("sign in with the CLI");
+    pub const SUBSCRIPTION_MISSING: Self = Self("subscription is not active");
 
-fn unsupported(message: impl Into<String>) -> ProbedUsage {
-    ProbedUsage::Unsupported {
-        message: Some(message.into()),
+    /// Fixed user-facing explanation for this category.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        self.0
+    }
+}
+/// Fixed probe failure category plus an optional numeric HTTP or RPC code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeDiagnostic {
+    Fixed(&'static str),
+    Http(u16),
+    RateLimited(Option<Duration>),
+    Rpc(Option<i64>),
+}
+impl ProbeDiagnostic {
+    pub const CREDENTIALS_UNREADABLE: Self = Self::Fixed("credentials unreadable");
+    pub const ENVIRONMENT_UNAVAILABLE: Self = Self::Fixed("probe environment unavailable");
+    pub const INVALID_RESPONSE: Self = Self::Fixed("invalid response");
+    pub const PROCESS_FAILED: Self = Self::Fixed("CLI failed");
+    pub const REQUEST_FAILED: Self = Self::Fixed("request failed");
+    pub const UNKNOWN_SHAPE: Self = Self::Fixed("unrecognized response");
+
+    /// Fixed message; only numeric HTTP/RPC codes are included.
+    #[must_use]
+    pub fn message(self, provider: SubscriptionProvider) -> String {
+        let name = provider.display_name();
+        match self {
+            Self::Fixed(kind) => format!("{name}: {kind}"),
+            Self::Http(code) => format!("{name}: HTTP {code}"),
+            Self::RateLimited(_) => format!("{name}: rate limited (HTTP 429)"),
+            Self::Rpc(Some(code)) => format!("{name}: RPC {code}"),
+            Self::Rpc(None) => format!("{name}: RPC error"),
+        }
+    }
+
+    const fn retry_after(self) -> Option<Duration> {
+        match self {
+            Self::RateLimited(delay) => delay,
+            Self::Fixed(_) | Self::Http(_) | Self::Rpc(_) => None,
+        }
+    }
+}
+const fn unsupported(reason: UnsupportedReason) -> ProbedUsage {
+    ProbedUsage::Unsupported { reason }
+}
+#[derive(Deserialize)]
+pub(super) struct RpcMessage {
+    id: Option<u64>,
+    result: Option<Value>,
+    error: Option<RpcFailure>,
+}
+#[derive(Deserialize)]
+struct RpcFailure {
+    code: Option<i64>,
+}
+/// Applies one probe result to the previous entry, preserving last-good
+/// windows as stale on failure.
+#[must_use]
+pub fn apply_probe(
+    previous: Option<&SubscriptionUsage>,
+    provider: SubscriptionProvider,
+    result: Result<ProbedUsage, ProbeDiagnostic>,
+) -> SubscriptionUsage {
+    match result {
+        Ok(ProbedUsage::Available { plan, windows }) => SubscriptionUsage {
+            provider,
+            plan,
+            status: UsageStatus::Available,
+            windows,
+            checked_at: Some(now_ms()),
+        },
+        Ok(ProbedUsage::Unsupported { reason }) => SubscriptionUsage {
+            provider,
+            plan: None,
+            status: UsageStatus::Unsupported {
+                message: Some(format!("{}: {}", provider.display_name(), reason.message())),
+            },
+            windows: Vec::new(),
+            checked_at: None,
+        },
+        Err(diagnostic) => {
+            let message = diagnostic.message(provider);
+            match previous.filter(|entry| !entry.windows.is_empty()) {
+                Some(entry) => SubscriptionUsage {
+                    status: UsageStatus::Stale { message },
+                    ..entry.clone()
+                },
+                None => SubscriptionUsage {
+                    provider,
+                    plan: None,
+                    status: UsageStatus::Unavailable { message },
+                    windows: Vec::new(),
+                    checked_at: None,
+                },
+            }
+        }
     }
 }
 
-/// Parser for the documented JSON payloads of each subscription provider.
-#[derive(Debug, Clone, Copy)]
-pub struct UsageParser(SubscriptionProvider);
-
-impl UsageParser {
-    /// Creates a parser for `provider`.
-    #[must_use]
-    pub const fn new(provider: SubscriptionProvider) -> Self {
-        Self(provider)
+#[derive(Clone)]
+struct ProbeEnv(BTreeMap<String, OsString>);
+impl ProbeEnv {
+    fn for_harness(harness: &HarnessConfig) -> Result<Self, ProbeDiagnostic> {
+        let mut vars = viz_acp::INHERITED_ENV
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)))
+            .collect::<BTreeMap<String, OsString>>();
+        for (name, secret) in &harness.env {
+            let value = secret
+                .resolve()
+                .map_err(|_error| ProbeDiagnostic::ENVIRONMENT_UNAVAILABLE)?;
+            vars.insert(name.clone(), OsString::from(value.expose_secret()));
+        }
+        Ok(Self(vars))
     }
 
-    /// Parses a provider response into normalized usage windows.
-    ///
-    /// # Errors
-    /// Returns an error when the payload is not JSON or contains no
-    /// recognizable provider data. Unknown fields are ignored so vendor shape
-    /// drift keeps the last good values instead of failing hard.
-    pub fn parse(self, body: &str) -> Result<ProbedUsage, String> {
-        match self.0 {
-            SubscriptionProvider::Claude => Self::claude(body),
-            SubscriptionProvider::OpenAi => Self::codex(body),
-            SubscriptionProvider::OpenCode => Self::opencode(body),
-            SubscriptionProvider::Antigravity => Self::antigravity(body),
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        self.0.get(name).map(PathBuf::from)
+    }
+
+    fn str(&self, name: &str) -> Option<&str> {
+        self.0.get(name).and_then(|value| value.to_str())
+    }
+
+    fn apply(&self, cmd: &mut tokio::process::Command) {
+        cmd.env_clear().envs(self.0.iter());
+    }
+}
+#[derive(Clone)]
+struct Probe {
+    provider: SubscriptionProvider,
+    env: Result<ProbeEnv, ProbeDiagnostic>,
+}
+impl Probe {
+    async fn run(self) -> Result<ProbedUsage, ProbeDiagnostic> {
+        let env = self.env?;
+        match self.provider {
+            SubscriptionProvider::Claude => Self::claude(&env).await,
+            SubscriptionProvider::OpenAi => Self::codex(&env).await,
+            SubscriptionProvider::OpenCode => Self::opencode(&env).await,
+            SubscriptionProvider::Antigravity => Self::antigravity(&env).await,
         }
     }
 
-    fn claude(body: &str) -> Result<ProbedUsage, String> {
-        let value = parse_json(body)?;
-        let root = Fields::new(&value, "Claude usage response")?;
-        let limits = root.object("rate_limits");
-        let limit = |key: &str| {
-            limits
-                .and_then(|limits| limits.get(key))
-                .or_else(|| root.get(key))
+    async fn claude(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+        let dir = env
+            .path("CLAUDE_CONFIG_DIR")
+            .or_else(|| env.path("HOME").map(|home| home.join(".claude")));
+        let token = match dir {
+            None => None,
+            Some(dir) => match tokio::fs::read_to_string(dir.join(".credentials.json")).await {
+                Ok(text) => parse_json::<ClaudeCredentials>(&text)
+                    .map_err(|_error| ProbeDiagnostic::CREDENTIALS_UNREADABLE)?
+                    .token(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(ProbeDiagnostic::CREDENTIALS_UNREADABLE),
+            },
         };
-        let mut windows = Vec::new();
-        for (key, kind, label, mins) in [
-            ("five_hour", UsageWindowKind::Session, "5h", Some(300)),
-            ("seven_day", UsageWindowKind::Weekly, "weekly", Some(10_080)),
-            (
-                "seven_day_opus",
-                UsageWindowKind::Weekly,
-                "Opus weekly",
-                Some(10_080),
-            ),
-            (
-                "seven_day_sonnet",
-                UsageWindowKind::Weekly,
-                "Sonnet weekly",
-                Some(10_080),
-            ),
-        ] {
-            if let Some(value) = limit(key) {
-                windows.extend(claude_window(value, kind, label, mins));
-            }
+        let Some(token) = token else {
+            let reason = if cfg!(target_os = "macos") {
+                UnsupportedReason::MAC_KEYCHAIN
+            } else {
+                UnsupportedReason::CREDENTIALS_MISSING
+            };
+            return Ok(unsupported(reason));
+        };
+        let headers = [
+            ("anthropic-beta", "oauth-2025-04-20"),
+            ("user-agent", CLAUDE_UA),
+        ];
+        let response = http_get(CLAUDE_URL, &token, &headers, CLAUDE_TIMEOUT).await?;
+        status_check(&response)?;
+        UsageParser::new(SubscriptionProvider::Claude).parse(&body_text(response).await?)
+    }
+
+    async fn codex(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+        timeout(CODEX_TIMEOUT, async {
+            CodexAppServer::start(env)?.query().await
+        })
+        .await
+        .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?
+    }
+
+    async fn opencode(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+        let key = env
+            .str("OPENCODE_API_KEY")
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                env.path("XDG_DATA_HOME")
+                    .or_else(|| env.path("HOME").map(|home| home.join(".local/share")))
+                    .and_then(|dir| std::fs::read_to_string(dir.join("opencode/auth.json")).ok())
+                    .and_then(|text| parse_json::<BTreeMap<String, OpenCodeAuthEntry>>(&text).ok())
+                    .and_then(|auth| auth.get("opencode-go").and_then(|entry| entry.key.clone()))
+            });
+        let Some(key) = key
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+        else {
+            return Ok(unsupported(UnsupportedReason::CREDENTIALS_MISSING));
+        };
+        let response = http_get(OPENCODE_URL, &key, &[], OPENCODE_TIMEOUT).await?;
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            return Ok(unsupported(UnsupportedReason::SUBSCRIPTION_MISSING));
         }
-        let scoped = limit("model_scoped").and_then(Value::as_array);
-        if let Some(scoped) = scoped {
-            windows.extend(scoped.iter().filter_map(claude_model_window));
+        status_check(&response)?;
+        UsageParser::new(SubscriptionProvider::OpenCode).parse(&body_text(response).await?)
+    }
+
+    async fn antigravity(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+        let (child, _group) = spawn_probe(
+            "agy",
+            &["usage", "--json"],
+            env,
+            Stdio::null(),
+            Stdio::piped(),
+        )?;
+        let output = timeout(AGY_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?
+            .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+        if ["sign in", "login", "authenticated"]
+            .iter()
+            .any(|n| combined.contains(n))
+        {
+            return Ok(unsupported(UnsupportedReason::SIGN_IN_REQUIRED));
         }
-        windows.extend(
-            root.get("extra_usage")
-                .and_then(|value| claude_monthly(value, "monthly spend"))
-                .or_else(|| {
-                    root.get("spend")
-                        .and_then(|value| claude_monthly(value, "monthly spend"))
-                }),
-        );
-        if windows.is_empty() {
-            return Err("Claude usage response contained no recognized windows".to_owned());
+        if !output.status.success() {
+            return Err(ProbeDiagnostic::PROCESS_FAILED);
         }
-        Ok(ProbedUsage::Available {
-            plan: root.text_owned(&["plan", "plan_type", "planType"]),
-            windows,
+        UsageParser::new(SubscriptionProvider::Antigravity).parse(&stdout)
+    }
+}
+struct CodexAppServer {
+    _group: ProcessGroup,
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+}
+impl CodexAppServer {
+    fn start(env: &ProbeEnv) -> Result<Self, ProbeDiagnostic> {
+        let (mut child, group) = spawn_probe(
+            "codex",
+            &["app-server", "--listen", "stdio://"],
+            env,
+            Stdio::piped(),
+            Stdio::null(),
+        )?;
+        let stdin = child.stdin.take().ok_or(ProbeDiagnostic::PROCESS_FAILED)?;
+        let stdout = child.stdout.take().ok_or(ProbeDiagnostic::PROCESS_FAILED)?;
+        Ok(Self {
+            _group: group,
+            _child: child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            next_id: 1,
         })
     }
 
-    fn codex(body: &str) -> Result<ProbedUsage, String> {
-        Self::codex_value(&parse_json(body)?)
-    }
-
-    fn codex_value(value: &Value) -> Result<ProbedUsage, String> {
-        let value = value.get("result").unwrap_or(value);
-        let root = Fields::new(value, "Codex rate-limit response")?;
-        let bucket = root
-            .object("rateLimitsByLimitId")
-            .and_then(|limits| limits.object("codex"))
-            .or_else(|| root.object("rateLimits"))
-            .or_else(|| root.object("rate_limits"));
-        let bucket = match bucket {
-            Some(bucket) => bucket,
-            None if root.get("primary").is_some() || root.get("secondary").is_some() => root,
-            None => return Ok(unsupported("Codex reported no ChatGPT rate limits")),
+    async fn query(mut self) -> Result<ProbedUsage, ProbeDiagnostic> {
+        self.request(
+            "initialize",
+            json!({"clientInfo": {"name": "viz", "version": env!("CARGO_PKG_VERSION")}}),
+        )
+        .await?;
+        self.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))
+            .await?;
+        let account = parse_value::<CodexAccountReply>(
+            self.request("account/read", UsageParser::codex_account_params())
+                .await?,
+        )?;
+        let Some(account) = account.account else {
+            return Ok(unsupported(UnsupportedReason::NOT_SIGNED_IN));
         };
-        let plan = bucket.text_owned(&["planType", "plan_type"]);
-        let free_or_go = matches!(plan.as_deref(), Some("free" | "go"));
-        let mut windows = Vec::new();
-        for (key, slot) in [("primary", Slot::Primary), ("secondary", Slot::Secondary)] {
-            if let Some(value) = bucket.get(key) {
-                windows.extend(codex_window(value, slot, free_or_go));
-            }
+        if matches!(account.kind.as_deref(), Some("apiKey" | "api_key")) {
+            return Ok(unsupported(UnsupportedReason::API_KEY_LOGIN));
         }
-        if let Some(value) = bucket
-            .get("individualLimit")
-            .or_else(|| bucket.get("individual_limit"))
-        {
-            windows.extend(codex_individual(value));
-        }
-        Ok(finish(windows, plan))
+        let limits = self.request("account/rateLimits/read", Value::Null).await?;
+        parse_value::<CodexResult>(limits)?.into_probed()
     }
 
-    fn opencode(body: &str) -> Result<ProbedUsage, String> {
-        let value = parse_json(body)?;
-        let root = Fields::new(&value, "OpenCode usage response")?;
-        let usage = root.object("usage").unwrap_or(root);
-        let mut windows = Vec::new();
-        for (key, kind, label, mins) in [
-            ("rolling", UsageWindowKind::Session, "5h", Some(300)),
-            ("weekly", UsageWindowKind::Weekly, "weekly", Some(10_080)),
-            ("monthly", UsageWindowKind::Monthly, "monthly", None),
-        ] {
-            let Some(fields) = usage.object(key) else {
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, ProbeDiagnostic> {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
+        loop {
+            let line = self
+                .stdout
+                .next_line()
+                .await
+                .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)?
+                .ok_or(ProbeDiagnostic::INVALID_RESPONSE)?;
+            let Ok(message) = serde_json::from_str::<RpcMessage>(&line) else {
                 continue;
             };
-            let limited = fields.text(&["status"]) == Some("rate-limited")
-                || fields.get("limited").and_then(Value::as_bool) == Some(true);
-            let used = if limited {
-                Some(100.0)
-            } else {
-                fields.number(&["percent", "used_percent", "usedPercent"])
-            };
-            let Some(used) = used else {
+            if message.id != Some(id) {
                 continue;
-            };
-            windows.push(UsageWindow {
-                kind,
-                label: label.to_owned(),
-                used_percent: percent(used),
-                window_mins: mins,
-                resets_at: fields.reset(&["resetsAt", "resets_at"]),
-            });
+            }
+            if let Some(error) = message.error {
+                return Err(ProbeDiagnostic::Rpc(error.code));
+            }
+            return message.result.ok_or(ProbeDiagnostic::UNKNOWN_SHAPE);
         }
-        Ok(finish(
-            windows,
-            root.text_owned(&["plan", "planType", "plan_type"]),
-        ))
     }
 
-    fn antigravity(body: &str) -> Result<ProbedUsage, String> {
-        let value = parse_json_object(body)?;
-        let root = Fields::new(&value, "agy usage response")?;
-        if let Some(status) = root.text(&["status"])
-            && !status.eq_ignore_ascii_case("SUCCESS")
+    async fn send(&mut self, message: &Value) -> Result<(), ProbeDiagnostic> {
+        let mut bytes =
+            serde_json::to_vec(message).map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)?;
+        bytes.push(b'\n');
+        self.stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)
+    }
+}
+fn spawn_probe(
+    program: &str,
+    args: &[&str],
+    env: &ProbeEnv,
+    stdin: Stdio,
+    stderr: Stdio,
+) -> Result<(Child, ProcessGroup), ProbeDiagnostic> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .kill_on_drop(true);
+    env.apply(&mut cmd);
+    cmd.process_group(0);
+    let child = cmd
+        .spawn()
+        .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?;
+    let group = ProcessGroup::new(&child);
+    Ok((child, group))
+}
+struct ProcessGroup(Option<rustix::process::Pid>);
+impl ProcessGroup {
+    fn new(child: &Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(rustix::process::Pid::from_raw),
+        )
+    }
+}
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0.take()
+            && let Err(error) =
+                rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
         {
-            let lower = status.to_ascii_lowercase();
-            if lower.contains("auth") || lower.contains("sign") || lower.contains("login") {
-                return Ok(unsupported("sign in with `agy login`"));
-            }
-            return Err(format!("agy usage failed with status {status}"));
+            tracing::trace!(%error, "usage probe process group was already gone");
         }
-        let data = root
-            .object("command")
-            .and_then(|command| command.object("data"))
-            .unwrap_or(root);
-        let groups = data
-            .get("groups")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "agy usage response has no groups".to_owned())?;
-        let mut windows = Vec::new();
-        for group in groups {
-            let Ok(group) = Fields::new(group, "agy usage group") else {
-                continue;
-            };
-            let group_name = group.text(&["name"]);
-            for bucket in group.array("buckets") {
-                windows.extend(antigravity_bucket(bucket, group_name));
-            }
-        }
-        Ok(finish(windows, None))
     }
 }
 
 /// In-memory subscription usage service handle.
-///
-/// The background task owns all state; this handle only sends commands.
 #[derive(Debug, Clone)]
 pub struct Subscriptions {
-    commands: mpsc::UnboundedSender<Command>,
+    snapshots: watch::Receiver<Vec<SubscriptionUsage>>,
+    refresh: mpsc::Sender<()>,
 }
-
 /// Failure from a subscription usage service call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SubscriptionsError {
@@ -257,40 +446,25 @@ pub enum SubscriptionsError {
     #[error("subscription usage service stopped")]
     Closed,
 }
-
 impl Subscriptions {
-    /// Starts the service task for `providers`.
+    /// Starts the service task for providers configured by `harnesses`.
     #[must_use]
     pub fn spawn(
-        providers: Vec<SubscriptionProvider>,
+        harnesses: &BTreeMap<String, HarnessConfig>,
         workspace: broadcast::Sender<Event>,
         cancel: CancellationToken,
         tasks: &TaskTracker,
     ) -> Self {
-        let (commands, receiver) = mpsc::unbounded_channel();
-        let service = Service::new(providers, workspace);
-        tasks.spawn(service.run(receiver, cancel));
-        Self { commands }
-    }
-
-    /// Providers enabled by configured harness identifiers, in display order.
-    #[must_use]
-    pub fn providers_for<'a>(
-        harness_ids: impl IntoIterator<Item = &'a str>,
-    ) -> Vec<SubscriptionProvider> {
-        let ids: Vec<&str> = harness_ids.into_iter().collect();
-        SubscriptionProvider::ALL
-            .into_iter()
-            .filter(|provider| ids.iter().any(|id| provider_for_harness(*provider, id)))
-            .collect()
+        let (service, snapshots) = Service::new(harnesses, workspace);
+        let (refresh, refreshes) = mpsc::channel(REFRESH_CHANNEL);
+        tasks.spawn(service.run(refreshes, cancel));
+        Self { snapshots, refresh }
     }
 
     /// Latest in-memory usage snapshot.
-    ///
-    /// # Errors
-    /// Returns [`SubscriptionsError::Closed`] when the service task stopped.
-    pub async fn snapshot(&self) -> Result<Vec<SubscriptionUsage>, SubscriptionsError> {
-        self.call(Command::Snapshot).await
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<SubscriptionUsage> {
+        self.snapshots.borrow().clone()
     }
 
     /// Forces a fresh probe of enabled providers and returns the result.
@@ -298,758 +472,148 @@ impl Subscriptions {
     /// # Errors
     /// Returns [`SubscriptionsError::Closed`] when the service task stopped.
     pub async fn refresh(&self) -> Result<Vec<SubscriptionUsage>, SubscriptionsError> {
-        self.call(Command::Refresh).await
-    }
-
-    /// Applies a sparse update pushed by a live harness.
-    ///
-    /// Windows with an existing label replace that window; other windows are
-    /// kept so a partial harness event does not erase known usage.
-    pub fn push(&self, provider: SubscriptionProvider, update: ProbedUsage) {
-        if self
-            .commands
-            .send(Command::Push { provider, update })
-            .is_err()
-        {
-            tracing::trace!("subscription usage push dropped: service stopped");
-        }
-    }
-
-    async fn call(
-        &self,
-        make: impl FnOnce(oneshot::Sender<Vec<SubscriptionUsage>>) -> Command,
-    ) -> Result<Vec<SubscriptionUsage>, SubscriptionsError> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(make(reply))
-            .map_err(|_closed| SubscriptionsError::Closed)?;
-        response.await.map_err(|_closed| SubscriptionsError::Closed)
+        let mut snapshots = self.snapshots.clone();
+        self.refresh
+            .send(())
+            .await
+            .map_err(|_error| SubscriptionsError::Closed)?;
+        snapshots
+            .changed()
+            .await
+            .map_err(|_error| SubscriptionsError::Closed)?;
+        Ok(snapshots.borrow().clone())
     }
 }
-
-enum Command {
-    Snapshot(oneshot::Sender<Vec<SubscriptionUsage>>),
-    Refresh(oneshot::Sender<Vec<SubscriptionUsage>>),
-    Push {
-        provider: SubscriptionProvider,
-        update: ProbedUsage,
-    },
-}
-
-type ProbeFuture = BoxFuture<'static, (SubscriptionProvider, Result<ProbedUsage, String>)>;
-
 struct Service {
-    providers: Vec<SubscriptionProvider>,
-    entries: BTreeMap<SubscriptionProvider, SubscriptionUsage>,
+    providers: Vec<Probe>,
+    snapshot: Vec<SubscriptionUsage>,
+    watch: watch::Sender<Vec<SubscriptionUsage>>,
     workspace: broadcast::Sender<Event>,
-    probes: futures_util::stream::FuturesUnordered<ProbeFuture>,
-    in_flight: BTreeSet<SubscriptionProvider>,
-    waiters: Vec<oneshot::Sender<Vec<SubscriptionUsage>>>,
+    retry_at: BTreeMap<SubscriptionProvider, Instant>,
 }
-
 impl Service {
-    fn new(providers: Vec<SubscriptionProvider>, workspace: broadcast::Sender<Event>) -> Self {
-        let entries = providers
-            .iter()
-            .copied()
-            .map(|provider| {
-                let entry = SubscriptionUsage {
+    fn new(
+        harnesses: &BTreeMap<String, HarnessConfig>,
+        workspace: broadcast::Sender<Event>,
+    ) -> (Self, watch::Receiver<Vec<SubscriptionUsage>>) {
+        let providers: Vec<Probe> = SubscriptionProvider::ALL
+            .into_iter()
+            .filter_map(|provider| {
+                let harness = harnesses
+                    .iter()
+                    .find(|(id, _)| provider_for_harness(provider, id))
+                    .map(|(_, config)| config)?;
+                Some(Probe {
                     provider,
-                    plan: None,
-                    status: UsageStatus::Unavailable {
-                        message: CHECKING_MESSAGE.to_owned(),
-                    },
-                    windows: Vec::new(),
-                    checked_at: None,
-                };
-                (provider, entry)
+                    env: ProbeEnv::for_harness(harness),
+                })
             })
             .collect();
-        Self {
-            providers,
-            entries,
-            workspace,
-            probes: futures_util::stream::FuturesUnordered::new(),
-            in_flight: BTreeSet::new(),
-            waiters: Vec::new(),
-        }
-    }
-
-    async fn run(
-        mut self,
-        mut commands: mpsc::UnboundedReceiver<Command>,
-        cancel: CancellationToken,
-    ) {
-        self.start_probes();
-        let mut timer = interval_at(
-            tokio::time::Instant::now() + REFRESH_INTERVAL,
-            REFRESH_INTERVAL,
-        );
-        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                command = commands.recv() => {
-                    let Some(command) = command else { break };
-                    self.handle_command(command);
-                }
-                Some((provider, result)) = self.probes.next(), if !self.probes.is_empty() => {
-                    self.in_flight.remove(&provider);
-                    self.apply_probe(provider, result);
-                    self.finish_waiters();
-                }
-                _ = timer.tick() => self.start_probes(),
-            }
-        }
-    }
-
-    fn handle_command(&mut self, command: Command) {
-        match command {
-            Command::Snapshot(reply) => {
-                let _sent = reply.send(self.snapshot());
-            }
-            Command::Refresh(reply) => {
-                if self.providers.is_empty() {
-                    let snapshot = self.snapshot();
-                    self.publish(&snapshot);
-                    let _sent = reply.send(snapshot);
-                } else {
-                    self.waiters.push(reply);
-                    self.start_probes();
-                    self.finish_waiters();
-                }
-            }
-            Command::Push { provider, update } => self.apply_update(provider, update, true),
-        }
-    }
-
-    fn start_probes(&mut self) {
-        for provider in &self.providers {
-            if !self.in_flight.insert(*provider) {
-                continue;
-            }
-            let provider = *provider;
-            let probe: ProbeFuture = async move { (provider, Probe(provider).run().await) }.boxed();
-            self.probes.push(probe);
-        }
-    }
-
-    fn apply_probe(&mut self, provider: SubscriptionProvider, result: Result<ProbedUsage, String>) {
-        match result {
-            Ok(update) => self.apply_update(provider, update, false),
-            Err(message) => {
-                let Some(entry) = self.entries.get_mut(&provider) else {
-                    return;
-                };
-                if entry.windows.is_empty() {
-                    *entry = SubscriptionUsage {
-                        provider,
-                        plan: None,
-                        status: UsageStatus::Unavailable { message },
-                        windows: Vec::new(),
-                        checked_at: None,
-                    };
-                } else {
-                    entry.status = UsageStatus::Stale { message };
-                }
-                self.publish_current();
-            }
-        }
-    }
-
-    fn apply_update(&mut self, provider: SubscriptionProvider, update: ProbedUsage, merge: bool) {
-        let previous = self.entries.get(&provider);
-        let entry = match update {
-            ProbedUsage::Available { plan, windows } => {
-                let merged = if merge {
-                    merge_windows(
-                        previous
-                            .map(|entry| entry.windows.clone())
-                            .unwrap_or_default(),
-                        windows,
-                    )
-                } else {
-                    windows
-                };
-                if merged.is_empty() {
-                    return;
-                }
-                SubscriptionUsage {
-                    provider,
-                    plan: plan.or_else(|| previous.and_then(|entry| entry.plan.clone())),
-                    status: UsageStatus::Available,
-                    windows: merged,
-                    checked_at: Some(now_ms()),
-                }
-            }
-            ProbedUsage::Unsupported { message } => SubscriptionUsage {
-                provider,
+        let snapshot = providers
+            .iter()
+            .map(|probe| SubscriptionUsage {
+                provider: probe.provider,
                 plan: None,
-                status: UsageStatus::Unsupported { message },
+                status: UsageStatus::Unavailable {
+                    message: CHECKING.to_owned(),
+                },
                 windows: Vec::new(),
                 checked_at: None,
+            })
+            .collect::<Vec<_>>();
+        let (watch, snapshots) = watch::channel(snapshot.clone());
+        (
+            Self {
+                providers,
+                snapshot,
+                watch,
+                workspace,
+                retry_at: BTreeMap::new(),
             },
-        };
-        self.entries.insert(provider, entry);
-        self.publish_current();
+            snapshots,
+        )
     }
 
-    fn finish_waiters(&mut self) {
-        if self.probes.is_empty() && !self.waiters.is_empty() {
-            let snapshot = self.snapshot();
-            self.publish(&snapshot);
-            for waiter in self.waiters.drain(..) {
-                let _sent = waiter.send(snapshot.clone());
-            }
-        }
-    }
-
-    fn snapshot(&self) -> Vec<SubscriptionUsage> {
-        SubscriptionProvider::ALL
-            .into_iter()
-            .filter_map(|provider| self.entries.get(&provider).cloned())
-            .collect()
-    }
-
-    fn publish_current(&self) {
-        let subscriptions = self.snapshot();
-        self.publish(&subscriptions);
-    }
-
-    fn publish(&self, subscriptions: &[SubscriptionUsage]) {
-        let event = Event::SubscriptionsChanged {
-            subscriptions: subscriptions.to_vec(),
-        };
-        if self.workspace.send(event).is_err() {
-            tracing::trace!("subscription usage event dropped: no subscribers");
-        }
-    }
-}
-
-struct Probe(SubscriptionProvider);
-
-impl Probe {
-    async fn run(self) -> Result<ProbedUsage, String> {
-        match self.0 {
-            SubscriptionProvider::Claude => Self::claude().await,
-            SubscriptionProvider::OpenAi => Self::codex().await,
-            SubscriptionProvider::OpenCode => Self::opencode().await,
-            SubscriptionProvider::Antigravity => Self::antigravity().await,
-        }
-    }
-
-    async fn claude() -> Result<ProbedUsage, String> {
-        let Some(token) = Self::claude_token().await? else {
-            let message = if cfg!(target_os = "macos") {
-                "Claude Code credentials are in the macOS Keychain, which viz does not read"
-            } else {
-                "Claude Code credentials were not found; sign in with Claude Code"
-            };
-            return Ok(unsupported(message));
-        };
-        let response = http_client(CLAUDE_TIMEOUT)?
-            .get(CLAUDE_USAGE_URL)
-            .bearer_auth(&token)
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .header(reqwest::header::USER_AGENT, CLAUDE_USER_AGENT)
-            .send()
-            .await
-            .map_err(|error| format!("Claude usage request failed: {error}"))?;
-        let status = response.status();
-        if matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ) {
-            return Err("Claude sign-in expired or invalid; sign in with Claude Code".to_owned());
-        }
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let retry = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map_or_else(String::new, |value| format!("; retry after {value}"));
-            return Err(format!("Claude usage is rate limited (HTTP 429){retry}"));
-        }
-        if !status.is_success() {
-            return Err(format!("Claude usage request failed with HTTP {status}"));
-        }
-        let body = response
-            .text()
-            .await
-            .map_err(|error| format!("reading Claude usage response: {error}"))?;
-        UsageParser::new(SubscriptionProvider::Claude).parse(&body)
-    }
-
-    async fn claude_token() -> Result<Option<String>, String> {
-        let Some(directory) = env_path("CLAUDE_CONFIG_DIR")
-            .or_else(|| env_path("HOME").map(|home| home.join(".claude")))
-        else {
-            return Ok(None);
-        };
-        match tokio::fs::read_to_string(directory.join(".credentials.json")).await {
-            Ok(text) => {
-                let value: Value = serde_json::from_str(&text)
-                    .map_err(|_error| "Claude credentials file is not valid JSON".to_owned())?;
-                Ok(value
-                    .pointer("/claudeAiOauth/accessToken")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|token| !token.is_empty())
-                    .map(str::to_owned))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_error) => Err("could not read Claude credentials".to_owned()),
-        }
-    }
-
-    async fn codex() -> Result<ProbedUsage, String> {
-        timeout(CODEX_TIMEOUT, async {
-            let server = CodexAppServer::start()?;
-            server.query().await
-        })
-        .await
-        .map_err(|_elapsed| "codex app-server timed out".to_owned())?
-    }
-
-    async fn opencode() -> Result<ProbedUsage, String> {
-        let keys = Self::opencode_keys().await?;
-        if keys.is_empty() {
-            return Ok(unsupported("no OpenCode Go API key configured"));
-        }
-        let client = http_client(OPENCODE_TIMEOUT)?;
-        let mut saw_forbidden = false;
-        let mut last_status = 401;
-        for key in keys {
-            let response = client
-                .get(OPENCODE_USAGE_URL)
-                .bearer_auth(&key)
-                .send()
-                .await
-                .map_err(|error| format!("OpenCode usage request failed: {error}"))?;
-            let status = response.status();
-            if status.is_success() {
-                let body = response
-                    .text()
-                    .await
-                    .map_err(|error| format!("reading OpenCode usage response: {error}"))?;
-                return UsageParser::new(SubscriptionProvider::OpenCode).parse(&body);
-            }
-            if status == reqwest::StatusCode::FORBIDDEN {
-                saw_forbidden = true;
-                continue;
-            }
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                last_status = status.as_u16();
-                continue;
-            }
-            return Err(format!("OpenCode usage request failed with HTTP {status}"));
-        }
-        if saw_forbidden {
-            Ok(unsupported("OpenCode Go subscription is not active"))
-        } else {
-            Err(format!(
-                "OpenCode API key was rejected (HTTP {last_status})"
-            ))
-        }
-    }
-
-    async fn opencode_keys() -> Result<Vec<String>, String> {
-        let mut keys = Vec::new();
-        let mut push = |key: &str| {
-            let key = key.trim();
-            if !key.is_empty() && !keys.iter().any(|existing| existing == key) {
-                keys.push(key.to_owned());
-            }
-        };
-        if let Ok(key) = std::env::var("OPENCODE_API_KEY") {
-            push(&key);
-        }
-        let Some(directory) = env_path("XDG_DATA_HOME")
-            .or_else(|| env_path("HOME").map(|home| home.join(".local/share")))
-        else {
-            return Ok(keys);
-        };
-        match tokio::fs::read_to_string(directory.join("opencode").join("auth.json")).await {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(value) => {
-                    if let Some(key) = value.pointer("/opencode-go/key").and_then(Value::as_str) {
-                        push(key);
-                    }
-                }
-                Err(_error) if keys.is_empty() => {
-                    return Err("OpenCode credentials file is not valid JSON".to_owned());
-                }
-                Err(_error) => {}
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_error) if keys.is_empty() => {
-                return Err("could not read OpenCode credentials".to_owned());
-            }
-            Err(_error) => {}
-        }
-        Ok(keys)
-    }
-
-    async fn antigravity() -> Result<ProbedUsage, String> {
-        let mut command = tokio::process::Command::new("agy");
-        command
-            .args(["usage", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(unsupported(
-                    "`agy` CLI not found; install Antigravity CLI >= 1.5.22",
-                ));
-            }
-            Err(error) => return Err(format!("could not start agy: {error}")),
-        };
-        let output = timeout(AGY_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_elapsed| "agy usage timed out".to_owned())?
-            .map_err(|error| format!("waiting for agy: {error}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
-        if [
-            "sign in",
-            "please login",
-            "not authenticated",
-            "authentication required",
-        ]
-        .iter()
-        .any(|needle| combined.contains(needle))
-        {
-            return Ok(unsupported("sign in with `agy login`"));
-        }
-        if !output.status.success() {
-            if [
-                "unexpected argument",
-                "unrecognized subcommand",
-                "unknown subcommand",
-            ]
-            .iter()
-            .any(|needle| combined.contains(needle))
-            {
-                return Ok(unsupported(
-                    "update Antigravity CLI to >= 1.5.22 for `agy usage --json`",
-                ));
-            }
-            let detail = stderr
-                .trim()
-                .lines()
-                .next()
-                .map_or(String::new(), |line| line.chars().take(200).collect());
-            return Err(format!("agy usage failed ({}): {detail}", output.status));
-        }
-        UsageParser::new(SubscriptionProvider::Antigravity).parse(&stdout)
-    }
-}
-
-struct CodexAppServer {
-    _child: Child,
-    stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
-    next_id: u64,
-}
-
-impl CodexAppServer {
-    fn start() -> Result<Self, String> {
-        let mut child = tokio::process::Command::new("codex")
-            .args(["app-server", "--listen", "stdio://"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    "codex CLI not found".to_owned()
-                } else {
-                    format!("could not start codex app-server: {error}")
-                }
-            })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "codex app-server stdin unavailable".to_owned())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "codex app-server stdout unavailable".to_owned())?;
-        Ok(Self {
-            _child: child,
-            stdin,
-            lines: BufReader::new(stdout).lines(),
-            next_id: 1,
-        })
-    }
-
-    async fn query(mut self) -> Result<ProbedUsage, String> {
-        let _ = self
-            .request(
-                "initialize",
-                json!({"clientInfo": {"name": "viz", "version": env!("CARGO_PKG_VERSION")}}),
-            )
-            .await?;
-        self.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))
-            .await?;
-        let account = self.request("account/read", Value::Null).await?;
-        if account.is_null() || account.get("account").is_some_and(Value::is_null) {
-            return Ok(unsupported("Codex is not signed in"));
-        }
-        if account
-            .pointer("/account/type")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "apiKey" | "api_key"))
-        {
-            return Ok(unsupported(
-                "Codex API-key logins have no ChatGPT rate limits",
-            ));
-        }
-        let limits = self.request("account/rateLimits/read", Value::Null).await?;
-        UsageParser::codex_value(&limits)
-    }
-
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await?;
+    async fn run(mut self, mut refresh_rx: mpsc::Receiver<()>, cancel: CancellationToken) {
+        let mut timer = interval_at(Instant::now(), REFRESH_INTERVAL);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            let line = self
-                .lines
-                .next_line()
-                .await
-                .map_err(|error| format!("reading codex app-server: {error}"))?
-                .ok_or_else(|| "codex app-server closed its stdout".to_owned())?;
-            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            let mut refreshed = false;
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = timer.tick() => {}
+                request = refresh_rx.recv() => {
+                    if request.is_none() { break; }
+                    refreshed = true;
+                }
+            }
+            while refresh_rx.try_recv().is_ok() {
+                refreshed = true;
+            }
+            let now = Instant::now();
+            let mut probes = FuturesUnordered::new();
+            for probe in self
+                .providers
+                .iter()
+                .filter(|probe| {
+                    self.retry_at
+                        .get(&probe.provider)
+                        .is_none_or(|until| now >= *until)
+                })
+                .cloned()
+            {
+                let provider = probe.provider;
+                probes.push(async move { (provider, probe.run().await) });
+            }
+            let ran = !probes.is_empty();
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = async {
+                    while let Some((provider, result)) = probes.next().await {
+                        self.apply_result(provider, result);
+                    }
+                } => {}
+            }
+            while refresh_rx.try_recv().is_ok() {}
+            if !ran && !refreshed {
                 continue;
+            }
+            let snapshot = self.snapshot.clone();
+            self.watch.send_replace(snapshot.clone());
+            let event = Event::SubscriptionsChanged {
+                subscriptions: snapshot,
             };
-            if message.get("id").and_then(Value::as_u64) != Some(id) {
-                continue;
+            if self.workspace.send(event).is_err() {
+                tracing::trace!("subscription usage event dropped: no subscribers");
             }
-            if let Some(error) = message.get("error") {
-                let text = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| error.to_string(), str::to_owned);
-                return Err(format!("codex {method} failed: {text}"));
-            }
-            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
     }
 
-    async fn send(&mut self, message: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_string(message)
-            .map_err(|error| format!("encoding codex request: {error}"))?;
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| format!("writing to codex app-server: {error}"))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|error| format!("flushing codex app-server: {error}"))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Slot {
-    Primary,
-    Secondary,
-}
-
-/// Read-only view over one JSON object with documented field lookup helpers.
-#[derive(Clone, Copy)]
-struct Fields<'a>(&'a Map<String, Value>);
-
-impl<'a> Fields<'a> {
-    fn new(value: &'a Value, what: &str) -> Result<Self, String> {
-        value
-            .as_object()
-            .map(Self)
-            .ok_or_else(|| format!("{what} is not a JSON object"))
-    }
-
-    fn get(self, key: &str) -> Option<&'a Value> {
-        self.0.get(key)
-    }
-
-    fn object(self, key: &str) -> Option<Self> {
-        self.get(key).and_then(Value::as_object).map(Self)
-    }
-
-    fn array(self, key: &str) -> &'a [Value] {
-        self.get(key)
-            .and_then(Value::as_array)
-            .map_or(&[], Vec::as_slice)
-    }
-
-    fn text(self, keys: &[&str]) -> Option<&'a str> {
-        keys.iter()
-            .find_map(|key| self.get(key).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-    }
-
-    fn text_owned(self, keys: &[&str]) -> Option<String> {
-        self.text(keys).map(str::to_owned)
-    }
-
-    fn number(self, keys: &[&str]) -> Option<f64> {
-        keys.iter()
-            .find_map(|key| self.get(key).and_then(Value::as_f64))
-    }
-
-    fn u32(self, keys: &[&str]) -> Option<u32> {
-        keys.iter().find_map(|key| {
-            self.get(key)
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok())
-        })
-    }
-
-    fn reset(self, keys: &[&str]) -> Option<i64> {
-        keys.iter().find_map(|key| parse_reset(self.get(key)))
-    }
-}
-
-fn claude_window(
-    value: &Value,
-    kind: UsageWindowKind,
-    label: &str,
-    window_mins: Option<u32>,
-) -> Option<UsageWindow> {
-    let fields = Fields::new(value, "Claude window").ok()?;
-    Some(UsageWindow {
-        kind,
-        label: label.to_owned(),
-        used_percent: percent(fields.number(&[
-            "utilization",
-            "used_percentage",
-            "usedPercent",
-            "used_percent",
-        ])?),
-        window_mins,
-        resets_at: fields.reset(&["resets_at", "resetsAt", "reset_at"]),
-    })
-}
-
-fn claude_model_window(value: &Value) -> Option<UsageWindow> {
-    let fields = Fields::new(value, "Claude model window").ok()?;
-    let label = fields
-        .text(&["display_name", "displayName", "name"])
-        .unwrap_or("model");
-    claude_window(value, UsageWindowKind::Weekly, label, Some(10_080))
-}
-
-fn claude_monthly(value: &Value, label: &str) -> Option<UsageWindow> {
-    let fields = Fields::new(value, "Claude monthly usage").ok()?;
-    if fields.get("is_enabled").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
-    let used_percent = fields
-        .number(&["utilization", "used_percentage", "usedPercent"])
-        .or_else(|| {
-            let used = fields.number(&[
-                "used_credits",
-                "used",
-                "spent_credits",
-                "spent",
-                "used_minor",
-            ])?;
-            let limit =
-                fields.number(&["monthly_limit", "limit", "limit_credits", "limit_minor"])?;
-            (limit > 0.0).then_some(used / limit * 100.0)
-        })?;
-    Some(UsageWindow {
-        kind: UsageWindowKind::Monthly,
-        label: label.to_owned(),
-        used_percent: percent(used_percent),
-        window_mins: None,
-        resets_at: fields.reset(&["resets_at", "resetsAt", "reset_at"]),
-    })
-}
-
-fn codex_window(value: &Value, slot: Slot, free_or_go: bool) -> Option<UsageWindow> {
-    let fields = Fields::new(value, "Codex window").ok()?;
-    let used_percent = fields.number(&["usedPercent", "used_percent", "used_percentage"])?;
-    let mins = fields.u32(&["windowDurationMins", "window_duration_mins"]);
-    let (kind, label, window_mins) = match mins {
-        Some(mins) if mins >= 43_200 => (UsageWindowKind::Monthly, "monthly", Some(mins)),
-        Some(mins) if mins >= 10_080 => (UsageWindowKind::Weekly, "weekly", Some(mins)),
-        Some(mins) if mins > 0 => (UsageWindowKind::Session, "5h", Some(mins)),
-        _ if free_or_go => (UsageWindowKind::Monthly, "monthly", None),
-        _ if matches!(slot, Slot::Secondary) => (UsageWindowKind::Weekly, "weekly", Some(10_080)),
-        _ => (UsageWindowKind::Session, "5h", Some(300)),
-    };
-    Some(UsageWindow {
-        kind,
-        label: label.to_owned(),
-        used_percent: percent(used_percent),
-        window_mins,
-        resets_at: fields.reset(&["resetsAt", "resets_at"]),
-    })
-}
-
-fn codex_individual(value: &Value) -> Option<UsageWindow> {
-    let fields = Fields::new(value, "Codex individual limit").ok()?;
-    let remaining = fields.number(&["remainingPercent", "remaining_percent"])?;
-    Some(UsageWindow {
-        kind: UsageWindowKind::Monthly,
-        label: "monthly credit limit".to_owned(),
-        used_percent: percent(100.0 - remaining),
-        window_mins: None,
-        resets_at: fields.reset(&["resetsAt", "resets_at"]),
-    })
-}
-
-fn antigravity_bucket(value: &Value, group_name: Option<&str>) -> Option<UsageWindow> {
-    let fields = Fields::new(value, "agy bucket").ok()?;
-    let remaining = fields.get("remaining_fraction").and_then(Value::as_f64)?;
-    let window = fields.text(&["window"]).unwrap_or("limit");
-    let (kind, window_mins) = match window {
-        "5h" => (UsageWindowKind::Session, Some(300)),
-        "weekly" => (UsageWindowKind::Weekly, Some(10_080)),
-        _ => (UsageWindowKind::Other, None),
-    };
-    let label = group_name.map_or_else(|| window.to_owned(), |group| format!("{group} {window}"));
-    Some(UsageWindow {
-        kind,
-        label,
-        used_percent: percent((1.0 - remaining) * 100.0),
-        window_mins,
-        resets_at: fields.reset(&["reset_time", "resetTime"]),
-    })
-}
-
-fn finish(windows: Vec<UsageWindow>, plan: Option<String>) -> ProbedUsage {
-    if windows.is_empty() {
-        unsupported("provider returned no recognizable usage windows")
-    } else {
-        ProbedUsage::Available { plan, windows }
-    }
-}
-
-fn merge_windows(mut existing: Vec<UsageWindow>, incoming: Vec<UsageWindow>) -> Vec<UsageWindow> {
-    for window in incoming {
-        if let Some(index) = existing
+    fn apply_result(
+        &mut self,
+        provider: SubscriptionProvider,
+        result: Result<ProbedUsage, ProbeDiagnostic>,
+    ) {
+        let retry = result.as_ref().err().and_then(|diag| diag.retry_after());
+        let previous = self
+            .snapshot
             .iter()
-            .position(|existing| existing.label == window.label)
+            .find(|entry| entry.provider == provider);
+        let updated = apply_probe(previous, provider, result);
+        if let Some(delay) = retry
+            && let Some(deadline) = Instant::now().checked_add(delay)
         {
-            existing[index] = window;
-        } else {
-            existing.push(window);
+            self.retry_at.insert(provider, deadline);
+        }
+        if let Some(entry) = self
+            .snapshot
+            .iter_mut()
+            .find(|entry| entry.provider == provider)
+        {
+            *entry = updated;
         }
     }
-    existing
 }
-
 fn provider_for_harness(provider: SubscriptionProvider, harness: &str) -> bool {
     match provider {
         SubscriptionProvider::Claude => matches!(harness, "claude" | "anthropic"),
@@ -1060,76 +624,53 @@ fn provider_for_harness(provider: SubscriptionProvider, harness: &str) -> bool {
         SubscriptionProvider::Antigravity => matches!(harness, "agy" | "antigravity"),
     }
 }
-
-fn parse_json(body: &str) -> Result<Value, String> {
-    serde_json::from_str(body).map_err(|error| format!("invalid provider JSON: {error}"))
-}
-
-fn parse_json_object(body: &str) -> Result<Value, String> {
-    let trimmed = body.trim();
-    if let Ok(value) = serde_json::from_str(trimmed) {
-        return Ok(value);
-    }
-    let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
-        return Err("provider output contained no JSON object".to_owned());
-    };
-    if start >= end {
-        return Err("provider output contained no JSON object".to_owned());
-    }
-    serde_json::from_str(&trimmed[start..=end])
-        .map_err(|error| format!("invalid provider JSON: {error}"))
-}
-
-fn parse_reset(value: Option<&Value>) -> Option<i64> {
-    match value? {
-        Value::Number(number) => number.as_i64().and_then(numeric_timestamp),
-        Value::String(text) => {
-            let text = text.trim();
-            if let Ok(numeric) = text.parse::<i64>() {
-                return numeric_timestamp(numeric);
-            }
-            let timestamp = jiff::Timestamp::from_str(text).ok()?;
-            let millis = timestamp.as_millisecond();
-            (millis > 0).then_some(millis)
-        }
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-    }
-}
-
-const fn numeric_timestamp(value: i64) -> Option<i64> {
-    if value <= 0 {
-        return None;
-    }
-    if value >= 1_000_000_000_000 {
-        Some(value)
-    } else {
-        value.checked_mul(1000)
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "usage percent is clamped to 0..=100 and fits the wire f32"
-)]
-const fn percent(value: f64) -> f32 {
-    value.clamp(0.0, 100.0) as f32
-}
-
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).map(PathBuf::from)
-}
-
-fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+async fn http_get(
+    url: &str,
+    token: &str,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<reqwest::Response, ProbeDiagnostic> {
+    let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .map_err(|error| format!("building HTTP client: {error}"))
+        .map_err(|_error| ProbeDiagnostic::REQUEST_FAILED)?;
+    let mut request = client.get(url).bearer_auth(token);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
+        .send()
+        .await
+        .map_err(|_error| ProbeDiagnostic::REQUEST_FAILED)
 }
-
+fn status_check(response: &reqwest::Response) -> Result<(), ProbeDiagnostic> {
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(ProbeDiagnostic::RateLimited(retry_after(response)));
+    }
+    if !status.is_success() {
+        return Err(ProbeDiagnostic::Http(status.as_u16()));
+    }
+    Ok(())
+}
+async fn body_text(response: reqwest::Response) -> Result<String, ProbeDiagnostic> {
+    response
+        .text()
+        .await
+        .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)
+}
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
