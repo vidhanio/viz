@@ -1,192 +1,120 @@
-//! Why a `viz` command failed, and the exit status that tells scripts.
+use std::{io, process::ExitCode};
 
-use std::{io, path::PathBuf};
+use viz_protocol::{ErrorCode, Response, TurnOutcome, WaitOutcome};
+pub const EXIT_STATUS: &str = "\
+Exit status:
+  0   success; a waited run completed
+  1   any other error
+  2   invalid usage
+  3   a waited run failed
+  4   a waited run was cancelled
+  5   a waited run was interrupted
+  6   waiting stopped on an open question
+  7   waiting timed out
+  8   the thread, subagent, or question does not exist
+  9   the server is unreachable, or the operation is unavailable
+  10  the operation conflicted with current state";
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Success = 0,
+    Failure = 1,
+    Failed = 3,
+    Cancelled = 4,
+    Interrupted = 5,
+    Question = 6,
+    TimedOut = 7,
+    NotFound = 8,
+    Unreachable = 9,
+    Conflict = 10,
+}
+impl Exit {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
 
-use viz_client::protocol::{
-    BotHandle, FormParseError, HarnessRequestId, IdempotencyKey, ThreadId, rpc::ErrorCode,
-};
-
-use crate::context::Exit;
-
+    #[must_use]
+    pub const fn wait(outcome: &WaitOutcome) -> Self {
+        match outcome {
+            WaitOutcome::Completed { status, .. } => match status {
+                TurnOutcome::Completed => Self::Success,
+                TurnOutcome::Failed => Self::Failed,
+                TurnOutcome::Cancelled => Self::Cancelled,
+                TurnOutcome::Interrupted => Self::Interrupted,
+            },
+            WaitOutcome::WaitingQuestion { .. } => Self::Question,
+            WaitOutcome::Timeout => Self::TimedOut,
+        }
+    }
+}
+impl From<Exit> for ExitCode {
+    fn from(exit: Exit) -> Self {
+        Self::from(exit.code())
+    }
+}
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Config(#[from] viz_config::Error),
     #[error(transparent)]
-    Endpoint(#[from] viz_client::ResolveEndpointError),
-    #[error("invalid $VIZ_SOCKET: {0}")]
-    SocketEnv(viz_config::Error),
+    Endpoint(#[from] viz_config::ResolveEndpointError),
     #[error(transparent)]
-    Client(#[from] viz_client::Error),
+    Client(#[from] viz_rpc::Error),
     #[error(transparent)]
     Server(#[from] viz_server::ServeError),
-    #[cfg(feature = "tui")]
     #[error(transparent)]
-    Tui(#[from] viz_tui::TuiError),
-    #[cfg(not(feature = "tui"))]
-    #[error("this viz was built without the terminal client; run `viz --help` for its commands")]
-    NoTui,
-    #[error("starting Tokio")]
-    Runtime(#[source] io::Error),
-    #[error("reading {0}")]
-    Read(&'static str, #[source] io::Error),
-    /// `viz mcp` runs only as a harness viz started runs it.
-    #[error("viz mcp needs the segment binding viz gives the harnesses it runs")]
-    NoBinding,
-    #[error("checking {path}")]
-    Check {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("writing {path}")]
-    Write {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("writing output")]
-    Output(#[from] io::Error),
-    #[error("encoding JSON")]
     Json(#[from] serde_json::Error),
-
-    #[cfg(feature = "tui")]
-    #[error("the TUI needs a terminal; use `viz send` to send a prompt from a script")]
-    NotATerminal,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("starting Tokio runtime")]
+    Runtime(#[source] io::Error),
+    #[error("unexpected {method} response: {detail}")]
+    UnexpectedResponse {
+        method: &'static str,
+        detail: String,
+    },
+    #[error("{0}")]
+    InvalidInput(String),
     #[error("nothing to send")]
     NothingToSend,
-    #[error("starting the viz server")]
-    Spawn(#[source] io::Error),
-    #[error("the viz server did not start; its log is {}", log.display())]
-    ServerStart { log: PathBuf },
-    #[error("no earlier thread here")]
-    NoEarlierThread,
-    #[error("the server refused the prompt: {0}")]
-    Rejected(String),
-    #[error(
-        "lost the connection before the server confirmed; it may still run. \
-         Repeat the command with `--key {key}` to retry it at most once"
-    )]
-    Unconfirmed { key: IdempotencyKey },
-
-    #[error("no project matches {0}")]
-    NoProject(String),
-    #[error("thread {0} is not waiting on a question")]
-    NoQuestion(ThreadId),
-    #[error("thread {thread} has no open question {request}")]
-    NoRequest {
-        thread: ThreadId,
-        request: HarnessRequestId,
-    },
-    #[error(
-        "thread {thread} has {} open questions ({}); choose one with `--request`",
-        requests.len(),
-        requests.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
-    )]
-    ManyQuestions {
-        thread: ThreadId,
-        requests: Vec<HarnessRequestId>,
-    },
-    /// `on` names the thread or harness that lacks the option.
-    #[error("{on} has no option {option}; it has: {available}")]
-    NoOption {
-        on: String,
-        option: String,
-        available: String,
-    },
-    #[error("option {option} is on or off; expected true or false, not {value}")]
-    NotBoolean { option: String, value: String },
-    #[error(transparent)]
-    Answer(#[from] AnswerError),
-    #[error("bot {0} lives on the server's machine; edit it there")]
-    RemoteBot(BotHandle),
-    #[error(transparent)]
-    InvalidEditor(#[from] viz_client::editor::InvalidEditor),
-    #[error("running {program}")]
-    Editor {
-        program: String,
-        #[source]
-        source: io::Error,
-    },
+    #[error("viz mcp: {0}")]
+    Mcp(String),
+    #[cfg(feature = "tui")]
+    #[error("terminal client: {0}")]
+    Tui(String),
+    #[cfg(not(feature = "tui"))]
+    #[error("this viz was built without the terminal client")]
+    NoTui,
 }
-
 impl Error {
-    /// The exit status that classifies this failure for scripts.
+    #[must_use]
+    pub fn unexpected(method: &'static str, response: &Response) -> Self {
+        Self::UnexpectedResponse {
+            method,
+            detail: format!("{response:?}"),
+        }
+    }
+
+    #[must_use]
     pub const fn exit(&self) -> Exit {
-        match self {
-            Self::Client(
-                viz_client::Error::Rpc {
-                    code: ErrorCode::NOT_FOUND,
-                    ..
-                }
-                | viz_client::Error::Environment { .. },
-            )
-            | Self::NoProject(_)
-            | Self::NoQuestion(_)
-            | Self::NoRequest { .. } => Exit::NotFound,
-            Self::Client(
-                viz_client::Error::Rpc {
-                    code: ErrorCode::UNAVAILABLE,
-                    ..
-                }
-                | viz_client::Error::Connect { .. }
-                | viz_client::Error::Refused(_)
-                | viz_client::Error::Closed(_),
-            )
-            | Self::Unconfirmed { .. } => Exit::Unreachable,
-            Self::Client(
-                viz_client::Error::Rpc { .. }
-                | viz_client::Error::Encode { .. }
-                | viz_client::Error::Decode { .. }
-                | viz_client::Error::WriteContent(_)
-                | viz_client::Error::Protocol { .. },
-            )
-            | Self::Config(_)
-            | Self::Endpoint(_)
-            | Self::SocketEnv(_)
-            | Self::Server(_)
-            | Self::Runtime(_)
-            | Self::Read(..)
-            | Self::NoBinding
-            | Self::Check { .. }
-            | Self::Write { .. }
-            | Self::Output(_)
-            | Self::Json(_)
-            | Self::NothingToSend
-            | Self::Spawn(_)
-            | Self::ServerStart { .. }
-            | Self::NoEarlierThread
-            | Self::Rejected(_)
-            | Self::ManyQuestions { .. }
-            | Self::NoOption { .. }
-            | Self::NotBoolean { .. }
-            | Self::Answer(_)
-            | Self::RemoteBot(_)
-            | Self::InvalidEditor(_)
-            | Self::Editor { .. } => Exit::Failure,
-            #[cfg(feature = "tui")]
-            Self::Tui(_) | Self::NotATerminal => Exit::Failure,
-            #[cfg(not(feature = "tui"))]
-            Self::NoTui => Exit::Failure,
+        let Self::Client(error) = self else {
+            return Exit::Failure;
+        };
+        match error {
+            viz_rpc::Error::Rpc(error) => match error.code {
+                ErrorCode::NotFound => Exit::NotFound,
+                ErrorCode::Unavailable => Exit::Unreachable,
+                ErrorCode::Conflict => Exit::Conflict,
+                ErrorCode::InvalidInput | ErrorCode::Internal | ErrorCode::Timeout => Exit::Failure,
+            },
+            viz_rpc::Error::Connect { .. }
+            | viz_rpc::Error::Refused(_)
+            | viz_rpc::Error::Closed(_) => Exit::Unreachable,
+            viz_rpc::Error::Protocol(_) | viz_rpc::Error::Io(_) | viz_rpc::Error::Full(_) => {
+                Exit::Failure
+            }
         }
     }
 }
-
-/// Why an answer does not fit the question it answers.
-#[derive(Debug, thiserror::Error)]
-pub enum AnswerError {
-    #[error("this question has {0} fields; answer each with --field name=value")]
-    NotOneField(usize),
-    #[error("the question has no field {0}")]
-    NoField(String),
-    #[error("field {name}")]
-    Field {
-        name: String,
-        #[source]
-        source: FormParseError,
-    },
-    #[error("field {0} is required")]
-    Required(String),
-}
-
 pub type Result<T, E = Error> = std::result::Result<T, E>;

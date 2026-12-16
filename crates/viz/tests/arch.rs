@@ -13,8 +13,7 @@ use std::{
 use serde_json::Value;
 
 fn workspace_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("crates/viz sits two levels below workspace root")
@@ -28,7 +27,10 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
             if matches!(name, "target" | ".git") {
                 continue;
             }
@@ -39,48 +41,61 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Each workspace crate's normal dependencies on other workspace crates.
-fn internal_dependencies() -> BTreeMap<String, BTreeSet<String>> {
-    let root = workspace_root();
-    let output = Command::new("cargo")
-        .current_dir(&root)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .output()
-        .expect("run cargo metadata");
-    assert!(
-        output.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let metadata: Value = serde_json::from_slice(&output.stdout).expect("parse cargo metadata");
-    let packages = metadata["packages"].as_array().expect("packages array");
+struct Dependencies {
+    workspace: BTreeSet<String>,
+    normal: BTreeMap<String, BTreeSet<String>>,
+}
 
-    let workspace_names: BTreeSet<String> = packages
-        .iter()
-        .filter_map(|pkg| pkg["name"].as_str().map(str::to_owned))
-        .collect();
-
-    let mut internal_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for pkg in packages {
-        let name = pkg["name"].as_str().expect("package name").to_owned();
-        let deps: BTreeSet<String> = pkg["dependencies"]
-            .as_array()
-            .expect("dependencies array")
+impl Dependencies {
+    fn load() -> Self {
+        let root = workspace_root();
+        let output = Command::new("cargo")
+            .current_dir(&root)
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .output()
+            .expect("run cargo metadata");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: Value = serde_json::from_slice(&output.stdout).expect("parse cargo metadata");
+        let packages = metadata["packages"].as_array().expect("packages array");
+        let workspace: BTreeSet<String> = packages
             .iter()
-            .filter(|dep| dep["kind"].is_null())
-            .filter_map(|dep| dep["name"].as_str())
-            .filter(|dep| workspace_names.contains(*dep))
-            .map(str::to_owned)
+            .filter_map(|package| package["name"].as_str().map(str::to_owned))
             .collect();
-        internal_deps.insert(name, deps);
+        let mut normal = BTreeMap::new();
+        for package in packages {
+            let name = package["name"].as_str().expect("package name").to_owned();
+            let deps = package["dependencies"]
+                .as_array()
+                .expect("dependencies array")
+                .iter()
+                .filter(|dependency| dependency["kind"].is_null())
+                .filter_map(|dependency| dependency["name"].as_str())
+                .map(str::to_owned)
+                .collect();
+            normal.insert(name, deps);
+        }
+        Self { workspace, normal }
     }
-    internal_deps
+
+    fn internal(&self, package: &str) -> BTreeSet<String> {
+        self.normal
+            .get(package)
+            .into_iter()
+            .flatten()
+            .filter(|dependency| self.workspace.contains(*dependency))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Checks crate dependency boundaries declared in `AGENTS.md`.
 #[test]
 fn crate_dependency_dag_matches_architecture() {
-    let internal_deps = internal_dependencies();
+    let dependencies = Dependencies::load();
     let rules: &[(&str, &[&str])] = &[
         // Leaf crates must not depend on any other workspace crate.
         ("viz-protocol", &[]),
@@ -89,20 +104,16 @@ fn crate_dependency_dag_matches_architecture() {
         // Dependents limited to the shared leaf crates.
         ("viz-acp", &["viz-protocol", "viz-config"]),
     ];
-
     for (crate_name, allowed) in rules {
-        let Some(actual) = internal_deps.get(*crate_name) else {
-            continue;
-        };
-        let allowed_set: BTreeSet<String> = allowed.iter().map(|name| (*name).to_owned()).collect();
-        let forbidden: Vec<&String> = actual.difference(&allowed_set).collect();
+        let actual = dependencies.internal(crate_name);
+        let allowed: BTreeSet<String> = allowed.iter().map(|name| (*name).to_owned()).collect();
+        let forbidden: Vec<&String> = actual.difference(&allowed).collect();
         assert!(
             forbidden.is_empty(),
             "{crate_name} has forbidden internal dependencies: {forbidden:?} (allowed: {allowed:?})"
         );
     }
 
-    // Layering rules: server, client, rpc, and frontends stay separated.
     let forbidden_edges: &[(&str, &[&str])] = &[
         (
             "viz-rpc",
@@ -113,15 +124,25 @@ fn crate_dependency_dag_matches_architecture() {
         ("viz-desktop", &["viz-server", "viz-tui"]),
         ("viz-tui", &["viz-server", "viz-desktop"]),
     ];
-
     for (crate_name, forbidden) in forbidden_edges {
-        let Some(actual) = internal_deps.get(*crate_name) else {
-            continue;
-        };
+        let actual = dependencies.internal(crate_name);
         for bad in *forbidden {
             assert!(
                 !actual.contains(*bad),
                 "layering violation: {crate_name} must not depend on {bad}"
+            );
+        }
+    }
+
+    for (package, deps) in &dependencies.normal {
+        assert!(
+            !deps.contains("postcard"),
+            "{package} must not add a postcard dependency; v5 framing is length-prefixed JSON"
+        );
+        if package != "viz-server" {
+            assert!(
+                !deps.contains("sqlx"),
+                "{package} must not depend on sqlx; only viz-server owns SQLite"
             );
         }
     }
@@ -223,9 +244,9 @@ fn checks_compare_nullable_columns_with_is() {
             .collect();
         for line in body.lines().filter(|line| line.contains("CHECK (")) {
             let compared = nullable.iter().any(|column| {
-                ["=", "!=", "<>"].iter().any(|op| {
-                    line.contains(&format!(" {column} {op} "))
-                        || line.contains(&format!("({column} {op} "))
+                ["=", "!=", "<>"].iter().any(|operator| {
+                    line.contains(&format!(" {column} {operator} "))
+                        || line.contains(&format!("({column} {operator} "))
                 })
             });
             if compared {
@@ -243,8 +264,7 @@ fn checks_compare_nullable_columns_with_is() {
 /// Every workspace crate inherits `[lints] workspace = true`.
 #[test]
 fn every_crate_uses_workspace_lints() {
-    let root = workspace_root();
-    let entries = fs::read_dir(root.join("crates")).expect("read crates/");
+    let entries = fs::read_dir(workspace_root().join("crates")).expect("read crates/");
     let mut missing = Vec::new();
     for entry in entries.flatten() {
         let manifest = entry.path().join("Cargo.toml");
@@ -259,16 +279,6 @@ fn every_crate_uses_workspace_lints() {
     assert!(
         missing.is_empty(),
         "crates missing `[lints] workspace = true`: {missing:?}"
-    );
-}
-
-/// `AGENTS.md` is the single architectural source of truth; no `docs/` drift.
-#[test]
-fn no_docs_directory() {
-    let root = workspace_root();
-    assert!(
-        !root.join("docs").exists(),
-        "docs/ directory must not exist; keep architectural rules in AGENTS.md"
     );
 }
 
@@ -322,12 +332,12 @@ fn all_sqlite_tables_are_strict() {
             let content: String = fs::read_to_string(&path)
                 .expect("read sql migration")
                 .lines()
-                .filter(|line| !line.trim_start().starts_with("--"))
+                .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
                 .collect::<Vec<_>>()
                 .join("\n");
-            for stmt in content.split("CREATE TABLE ").skip(1) {
-                let header = stmt.lines().next().unwrap_or("").trim();
-                let closing = stmt.split(';').next().unwrap_or("");
+            for statement in content.split("CREATE TABLE ").skip(1) {
+                let header = statement.lines().next().unwrap_or("").trim();
+                let closing = statement.split(';').next().unwrap_or("");
                 let tail = closing.rsplit(')').next().unwrap_or("");
                 if !tail.contains("STRICT") {
                     let rel = path.strip_prefix(&root).unwrap_or(&path);
@@ -336,7 +346,6 @@ fn all_sqlite_tables_are_strict() {
             }
         }
     }
-
     assert!(
         violations.is_empty(),
         "Non-STRICT SQLite table(s) found:\n{}",

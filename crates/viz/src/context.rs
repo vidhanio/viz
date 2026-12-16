@@ -1,199 +1,153 @@
-//! What every connected command shares: the server it talks to, how it
-//! prints (text for people, `snake_case` JSON for scripts and agents), and the
-//! exit status both can branch on.
-
 use std::{
-    io::{self, Write as _},
-    process::ExitCode,
-    time::Duration,
+    io,
+    path::{Path, PathBuf},
 };
 
-use clap::Args;
-use serde::Serialize;
-use tokio::time::Instant;
-use viz_client::{
-    Client, Connection, Endpoint,
-    protocol::{Hello, Method},
+use viz_client::ClientConfig;
+use viz_config::Component;
+use viz_protocol::{
+    Hello, PROTOCOL_VERSION, Request, Response, ThreadId, ThreadRef, WorkspaceSnapshot,
 };
 
-use crate::error::Result;
-
-/// The exit statuses, for `viz --help`.
-pub const EXIT_STATUS: &str = "\
-Exit status:
-  0   success; a waited run completed
-  1   any other error
-  2   invalid usage
-  3   a waited run failed
-  4   a waited run was cancelled
-  5   a waited run was interrupted
-  6   waiting stopped on an open question
-  7   waiting timed out
-  8   the thread, project, question, or environment does not exist
-  9   the server or environment is unreachable, or a submission is unconfirmed
-  10  a draft changed since the revision given
-  11  the thread was deleted but its worktree was not removed";
-
-/// What `viz` exits with. Scripts and agents branch on these; clap exits 2
-/// for invalid usage. [`EXIT_STATUS`] documents them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exit {
-    Success,
-    Failure,
-    Failed,
-    Cancelled,
-    Interrupted,
-    Question,
-    TimedOut,
-    NotFound,
-    Unreachable,
-    Conflict,
-    Partial,
-}
-
-impl From<Exit> for ExitCode {
-    fn from(exit: Exit) -> Self {
-        Self::from(match exit {
-            Exit::Success => 0,
-            Exit::Failure => 1,
-            Exit::Failed => 3,
-            Exit::Cancelled => 4,
-            Exit::Interrupted => 5,
-            Exit::Question => 6,
-            Exit::TimedOut => 7,
-            Exit::NotFound => 8,
-            Exit::Unreachable => 9,
-            Exit::Conflict => 10,
-            Exit::Partial => 11,
-        })
-    }
-}
-
-/// Options of every command that talks to a server.
-#[derive(Debug, Clone, Default, Args)]
-pub struct ClientOptions {
-    /// Print JSON instead of text.
-    #[arg(long, global = true)]
-    pub json: bool,
-    /// Run against this peer environment, through the configured server.
-    /// `viz env list` still lists the configured server's environments.
-    #[arg(long = "on", value_name = "ENVIRONMENT", global = true)]
-    pub environment: Option<String>,
-}
-
-/// A connected command's server and output format.
+use crate::{
+    error::{Error, Exit, Result},
+    output::{Output, Text},
+};
 #[derive(Debug, Clone)]
 pub struct Context {
-    pub client: Client,
-    /// The handshake's static descriptor of this environment.
-    pub hello: Hello,
-    /// Whether the server shares this machine, so its paths name local files.
-    pub same_host: bool,
-    pub json: bool,
-    /// Where the connection was opened, to open it again.
-    pub endpoint: Endpoint,
-    /// The environment selected with `--on`.
-    pub selection: Option<String>,
+    client: viz_rpc::Client,
+    hello: Hello,
+    output: Output,
+    remote: bool,
 }
-
-/// How long a command that waits keeps reconnecting to a server that went
-/// away under it, as one does while it restarts.
-const RECONNECT_GRACE: Duration = Duration::from_secs(30);
-/// The pause between reconnection attempts.
-const RECONNECT_PAUSE: Duration = Duration::from_millis(250);
-
 impl Context {
-    pub fn new(connection: Connection, options: &ClientOptions, endpoint: Endpoint) -> Self {
-        Self {
-            client: connection.client,
-            hello: connection.hello,
-            same_host: connection.same_host,
-            json: options.json,
-            endpoint,
-            selection: options.environment.clone(),
-        }
+    fn resolve_endpoint(
+        config: Option<&Path>,
+        name: Option<&str>,
+    ) -> Result<(viz_client::Endpoint, bool)> {
+        let remote = !matches!(name, None | Some("local"));
+        let endpoint = match name {
+            None | Some("local") => viz_client::Endpoint::resolve(None, config)?,
+            Some(name) => viz_client::Endpoint::resolve(Some(name), config)?,
+        };
+        Ok((endpoint, remote))
     }
 
-    /// Calls `params`, a read that is safe to repeat. When the connection is
-    /// lost, as it is while the server restarts, reconnects and calls again
-    /// for up to [`RECONNECT_GRACE`].
-    pub async fn request_across_restart<M: Method>(
-        &mut self,
-        params: &M,
-    ) -> Result<M::Response, viz_client::Error> {
-        let mut gave_up_at = None;
-        loop {
-            let error = match self.client.request(params).await {
-                Err(error @ (viz_client::Error::Closed(_) | viz_client::Error::Connect { .. })) => {
-                    error
-                }
-                result => return result,
-            };
-            let deadline = *gave_up_at.get_or_insert_with(|| Instant::now() + RECONNECT_GRACE);
-            if Instant::now() >= deadline {
-                return Err(error);
-            }
-            tokio::time::sleep(RECONNECT_PAUSE).await;
-            if let Ok(connection) = Client::connect(&self.endpoint, self.selection.as_deref()).await
-            {
-                self.client = connection.client;
-                self.hello = connection.hello;
-            }
+    async fn open(endpoint: viz_client::Endpoint, remote: bool, output: Output) -> Result<Self> {
+        let client = viz_rpc::Client::connect(&endpoint).await?;
+        let response = client
+            .call(Request::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            })
+            .await?;
+        let Response::Hello(hello) = response else {
+            return Err(Error::unexpected("hello", &response));
+        };
+        if hello.protocol_version != PROTOCOL_VERSION {
+            return Err(Error::InvalidInput(format!(
+                "server speaks protocol {}, expected {PROTOCOL_VERSION}",
+                hello.protocol_version
+            )));
         }
+        Ok(Self {
+            client,
+            hello,
+            output,
+            remote,
+        })
     }
 
-    /// Prints `value` as JSON with `--json`, else as `text` writes it.
-    pub fn print<T: Serialize + ?Sized>(
+    pub async fn connect(config: Option<PathBuf>, json: bool, on: Option<String>) -> Result<Self> {
+        let client: ClientConfig = Component::Client.load(config.as_deref())?;
+        let selected = on.or(client.environment);
+        let (endpoint, remote) = Self::resolve_endpoint(config.as_deref(), selected.as_deref())?;
+        Self::open(endpoint, remote, Output::new(json)).await
+    }
+
+    pub async fn connect_mcp(config: Option<PathBuf>, on: Option<String>) -> Result<Self> {
+        let (endpoint, remote) = Self::resolve_endpoint(config.as_deref(), on.as_deref())?;
+        Self::open(endpoint, remote, Output::new(false)).await
+    }
+
+    pub async fn request(&self, request: Request) -> Result<Response> {
+        Ok(self.client.call(request).await?)
+    }
+
+    pub async fn snapshot(&self) -> Result<WorkspaceSnapshot> {
+        let response = self.request(Request::WorkspaceSnapshot).await?;
+        let Response::WorkspaceSnapshot(snapshot) = response else {
+            return Err(Error::unexpected("workspace.snapshot", &response));
+        };
+        Ok(snapshot)
+    }
+
+    pub async fn wait(&self, request: Request, method: &'static str) -> Result<Exit> {
+        let response = self.request(request).await?;
+        let Response::Wait { outcome } = response else {
+            return Err(Error::unexpected(method, &response));
+        };
+        self.output.print(&outcome)?;
+        Ok(Exit::wait(&outcome))
+    }
+
+    pub fn expect_ok(
         &self,
-        value: &T,
-        text: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
+        method: &'static str,
+        response: &Response,
+        line: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
     ) -> Result<Exit> {
-        let mut out = io::stdout().lock();
-        if self.json {
-            serde_json::to_writer_pretty(&mut out, value)?;
-            writeln!(out)?;
-        } else {
-            text(&mut out)?;
+        if !matches!(response, Response::Ok) {
+            return Err(Error::unexpected(method, response));
         }
+        self.output.ok(line)?;
         Ok(Exit::Success)
     }
-}
 
-/// How a value reads in text output.
-pub trait WriteText {
-    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()>;
-}
+    pub fn print<T: serde::Serialize + Text + ?Sized>(&self, value: &T) -> Result<()> {
+        self.output.print(value)
+    }
 
-/// The JSON spelling of a value, for text output that matches `--json`.
-pub trait WireName: Serialize {
-    /// A unit enum variant's snake-case name, or the value's JSON.
-    fn wire_name(&self) -> String {
-        match serde_json::to_value(self) {
-            Ok(serde_json::Value::String(name)) => name,
-            Ok(other) => other.to_string(),
-            Err(error) => error.to_string(),
+    pub fn print_entries(&self, response: &Response) -> Result<()> {
+        let Response::Entries { entries, .. } = response else {
+            return Err(Error::unexpected("thread.entries", response));
+        };
+        self.output.entries(response, entries)
+    }
+
+    #[must_use]
+    pub fn child_ref(&self, thread: ThreadId) -> ThreadRef {
+        ThreadRef {
+            env: self.hello.environment.clone(),
+            thread_id: thread,
         }
     }
-}
 
-impl<T: Serialize> WireName for T {}
+    fn path_text(path: PathBuf) -> Result<String> {
+        path.into_os_string()
+            .into_string()
+            .map_err(|_not_utf8| Error::InvalidInput("path is not UTF-8".into()))
+    }
 
-/// A `name=value` argument: an answer's field or a harness option.
-#[derive(Debug, Clone)]
-pub struct Assignment {
-    pub name: String,
-    pub value: String,
-}
-
-impl Assignment {
-    /// Parses `name=value`.
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let Some((name, value)) = text.split_once('=') else {
-            return Err("expected name=value".to_owned());
+    pub fn resolve_path(&self, path: Option<&Path>) -> Result<String> {
+        let Some(path) = path else {
+            if self.remote {
+                return Err(Error::InvalidInput(
+                    "a remote command needs an absolute path or a thread id".into(),
+                ));
+            }
+            return Self::path_text(std::env::current_dir()?);
         };
-        Ok(Self {
-            name: name.to_owned(),
-            value: value.to_owned(),
-        })
+        let text = path
+            .to_str()
+            .ok_or_else(|| Error::InvalidInput("path is not UTF-8".into()))?;
+        if path.is_absolute() {
+            return Ok(text.to_owned());
+        }
+        if self.remote {
+            return Err(Error::InvalidInput(format!(
+                "remote paths must be absolute: {text}"
+            )));
+        }
+        Self::path_text(std::path::absolute(path)?)
     }
 }

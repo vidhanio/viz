@@ -1,412 +1,210 @@
-//! `viz`: the server, the desktop app, the terminal client, and one-shot
-//! commands, behind one binary.
-
-mod autostart;
-mod bot;
+mod agent;
+mod answer;
 mod catalog;
-mod complete;
 mod context;
 mod error;
-mod launch;
 mod mcp;
-mod operation;
-mod project;
-mod question;
-mod schema;
-mod send;
+mod output;
+mod remind;
+mod repo;
+mod search;
 mod thread;
-mod wait;
-
+#[cfg(feature = "tui")]
+mod tui;
 use std::{
+    future::Future,
     io::{self, Write as _},
     path::PathBuf,
     process::ExitCode,
 };
 
-use clap::{Args, Parser, Subcommand};
-use serde::Serialize;
-use viz_client::{Client, Endpoint};
-use viz_config::Component;
+use clap::{Args, CommandFactory as _, Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+use viz_protocol::ThreadId;
 
 use crate::{
-    context::{ClientOptions, Context, EXIT_STATUS, Exit},
-    error::{Error, Result},
-    launch::TargetArgs,
+    context::Context,
+    error::{EXIT_STATUS, Error, Exit, Result},
 };
-
-/// The server socket a harness viz started should use.
-const SOCKET_ENV: &str = "VIZ_SOCKET";
-
 #[derive(Debug, Parser)]
 #[command(version, about, propagate_version = true, after_help = EXIT_STATUS)]
 struct Cli {
-    #[command(flatten)]
-    setup: Setup,
+    /// Use this config file instead of `$VIZ_CONFIG` or the default location.
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Print JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Connect to this environment from `[environments]` instead of local.
+    #[arg(long = "on", global = true, value_name = "ENVIRONMENT")]
+    on: Option<String>,
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Command,
+}
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the viz server daemon in the foreground.
+    Server,
+    /// Open the terminal client.
+    Tui(TuiArgs),
+    /// Print shell completions to stdout.
+    Completions {
+        /// Shell to generate completions for.
+        shell: clap_complete::Shell,
+    },
+    /// List this machine and configured peer environments.
+    Env {
+        #[command(subcommand)]
+        command: catalog::EnvCommand,
+    },
+    /// Serve this thread's viz tools over MCP on stdin and stdout.
+    Mcp {
+        /// Thread identifier these tools act as.
+        #[arg(long)]
+        thread: ThreadId,
+    },
+    #[command(flatten)]
+    Client(ClientCommand),
 }
 
 #[derive(Debug, Subcommand)]
-enum Command {
-    /// Open the terminal coding agent (the default).
-    Tui(TuiArgs),
-    /// Send a prompt, print the answer, and exit. Piped stdin is prepended to
-    /// the prompt.
-    Send {
-        #[command(flatten)]
-        args: send::SendArgs,
-        #[command(flatten)]
-        options: ClientOptions,
-    },
-    /// Run the server in the foreground.
-    Server,
-    /// Open the desktop app. Other arguments go to Rune's tooling, such as
-    /// `--snap out.png --scene <name>`.
-    #[cfg(feature = "desktop")]
-    Desktop {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Print the config file location and the effective server connection.
-    Config {
-        /// Print JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print every operation the server answers: its wire name, who may
-    /// call it, and the command that runs it alone.
-    Schema {
-        /// Print JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Connect to the server and print its identity and protocol.
-    Status {
-        /// Print JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Serve a thread's viz tools over MCP on stdin and stdout. A harness
-    /// viz runs starts it for its thread.
-    #[command(hide = true)]
-    Mcp,
-    /// Start, read, message, wait for, and manage threads.
+enum ClientCommand {
+    /// Launch, read, message, wait for, and answer threads.
     Thread {
         #[command(subcommand)]
         command: thread::ThreadCommand,
-        #[command(flatten)]
-        options: ClientOptions,
     },
-    /// Manage projects, and read their branches, worktrees, and changes.
-    Project {
+    /// List repositories and inspect Git status or diffs.
+    Repo {
         #[command(subcommand)]
-        command: project::ProjectCommand,
-        #[command(flatten)]
-        options: ClientOptions,
+        command: repo::RepoCommand,
     },
-    /// Manage bots: their repositories, history, and files.
-    Bot {
-        #[command(subcommand)]
-        command: bot::BotCommand,
-        #[command(flatten)]
-        options: ClientOptions,
-    },
-    /// List harnesses and their options.
+    /// List configured harnesses.
     Harness {
         #[command(subcommand)]
         command: catalog::HarnessCommand,
-        #[command(flatten)]
-        options: ClientOptions,
     },
-    /// List this environment and its peers.
-    Env {
+    /// Search transcripts across threads.
+    Search(search::SearchArgs),
+    /// Schedule, list, and cancel bot reminders and timers.
+    Remind {
         #[command(subcommand)]
-        command: operation::EnvOperation,
-        #[command(flatten)]
-        options: ClientOptions,
+        command: remind::RemindCommand,
+    },
+    /// Spawn, inspect, wait for, answer, and cancel subagent threads.
+    Agent {
+        #[command(subcommand)]
+        command: agent::AgentCommand,
     },
 }
 
-#[derive(Debug, Default, Args)]
+impl ClientCommand {
+    async fn run(self, context: &Context) -> Result<Exit> {
+        match self {
+            Self::Thread { command } => command.run(context).await,
+            Self::Repo { command } => command.run(context).await,
+            Self::Harness { command } => command.run(context).await,
+            Self::Search(args) => args.run(context).await,
+            Self::Remind { command } => command.run(context).await,
+            Self::Agent { command } => command.run(context).await,
+        }
+    }
+}
+#[derive(Debug, Args)]
 struct TuiArgs {
-    #[command(flatten)]
-    target: TargetArgs,
-    /// Choose a thread to continue.
-    #[arg(short, long, conflicts_with_all = ["thread", "resume_latest"])]
-    resume: bool,
-    /// The first prompt.
+    /// Open this thread.
+    #[arg(long)]
+    thread: Option<ThreadId>,
+    /// Initial prompt for a new thread.
     prompt: Vec<String>,
 }
-
-/// Where this invocation finds its configuration and its server.
-#[derive(Debug, Clone, Default, Args)]
-struct Setup {
-    /// Use this config file instead of `$VIZ_CONFIG` or the default location.
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-}
-
 fn main() -> ExitCode {
-    complete::handle();
-    let Cli { setup, command } = Cli::parse();
-    match setup.run(command.unwrap_or_else(|| Command::Tui(TuiArgs::default()))) {
+    let cli = Cli::parse();
+    match run(cli) {
         Ok(exit) => exit.into(),
-        // A reader that stopped early, like `head`, is not a failure.
-        Err(Error::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
-            Exit::Success.into()
-        }
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe => Exit::Success.into(),
         Err(Error::Json(error)) if error.io_error_kind() == Some(io::ErrorKind::BrokenPipe) => {
             Exit::Success.into()
         }
         Err(error) => {
-            // Nothing more can be reported when stderr itself is gone.
-            let reported = writeln!(io::stderr(), "Error: {}", viz_client::report(&error));
-            if reported.is_err() {
+            if writeln!(io::stderr(), "Error: {error}").is_err() {
                 return Exit::Failure.into();
             }
             error.exit().into()
         }
     }
 }
-
-impl Setup {
-    fn run(&self, command: Command) -> Result<Exit> {
-        match command {
-            #[cfg(feature = "tui")]
-            Command::Tui(args) => self.tui(args),
-            #[cfg(not(feature = "tui"))]
-            Command::Tui(_) => Err(Error::NoTui),
-            Command::Send { args, options } => {
-                self.connect(&options, async |context| args.run(context).await)
-            }
-            Command::Server => self.serve(),
-            #[cfg(feature = "desktop")]
-            Command::Desktop { args } => {
-                Self::logging("viz_desktop=warn,viz_client=warn");
-                autostart::ensure(self.config.as_deref(), &self.endpoint()?)?;
-                let launch_dir = std::env::current_dir()
-                    .map_err(|source| Error::Read("the current directory", source))?;
-                viz_desktop::run(Self::runtime()?, self.config.as_deref(), launch_dir, args);
-                Ok(Exit::Success)
-            }
-            Command::Config { json } => self.print_config(json),
-            Command::Schema { json } => schema::print(json),
-            Command::Status { json } => {
-                Self::logging("viz_client=warn");
-                let endpoint = self.endpoint()?;
-                Self::runtime()?.block_on(Self::status(&endpoint, json))
-            }
-            Command::Mcp => {
-                let endpoint = self.endpoint()?;
-                Self::runtime()?.block_on(mcp::relay(&endpoint))
-            }
-            Command::Thread { command, options } => {
-                self.connect(&options, async |context| command.run(context).await)
-            }
-            Command::Project { command, options } => {
-                self.connect(&options, async |context| command.run(context).await)
-            }
-            Command::Bot { command, options } => {
-                self.connect(&options, async |context| command.run(context).await)
-            }
-            Command::Harness { command, options } => {
-                self.connect(&options, async |context| command.run(context).await)
-            }
-            Command::Env {
-                command,
-                mut options,
-            } => {
-                options.environment = None;
-                self.connect(&options, async |context| command.run(context).await)
-            }
+fn run(cli: Cli) -> Result<Exit> {
+    let Cli {
+        config,
+        json,
+        on,
+        command,
+    } = cli;
+    let default_log = if matches!(command, Command::Server) {
+        "viz_server=info"
+    } else {
+        "viz=warn"
+    };
+    init_logging(default_log);
+    match command {
+        Command::Server => {
+            viz_server::serve(config.as_deref())?;
+            Ok(Exit::Success)
         }
-    }
-
-    /// The server connection: `$VIZ_SOCKET` in the `viz mcp` a harness viz
-    /// started runs, so it reaches the server running it, and otherwise the
-    /// shared `[client]` table.
-    pub fn endpoint(&self) -> Result<Endpoint> {
-        if self.config.is_none()
-            && let Some(path) = std::env::var_os(SOCKET_ENV)
-        {
-            let path = viz_config::SocketPath::new(path.into()).map_err(Error::SocketEnv)?;
-            return Ok(Endpoint::Unix(path));
+        Command::Tui(args) => {
+            let prompt = args.prompt.join(" ");
+            let prompt = (!prompt.trim().is_empty()).then_some(prompt);
+            run_tui(config, args.thread, prompt)
         }
-        Ok(self.client_config()?.endpoint(self.config.as_deref())?)
+        Command::Completions { shell } => {
+            print_completions(shell)?;
+            Ok(Exit::Success)
+        }
+        Command::Env { command } => command.run(config.as_deref(), json),
+        Command::Mcp { thread } => block_on(async move {
+            mcp::McpBridge::relay(config, on, thread).await?;
+            Ok(Exit::Success)
+        }),
+        Command::Client(command) => block_on(async move {
+            let context = Context::connect(config, json, on).await?;
+            command.run(&context).await
+        }),
     }
-
-    /// The shared `[client]` table.
-    fn client_config(&self) -> Result<viz_config::Client> {
-        Ok(Component::Client.load(self.config.as_deref())?)
-    }
-
-    /// A single-threaded runtime for clients, which wait on one connection.
-    pub fn runtime() -> Result<tokio::runtime::Runtime> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(Error::Runtime)
-    }
-
-    /// Connects to the server, starting this machine's own when none
-    /// answers, and runs one command against the selected environment.
-    fn connect(
-        &self,
-        options: &ClientOptions,
-        command: impl AsyncFnOnce(&Context) -> Result<Exit>,
-    ) -> Result<Exit> {
-        Self::logging("viz_client=warn");
-        let endpoint = self.endpoint()?;
-        autostart::ensure(self.config.as_deref(), &endpoint)?;
-        Self::runtime()?.block_on(async {
-            let connection = Client::connect(&endpoint, options.environment.as_deref()).await?;
-            command(&Context::new(connection, options, endpoint)).await
-        })
-    }
-
-    fn serve(&self) -> Result<Exit> {
-        Self::logging("viz_server=info");
-        viz_server::serve(self.config.as_deref())?;
-        Ok(Exit::Success)
-    }
-
+}
+fn run_tui(
+    config: Option<PathBuf>,
+    thread: Option<ThreadId>,
+    prompt: Option<String>,
+) -> Result<Exit> {
     #[cfg(feature = "tui")]
-    fn tui(&self, args: TuiArgs) -> Result<Exit> {
-        use std::io::IsTerminal as _;
-
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(Error::NotATerminal);
-        }
-        // The TUI owns the screen, so diagnostics go to a file while stderr
-        // is the terminal.
-        let state = viz_config::StateRoot::load(self.config.as_deref())?;
-        if io::stderr().is_terminal() {
-            let path = state.logs()?.join("tui.log");
-            let log = std::fs::File::options()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|source| Error::Write { path, source })?;
-            Self::logging_to("viz_client=warn", log);
-        } else {
-            Self::logging("viz_client=warn");
-        }
-        let prompt = args.prompt.join(" ");
-        let endpoint = self.endpoint()?;
-        autostart::ensure(self.config.as_deref(), &endpoint)?;
-        let start = viz_tui::Start {
-            state_dir: state.client(),
-            endpoint,
-            settings: args.target.launch.settings(),
-            thread: args.target.thread,
-            resume_latest: args.target.resume_latest,
-            pick: args.resume,
-            prompt: (!prompt.trim().is_empty()).then_some(prompt),
-            cwd: std::env::current_dir()
-                .map_err(|source| Error::Read("the current directory", source))?,
-            theme: self.client_config()?.theme,
-        };
-        Self::runtime()?.block_on(viz_tui::run(start))?;
-        Ok(Exit::Success)
+    {
+        block_on(tui::run(config, thread, prompt))
     }
-
-    fn print_config(&self, json: bool) -> Result<Exit> {
-        let path = viz_config::config_path(self.config.as_deref())?;
-        let exists = path.try_exists().map_err(|source| Error::Check {
-            path: path.clone(),
-            source,
-        })?;
-        let endpoint = self.endpoint()?;
-        let mut out = io::stdout().lock();
-        if json {
-            let view = ConfigView::new(path, exists, &endpoint);
-            serde_json::to_writer_pretty(&mut out, &view)?;
-            writeln!(out)?;
-            return Ok(Exit::Success);
-        }
-        let state = if exists { "exists" } else { "missing" };
-        writeln!(out, "config: {} ({state})", path.display())?;
-        writeln!(out, "endpoint: {endpoint}")?;
-        Ok(Exit::Success)
-    }
-
-    async fn status(endpoint: &Endpoint, json: bool) -> Result<Exit> {
-        let connection = Client::connect(endpoint, None).await?;
-        let hello = &connection.hello;
-        let mut out = io::stdout().lock();
-        if json {
-            serde_json::to_writer_pretty(
-                &mut out,
-                &StatusView {
-                    endpoint: endpoint.to_string(),
-                    version: &hello.version,
-                    protocol: hello.protocol,
-                    environment: &hello.environment,
-                    host: hello.host.as_str(),
-                },
-            )?;
-            writeln!(out)?;
-            return Ok(Exit::Success);
-        }
-        writeln!(
-            out,
-            "{endpoint}: viz {} (protocol {}), environment {}",
-            hello.version, hello.protocol, hello.environment
-        )?;
-        Ok(Exit::Success)
-    }
-
-    /// Writes diagnostics to stderr, filtered by `RUST_LOG` or `default`.
-    fn logging(default: &str) {
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| default.into());
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(io::stderr)
-            .init();
-    }
-
-    #[cfg(feature = "tui")]
-    fn logging_to(default: &str, log: std::fs::File) {
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| default.into());
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_writer(std::sync::Arc::new(log))
-            .init();
+    #[cfg(not(feature = "tui"))]
+    {
+        drop((config, thread, prompt));
+        Err(Error::NoTui)
     }
 }
-
-#[derive(Serialize)]
-struct ConfigView {
-    config: PathBuf,
-    exists: bool,
-    endpoint: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    socket: Option<PathBuf>,
+fn block_on(future: impl Future<Output = Result<Exit>>) -> Result<Exit> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(Error::Runtime)?;
+    runtime.block_on(future)
 }
-
-impl ConfigView {
-    fn new(config: PathBuf, exists: bool, endpoint: &Endpoint) -> Self {
-        let socket = match endpoint {
-            Endpoint::Unix(path) => Some(path.as_path().to_owned()),
-            Endpoint::Local | Endpoint::Tailnet(_) => None,
-        };
-        Self {
-            config,
-            exists,
-            endpoint: endpoint.to_string(),
-            socket,
-        }
-    }
+fn print_completions(shell: clap_complete::Shell) -> Result<()> {
+    let mut command = Cli::command();
+    let mut buffer = Vec::new();
+    clap_complete::generate(shell, &mut command, "viz", &mut buffer);
+    io::stdout().write_all(&buffer)?;
+    Ok(())
 }
-
-#[derive(Serialize)]
-struct StatusView<'a> {
-    endpoint: String,
-    version: &'a str,
-    protocol: u32,
-    environment: &'a str,
-    host: &'a str,
+fn init_logging(default: &str) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
+    let _guard = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .try_init();
 }

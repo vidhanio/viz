@@ -1,125 +1,73 @@
-//! `viz harness` and `viz env`: what an environment can run, and where.
-
-use std::{future::ready, io};
+use std::{collections::BTreeMap, path::Path};
 
 use clap::Subcommand;
-use viz_client::protocol::{
-    EnvironmentList, Harness, HarnessOptions, HarnessOptionsResult, ListEnvironments,
-};
+use serde::Serialize;
+use viz_config::{Component, Environment};
 
 use crate::{
-    context::{Context, Exit, WireName as _, WriteText},
-    error::Result,
-    operation::{HarnessOperation, Leaf},
+    context::Context,
+    error::{Exit, Result},
+    output::{Output, Text},
 };
-
-/// `viz harness`.
 #[derive(Debug, Subcommand)]
 pub enum HarnessCommand {
     /// List configured harnesses and their options.
     List,
-    #[command(flatten)]
-    Operation(HarnessOperation),
 }
-
 impl HarnessCommand {
     pub async fn run(self, context: &Context) -> Result<Exit> {
         match self {
-            Self::List => Self::list(context),
-            Self::Operation(operation) => operation.run(context).await,
+            Self::List => {
+                let snapshot = context.snapshot().await?;
+                context.print(snapshot.harnesses.as_slice())?;
+                Ok(Exit::Success)
+            }
+        }
+    }
+}
+#[derive(Debug, Subcommand)]
+pub enum EnvCommand {
+    /// List this machine and configured peer environments.
+    List,
+}
+impl EnvCommand {
+    pub fn run(self, config: Option<&Path>, json: bool) -> Result<Exit> {
+        match self {
+            Self::List => Self::list(config, json),
         }
     }
 
-    fn list(context: &Context) -> Result<Exit> {
-        let harnesses = &context.hello.harnesses;
-        context.print(harnesses, |out| {
-            for harness in harnesses {
-                harness.write_text(out)?;
-            }
-            Ok(())
-        })
+    fn list(config: Option<&Path>, json: bool) -> Result<Exit> {
+        let local = viz_client::Endpoint::resolve(None, config)?;
+        let mut entries = vec![EnvironmentEntry {
+            name: "local".to_owned(),
+            endpoint: local.to_string(),
+            local: true,
+        }];
+        let configured: BTreeMap<String, Environment> = Component::Environments.load(config)?;
+        entries.extend(
+            configured
+                .into_iter()
+                .filter(|(name, _)| name != "local")
+                .map(|(name, environment)| EnvironmentEntry {
+                    endpoint: environment.endpoint.to_string(),
+                    name,
+                    local: false,
+                }),
+        );
+        Output::new(json).print(entries.as_slice())?;
+        Ok(Exit::Success)
     }
 }
-
-impl Leaf for HarnessOptions {
-    type Args = Self;
-
-    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
-        ready(Ok(args.clone()))
-    }
-
-    fn present(
-        _: Self,
-        _: Self,
-        response: HarnessOptionsResult,
-        context: &Context,
-    ) -> Result<Exit> {
-        let harness = response.harness;
-        context.print(&harness, |out| harness.write_text(out))
-    }
+#[derive(Debug, Serialize)]
+struct EnvironmentEntry {
+    name: String,
+    endpoint: String,
+    local: bool,
 }
-
-/// Lists environments. A selected peer still gets the configured server's
-/// list: only the gateway knows the whole network.
-impl Leaf for ListEnvironments {
-    type Args = Self;
-
-    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
-        ready(Ok(*args))
-    }
-
-    fn present(_: Self, _: Self, response: EnvironmentList, context: &Context) -> Result<Exit> {
-        let environments = response.environments;
-        context.print(&environments, |out| {
-            for environment in &environments {
-                writeln!(
-                    out,
-                    "{:<16} {}",
-                    environment.id,
-                    environment.status.wire_name()
-                )?;
-            }
-            Ok(())
-        })
-    }
-}
-
-impl WriteText for Harness {
-    /// The harness, then each option with choices.
-    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        let default = if self.default { "  (default)" } else { "" };
-        write!(out, "{:<16} {}", self.id, self.name)?;
-        if let Some(info) = &self.agent_info {
-            let label = info.title.as_deref().unwrap_or(&info.name);
-            write!(out, "  [{label} {}]", info.version)?;
-        }
-        writeln!(out, "{default}")?;
-        for option in &self.options {
-            let choices: Vec<_> = option
-                .choices()
-                .iter()
-                .map(|choice| choice.value.as_str())
-                .collect();
-            if !choices.is_empty() {
-                writeln!(out, "    {}: {}", option.id, choices.join(", "))?;
-            }
-            for choice in option.choices() {
-                if let Some(levels) = &choice.thinking {
-                    let values: Vec<_> = levels
-                        .choices
-                        .iter()
-                        .map(|level| level.value.as_str())
-                        .collect();
-                    writeln!(
-                        out,
-                        "      {} {}: {}",
-                        choice.value,
-                        levels.id,
-                        values.join(", ")
-                    )?;
-                }
-            }
-        }
-        Ok(())
+impl Text for EnvironmentEntry {
+    fn write_text(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let local = if self.local { "  (local)" } else { "" };
+        writeln!(out, "{:<16} {}{local}", self.name, self.endpoint)
     }
 }

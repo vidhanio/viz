@@ -1,0 +1,181 @@
+use clap::{Args, Subcommand};
+use viz_protocol::{Request, Response, ThreadId, WorktreeMode};
+
+use crate::{
+    context::Context,
+    error::{Error, Exit, Result},
+    thread::AnswerArgs,
+};
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// Spawn a subagent thread.
+    Spawn(SpawnArgs),
+    /// List a parent thread's subagents.
+    List(ListArgs),
+    /// Show one subagent's status.
+    Show {
+        /// Subagent thread identifier.
+        child: ThreadId,
+    },
+    /// Wait for a subagent to finish or block on a question.
+    Wait(WaitArgs),
+    /// Answer a subagent's pending question.
+    Answer(AnswerCmdArgs),
+    /// Cancel a subagent's running turn.
+    Cancel {
+        /// Subagent thread identifier.
+        child: ThreadId,
+    },
+}
+impl AgentCommand {
+    pub async fn run(self, context: &Context) -> Result<Exit> {
+        match self {
+            Self::Spawn(args) => Self::spawn(context, args).await,
+            Self::List(args) => Self::list(context, args).await,
+            Self::Show { child } => Self::show(context, child).await,
+            Self::Wait(args) => Self::wait(context, args).await,
+            Self::Answer(args) => Self::answer(context, args).await,
+            Self::Cancel { child } => Self::cancel(context, child).await,
+        }
+    }
+
+    async fn spawn(context: &Context, args: SpawnArgs) -> Result<Exit> {
+        let prompt = args.prompt.join(" ");
+        if prompt.trim().is_empty() {
+            return Err(Error::InvalidInput("subagent prompt is empty".into()));
+        }
+        let worktree = if args.worktree {
+            WorktreeMode::Isolated
+        } else {
+            WorktreeMode::Inherit
+        };
+        let response = context
+            .request(Request::AgentSpawn {
+                parent_id: args.parent,
+                prompt,
+                title: args.title,
+                env: args.env,
+                worktree,
+                harness: args.harness,
+                model: args.model,
+                dedup_key: args.key,
+            })
+            .await?;
+        let Response::Child(child) = response else {
+            return Err(Error::unexpected("agent.spawn", &response));
+        };
+        context.print(&child)?;
+        Ok(Exit::Success)
+    }
+
+    async fn list(context: &Context, args: ListArgs) -> Result<Exit> {
+        let response = context
+            .request(Request::AgentList {
+                parent_id: args.parent,
+            })
+            .await?;
+        let Response::Children { children } = response else {
+            return Err(Error::unexpected("agent.list", &response));
+        };
+        context.print(children.as_slice())?;
+        Ok(Exit::Success)
+    }
+
+    async fn show(context: &Context, child: ThreadId) -> Result<Exit> {
+        let response = context
+            .request(Request::AgentShow {
+                child: context.child_ref(child),
+            })
+            .await?;
+        let Response::Child(child) = response else {
+            return Err(Error::unexpected("agent.show", &response));
+        };
+        context.print(&child)?;
+        Ok(Exit::Success)
+    }
+
+    async fn wait(context: &Context, args: WaitArgs) -> Result<Exit> {
+        context
+            .wait(
+                Request::AgentWait {
+                    child: context.child_ref(args.child),
+                    timeout_ms: args.timeout.map(|seconds| seconds.saturating_mul(1000)),
+                },
+                "agent.wait",
+            )
+            .await
+    }
+
+    async fn answer(context: &Context, args: AnswerCmdArgs) -> Result<Exit> {
+        let (request_id, answer) = args.answer.resolve()?;
+        let response = context
+            .request(Request::AgentAnswer {
+                child: context.child_ref(args.child),
+                request_id: request_id.clone(),
+                answer,
+            })
+            .await?;
+        context.expect_ok("agent.answer", &response, |out| {
+            writeln!(out, "answered {request_id}")
+        })
+    }
+
+    async fn cancel(context: &Context, child: ThreadId) -> Result<Exit> {
+        let response = context
+            .request(Request::AgentCancel {
+                child: context.child_ref(child.clone()),
+            })
+            .await?;
+        context.expect_ok("agent.cancel", &response, |out| {
+            writeln!(out, "cancelled {child}")
+        })
+    }
+}
+#[derive(Debug, Args)]
+pub struct SpawnArgs {
+    /// Parent thread identifier.
+    #[arg(long)]
+    parent: ThreadId,
+    /// Optional title.
+    #[arg(long)]
+    title: Option<String>,
+    /// Harness identifier.
+    #[arg(long)]
+    harness: Option<String>,
+    /// Model identifier.
+    #[arg(long)]
+    model: Option<String>,
+    /// Create a dedicated managed worktree.
+    #[arg(long)]
+    worktree: bool,
+    /// Idempotency key for retrying this spawn.
+    #[arg(long = "key")]
+    key: Option<String>,
+    /// Target environment for the child; local to the connected daemon by
+    /// default.
+    #[arg(long)]
+    env: Option<String>,
+    /// Task prompt.
+    prompt: Vec<String>,
+}
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Parent thread identifier.
+    #[arg(long)]
+    parent: ThreadId,
+}
+#[derive(Debug, Args)]
+pub struct WaitArgs {
+    /// Subagent thread identifier.
+    child: ThreadId,
+    /// Give up after this many seconds.
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<u64>,
+}
+#[derive(Debug, Args)]
+pub struct AnswerCmdArgs {
+    /// Subagent thread identifier.
+    child: ThreadId,
+    #[command(flatten)]
+    answer: AnswerArgs,
+}

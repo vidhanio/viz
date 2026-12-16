@@ -160,14 +160,11 @@
                   pkgs.sqlx-cli
                 ];
                 preBuild = sqlxPreBuild;
-                # Each registration calls back into `viz` at completion time, so
-                # ids come live from the server.
                 postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
                   installShellCompletion --cmd viz \
-                    --bash <(COMPLETE=bash $out/bin/viz) \
-                    --fish <(COMPLETE=fish $out/bin/viz) \
-                    --zsh <(COMPLETE=zsh $out/bin/viz) \
-                    --nushell <(COMPLETE=nushell $out/bin/viz)
+                    --bash <($out/bin/viz completions bash) \
+                    --fish <($out/bin/viz completions fish) \
+                    --zsh <($out/bin/viz completions zsh)
                 '';
                 postFixup = ''
                   wrapProgram $out/bin/viz ${
