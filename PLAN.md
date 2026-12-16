@@ -21,7 +21,7 @@
 **Preserved from W0–W1 (already landed & clean):**
 - Strict XDG/Nix split: read-only `$XDG_CONFIG_HOME/viz` (`ConfigRoot`, `Secret::{File, Env}` only) and writable `$XDG_STATE_HOME/viz` (`StateRoot`).
 - Direct tailnet transport: `Endpoint::{Local, Unix, Tailnet}` with mutual host `tailscaled` `whois` admission (`viz-rpc/src/tailnet.rs`).
-- Pinned latest Rune `dev` + `rune-kit-core` in `Cargo.toml`.
+- Pinned latest Rune `dev` + `rune-kit-core` in `Cargo.toml` (bump before desktop work; Rune needs no `[patch.crates-io]`).
 
 **Accepted on purpose (DO NOT build tables, triggers, or state machines to "fix" these):**
 - A crash mid-turn marks the turn `interrupted`; the user presses Retry.
@@ -161,7 +161,7 @@ CREATE TABLE children (
   - **Zero `sqlx` / zero `client.sqlite` / zero offline outbox in `viz-client`.** Drafts autosave per thread to `$STATE/client/drafts/<thread_id>.md`; composer clears only when `thread.send` returns OK.
   - Per-environment connection task maintaining an in-memory `Workspace` snapshot + live `StreamDelta` overlay; reconnect refetches snapshots.
   - Unified `@` completion (files, threads, bots, models) + `/` commands; shared turn grouping, formatting, and base16 themes live in `viz-client`.
-  - Fullscreen alternate-screen Vim `viz-tui` (~2–3k LOC) that is a full-fledged modern TUI: **mouse support** (click to focus/select threads and entries, scroll, drag-select, click links), bracketed paste, resize, and **Kitty graphics protocol** images when the terminal supports it — full-color harness/provider brand icons and inline images (attachments, image tool outputs, anything a harness would render via Kitty) — with automatic capability detection and graceful fallback (Sixel/iTerm2 if cheap via the same library, else halfblocks / plain glyphs). Direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC) with one clean 3-pane screen.
+  - Fullscreen alternate-screen Vim `viz-tui` (~2–3k LOC) that is a full-fledged modern TUI: **mouse support** (click to focus/select threads and entries, scroll, drag-select, click links), bracketed paste, resize, and **Kitty graphics protocol** images when the terminal supports it — full-color harness/provider brand icons and inline images (attachments, image tool outputs, anything a harness would render via Kitty) — with automatic capability detection and graceful fallback (Sixel/iTerm2 if cheap via the same library, else halfblocks / plain glyphs). Direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC), **rewritten from scratch** (delete the pre-v5 crate wholesale; keep only `icons/files/`). Visual language inspired by opencode-rune (`~/Projects/opencode-rune-ref`: flat surfaces, hairline borders, soft cards, quiet pills, split diffs) and conventional Rune code structure — but not its architecture (no plugin host, kernel, storage engine, or browser). **Thread tabs** across the top (like opencode-rune: harness brand badge + working/unread/waiting dot, close, `+` new) over one workspace screen: sidebar (environments → repos → threads, bots) · thread timeline + composer · Git changes/diff inspector. Colours stay **base16**: themes come from viz-client's base16 schemes, mapped onto semantic roles (background layers, surface/card, hairline, text tiers, accent, diff add/remove, status) in one small mapping shared with the TUI.
 
 ### Libraries (don't reinvent the wheel)
 
@@ -233,4 +233,4 @@ Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`
 | **W1 · Protocol, RPC & crate consolidation** | ✅ | Consolidate 13 → 10 crates; JSON RPCs + 6 events over `LengthDelimitedCodec`; keep `tailnet.rs`, delete `mux.rs`/`postcard`; slim `viz-git`/`viz-config`. Downstream crates (`viz-acp`, `viz-server`, `viz-client`, `viz-tui`, `viz-desktop`, `viz`) intentionally left broken until their wave rewrites them |
 | **W2 · Fresh `viz-acp`, slim `viz-git`, fresh `viz-server`** | — | Direct `HarnessEvent` ACP; strip bot/watch bloat from `viz-git`; 6-table SQLite + ~4.5k-LOC `viz-server` (threads, streaming, subagents, ~500-LOC bots/Discord/timers); focused E2E suite |
 | **W3 · Thin `viz-client`, CLI & fullscreen Vim `viz-tui`** | — | Direct `WorkspaceClient` + per-thread drafts + `@`/`/` + themes; slim `viz` CLI; guarded alternate-screen Vim `viz-tui` |
-| **W4 · Direct Rune `viz-desktop` + `nix build`** | — | Clean 3-pane Rune + `rune-kit-core` desktop, headless light/dark snapshots, `app-audit`, full `just verify` + `just build` |
+| **W4 · Direct Rune `viz-desktop` + `nix build`** | — | Wipe and rewrite: tabbed opencode-rune-inspired Rune + `rune-kit-core` desktop on base16 roles, headless light/dark snapshots, `app-audit`, full `just verify` + `just build` |
