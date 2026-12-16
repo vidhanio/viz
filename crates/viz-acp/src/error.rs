@@ -33,4 +33,7 @@ pub enum Error {
     /// A prompt was sent while the previous turn was still running.
     #[error("a turn is already running in this session")]
     Busy,
+    /// The harness has exited; the session must be reopened.
+    #[error("the harness has exited")]
+    Exited,
 }

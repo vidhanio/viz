@@ -57,6 +57,21 @@ TITLE = os.environ.get("ECHO_ACP_TITLE") == "1"
 # line with the session it arrived in, so a test can count executions rather
 # than run rows.
 PROMPT_LOG = os.environ.get("ECHO_ACP_PROMPT_LOG")
+# How earlier `echo-` sessions can be restored: `1` or `load` by `session/load`
+# (`load` also reports a title right after answering), `resume` by
+# `session/resume` too, and `broken-resume` advertises resume but fails it.
+RESUME = os.environ.get("ECHO_ACP_RESUME")
+# When set, `session/load` omits `configOptions` from its answer.
+LOAD_NO_OPTIONS = os.environ.get("ECHO_ACP_LOAD_NO_OPTIONS") == "1"
+# When set, `session/load` reports live options while replaying history.
+LOAD_LIVE_OPTIONS = os.environ.get("ECHO_ACP_LOAD_LIVE_OPTIONS") == "1"
+# How the last restored session was restored.
+restored_by = None
+# When set, `session/new` asks for permission before answering.
+ASK_ON_OPEN = os.environ.get("ECHO_ACP_ASK_ON_OPEN") == "1"
+open_question = None
+# When set, `session/load` asks for permission while replaying history.
+ASK_ON_LOAD = os.environ.get("ECHO_ACP_ASK_ON_LOAD") == "1"
 
 
 def config_options():
@@ -105,6 +120,7 @@ def config_options():
 
 def dispatch(method, params):
     global system_prompt, model, effort, speed, additional_dirs, subagents_advertised, last_session_id
+    global restored_by, open_question
     if V2 and method == "initialize" and params.get("protocolVersion", 0) >= 2:
         return v2_initialize()
     if V2 and method in V2_METHODS:
@@ -141,6 +157,8 @@ def dispatch(method, params):
             session_caps["fork"] = {}
         if TITLE:
             session_caps["title"] = {}
+        if RESUME in ("resume", "broken-resume"):
+            session_caps["resume"] = {}
         return {
             # A v1 agent answers any offered version with the one it speaks.
             "protocolVersion": 1,
@@ -164,20 +182,48 @@ def dispatch(method, params):
         mcp_servers[forked] = params.get("mcpServers") or []
         return {"sessionId": forked, "configOptions": config_options()}
     loadable = str(params.get("sessionId", "")).startswith("fork-") or (
-        os.environ.get("ECHO_ACP_RESUME") == "1"
-        and str(params.get("sessionId", "")).startswith("echo-")
+        RESUME is not None and str(params.get("sessionId", "")).startswith("echo-")
     )
+    if method == "session/resume":
+        if RESUME != "resume" or not loadable:
+            raise ValueError("resume failed")
+        session = params["sessionId"]
+        mcp_servers[session] = params.get("mcpServers") or []
+        cwds[session] = params.get("cwd")
+        last_session_id = session
+        restored_by = "resume"
+        return {"configOptions": config_options()}
     if method == "session/load" and loadable:
         session = params["sessionId"]
+        if ASK_ON_LOAD:
+            permission_outcome(session, "load-approval", [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+            ])
         # A loaded session replays its history before answering.
         update(session, {
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "replayed history"},
         })
+        if LOAD_LIVE_OPTIONS:
+            # Live options reported during replay, which a missing response
+            # option list must not erase.
+            update(session, {
+                "sessionUpdate": "config_option_update",
+                "configOptions": config_options(),
+            })
         additional_dirs = list(params.get("additionalDirectories") or [])
         mcp_servers[session] = params.get("mcpServers") or []
         cwds[session] = params.get("cwd")
         last_session_id = session
+        restored_by = "load"
+        if RESUME == "load":
+            # A live report right after the answer, which must not be muted.
+            after_response.append(lambda: update(session, {
+                "sessionUpdate": "session_info_update",
+                "title": "live after load",
+            }))
+        if LOAD_NO_OPTIONS:
+            return {}
         return {"configOptions": config_options()}
     if method in ("session/new", "session/set_config_option"):
         if method == "session/set_config_option":
@@ -192,6 +238,12 @@ def dispatch(method, params):
                 speed = params["value"]
         response = {"configOptions": config_options()}
         if method == "session/new":
+            if ASK_ON_OPEN:
+                open_question = permission_outcome(
+                    "pending", "open-approval", [
+                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                    ],
+                )[0]
             response["sessionId"] = f"echo-{uuid.uuid4().hex}"
             last_session_id = response["sessionId"]
             mcp_servers[last_session_id] = params.get("mcpServers") or []
@@ -362,8 +414,64 @@ def dispatch(method, params):
         if prompt == "wait-cancel":
             return wait_cancel(params["sessionId"])
         if prompt == "crash":
+            update(params["sessionId"], {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "before crash"},
+            })
             print("fixture crashed on purpose", file=sys.stderr, flush=True)
             os._exit(3)
+        if prompt == "restored-by":
+            prompt = f"restored={restored_by}"
+        if prompt == "open-question":
+            prompt = f"open-question={open_question}"
+        if prompt.startswith("stall "):
+            gate = prompt.removeprefix("stall ").strip()
+            child = subprocess.Popen(["sleep", "600"])
+            prompt = f"pids {os.getpid()} {child.pid}"
+            # Stop reading stdin after answering, so anything written backs up.
+            def stop_reading():
+                open(f"{gate}.stalled", "w").close()
+                time.sleep(600)
+            after_response.append(stop_reading)
+        if prompt == "approve-choices":
+            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-choices", [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
+                {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+            ])
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
+        if prompt == "approve-persistent":
+            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-persistent", [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
+            ])
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
+        if prompt == "approve-withdraw":
+            outcome, _ = permission_outcome(params["sessionId"], "fixture-withdrawn", [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+            ], withdraw=True)
+            prompt = f"withdrawn outcome={outcome}"
+        if prompt == "mixed":
+            mixed(params["sessionId"])
+            return {"stopReason": "end_turn"}
+        if prompt.startswith("tokens "):
+            used_in, used_out = (int(value) for value in prompt.split()[1:3])
+            return {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": used_in + used_out,
+                    "inputTokens": used_in,
+                    "outputTokens": used_out,
+                },
+            }
+        if prompt.startswith("flood "):
+            count, done = prompt.removeprefix("flood ").split(" ", 1)
+            flood(params["sessionId"], int(count), done)
+            return {"stopReason": "end_turn"}
         if prompt == "spawn-child":
             child = subprocess.Popen(["sleep", "600"])
             prompt = f"pids {os.getpid()} {child.pid}"
@@ -375,6 +483,9 @@ def dispatch(method, params):
             run_tools(params["sessionId"])
         if prompt.startswith("big-tool "):
             big_tool(params["sessionId"], prompt.removeprefix("big-tool "))
+        if prompt.startswith("big-diff "):
+            big_diff(params["sessionId"], prompt.removeprefix("big-diff "))
+            return {"stopReason": "end_turn"}
         if prompt == "meta-tool":
             meta_tool(params["sessionId"])
         if prompt.startswith("journal "):
@@ -769,6 +880,29 @@ def big_tool(session_id, release):
     update(session_id, {
         "sessionUpdate": "tool_call_update",
         "toolCallId": "big-tool",
+        "status": "completed",
+    })
+
+
+def big_diff(session_id, release):
+    """Reports a tool with a large diff, then waits for the test to release it."""
+    update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "big-diff",
+        "title": "Edit big",
+        "kind": "edit",
+        "status": "in_progress",
+        "content": [{
+            "type": "diff",
+            "path": "big.txt",
+            "oldText": "A" * (1024 * 1024),
+            "newText": "B" * (1024 * 1024),
+        }],
+    })
+    hold(release)
+    update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "big-diff",
         "status": "completed",
     })
 
@@ -1494,7 +1628,84 @@ def request_approval(session_id):
     reply = json.loads(next(sys.stdin))
     if reply.get("id") != "fixture-approval":
         raise ValueError("expected the ACP permission response")
-    return reply["result"]["outcome"]["optionId"]
+    outcome = reply["result"]["outcome"]
+    return outcome.get("optionId", outcome["outcome"])
+
+
+def permission_outcome(session_id, id, options, withdraw=False):
+    """Asks for permission with `options` and waits for the answer, first
+    withdrawing the request if `withdraw`. Returns the chosen option id, or
+    `cancelled`, and whether the turn was cancelled meanwhile."""
+    send({
+        "id": id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": session_id,
+            "toolCall": {"toolCallId": id, "title": "Fixture action"},
+            "options": options,
+        },
+    })
+    if withdraw:
+        send({"method": "$/cancel_request", "params": {"requestId": id}})
+    cancelled = False
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message.get("method") == "session/cancel":
+            cancelled = True
+        if message.get("id") == id:
+            break
+    outcome = message["result"]["outcome"]
+    return outcome.get("optionId", outcome["outcome"]), cancelled
+
+
+def mixed(session_id):
+    """Streams two prose chunks, a thought, more prose, then leaves a tool
+    and a plan unfinished."""
+    for kind, text in (
+        ("agent_message_chunk", "one "),
+        ("agent_message_chunk", "two "),
+        ("agent_thought_chunk", "hmm"),
+        ("agent_message_chunk", "three"),
+    ):
+        update(session_id, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+    update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "dangling",
+        "title": "never finishes",
+        "kind": "execute",
+        "status": "in_progress",
+    })
+    update(session_id, {
+        "sessionUpdate": "plan",
+        "entries": [
+            {"content": "start", "priority": "high", "status": "completed"},
+            {"content": "finish", "priority": "high", "status": "in_progress"},
+        ],
+    })
+
+
+def flood(session_id, count, done):
+    """Streams `count` prose chunks, then reports one tool `count` times with
+    oversized output, then touches `done`."""
+    for step in range(count):
+        update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"t{step} "},
+        })
+    for step in range(count):
+        update(session_id, {
+            "sessionUpdate": "tool_call" if step == 0 else "tool_call_update",
+            "toolCallId": "flood",
+            "title": "flood",
+            "kind": "execute",
+            "status": "completed" if step == count - 1 else "in_progress",
+            "content": [{
+                "type": "content",
+                "content": {"type": "text", "text": f"{step}:" + "x" * (80 * 1024)},
+            }],
+        })
+    with open(done, "w"):
+        pass
 
 
 # --- ACP v2 mode -------------------------------------------------------------

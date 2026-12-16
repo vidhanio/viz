@@ -6,8 +6,12 @@ use viz_protocol::{
     ToolDiff, ToolKind, ToolStatus,
 };
 
-/// Bytes of tool output kept in a transcript entry.
-const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+/// Bytes of tool output, and of each side of its diff, kept in a transcript
+/// entry.
+const MAX_TOOL_TEXT: usize = 64 * 1024;
+
+/// Bytes of a tool's title kept in a transcript entry.
+const MAX_TOOL_TITLE: usize = 1024;
 
 /// Converts an ACP value into the `viz-protocol` value it reports.
 pub trait ToViz {
@@ -18,17 +22,118 @@ pub trait ToViz {
     fn to_viz(&self) -> Self::Viz;
 }
 
-impl ToViz for acp::ToolCall {
+/// A tool call as a session keeps it: only what its transcript entry shows,
+/// cut to size as each report arrives, so a chatty tool's raw output is
+/// never retained.
+#[derive(Debug)]
+pub struct CappedTool {
+    call: acp::ToolCall,
+    /// Whether the kept output or diff was cut.
+    truncated: bool,
+}
+
+impl CappedTool {
+    pub fn new(mut call: acp::ToolCall) -> Self {
+        let truncated = Self::cap(&mut call);
+        Self { call, truncated }
+    }
+
+    /// Applies a report. A report that replaces the output clears an earlier
+    /// cut.
+    pub fn update(&mut self, fields: acp::ToolCallUpdateFields) {
+        let replaced = fields.content.is_some() || fields.raw_output.is_some();
+        self.call.update(fields);
+        let cut = Self::cap(&mut self.call);
+        self.truncated = cut || (self.truncated && !replaced);
+    }
+
+    pub fn title(&self) -> &str {
+        &self.call.title
+    }
+
+    /// Whether the tool is still running.
+    pub const fn running(&self) -> bool {
+        matches!(
+            self.call.status,
+            acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress
+        )
+    }
+
+    /// Cuts `call` down to what [`ToViz`] reads, returning whether output or
+    /// diff text was lost.
+    fn cap(call: &mut acp::ToolCall) -> bool {
+        Self::cut(&mut call.title, MAX_TOOL_TITLE);
+        call.raw_input = (call.raw_input.take().as_ref())
+            .and_then(Tool::command_in)
+            .map(|mut command| {
+                Self::cut(&mut command, MAX_TOOL_TEXT);
+                serde_json::json!({ "command": command })
+            });
+        let mut budget = MAX_TOOL_TEXT;
+        let mut cut = false;
+        let mut kept_diff = false;
+        call.content.retain_mut(|content| match content {
+            acp::ToolCallContent::Content(content) => {
+                let acp::ContentBlock::Text(text) = &mut content.content else {
+                    return false;
+                };
+                if budget == 0 {
+                    cut = true;
+                    return false;
+                }
+                cut |= Self::cut(&mut text.text, budget);
+                budget -= text.text.len();
+                true
+            }
+            acp::ToolCallContent::Diff(diff) if !kept_diff => {
+                kept_diff = true;
+                cut |= Self::cut(&mut diff.new_text, MAX_TOOL_TEXT);
+                if let Some(old_text) = &mut diff.old_text {
+                    cut |= Self::cut(old_text, MAX_TOOL_TEXT);
+                }
+                true
+            }
+            acp::ToolCallContent::Diff(_)
+            | acp::ToolCallContent::Terminal(_)
+            | acp::ToolCallContent::Session(_)
+            | _ => false,
+        });
+        if let Some(output) = &mut call.raw_output {
+            if let serde_json::Value::String(text) = output {
+                cut |= Self::cut(text, MAX_TOOL_TEXT);
+            } else {
+                let mut text = output.to_string();
+                cut |= Self::cut(&mut text, MAX_TOOL_TEXT);
+                *output = serde_json::Value::String(text);
+            }
+        }
+        cut
+    }
+
+    /// Cuts `text` to at most `max` bytes, returning whether it did.
+    fn cut(text: &mut String, max: usize) -> bool {
+        if text.len() <= max {
+            return false;
+        }
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        true
+    }
+}
+
+impl ToViz for CappedTool {
     type Viz = ToolCall;
 
     fn to_viz(&self) -> ToolCall {
-        let tool = Tool(self);
+        let tool = Tool(&self.call);
         let diff = tool.diff();
-        let (output, truncated) = Tool::truncate(tool.output());
         ToolCall {
-            title: self.title.clone(),
+            title: self.call.title.clone(),
             kind: tool.kind(),
-            status: match self.status {
+            status: match self.call.status {
                 acp::ToolCallStatus::Completed => ToolStatus::Completed,
                 acp::ToolCallStatus::Failed => ToolStatus::Failed,
                 acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress | _ => {
@@ -36,14 +141,12 @@ impl ToViz for acp::ToolCall {
                 }
             },
             command: tool.command(),
-            path: self
-                .locations
-                .first()
+            path: (self.call.locations.first())
                 .map(|location| location.path.display().to_string())
                 .or_else(|| diff.as_ref().map(|diff| diff.path.clone())),
-            output,
+            output: tool.output(),
             diff,
-            truncated,
+            truncated: self.truncated,
         }
     }
 }
@@ -87,9 +190,14 @@ impl Tool<'_> {
         }
     }
 
-    /// The shell command in the call's raw input, as a string or argv.
+    /// The shell command in the call's raw input.
     fn command(&self) -> Option<String> {
-        match self.0.raw_input.as_ref()?.get("command")? {
+        Self::command_in(self.0.raw_input.as_ref()?)
+    }
+
+    /// The shell command in raw tool input, as a string or argv.
+    fn command_in(input: &serde_json::Value) -> Option<String> {
+        match input.get("command")? {
             serde_json::Value::String(command) => Some(command.clone()),
             serde_json::Value::Array(words) => Some(
                 words
@@ -127,21 +235,6 @@ impl Tool<'_> {
                 .as_str()
                 .map_or_else(|| output.to_string(), str::to_owned)
         })
-    }
-
-    /// Cuts `output` to [`MAX_TOOL_OUTPUT`] bytes, reporting whether it did.
-    fn truncate(output: Option<String>) -> (Option<String>, bool) {
-        match output {
-            Some(mut output) if output.len() > MAX_TOOL_OUTPUT => {
-                let mut end = MAX_TOOL_OUTPUT;
-                while !output.is_char_boundary(end) {
-                    end -= 1;
-                }
-                output.truncate(end);
-                (Some(output), true)
-            }
-            output => (output, false),
-        }
     }
 }
 

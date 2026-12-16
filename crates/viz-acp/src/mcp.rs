@@ -31,7 +31,7 @@ pub struct McpTools {
 }
 
 /// The stdio subprocess a harness runs when it cannot reach MCP over ACP.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpStdio {
     /// Executable, normally the `viz` binary.
     pub command: PathBuf,
@@ -153,5 +153,21 @@ impl fmt::Debug for McpTools {
         f.debug_struct("McpTools")
             .field("stdio", &self.stdio)
             .finish_non_exhaustive()
+    }
+}
+
+/// Shows variable names only: their values can be credentials.
+impl fmt::Debug for McpStdio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env: Vec<&str> = self
+            .env
+            .iter()
+            .map(|(name, _value)| name.as_str())
+            .collect();
+        f.debug_struct("McpStdio")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &env)
+            .finish()
     }
 }

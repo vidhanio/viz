@@ -12,8 +12,9 @@
 //! else `load` with its replay muted). Otherwise it starts fresh and prefixes
 //! the caller's plain-text transcript seed to the first prompt.
 //!
-//! Questions (permission requests and form elicitations) carry a
-//! [`oneshot`](tokio::sync::oneshot) reply that lives only in memory. viz's
+//! Questions (permission requests and form elicitations) arrive as
+//! [`PendingQuestion`]s that live only in memory and validate answers before
+//! the harness sees them. viz's
 //! MCP tools reach the harness over ACP (`mcp/message`) when it supports that,
 //! otherwise as a stdio subprocess descriptor; see [`McpTools`].
 
@@ -26,9 +27,10 @@ mod question;
 mod session;
 
 pub use crate::{
-    adapter::{Events, HarnessEvent, PendingQuestion, TurnEnd},
+    adapter::{Events, HarnessEvent, TurnEnd},
     error::Error,
     harness::HarnessConfig,
     mcp::{McpStdio, McpTools},
+    question::{InvalidAnswer, PendingQuestion},
     session::{Attachment, PromptInput, Session, SessionSetup},
 };

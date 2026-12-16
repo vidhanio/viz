@@ -7,10 +7,10 @@ use std::{
     time::Duration,
 };
 
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop, ProcessGroup};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, ProcessGroup};
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt as _, BufReader},
+    io::AsyncReadExt as _,
     process::{ChildStderr, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
 };
@@ -49,8 +49,8 @@ const INHERITED_ENV: &[&str] = &[
     "NIX_SSL_CERT_FILE",
 ];
 
-/// How many trailing stderr lines an exit report keeps.
-const STDERR_TAIL_LINES: usize = 20;
+/// How many trailing stderr bytes an exit report keeps.
+const STDERR_TAIL_BYTES: usize = 4096;
 
 /// How long a killed harness gets to be reaped before its report is written.
 const REAP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -77,19 +77,31 @@ pub struct HarnessConfig {
     pub effort: Option<String>,
 }
 
-impl HarnessConfig {
-    /// Starts the harness in `cwd` as the leader of its own process group,
-    /// with scrubbed environment and piped stdio. Returns the process and the
+/// A running harness process group and the task collecting its stderr.
+///
+/// Dropping it kills the whole group, so no exit path (a dropped session, an
+/// aborted task, or a runtime shutting down) leaves the harness or its
+/// descendants behind.
+///
+/// Only [`Session`](crate::Session) starts one: this module is private.
+#[derive(Debug)]
+pub struct Process {
+    /// The group leader, until it has been reaped.
+    child: Option<Box<dyn ChildWrapper>>,
+    stderr: JoinHandle<String>,
+}
+
+impl Process {
+    /// Starts `harness` in `cwd` as the leader of its own process group, with
+    /// scrubbed environment and piped stdio. Returns the process and the
     /// harness's stdin and stdout, which carry ACP.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a secret cannot be read or the executable cannot
-    /// be started.
-    pub fn spawn(&self, cwd: &Path) -> Result<(Process, ChildStdin, ChildStdout), Error> {
-        let mut command = Command::new(&self.command);
+    pub fn spawn(
+        harness: &HarnessConfig,
+        cwd: &Path,
+    ) -> Result<(Self, ChildStdin, ChildStdout), Error> {
+        let mut command = Command::new(&harness.command);
         command
-            .args(&self.args)
+            .args(&harness.args)
             .current_dir(cwd)
             .env_clear()
             .envs(
@@ -100,7 +112,7 @@ impl HarnessConfig {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (name, secret) in &self.env {
+        for (name, secret) in &harness.env {
             let value = secret.resolve().map_err(|source| Error::Secret {
                 name: name.clone(),
                 source,
@@ -108,59 +120,62 @@ impl HarnessConfig {
             command.env(name, value.expose_secret());
         }
         let spawn_error = |source| Error::Spawn {
-            command: self.command.clone(),
+            command: harness.command.clone(),
             source,
         };
         let mut child = CommandWrap::from(command)
             .wrap(ProcessGroup::leader())
-            .wrap(KillOnDrop)
             .spawn()
             .map_err(spawn_error)?;
         let missing = || spawn_error(std::io::Error::other("stdio was not piped"));
-        let stdin = child.stdin().take().ok_or_else(missing)?;
-        let stdout = child.stdout().take().ok_or_else(missing)?;
-        let stderr = child.stderr().take().ok_or_else(missing)?;
-        let process = Process {
-            child,
-            stderr: tokio::spawn(Process::stderr_tail(stderr)),
+        let stdin = child.stdin().take().ok_or_else(missing);
+        let stdout = child.stdout().take().ok_or_else(missing);
+        let stderr = child.stderr().take().ok_or_else(missing);
+        let process = Self {
+            child: Some(child),
+            stderr: tokio::spawn(Self::stderr_tail(stderr?)),
         };
-        Ok((process, stdin, stdout))
+        Ok((process, stdin?, stdout?))
     }
-}
 
-/// A running harness process group and the task collecting its stderr.
-#[derive(Debug)]
-pub struct Process {
-    child: Box<dyn ChildWrapper>,
-    stderr: JoinHandle<String>,
-}
-
-impl Process {
-    /// Logs the harness's stderr and keeps its last lines for the exit report.
-    async fn stderr_tail(stderr: ChildStderr) -> String {
-        let mut lines = BufReader::new(stderr).lines();
-        let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
-        while let Ok(Some(line)) = lines.next_line().await {
-            tracing::debug!(target: "viz_acp::stderr", "{line}");
-            if tail.len() == STDERR_TAIL_LINES {
-                tail.pop_front();
-            }
-            tail.push_back(line);
+    /// Logs the harness's stderr and keeps its last [`STDERR_TAIL_BYTES`]
+    /// for the exit report, whatever its encoding or line lengths.
+    async fn stderr_tail(mut stderr: ChildStderr) -> String {
+        let mut tail = VecDeque::with_capacity(STDERR_TAIL_BYTES);
+        let mut chunk = [0; 4096];
+        loop {
+            let read = match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            let bytes = &chunk[..read];
+            tracing::debug!(target: "viz_acp::stderr", "{}", String::from_utf8_lossy(bytes).trim_end());
+            tail.extend(bytes);
+            let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+            tail.drain(..excess);
         }
-        Vec::from(tail).join("\n")
+        let tail = Vec::from(tail);
+        String::from_utf8_lossy(&tail).trim().to_owned()
     }
 
     /// Kills the whole process group, reaps it, and describes how it ended.
     pub async fn finish(mut self) -> String {
-        if let Err(error) = self.child.start_kill() {
+        let Some(child) = self.child.as_mut() else {
+            return "harness already reaped".to_owned();
+        };
+        if let Err(error) = child.start_kill() {
             tracing::debug!(%error, "harness process group was already gone");
         }
-        let status = match tokio::time::timeout(REAP_TIMEOUT, self.child.wait()).await {
-            Ok(Ok(status)) => format!("harness exited ({status})"),
+        let status = match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
+            Ok(Ok(status)) => {
+                // Reaped: its group id may be reused, so never signal it again.
+                self.child = None;
+                format!("harness exited ({status})")
+            }
             Ok(Err(error)) => format!("harness could not be reaped: {error}"),
             Err(_elapsed) => "harness did not exit after being killed".to_owned(),
         };
-        let stderr = tokio::time::timeout(REAP_TIMEOUT, self.stderr)
+        let stderr = tokio::time::timeout(REAP_TIMEOUT, &mut self.stderr)
             .await
             .ok()
             .and_then(Result::ok)
@@ -169,6 +184,16 @@ impl Process {
             status
         } else {
             format!("{status}:\n{stderr}")
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child
+            && let Err(error) = child.start_kill()
+        {
+            tracing::debug!(%error, "harness process group was already gone");
         }
     }
 }
