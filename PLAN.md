@@ -176,7 +176,7 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 | Already in use (keep) | `sqlx`, FTS5, `croner`, `git` CLI, `process-wrap`, `listenfd`, `sd-notify`, `serenity`, `clap`, `nucleo-matcher`, `pulldown-cmark`, `similar`, `insta`, `proptest` | — |
 
 **Still to evaluate (decide before W3):**
-- TUI Vim composer: `edtui` vs `tui-textarea` + thin Vim layer vs own.
+- ~~TUI Vim composer~~ → **decided:** `tui-textarea-2` (maintained fork; ratatui 0.30) + a small composer-owned Vim reducer (~550–850 LOC). `edtui` rejected (no counts/operator+motion, poor soft-wrap). See [docs/evals/tui-editor.md](docs/evals/tui-editor.md).
 - Shared syntax highlighter for TUI + desktop (`syntect`/`two-face` vs tree-sitter-based).
 
 ---
