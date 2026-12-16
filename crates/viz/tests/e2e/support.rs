@@ -145,6 +145,10 @@ impl Sandbox {
         self.append_config(&format!("\n[environments.{name}]\nendpoint = {endpoint}\n"))
     }
 
+    pub fn add_local_alias(&self, name: &str) -> Result<()> {
+        self.append_config(&format!("\n[environments.{name}]\nendpoint = \"local\"\n"))
+    }
+
     pub fn launch(&self, work: &str) -> Result<String> {
         let detail = self.json(&["thread", "launch", "--cwd", work])?;
         Ok(detail["summary"]["id"]

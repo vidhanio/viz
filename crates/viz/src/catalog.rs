@@ -49,10 +49,13 @@ impl EnvCommand {
             configured
                 .into_iter()
                 .filter(|(name, _)| name != "local")
-                .map(|(name, environment)| EnvironmentEntry {
-                    endpoint: environment.endpoint.to_string(),
-                    name,
-                    local: false,
+                .map(|(name, environment)| {
+                    let local = matches!(&environment.endpoint, viz_config::Endpoint::Local);
+                    EnvironmentEntry {
+                        endpoint: environment.endpoint.to_string(),
+                        name,
+                        local,
+                    }
                 }),
         );
         Output::new(json).print(entries.as_slice())?;

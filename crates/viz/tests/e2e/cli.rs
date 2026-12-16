@@ -154,8 +154,10 @@ fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
     let local = Sandbox::start()?;
     let other = Sandbox::start()?;
     local.add_environment("other", &other)?;
+    local.add_local_alias("workstation")?;
     let local_work = local.work_str();
     let other_work = other.work_str();
+    git(&local_work, &["init", "-q", "-b", "main"])?;
     git(&other_work, &["init", "-q", "-b", "main"])?;
 
     let local_id = local.launch(&local_work)?;
@@ -219,6 +221,17 @@ fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
         "other endpoint",
     )?;
     ensure_eq(&other_entry["local"], &json!(false), "other local flag")?;
+    let alias_entry = environments
+        .iter()
+        .find(|entry| entry["name"] == "workstation")
+        .context("local alias environment entry")?;
+    ensure_eq(&alias_entry["endpoint"], &json!("local"), "alias endpoint")?;
+    ensure_eq(&alias_entry["local"], &json!(true), "alias local flag")?;
+
+    let alias = local.json(&["--on", "workstation", "thread", "launch", "--cwd", "."])?;
+    ensure_eq(&alias["summary"]["repo"], &json!(local_work), "alias cwd")?;
+    let status = local.json(&["--on", "workstation", "repo", "status", "."])?;
+    ensure_eq(&status["branch"], &json!("main"), "alias relative repo")?;
 
     let relative = local.command_output(&["--on", "other", "thread", "launch", "--cwd", "."])?;
     ensure!(!relative.status.success(), "remote relative cwd must fail");
@@ -235,6 +248,14 @@ fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
 
     let status = local.json(&["--on", "other", "repo", "status", &remote_id])?;
     ensure_eq(&status["branch"], &json!("main"), "remote thread target")?;
+
+    local.append_config("\n[client]\nenvironment = \"workstation\"\n")?;
+    let default_alias = local.json(&["thread", "launch", "--cwd", "."])?;
+    ensure_eq(
+        &default_alias["summary"]["repo"],
+        &json!(local_work),
+        "default client alias cwd",
+    )?;
     Ok(())
 }
 

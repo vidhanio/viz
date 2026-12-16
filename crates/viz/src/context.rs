@@ -1,10 +1,11 @@
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
 };
 
 use viz_client::ClientConfig;
-use viz_config::Component;
+use viz_config::{Component, Environment};
 use viz_protocol::{
     Hello, PROTOCOL_VERSION, Request, Response, ThreadId, ThreadRef, WorkspaceSnapshot,
 };
@@ -25,11 +26,14 @@ impl Context {
         config: Option<&Path>,
         name: Option<&str>,
     ) -> Result<(viz_client::Endpoint, bool)> {
-        let remote = !matches!(name, None | Some("local"));
-        let endpoint = match name {
-            None | Some("local") => viz_client::Endpoint::resolve(None, config)?,
-            Some(name) => viz_client::Endpoint::resolve(Some(name), config)?,
+        let Some(name) = name.filter(|name| *name != "local") else {
+            return Ok((viz_client::Endpoint::resolve(None, config)?, false));
         };
+        let endpoint = viz_client::Endpoint::resolve(Some(name), config)?;
+        let environments: BTreeMap<String, Environment> = Component::Environments.load(config)?;
+        let remote = !environments
+            .get(name)
+            .is_some_and(|environment| matches!(environment.endpoint, viz_config::Endpoint::Local));
         Ok((endpoint, remote))
     }
 
