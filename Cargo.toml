@@ -47,6 +47,7 @@ process-wrap = { version = "11", default-features = false, features = [
   "process-group",
 ] }
 proptest = "1"
+rmcp = { version = "3", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = [

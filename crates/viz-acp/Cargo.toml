@@ -9,34 +9,31 @@ publish.workspace = true
 
 [dependencies]
 agent-client-protocol = { workspace = true, features = [
-  "unstable",
-  "unstable_protocol_v2",
+  "unstable_end_turn_token_usage",
+  "unstable_mcp_over_acp",
 ] }
 base64.workspace = true
-futures-util = { workspace = true, features = ["std"] }
-rustix = { workspace = true, features = ["fs", "process"] }
+process-wrap.workspace = true
+rmcp = { workspace = true, features = ["server"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-similar.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
-  "fs",
-  "io-std",
-  "io-util",
-  "macros",
-  "net",
   "process",
   "rt",
-  "signal",
   "sync",
   "time",
+  "io-util",
 ] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true, features = ["compat"] }
 tracing.workspace = true
-url.workspace = true
-uuid = { workspace = true, features = ["v4"] }
 viz-config.workspace = true
 viz-protocol.workspace = true
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["server"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

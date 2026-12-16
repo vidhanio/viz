@@ -1,184 +1,157 @@
-//! viz's MCP server for a session's thread, as its harness reaches it: over
-//! the ACP connection itself when the harness can (`mcp/message`), otherwise
-//! as a stdio subprocess.
+//! viz's MCP tool server as a harness reaches it: over the ACP connection
+//! (`mcp/message`) when the harness advertises `mcpCapabilities.acp`,
+//! otherwise as a stdio subprocess (`viz mcp --thread <id>`).
+//!
+//! The tools themselves are any `rmcp` server; this module only carries its
+//! messages.
 
-use std::{fmt, future::Future, path::PathBuf, sync::Arc};
+use std::{fmt, path::PathBuf, sync::Arc};
 
-use agent_client_protocol::Error;
-use serde_json::Value;
-use tokio::sync::oneshot;
-use viz_protocol::SegmentBinding;
-
-use crate::{
-    interaction::Answer,
-    options::Capabilities,
-    schema::{
-        EnvVariable, McpError, McpServer, McpServerAcp, McpServerAcpId, McpServerStdio,
-        MessageMcpRequest, MessageMcpResponse,
-    },
-    v1::wire,
+use agent_client_protocol::v1::schema::{
+    EnvVariable, McpError, McpServer, McpServerAcp, McpServerAcpId, McpServerStdio,
+    MessageMcpRequest, MessageMcpResponse,
 };
+use rmcp::{
+    RoleServer, Service, ServiceExt as _,
+    model::{ClientJsonRpcMessage, ErrorCode, ServerJsonRpcMessage},
+    service::{DynService, serve_directly},
+    transport::OneshotTransport,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
-/// The name a harness knows viz's MCP server by.
-const NAME: &str = "viz";
+/// Builds one handler for one MCP message.
+type ServiceFactory = dyn Fn() -> Box<dyn DynService<RoleServer>> + Send + Sync;
 
-/// viz's MCP server for one session, bound to the segment it runs in.
+/// viz's MCP tools for one session.
 #[derive(Clone)]
-pub struct ToolServer {
-    /// `viz mcp`, as a stdio subprocess the harness runs.
-    pub command: PathBuf,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-    /// What every call presents: in the subprocess's environment, or as the
-    /// server's id on the ACP connection. It stays out of argv and logs.
-    pub binding: SegmentBinding,
+pub struct McpTools {
+    service: Arc<ServiceFactory>,
+    stdio: McpStdio,
 }
 
-/// Leaves out `binding`'s proof.
-impl fmt::Debug for ToolServer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ToolServer")
-            .field("command", &self.command)
-            .field("args", &self.args)
-            .field("binding", &self.binding)
-            .finish_non_exhaustive()
-    }
-}
-
-/// How a harness reaches viz's MCP server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    /// Over the ACP connection, served by the connection's [`ToolHost`].
-    Acp,
-    /// As the [`ToolServer`] subprocess.
-    Stdio,
-}
-
-impl Transport {
-    /// The best way `capabilities` leave for the harness to reach the server.
-    pub(crate) const fn of(capabilities: &Capabilities) -> Option<Self> {
-        if capabilities.mcp_acp {
-            Some(Self::Acp)
-        } else if capabilities.mcp_stdio {
-            Some(Self::Stdio)
-        } else {
-            None
-        }
-    }
-}
-
-impl ToolServer {
-    /// The subprocess's environment: `env` and the binding.
-    fn environment(&self) -> impl Iterator<Item = (&str, String)> {
-        self.env
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.clone()))
-            .chain([(SegmentBinding::ENV, self.binding.to_string())])
-    }
-
-    /// The server as a v2 harness is told of it.
-    pub(crate) fn declare(&self, transport: Transport) -> McpServer {
-        match transport {
-            Transport::Acp => McpServer::Acp(McpServerAcp::new(
-                NAME,
-                McpServerAcpId::new(self.binding.to_string()),
-            )),
-            Transport::Stdio => McpServer::Stdio(
-                McpServerStdio::new(NAME, &self.command)
-                    .args(self.args.clone())
-                    .env(
-                        self.environment()
-                            .map(|(name, value)| EnvVariable::new(name, value))
-                            .collect(),
-                    ),
-            ),
-        }
-    }
-
-    /// The server as a v1 harness is told of it.
-    pub(crate) fn declare_v1(&self, transport: Transport) -> wire::McpServer {
-        match transport {
-            Transport::Acp => wire::McpServer::Acp(wire::McpServerAcp::new(
-                NAME,
-                wire::McpServerAcpId::new(self.binding.to_string()),
-            )),
-            Transport::Stdio => wire::McpServer::Stdio(
-                wire::McpServerStdio::new(NAME, &self.command)
-                    .args(self.args.clone())
-                    .env(
-                        self.environment()
-                            .map(|(name, value)| wire::EnvVariable::new(name, value))
-                            .collect(),
-                    ),
-            ),
-        }
-    }
-}
-
-/// One request for viz's MCP server that reached it over ACP. Dropping
-/// `reply` answers that the request was cancelled; a cancelled request drops
-/// it, which closes the reply channel.
-#[derive(Debug)]
-pub struct ToolMessage {
-    /// The server id the harness addressed: the binding of the session it
-    /// was declared to, for the server to check on every call.
-    pub binding: SegmentBinding,
-    pub method: String,
-    pub params: Value,
-    pub reply: oneshot::Sender<Result<Value, ToolFailure>>,
-}
-
-/// An MCP request's error.
+/// The stdio subprocess a harness runs when it cannot reach MCP over ACP.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolFailure {
-    /// A JSON-RPC error code.
-    pub code: i32,
-    pub message: String,
+pub struct McpStdio {
+    /// Executable, normally the `viz` binary.
+    pub command: PathBuf,
+    /// Arguments, normally `["mcp", "--thread", <id>]`.
+    pub args: Vec<String>,
+    /// Extra environment for the subprocess.
+    pub env: Vec<(String, String)>,
 }
 
-/// Takes a thread's [`ToolMessage`]s, so a connection can serve its
-/// harness's tool calls over ACP.
-#[derive(Clone)]
-pub struct ToolHost(Arc<dyn Fn(ToolMessage) + Send + Sync>);
+impl McpTools {
+    /// The server name harnesses see.
+    pub const NAME: &str = "viz";
 
-impl ToolHost {
-    pub fn new(take: impl Fn(ToolMessage) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(take))
+    /// Serves `service` over ACP, or declares `stdio` to harnesses that only
+    /// run MCP subprocesses. Each `mcp/message` is handled by a fresh clone of
+    /// `service`, so it must be cheap to clone and keep its state elsewhere.
+    pub fn new<S>(service: S, stdio: McpStdio) -> Self
+    where
+        S: Service<RoleServer> + Clone + Send + Sync,
+    {
+        Self {
+            service: Arc::new(move || service.clone().into_dyn()),
+            stdio,
+        }
     }
 
-    /// The answer to `request`, once its server answers it.
-    pub(crate) fn serve(
-        &self,
-        request: MessageMcpRequest,
-    ) -> Result<impl Future<Output = Answer> + Send + 'static, Error> {
-        let binding = request.server_id.0.parse().map_err(|_invalid| {
-            Error::invalid_params().data(format!(
-                "no MCP server {} on this connection",
-                request.server_id
-            ))
-        })?;
-        let (reply, answer) = oneshot::channel();
-        (self.0)(ToolMessage {
-            binding,
-            method: request.method,
-            params: request.params.map_or(Value::Null, Value::Object),
-            reply,
+    /// The declaration sent with `session/new`, `load`, or `resume`.
+    #[must_use]
+    pub fn declare(&self, over_acp: bool) -> McpServer {
+        if over_acp {
+            return McpServer::Acp(McpServerAcp::new(
+                Self::NAME,
+                McpServerAcpId::new(Self::NAME),
+            ));
+        }
+        let env = self
+            .stdio
+            .env
+            .iter()
+            .map(|(name, value)| EnvVariable::new(name, value))
+            .collect();
+        McpServer::Stdio(
+            McpServerStdio::new(Self::NAME, &self.stdio.command)
+                .args(self.stdio.args.clone())
+                .env(env),
+        )
+    }
+
+    /// Answers one MCP message the harness sent over ACP.
+    ///
+    /// MCP-over-ACP has no connection lifecycle, so each request is served
+    /// directly by a fresh handler, and notifications are acknowledged
+    /// without one.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the handler must keep running until its answer is read"
+    )]
+    pub async fn serve(&self, request: MessageMcpRequest) -> MessageMcpResponse {
+        if request.server_id.0.as_ref() != Self::NAME {
+            return Self::error(ErrorCode::INVALID_PARAMS, "unknown MCP server");
+        }
+        if request.method.starts_with("notifications/") {
+            return MessageMcpResponse::success(Value::Null);
+        }
+        let id = request.request_id.0.to_string();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": request.method,
+            "params": request.params,
         });
-        Ok(async move {
-            let response = match answer.await {
-                Ok(Ok(result)) => MessageMcpResponse::success(result),
-                Ok(Err(failure)) => {
-                    MessageMcpResponse::error(McpError::new(failure.code, failure.message))
-                }
-                Err(_dropped) => return Err(Error::request_cancelled()),
+        let message: ClientJsonRpcMessage = match serde_json::from_value(message) {
+            Ok(message) => message,
+            Err(error) => return Self::error(ErrorCode::METHOD_NOT_FOUND, error),
+        };
+        let (transport, output) = OneshotTransport::<RoleServer>::new(message);
+        let running = serve_directly((self.service)(), transport, None);
+        let response = Self::answer(&id, output).await;
+        if let Err(error) = running.cancel().await {
+            tracing::debug!(%error, "MCP handler task failed");
+        }
+        response
+    }
+
+    /// The handler's answer to request `id`. Server-initiated notifications
+    /// and requests have no route back over `mcp/message`, so they are
+    /// skipped.
+    async fn answer(
+        id: &str,
+        mut output: mpsc::Receiver<ServerJsonRpcMessage>,
+    ) -> MessageMcpResponse {
+        while let Some(message) = output.recv().await {
+            let Ok(Value::Object(mut message)) = serde_json::to_value(message) else {
+                continue;
             };
-            serde_json::to_value(response).map_err(Error::into_internal_error)
-        })
+            if message.get("id").and_then(Value::as_str) != Some(id) {
+                continue;
+            }
+            if let Some(result) = message.remove("result") {
+                return MessageMcpResponse::success(result);
+            }
+            if let Some(error) = message.remove("error") {
+                return serde_json::from_value(error).map_or_else(
+                    |error| Self::error(ErrorCode::INTERNAL_ERROR, error),
+                    MessageMcpResponse::error,
+                );
+            }
+        }
+        Self::error(ErrorCode::INTERNAL_ERROR, "MCP server closed")
+    }
+
+    fn error(code: ErrorCode, message: impl fmt::Display) -> MessageMcpResponse {
+        MessageMcpResponse::error(McpError::new(code.0, message.to_string()))
     }
 }
 
-impl fmt::Debug for ToolHost {
+impl fmt::Debug for McpTools {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ToolHost").finish_non_exhaustive()
+        f.debug_struct("McpTools")
+            .field("stdio", &self.stdio)
+            .finish_non_exhaustive()
     }
 }

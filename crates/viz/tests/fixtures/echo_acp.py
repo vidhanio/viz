@@ -169,6 +169,11 @@ def dispatch(method, params):
     )
     if method == "session/load" and loadable:
         session = params["sessionId"]
+        # A loaded session replays its history before answering.
+        update(session, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "replayed history"},
+        })
         additional_dirs = list(params.get("additionalDirectories") or [])
         mcp_servers[session] = params.get("mcpServers") or []
         cwds[session] = params.get("cwd")
@@ -354,6 +359,14 @@ def dispatch(method, params):
             )
         if prompt.startswith("inspect-prompt"):
             prompt = inspect_prompt(params)
+        if prompt == "wait-cancel":
+            return wait_cancel(params["sessionId"])
+        if prompt == "crash":
+            print("fixture crashed on purpose", file=sys.stderr, flush=True)
+            os._exit(3)
+        if prompt == "spawn-child":
+            child = subprocess.Popen(["sleep", "600"])
+            prompt = f"pids {os.getpid()} {child.pid}"
         if prompt == "session-id":
             prompt = f"session={params['sessionId']}"
         if prompt == "approve":
@@ -1040,6 +1053,19 @@ def slow_response(path):
                 file.write(f"{cancels}\n")
             if deadline is None:
                 deadline = time.monotonic() + 1.6
+
+
+def wait_cancel(session_id):
+    """Streams one chunk, then waits for `session/cancel` and reports the
+    turn cancelled, as a harness stopping mid-turn does."""
+    update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "waiting"},
+    })
+    for line in sys.stdin:
+        if json.loads(line).get("method") == "session/cancel":
+            break
+    return {"stopReason": "cancelled"}
 
 
 def ask(session_id, busy_until=None):

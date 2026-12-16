@@ -154,7 +154,8 @@ CREATE TABLE children (
   - Single WAL SQLite pool (`synchronous=NORMAL`), one `ThreadActor` per active thread, in-memory `HashMap` for pending ACP questions (`oneshot::Sender`), ~50ms coalesced ephemeral `StreamDelta` broadcast (zero streaming SQLite writes), in-place `entries` upserts at durable boundaries.
   - **Bots (~500 LOC):** home thread in `$STATE/bots/<handle>/`, read `USER.md`/`SOUL.md`/`MEMORY.md` on fresh session open, best-effort `git add -A && git commit` after home turns if `.git` exists, single 30s timer loop for reminders + config schedules (no catch-up), simple Discord DM bridge (owner DMs → home turn with `reply_to`, turn end → chunk & POST unless `NO_REPLY`, typing indicator while running), automatic bot wakeup (`TaskResult` + home turn) when a bot's subagent finishes, and thin MCP tools (`agent.*`, `remind`, `search`) over the `0600` socket.
 - **ACP (`viz-acp`):**
-  - Define one small internal `HarnessEvent` enum (`TextDelta`, `ThoughtDelta`, `ToolStart`, `ToolUpdate`, `ToolDone`, `Question`, `Usage`, `TurnDone`, `Error`) and map harness protocols directly into it — eliminating v1↔v2 JSON/diff/base64 roundtrips, `turn_driver` replay/outbox FSM, and `failure.rs` certainty matrices.
+  - Define one small internal `HarnessEvent` enum (`TextDelta`, `ThoughtDelta`, `Tool` (full snapshot; finished once its status is terminal), `Question`, `Usage`, `Options`, `Commands`, `Title`, `Compaction`, `Error`, `Notice`, `TurnDone`, `Exited`) and map ACP v1 directly into it — eliminating v1↔v2 JSON/diff/base64 roundtrips, `turn_driver` replay/outbox FSM, and `failure.rs` certainty matrices.
+  - One harness process (own process group, killed on drop) per `Session`; one adapter task owns normalization state and mints `EntryId`s. Restore = `session/resume`, else muted `session/load`, else fresh session + transcript seed on the first prompt. ACP v1 has no steer.
 - **Client (`viz-client`), CLI (`viz`), TUI (`viz-tui`), Desktop (`viz-desktop`):**
   - **Zero `sqlx` / zero `client.sqlite` / zero offline outbox in `viz-client`.** Drafts live in memory, autosaved to `$STATE/client/drafts.json`; composer clears only when `thread.send` returns OK.
   - Per-environment connection task maintaining an in-memory `Workspace` snapshot + live `StreamDelta` overlay; reconnect refetches snapshots.
@@ -168,8 +169,8 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 | Area | Use | Instead of |
 |---|---|---|
 | RPC framing | `tokio-util` `LengthDelimitedCodec` (+ `serde_json`) | hand-rolled `frame.rs` |
-| MCP bridge (`viz mcp`, ACP-hosted MCP) | **`rmcp`** (official Rust MCP SDK; custom transport for `mcp/message`) | hand-rolled MCP JSON-RPC in `viz-acp/src/mcp.rs` |
-| ACP | `agent-client-protocol` `ClientSideConnection` + schema types, mapped straight to `HarnessEvent` | v1↔v2 reshaping, `turn_driver`, own normalizer |
+| MCP bridge (`viz mcp`, ACP-hosted MCP) | **`rmcp`** (official Rust MCP SDK; each `mcp/message` served via `OneshotTransport`) | hand-rolled MCP JSON-RPC in `viz-acp/src/mcp.rs` |
+| ACP | `agent-client-protocol` `Client.v1()` connection builder + v1 schema types, mapped straight to `HarnessEvent` | v1↔v2 reshaping, `turn_driver`, own normalizer |
 | Reconnect backoff | `backon` | hand-written retry loops |
 | Shutdown / task lifetime | `tokio-util` `CancellationToken` + `TaskTracker` | ad-hoc shutdown plumbing |
 | Atomic `drafts.json` | `tempfile::NamedTempFile::persist` | manual write+rename |
