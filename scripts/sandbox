@@ -20,6 +20,8 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # Short /tmp paths keep the socket under the sockaddr_un length limit.
 dir=${1:-$(mktemp -d /tmp/viz-dev.XXXXXX)}
 mkdir -p "$dir/state" "$dir/work"
+# The daemon requires a private socket directory.
+chmod 700 "$dir"
 dir=$(cd "$dir" && pwd)
 config="$dir/config.toml"
 
