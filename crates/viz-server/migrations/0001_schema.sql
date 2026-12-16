@@ -49,7 +49,6 @@ CREATE TABLE entries (
     id         TEXT NOT NULL UNIQUE,             -- adapter-minted EntryId
     thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     turn_id    TEXT REFERENCES turns(id) ON DELETE SET NULL,
-    kind       TEXT NOT NULL,                    -- prompt | text | thought | tool | error | compaction | task_result
     data_json  TEXT NOT NULL,
     created_at INTEGER NOT NULL
 ) STRICT;

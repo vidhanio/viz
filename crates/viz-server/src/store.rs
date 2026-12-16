@@ -4,7 +4,7 @@
 //! calls so no compile-time query metadata or database URL is required.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,7 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use sqlx::{
-    FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool,
+    FromRow, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use viz_protocol::{
@@ -58,7 +58,7 @@ pub enum StoreError {
 }
 
 /// Input for creating a thread row.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewThread {
     pub id: ThreadId,
     pub title: String,
@@ -78,8 +78,16 @@ impl NewThread {
     pub fn new(cwd: impl Into<String>) -> Self {
         Self {
             id: ThreadId::new(),
+            title: String::new(),
+            project: None,
             cwd: cwd.into(),
-            ..Self::default()
+            worktree: None,
+            harness: None,
+            model: None,
+            options: BTreeMap::new(),
+            session_id: None,
+            parent: None,
+            bot: None,
         }
     }
 }
@@ -180,7 +188,7 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database failure.
     pub async fn add_project(&self, path: &str, name: &str) -> Result<Project, StoreError> {
-        let (path, name): (String, String) = sqlx::query_as(
+        let row = sqlx::query_as::<_, ProjectRow>(
             "INSERT INTO projects (path, name, created_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(path) DO UPDATE SET name = excluded.name
              RETURNING path, name",
@@ -190,7 +198,7 @@ impl Store {
         .bind(now_ms())
         .fetch_one(&self.pool)
         .await?;
-        Ok(Project { path, name })
+        Ok(row.into_project())
     }
 
     /// Removes the project at `path`, returning whether a row was deleted.
@@ -208,14 +216,12 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database failure.
     pub async fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT path, name FROM projects ORDER BY name ASC, path ASC")
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(path, name)| Project { path, name })
-            .collect())
+        let rows = sqlx::query_as::<_, ProjectRow>(
+            "SELECT path, name FROM projects ORDER BY name ASC, path ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(ProjectRow::into_project).collect())
     }
 
     /// Inserts a new thread row and returns its stored form.
@@ -382,7 +388,7 @@ impl Store {
         let turn_id = TurnId::new();
         let created_at = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !thread_exists(&mut tx, thread_id.as_str()).await? {
+        if touch_thread(&mut tx, thread_id.as_str(), created_at).await? == 0 {
             return Err(StoreError::NoThread(thread_id));
         }
         let seq: i64 = sqlx::query_scalar(
@@ -399,7 +405,6 @@ impl Store {
         .bind(created_at)
         .fetch_one(&mut *tx)
         .await?;
-        touch_thread(&mut tx, thread_id.as_str(), created_at).await?;
         tx.commit().await?;
         Ok(TurnSummary {
             id: turn_id,
@@ -491,7 +496,7 @@ impl Store {
             };
         };
         let thread_id = parse_thread_id(&row.thread_id)?;
-        touch_thread(&mut tx, thread_id.as_str(), ended_at).await?;
+        let _ = touch_thread(&mut tx, thread_id.as_str(), ended_at).await?;
         let summary = row.into_summary()?;
         tx.commit().await?;
         Ok(summary)
@@ -540,55 +545,42 @@ impl Store {
         turn_id: Option<TurnId>,
         data: EntryData,
     ) -> Result<Entry, StoreError> {
-        let kind = entry_kind(&data);
         let data_json = serde_json::to_string(&data)?;
         let text = search_text(&data);
         let turn_key = turn_id.as_ref().map(TurnId::as_str);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(turn_id) = &turn_id {
-            ensure_turn_in_thread(&mut tx, turn_id, &thread_id).await?;
-        }
-        if let Some((owner_thread, owner_turn)) = sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT thread_id, turn_id FROM entries WHERE id = ?1",
-        )
-        .bind(id.as_str())
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            if owner_thread.as_str() != thread_id.as_str() {
-                return Err(StoreError::Invalid(format!(
-                    "entry {id} belongs to another thread"
-                )));
-            }
-            if owner_turn.as_deref() != turn_key {
-                return Err(StoreError::Invalid(format!(
-                    "entry {id} cannot change its turn association"
-                )));
-            }
-        }
-        let (seq, created_at): (i64, i64) = sqlx::query_as(
-            "INSERT INTO entries (id, thread_id, turn_id, kind, data_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, data_json = excluded.data_json
+        let row = sqlx::query_as::<_, EntryStamp>(
+            "INSERT INTO entries (id, thread_id, turn_id, data_json, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE ?3 IS NULL OR EXISTS (
+                 SELECT 1 FROM turns WHERE id = ?3 AND thread_id = ?2
+             )
+             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json
+             WHERE entries.thread_id = excluded.thread_id
+               AND entries.turn_id IS excluded.turn_id
              RETURNING seq, created_at",
         )
         .bind(id.as_str())
         .bind(thread_id.as_str())
         .bind(turn_key)
-        .bind(kind)
         .bind(&data_json)
         .bind(now_ms())
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        replace_entry_fts(&mut tx, seq, text.as_deref()).await?;
+        let Some(stamp) = row else {
+            return Err(StoreError::Invalid(format!(
+                "entry {id} conflicts with its thread or turn ownership"
+            )));
+        };
+        replace_entry_fts(&mut tx, stamp.seq, text.as_deref()).await?;
         tx.commit().await?;
         Ok(Entry {
-            seq,
+            seq: stamp.seq,
             id,
             thread_id,
             turn_id,
             data,
-            created_at,
+            created_at: stamp.created_at,
         })
     }
 
@@ -605,35 +597,44 @@ impl Store {
         limit: u32,
     ) -> Result<EntryPage, StoreError> {
         let limit = validated_limit(limit)?;
-        let fetch_limit = fetch_limit(limit)?;
+        let fetch_limit = i64::from(limit) + 1;
         let mut tx = self.pool.begin().await?;
         let rows = match cursor {
             EntryCursor::Latest => {
-                sqlx::query_as::<_, EntryRow>(ENTRY_LATEST_SQL)
-                    .bind(thread_id.as_str())
-                    .bind(fetch_limit)
-                    .fetch_all(&mut *tx)
-                    .await?
+                sqlx::query_as::<_, EntryRow>(
+                    "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+                     WHERE thread_id = ?1 ORDER BY seq DESC LIMIT ?2",
+                )
+                .bind(thread_id.as_str())
+                .bind(fetch_limit)
+                .fetch_all(&mut *tx)
+                .await?
             }
             EntryCursor::Before { seq } => {
-                sqlx::query_as::<_, EntryRow>(ENTRY_BEFORE_SQL)
-                    .bind(thread_id.as_str())
-                    .bind(seq)
-                    .bind(fetch_limit)
-                    .fetch_all(&mut *tx)
-                    .await?
+                sqlx::query_as::<_, EntryRow>(
+                    "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+                     WHERE thread_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+                )
+                .bind(thread_id.as_str())
+                .bind(seq)
+                .bind(fetch_limit)
+                .fetch_all(&mut *tx)
+                .await?
             }
             EntryCursor::After { seq } => {
-                sqlx::query_as::<_, EntryRow>(ENTRY_AFTER_SQL)
-                    .bind(thread_id.as_str())
-                    .bind(seq)
-                    .bind(fetch_limit)
-                    .fetch_all(&mut *tx)
-                    .await?
+                sqlx::query_as::<_, EntryRow>(
+                    "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+                     WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+                )
+                .bind(thread_id.as_str())
+                .bind(seq)
+                .bind(fetch_limit)
+                .fetch_all(&mut *tx)
+                .await?
             }
         };
         let (entries, has_more) = page_entries(rows, cursor, limit)?;
-        let turns = fetch_turns_for(&mut tx, &entries).await?;
+        let turns = fetch_turns_for(&mut tx, &thread_id, &entries).await?;
         tx.commit().await?;
         Ok(EntryPage {
             entries,
@@ -666,7 +667,7 @@ impl Store {
             .collect::<Vec<_>>()
             .join(" ");
         let thread_key = thread_id.as_ref().map(ThreadId::as_str);
-        let rows: Vec<SearchRow> = sqlx::query_as(
+        let rows = sqlx::query_as::<_, SearchRow>(
             "SELECT entries.id, entries.seq, entries.thread_id, threads.title AS thread_title,
                     entries.created_at, entries.data_json
              FROM entries_fts
@@ -679,28 +680,11 @@ impl Store {
         .bind(&match_query)
         .bind(thread_key)
         .bind(thread_key)
-        .bind(limit_i64(limit)?)
+        .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(
-                |(id, seq, thread_id, thread_title, created_at, data_json)| {
-                    let thread_id = parse_thread_id(&thread_id)?;
-                    let entry_id = EntryId::parse(&id).map_err(|error| {
-                        StoreError::Corrupt(format!("entry id {id:?}: {error}"))
-                    })?;
-                    let data: EntryData = serde_json::from_str(&data_json)?;
-                    let snippet = search_snippet(&searchable_text(&data), &terms);
-                    Ok(SearchHit {
-                        thread_id,
-                        entry_id,
-                        entry_seq: seq,
-                        thread_title,
-                        snippet,
-                        created_at,
-                    })
-                },
-            )
+            .map(SearchRow::into_hit)
             .collect::<Result<Vec<_>, _>>()
     }
 
@@ -738,7 +722,7 @@ impl Store {
         .bind(&bytes)
         .execute(&self.pool)
         .await?;
-        let (mime, name, size): (String, String, i64) = sqlx::query_as(
+        let row = sqlx::query_as::<_, AttachmentRefRow>(
             "SELECT mime, name, length(data) AS size FROM attachments
              WHERE thread_id = ?1 AND digest = ?2",
         )
@@ -748,9 +732,9 @@ impl Store {
         .await?;
         Ok(AttachmentRef {
             digest,
-            name,
-            mime,
-            size: u64::try_from(size)
+            name: row.name,
+            mime: row.mime,
+            size: u64::try_from(row.size)
                 .map_err(|_error| StoreError::Corrupt("attachment size is negative".to_owned()))?,
         })
     }
@@ -763,24 +747,24 @@ impl Store {
         thread_id: ThreadId,
         digest: &str,
     ) -> Result<Option<AttachmentData>, StoreError> {
-        let row: Option<AttachmentRow> = sqlx::query_as(
+        let row = sqlx::query_as::<_, AttachmentRow>(
             "SELECT mime, name, data FROM attachments WHERE thread_id = ?1 AND digest = ?2",
         )
         .bind(thread_id.as_str())
         .bind(digest)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((mime, name, data)) = row else {
+        let Some(row) = row else {
             return Ok(None);
         };
-        let size = u64::try_from(data.len())
+        let size = u64::try_from(row.data.len())
             .map_err(|_error| StoreError::Corrupt("attachment size overflow".to_owned()))?;
         Ok(Some(AttachmentData {
             digest: digest.to_owned(),
-            name,
-            mime,
+            name: row.name,
+            mime: row.mime,
             size,
-            data_base64: STANDARD.encode(data),
+            data_base64: STANDARD.encode(row.data),
         }))
     }
 
@@ -879,26 +863,16 @@ impl Store {
                 created_at,
             });
         }
-        let mut rows = fetch_child_rows(&mut tx, &parent_id, &child, dedup_key).await?;
-        let primary = rows
-            .iter()
-            .position(|row| row.env == child.env && row.child_id == child.thread_id.as_str());
-        let existing = if let Some(index) = primary {
-            let row = rows.swap_remove(index);
-            if row.dedup_key.as_deref() != dedup_key {
-                return Err(StoreError::Invalid(format!(
-                    "child {} already has a different dedup key",
-                    child.thread_id
-                )));
-            }
-            row
-        } else if let Some(row) = rows.into_iter().next() {
-            row
-        } else {
-            return Err(StoreError::Corrupt(
-                "conflicting child link vanished".to_owned(),
-            ));
-        };
+        let existing = fetch_child(&mut tx, &parent_id, &child, dedup_key).await?;
+        if existing.env == child.env
+            && existing.child_id == child.thread_id.as_str()
+            && existing.dedup_key.as_deref() != dedup_key
+        {
+            return Err(StoreError::Invalid(format!(
+                "child {} already has a different dedup key",
+                child.thread_id
+            )));
+        }
         let link = existing.into_link()?;
         tx.commit().await?;
         Ok(link)
@@ -932,23 +906,9 @@ macro_rules! thread_row_select {
     };
 }
 
-macro_rules! entry_select {
-    ($tail:literal) => {
-        concat!(
-            "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries ",
-            $tail
-        )
-    };
-}
-
 const THREAD_BY_ID_SQL: &str = thread_row_select!("WHERE t.id = ?1");
 const LIST_THREADS_SQL: &str = thread_row_select!("ORDER BY t.updated_at DESC, t.id ASC");
 const THREAD_METADATA_BY_ID_SQL: &str = "SELECT * FROM threads WHERE id = ?1";
-const ENTRY_LATEST_SQL: &str = entry_select!("WHERE thread_id = ?1 ORDER BY seq DESC LIMIT ?2");
-const ENTRY_BEFORE_SQL: &str =
-    entry_select!("WHERE thread_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3");
-const ENTRY_AFTER_SQL: &str =
-    entry_select!("WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3");
 
 fn apply_patch(current: Option<String>, patch: Patch<String>) -> Option<String> {
     match patch {
@@ -980,41 +940,13 @@ async fn fetch_thread_row(
         .map_err(StoreError::from)
 }
 
-async fn thread_exists(conn: &mut SqliteConnection, id: &str) -> Result<bool, StoreError> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1)")
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(StoreError::from)
-}
-
-async fn touch_thread(conn: &mut SqliteConnection, id: &str, at: i64) -> Result<(), StoreError> {
-    sqlx::query("UPDATE threads SET updated_at = ?1 WHERE id = ?2")
+async fn touch_thread(conn: &mut SqliteConnection, id: &str, at: i64) -> Result<u64, StoreError> {
+    let result = sqlx::query("UPDATE threads SET updated_at = ?1 WHERE id = ?2")
         .bind(at)
         .bind(id)
         .execute(&mut *conn)
         .await?;
-    Ok(())
-}
-
-async fn ensure_turn_in_thread(
-    conn: &mut SqliteConnection,
-    turn_id: &TurnId,
-    thread_id: &ThreadId,
-) -> Result<(), StoreError> {
-    let owner: Option<String> = sqlx::query_scalar("SELECT thread_id FROM turns WHERE id = ?1")
-        .bind(turn_id.as_str())
-        .fetch_optional(&mut *conn)
-        .await?;
-    match owner {
-        Some(owner) if owner == thread_id.as_str() => Ok(()),
-        Some(_) => Err(StoreError::Invalid(format!(
-            "turn {turn_id} belongs to another thread"
-        ))),
-        None => Err(StoreError::Invalid(format!(
-            "turn {turn_id} does not exist"
-        ))),
-    }
+    Ok(result.rows_affected())
 }
 
 async fn replace_entry_fts(
@@ -1035,32 +967,25 @@ async fn replace_entry_fts(
     Ok(())
 }
 
-fn validated_limit(limit: u32) -> Result<usize, StoreError> {
+fn validated_limit(limit: u32) -> Result<u32, StoreError> {
     if limit == 0 || limit > MAX_PAGE_SIZE {
         return Err(StoreError::Invalid(format!(
             "limit must be between 1 and {MAX_PAGE_SIZE}, got {limit}"
         )));
     }
-    usize::try_from(limit).map_err(|_error| StoreError::Invalid("limit is too large".to_owned()))
-}
-
-fn limit_i64(limit: usize) -> Result<i64, StoreError> {
-    i64::try_from(limit).map_err(|_error| StoreError::Invalid("limit is too large".to_owned()))
-}
-
-fn fetch_limit(limit: usize) -> Result<i64, StoreError> {
-    limit_i64(limit).map(|value| value.saturating_add(1))
+    Ok(limit)
 }
 
 fn page_entries(
     rows: Vec<EntryRow>,
     cursor: EntryCursor,
-    limit: usize,
+    limit: u32,
 ) -> Result<(Vec<Entry>, bool), StoreError> {
     let mut entries = rows
         .into_iter()
         .map(EntryRow::into_entry)
         .collect::<Result<Vec<_>, _>>()?;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let has_more = entries.len() > limit;
     entries.truncate(limit);
     if matches!(cursor, EntryCursor::Latest | EntryCursor::Before { .. }) {
@@ -1071,47 +996,48 @@ fn page_entries(
 
 async fn fetch_turns_for(
     conn: &mut SqliteConnection,
+    thread_id: &ThreadId,
     entries: &[Entry],
 ) -> Result<Vec<TurnSummary>, StoreError> {
-    let turn_ids: BTreeSet<TurnId> = entries
-        .iter()
-        .filter_map(|entry| entry.turn_id.clone())
-        .collect();
-    if turn_ids.is_empty() {
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
         return Ok(Vec::new());
-    }
-    let mut builder = QueryBuilder::<Sqlite>::new("SELECT * FROM turns WHERE id IN (");
-    let mut separated = builder.separated(", ");
-    for turn_id in &turn_ids {
-        separated.push_bind(turn_id.as_str());
-    }
-    separated.push_unseparated(") ORDER BY seq ASC");
-    let rows = builder
-        .build_query_as::<TurnRow>()
-        .fetch_all(&mut *conn)
-        .await?;
+    };
+    let rows = sqlx::query_as::<_, TurnRow>(
+        "SELECT * FROM turns
+         WHERE id IN (
+             SELECT turn_id FROM entries
+             WHERE thread_id = ?1 AND seq BETWEEN ?2 AND ?3
+         )
+         ORDER BY seq ASC",
+    )
+    .bind(thread_id.as_str())
+    .bind(first.seq)
+    .bind(last.seq)
+    .fetch_all(&mut *conn)
+    .await?;
     rows.into_iter()
         .map(TurnRow::into_summary)
         .collect::<Result<Vec<_>, _>>()
 }
 
-async fn fetch_child_rows(
+async fn fetch_child(
     conn: &mut SqliteConnection,
     parent_id: &ThreadId,
     child: &ThreadRef,
     dedup_key: Option<&str>,
-) -> Result<Vec<ChildRow>, StoreError> {
+) -> Result<ChildRow, StoreError> {
     sqlx::query_as::<_, ChildRow>(
         "SELECT * FROM children
          WHERE parent_id = ?1
-           AND ((env = ?2 AND child_id = ?3) OR (?4 IS NOT NULL AND dedup_key = ?5))",
+           AND ((env = ?2 AND child_id = ?3) OR dedup_key = ?4)
+         ORDER BY (env = ?2 AND child_id = ?3) DESC
+         LIMIT 1",
     )
     .bind(parent_id.as_str())
     .bind(&child.env)
     .bind(child.thread_id.as_str())
     .bind(dedup_key)
-    .bind(dedup_key)
-    .fetch_all(&mut *conn)
+    .fetch_one(&mut *conn)
     .await
     .map_err(StoreError::from)
 }
@@ -1263,8 +1189,68 @@ impl EntryRow {
     }
 }
 
-type SearchRow = (String, i64, String, String, i64, String);
-type AttachmentRow = (String, String, Vec<u8>);
+#[derive(Debug, FromRow)]
+struct ProjectRow {
+    path: String,
+    name: String,
+}
+
+impl ProjectRow {
+    fn into_project(self) -> Project {
+        Project {
+            path: self.path,
+            name: self.name,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct EntryStamp {
+    seq: i64,
+    created_at: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct AttachmentRow {
+    mime: String,
+    name: String,
+    data: Vec<u8>,
+}
+
+#[derive(Debug, FromRow)]
+struct AttachmentRefRow {
+    mime: String,
+    name: String,
+    size: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct SearchRow {
+    id: String,
+    seq: i64,
+    thread_id: String,
+    thread_title: String,
+    created_at: i64,
+    data_json: String,
+}
+
+impl SearchRow {
+    fn into_hit(self) -> Result<SearchHit, StoreError> {
+        let thread_id = parse_thread_id(&self.thread_id)?;
+        let entry_id = EntryId::parse(&self.id)
+            .map_err(|error| StoreError::Corrupt(format!("entry id {:?}: {error}", self.id)))?;
+        let data: EntryData = serde_json::from_str(&self.data_json)?;
+        let snippet = excerpt(&searchable_text(&data));
+        Ok(SearchHit {
+            thread_id,
+            entry_id,
+            entry_seq: self.seq,
+            thread_title: self.thread_title,
+            snippet,
+            created_at: self.created_at,
+        })
+    }
+}
 
 #[derive(Debug, FromRow)]
 struct TimerRow {
@@ -1355,18 +1341,6 @@ fn enum_from_sql<T: DeserializeOwned>(value: &str) -> Result<T, StoreError> {
         .map_err(|error| StoreError::Corrupt(format!("invalid stored enum {value:?}: {error}")))
 }
 
-const fn entry_kind(data: &EntryData) -> &'static str {
-    match data {
-        EntryData::Prompt { .. } => "prompt",
-        EntryData::Text { .. } => "text",
-        EntryData::Thought { .. } => "thought",
-        EntryData::Tool(_) => "tool",
-        EntryData::Error { .. } => "error",
-        EntryData::Compaction { .. } => "compaction",
-        EntryData::TaskResult { .. } => "task_result",
-    }
-}
-
 fn searchable_text(data: &EntryData) -> String {
     match data {
         EntryData::Prompt { text, .. } | EntryData::Text { text } | EntryData::Thought { text } => {
@@ -1413,40 +1387,22 @@ fn search_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-fn search_snippet(text: &str, terms: &[String]) -> String {
+/// Bounded best-effort excerpt of an entry's searchable text.
+///
+/// Contentless FTS5 tables cannot return matched text via `snippet()`, so this
+/// flattens control characters and keeps a leading window without re-tokenizing
+/// the query. Matches past the window intentionally keep the leading excerpt.
+fn excerpt(text: &str) -> String {
     const MAX_CHARS: usize = 160;
-    let chars: Vec<char> = text
+    let flattened: String = text
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    let first_char = terms
-        .iter()
-        .filter_map(|term| find_ignore_case(&chars, term))
-        .min()
-        .unwrap_or(0);
-    let start = first_char.saturating_sub(40);
-    let end = (start + MAX_CHARS).min(chars.len());
-    let mut snippet: String = chars[start..end].iter().collect();
-    if start > 0 {
-        snippet.insert(0, '…');
+    let mut excerpt: String = flattened.chars().take(MAX_CHARS).collect();
+    if flattened.chars().nth(MAX_CHARS).is_some() {
+        excerpt.push('…');
     }
-    if end < chars.len() {
-        snippet.push('…');
-    }
-    snippet
-}
-
-fn find_ignore_case(chars: &[char], term: &str) -> Option<usize> {
-    let term: Vec<char> = term.chars().collect();
-    if term.is_empty() {
-        return None;
-    }
-    chars.windows(term.len()).position(|window| {
-        window
-            .iter()
-            .zip(&term)
-            .all(|(text_char, term_char)| text_char.to_lowercase().eq(term_char.to_lowercase()))
-    })
+    excerpt
 }
 
 fn now_ms() -> i64 {
