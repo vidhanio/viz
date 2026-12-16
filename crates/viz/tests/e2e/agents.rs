@@ -1,7 +1,15 @@
 //! Black-box delegation, bot wakeup, and ACP-hosted MCP tests.
 
 use std::{
-    fs, thread,
+    fs,
+    io::{self, Read as _, Write as _},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -550,11 +558,11 @@ fn isolated_subagent_spawn_uses_a_managed_worktree() -> Result<()> {
         "child cwd is its worktree",
     )?;
     ensure!(
-        std::path::Path::new(worktree).join("note.txt").is_file(),
+        Path::new(worktree).join("note.txt").is_file(),
         "worktree checkout has repository files"
     );
     ensure!(
-        std::path::Path::new(worktree).join("stray.txt").is_file(),
+        Path::new(worktree).join("stray.txt").is_file(),
         "child ran inside its worktree"
     );
     ensure!(
@@ -652,6 +660,522 @@ fn server_sessions_get_tools_over_stdio_fallback_when_acp_unavailable() -> Resul
         "stdio mcp agent_list answer: {outcome}"
     );
     Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one two-turn bot wakeup workflow reads in order"
+)]
+fn overlapping_peer_turns_produce_two_associated_results_and_wakeups() -> Result<()> {
+    let peer = Sandbox::start_configured("peer", |_root| Ok(String::new()))?;
+    let peer_endpoint = peer.endpoint()?;
+    let parent = Sandbox::start_configured("test", move |_root| {
+        Ok(format!(
+            "[environments.peer]\nendpoint = {}\n\n[bots.keeper]\nname = \"Keeper\"\n",
+            serde_json::to_string(&peer_endpoint)?,
+        ))
+    })?;
+    let home = parent
+        .json(&["thread", "list"])?
+        .as_array()
+        .context("thread list")?
+        .iter()
+        .find(|thread| thread["bot"] == "keeper")
+        .context("keeper home thread")?["id"]
+        .as_str()
+        .context("home id")?
+        .to_owned();
+    let gate_a = parent
+        .work()
+        .join("overlap-a")
+        .to_str()
+        .context("gate A UTF-8")?
+        .to_owned();
+    let gate_b = parent
+        .work()
+        .join("overlap-b")
+        .to_str()
+        .context("gate B UTF-8")?
+        .to_owned();
+    let child = parent.json(&[
+        "agent",
+        "spawn",
+        "--parent",
+        &home,
+        "--env",
+        "peer",
+        "--title",
+        "Overlap",
+        "--key",
+        "overlap-key",
+        &format!("hold {gate_a}"),
+    ])?;
+    let child_id = child_thread(&child)?;
+    wait_until(|| Path::new(&format!("{gate_a}.started")).is_file())?;
+    let sent = parent.json(&["agent", "send", &child_id, &format!("hold {gate_b}")])?;
+    ensure_eq(&sent["thread_id"], &json!(child_id), "second turn thread")?;
+    fs::write(&gate_a, "go")?;
+    wait_until(|| Path::new(&format!("{gate_b}.started")).is_file())?;
+    let page = poll(&parent, &["thread", "read", &home], |page| {
+        Ok(task_results(page)
+            .iter()
+            .any(|(_, summary)| summary.contains(&gate_a)))
+    })?;
+    ensure!(
+        task_results(&page)
+            .iter()
+            .all(|(_, summary)| !summary.contains(&gate_b)),
+        "turn B must not be recorded while still running: {page}"
+    );
+    fs::write(&gate_b, "go")?;
+    let page = poll(&parent, &["thread", "read", &home], |page| {
+        let results = task_results(page);
+        let has_a = results.iter().any(|(_, summary)| summary.contains(&gate_a));
+        let has_b = results.iter().any(|(_, summary)| summary.contains(&gate_b));
+        let prompts = wakeup_prompts(page);
+        let prompt_a = prompts.iter().any(|text| text.contains(&gate_a));
+        let prompt_b = prompts.iter().any(|text| text.contains(&gate_b));
+        let turns = page["turns"].as_array().cloned().unwrap_or_default();
+        let turn_a = turns.iter().any(|turn| {
+            turn["status"] == "completed"
+                && turn["prompt"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&gate_a))
+        });
+        let turn_b = turns.iter().any(|turn| {
+            turn["status"] == "completed"
+                && turn["prompt"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&gate_b))
+        });
+        Ok(has_a && has_b && prompt_a && prompt_b && turn_a && turn_b)
+    })?;
+    let results = task_results(&page);
+    ensure_eq(&results.len(), &2, "task result count")?;
+    ensure!(
+        results.iter().all(|(child, _)| child == &child_id),
+        "task results belong to the child: {results:?}"
+    );
+    ensure_eq(
+        &results
+            .iter()
+            .filter(|(_, summary)| summary.contains(&gate_a))
+            .count(),
+        &1,
+        "turn A result count",
+    )?;
+    ensure_eq(
+        &results
+            .iter()
+            .filter(|(_, summary)| summary.contains(&gate_b))
+            .count(),
+        &1,
+        "turn B result count",
+    )?;
+    let prompts = wakeup_prompts(&page);
+    ensure_eq(&prompts.len(), &2, "wakeup prompt count")?;
+    ensure_eq(
+        &prompts.iter().filter(|text| text.contains(&gate_a)).count(),
+        &1,
+        "turn A wakeup count",
+    )?;
+    ensure_eq(
+        &prompts.iter().filter(|text| text.contains(&gate_b)).count(),
+        &1,
+        "turn B wakeup count",
+    )?;
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one lost-reply proxy workflow reads in order"
+)]
+fn lost_keyed_spawn_reply_retry_creates_only_one_remote_child() -> Result<()> {
+    let peer = Sandbox::start_configured("peer", |_root| Ok(String::new()))?;
+    let peer_socket = PathBuf::from(
+        peer.endpoint()?
+            .strip_prefix("unix:")
+            .context("peer endpoint")?,
+    );
+    let proxy_dir = tempfile::tempdir()?;
+    let proxy_socket = proxy_dir.path().join("proxy.sock");
+    let _proxy = FrameProxy::start(&proxy_socket, &peer_socket)?;
+    let proxy_endpoint = format!("unix:{}", proxy_socket.to_str().context("proxy UTF-8")?);
+    let parent = Sandbox::start_configured("test", move |_root| {
+        Ok(format!(
+            "[environments.peer]\nendpoint = {}\n",
+            serde_json::to_string(&proxy_endpoint)?
+        ))
+    })?;
+    let work = parent.work_str();
+    let parent_thread = launch_thread(&parent, &work, "Retry parent")?;
+    let first = parent.command_output(&[
+        "agent",
+        "spawn",
+        "--parent",
+        &parent_thread,
+        "--env",
+        "peer",
+        "--title",
+        "Retry once",
+        "--key",
+        "retry-key",
+        "retry task",
+    ])?;
+    ensure!(
+        !first.status.success(),
+        "first spawn should lose its reply: {}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    let before = parent.json(&["agent", "list", "--parent", &parent_thread])?;
+    ensure_eq(
+        &before.as_array().map(Vec::len),
+        &Some(0),
+        "parent list before retry",
+    )?;
+    let child = parent.json(&[
+        "agent",
+        "spawn",
+        "--parent",
+        &parent_thread,
+        "--env",
+        "peer",
+        "--title",
+        "Retry once",
+        "--key",
+        "retry-key",
+        "retry task",
+    ])?;
+    let child_id = child_thread(&child)?;
+    let outcome = parent.json(&["agent", "wait", &child_id, "--timeout", "20"])?;
+    ensure!(
+        outcome["answer"] == json!("echo: retry task"),
+        "retried child answer: {outcome}"
+    );
+    let listed = parent.json(&["agent", "list", "--parent", &parent_thread])?;
+    ensure_eq(
+        &listed.as_array().map(Vec::len),
+        &Some(1),
+        "parent child count",
+    )?;
+    let peer_threads = peer.json(&["thread", "list"])?;
+    let remotes = peer_threads
+        .as_array()
+        .context("peer threads")?
+        .iter()
+        .filter(|thread| !thread["parent"].is_null())
+        .count();
+    ensure_eq(&remotes, &1, "remote child count")?;
+    Ok(())
+}
+
+#[test]
+fn hung_peer_does_not_block_unrelated_local_spawn() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blackhole = Blackhole::start(dir.path())?;
+    let endpoint = format!(
+        "unix:{}",
+        blackhole.path.to_str().context("blackhole path UTF-8")?
+    );
+    let parent = Sandbox::start_configured("test", move |_root| {
+        Ok(format!(
+            "[environments.blackhole]\nendpoint = {}\n",
+            serde_json::to_string(&endpoint)?
+        ))
+    })?;
+    let work = parent.work_str();
+    let parent_thread = launch_thread(&parent, &work, "Hung parent")?;
+    let remote_started = Instant::now();
+    let remote = parent.spawn_command(&[
+        "agent",
+        "spawn",
+        "--parent",
+        &parent_thread,
+        "--env",
+        "blackhole",
+        "hung task",
+    ])?;
+    wait_until(|| blackhole.accepted.load(Ordering::Acquire) > 0)?;
+    let local_started = Instant::now();
+    let local = spawn_child(&parent, &parent_thread, "Local", "local-key", "local task")?;
+    let local_id = child_thread(&local)?;
+    let outcome = parent.json(&["agent", "wait", &local_id, "--timeout", "20"])?;
+    let local_elapsed = local_started.elapsed();
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: local task"),
+        "local child answer",
+    )?;
+    ensure!(
+        local_elapsed < Duration::from_secs(2),
+        "local spawn took {local_elapsed:?} while hung peer was in flight"
+    );
+    let output = remote.wait_with_output()?;
+    let total = remote_started.elapsed();
+    ensure!(!output.status.success(), "hung peer spawn must time out");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        stderr.to_ascii_lowercase().contains("did not answer")
+            || stderr.to_ascii_lowercase().contains("timed out")
+            || stderr.to_ascii_lowercase().contains("timeout"),
+        "hung peer stderr: {stderr}"
+    );
+    ensure!(
+        total < Duration::from_secs(10),
+        "hung peer spawn was not bounded: {total:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn hosted_mcp_empty_form_answer_matches_cli() -> Result<()> {
+    let sandbox = Sandbox::start_configured("test", |root| {
+        let env_file = root.join("mcp-env");
+        fs::write(&env_file, "acp\n")?;
+        Ok(format!(
+            "[server.harnesses.echo.env]\nECHO_ACP_MCP = {{ file = {} }}\n",
+            serde_json::to_string(env_file.to_str().context("env path UTF-8")?)?
+        ))
+    })?;
+    let work = sandbox.work_str();
+    let parent = launch_thread(&sandbox, &work, "MCP parent")?;
+
+    let child = spawn_child(&sandbox, &parent, "MCP empty", "mcp-empty", "ask-empty")?;
+    let child_id = child_thread(&child)?;
+    let (code, question) = sandbox.json_status(&["agent", "wait", &child_id, "--timeout", "20"])?;
+    ensure_eq(&code, &QUESTION_EXIT, "hosted mcp question exit")?;
+    let request = question["question"]["id"]
+        .as_str()
+        .context("hosted mcp request id")?
+        .to_owned();
+    let args = json!({
+        "child": child_id,
+        "request_id": request,
+        "fields": {},
+    });
+    sandbox.json(&[
+        "thread",
+        "send",
+        &parent,
+        &format!("mcp agent_answer {args}"),
+    ])?;
+    let parent_outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
+    ensure_eq(
+        &parent_outcome["status"],
+        &json!("completed"),
+        "hosted mcp parent turn",
+    )?;
+    let outcome = sandbox.json(&["agent", "wait", &child_id, "--timeout", "20"])?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: empty accept"),
+        "hosted mcp empty form answer",
+    )?;
+
+    let cli_child = spawn_child(&sandbox, &parent, "CLI empty", "cli-empty", "ask-empty")?;
+    let cli_id = child_thread(&cli_child)?;
+    let (code, question) = sandbox.json_status(&["agent", "wait", &cli_id, "--timeout", "20"])?;
+    ensure_eq(&code, &QUESTION_EXIT, "cli question exit")?;
+    let request = question["question"]["id"]
+        .as_str()
+        .context("cli request id")?
+        .to_owned();
+    sandbox.json(&["agent", "answer", &cli_id, &request])?;
+    let outcome = sandbox.json(&["agent", "wait", &cli_id, "--timeout", "20"])?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: empty accept"),
+        "cli empty form answer",
+    )?;
+    Ok(())
+}
+
+fn task_results(page: &Value) -> Vec<(String, String)> {
+    page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["data"]["kind"] == "task_result")
+        .filter_map(|entry| {
+            Some((
+                entry["data"]["child"]["thread_id"].as_str()?.to_owned(),
+                entry["data"]["summary"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+fn wakeup_prompts(page: &Value) -> Vec<String> {
+    page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["data"]["kind"] == "prompt")
+        .filter_map(|entry| entry["data"]["text"].as_str().map(str::to_owned))
+        .filter(|text| text.starts_with("Subagent "))
+        .collect()
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if ready() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for condition");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct FrameProxy {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl FrameProxy {
+    fn start(path: &Path, target: &Path) -> Result<Self> {
+        let listener = UnixListener::bind(path).context("bind proxy")?;
+        listener
+            .set_nonblocking(true)
+            .context("nonblocking proxy")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let target = target.to_path_buf();
+        let drop_first = Arc::new(AtomicBool::new(true));
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        proxy_thread(client, target.clone(), Arc::clone(&drop_first));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for FrameProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _joined = thread.join();
+        }
+    }
+}
+
+fn proxy_thread(client: UnixStream, target: PathBuf, drop_first: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        if let Err(error) = proxy_connection(client, &target, &drop_first) {
+            eprintln!("proxy connection failed: {error}");
+        }
+    });
+}
+
+fn proxy_connection(
+    mut client: UnixStream,
+    target: &Path,
+    drop_first: &AtomicBool,
+) -> io::Result<()> {
+    let mut peer = UnixStream::connect(target)?;
+    let request = read_frame(&mut client)?;
+    let value: Value = serde_json::from_slice(&request)?;
+    let method = value["request"]["method"].as_str().unwrap_or_default();
+    write_frame(&mut peer, &request)?;
+    let response = loop {
+        let frame = read_frame(&mut peer)?;
+        let value: Value = serde_json::from_slice(&frame)?;
+        if value["type"] == "response" {
+            break frame;
+        }
+        write_frame(&mut client, &frame)?;
+    };
+    if method == "thread.launch" && drop_first.swap(false, Ordering::AcqRel) {
+        return Ok(());
+    }
+    write_frame(&mut client, &response)
+}
+
+fn read_frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let mut length = [0_u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = usize::try_from(u32::from_be_bytes(length))
+        .map_err(|_err| io::Error::new(io::ErrorKind::InvalidData, "frame length"))?;
+    let mut body = vec![0_u8; length];
+    stream.read_exact(&mut body)?;
+    Ok(body)
+}
+
+fn write_frame(stream: &mut UnixStream, body: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(body.len())
+        .map_err(|_err| io::Error::new(io::ErrorKind::InvalidInput, "frame length"))?;
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+struct Blackhole {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    accepted: Arc<AtomicUsize>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Blackhole {
+    fn start(dir: &Path) -> Result<Self> {
+        let path = dir.join("blackhole.sock");
+        let listener = UnixListener::bind(&path).context("bind blackhole")?;
+        listener
+            .set_nonblocking(true)
+            .context("nonblocking blackhole")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let thread_stop = Arc::clone(&stop);
+        let thread_accepted = Arc::clone(&accepted);
+        let thread = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !thread_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        thread_accepted.fetch_add(1, Ordering::AcqRel);
+                        held.push(stream);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        Ok(Self {
+            path,
+            stop,
+            accepted,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Blackhole {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _joined = thread.join();
+        }
+    }
 }
 
 fn home_wakeup_done(page: &Value, child_id: &str, title: &str, expected: &str) -> bool {

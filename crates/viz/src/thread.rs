@@ -6,10 +6,10 @@ use std::{
 use clap::{Args, Subcommand};
 use viz_protocol::{
     EntryCursor, PermissionPolicy, QuestionAnswer, Request, RequestId, Response, ThreadId,
+    tools::AnswerInput,
 };
 
 use crate::{
-    answer::AnswerInput,
     context::Context,
     error::{Error, Exit, Result},
 };
@@ -65,6 +65,8 @@ impl ThreadCommand {
         let prompt = args.prompt_text();
         let response = context
             .request(Request::ThreadLaunch {
+                thread_id: None,
+                turn_id: None,
                 cwd,
                 parent: None,
                 title: args.title,

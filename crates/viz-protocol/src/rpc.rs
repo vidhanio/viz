@@ -165,6 +165,10 @@ pub enum Request {
         cwd: String,
         /// Optional parent thread reference when this is a subagent child.
         parent: Option<ThreadRef>,
+        /// Optional preallocated thread identifier for idempotent launches.
+        thread_id: Option<ThreadId>,
+        /// Optional preallocated identifier for the initial prompt turn.
+        turn_id: Option<TurnId>,
         /// Optional initial title.
         title: Option<String>,
         /// Optional branch name to create an isolated managed worktree.
@@ -286,6 +290,17 @@ pub enum Request {
         /// Optional wait timeout in milliseconds.
         timeout_ms: Option<u64>,
     },
+    /// Block until one turn reaches a terminal state; questions do not end
+    /// this wait.
+    #[serde(rename = "thread.wait_turn")]
+    ThreadWaitTurn {
+        /// Target thread identifier.
+        id: ThreadId,
+        /// Turn whose terminal outcome is awaited.
+        turn_id: TurnId,
+        /// Optional wait timeout in milliseconds.
+        timeout_ms: Option<u64>,
+    },
     /// Remove a queued turn before it starts executing.
     #[serde(rename = "thread.cancel_queued")]
     ThreadCancelQueued {
@@ -353,6 +368,12 @@ pub enum Request {
     AgentShow {
         /// Subagent thread reference.
         child: ThreadRef,
+    },
+    /// Build a child summary from a thread local to this environment.
+    #[serde(rename = "agent.show_local")]
+    AgentShowLocal {
+        /// Local child thread identifier.
+        thread_id: ThreadId,
     },
     /// Send a follow-up prompt to an existing subagent.
     #[serde(rename = "agent.send")]

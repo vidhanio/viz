@@ -180,6 +180,17 @@ impl Sandbox {
             .with_context(|| format!("run viz {args:?}"))
     }
 
+    pub fn spawn_command(&self, args: &[&str]) -> Result<Child> {
+        let mut command = self.command(false, args);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+            .spawn()
+            .with_context(|| format!("spawn viz {args:?}"))
+    }
+
     fn command(&self, json: bool, args: &[&str]) -> Command {
         let mut command = self.base_command();
         command.arg("--config").arg(&self.config);

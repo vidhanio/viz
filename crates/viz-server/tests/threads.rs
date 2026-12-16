@@ -69,6 +69,7 @@ fn config(vars: &[&str]) -> ThreadsConfig {
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         cancel_grace: DEFAULT_CANCEL_GRACE,
         tools: None,
+        worktrees: None,
     }
 }
 

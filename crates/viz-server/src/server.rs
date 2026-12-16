@@ -25,12 +25,12 @@ use tokio::{
 use tokio_stream::{StreamMap, wrappers::BroadcastStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::HarnessConfig;
-use viz_config::{Component, ConfigFile, SocketPath, StateRoot, Tailnet, default_socket};
+use viz_config::{Component, ConfigFile, Endpoint, SocketPath, StateRoot, Tailnet, default_socket};
 use viz_protocol::{Event, HarnessInfo, Request, Response, RpcError};
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
 use crate::{
-    agents::{self, Agents},
+    agents::Agents,
     bots::{self, Bots},
     rpc::Rpc,
     store::{Store, StoreError},
@@ -38,7 +38,7 @@ use crate::{
     threads::{
         DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, ThreadsError,
     },
-    tools::ToolHub,
+    tools::ThreadTools,
     worktrees::ManagedWorktrees,
 };
 
@@ -56,8 +56,6 @@ pub enum ServeError {
     Config(#[from] viz_config::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error(transparent)]
-    Agents(#[from] agents::Error),
     #[error(transparent)]
     Bots(#[from] bots::Error),
     #[error(transparent)]
@@ -186,7 +184,7 @@ impl Server {
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
         let (bots, discord_replies) = Bots::open(config, &state, store.clone(), &harnesses).await?;
-        let (tools, tool_calls) = ToolHub::new(&environment.0, config);
+        let tools = ThreadTools::new(&environment.0, Endpoint::Unix(socket.clone()), config);
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {
@@ -194,6 +192,7 @@ impl Server {
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
                 cancel_grace: DEFAULT_CANCEL_GRACE,
                 tools: Some(tools),
+                worktrees: Some(worktrees.clone()),
             },
             bots.clone(),
             cancel.clone(),
@@ -205,10 +204,10 @@ impl Server {
             bots.clone(),
             &environment.0,
             config,
-            worktrees.clone(),
             cancel.clone(),
             tasks.clone(),
-        )?;
+        )
+        .map_err(ServeError::Refused)?;
         threads.drain_all().await?;
         let subscriptions = Subscriptions::spawn(
             subscription_providers,
@@ -232,11 +231,6 @@ impl Server {
             tasks,
             _state_lock: state_lock,
         };
-        server.tasks.spawn(crate::tools::serve(
-            tool_calls,
-            Arc::clone(&rpc),
-            server.cancel.clone(),
-        ));
         server.tasks.spawn(bots.run(
             threads,
             discord_replies,
@@ -492,7 +486,9 @@ impl ConnectionOwner {
             request => {
                 let wait = matches!(
                     &request,
-                    Request::ThreadWait { .. } | Request::AgentWait { .. }
+                    Request::ThreadWait { .. }
+                        | Request::ThreadWaitTurn { .. }
+                        | Request::AgentWait { .. }
                 );
                 let responder = self.responder.clone();
                 if wait {

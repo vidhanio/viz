@@ -21,7 +21,7 @@ use crate::{
     fork::{Error as ForkError, Fork, ForkRequest},
     store::{Store, StoreError, StoredThread, ThreadPatch},
     subscriptions::{Subscriptions, SubscriptionsError},
-    threads::{Subscription, Threads, ThreadsError, TurnInput},
+    threads::{Subscription, Threads, ThreadsError},
     worktrees::{Error as WorktreesError, ManagedWorktrees},
 };
 
@@ -88,11 +88,6 @@ impl Rpc {
         let _sent = responder.reply(id, result).await;
     }
 
-    /// Executes one request without a wire connection, for ACP-hosted MCP.
-    pub(crate) async fn call(&self, request: Request) -> Result<Response, RpcError> {
-        self.dispatch(request).await
-    }
-
     /// Obtains a thread subscription baseline and receiver.
     ///
     /// # Errors
@@ -101,7 +96,7 @@ impl Rpc {
         self.threads
             .subscribe(thread_id)
             .await
-            .map_err(threads_error)
+            .map_err(RpcError::from)
     }
 
     #[expect(
@@ -132,6 +127,8 @@ impl Rpc {
             Request::ThreadLaunch {
                 cwd,
                 parent,
+                thread_id,
+                turn_id,
                 title,
                 worktree_branch,
                 harness,
@@ -140,69 +137,31 @@ impl Rpc {
                 permissions,
                 prompt,
                 attachments,
-            } => {
-                if prompt.is_none() && !attachments.is_empty() {
-                    return Err(RpcError::invalid_input(
-                        "attachments require an initial prompt",
-                    ));
+            } => match self
+                .threads
+                .launch_shared(crate::threads::Launch {
+                    thread_id,
+                    turn_id,
+                    cwd,
+                    parent,
+                    title: title.unwrap_or_default(),
+                    worktree_branch,
+                    harness,
+                    model,
+                    options,
+                    permissions,
+                    prompt,
+                    attachments,
+                    kind: crate::threads::LaunchKind::Thread,
+                    dedup_key: None,
+                })
+                .await?
+            {
+                crate::threads::Launched::Thread(detail) => Ok(Response::Thread(detail)),
+                crate::threads::Launched::Child(_) => {
+                    Err(RpcError::internal("thread launch returned a child link"))
                 }
-                let prepared = Store::validate_attachments(&attachments).map_err(store_error)?;
-                let path = Path::new(&cwd);
-                if !path.is_absolute() {
-                    return Err(RpcError::invalid_input(
-                        "working directory must be an absolute path",
-                    ));
-                }
-                require_directory(path).await?;
-                let (cwd, worktree, repo, created) = if let Some(branch) = worktree_branch {
-                    let created = self
-                        .worktrees
-                        .create(&cwd, &branch)
-                        .await
-                        .map_err(worktrees_error)?;
-                    let path = path_string(&created.path);
-                    let repository = path_string(&created.repository);
-                    (path.clone(), Some(path), repository, Some(created))
-                } else {
-                    let repo = Repository::main_root(path)
-                        .await
-                        .map_err(git_error)?
-                        .map_or_else(|| cwd.clone(), |root| path_string(&root));
-                    (cwd, None, repo, None)
-                };
-                let mut thread = crate::store::NewThread::new(cwd, repo);
-                thread.title = title.unwrap_or_default();
-                thread.worktree = worktree;
-                thread.harness = harness;
-                thread.model = model;
-                thread.options = options;
-                thread.permissions = permissions;
-                thread.parent = parent;
-                let origin = if thread.parent.is_some() {
-                    viz_protocol::TurnOrigin::Agent
-                } else {
-                    viz_protocol::TurnOrigin::User
-                };
-                let stored = match self.threads.launch(thread).await {
-                    Ok(stored) => stored,
-                    Err(error) => {
-                        if let Some(created) = &created {
-                            created.discard().await;
-                        }
-                        return Err(threads_error(error));
-                    }
-                };
-                if let Some(text) = prompt {
-                    let input = self
-                        .ingest_prompt(stored.summary.id.clone(), text, prepared, origin)
-                        .await?;
-                    self.threads
-                        .send(stored.summary.id.clone(), input)
-                        .await
-                        .map_err(threads_error)?;
-                }
-                self.thread_detail(stored.summary.id).await
-            }
+            },
             Request::ThreadGet { id } => self.thread_detail(id).await,
             Request::ThreadEntries { id, cursor, limit } => {
                 self.thread_entries(id, cursor, limit).await
@@ -211,17 +170,13 @@ impl Rpc {
                 id,
                 text,
                 attachments,
-            } => {
-                self.require_thread(&id).await?;
-                let prepared = Store::validate_attachments(&attachments).map_err(store_error)?;
-                let input = self
-                    .ingest_prompt(id.clone(), text, prepared, viz_protocol::TurnOrigin::User)
-                    .await?;
-                let turn = self.threads.send(id, input).await.map_err(threads_error)?;
-                Ok(Response::Turn(turn))
-            }
+            } => Ok(Response::Turn(
+                self.threads
+                    .send_prompt(id, text, attachments, viz_protocol::TurnOrigin::User)
+                    .await?,
+            )),
             Request::ThreadStop { id } => {
-                self.threads.stop(id).await.map_err(threads_error)?;
+                self.threads.stop(id).await?;
                 Ok(Response::Ok)
             }
             Request::ThreadSteer { .. } => {
@@ -246,10 +201,7 @@ impl Rpc {
                     options,
                     permissions,
                 };
-                self.threads
-                    .update(id.clone(), patch)
-                    .await
-                    .map_err(threads_error)?;
+                self.threads.update(id.clone(), patch).await?;
                 self.thread_detail(id).await
             }
             Request::ThreadMove { id, cwd } => self.thread_move(id, cwd).await,
@@ -276,15 +228,10 @@ impl Rpc {
             }
             Request::ThreadDelete { id } => {
                 let stored = self.require_thread(&id).await?;
-                if !self
-                    .threads
-                    .delete_thread(id.clone())
-                    .await
-                    .map_err(threads_error)?
-                {
+                if !self.threads.delete_thread(id.clone()).await? {
                     return Err(RpcError::not_found(format!("no thread {id}")));
                 }
-                let remaining = self.store.list_threads().await.map_err(store_error)?;
+                let remaining = self.store.list_threads().await?;
                 let outcome = self
                     .worktrees
                     .after_thread_deleted(&stored.summary, &remaining)
@@ -293,18 +240,22 @@ impl Rpc {
             }
             Request::ThreadWait { id, timeout_ms } => {
                 let timeout = timeout_ms.map(Duration::from_millis);
-                let outcome = self
-                    .threads
-                    .wait(id, timeout)
-                    .await
-                    .map_err(threads_error)?;
-                Ok(Response::Wait { outcome })
+                Ok(Response::Wait {
+                    outcome: self.threads.wait(id, timeout).await?,
+                })
+            }
+            Request::ThreadWaitTurn {
+                id,
+                turn_id,
+                timeout_ms,
+            } => {
+                let timeout = timeout_ms.map(Duration::from_millis);
+                Ok(Response::Wait {
+                    outcome: self.threads.wait_turn(id, turn_id, timeout).await?,
+                })
             }
             Request::ThreadCancelQueued { id, turn_id } => {
-                self.threads
-                    .cancel_queued(id, turn_id)
-                    .await
-                    .map_err(threads_error)?;
+                self.threads.cancel_queued(id, turn_id).await?;
                 Ok(Response::Ok)
             }
             Request::ThreadSubscribe { .. } | Request::ThreadUnsubscribe { .. } => Err(
@@ -317,8 +268,7 @@ impl Rpc {
             } => {
                 self.threads
                     .answer_question(thread_id, request_id, answer)
-                    .await
-                    .map_err(threads_error)?;
+                    .await?;
                 Ok(Response::Ok)
             }
             Request::AgentSpawn {
@@ -343,20 +293,18 @@ impl Rpc {
                     dedup_key,
                 })
                 .await
-                .map(Response::Child)
-                .map_err(agent_error),
+                .map(Response::Child),
             Request::AgentList { parent_id } => self
                 .agents
                 .list(parent_id)
                 .await
-                .map(|children| Response::Children { children })
-                .map_err(agent_error),
-            Request::AgentShow { child } => self
-                .agents
-                .show(child)
-                .await
-                .map(Response::Child)
-                .map_err(agent_error),
+                .map(|children| Response::Children { children }),
+            Request::AgentShow { child } => self.agents.show(child).await.map(Response::Child),
+            Request::AgentShowLocal { thread_id } => Ok(Response::Child(
+                self.threads
+                    .child_summary(thread_id, &self.environment)
+                    .await?,
+            )),
             Request::AgentSend {
                 child,
                 text,
@@ -365,14 +313,12 @@ impl Rpc {
                 .agents
                 .send(child, text, attachments)
                 .await
-                .map(Response::Turn)
-                .map_err(agent_error),
+                .map(Response::Turn),
             Request::AgentWait { child, timeout_ms } => self
                 .agents
                 .wait(child, timeout_ms.map(Duration::from_millis))
                 .await
-                .map(|outcome| Response::Wait { outcome })
-                .map_err(agent_error),
+                .map(|outcome| Response::Wait { outcome }),
             Request::AgentAnswer {
                 child,
                 request_id,
@@ -381,14 +327,10 @@ impl Rpc {
                 .agents
                 .answer(child, request_id, answer)
                 .await
-                .map(|()| Response::Ok)
-                .map_err(agent_error),
-            Request::AgentCancel { child } => self
-                .agents
-                .cancel(child)
-                .await
-                .map(|()| Response::Ok)
-                .map_err(agent_error),
+                .map(|()| Response::Ok),
+            Request::AgentCancel { child } => {
+                self.agents.cancel(child).await.map(|()| Response::Ok)
+            }
             Request::GitStatus { target } => self.git_status(target).await,
             Request::GitDiff { target, path } => self.git_diff(target, path).await,
             Request::GitBranches { target } => self.git_branches(target).await,
@@ -406,8 +348,7 @@ impl Rpc {
             Request::AttachmentGet { thread_id, digest } => self
                 .store
                 .get_attachment(thread_id.clone(), &digest)
-                .await
-                .map_err(store_error)?
+                .await?
                 .map(Response::Attachment)
                 .ok_or_else(|| {
                     RpcError::not_found(format!("no attachment {digest} for thread {thread_id}"))
@@ -420,8 +361,7 @@ impl Rpc {
                 hits: self
                     .store
                     .search(&query, thread_id, limit.unwrap_or(DEFAULT_SEARCH_LIMIT))
-                    .await
-                    .map_err(store_error)?,
+                    .await?,
             }),
             Request::BotRemind {
                 bot,
@@ -443,16 +383,11 @@ impl Rpc {
                         prompt,
                         reply_to,
                     })
-                    .await
-                    .map_err(store_error)?;
+                    .await?;
                 Ok(Response::Timer(timer))
             }
             Request::BotReminders { bot } => Ok(Response::Timers {
-                timers: self
-                    .store
-                    .list_timers(bot.as_deref())
-                    .await
-                    .map_err(store_error)?,
+                timers: self.store.list_timers(bot.as_deref()).await?,
             }),
             Request::BotCancelReminder { id } => {
                 if self
@@ -470,8 +405,8 @@ impl Rpc {
     }
 
     async fn workspace_snapshot(&self) -> Result<Response, RpcError> {
-        let mut threads = self.store.list_threads().await.map_err(store_error)?;
-        let live = self.threads.statuses().await.map_err(threads_error)?;
+        let mut threads = self.store.list_threads().await?;
+        let live = self.threads.statuses().await?;
         for thread in &mut threads {
             if let Some(status) = live.get(&thread.id) {
                 thread.status = *status;
@@ -496,29 +431,7 @@ impl Rpc {
             .detail(id)
             .await
             .map(|detail| Response::Thread(Box::new(detail)))
-            .map_err(threads_error)
-    }
-
-    async fn ingest_prompt(
-        &self,
-        thread_id: ThreadId,
-        text: String,
-        attachments: Vec<crate::store::StoredAttachment>,
-        origin: viz_protocol::TurnOrigin,
-    ) -> Result<TurnInput, RpcError> {
-        let references = self
-            .store
-            .put_attachments(thread_id, &attachments)
-            .await
-            .map_err(store_error)?;
-        Ok(TurnInput {
-            prompt: viz_protocol::Prompt {
-                text,
-                attachments: references,
-            },
-            origin,
-            reply_to: None,
-        })
+            .map_err(RpcError::from)
     }
 
     async fn thread_entries(
@@ -531,8 +444,7 @@ impl Rpc {
         let page = self
             .store
             .read_entries(id, cursor, limit.unwrap_or(DEFAULT_ENTRY_LIMIT))
-            .await
-            .map_err(store_error)?;
+            .await?;
         Ok(Response::Entries {
             entries: page.entries,
             turns: page.turns,
@@ -552,10 +464,7 @@ impl Rpc {
             .await
             .map_err(git_error)?
             .map_or_else(|| cwd.clone(), |root| path_string(&root));
-        self.threads
-            .move_thread(id.clone(), cwd, repo)
-            .await
-            .map_err(threads_error)?;
+        self.threads.move_thread(id.clone(), cwd, repo).await?;
         self.thread_detail(id).await
     }
 
@@ -622,8 +531,7 @@ impl Rpc {
     async fn require_thread(&self, id: &ThreadId) -> Result<StoredThread, RpcError> {
         self.store
             .get_thread(id.clone())
-            .await
-            .map_err(store_error)?
+            .await?
             .ok_or_else(|| RpcError::not_found(format!("no thread {id}")))
     }
 
@@ -713,49 +621,38 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn worktrees_error(error: WorktreesError) -> RpcError {
-    match error {
-        WorktreesError::Git(error) => git_error(error),
-        WorktreesError::Io(error) => RpcError::internal(error.to_string()),
-        WorktreesError::InvalidInput(message) => RpcError::invalid_input(message),
-        WorktreesError::Conflict(message) => RpcError::conflict(message),
+impl From<WorktreesError> for RpcError {
+    fn from(error: WorktreesError) -> Self {
+        match error {
+            WorktreesError::Git(error) => git_error(error),
+            WorktreesError::Io(error) => Self::internal(error.to_string()),
+            WorktreesError::InvalidInput(message) => Self::invalid_input(message),
+            WorktreesError::Conflict(message) => Self::conflict(message),
+        }
     }
 }
 
 fn fork_error(error: ForkError) -> RpcError {
     match error {
-        ForkError::Store(error) => store_error(error),
-        ForkError::Threads(error) => threads_error(error),
-        ForkError::Worktrees(error) => worktrees_error(error),
+        ForkError::Store(error) => error.into(),
+        ForkError::Threads(error) => error.into(),
+        ForkError::Worktrees(error) => error.into(),
     }
 }
 
-fn threads_error(error: ThreadsError) -> RpcError {
-    match error {
-        ThreadsError::Store(StoreError::Invalid(message)) | ThreadsError::Conflict(message) => {
-            RpcError::conflict(message)
+impl From<ThreadsError> for RpcError {
+    fn from(error: ThreadsError) -> Self {
+        match error {
+            ThreadsError::Store(StoreError::Invalid(message)) | ThreadsError::Conflict(message) => {
+                Self::conflict(message)
+            }
+            ThreadsError::Store(error) => error.into(),
+            ThreadsError::Acp(error) => Self::unavailable(error.to_string()),
+            ThreadsError::NoQuestion(id) => Self::not_found(format!("no pending question {id}")),
+            ThreadsError::InvalidAnswer(message) => Self::invalid_input(message),
+            ThreadsError::Execution(message) => Self::internal(message),
+            ThreadsError::Closed => Self::unavailable("thread executor stopped"),
         }
-        ThreadsError::Store(error) => store_error(error),
-        ThreadsError::Acp(error) => RpcError::unavailable(error.to_string()),
-        ThreadsError::NoQuestion(id) => RpcError::not_found(format!("no pending question {id}")),
-        ThreadsError::InvalidAnswer(message) => RpcError::invalid_input(message),
-        ThreadsError::Execution(message) => RpcError::internal(message),
-        ThreadsError::Closed => RpcError::unavailable("thread executor stopped"),
-    }
-}
-
-fn agent_error(error: agents::Error) -> RpcError {
-    match error {
-        agents::Error::Config(error) => RpcError::internal(error.to_string()),
-        agents::Error::Endpoint(error) => RpcError::invalid_input(error.to_string()),
-        agents::Error::Store(error) => store_error(error),
-        agents::Error::Threads(error) => threads_error(error),
-        agents::Error::Worktrees(error) => worktrees_error(error),
-        agents::Error::Rpc(error) => error,
-        agents::Error::InvalidInput(message) => RpcError::invalid_input(message),
-        agents::Error::NotFound(message) => RpcError::not_found(message),
-        agents::Error::Unavailable(message) => RpcError::unavailable(message),
-        agents::Error::Internal(message) => RpcError::internal(message),
     }
 }
 
@@ -765,20 +662,22 @@ fn subscriptions_error(error: SubscriptionsError) -> RpcError {
     }
 }
 
-fn store_error(error: StoreError) -> RpcError {
-    match error {
-        StoreError::NoThread(id) => RpcError::not_found(format!("no thread {id}")),
-        StoreError::NoTurn(id) => RpcError::not_found(format!("no turn {id}")),
-        StoreError::Invalid(message) => RpcError::invalid_input(message),
-        other @ (StoreError::Open { .. }
-        | StoreError::Migrate(_)
-        | StoreError::Database(_)
-        | StoreError::Json(_)
-        | StoreError::Corrupt(_)) => RpcError::internal(other.to_string()),
+impl From<StoreError> for RpcError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NoThread(id) => Self::not_found(format!("no thread {id}")),
+            StoreError::NoTurn(id) => Self::not_found(format!("no turn {id}")),
+            StoreError::Invalid(message) => Self::invalid_input(message),
+            other @ (StoreError::Open { .. }
+            | StoreError::Migrate(_)
+            | StoreError::Database(_)
+            | StoreError::Json(_)
+            | StoreError::Corrupt(_)) => Self::internal(other.to_string()),
+        }
     }
 }
 
-fn git_error(error: viz_git::Error) -> RpcError {
+pub fn git_error(error: viz_git::Error) -> RpcError {
     match error {
         error @ (viz_git::Error::NotRepository
         | viz_git::Error::Bare

@@ -77,6 +77,11 @@ impl Context {
         Ok(self.client.call(request).await?)
     }
 
+    #[must_use]
+    pub fn mcp_service(&self, thread: ThreadId) -> viz_rpc::McpService {
+        viz_rpc::McpService::ready(self.client.clone(), self.hello.environment.clone(), thread)
+    }
+
     pub async fn snapshot(&self) -> Result<WorkspaceSnapshot> {
         let response = self.request(Request::WorkspaceSnapshot).await?;
         let Response::WorkspaceSnapshot(snapshot) = response else {
@@ -120,11 +125,6 @@ impl Context {
             return Err(Error::unexpected("thread.entries", response));
         };
         self.output.entries(response, entries)
-    }
-
-    #[must_use]
-    pub fn environment(&self) -> &str {
-        &self.hello.environment
     }
 
     #[must_use]

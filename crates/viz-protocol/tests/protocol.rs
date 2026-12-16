@@ -411,6 +411,8 @@ fn all_requests_responses_and_events_roundtrip() {
         (Request::SubscriptionsRefresh, "subscriptions.refresh"),
         (
             Request::ThreadLaunch {
+                thread_id: None,
+                turn_id: None,
                 cwd: "/repo".into(),
                 parent: Some(parent_ref),
                 title: Some("Wave 1A".into()),
@@ -507,6 +509,14 @@ fn all_requests_responses_and_events_roundtrip() {
             "thread.wait",
         ),
         (
+            Request::ThreadWaitTurn {
+                id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                timeout_ms: Some(30_000),
+            },
+            "thread.wait_turn",
+        ),
+        (
             Request::ThreadCancelQueued {
                 id: thread_id.clone(),
                 turn_id,
@@ -559,6 +569,12 @@ fn all_requests_responses_and_events_roundtrip() {
                 child: child_ref.clone(),
             },
             "agent.show",
+        ),
+        (
+            Request::AgentShowLocal {
+                thread_id: thread_id.clone(),
+            },
+            "agent.show_local",
         ),
         (
             Request::AgentSend {

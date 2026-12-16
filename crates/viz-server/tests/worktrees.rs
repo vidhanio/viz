@@ -138,6 +138,8 @@ fn init_repo(dir: &Path) {
 
 fn launch_worktree(cwd: &Path, branch: &str, title: &str) -> Request {
     Request::ThreadLaunch {
+        thread_id: None,
+        turn_id: None,
         cwd: cwd.to_string_lossy().into_owned(),
         parent: None,
         title: Some(title.to_owned()),
@@ -153,6 +155,8 @@ fn launch_worktree(cwd: &Path, branch: &str, title: &str) -> Request {
 
 fn launch(cwd: &Path, title: &str) -> Request {
     Request::ThreadLaunch {
+        thread_id: None,
+        turn_id: None,
         cwd: cwd.to_string_lossy().into_owned(),
         parent: None,
         title: Some(title.to_owned()),
@@ -390,6 +394,8 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
         rpc_ok(
             &client,
             Request::ThreadLaunch {
+                thread_id: None,
+                turn_id: None,
                 cwd: work.to_string_lossy().into_owned(),
                 parent: None,
                 title: Some("Source".to_owned()),

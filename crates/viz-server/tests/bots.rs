@@ -94,6 +94,7 @@ impl Fixture {
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
                 cancel_grace: DEFAULT_CANCEL_GRACE,
                 tools: None,
+                worktrees: None,
             },
             bots.clone(),
             CancellationToken::new(),

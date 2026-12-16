@@ -145,6 +145,8 @@ async fn rpc_err(client: &Client, request: Request) -> RpcError {
 
 fn launch(cwd: &Path, prompt: &str) -> Request {
     Request::ThreadLaunch {
+        thread_id: None,
+        turn_id: None,
         cwd: cwd.to_string_lossy().into_owned(),
         parent: None,
         title: Some("Actor".to_owned()),
@@ -578,6 +580,7 @@ async fn saturated_waits_reject_excess_and_still_stop() {
                 assert_eq!(result.expect("stop succeeds"), Response::Ok);
                 stopped = true;
             }
+            WireMessage::Event { .. } => {}
             other => panic!("unexpected frame: {other:?}"),
         }
     }
@@ -730,6 +733,8 @@ async fn invalid_launch_attachment_leaves_no_thread() {
     let error = rpc_err(
         &client,
         Request::ThreadLaunch {
+            thread_id: None,
+            turn_id: None,
             cwd: work.to_string_lossy().into_owned(),
             parent: None,
             title: None,
@@ -960,6 +965,8 @@ async fn unsubscribe_ack_stops_thread_events() {
         rpc_ok(
             &client,
             Request::ThreadLaunch {
+                thread_id: None,
+                turn_id: None,
                 cwd: work.to_string_lossy().into_owned(),
                 parent: None,
                 title: None,
@@ -1058,6 +1065,8 @@ async fn thread_lag_closes_the_connection() {
         rpc_ok(
             &client,
             Request::ThreadLaunch {
+                thread_id: None,
+                turn_id: None,
                 cwd: work.to_string_lossy().into_owned(),
                 parent: None,
                 title: None,
@@ -1140,6 +1149,10 @@ async fn thread_lag_closes_the_connection() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the oversized event setup reads in one wire sequence"
+)]
 async fn oversized_thread_event_closes_the_connection() {
     let sandbox = Sandbox::new(true);
     let work = sandbox.root().join("work");
@@ -1149,6 +1162,8 @@ async fn oversized_thread_event_closes_the_connection() {
         rpc_ok(
             &client,
             Request::ThreadLaunch {
+                thread_id: None,
+                turn_id: None,
                 cwd: work.to_string_lossy().into_owned(),
                 parent: None,
                 title: None,

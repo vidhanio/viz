@@ -156,6 +156,50 @@ impl AgentWaitArgs {
     }
 }
 
+/// One validated answer choice shared by CLI flags and MCP tool arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnswerInput {
+    pub option: Option<String>,
+    pub fields: Vec<(String, Value)>,
+    pub decline: bool,
+    pub cancel: bool,
+}
+
+impl AnswerInput {
+    /// Resolves the answer choices to a [`QuestionAnswer`].
+    ///
+    /// # Errors
+    /// Returns an error when more than one choice kind is selected or a field
+    /// is supplied twice.
+    pub fn resolve(self) -> Result<QuestionAnswer, String> {
+        let choices = [
+            self.option.is_some(),
+            !self.fields.is_empty(),
+            self.decline,
+            self.cancel,
+        ];
+        if choices.iter().filter(|chosen| **chosen).count() > 1 {
+            return Err("contradictory answer choices".into());
+        }
+        if self.cancel {
+            return Ok(QuestionAnswer::Cancel);
+        }
+        if self.decline {
+            return Ok(QuestionAnswer::Decline);
+        }
+        if let Some(option_id) = self.option {
+            return Ok(QuestionAnswer::Permission { option_id });
+        }
+        let mut fields = BTreeMap::new();
+        for (name, value) in self.fields {
+            if fields.insert(name.clone(), value).is_some() {
+                return Err(format!("answer field {name} given more than once"));
+            }
+        }
+        Ok(QuestionAnswer::Accept { fields })
+    }
+}
+
 /// Parameters for `agent_answer`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AgentAnswerArgs {
@@ -204,45 +248,22 @@ impl AgentAnswerArgs {
     /// Returns an error when contradictory choices or duplicate fields are
     /// supplied.
     pub fn into_answer(self) -> Result<QuestionAnswer, String> {
-        let choices = [
-            self.option_id.is_some(),
-            self.fields
-                .as_ref()
-                .is_some_and(|fields| !fields.is_empty())
-                || self
-                    .json_fields
-                    .as_ref()
-                    .is_some_and(|fields| !fields.is_empty()),
-            self.decline.unwrap_or(false),
-            self.cancel.unwrap_or(false),
-        ];
-        if choices.iter().filter(|chosen| **chosen).count() > 1 {
-            return Err("contradictory answer choices".into());
+        let mut fields: Vec<(String, Value)> = self
+            .fields
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value)))
+            .collect();
+        if let Some(json_fields) = self.json_fields {
+            fields.extend(json_fields);
         }
-        if self.cancel.unwrap_or(false) {
-            return Ok(QuestionAnswer::Cancel);
+        AnswerInput {
+            option: self.option_id,
+            fields,
+            decline: self.decline.unwrap_or(false),
+            cancel: self.cancel.unwrap_or(false),
         }
-        if self.decline.unwrap_or(false) {
-            return Ok(QuestionAnswer::Decline);
-        }
-        if let Some(option_id) = self.option_id {
-            return Ok(QuestionAnswer::Permission { option_id });
-        }
-        let mut fields = BTreeMap::new();
-        for (name, value) in self.fields.unwrap_or_default() {
-            if fields.insert(name.clone(), Value::String(value)).is_some() {
-                return Err(format!("answer field {name} given more than once"));
-            }
-        }
-        for (name, value) in self.json_fields.unwrap_or_default() {
-            if fields.insert(name.clone(), value).is_some() {
-                return Err(format!("answer field {name} given more than once"));
-            }
-        }
-        if fields.is_empty() {
-            return Err("answer with option_id, fields, decline, or cancel".into());
-        }
-        Ok(QuestionAnswer::Accept { fields })
+        .resolve()
     }
 }
 
