@@ -160,7 +160,7 @@ CREATE TABLE children (
   - **Zero `sqlx` / zero `client.sqlite` / zero offline outbox in `viz-client`.** Drafts autosave per thread to `$STATE/client/drafts/<thread_id>.md`; composer clears only when `thread.send` returns OK.
   - Per-environment connection task maintaining an in-memory `Workspace` snapshot + live `StreamDelta` overlay; reconnect refetches snapshots.
   - Unified `@` completion (files, threads, bots, models) + `/` commands; shared turn grouping, formatting, and base16 themes live in `viz-client`.
-  - Fullscreen alternate-screen Vim `viz-tui` (~2–3k LOC); direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC) with one clean 3-pane screen.
+  - Fullscreen alternate-screen Vim `viz-tui` (~2–3k LOC) that is a full-fledged modern TUI: **mouse support** (click to focus/select threads and entries, scroll, drag-select, click links), bracketed paste, resize, and **Kitty graphics protocol** images when the terminal supports it — full-color harness/provider brand icons and inline images (attachments, image tool outputs, anything a harness would render via Kitty) — with automatic capability detection and graceful fallback (Sixel/iTerm2 if cheap via the same library, else halfblocks / plain glyphs). Direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC) with one clean 3-pane screen.
 
 ### Libraries (don't reinvent the wheel)
 
@@ -177,6 +177,7 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 | Already in use (keep) | `sqlx`, FTS5, `croner`, `git` CLI, `process-wrap`, `listenfd`, `sd-notify`, `serenity`, `clap`, `nucleo-matcher`, `pulldown-cmark`, `similar`, `insta`, `proptest` | — |
 
 **Still to evaluate (decide before W3):**
+- TUI images: `ratatui-image` (Kitty/Sixel/iTerm2 + halfblock fallback, protocol detection) vs a thin hand-rolled Kitty encoder; check ratatui 0.30 compatibility, rendering small inline brand icons in list rows, image placement/cleanup on scroll, and SVG→raster for the vendored brand SVGs (`resvg`).
 - ~~TUI Vim composer~~ → **decided:** `tui-textarea-2` (maintained fork; ratatui 0.30) + a small composer-owned Vim reducer (~550–850 LOC). `edtui` rejected (no counts/operator+motion, poor soft-wrap). See [docs/evals/tui-editor.md](docs/evals/tui-editor.md).
 - ~~Shared syntax highlighter~~ → **decided:** `rune-highlights` (already linked via `rune-kit-core`; pure Rust, +0 on desktop, ~3 ms/10k lines, incremental sessions) behind a ~100-LOC role-mapping `viz-client::highlight` module; `syntect`+`two-face` is the fallback. See [docs/evals/highlighter.md](docs/evals/highlighter.md).
 
