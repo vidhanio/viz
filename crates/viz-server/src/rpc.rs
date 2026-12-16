@@ -15,6 +15,7 @@ use viz_protocol::{
 use viz_rpc::{IncomingRequest, Responder};
 
 use crate::{
+    agents::{self, Agents},
     bots::Bots,
     files,
     store::{Store, StoreError, StoredThread, ThreadPatch},
@@ -35,6 +36,7 @@ pub struct Rpc {
     threads: Threads,
     harnesses: Vec<HarnessInfo>,
     bots: Bots,
+    agents: Agents,
 }
 
 impl Rpc {
@@ -51,6 +53,7 @@ impl Rpc {
         threads: Threads,
         harnesses: Vec<HarnessInfo>,
         bots: Bots,
+        agents: Agents,
     ) -> Self {
         Self {
             store,
@@ -59,6 +62,7 @@ impl Rpc {
             threads,
             harnesses,
             bots,
+            agents,
         }
     }
 
@@ -73,6 +77,11 @@ impl Rpc {
         let IncomingRequest { id, request } = incoming;
         let result = self.dispatch(request).await;
         let _sent = responder.reply(id, result).await;
+    }
+
+    /// Executes one request without a wire connection, for ACP-hosted MCP.
+    pub(crate) async fn call(&self, request: Request) -> Result<Response, RpcError> {
+        self.dispatch(request).await
     }
 
     /// Obtains a thread subscription baseline and receiver.
@@ -146,10 +155,15 @@ impl Rpc {
                 thread.options = options;
                 thread.permissions = permissions;
                 thread.parent = parent;
+                let origin = if thread.parent.is_some() {
+                    viz_protocol::TurnOrigin::Agent
+                } else {
+                    viz_protocol::TurnOrigin::User
+                };
                 let stored = self.threads.launch(thread).await.map_err(threads_error)?;
                 if let Some(text) = prompt {
                     let input = self
-                        .ingest_prompt(stored.summary.id.clone(), text, prepared)
+                        .ingest_prompt(stored.summary.id.clone(), text, prepared, origin)
                         .await?;
                     self.threads
                         .send(stored.summary.id.clone(), input)
@@ -169,7 +183,9 @@ impl Rpc {
             } => {
                 self.require_thread(&id).await?;
                 let prepared = Store::validate_attachments(&attachments).map_err(store_error)?;
-                let input = self.ingest_prompt(id.clone(), text, prepared).await?;
+                let input = self
+                    .ingest_prompt(id.clone(), text, prepared, viz_protocol::TurnOrigin::User)
+                    .await?;
                 let turn = self.threads.send(id, input).await.map_err(threads_error)?;
                 Ok(Response::Turn(turn))
             }
@@ -251,13 +267,74 @@ impl Rpc {
                     .map_err(threads_error)?;
                 Ok(Response::Ok)
             }
-            Request::AgentSpawn { .. } => Err(unavailable("agent.spawn")),
-            Request::AgentList { .. } => Err(unavailable("agent.list")),
-            Request::AgentShow { .. } => Err(unavailable("agent.show")),
-            Request::AgentSend { .. } => Err(unavailable("agent.send")),
-            Request::AgentWait { .. } => Err(unavailable("agent.wait")),
-            Request::AgentAnswer { .. } => Err(unavailable("agent.answer")),
-            Request::AgentCancel { .. } => Err(unavailable("agent.cancel")),
+            Request::AgentSpawn {
+                parent_id,
+                prompt,
+                title,
+                env,
+                worktree,
+                harness,
+                model,
+                dedup_key,
+            } => self
+                .agents
+                .spawn(agents::Spawn {
+                    parent_id,
+                    prompt,
+                    title,
+                    env,
+                    worktree,
+                    harness,
+                    model,
+                    dedup_key,
+                })
+                .await
+                .map(Response::Child)
+                .map_err(agent_error),
+            Request::AgentList { parent_id } => self
+                .agents
+                .list(parent_id)
+                .await
+                .map(|children| Response::Children { children })
+                .map_err(agent_error),
+            Request::AgentShow { child } => self
+                .agents
+                .show(child)
+                .await
+                .map(Response::Child)
+                .map_err(agent_error),
+            Request::AgentSend {
+                child,
+                text,
+                attachments,
+            } => self
+                .agents
+                .send(child, text, attachments)
+                .await
+                .map(Response::Turn)
+                .map_err(agent_error),
+            Request::AgentWait { child, timeout_ms } => self
+                .agents
+                .wait(child, timeout_ms.map(Duration::from_millis))
+                .await
+                .map(|outcome| Response::Wait { outcome })
+                .map_err(agent_error),
+            Request::AgentAnswer {
+                child,
+                request_id,
+                answer,
+            } => self
+                .agents
+                .answer(child, request_id, answer)
+                .await
+                .map(|()| Response::Ok)
+                .map_err(agent_error),
+            Request::AgentCancel { child } => self
+                .agents
+                .cancel(child)
+                .await
+                .map(|()| Response::Ok)
+                .map_err(agent_error),
             Request::GitStatus { target } => self.git_status(target).await,
             Request::GitDiff { target, path } => self.git_diff(target, path).await,
             Request::GitBranches { target } => self.git_branches(target).await,
@@ -367,6 +444,7 @@ impl Rpc {
         thread_id: ThreadId,
         text: String,
         attachments: Vec<crate::store::StoredAttachment>,
+        origin: viz_protocol::TurnOrigin,
     ) -> Result<TurnInput, RpcError> {
         let references = self
             .store
@@ -378,7 +456,7 @@ impl Rpc {
                 text,
                 attachments: references,
             },
-            origin: viz_protocol::TurnOrigin::User,
+            origin,
             reply_to: None,
         })
     }
@@ -589,8 +667,18 @@ fn threads_error(error: ThreadsError) -> RpcError {
     }
 }
 
-fn unavailable(method: &str) -> RpcError {
-    RpcError::unavailable(format!("{method} is not implemented yet"))
+fn agent_error(error: agents::Error) -> RpcError {
+    match error {
+        agents::Error::Config(error) => RpcError::internal(error.to_string()),
+        agents::Error::Endpoint(error) => RpcError::invalid_input(error.to_string()),
+        agents::Error::Store(error) => store_error(error),
+        agents::Error::Threads(error) => threads_error(error),
+        agents::Error::Rpc(error) => error,
+        agents::Error::InvalidInput(message) => RpcError::invalid_input(message),
+        agents::Error::NotFound(message) => RpcError::not_found(message),
+        agents::Error::Unavailable(message) => RpcError::unavailable(message),
+        agents::Error::Internal(message) => RpcError::internal(message),
+    }
 }
 
 fn store_error(error: StoreError) -> RpcError {

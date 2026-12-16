@@ -29,7 +29,7 @@
 - Pending ACP questions live in memory and vanish on daemon restart alongside the harness.
 - A Discord reply can be lost if the daemon dies between turn end and Discord POST; the answer stays in the thread transcript.
 - Recurring schedules missed while the machine sleeps are skipped. Overdue one-shot reminders fire once.
-- Spawning a subagent on an offline peer fails immediately rather than queueing.
+- Spawning a subagent on an offline peer fails immediately rather than queueing. A remote child's caretaker wait for bot wakeup is held in memory and is lost on a daemon restart; the user retries.
 - Bot memory consolidation ("dreaming") is just a scheduled prompt (`[[bots.<h>.schedule]]`), not a worktree/merge engine.
 - Worktree management uses plain `git worktree`; startup sweeps orphan dirs under `$STATE/worktrees/` with no WAL table.
 - Agents & bots talk to `viz` via the `viz` CLI or a thin MCP bridge (`viz mcp --thread <id>` / ACP-hosted MCP) over the `0600` socket — no HMAC segment tokens or multi-tier auth theater.

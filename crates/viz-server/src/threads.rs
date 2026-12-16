@@ -31,8 +31,8 @@ use viz_acp::{
 use viz_protocol::{
     DeltaKind, Entry, EntryCursor, EntryData, EntryId, Event, HarnessOption, NoticeLevel,
     PermissionKind, PermissionPolicy, Prompt, Question, QuestionAnswer, RequestId, SlashCommand,
-    ThreadDetail, ThreadId, ThreadLiveState, ThreadStatus, Timer, TurnId, TurnOrigin, TurnOutcome,
-    TurnStatus, TurnSummary, Usage, WaitOutcome,
+    ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, Timer, TurnId, TurnOrigin,
+    TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome,
 };
 
 use crate::{
@@ -78,6 +78,7 @@ pub struct ThreadsConfig {
     pub harnesses: Harnesses,
     pub idle_timeout: Duration,
     pub cancel_grace: Duration,
+    pub tools: Option<crate::tools::ToolHub>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +86,45 @@ pub struct TurnInput {
     pub prompt: Prompt,
     pub origin: TurnOrigin,
     pub reply_to: Option<String>,
+}
+
+/// Terminal turn outcome of a child subagent, recorded in its parent's
+/// transcript as a `TaskResult` entry and used to wake a bot home thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildFinished {
+    pub child: ThreadRef,
+    pub title: String,
+    pub outcome: TurnOutcome,
+    pub answer: Option<String>,
+    pub error: Option<String>,
+}
+
+impl ChildFinished {
+    fn summary(&self) -> String {
+        let non_empty = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
+        match self.outcome {
+            TurnOutcome::Completed => {
+                non_empty(&self.answer).unwrap_or_else(|| "completed".to_owned())
+            }
+            TurnOutcome::Failed => non_empty(&self.error).unwrap_or_else(|| "failed".to_owned()),
+            TurnOutcome::Cancelled => "cancelled".to_owned(),
+            TurnOutcome::Interrupted => "interrupted".to_owned(),
+        }
+    }
+
+    fn wakeup_prompt(&self) -> String {
+        let status = match self.outcome {
+            TurnOutcome::Completed => "completed",
+            TurnOutcome::Failed => "failed",
+            TurnOutcome::Cancelled => "cancelled",
+            TurnOutcome::Interrupted => "interrupted",
+        };
+        format!(
+            "Subagent {:?} finished ({status}):\n{}",
+            self.title,
+            self.summary()
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -140,23 +180,25 @@ impl Threads {
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
         let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
         let settings = Arc::new(config);
-        let manager = Registry {
-            store: store.clone(),
-            settings: Arc::clone(&settings),
-            bots: bots.clone(),
-            workspace: workspace.clone(),
-            actors: HashMap::new(),
-            cancel,
-            tasks,
-        };
-        manager.spawn(requests);
-        Self {
+        let threads = Self {
             store,
             registry,
             workspace,
             settings,
             bots,
-        }
+        };
+        let manager = Registry {
+            store: threads.store.clone(),
+            settings: Arc::clone(&threads.settings),
+            bots: threads.bots.clone(),
+            workspace: threads.workspace.clone(),
+            actors: HashMap::new(),
+            cancel,
+            tasks,
+            threads: threads.clone(),
+        };
+        manager.spawn(requests);
+        threads
     }
 
     pub async fn launch(&self, mut thread: NewThread) -> ThreadResult<StoredThread> {
@@ -180,6 +222,23 @@ impl Threads {
 
     pub async fn send(&self, thread_id: ThreadId, input: TurnInput) -> ThreadResult<TurnSummary> {
         self.command(thread_id, |reply| Command::Send { input, reply })
+            .await
+    }
+
+    /// Records a finished child subagent in a bot home thread and queues a
+    /// wakeup turn through the parent actor.
+    ///
+    /// # Errors
+    /// Returns [`ThreadsError`] when the parent actor rejects the update.
+    pub async fn record_task_result(
+        &self,
+        parent_id: ThreadId,
+        result: ChildFinished,
+    ) -> ThreadResult<bool> {
+        if !self.bots.is_home(&parent_id) {
+            return Ok(false);
+        }
+        self.command(parent_id, |reply| Command::ChildFinished { result, reply })
             .await
     }
 
@@ -344,6 +403,7 @@ struct Registry {
     actors: HashMap<ThreadId, ActorHandle>,
     cancel: CancellationToken,
     tasks: TaskTracker,
+    threads: Threads,
 }
 
 impl Registry {
@@ -401,6 +461,7 @@ impl Registry {
             store: self.store.clone(),
             settings: Arc::clone(&self.settings),
             bots: self.bots.clone(),
+            threads: self.threads.clone(),
             workspace: self.workspace.clone(),
             commands: command_rx,
             events,
@@ -439,6 +500,10 @@ enum Command {
     Send {
         input: TurnInput,
         reply: Reply<TurnSummary>,
+    },
+    ChildFinished {
+        result: ChildFinished,
+        reply: Reply<bool>,
     },
     Stop(Reply<()>),
     CancelQueued {
@@ -504,6 +569,7 @@ struct Actor {
     store: Store,
     settings: Arc<ThreadsConfig>,
     bots: Bots,
+    threads: Threads,
     workspace: broadcast::Sender<Event>,
     commands: mpsc::Receiver<Command>,
     events: broadcast::Sender<Event>,
@@ -602,6 +668,9 @@ impl Actor {
     async fn handle_command(&mut self, command: Command) -> ControlFlow<()> {
         match command {
             Command::Send { input, reply } => deliver(reply, self.on_send(input).await),
+            Command::ChildFinished { result, reply } => {
+                deliver(reply, self.on_child_finished(result).await);
+            }
             Command::Stop(reply) => deliver(reply, self.on_stop().await),
             Command::CancelQueued { turn_id, reply } => deliver(reply, self.unqueue(turn_id).await),
             Command::Answer {
@@ -644,6 +713,39 @@ impl Actor {
             .enqueue_turn(id, input.prompt, input.origin, input.reply_to.as_deref())
             .await?;
         self.after_enqueue(queued).await
+    }
+
+    async fn on_child_finished(&mut self, result: ChildFinished) -> ThreadResult<bool> {
+        if let Some(reason) = &self.halted {
+            return Err(ThreadsError::Execution(reason.clone()));
+        }
+        let summary = result.summary();
+        let prompt = result.wakeup_prompt();
+        let entry = self
+            .store
+            .upsert_entry(
+                self.thread_id.clone(),
+                EntryId::new(),
+                None,
+                EntryData::TaskResult {
+                    child: result.child,
+                    title: result.title,
+                    status: result.outcome,
+                    summary,
+                },
+            )
+            .await?;
+        self.emit(Event::EntryUpserted { entry });
+        let input = TurnInput {
+            prompt: Prompt {
+                text: prompt,
+                attachments: Vec::new(),
+            },
+            origin: TurnOrigin::Agent,
+            reply_to: None,
+        };
+        let _turn = self.on_send(input).await?;
+        Ok(true)
     }
 
     async fn on_fire_timer(
@@ -1008,7 +1110,11 @@ impl Actor {
             seed: None,
             model: stored.summary.model,
             options: stored.options,
-            tools: None,
+            tools: self
+                .settings
+                .tools
+                .as_ref()
+                .map(|tools| tools.mcp_tools(&self.thread_id)),
         };
         let future = Box::pin(async move {
             let input = prepare_input(store.clone(), thread_id.clone(), prompt).await?;
@@ -1139,11 +1245,42 @@ impl Actor {
                 if !self.cancel.is_cancelled() {
                     self.bots
                         .finished(&summary, started.reply_to.as_deref(), answer.as_deref());
+                    self.notify_parent(&summary, answer.as_deref()).await;
                 }
             }
             Err(error) => {
                 self.terminal_failure(format!("could not finish turn: {error}"));
             }
+        }
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without making opening futures Sync"
+    )]
+    async fn notify_parent(&mut self, summary: &TurnSummary, answer: Option<&str>) {
+        let Ok(Some(link)) = self.store.child_link(self.thread_id.clone()).await else {
+            return;
+        };
+        if !self.bots.is_home(&link.parent_id) {
+            return;
+        }
+        let Some(outcome) = summary.status.outcome() else {
+            return;
+        };
+        let result = ChildFinished {
+            child: link.child,
+            title: link.title,
+            outcome,
+            answer: answer.map(str::to_owned),
+            error: summary.error.clone(),
+        };
+        if let Err(error) = self
+            .threads
+            .record_task_result(link.parent_id, result)
+            .await
+        {
+            tracing::warn!(%error, thread = %self.thread_id, "recording subagent task result");
         }
     }
 

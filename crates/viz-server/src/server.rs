@@ -30,12 +30,14 @@ use viz_protocol::{Event, HarnessInfo, Request, Response, RpcError};
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
 use crate::{
+    agents::{self, Agents},
     bots::{self, Bots},
     rpc::Rpc,
     store::{Store, StoreError},
     threads::{
         DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, ThreadsError,
     },
+    tools::ToolHub,
 };
 
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -52,6 +54,8 @@ pub enum ServeError {
     Config(#[from] viz_config::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Agents(#[from] agents::Error),
     #[error(transparent)]
     Bots(#[from] bots::Error),
     #[error(transparent)]
@@ -173,18 +177,28 @@ impl Server {
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
         let (bots, discord_replies) = Bots::open(config, &state, store.clone(), &harnesses).await?;
+        let (tools, tool_calls) = ToolHub::new(&environment.0, config);
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {
                 harnesses,
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
                 cancel_grace: DEFAULT_CANCEL_GRACE,
+                tools: Some(tools),
             },
             bots.clone(),
             cancel.clone(),
             tasks.clone(),
         );
-        threads.drain_all().await?;
+        let agents = Agents::new(
+            store.clone(),
+            threads.clone(),
+            bots.clone(),
+            &environment.0,
+            config,
+            cancel.clone(),
+            tasks.clone(),
+        )?;
         let rpc = Arc::new(Rpc::new(
             store,
             environment.0,
@@ -192,12 +206,19 @@ impl Server {
             threads.clone(),
             harness_catalog,
             bots.clone(),
+            agents,
         ));
         let server = Self {
             cancel,
             tasks,
             _state_lock: state_lock,
         };
+        server.tasks.spawn(crate::tools::serve(
+            tool_calls,
+            Arc::clone(&rpc),
+            server.cancel.clone(),
+        ));
+        threads.drain_all().await?;
         server.tasks.spawn(bots.run(
             threads,
             discord_replies,

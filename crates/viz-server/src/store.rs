@@ -1234,6 +1234,38 @@ impl Store {
         .await?;
         rows.into_iter().map(ChildRow::into_link).collect()
     }
+
+    /// Finds the subagent link recorded under `parent_id`'s `dedup_key`.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn find_child_by_key(
+        &self,
+        parent_id: ThreadId,
+        dedup_key: &str,
+    ) -> Result<Option<ChildLink>, StoreError> {
+        let row = sqlx::query_as::<_, ChildRow>(
+            "SELECT * FROM children WHERE parent_id = ?1 AND dedup_key = ?2",
+        )
+        .bind(parent_id.as_str())
+        .bind(dedup_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ChildRow::into_link).transpose()
+    }
+
+    /// Finds the subagent link that owns child thread `child_id`, if any.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn child_link(&self, child_id: ThreadId) -> Result<Option<ChildLink>, StoreError> {
+        let row = sqlx::query_as::<_, ChildRow>(
+            "SELECT * FROM children WHERE child_id = ?1
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(child_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ChildRow::into_link).transpose()
+    }
 }
 
 macro_rules! thread_row_select {

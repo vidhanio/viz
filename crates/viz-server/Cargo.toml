@@ -15,6 +15,7 @@ hex.workspace = true
 jiff.workspace = true
 listenfd.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
+rmcp = { workspace = true, features = ["macros", "server"] }
 sd-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
