@@ -1,7 +1,8 @@
 //! Durable SQLite storage for the viz server.
 //!
-//! One `sqlx` pool over one WAL SQLite database. Queries use runtime `sqlx`
-//! calls so no compile-time query metadata or database URL is required.
+//! One `sqlx` pool over one WAL SQLite database. Statements are checked at
+//! compile time against the migrations; the dev shell supplies the throwaway
+//! SQLite database through `DATABASE_URL`.
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use sqlx::{
-    FromRow, SqliteConnection, SqlitePool,
+    SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use viz_protocol::{
@@ -291,11 +292,12 @@ impl Store {
             },
         ) = (&parent, &kind)
         {
-            let existing = sqlx::query_as::<_, ChildRow>(
-                "SELECT * FROM children WHERE parent_id = ?1 AND dedup_key = ?2",
+            let existing = sqlx::query_as!(
+                ChildRow,
+                "SELECT * FROM children WHERE parent_id = ? AND dedup_key = ?",
+                parent.thread_id.as_str(),
+                key
             )
-            .bind(parent.thread_id.as_str())
-            .bind(key)
             .fetch_optional(&mut *tx)
             .await?;
             if let Some(row) = existing {
@@ -322,14 +324,14 @@ impl Store {
                 )));
             }
             if let Some(turn_id) = turn_id.as_ref() {
-                let exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM turns WHERE id = ?1 AND thread_id = ?2)",
+                let exists: i64 = sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM turns WHERE id = ? AND thread_id = ?)",
+                    turn_id.as_str(),
+                    thread_id.as_str()
                 )
-                .bind(turn_id.as_str())
-                .bind(thread_id.as_str())
                 .fetch_one(&mut *tx)
                 .await?;
-                if !exists {
+                if exists == 0 {
                     return Err(StoreError::Conflict(format!(
                         "thread {thread_id} exists without initial turn {turn_id}"
                     )));
@@ -343,12 +345,13 @@ impl Store {
             return Ok(ThreadCreated::Existing(stored));
         }
         if let Some(parent) = &parent {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)")
-                    .bind(parent.thread_id.as_str())
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if !exists {
+            let exists: i64 = sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?)",
+                parent.thread_id.as_str()
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if exists == 0 {
                 return Err(StoreError::NoThread(parent.thread_id.clone()));
             }
         }
@@ -413,7 +416,10 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn list_threads(&self) -> Result<Vec<ThreadSummary>, StoreError> {
-        let rows = sqlx::query_as::<_, ThreadRow>(LIST_THREADS_SQL)
+        let rows = sqlx::query_as!(
+    ThreadRow,
+    "SELECT t.*, EXISTS (SELECT 1 FROM turns r WHERE r.thread_id = t.id AND r.status = 'running') AS \"running!: i64\", (SELECT r.status FROM turns r WHERE r.thread_id = t.id AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted') AND (r.status <> 'cancelled' OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = r.id)) ORDER BY r.seq DESC LIMIT 1) AS \"last_status?: String\" FROM threads t ORDER BY t.updated_at DESC, t.id ASC"
+)
             .fetch_all(&self.pool)
             .await?;
         map_rows(rows, ThreadRow::into_summary)
@@ -449,14 +455,14 @@ impl Store {
             || model != current.model
             || options_json != current.options_json;
         if execution_changed {
-            let pending: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1
+            let pending: i64 = sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?
                  AND status IN ('running', 'queued'))",
+                id.as_str()
             )
-            .bind(id.as_str())
             .fetch_one(&mut *tx)
             .await?;
-            if pending {
+            if pending != 0 {
                 return Err(StoreError::Invalid(
                     "thread is active or has queued turns".to_owned(),
                 ));
@@ -471,29 +477,39 @@ impl Store {
             .permissions
             .unwrap_or(enum_from_sql(&current.permissions)?);
         let permissions_text = enum_text(&permissions)?;
-        let row = sqlx::query_as::<_, ThreadRow>(
-            "UPDATE threads SET title = ?1, harness = ?2, model = ?3, options_json = ?4,
-             permissions = ?5, session_id = ?6, archived = ?7, unread = ?8,
+        sqlx::query!(
+            "UPDATE threads SET title = ?, harness = ?, model = ?, options_json = ?,
+             permissions = ?, session_id = ?, archived = ?, unread = ?,
              updated_at = CASE
-                 WHEN title IS NOT ?1 OR harness IS NOT ?2 OR model IS NOT ?3
-                   OR options_json IS NOT ?4 OR permissions IS NOT ?5
-                   OR session_id IS NOT ?6 OR archived IS NOT ?7
-                 THEN ?9 ELSE updated_at
+                 WHEN title IS NOT ? OR harness IS NOT ? OR model IS NOT ?
+                   OR options_json IS NOT ? OR permissions IS NOT ?
+                   OR session_id IS NOT ? OR archived IS NOT ?
+                 THEN ? ELSE updated_at
              END
-             WHERE id = ?10 RETURNING *",
+             WHERE id = ?",
+            &title,
+            harness.as_deref(),
+            model.as_deref(),
+            &options_json,
+            &permissions_text,
+            session_id.as_deref(),
+            i64::from(archived),
+            i64::from(unread),
+            &title,
+            harness.as_deref(),
+            model.as_deref(),
+            &options_json,
+            &permissions_text,
+            session_id.as_deref(),
+            i64::from(archived),
+            now_ms(),
+            id.as_str()
         )
-        .bind(&title)
-        .bind(harness.as_deref())
-        .bind(model.as_deref())
-        .bind(&options_json)
-        .bind(&permissions_text)
-        .bind(session_id.as_deref())
-        .bind(i64::from(archived))
-        .bind(i64::from(unread))
-        .bind(now_ms())
-        .bind(id.as_str())
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
+        let row = fetch_thread_row(&mut tx, id.as_str())
+            .await?
+            .ok_or_else(|| StoreError::NoThread(id.clone()))?;
         let stored = row.into_stored()?;
         tx.commit().await?;
         Ok(ThreadUpdate {
@@ -507,12 +523,10 @@ impl Store {
     /// Returns [`StoreError`] on database failure.
     pub async fn delete_thread(&self, id: ThreadId) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("DELETE FROM children WHERE child_id = ?1")
-            .bind(id.as_str())
+        sqlx::query!("DELETE FROM children WHERE child_id = ?", id.as_str())
             .execute(&mut *tx)
             .await?;
-        let result = sqlx::query("DELETE FROM threads WHERE id = ?1")
-            .bind(id.as_str())
+        let result = sqlx::query!("DELETE FROM threads WHERE id = ?", id.as_str())
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -547,17 +561,20 @@ impl Store {
         } else {
             None
         };
-        let row = sqlx::query_as::<_, ThreadRow>(
-            "UPDATE threads SET cwd = ?1, repo = ?2, session_id = ?3, updated_at = ?4
-             WHERE id = ?5 RETURNING *",
+        sqlx::query!(
+            "UPDATE threads SET cwd = ?, repo = ?, session_id = ?, updated_at = ?
+             WHERE id = ?",
+            cwd,
+            repo,
+            session_id,
+            now_ms(),
+            id.as_str()
         )
-        .bind(cwd)
-        .bind(repo)
-        .bind(session_id)
-        .bind(now_ms())
-        .bind(id.as_str())
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
+        let row = fetch_thread_row(&mut tx, id.as_str())
+            .await?
+            .ok_or_else(|| StoreError::NoThread(id.clone()))?;
         let stored = row.into_stored()?;
         tx.commit().await?;
         Ok(stored)
@@ -586,20 +603,21 @@ impl Store {
         &self,
         thread_id: ThreadId,
     ) -> Result<Option<StartedTurn>, StoreError> {
-        let row = sqlx::query_as::<_, TurnRow>(
+        let row = sqlx::query_as!(
+            TurnRow,
             "UPDATE turns SET status = 'running'
              WHERE seq = (
                  SELECT seq FROM turns
-                 WHERE thread_id = ?1 AND status = 'queued'
+                 WHERE thread_id = ? AND status = 'queued'
                  ORDER BY seq ASC LIMIT 1
              )
              AND NOT EXISTS (
-                 SELECT 1 FROM turns WHERE thread_id = ?2 AND status = 'running'
+                 SELECT 1 FROM turns WHERE thread_id = ? AND status = 'running'
              )
              RETURNING *",
+            thread_id.as_str(),
+            thread_id.as_str()
         )
-        .bind(thread_id.as_str())
-        .bind(thread_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -629,16 +647,17 @@ impl Store {
         let usage_json = usage.map(serde_json::to_string).transpose()?;
         let ended_at = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query_as::<_, TurnRow>(
-            "UPDATE turns SET status = ?1, error = ?2, usage_json = ?3, ended_at = ?4
-             WHERE id = ?5 AND status = 'running'
+        let row = sqlx::query_as!(
+            TurnRow,
+            "UPDATE turns SET status = ?, error = ?, usage_json = ?, ended_at = ?
+             WHERE id = ? AND status = 'running'
              RETURNING *",
+            enum_text(&status)?,
+            error,
+            usage_json.as_deref(),
+            ended_at,
+            id.as_str()
         )
-        .bind(enum_text(&status)?)
-        .bind(error)
-        .bind(usage_json.as_deref())
-        .bind(ended_at)
-        .bind(id.as_str())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
@@ -655,12 +674,13 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn active_turns(&self, thread_id: ThreadId) -> Result<Vec<TurnSummary>, StoreError> {
-        let rows = sqlx::query_as::<_, TurnRow>(
+        let rows = sqlx::query_as!(
+            TurnRow,
             "SELECT * FROM turns
-             WHERE thread_id = ?1 AND status IN ('running', 'queued')
+             WHERE thread_id = ? AND status IN ('running', 'queued')
              ORDER BY seq ASC",
+            thread_id.as_str()
         )
-        .bind(thread_id.as_str())
         .fetch_all(&self.pool)
         .await?;
         map_rows(rows, TurnRow::into_summary)
@@ -678,14 +698,15 @@ impl Store {
     ) -> Result<TurnSummary, StoreError> {
         let ended_at = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query_as::<_, TurnRow>(
-            "UPDATE turns SET status = 'cancelled', ended_at = ?1
-             WHERE id = ?2 AND thread_id = ?3 AND status = 'queued'
+        let row = sqlx::query_as!(
+            TurnRow,
+            "UPDATE turns SET status = 'cancelled', ended_at = ?
+             WHERE id = ? AND thread_id = ? AND status = 'queued'
              RETURNING *",
+            ended_at,
+            id.as_str(),
+            thread_id.as_str()
         )
-        .bind(ended_at)
-        .bind(id.as_str())
-        .bind(thread_id.as_str())
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = row {
@@ -702,10 +723,10 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database failure.
     pub async fn mark_running_interrupted(&self) -> Result<u64, StoreError> {
-        let result = sqlx::query(
-            "UPDATE turns SET status = 'interrupted', ended_at = ?1 WHERE status = 'running'",
+        let result = sqlx::query!(
+            "UPDATE turns SET status = 'interrupted', ended_at = ? WHERE status = 'running'",
+            now_ms()
         )
-        .bind(now_ms())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
@@ -802,19 +823,24 @@ impl Store {
             EntryCursor::Latest | EntryCursor::Before { .. } => None,
         };
         let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query_as::<_, EntryRow>(
+        let rows = sqlx::query_as!(
+            EntryRow,
             "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
-             WHERE thread_id = ?1
-               AND (?2 IS NULL OR seq < ?2)
-               AND (?3 IS NULL OR seq > ?3)
-             ORDER BY CASE WHEN ?3 IS NOT NULL THEN seq END ASC,
-                      CASE WHEN ?3 IS NULL THEN seq END DESC
-             LIMIT ?4",
+             WHERE thread_id = ?
+               AND (? IS NULL OR seq < ?)
+               AND (? IS NULL OR seq > ?)
+             ORDER BY CASE WHEN ? IS NOT NULL THEN seq END ASC,
+                      CASE WHEN ? IS NULL THEN seq END DESC
+             LIMIT ?",
+            thread_id.as_str(),
+            before,
+            before,
+            after,
+            after,
+            after,
+            after,
+            fetch_limit
         )
-        .bind(thread_id.as_str())
-        .bind(before)
-        .bind(after)
-        .bind(fetch_limit)
         .fetch_all(&mut *tx)
         .await?;
         let (entries, has_more) = page_entries(rows, cursor, limit)?;
@@ -831,11 +857,12 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn read_all_entries(&self, thread_id: ThreadId) -> Result<Vec<Entry>, StoreError> {
-        let rows = sqlx::query_as::<_, EntryRow>(
+        let rows = sqlx::query_as!(
+            EntryRow,
             "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
-             WHERE thread_id = ?1 ORDER BY seq ASC",
+             WHERE thread_id = ? ORDER BY seq ASC",
+            thread_id.as_str()
         )
-        .bind(thread_id.as_str())
         .fetch_all(&self.pool)
         .await?;
         map_rows(rows, EntryRow::into_entry)
@@ -845,8 +872,8 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn queued_threads(&self) -> Result<Vec<ThreadId>, StoreError> {
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT thread_id FROM turns WHERE status = 'queued' ORDER BY thread_id",
+        let ids: Vec<String> = sqlx::query_scalar!(
+            "SELECT DISTINCT thread_id FROM turns WHERE status = 'queued' ORDER BY thread_id"
         )
         .fetch_all(&self.pool)
         .await?;
@@ -857,27 +884,27 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database failure.
     pub async fn has_pending_turns(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1
+        let exists: i64 = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?
              AND status IN ('running', 'queued'))",
+            thread_id.as_str()
         )
-        .bind(thread_id.as_str())
         .fetch_one(&self.pool)
         .await?;
-        Ok(exists)
+        Ok(exists != 0)
     }
 
     /// Whether a thread has a queued turn.
     /// # Errors
     /// Returns [`StoreError`] on database failure.
     pub async fn has_queued_turns(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1 AND status = 'queued')",
+        let exists: i64 = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ? AND status = 'queued')",
+            thread_id.as_str()
         )
-        .bind(thread_id.as_str())
         .fetch_one(&self.pool)
         .await?;
-        Ok(exists)
+        Ok(exists != 0)
     }
 
     /// Inserts the durable prompt entry that starts `turn_id`.
@@ -908,11 +935,13 @@ impl Store {
         thread_id: ThreadId,
         session_id: Option<&str>,
     ) -> Result<(), StoreError> {
-        let result = sqlx::query("UPDATE threads SET session_id = ?1 WHERE id = ?2")
-            .bind(session_id)
-            .bind(thread_id.as_str())
-            .execute(&self.pool)
-            .await?;
+        let result = sqlx::query!(
+            "UPDATE threads SET session_id = ? WHERE id = ?",
+            session_id,
+            thread_id.as_str()
+        )
+        .execute(&self.pool)
+        .await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NoThread(thread_id));
         }
@@ -927,12 +956,12 @@ impl Store {
         thread_id: ThreadId,
         title: &str,
     ) -> Result<bool, StoreError> {
-        let result = sqlx::query(
-            "UPDATE threads SET title = ?1, updated_at = ?2 WHERE id = ?3 AND title = ''",
+        let result = sqlx::query!(
+            "UPDATE threads SET title = ?, updated_at = ? WHERE id = ? AND title = ''",
+            title,
+            now_ms(),
+            thread_id.as_str()
         )
-        .bind(title)
-        .bind(now_ms())
-        .bind(thread_id.as_str())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -963,15 +992,16 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn last_outcome(&self, thread_id: ThreadId) -> Result<WaitOutcome, StoreError> {
-        let turn = sqlx::query_as::<_, TurnRow>(
+        let turn = sqlx::query_as!(
+            TurnRow,
             "SELECT * FROM turns t
-             WHERE t.thread_id = ?1
+             WHERE t.thread_id = ?
                AND t.status IN ('completed', 'failed', 'cancelled', 'interrupted')
                AND (t.status <> 'cancelled'
                     OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = t.id))
              ORDER BY t.seq DESC LIMIT 1",
+            thread_id.as_str()
         )
-        .bind(thread_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
         let Some(turn) = turn else {
@@ -994,12 +1024,14 @@ impl Store {
         thread_id: ThreadId,
         turn_id: TurnId,
     ) -> Result<TurnWait, StoreError> {
-        let row =
-            sqlx::query_as::<_, TurnRow>("SELECT * FROM turns WHERE id = ?1 AND thread_id = ?2")
-                .bind(turn_id.as_str())
-                .bind(thread_id.as_str())
-                .fetch_optional(&self.pool)
-                .await?;
+        let row = sqlx::query_as!(
+            TurnRow,
+            "SELECT * FROM turns WHERE id = ? AND thread_id = ?",
+            turn_id.as_str(),
+            thread_id.as_str()
+        )
+        .fetch_optional(&self.pool)
+        .await?;
         let Some(row) = row else {
             return Ok(TurnWait::Missing);
         };
@@ -1034,20 +1066,21 @@ impl Store {
             .collect::<Vec<_>>()
             .join(" ");
         let thread_key = thread_id.as_ref().map(ThreadId::as_str);
-        let rows = sqlx::query_as::<_, SearchRow>(
+        let rows = sqlx::query_as!(
+            SearchRow,
             "SELECT entries.id, entries.seq, entries.thread_id, threads.title AS thread_title,
                     entries.created_at, entries.data_json
              FROM entries_fts
              JOIN entries ON entries.seq = entries_fts.rowid
              JOIN threads ON threads.id = entries.thread_id
-             WHERE entries_fts MATCH ?1 AND (?2 IS NULL OR entries.thread_id = ?3)
+             WHERE entries_fts MATCH ? AND (? IS NULL OR entries.thread_id = ?)
              ORDER BY bm25(entries_fts), entries.seq DESC
-             LIMIT ?4",
+             LIMIT ?",
+            &match_query,
+            thread_key,
+            thread_key,
+            i64::from(limit)
         )
-        .bind(&match_query)
-        .bind(thread_key)
-        .bind(thread_key)
-        .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
         map_rows(rows, SearchRow::into_hit)
@@ -1107,11 +1140,12 @@ impl Store {
         thread_id: ThreadId,
         digest: &str,
     ) -> Result<Option<AttachmentData>, StoreError> {
-        let row = sqlx::query_as::<_, AttachmentRow>(
-            "SELECT mime, name, data FROM attachments WHERE thread_id = ?1 AND digest = ?2",
+        let row = sqlx::query_as!(
+            AttachmentRow,
+            "SELECT mime, name, data FROM attachments WHERE thread_id = ? AND digest = ?",
+            thread_id.as_str(),
+            digest
         )
-        .bind(thread_id.as_str())
-        .bind(digest)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -1139,12 +1173,13 @@ impl Store {
     ) -> Result<Vec<StoredAttachment>, StoreError> {
         let mut contents = Vec::with_capacity(refs.len());
         for reference in refs {
-            let row = sqlx::query_as::<_, AttachmentRow>(
+            let row = sqlx::query_as!(
+                AttachmentRow,
                 "SELECT mime, name, data FROM attachments
-                 WHERE thread_id = ?1 AND digest = ?2",
+                 WHERE thread_id = ? AND digest = ?",
+                thread_id.as_str(),
+                &reference.digest
             )
-            .bind(thread_id.as_str())
-            .bind(&reference.digest)
             .fetch_optional(&self.pool)
             .await?
             .ok_or_else(|| {
@@ -1165,22 +1200,22 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database failure.
     pub async fn upsert_timer(&self, timer: Timer) -> Result<Timer, StoreError> {
-        sqlx::query(
+        sqlx::query!(
             "INSERT INTO timers (id, bot, due_at, recurrence, prompt, reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                  bot = excluded.bot,
                  due_at = excluded.due_at,
                  recurrence = excluded.recurrence,
                  prompt = excluded.prompt,
                  reply_to = excluded.reply_to",
+            timer.id.as_str(),
+            &timer.bot,
+            timer.due_at,
+            timer.recurrence.as_deref(),
+            &timer.prompt,
+            timer.reply_to.as_deref()
         )
-        .bind(timer.id.as_str())
-        .bind(&timer.bot)
-        .bind(timer.due_at)
-        .bind(timer.recurrence.as_deref())
-        .bind(&timer.prompt)
-        .bind(timer.reply_to.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(timer)
@@ -1190,11 +1225,12 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn list_timers(&self, bot: Option<&str>) -> Result<Vec<Timer>, StoreError> {
-        let rows = sqlx::query_as::<_, TimerRow>(
-            "SELECT * FROM timers WHERE (?1 IS NULL OR bot = ?2) ORDER BY due_at ASC, id ASC",
+        let rows = sqlx::query_as!(
+            TimerRow,
+            "SELECT * FROM timers WHERE (? IS NULL OR bot = ?) ORDER BY due_at ASC, id ASC",
+            bot,
+            bot
         )
-        .bind(bot)
-        .bind(bot)
         .fetch_all(&self.pool)
         .await?;
         map_rows(rows, TimerRow::into_timer)
@@ -1204,8 +1240,7 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database failure.
     pub async fn delete_timer(&self, id: TimerId) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM timers WHERE id = ?1")
-            .bind(id.as_str())
+        let result = sqlx::query!("DELETE FROM timers WHERE id = ?", id.as_str())
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
@@ -1215,10 +1250,11 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn due_timers(&self, now_ms: i64) -> Result<Vec<Timer>, StoreError> {
-        let rows = sqlx::query_as::<_, TimerRow>(
-            "SELECT * FROM timers WHERE due_at <= ?1 ORDER BY due_at ASC, id ASC",
+        let rows = sqlx::query_as!(
+            TimerRow,
+            "SELECT * FROM timers WHERE due_at <= ? ORDER BY due_at ASC, id ASC",
+            now_ms
         )
-        .bind(now_ms)
         .fetch_all(&self.pool)
         .await?;
         map_rows(rows, TimerRow::into_timer)
@@ -1316,11 +1352,12 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn list_children(&self, parent_id: ThreadId) -> Result<Vec<ChildLink>, StoreError> {
-        let rows = sqlx::query_as::<_, ChildRow>(
-            "SELECT * FROM children WHERE parent_id = ?1
+        let rows = sqlx::query_as!(
+            ChildRow,
+            "SELECT * FROM children WHERE parent_id = ?
              ORDER BY created_at ASC, env ASC, child_id ASC",
+            parent_id.as_str()
         )
-        .bind(parent_id.as_str())
         .fetch_all(&self.pool)
         .await?;
         map_rows(rows, ChildRow::into_link)
@@ -1334,11 +1371,12 @@ impl Store {
         parent_id: ThreadId,
         dedup_key: &str,
     ) -> Result<Option<ChildLink>, StoreError> {
-        let row = sqlx::query_as::<_, ChildRow>(
-            "SELECT * FROM children WHERE parent_id = ?1 AND dedup_key = ?2",
+        let row = sqlx::query_as!(
+            ChildRow,
+            "SELECT * FROM children WHERE parent_id = ? AND dedup_key = ?",
+            parent_id.as_str(),
+            dedup_key
         )
-        .bind(parent_id.as_str())
-        .bind(dedup_key)
         .fetch_optional(&self.pool)
         .await?;
         row.map(ChildRow::into_link).transpose()
@@ -1348,33 +1386,17 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
     pub async fn child_link(&self, child_id: ThreadId) -> Result<Option<ChildLink>, StoreError> {
-        let row = sqlx::query_as::<_, ChildRow>(
-            "SELECT * FROM children WHERE child_id = ?1
+        let row = sqlx::query_as!(
+            ChildRow,
+            "SELECT * FROM children WHERE child_id = ?
              ORDER BY created_at ASC LIMIT 1",
+            child_id.as_str()
         )
-        .bind(child_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
         row.map(ChildRow::into_link).transpose()
     }
 }
-
-macro_rules! thread_row_select {
-    ($tail:literal) => {
-        concat!(
-            "SELECT t.*, ",
-            "EXISTS (SELECT 1 FROM turns r WHERE r.thread_id = t.id AND r.status = 'running') AS running, ",
-            "(SELECT r.status FROM turns r WHERE r.thread_id = t.id ",
-            "AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted') ",
-            "AND (r.status <> 'cancelled' OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = r.id)) ",
-            "ORDER BY r.seq DESC LIMIT 1) AS last_status FROM threads t ",
-            $tail
-        )
-    };
-}
-
-const THREAD_BY_ID_SQL: &str = thread_row_select!("WHERE t.id = ?1");
-const LIST_THREADS_SQL: &str = thread_row_select!("ORDER BY t.updated_at DESC, t.id ASC");
 
 async fn put_attachments_conn(
     conn: &mut SqliteConnection,
@@ -1383,23 +1405,24 @@ async fn put_attachments_conn(
 ) -> Result<Vec<AttachmentRef>, StoreError> {
     let mut references = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        let _ = sqlx::query(
+        let _ = sqlx::query!(
             "INSERT OR IGNORE INTO attachments (thread_id, digest, mime, name, data)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?, ?, ?, ?, ?)",
+            thread_id.as_str(),
+            &attachment.digest,
+            &attachment.mime,
+            &attachment.name,
+            &attachment.data
         )
-        .bind(thread_id.as_str())
-        .bind(&attachment.digest)
-        .bind(&attachment.mime)
-        .bind(&attachment.name)
-        .bind(&attachment.data)
         .execute(&mut *conn)
         .await?;
-        let row = sqlx::query_as::<_, AttachmentRefRow>(
-            "SELECT mime, name, length(data) AS size FROM attachments
-             WHERE thread_id = ?1 AND digest = ?2",
+        let row = sqlx::query_as!(
+            AttachmentRefRow,
+            "SELECT mime, name, length(data) AS \"size!: i64\" FROM attachments
+             WHERE thread_id = ? AND digest = ?",
+            thread_id.as_str(),
+            &attachment.digest
         )
-        .bind(thread_id.as_str())
-        .bind(&attachment.digest)
         .fetch_one(&mut *conn)
         .await?;
         references.push(AttachmentRef {
@@ -1419,12 +1442,14 @@ async fn copy_fork_entries(
     thread_id: &ThreadId,
     up_to_seq: Option<i64>,
 ) -> Result<(), StoreError> {
-    let entries = sqlx::query_as::<_, EntryRow>(
+    let entries = sqlx::query_as!(
+        EntryRow,
         "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
-         WHERE thread_id = ?1 AND (?2 IS NULL OR seq <= ?2) ORDER BY seq ASC",
+         WHERE thread_id = ? AND (? IS NULL OR seq <= ?) ORDER BY seq ASC",
+        source.as_str(),
+        up_to_seq,
+        up_to_seq
     )
-    .bind(source.as_str())
-    .bind(up_to_seq)
     .fetch_all(&mut *conn)
     .await?;
     let mut attachments = Vec::new();
@@ -1432,28 +1457,29 @@ async fn copy_fork_entries(
         let data: EntryData = serde_json::from_str(&entry.data_json)?;
         remember_attachments(&data, &mut attachments);
         let entry_id = EntryId::new();
-        let seq: i64 = sqlx::query_scalar(
+        let seq = sqlx::query_scalar!(
             "INSERT INTO entries (id, thread_id, turn_id, data_json, created_at)
-             VALUES (?1, ?2, NULL, ?3, ?4) RETURNING seq",
+             VALUES (?, ?, NULL, ?, ?) RETURNING seq",
+            entry_id.as_str(),
+            thread_id.as_str(),
+            &entry.data_json,
+            entry.created_at
         )
-        .bind(entry_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(&entry.data_json)
-        .bind(entry.created_at)
         .fetch_one(&mut *conn)
-        .await?;
+        .await?
+        .ok_or_else(|| StoreError::Corrupt("entry insert returned no seq".to_owned()))?;
         let text = search_text(&data);
         replace_entry_fts(conn, seq, text.as_deref()).await?;
     }
     for digest in &attachments {
-        sqlx::query(
+        sqlx::query!(
             "INSERT OR IGNORE INTO attachments (thread_id, digest, mime, name, data)
-             SELECT ?1, digest, mime, name, data FROM attachments
-             WHERE thread_id = ?2 AND digest = ?3",
+             SELECT ?, digest, mime, name, data FROM attachments
+             WHERE thread_id = ? AND digest = ?",
+            thread_id.as_str(),
+            source.as_str(),
+            digest
         )
-        .bind(thread_id.as_str())
-        .bind(source.as_str())
-        .bind(digest)
         .execute(&mut *conn)
         .await?;
     }
@@ -1472,30 +1498,32 @@ async fn insert_thread(
         .as_ref()
         .map(|parent| parent.thread_id.as_str());
     let now = now_ms();
-    let row = sqlx::query_as::<_, ThreadRow>(
+    sqlx::query!(
         "INSERT INTO threads
          (id, title, repo, cwd, worktree, harness, model, options_json, permissions,
           session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?15)
-         RETURNING *",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+        thread.id.as_str(),
+        &thread.title,
+        &thread.repo,
+        &thread.cwd,
+        thread.worktree.as_deref(),
+        thread.harness.as_deref(),
+        thread.model.as_deref(),
+        &options_json,
+        &permissions,
+        thread.session_id.as_deref(),
+        parent_env,
+        parent_id,
+        thread.bot.as_deref(),
+        now,
+        now
     )
-    .bind(thread.id.as_str())
-    .bind(&thread.title)
-    .bind(&thread.repo)
-    .bind(&thread.cwd)
-    .bind(thread.worktree.as_deref())
-    .bind(thread.harness.as_deref())
-    .bind(thread.model.as_deref())
-    .bind(&options_json)
-    .bind(&permissions)
-    .bind(thread.session_id.as_deref())
-    .bind(parent_env)
-    .bind(parent_id)
-    .bind(thread.bot.as_deref())
-    .bind(now)
-    .bind(now)
-    .fetch_one(&mut *conn)
+    .execute(&mut *conn)
     .await?;
+    let row = fetch_thread_row(conn, thread.id.as_str())
+        .await?
+        .ok_or_else(|| StoreError::NoThread(thread.id))?;
     Ok(row)
 }
 
@@ -1503,17 +1531,18 @@ async fn fetch_thread_row(
     conn: &mut SqliteConnection,
     id: &str,
 ) -> Result<Option<ThreadRow>, StoreError> {
-    sqlx::query_as::<_, ThreadRow>(THREAD_BY_ID_SQL)
-        .bind(id)
+    sqlx::query_as!(
+    ThreadRow,
+    "SELECT t.*, EXISTS (SELECT 1 FROM turns r WHERE r.thread_id = t.id AND r.status = 'running') AS \"running!: i64\", (SELECT r.status FROM turns r WHERE r.thread_id = t.id AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted') AND (r.status <> 'cancelled' OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = r.id)) ORDER BY r.seq DESC LIMIT 1) AS \"last_status?: String\" FROM threads t WHERE t.id = ?",
+    id
+)
         .fetch_optional(&mut *conn)
         .await
         .map_err(StoreError::from)
 }
 
 async fn touch_thread(conn: &mut SqliteConnection, id: &str, at: i64) -> Result<u64, StoreError> {
-    let result = sqlx::query("UPDATE threads SET updated_at = ?1 WHERE id = ?2")
-        .bind(at)
-        .bind(id)
+    let result = sqlx::query!("UPDATE threads SET updated_at = ? WHERE id = ?", at, id)
         .execute(&mut *conn)
         .await?;
     Ok(result.rows_affected())
@@ -1524,16 +1553,19 @@ async fn replace_entry_fts(
     seq: i64,
     text: Option<&str>,
 ) -> Result<(), StoreError> {
-    let sql = if text.is_some() {
-        "INSERT OR REPLACE INTO entries_fts (rowid, text) VALUES (?1, ?2)"
-    } else {
-        "DELETE FROM entries_fts WHERE rowid = ?1"
-    };
-    let mut query = sqlx::query(sql).bind(seq);
     if let Some(text) = text {
-        query = query.bind(text);
+        sqlx::query!(
+            "INSERT OR REPLACE INTO entries_fts (rowid, text) VALUES (?, ?)",
+            seq,
+            text
+        )
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query!("DELETE FROM entries_fts WHERE rowid = ?", seq)
+            .execute(&mut *conn)
+            .await?;
     }
-    query.execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -1581,22 +1613,26 @@ async fn upsert_entry_conn(
     let data_json = serde_json::to_string(&data)?;
     let text = search_text(&data);
     let turn_key = turn_id.as_ref().map(TurnId::as_str);
-    let row = sqlx::query_as::<_, EntryStamp>(
+    let row = sqlx::query_as!(
+        EntryStamp,
         "INSERT INTO entries (id, thread_id, turn_id, data_json, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?5
-         WHERE ?3 IS NULL OR EXISTS (
-             SELECT 1 FROM turns WHERE id = ?3 AND thread_id = ?2
+         SELECT ?, ?, ?, ?, ?
+         WHERE ? IS NULL OR EXISTS (
+             SELECT 1 FROM turns WHERE id = ? AND thread_id = ?
          )
          ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json
          WHERE entries.thread_id = excluded.thread_id
            AND entries.turn_id IS excluded.turn_id
          RETURNING seq, created_at",
+        id.as_str(),
+        thread_id.as_str(),
+        turn_key,
+        &data_json,
+        now_ms(),
+        turn_key,
+        turn_key,
+        thread_id.as_str()
     )
-    .bind(id.as_str())
-    .bind(thread_id.as_str())
-    .bind(turn_key)
-    .bind(&data_json)
-    .bind(now_ms())
     .fetch_optional(&mut *conn)
     .await?;
     let Some(stamp) = row else {
@@ -1625,11 +1661,12 @@ async fn outcome_for(pool: &SqlitePool, summary: &TurnSummary) -> Result<WaitOut
 }
 
 async fn final_answer(pool: &SqlitePool, turn_id: &str) -> Result<Option<String>, StoreError> {
-    let rows: Vec<String> =
-        sqlx::query_scalar("SELECT data_json FROM entries WHERE turn_id = ?1 ORDER BY seq DESC")
-            .bind(turn_id)
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<String> = sqlx::query_scalar!(
+        "SELECT data_json FROM entries WHERE turn_id = ? ORDER BY seq DESC",
+        turn_id
+    )
+    .fetch_all(pool)
+    .await?;
     for json in rows {
         if let EntryData::Text { text } = serde_json::from_str::<EntryData>(&json)? {
             return Ok(Some(text));
@@ -1656,20 +1693,21 @@ async fn insert_turn(
     if touch_thread(conn, thread_id.as_str(), created_at).await? == 0 {
         return Err(StoreError::NoThread(thread_id));
     }
-    let seq: i64 = sqlx::query_scalar(
+    let seq = sqlx::query_scalar!(
         "INSERT INTO turns
          (id, thread_id, status, prompt_json, origin, reply_to, created_at)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6)
+         VALUES (?, ?, 'queued', ?, ?, ?, ?)
          RETURNING seq",
+        turn_id.as_str(),
+        thread_id.as_str(),
+        &prompt_json,
+        enum_text(&origin)?,
+        reply_to,
+        created_at
     )
-    .bind(turn_id.as_str())
-    .bind(thread_id.as_str())
-    .bind(&prompt_json)
-    .bind(enum_text(&origin)?)
-    .bind(reply_to)
-    .bind(created_at)
     .fetch_one(&mut *conn)
-    .await?;
+    .await?
+    .ok_or_else(|| StoreError::Corrupt("turn insert returned no seq".to_owned()))?;
     Ok(TurnSummary {
         id: turn_id,
         thread_id,
@@ -1691,19 +1729,23 @@ async fn consume_timer(
 ) -> Result<bool, StoreError> {
     let result = match next_due_at {
         Some(due_at) => {
-            sqlx::query("UPDATE timers SET due_at = ?1 WHERE id = ?2 AND due_at = ?3")
-                .bind(due_at)
-                .bind(timer.id.as_str())
-                .bind(timer.due_at)
-                .execute(&mut *conn)
-                .await?
+            sqlx::query!(
+                "UPDATE timers SET due_at = ? WHERE id = ? AND due_at = ?",
+                due_at,
+                timer.id.as_str(),
+                timer.due_at
+            )
+            .execute(&mut *conn)
+            .await?
         }
         None => {
-            sqlx::query("DELETE FROM timers WHERE id = ?1 AND due_at = ?2")
-                .bind(timer.id.as_str())
-                .bind(timer.due_at)
-                .execute(&mut *conn)
-                .await?
+            sqlx::query!(
+                "DELETE FROM timers WHERE id = ? AND due_at = ?",
+                timer.id.as_str(),
+                timer.due_at
+            )
+            .execute(&mut *conn)
+            .await?
         }
     };
     Ok(result.rows_affected() == 1)
@@ -1717,17 +1759,18 @@ async fn fetch_turns_for(
     let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
         return Ok(Vec::new());
     };
-    let rows = sqlx::query_as::<_, TurnRow>(
+    let rows = sqlx::query_as!(
+        TurnRow,
         "SELECT * FROM turns
          WHERE id IN (
              SELECT turn_id FROM entries
-             WHERE thread_id = ?1 AND seq BETWEEN ?2 AND ?3
+             WHERE thread_id = ? AND seq BETWEEN ? AND ?
          )
          ORDER BY seq ASC",
+        thread_id.as_str(),
+        first.seq,
+        last.seq
     )
-    .bind(thread_id.as_str())
-    .bind(first.seq)
-    .bind(last.seq)
     .fetch_all(&mut *conn)
     .await?;
     map_rows(rows, TurnRow::into_summary)
@@ -1739,16 +1782,20 @@ async fn turn_status_error(
     thread_id: Option<&ThreadId>,
     expected: &str,
 ) -> StoreError {
-    let query = if thread_id.is_some() {
-        "SELECT status FROM turns WHERE id = ?1 AND thread_id = ?2"
+    let status: sqlx::Result<Option<String>> = if let Some(thread_id) = thread_id {
+        sqlx::query_scalar!(
+            "SELECT status FROM turns WHERE id = ? AND thread_id = ?",
+            id.as_str(),
+            thread_id.as_str()
+        )
+        .fetch_optional(&mut *conn)
+        .await
     } else {
-        "SELECT status FROM turns WHERE id = ?1"
+        sqlx::query_scalar!("SELECT status FROM turns WHERE id = ?", id.as_str())
+            .fetch_optional(&mut *conn)
+            .await
     };
-    let mut request = sqlx::query_scalar::<_, String>(query).bind(id.as_str());
-    if let Some(thread_id) = thread_id {
-        request = request.bind(thread_id.as_str());
-    }
-    match request.fetch_optional(&mut *conn).await {
+    match status {
         Ok(Some(status)) => StoreError::Invalid(format!("turn {id} is {status}, not {expected}")),
         Ok(None) => StoreError::NoTurn(id.clone()),
         Err(error) => StoreError::from(error),
@@ -1762,16 +1809,17 @@ async fn insert_child(
     dedup_key: Option<&str>,
     title: &str,
 ) -> Result<Option<ChildRow>, StoreError> {
-    sqlx::query_as::<_, ChildRow>(
+    sqlx::query_as!(
+        ChildRow,
         "INSERT INTO children (parent_id, env, child_id, dedup_key, title, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING RETURNING *",
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING *",
+        parent_id.as_str(),
+        &child.env,
+        child.thread_id.as_str(),
+        dedup_key,
+        title,
+        now_ms()
     )
-    .bind(parent_id.as_str())
-    .bind(&child.env)
-    .bind(child.thread_id.as_str())
-    .bind(dedup_key)
-    .bind(title)
-    .bind(now_ms())
     .fetch_optional(&mut *conn)
     .await
     .map_err(StoreError::from)
@@ -1783,17 +1831,20 @@ async fn fetch_child(
     child: &ThreadRef,
     dedup_key: Option<&str>,
 ) -> Result<ChildRow, StoreError> {
-    sqlx::query_as::<_, ChildRow>(
+    sqlx::query_as!(
+        ChildRow,
         "SELECT * FROM children
-         WHERE parent_id = ?1
-           AND ((env = ?2 AND child_id = ?3) OR dedup_key = ?4)
-         ORDER BY (env = ?2 AND child_id = ?3) DESC
+         WHERE parent_id = ?
+           AND ((env = ? AND child_id = ?) OR dedup_key = ?)
+         ORDER BY (env = ? AND child_id = ?) DESC
          LIMIT 1",
+        parent_id.as_str(),
+        &child.env,
+        child.thread_id.as_str(),
+        dedup_key,
+        &child.env,
+        child.thread_id.as_str()
     )
-    .bind(parent_id.as_str())
-    .bind(&child.env)
-    .bind(child.thread_id.as_str())
-    .bind(dedup_key)
     .fetch_one(&mut *conn)
     .await
     .map_err(StoreError::from)
@@ -1809,7 +1860,7 @@ fn max_attachment_encoded_bytes() -> usize {
     usize::try_from(MAX_ATTACHMENT_BYTES).map_or(usize::MAX, |bytes| bytes.div_ceil(3) * 4)
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct ThreadRow {
     id: String,
     title: String,
@@ -1828,9 +1879,7 @@ struct ThreadRow {
     unread: i64,
     created_at: i64,
     updated_at: i64,
-    #[sqlx(default)]
     running: i64,
-    #[sqlx(default)]
     last_status: Option<String>,
 }
 
@@ -1882,7 +1931,7 @@ impl ThreadRow {
     }
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct TurnRow {
     seq: i64,
     id: String,
@@ -1923,7 +1972,7 @@ impl TurnRow {
     }
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct EntryRow {
     seq: i64,
     id: String,
@@ -1950,27 +1999,27 @@ impl EntryRow {
     }
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct EntryStamp {
     seq: i64,
     created_at: i64,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct AttachmentRow {
     mime: String,
     name: String,
     data: Vec<u8>,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct AttachmentRefRow {
     mime: String,
     name: String,
     size: i64,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct SearchRow {
     id: String,
     seq: i64,
@@ -1997,7 +2046,7 @@ impl SearchRow {
     }
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct TimerRow {
     id: String,
     bot: String,
@@ -2021,7 +2070,7 @@ impl TimerRow {
     }
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct ChildRow {
     parent_id: String,
     env: String,

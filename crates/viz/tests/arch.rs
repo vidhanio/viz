@@ -213,6 +213,54 @@ fn contains_shared_lock(line: &str) -> bool {
     rest.contains("Mutex<") || rest.contains("RwLock<")
 }
 
+/// Server SQLite statements must be checked at compile time. Runtime query
+/// constructors are only allowed for genuinely dynamic SQL with an explicit
+/// rationale comment on the preceding line.
+#[test]
+fn sqlx_queries_are_compile_time_checked() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("crates/viz-server/src"), &mut files);
+    let forbidden = [
+        "sqlx::query(",
+        "sqlx::query::<",
+        "sqlx::query_as(",
+        "sqlx::query_as::<",
+        "sqlx::query_scalar(",
+        "sqlx::query_scalar::<",
+        "sqlx::query_unchecked!",
+        "sqlx::query_as_unchecked!",
+        "sqlx::query_scalar_unchecked!",
+    ];
+    let mut violations = Vec::new();
+    for path in files {
+        let content = fs::read_to_string(&path).expect("read source file");
+        let lines: Vec<&str> = content.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if !forbidden.iter().any(|pattern| line.contains(pattern)) {
+                continue;
+            }
+            let previous = index
+                .checked_sub(1)
+                .and_then(|previous| lines.get(previous))
+                .map_or("", |line| line.trim());
+            if !previous.starts_with("// sqlx: dynamic because ") {
+                let rel = path.strip_prefix(&root).unwrap_or(&path);
+                violations.push(format!("{}:{}: {}", rel.display(), index + 1, trimmed));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "unchecked SQLx queries found in viz-server/src:\n{}",
+        violations.join("\n")
+    );
+}
+
 /// Anti-golf invariant: never disable rustfmt with `#[rustfmt::skip]`.
 #[test]
 fn no_rustfmt_skip_in_crates() {
