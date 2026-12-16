@@ -2,10 +2,13 @@
 
 use std::{
     fs,
-    io::{BufRead as _, BufReader, Write as _},
-    os::unix::net::UnixStream,
+    io::{self, BufRead as _, BufReader, Read as _, Write as _},
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _},
+        unix::{net::UnixStream, process::CommandExt as _},
+    },
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -185,6 +188,101 @@ impl Sandbox {
             .to_owned())
     }
 
+    #[expect(
+        unsafe_code,
+        clippy::undocumented_unsafe_blocks,
+        clippy::too_many_lines,
+        reason = "spawning a real PTY requires openpty/termios libc calls"
+    )]
+    pub fn spawn_tui_pty(&self, thread: &str, visual: Option<&Path>) -> Result<PtySession> {
+        let (mut master_fd, mut slave_fd) = (0, 0);
+        // SAFETY: openpty initializes both descriptors on success.
+        let rc = unsafe {
+            libc::openpty(
+                &raw mut master_fd,
+                &raw mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        ensure!(rc == 0, "openpty: {}", io::Error::last_os_error());
+        // SAFETY: successful openpty returned owned file descriptors.
+        let master = unsafe { fs::File::from_raw_fd(master_fd) };
+        // SAFETY: successful openpty returned owned file descriptors.
+        let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
+        // SAFETY: termios is plain old data; tcgetattr fills it.
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: slave is a valid pty descriptor and original is writable.
+        ensure!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut original) } == 0,
+            "tcgetattr: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: fcntl reads/writes flags on a valid descriptor.
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        ensure!(flags >= 0, "fcntl get: {}", io::Error::last_os_error());
+        // SAFETY: fcntl sets O_NONBLOCK on the master side.
+        ensure!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK,) }
+                >= 0,
+            "fcntl set: {}",
+            io::Error::last_os_error()
+        );
+        let mut window = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: slave is a valid pty descriptor and window is initialized.
+        ensure!(
+            unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &mut window) } == 0,
+            "TIOCSWINSZ: {}",
+            io::Error::last_os_error()
+        );
+        let stdin = slave.try_clone().context("clone pty slave")?;
+        let stdout = slave.try_clone().context("clone pty slave")?;
+        let stderr = slave.try_clone().context("clone pty slave")?;
+        let mut command = self.base_command();
+        command
+            .arg("--config")
+            .arg(&self.config)
+            .arg("tui")
+            .arg("--thread")
+            .arg(thread);
+        if let Some(visual) = visual {
+            command.env("VISUAL", visual);
+        }
+        command
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        // SAFETY: pre_exec runs in the child; setsid and TIOCSCTTY make the
+        // pty the controlling terminal for crossterm's event stream.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().context("spawn viz tui on pty")?;
+        Ok(PtySession {
+            child,
+            master,
+            slave,
+            original,
+            output: Vec::new(),
+            dsr_answered: false,
+            da1_answered: false,
+        })
+    }
+
     pub fn command_output(&self, args: &[&str]) -> Result<std::process::Output> {
         self.command(false, args)
             .output()
@@ -328,4 +426,120 @@ impl Drop for McpProcess {
 fn toml_string(value: &Path) -> Result<String> {
     let text = value.to_str().context("sandbox path is not UTF-8")?;
     Ok(serde_json::to_string(text)?)
+}
+
+/// Real terminal client driven through a pseudo-terminal.
+pub struct PtySession {
+    child: Child,
+    master: fs::File,
+    slave: fs::File,
+    original: libc::termios,
+    output: Vec<u8>,
+    dsr_answered: bool,
+    da1_answered: bool,
+}
+
+impl PtySession {
+    pub fn drain(&mut self) -> Result<()> {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match self.master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => self.output.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error).context("read pty output"),
+            }
+        }
+        let contains = |needle: &[u8]| {
+            self.output
+                .windows(needle.len())
+                .any(|window| window == needle)
+        };
+        if !self.dsr_answered && contains(b"\x1b[6n") {
+            self.master
+                .write_all(b"\x1b[1;1R")
+                .context("answer pty cursor query")?;
+            self.dsr_answered = true;
+        }
+        if !self.da1_answered && contains(b"\x1b[c") {
+            self.master
+                .write_all(b"\x1b[?1;2c")
+                .context("answer pty device attributes")?;
+            self.da1_answered = true;
+        }
+        Ok(())
+    }
+
+    pub fn wait_output(&mut self, needle: &[u8], timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.drain()?;
+            if self
+                .output
+                .windows(needle.len())
+                .any(|window| window == needle)
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for terminal output {:?}; got:\n{}",
+                    String::from_utf8_lossy(needle),
+                    String::from_utf8_lossy(&self.output)
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        self.master.write_all(bytes).context("write pty input")?;
+        self.master.flush().context("flush pty input")?;
+        Ok(())
+    }
+
+    pub fn wait_exit(&mut self, timeout: Duration) -> Result<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.drain()?;
+            if let Some(status) = self.child.try_wait().context("poll pty child")? {
+                self.drain()?;
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let _ignored = self.child.kill();
+                let _ignored = self.child.wait();
+                bail!(
+                    "timed out waiting for tui exit; output:\n{}",
+                    String::from_utf8_lossy(&self.output)
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
+
+    #[expect(
+        unsafe_code,
+        clippy::undocumented_unsafe_blocks,
+        reason = "read termios after PTY child exit with libc"
+    )]
+    pub fn termios_restored(&self) -> Result<bool> {
+        // SAFETY: slave is a valid pty descriptor and current is writable.
+        let mut current: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: slave is a valid pty descriptor.
+        ensure!(
+            unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &raw mut current) } == 0,
+            "tcgetattr after exit: {}",
+            io::Error::last_os_error()
+        );
+        Ok(current.c_iflag == self.original.c_iflag
+            && current.c_oflag == self.original.c_oflag
+            && current.c_cflag == self.original.c_cflag
+            && current.c_lflag == self.original.c_lflag)
+    }
 }

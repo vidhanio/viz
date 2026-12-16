@@ -11,6 +11,8 @@ publish.workspace = true
 backon.workspace = true
 nucleo-matcher.workspace = true
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+similar.workspace = true
 serde-saphyr.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

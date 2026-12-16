@@ -8,7 +8,7 @@ use support::{
 };
 use tokio::sync::mpsc;
 use viz_client::{
-    MentionKind, MentionSources, WorkspaceClient, mention_token,
+    MentionItem, MentionKind, MentionSources, WorkspaceClient, mention_token,
     protocol::{FileEntry, FileEntryKind, Request, ThreadId, ThreadSummary},
     rank_mentions, short_thread_id,
 };
@@ -327,4 +327,40 @@ fn thread_mentions_insert_full_ids_for_shared_uuidv7_prefix() {
             .iter()
             .all(|item| item.detail.as_deref() == Some(short_thread_id(&first).as_str()))
     );
+}
+
+#[test]
+fn completion_insert_adds_a_trailing_space_except_for_directories() {
+    let file = MentionItem {
+        kind: MentionKind::File {
+            path: "src/view.rs".into(),
+            kind: FileEntryKind::File,
+        },
+        label: "view.rs".into(),
+        detail: None,
+        insert: "@src/view.rs".into(),
+        score: 1,
+    };
+    assert_eq!(file.completion_insert(), "@src/view.rs ");
+    let directory = MentionItem {
+        kind: MentionKind::File {
+            path: "src".into(),
+            kind: FileEntryKind::Directory,
+        },
+        label: "src".into(),
+        detail: None,
+        insert: "@src/".into(),
+        score: 1,
+    };
+    assert_eq!(directory.completion_insert(), "@src/");
+    let thread = MentionItem {
+        kind: MentionKind::Thread {
+            id: ThreadId::new(),
+        },
+        label: "Thread".into(),
+        detail: None,
+        insert: "@thr_x".into(),
+        score: 1,
+    };
+    assert_eq!(thread.completion_insert(), "@thr_x ");
 }

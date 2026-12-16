@@ -30,6 +30,24 @@ pub struct MentionItem {
     pub score: u32,
 }
 
+impl MentionItem {
+    /// Text inserted into the composer when this candidate is accepted.
+    #[must_use]
+    pub fn completion_insert(&self) -> String {
+        let trailing = match self.kind {
+            MentionKind::File {
+                kind: FileEntryKind::Directory,
+                ..
+            } => "",
+            MentionKind::File { .. }
+            | MentionKind::Thread { .. }
+            | MentionKind::Bot { .. }
+            | MentionKind::Model { .. } => " ",
+        };
+        format!("{}{trailing}", self.insert)
+    }
+}
+
 /// Sources ranked together for one `@` completion pass.
 #[derive(Debug, Clone, Copy)]
 pub struct MentionSources<'a> {

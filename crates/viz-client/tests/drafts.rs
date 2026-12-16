@@ -7,7 +7,7 @@ use std::time::Duration;
 use support::{ServerData, TestServer, fast_options, sample_thread, sample_turn};
 use tokio::sync::{mpsc, watch};
 use viz_client::{
-    Drafts, SendDraftError, WorkspaceClient,
+    Drafts, WorkspaceClient,
     protocol::{Request, RpcError, ThreadId, TurnId, TurnStatus},
 };
 use viz_config::StateRoot;
@@ -117,10 +117,10 @@ async fn send_draft_failure_preserves_and_success_clears() {
     drafts.set(&thread.id, "fix bug").await.expect("set draft");
 
     let error = client
-        .send_draft(&drafts, thread.id.clone(), Vec::new())
+        .send_draft(&drafts, thread.id.clone(), "fix bug", Vec::new())
         .await
         .expect_err("send fails");
-    assert!(matches!(error, SendDraftError::Send(_)));
+    assert!(matches!(error, viz_client::Error::Rpc(_)));
     assert_eq!(
         drafts.get(&thread.id).await.expect("get draft"),
         Some("fix bug".into())
@@ -133,7 +133,7 @@ async fn send_draft_failure_preserves_and_success_clears() {
     success.send_result = Ok(turn.clone());
     server.update(success);
     let sent = client
-        .send_draft(&drafts, thread.id.clone(), Vec::new())
+        .send_draft(&drafts, thread.id.clone(), "fix bug", Vec::new())
         .await
         .expect("send succeeds");
     assert_eq!(sent.turn, turn);
@@ -169,7 +169,7 @@ async fn send_draft_keeps_newer_edit_during_pending_send() {
     let drafts = Drafts::open(directory.path().join("drafts"));
     drafts.set(&thread.id, "original").await.expect("set draft");
 
-    let send_future = client.send_draft(&drafts, thread.id.clone(), Vec::new());
+    let send_future = client.send_draft(&drafts, thread.id.clone(), "original", Vec::new());
     let edit_future = async {
         wait_thread_send(&mut log_rx).await;
         drafts.set(&thread.id, "edited").await.expect("edit draft");
@@ -181,6 +181,64 @@ async fn send_draft_keeps_newer_edit_during_pending_send() {
     assert_eq!(
         drafts.get(&thread.id).await.expect("get draft"),
         Some("edited".into())
+    );
+}
+
+#[tokio::test]
+async fn captured_text_is_sent_and_only_matching_draft_is_cleared() {
+    let thread = sample_thread(ThreadId::new(), "Draft target");
+    let mut data = ServerData::new(thread.clone());
+    data.send_result = Ok(sample_turn(
+        &thread.id,
+        TurnId::new(),
+        1,
+        TurnStatus::Queued,
+        "captured",
+    ));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let directory = tempfile::tempdir().expect("tempdir");
+    let drafts = Drafts::open(directory.path().join("drafts"));
+    drafts.set(&thread.id, "newer").await.expect("set draft");
+
+    let sent = client
+        .send_draft(&drafts, thread.id.clone(), "captured", Vec::new())
+        .await
+        .expect("send succeeds");
+    assert!(sent.clear_error.is_none());
+    assert_eq!(sent_texts(&mut log_rx), vec!["captured".to_owned()]);
+    assert_eq!(
+        drafts.get(&thread.id).await.expect("get draft"),
+        Some("newer".into()),
+        "a newer edit must survive acceptance of the captured text"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_draft_write_preserves_existing_draft_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let folder = directory.path().join("drafts");
+    std::fs::create_dir(&folder).expect("drafts dir");
+    let drafts = Drafts::open(&folder);
+    let thread = ThreadId::new();
+    drafts.set(&thread, "keep me").await.expect("initial draft");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500))
+        .expect("read-only drafts dir");
+    let failed = drafts.set(&thread, "lost update").await;
+    let read = std::fs::read_to_string(drafts.path(&thread)).ok();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+        .expect("restore drafts dir");
+    assert!(failed.is_err(), "read-only directory rejects writes");
+    assert_eq!(read.as_deref(), Some("keep me"));
+    assert_eq!(
+        drafts.get(&thread).await.expect("get preserved"),
+        Some("keep me".into())
     );
 }
 
@@ -207,7 +265,7 @@ async fn send_draft_surfaces_clear_error_after_acceptance() {
     drafts.set(&thread.id, "original").await.expect("set draft");
     let path = drafts.path(&thread.id);
 
-    let send_future = client.send_draft(&drafts, thread.id.clone(), Vec::new());
+    let send_future = client.send_draft(&drafts, thread.id.clone(), "original", Vec::new());
     let sabotage = async {
         wait_thread_send(&mut log_rx).await;
         std::fs::remove_file(&path).expect("remove draft file");
@@ -217,4 +275,75 @@ async fn send_draft_surfaces_clear_error_after_acceptance() {
     let (sent, ()) = tokio::join!(send_future, sabotage);
     let sent = sent.expect("accepted prompt");
     assert!(sent.clear_error.is_some());
+}
+
+#[tokio::test]
+async fn draft_slot_blocks_switch_when_flush_fails() {
+    use std::sync::Arc;
+
+    use viz_client::DraftSlot;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let folder = directory.path().join("drafts");
+    let drafts = Arc::new(Drafts::open(&folder));
+    let first = ThreadId::new();
+    let second = ThreadId::new();
+    let mut slot = DraftSlot::new(Arc::clone(&drafts));
+    let loaded = slot
+        .switch(first.clone(), "", None)
+        .await
+        .expect("first switch");
+    assert_eq!(loaded.text, "");
+    assert_eq!(slot.active(), Some(&first));
+    slot.flush("saved").await.expect("flush saved");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        drafts
+            .set(&second, "second draft")
+            .await
+            .expect("second draft");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only drafts dir");
+        let failed = slot.switch(second.clone(), "unsaved edit", None).await;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+            .expect("restore drafts dir");
+        assert!(failed.is_err(), "failed flush must block switching");
+        assert_eq!(slot.active(), Some(&first), "previous draft stays active");
+        assert_eq!(
+            drafts.get(&first).await.expect("get first"),
+            Some("saved".into())
+        );
+    }
+}
+
+#[tokio::test]
+async fn draft_slot_persists_initial_prompt_and_keeps_loaded_draft() {
+    use std::sync::Arc;
+
+    use viz_client::DraftSlot;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let drafts = Arc::new(Drafts::open(directory.path().join("drafts")));
+    let thread = ThreadId::new();
+    let mut slot = DraftSlot::new(Arc::clone(&drafts));
+    let text = slot
+        .switch(thread.clone(), "", Some("initial prompt"))
+        .await
+        .expect("switch");
+    assert_eq!(text.text, "initial prompt");
+    assert_eq!(
+        drafts.get(&thread).await.expect("persisted"),
+        Some("initial prompt".into())
+    );
+    slot.persist_capture(&thread, "captured")
+        .await
+        .expect("save captured");
+    assert_eq!(
+        drafts.get(&thread).await.expect("captured"),
+        Some("captured".into())
+    );
+    slot.accepted(&thread, "captured", false);
+    assert_eq!(slot.active(), Some(&thread));
 }

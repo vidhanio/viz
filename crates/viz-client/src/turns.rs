@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use viz_protocol::{Entry, TurnId, TurnSummary};
+use viz_protocol::{Entry, TurnId, TurnOrigin, TurnStatus, TurnSummary};
 
 /// One turn's entries paired with its summary, when available.
 #[derive(Debug, Clone, PartialEq)]
@@ -10,6 +10,40 @@ pub struct TurnGroup<'a> {
     pub turn_id: Option<&'a TurnId>,
     pub summary: Option<&'a TurnSummary>,
     pub entries: Vec<&'a Entry>,
+}
+
+impl TurnGroup<'_> {
+    /// Origin label of this group's turn summary.
+    #[must_use]
+    pub fn origin_label(&self) -> Option<&'static str> {
+        self.summary.map(|summary| origin_label(summary.origin))
+    }
+
+    /// Status label of this group's turn summary.
+    #[must_use]
+    pub fn status_label(&self) -> Option<&'static str> {
+        self.summary.map(|summary| status_label(summary.status))
+    }
+}
+
+const fn origin_label(origin: TurnOrigin) -> &'static str {
+    match origin {
+        TurnOrigin::User => "user",
+        TurnOrigin::Agent => "agent",
+        TurnOrigin::Discord => "discord",
+        TurnOrigin::Timer => "timer",
+    }
+}
+
+const fn status_label(status: TurnStatus) -> &'static str {
+    match status {
+        TurnStatus::Queued => "queued",
+        TurnStatus::Running => "running",
+        TurnStatus::Completed => "completed",
+        TurnStatus::Failed => "failed",
+        TurnStatus::Cancelled => "cancelled",
+        TurnStatus::Interrupted => "interrupted",
+    }
 }
 
 /// Groups ordered `entries` by turn and pairs each group with its summary.

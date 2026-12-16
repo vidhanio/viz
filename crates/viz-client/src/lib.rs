@@ -12,6 +12,8 @@ pub mod completion;
 pub mod config;
 pub mod draft;
 mod error;
+pub mod presentation;
+pub mod question;
 pub mod theme;
 pub mod turns;
 pub mod workspace;
@@ -21,17 +23,18 @@ pub use viz_protocol as protocol;
 pub use viz_rpc::{Endpoint, SocketPath};
 
 pub use crate::{
-    client::{
-        ClientOptions, ClientState, ConnectionStatus, Notice, SendDraftError, SentDraft,
-        WorkspaceClient,
-    },
+    client::{ClientOptions, ClientState, ConnectionStatus, Notice, SentDraft, WorkspaceClient},
     completion::{
         MentionItem, MentionKind, MentionSources, MentionToken, mention_token, rank_mentions,
         short_thread_id,
     },
     config::ClientConfig,
-    draft::{Drafts, DraftsError},
+    draft::{DraftSlot, Drafts, DraftsError, SwitchedDraft},
     error::{Error, Result},
+    presentation::{
+        DiffKind, DiffLine, DiffPreview, SubagentView, TOOL_OUTPUT_PREVIEW_LINES,
+        ToolOutputPreview, ToolView, outcome_label,
+    },
     turns::{TurnGroup, group_turns},
     workspace::{OverlayEntry, RepoGroup, StreamOverlay, ThreadView, Workspace},
 };

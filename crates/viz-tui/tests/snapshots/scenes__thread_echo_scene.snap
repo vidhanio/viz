@@ -1,0 +1,28 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: app.snapshot()
+---
+ viz · test          │ Echo scene · idle
+  ▾ work             │  ── user · completed ───────────────────────────────────
+ ▸  Echo scene       │▸ hello
+                     │• echo: hello
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │┌ compose  · Ctrl+G $EDITOR ─────────────────────────────┐
+                     ││ Type a message · Enter send · Shift+Enter newline      │
+                     │└────────────────────────────────────────────────────────┘

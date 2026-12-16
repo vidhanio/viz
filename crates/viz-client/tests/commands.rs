@@ -6,7 +6,9 @@ use std::collections::HashSet;
 
 use support::sample_thread;
 use viz_client::{
-    commands::{COMMANDS, CommandId, Surface, lookup, parse, shadows},
+    commands::{
+        COMMANDS, CommandId, Surface, known, lookup, on, parse, shadows, slash_suggestions,
+    },
     protocol::SlashCommand,
 };
 
@@ -17,20 +19,57 @@ fn parses_names_aliases_args_and_surfaces() {
     assert_eq!(parsed.args, "");
     let alias = parse("/clear", Surface::DesktopSlash).expect("clear alias");
     assert_eq!(alias.command, CommandId::New);
-    let model = parse("/model  opus  ", Surface::TuiSlash).expect("model args");
+    let model = parse("/model  opus  ", Surface::DesktopSlash).expect("model args");
     assert_eq!(model.command, CommandId::Model);
     assert_eq!(model.args, "opus");
-    let search = parse("/find raft election", Surface::TuiSlash).expect("search");
-    assert_eq!(search.command, CommandId::Search);
-    assert_eq!(search.args, "raft election");
-    assert!(parse("/search raft", Surface::DesktopSlash).is_none());
+    let new = parse("/new fix the build", Surface::TuiSlash).expect("new");
+    assert_eq!(new.command, CommandId::New);
+    assert_eq!(new.args, "fix the build");
+    let stop = parse("/stop", Surface::TuiSlash).expect("stop");
+    assert_eq!(stop.command, CommandId::Stop);
+    assert_eq!(stop.args, "");
+    assert!(parse("/find raft election", Surface::DesktopSlash).is_none());
+    assert!(parse("/search raft", Surface::TuiSlash).is_none());
+    assert!(parse("/usage", Surface::TuiSlash).is_none());
     assert_eq!(
-        parse("/search raft", Surface::TuiSlash).map(|parsed| parsed.command),
-        Some(CommandId::Search)
+        parse("/usage", Surface::DesktopSlash).map(|parsed| parsed.command),
+        Some(CommandId::Usage)
     );
     assert!(parse("/nope", Surface::TuiSlash).is_none());
     assert!(parse("plain text", Surface::TuiSlash).is_none());
     assert!(parse("/model", Surface::DesktopPalette).is_none());
+}
+
+#[test]
+fn tui_surface_offers_only_implemented_commands_and_hides_the_rest() {
+    let ids: Vec<CommandId> = on(Surface::TuiSlash).map(|spec| spec.id).collect();
+    assert_eq!(ids, vec![CommandId::New, CommandId::Stop]);
+    assert!(lookup("search", Surface::TuiSlash).is_none());
+    assert!(lookup("usage", Surface::TuiSlash).is_none());
+    assert_eq!(known("model").map(|spec| spec.id), Some(CommandId::Model));
+    let harness = vec![
+        SlashCommand {
+            name: "compact".to_owned(),
+            description: Some("Compact context".to_owned()),
+        },
+        SlashCommand {
+            name: "model".to_owned(),
+            description: Some("Harness model command".to_owned()),
+        },
+    ];
+    let suggestions = slash_suggestions(Surface::TuiSlash, "", &harness);
+    let labels: Vec<&str> = suggestions.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, vec!["/new", "/stop", "/compact"]);
+    assert!(
+        suggestions[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("[prompt]"))
+    );
+    let filtered = slash_suggestions(Surface::TuiSlash, "st", &harness);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].label, "/stop");
+    assert_eq!(filtered[0].insert, "/stop ");
 }
 
 #[test]
@@ -48,6 +87,7 @@ fn command_table_and_shadowing_are_consistent() {
         CommandId::Name,
         CommandId::Session,
         CommandId::Diff,
+        CommandId::Usage,
         CommandId::Agents,
         CommandId::Cancel,
         CommandId::Continue,
@@ -70,7 +110,7 @@ fn command_table_and_shadowing_are_consistent() {
         }
     }
     assert_eq!(
-        lookup("harness", Surface::TuiSlash).map(|spec| spec.id),
+        lookup("harness", Surface::DesktopSlash).map(|spec| spec.id),
         Some(CommandId::Model)
     );
     let harness = SlashCommand {

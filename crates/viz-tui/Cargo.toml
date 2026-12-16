@@ -1,6 +1,6 @@
 [package]
 name = "viz-tui"
-description = "Terminal coding-agent client for viz"
+description = "Fullscreen alternate-screen terminal client for viz"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,30 +8,43 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-thiserror.workspace = true
 base64.workspace = true
-crossterm = { workspace = true, features = ["event-stream", "bracketed-paste"] }
+crossterm = { workspace = true, features = ["bracketed-paste", "event-stream"] }
 futures-util.workspace = true
+image = { version = "0.25", default-features = false, features = [
+  "png",
+  "jpeg",
+  "gif",
+  "webp",
+] }
+pulldown-cmark.workspace = true
 ratatui = { workspace = true, features = ["std", "crossterm_0_29"] }
-serde_json.workspace = true
-shlex.workspace = true
-similar.workspace = true
-tempfile.workspace = true
+ratatui-image = { version = "=13.0.0-rc.2", default-features = false, features = [
+  "crossterm",
+] }
+resvg = { version = "0.50", default-features = false }
 terminal-colorsaurus.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = [
-  "fs",
+  "io-util",
   "macros",
-  "process",
+  "net",
   "rt",
+  "rt-multi-thread",
   "sync",
   "time",
 ] }
-tracing.workspace = true
-tui-markdown.workspace = true
+tui-textarea = { package = "tui-textarea-2", version = "0.14" }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 viz-client.workspace = true
 viz-config.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+serde_json.workspace = true
+viz-server.workspace = true
 
 [lints]
 workspace = true

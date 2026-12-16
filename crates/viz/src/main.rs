@@ -8,7 +8,6 @@ mod remind;
 mod repo;
 mod search;
 mod thread;
-#[cfg(feature = "tui")]
 mod tui;
 mod usage;
 
@@ -181,15 +180,7 @@ fn run_tui(
     thread: Option<ThreadId>,
     prompt: Option<String>,
 ) -> Result<Exit> {
-    #[cfg(feature = "tui")]
-    {
-        block_on(tui::run(config, thread, prompt))
-    }
-    #[cfg(not(feature = "tui"))]
-    {
-        drop((config, thread, prompt));
-        Err(Error::NoTui)
-    }
+    block_on(tui::run(config, thread, prompt))
 }
 fn block_on(future: impl Future<Output = Result<Exit>>) -> Result<Exit> {
     let runtime = tokio::runtime::Builder::new_current_thread()

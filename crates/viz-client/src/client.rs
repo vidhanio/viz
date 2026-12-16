@@ -37,15 +37,6 @@ pub struct SentDraft {
     pub clear_error: Option<DraftsError>,
 }
 
-/// Failure before the server accepted a draft prompt.
-#[derive(Debug, thiserror::Error)]
-pub enum SendDraftError {
-    #[error(transparent)]
-    Drafts(#[from] DraftsError),
-    #[error(transparent)]
-    Send(#[from] Error),
-}
-
 /// Connection lifecycle of one environment's background task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -283,21 +274,22 @@ impl WorkspaceClient {
         .await
     }
 
-    /// Submits the thread's draft; clears the file only after `thread.send`
-    /// succeeds and only if the draft still matches the submitted text. Read
-    /// and clear failures are reported separately from send failures, so an
+    /// Submits captured draft `text`; clears the matching draft file only
+    /// after `thread.send` succeeds and only if the file still equals `text`.
+    /// Clear failures are reported separately from send failures, so an
     /// accepted prompt is never retried as if it failed.
     ///
     /// # Errors
-    /// Returns [`SendDraftError`] when the draft cannot be read or the prompt
-    /// is not accepted; the draft remains on disk in both cases.
+    /// Returns the send error when the prompt is not accepted; the draft
+    /// remains on disk.
     pub async fn send_draft(
         &self,
         drafts: &Drafts,
         id: ThreadId,
+        text: impl Into<String>,
         attachments: Vec<AttachmentInput>,
-    ) -> std::result::Result<SentDraft, SendDraftError> {
-        let submitted = drafts.get(&id).await?.unwrap_or_default();
+    ) -> Result<SentDraft> {
+        let submitted = text.into();
         let turn = self
             .send(id.clone(), submitted.clone(), attachments)
             .await?;

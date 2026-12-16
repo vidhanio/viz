@@ -6,12 +6,15 @@ use std::{
 };
 
 use viz_protocol::{
-    BotInfo, DeltaKind, Entry, EntryCursor, EntryId, HarnessInfo, HarnessOption, SlashCommand,
-    SubscriptionUsage, ThreadDetail, ThreadId, ThreadLiveState, ThreadStatus, ThreadSummary,
-    TurnStatus, TurnSummary, WorkspaceSnapshot,
+    BotInfo, DeltaKind, Entry, EntryCursor, EntryData, EntryId, HarnessInfo, HarnessOption,
+    Question, SlashCommand, SubscriptionUsage, ThreadDetail, ThreadId, ThreadLiveState,
+    ThreadStatus, ThreadSummary, ToolCall, TurnStatus, TurnSummary, WorkspaceSnapshot,
 };
 
-use crate::turns::{TurnGroup, contains_turn, find_turn, group_turns};
+use crate::{
+    presentation::{TOOL_OUTPUT_PREVIEW_LINES, ToolOutputPreview},
+    turns::{TurnGroup, contains_turn, find_turn, group_turns},
+};
 
 /// Ephemeral streaming text for one entry, split by delta kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,6 +153,72 @@ impl ThreadView {
     #[must_use]
     pub const fn overlay(&self) -> &StreamOverlay {
         &self.overlay
+    }
+
+    /// The tool call a pending permission question refers to, if loaded.
+    #[must_use]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only tool entries yield a permission tool"
+    )]
+    pub fn permission_tool(&self, question: &Question) -> Option<&ToolCall> {
+        let Question::Permission { tool, .. } = question else {
+            return None;
+        };
+        self.entries().iter().find_map(|entry| match &entry.data {
+            EntryData::Tool(call) if &entry.id == tool => Some(call),
+            _ => None,
+        })
+    }
+
+    /// Entry prose or reasoning with its streaming overlay appended.
+    #[must_use]
+    pub fn composed_text(&self, entry: &Entry) -> String {
+        let (kind, base) = match &entry.data {
+            EntryData::Text { text } => (DeltaKind::Text, text.as_str()),
+            EntryData::Thought { text } => (DeltaKind::Thought, text.as_str()),
+            EntryData::Prompt { .. }
+            | EntryData::Tool(_)
+            | EntryData::Error { .. }
+            | EntryData::Compaction { .. }
+            | EntryData::TaskResult { .. } => return String::new(),
+        };
+        let mut text = base.to_owned();
+        if let Some(overlay) = self.overlay.get(&entry.id) {
+            text.push_str(overlay.text(kind));
+        }
+        text
+    }
+
+    /// Tool output including its streaming overlay, bounded for preview.
+    #[must_use]
+    pub fn tool_output_preview(&self, entry_id: &EntryId, call: &ToolCall) -> ToolOutputPreview {
+        let mut output = call.output.clone().unwrap_or_default();
+        if let Some(overlay) = self.overlay.get(entry_id) {
+            output.push_str(overlay.text(DeltaKind::ToolOutput));
+        }
+        if output.is_empty() {
+            return ToolOutputPreview::default();
+        }
+        let total = output.split('\n').count();
+        let lines: Vec<String> = output
+            .split('\n')
+            .take(TOOL_OUTPUT_PREVIEW_LINES)
+            .map(ToOwned::to_owned)
+            .collect();
+        let omitted = total.saturating_sub(TOOL_OUTPUT_PREVIEW_LINES);
+        ToolOutputPreview {
+            lines,
+            omitted,
+            truncated: call.truncated,
+        }
+    }
+
+    /// Overlay entries that have no committed transcript entry yet.
+    pub fn streamed_entries(&self) -> impl Iterator<Item = (&EntryId, &OverlayEntry)> {
+        self.overlay
+            .iter()
+            .filter(|(id, _)| !self.entries().iter().any(|entry| &entry.id == *id))
     }
 
     /// Transcript grouped by turn, including running and queued turns that do

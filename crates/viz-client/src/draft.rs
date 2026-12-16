@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use tempfile::NamedTempFile;
@@ -177,5 +178,175 @@ fn remove_file(path: &Path) -> Result<(), DraftsError> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(DraftsError::remove(path, source)),
+    }
+}
+
+fn starts_with_prompt(draft: &str, prompt: &str) -> bool {
+    draft == prompt
+        || draft
+            .strip_prefix(prompt)
+            .is_some_and(|rest| rest.starts_with('\n'))
+}
+
+#[derive(Debug)]
+struct ActiveDraft {
+    thread_id: ThreadId,
+    saved: String,
+}
+
+/// Result of switching the active draft slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchedDraft {
+    /// Composer text to display for the target thread.
+    pub text: String,
+    /// A CLI initial prompt was combined with an existing draft.
+    pub prompt_merged: bool,
+    /// Unbound composer edits were carried into the target draft.
+    pub unbound_merged: bool,
+}
+
+/// Active draft identity for one selected thread: flushes the outgoing draft
+/// before switching, persists the initial prompt, and remembers what is on
+/// disk so accepted sends only clear the matching draft.
+#[derive(Debug)]
+pub struct DraftSlot {
+    drafts: Arc<Drafts>,
+    active: Option<ActiveDraft>,
+}
+
+impl DraftSlot {
+    /// Creates an empty slot over `drafts`.
+    #[must_use]
+    pub const fn new(drafts: Arc<Drafts>) -> Self {
+        Self {
+            drafts,
+            active: None,
+        }
+    }
+
+    /// Shared backing draft store for background send clearing.
+    #[must_use]
+    pub fn shared(&self) -> Arc<Drafts> {
+        Arc::clone(&self.drafts)
+    }
+
+    /// Thread whose draft is currently active.
+    #[must_use]
+    pub fn active(&self) -> Option<&ThreadId> {
+        self.active.as_ref().map(|draft| &draft.thread_id)
+    }
+
+    /// Writes `text` for the active thread when it differs from disk.
+    ///
+    /// # Errors
+    /// Returns the write error while keeping the previous active draft.
+    pub async fn flush(&mut self, text: &str) -> Result<(), DraftsError> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(());
+        };
+        if active.saved == text {
+            return Ok(());
+        }
+        let thread_id = active.thread_id.clone();
+        self.drafts.set(&thread_id, text).await?;
+        if let Some(active) = self.active.as_mut()
+            && active.thread_id == thread_id
+        {
+            text.clone_into(&mut active.saved);
+        }
+        Ok(())
+    }
+
+    /// Flushes the outgoing draft, loads `target`'s draft, preserves unbound
+    /// edits and any CLI initial prompt, and makes `target` active. Any failure
+    /// leaves the previous active draft untouched.
+    ///
+    /// Merge is deterministic and never compares substrings:
+    /// 1. An existing draft is preserved verbatim unless the CLI prompt is not
+    ///    already its leading block; then the prompt is prepended.
+    /// 2. Unbound live composer text is prepended when it differs as a whole
+    ///    draft from the result, so independent edits are never dropped.
+    ///
+    /// # Errors
+    /// Returns the draft save or read error.
+    pub async fn switch(
+        &mut self,
+        target: ThreadId,
+        current_text: &str,
+        initial_prompt: Option<&str>,
+    ) -> Result<SwitchedDraft, DraftsError> {
+        let unbound = self.active.is_none();
+        self.flush(current_text).await?;
+        let existing = self.drafts.get(&target).await?.unwrap_or_default();
+        let mut text = existing.clone();
+        let mut prompt_merged = false;
+        if let Some(prompt) = initial_prompt {
+            if text.is_empty() {
+                text = prompt.to_owned();
+            } else if !starts_with_prompt(&text, prompt) {
+                text = format!("{prompt}\n{text}");
+                prompt_merged = true;
+            }
+        }
+        let mut unbound_merged = false;
+        if unbound && !current_text.is_empty() {
+            if text.is_empty() {
+                text = current_text.to_owned();
+            } else if text != current_text {
+                text = format!("{current_text}\n{text}");
+                unbound_merged = true;
+            }
+        }
+        if (unbound || initial_prompt.is_some()) && text != existing {
+            self.drafts.set(&target, &text).await?;
+        }
+        self.active = Some(ActiveDraft {
+            thread_id: target,
+            saved: text.clone(),
+        });
+        Ok(SwitchedDraft {
+            text,
+            prompt_merged,
+            unbound_merged,
+        })
+    }
+
+    /// Persists captured submission `text` before sending and records it as
+    /// saved.
+    ///
+    /// # Errors
+    /// Returns the write error; the caller must not send when saving fails.
+    pub async fn persist_capture(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+    ) -> Result<(), DraftsError> {
+        self.drafts.set(thread_id, text).await?;
+        if let Some(active) = self.active.as_mut()
+            && &active.thread_id == thread_id
+        {
+            text.clone_into(&mut active.saved);
+        }
+        Ok(())
+    }
+
+    /// Records acceptance for `thread_id`: when the draft file still matched
+    /// captured `text`, `clear_failed` means it could not be removed and the
+    /// next flush retries.
+    pub fn accepted(&mut self, thread_id: &ThreadId, text: &str, clear_failed: bool) {
+        if let Some(active) = self.active.as_mut()
+            && &active.thread_id == thread_id
+        {
+            active.saved = if clear_failed {
+                text.to_owned()
+            } else {
+                String::new()
+            };
+        }
+    }
+
+    /// Drops the active draft identity without touching draft files.
+    pub fn clear(&mut self) {
+        self.active = None;
     }
 }

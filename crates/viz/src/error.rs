@@ -80,12 +80,8 @@ pub enum Error {
     NothingToSend,
     #[error("viz mcp: {0}")]
     Mcp(String),
-    #[cfg(feature = "tui")]
     #[error("terminal client: {0}")]
     Tui(String),
-    #[cfg(not(feature = "tui"))]
-    #[error("this viz was built without the terminal client")]
-    NoTui,
 }
 impl Error {
     #[must_use]

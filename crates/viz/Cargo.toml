@@ -7,12 +7,6 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[features]
-default = []
-## The terminal client. Enabled once the viz-tui rewrite lands; the entrypoint
-## calls `viz_tui::run(...)`.
-tui = ["dep:viz-tui"]
-
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
@@ -27,10 +21,11 @@ viz-config.workspace = true
 viz-protocol.workspace = true
 viz-rpc.workspace = true
 viz-server.workspace = true
-viz-tui = { workspace = true, optional = true }
+viz-tui.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+libc.workspace = true
 tempfile.workspace = true
 
 [lints]

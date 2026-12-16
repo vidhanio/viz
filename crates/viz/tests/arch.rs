@@ -465,3 +465,35 @@ fn no_unit_tests_in_src() {
         violations.join("\n")
     );
 }
+
+/// A fullscreen TUI must never write debug output directly to the terminal.
+#[test]
+fn no_debug_output_macros_in_viz_tui_sources() {
+    let root = workspace_root().join("crates/viz-tui/src");
+    let mut files = Vec::new();
+    collect_rust_files(&root, &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if ["eprintln!(", "println!(", "dbg!("]
+                .iter()
+                .any(|macro_name| line.contains(macro_name))
+            {
+                let rel = path.strip_prefix(workspace_root()).unwrap_or(&path);
+                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "debug output macro in viz-tui source:\n{}",
+        violations.join("\n")
+    );
+}

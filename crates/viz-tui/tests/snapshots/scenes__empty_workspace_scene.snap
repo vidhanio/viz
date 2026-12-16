@@ -1,0 +1,28 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: app.snapshot()
+---
+ viz · test          │ no thread selected
+                     │  No threads yet — type a prompt or /new to start one.
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │
+                     │┌ compose  · Ctrl+G $EDITOR ─────────────────────────────┐
+                     ││ Type a message · Enter send · Shift+Enter newline      │
+                     │└────────────────────────────────────────────────────────┘

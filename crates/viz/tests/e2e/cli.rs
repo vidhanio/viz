@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    path::Path,
     process::Command,
     thread,
     time::{Duration, Instant},
@@ -581,7 +582,7 @@ fn thread_fork_and_worktree_launch() -> Result<()> {
         "managed worktree path: {checkout}"
     );
     ensure!(
-        std::path::Path::new(checkout).join("note.txt").is_file(),
+        Path::new(checkout).join("note.txt").is_file(),
         "worktree checkout exists: {checkout}"
     );
     Ok(())
@@ -670,4 +671,90 @@ fn git(work: &str, args: &[&str]) -> Result<()> {
 fn ensure_eq<T: PartialEq + std::fmt::Debug>(left: &T, right: &T, what: &str) -> Result<()> {
     ensure!(left == right, "{what}: expected {right:?}, got {left:?}");
     Ok(())
+}
+
+#[test]
+fn tui_pty_smoke_restores_terminal() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+    let editor = Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz-tui/tests/fixtures/editor.sh");
+    let mut pty = sandbox.spawn_tui_pty(&thread, Some(&editor))?;
+    pty.wait_output(b"viz", Duration::from_secs(10))?;
+    pty.send(&[0x07])?;
+    pty.wait_output(b"edited via editor", Duration::from_secs(10))?;
+    pty.send(&[0x11])?;
+    let status = pty.wait_exit(Duration::from_secs(10))?;
+    ensure!(
+        status.success(),
+        "tui exit {status}; output:\n{}",
+        String::from_utf8_lossy(pty.output())
+    );
+    let output = pty.output();
+    let enter_alt = first_escape(output, b"\x1b[?1049h")?;
+    let mouse_on = first_escape(output, b"\x1b[?1000h")?;
+    let paste_on = first_escape(output, b"\x1b[?2004h")?;
+    let hide_cursor = first_escape(output, b"\x1b[?25l")?;
+    let paste_off = last_escape(output, b"\x1b[?2004l")?;
+    let mouse_off = last_escape(output, b"\x1b[?1000l")?;
+    let leave_alt = last_escape(output, b"\x1b[?1049l")?;
+    let show_cursor = last_escape(output, b"\x1b[?25h")?;
+    ensure!(
+        enter_alt < mouse_on && mouse_on < paste_on && paste_on < hide_cursor,
+        "terminal setup escapes out of order: {output:?}"
+    );
+    ensure!(
+        paste_off < mouse_off && mouse_off < leave_alt && leave_alt < show_cursor,
+        "terminal restore escapes out of order: {output:?}"
+    );
+    for sequence in [
+        b"\x1b[?1049h".as_slice(),
+        b"\x1b[?1049l".as_slice(),
+        b"\x1b[?1000h".as_slice(),
+        b"\x1b[?1000l".as_slice(),
+        b"\x1b[?2004h".as_slice(),
+        b"\x1b[?2004l".as_slice(),
+    ] {
+        ensure!(
+            count_escapes(output, sequence) >= 2,
+            "editor handoff did not cycle terminal escape {sequence:?} twice; output:\n{}",
+            String::from_utf8_lossy(output)
+        );
+    }
+    ensure!(
+        pty.termios_restored()?,
+        "terminal attributes were not restored"
+    );
+    Ok(())
+}
+
+fn count_escapes(output: &[u8], sequence: &[u8]) -> usize {
+    output
+        .windows(sequence.len())
+        .filter(|window| *window == sequence)
+        .count()
+}
+
+fn first_escape(output: &[u8], sequence: &[u8]) -> Result<usize> {
+    output
+        .windows(sequence.len())
+        .position(|window| window == sequence)
+        .with_context(|| {
+            format!(
+                "missing terminal escape {sequence:?}; output:\n{}",
+                String::from_utf8_lossy(output)
+            )
+        })
+}
+
+fn last_escape(output: &[u8], sequence: &[u8]) -> Result<usize> {
+    output
+        .windows(sequence.len())
+        .rposition(|window| window == sequence)
+        .with_context(|| {
+            format!(
+                "missing terminal escape {sequence:?}; output:\n{}",
+                String::from_utf8_lossy(output)
+            )
+        })
 }

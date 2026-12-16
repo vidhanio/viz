@@ -395,6 +395,8 @@ def dispatch(method, params):
             prompt = ask_pages(params["sessionId"])
         if prompt == "big-form":
             prompt = big_form(params["sessionId"])
+        if prompt == "form-scroll":
+            prompt = form_scroll(params["sessionId"])
         if prompt == "plan-remove":
             plan_remove(params["sessionId"])
         if prompt == "subagent-demo":
@@ -403,6 +405,43 @@ def dispatch(method, params):
             prompt = subagent_cancel(
                 params["sessionId"], prompt.removeprefix("subagent-cancel ")
             )
+        if prompt == "markdown":
+            update(params["sessionId"], {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "intro\n\n```rust\n    let x = 1;\n    let y = 2;\n```\n\n"
+                        "# Heading\n\n- item one\n- item two\n\nplain after"
+                    ),
+                },
+            })
+            return {"stopReason": "end_turn"}
+        if prompt == "commands":
+            update(params["sessionId"], {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {"name": "deploy", "description": "Deploy fixture"},
+                    {"name": "review", "description": "Review fixture changes"},
+                ],
+            })
+            prompt = "commands listed"
+        if prompt == "image-bad":
+            update(params["sessionId"], {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "fixture-image-bad",
+                "title": "Bad image output",
+                "kind": "execute",
+                "status": "completed",
+                "content": [{
+                    "type": "content",
+                    "content": {
+                        "type": "text",
+                        "text": "data:image/png;base64,not-valid-base64!!!",
+                    },
+                }],
+            })
+            prompt = "image emitted"
         if prompt == "notice":
             emit_notice(params["sessionId"])
         if prompt.startswith("notice-hold "):
@@ -1700,6 +1739,28 @@ def ask_pages(session_id):
     return " ".join(
         str(answers.get(f"fixture-pages-{question}")) for question in range(forms)
     )
+
+
+def form_scroll(session_id):
+    """Asks a form with enough explanatory text to scroll above the first field."""
+    lines = [f"intro line {index}" for index in range(24)]
+    send({
+        "id": "fixture-form-scroll",
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "sessionId": session_id,
+            "message": "\n".join(lines),
+            "requestedSchema": {
+                "type": "object",
+                "properties": {"answer": {"type": "string", "title": "Answer"}},
+                "required": ["answer"],
+            },
+        },
+    })
+    reply = json.loads(next(sys.stdin))
+    result = reply.get("result", {})
+    return f"form-scroll {result.get('action')}"
 
 
 def big_form(session_id):
