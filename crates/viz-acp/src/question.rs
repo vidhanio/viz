@@ -3,16 +3,18 @@ use std::collections::BTreeMap;
 
 use agent_client_protocol::v1::schema::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
-    ElicitationPropertySchema, ElicitationSchema, PermissionOption, PermissionOptionKind,
-    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
+    ElicitationPropertySchema, ElicitationSchema, PermissionOption, PermissionOptionId,
+    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionResponse,
+    SelectedPermissionOutcome,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
 use viz_protocol::{
-    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, RequestId,
+    EntryId, PermissionChoice, PermissionKind, Question, QuestionAnswer, QuestionField,
+    QuestionFieldKind, QuestionOption, RequestId,
 };
 /// A question the harness is waiting on. Dropping it cancels it; answer
-/// [`QuestionAnswer::Decline`] to refuse it.
+/// [`QuestionAnswer::Decline`] or [`QuestionAnswer::Cancel`] to refuse it.
 ///
 /// Validation covers required fields, primitive types, and choices, not
 /// arbitrary JSON Schema constraints.
@@ -37,10 +39,11 @@ impl PendingQuestion {
     #[must_use]
     pub(crate) fn permission(
         permission: Permission,
+        tool: EntryId,
         title: &str,
     ) -> (Self, oneshot::Receiver<RequestPermissionResponse>) {
         let (sender, receiver) = oneshot::channel();
-        let question = permission.question(title);
+        let question = permission.question(tool, title);
         let reply = Reply::Permission(permission, sender);
         (Self { question, reply }, receiver)
     }
@@ -103,8 +106,6 @@ pub struct Permission {
     options: Vec<PermissionOption>,
 }
 impl Permission {
-    pub const FIELD: &str = "choice";
-
     pub fn cancelled() -> RequestPermissionResponse {
         RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
     }
@@ -113,63 +114,68 @@ impl Permission {
         Self { options }
     }
 
-    fn question(&self, title: &str) -> Question {
-        let default = self
-            .options
-            .iter()
-            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
-            .or_else(|| self.options.first())
-            .map(|option| option.option_id.0.to_string());
-        let options = self
-            .options
-            .iter()
-            .map(|option| QuestionOption {
-                id: option.option_id.0.to_string(),
-                label: option.name.clone(),
-            })
-            .collect();
-        Question {
+    fn question(&self, tool: EntryId, title: &str) -> Question {
+        let options = self.options.iter().map(Self::choice).collect();
+        Question::Permission {
             id: RequestId::new(),
-            message: format!("Allow {title}?"),
-            fields: vec![QuestionField {
-                id: Self::FIELD.to_owned(),
-                label: "Choice".to_owned(),
-                description: None,
-                kind: QuestionFieldKind::Select { options, default },
-                required: true,
-            }],
+            tool,
+            title: format!("Allow {title}?"),
+            options,
         }
     }
 
     /// Declines reject once when offered, never choosing a lasting rejection.
     fn response(&self, answer: QuestionAnswer) -> Result<RequestPermissionResponse, String> {
-        let chosen = match answer {
-            QuestionAnswer::Decline => self
+        match answer {
+            QuestionAnswer::Permission { option_id } => self
                 .options
                 .iter()
-                .find(|option| option.kind == PermissionOptionKind::RejectOnce),
-            QuestionAnswer::Accept { fields } => {
-                let choice = fields.get(Self::FIELD).and_then(Value::as_str);
-                let chosen = self
-                    .options
-                    .iter()
-                    .find(|option| choice == Some(option.option_id.0.as_ref()));
-                let names = || {
-                    let names: Vec<&str> = self
-                        .options
-                        .iter()
-                        .map(|option| option.name.as_str())
-                        .collect();
-                    format!("choose one of: {}", names.join(", "))
-                };
-                Some(chosen.ok_or_else(names)?)
-            }
+                .find(|option| option.option_id.0.as_ref() == option_id)
+                .map_or_else(
+                    || Err(self.choices()),
+                    |option| Ok(Self::selected(option.option_id.clone())),
+                ),
+            QuestionAnswer::Decline => Ok(self
+                .options
+                .iter()
+                .find(|option| option.kind == PermissionOptionKind::RejectOnce)
+                .map_or_else(Self::cancelled, |option| {
+                    Self::selected(option.option_id.clone())
+                })),
+            QuestionAnswer::Cancel => Ok(Self::cancelled()),
+            QuestionAnswer::Accept { .. } => Err(self.choices()),
+        }
+    }
+
+    fn choices(&self) -> String {
+        let choices: Vec<String> = self
+            .options
+            .iter()
+            .map(|option| format!("{} ({})", option.name, option.option_id.0))
+            .collect();
+        format!("choose one of: {}", choices.join(", "))
+    }
+
+    fn selected(option_id: PermissionOptionId) -> RequestPermissionResponse {
+        RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+            SelectedPermissionOutcome::new(option_id),
+        ))
+    }
+
+    fn choice(option: &PermissionOption) -> PermissionChoice {
+        let kind = match option.kind {
+            PermissionOptionKind::AllowOnce => PermissionKind::AllowOnce,
+            PermissionOptionKind::AllowAlways => PermissionKind::AllowAlways,
+            PermissionOptionKind::RejectAlways => PermissionKind::RejectAlways,
+            // RejectOnce and future ACP kinds are never styled as implicit
+            // allows.
+            PermissionOptionKind::RejectOnce | _ => PermissionKind::RejectOnce,
         };
-        Ok(chosen.map_or_else(Self::cancelled, |option| {
-            RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
-                SelectedPermissionOutcome::new(option.option_id.clone()),
-            ))
-        }))
+        PermissionChoice {
+            id: option.option_id.0.to_string(),
+            label: option.name.clone(),
+            kind,
+        }
     }
 }
 #[derive(Debug)]
@@ -201,7 +207,7 @@ impl Form {
                 }
             })
             .collect();
-        Question {
+        Question::Form {
             id: RequestId::new(),
             message,
             fields,
@@ -294,7 +300,13 @@ impl Form {
             QuestionAnswer::Decline => {
                 return Ok(CreateElicitationResponse::new(ElicitationAction::Decline));
             }
+            QuestionAnswer::Cancel => {
+                return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
+            }
             QuestionAnswer::Accept { fields } => fields,
+            QuestionAnswer::Permission { .. } => {
+                return Err("this question takes form fields".to_owned());
+            }
         };
         let mut content = BTreeMap::new();
         for (id, property) in &self.schema.properties {

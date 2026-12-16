@@ -11,12 +11,12 @@ use viz_protocol::{
     EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind,
     GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget, GitWorktree,
     HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory, OptionChoice,
-    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question, QuestionAnswer,
-    QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request, RequestId, Response,
-    RpcError, SearchHit, SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef,
-    ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId,
-    TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome, WireMessage,
-    WorkspaceSnapshot, WorktreeMode,
+    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind, Prompt,
+    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request,
+    RequestId, Response, RpcError, SearchHit, SlashCommand, ThreadDetail, ThreadId,
+    ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff,
+    ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage,
+    WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -29,7 +29,7 @@ where
 }
 
 fn sample_question() -> Question {
-    Question {
+    Question::Form {
         id: RequestId::from_uuid(Uuid::from_u128(10)),
         message: "Approve deployment?".into(),
         fields: vec![
@@ -69,6 +69,36 @@ fn sample_question() -> Question {
                     default: Some(false),
                 },
                 required: true,
+            },
+        ],
+    }
+}
+
+fn sample_permission_question() -> Question {
+    Question::Permission {
+        id: RequestId::from_uuid(Uuid::from_u128(11)),
+        tool: EntryId::from_uuid(Uuid::from_u128(12)),
+        title: "Allow bash?".into(),
+        options: vec![
+            PermissionChoice {
+                id: "once".into(),
+                label: "Allow once".into(),
+                kind: PermissionKind::AllowOnce,
+            },
+            PermissionChoice {
+                id: "always".into(),
+                label: "Allow always".into(),
+                kind: PermissionKind::AllowAlways,
+            },
+            PermissionChoice {
+                id: "reject".into(),
+                label: "Reject once".into(),
+                kind: PermissionKind::RejectOnce,
+            },
+            PermissionChoice {
+                id: "reject-always".into(),
+                label: "Reject always".into(),
+                kind: PermissionKind::RejectAlways,
             },
         ],
     }
@@ -854,6 +884,52 @@ fn all_requests_responses_and_events_roundtrip() {
     for event in events {
         assert_json_roundtrip(&WireMessage::Event { event });
     }
+}
+
+#[test]
+fn permission_questions_and_answers_roundtrip() {
+    let question = sample_permission_question();
+    assert_json_roundtrip(&question);
+    assert_json_roundtrip(&ThreadLiveState::WaitingQuestion {
+        question: question.clone(),
+    });
+    let value = serde_json::to_value(&question).expect("serialize permission question");
+    assert_eq!(value["kind"], json!("permission"));
+    assert_eq!(
+        value["tool"],
+        json!("ent_00000000-0000-0000-0000-00000000000c")
+    );
+    assert_eq!(value["title"], json!("Allow bash?"));
+    let kinds: Vec<&str> = value["options"]
+        .as_array()
+        .expect("options array")
+        .iter()
+        .map(|option| option["kind"].as_str().expect("option kind"))
+        .collect();
+    assert_eq!(
+        kinds,
+        ["allow_once", "allow_always", "reject_once", "reject_always"]
+    );
+    for answer in [
+        QuestionAnswer::Permission {
+            option_id: "once".into(),
+        },
+        QuestionAnswer::Accept {
+            fields: BTreeMap::new(),
+        },
+        QuestionAnswer::Decline,
+        QuestionAnswer::Cancel,
+    ] {
+        assert_json_roundtrip(&answer);
+    }
+    let thread_id = ThreadId::from_uuid(Uuid::from_u128(1));
+    assert_json_roundtrip(&Request::QuestionAnswer {
+        thread_id,
+        request_id: RequestId::from_uuid(Uuid::from_u128(11)),
+        answer: QuestionAnswer::Permission {
+            option_id: "once".into(),
+        },
+    });
 }
 
 #[test]

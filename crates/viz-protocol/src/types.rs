@@ -582,18 +582,79 @@ pub enum DeltaKind {
     ToolOutput,
 }
 
-/// Interactive question raised by an ACP harness while a turn is running.
+/// Interactive request raised by an ACP harness while a turn is running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Question {
-    /// Identifier matching the in-memory response channel.
-    pub id: RequestId,
-    /// Prompt or explanation shown to the user or parent agent.
-    pub message: String,
-    /// Structured fields requested by the harness.
-    pub fields: Vec<QuestionField>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Question {
+    /// A tool action the harness wants permission to run.
+    Permission {
+        /// Identifier matching the in-memory response channel.
+        id: RequestId,
+        /// Tool-call entry whose command, path, or diff is being approved.
+        tool: EntryId,
+        /// Human-readable prompt for the permission request.
+        title: String,
+        /// Choices offered by the harness, selected by
+        /// [`PermissionChoice::id`].
+        options: Vec<PermissionChoice>,
+    },
+    /// A structured elicitation form.
+    Form {
+        /// Identifier matching the in-memory response channel.
+        id: RequestId,
+        /// Prompt or explanation shown to the user or parent agent.
+        message: String,
+        /// Structured fields requested by the harness.
+        fields: Vec<QuestionField>,
+    },
 }
 
-/// One input field inside a [`Question`].
+impl Question {
+    /// Identifier matching the in-memory response channel.
+    #[must_use]
+    pub const fn id(&self) -> &RequestId {
+        match self {
+            Self::Permission { id, .. } | Self::Form { id, .. } => id,
+        }
+    }
+
+    /// Prompt shown for the question.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Permission { title, .. } => title,
+            Self::Form { message, .. } => message,
+        }
+    }
+}
+
+/// One permission choice offered by the harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionChoice {
+    /// Identifier submitted in [`QuestionAnswer::Permission`].
+    pub id: String,
+    /// Human-readable label.
+    pub label: String,
+    /// What selecting this choice means; "always" choices are remembered by
+    /// the harness, not by viz.
+    pub kind: PermissionKind,
+}
+
+/// Meaning of a [`PermissionChoice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionKind {
+    /// Allow this action once.
+    AllowOnce,
+    /// Allow this action and remember it.
+    AllowAlways,
+    /// Reject this action once.
+    RejectOnce,
+    /// Reject this action and remember it.
+    RejectAlways,
+}
+
+/// One input field inside a [`Question::Form`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionField {
     /// Field key returned in [`QuestionAnswer::Accept`].
@@ -644,6 +705,11 @@ pub enum QuestionFieldKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum QuestionAnswer {
+    /// Choose a permission option by its ID.
+    Permission {
+        /// Selected [`PermissionChoice::id`].
+        option_id: String,
+    },
     /// Accept the prompt with keyed field values.
     Accept {
         /// Values keyed by [`QuestionField::id`].
@@ -651,6 +717,8 @@ pub enum QuestionAnswer {
     },
     /// Decline or cancel the pending question.
     Decline,
+    /// Cancel the pending question.
+    Cancel,
 }
 
 /// Status summary for a subagent child thread.

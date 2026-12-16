@@ -448,6 +448,82 @@ def dispatch(method, params):
             if cancelled:
                 return {"stopReason": "cancelled"}
             prompt = f"outcome={outcome}"
+        if prompt == "approve-all-kinds":
+            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-kinds", [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
+            ])
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
+        if prompt == "approve-unseen":
+            outcome, cancelled = permission_outcome(
+                params["sessionId"], "fixture-unseen",
+                [
+                    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                ],
+                tool_call={
+                    "toolCallId": "fixture-unseen",
+                    "title": "Run unseen",
+                    "kind": "execute",
+                    "rawInput": {"command": "echo unseen"},
+                },
+            )
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
+        if prompt == "approve-linked":
+            update(params["sessionId"], {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "fixture-linked",
+                "title": "Linked action",
+                "kind": "execute",
+                "status": "pending",
+            })
+            first, cancelled = permission_outcome(
+                params["sessionId"], "fixture-linked",
+                [
+                    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                ],
+                title="Linked action",
+                tool_call={
+                    "toolCallId": "fixture-linked",
+                    "title": "Linked action",
+                    "kind": "execute",
+                    "rawInput": {"command": "echo from permission"},
+                },
+            )
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            update(params["sessionId"], {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "fixture-replaced",
+                "title": "Linked action",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": "echo old"},
+            })
+            second, cancelled = permission_outcome(
+                params["sessionId"], "fixture-replaced",
+                [
+                    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                ],
+                title="Linked action",
+                tool_call={
+                    "toolCallId": "fixture-replaced",
+                    "title": "Linked action",
+                    "kind": "execute",
+                    "rawInput": {"command": "echo new"},
+                },
+            )
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={first},{second}"
         if prompt == "approve-persistent":
             outcome, cancelled = permission_outcome(params["sessionId"], "fixture-persistent", [
                 {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
@@ -1909,7 +1985,9 @@ def request_approval(session_id):
     return outcome.get("optionId", outcome["outcome"])
 
 
-def permission_outcome(session_id, id, options, withdraw=False):
+def permission_outcome(
+    session_id, id, options, withdraw=False, title="Fixture action", tool_call=None
+):
     """Asks for permission with `options` and waits for the answer, first
     withdrawing the request if `withdraw`. Returns the chosen option id, or
     `cancelled`, and whether the turn was cancelled meanwhile."""
@@ -1918,7 +1996,7 @@ def permission_outcome(session_id, id, options, withdraw=False):
         "method": "session/request_permission",
         "params": {
             "sessionId": session_id,
-            "toolCall": {"toolCallId": id, "title": "Fixture action"},
+            "toolCall": tool_call or {"toolCallId": id, "title": title},
             "options": options,
         },
     })

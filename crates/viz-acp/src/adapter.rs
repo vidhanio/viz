@@ -239,6 +239,20 @@ struct Tracked {
     entry: EntryId,
     tool: ToolProjection,
 }
+/// A tool report: a full `tool_call` snapshot or a `tool_call_update`.
+#[derive(Debug)]
+enum ToolReport {
+    Snapshot(ToolCall),
+    Update(ToolCallUpdate),
+}
+impl ToolReport {
+    fn id(&self) -> ToolCallId {
+        match self {
+            Self::Snapshot(call) => call.tool_call_id.clone(),
+            Self::Update(update) => update.tool_call_id.clone(),
+        }
+    }
+}
 #[derive(Debug)]
 struct Compacting {
     entry: EntryId,
@@ -480,13 +494,11 @@ impl Adapter {
             SessionUpdate::AgentMessageChunk(chunk) => self.chunk(DeltaKind::Text, &chunk),
             SessionUpdate::AgentThoughtChunk(chunk) => self.chunk(DeltaKind::Thought, &chunk),
             SessionUpdate::ToolCall(call) => {
-                let entry = self
-                    .tools
-                    .remove(&call.tool_call_id)
-                    .map_or_else(EntryId::new, |tracked| tracked.entry);
-                self.track(entry, call);
+                let _entry = self.ingest_tool(ToolReport::Snapshot(call), None);
             }
-            SessionUpdate::ToolCallUpdate(update) => self.tool_update(update),
+            SessionUpdate::ToolCallUpdate(update) => {
+                let _entry = self.ingest_tool(ToolReport::Update(update), None);
+            }
             SessionUpdate::Plan(plan) => self.plan_update(&plan),
             SessionUpdate::AvailableCommandsUpdate(update) => {
                 let commands = update.available_commands.iter().map(ToViz::to_viz);
@@ -585,35 +597,50 @@ impl Adapter {
         });
     }
 
-    fn track(&mut self, entry: EntryId, call: ToolCall) {
-        let id = call.tool_call_id.clone();
-        let tracked = Tracked {
-            entry,
-            tool: ToolProjection::new(call),
-        };
-        self.report(id, tracked);
-    }
-
-    fn tool_update(&mut self, update: ToolCallUpdate) {
-        let Some(mut tracked) = self.tools.remove(&update.tool_call_id) else {
-            match ToolCall::try_from(update) {
-                Ok(call) => self.track(EntryId::new(), call),
-                Err(error) => tracing::debug!(%error, "ignored update for an unknown tool call"),
+    /// Applies a tool report at its id, creating the entry on first sight and
+    /// emitting the updated snapshot. Returns the entry id, or `None` for an
+    /// update of an unknown call whose title is still missing.
+    fn ingest_tool(&mut self, report: ToolReport, fallback_title: Option<&str>) -> Option<EntryId> {
+        let id = report.id();
+        let tracked = match (self.tools.remove(&id), report) {
+            (Some(mut tracked), ToolReport::Update(update)) => {
+                tracked.tool.update(update.fields);
+                tracked
             }
-            return;
+            (Some(tracked), ToolReport::Snapshot(call)) => Tracked {
+                entry: tracked.entry,
+                tool: ToolProjection::new(call),
+            },
+            (None, ToolReport::Snapshot(call)) => Tracked {
+                entry: EntryId::new(),
+                tool: ToolProjection::new(call),
+            },
+            (None, ToolReport::Update(mut update)) => {
+                if update.fields.title.is_none() {
+                    update.fields.title = fallback_title.map(str::to_owned);
+                }
+                let call = match ToolCall::try_from(update) {
+                    Ok(call) => call,
+                    Err(error) => {
+                        tracing::debug!(%error, "ignored update for an unknown tool call");
+                        return None;
+                    }
+                };
+                Tracked {
+                    entry: EntryId::new(),
+                    tool: ToolProjection::new(call),
+                }
+            }
         };
-        tracked.tool.update(update.fields);
-        self.report(update.tool_call_id, tracked);
-    }
-
-    fn report(&mut self, id: ToolCallId, tracked: Tracked) {
-        self.block = None;
+        let entry = tracked.entry.clone();
         let call = tracked.tool.snapshot();
+        self.block = None;
         self.emit(HarnessEvent::Tool {
-            entry: tracked.entry.clone(),
+            entry: entry.clone(),
             call,
         });
         self.tools.insert(id, tracked);
+        Some(entry)
     }
 
     fn compacting(&mut self, id: CompactionId) -> &mut Compacting {
@@ -672,8 +699,16 @@ impl Adapter {
                 Some(tracked.tool.title().to_owned())
             })
             .unwrap_or_else(|| "this action".to_owned());
-        let permission = Permission::new(request.options);
-        let (pending, answer) = PendingQuestion::permission(permission, &title);
+        let options = request.options;
+        let tool_call = request.tool_call;
+        let entry = if self.active_turn().is_some() {
+            self.ingest_tool(ToolReport::Update(tool_call), Some(&title))
+                .unwrap_or_default()
+        } else {
+            EntryId::new()
+        };
+        let permission = Permission::new(options);
+        let (pending, answer) = PendingQuestion::permission(permission, entry, &title);
         self.ask(pending, answer, responder, Permission::cancelled);
     }
 
@@ -692,6 +727,14 @@ impl Adapter {
         self.ask(pending, answer, responder, Form::cancelled);
     }
 
+    /// A cancellation token for the running, uncancelled turn, if any.
+    fn active_turn(&self) -> Option<CancellationToken> {
+        self.turn_cancel
+            .as_ref()
+            .filter(|token| !token.is_cancelled())
+            .cloned()
+    }
+
     fn ask<T: JsonRpcResponse + Send + 'static>(
         &mut self,
         pending: PendingQuestion,
@@ -699,12 +742,7 @@ impl Adapter {
         responder: Responder<T>,
         cancelled: fn() -> T,
     ) {
-        let Some(turn) = self
-            .turn_cancel
-            .as_ref()
-            .filter(|token| !token.is_cancelled())
-            .cloned()
-        else {
+        let Some(turn) = self.active_turn() else {
             let reason = if !matches!(self.stage, Stage::Ready(_)) {
                 "before the session was open"
             } else if self
@@ -718,7 +756,7 @@ impl Adapter {
             };
             let message = format!(
                 "the harness asked \"{}\" {reason}; the question was cancelled",
-                pending.question().message
+                pending.question().message()
             );
             self.emit(HarnessEvent::Notice {
                 level: NoticeLevel::Warning,
@@ -727,7 +765,7 @@ impl Adapter {
             Self::respond(responder, cancelled());
             return;
         };
-        let id = pending.question().id.clone();
+        let id = pending.question().id().clone();
         self.emit(HarnessEvent::Question(pending));
         if self.done {
             Self::respond(responder, cancelled());
