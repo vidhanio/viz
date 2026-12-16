@@ -1,13 +1,6 @@
 {
   description = "viz: persistent ACP threads and tasks across environments";
 
-  nixConfig = {
-    extra-substituters = [ "https://nix-community.cachix.org" ];
-    extra-trusted-public-keys = [
-      "nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs="
-    ];
-  };
-
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-parts = {
@@ -59,11 +52,8 @@
             }
           );
 
-          linkedLibs = [
-            pkgs.libxkbcommon
-            pkgs.wayland
-          ];
-          desktopRuntimeLibs = [
+          # Shared libraries loaded at runtime by wgpu/winit (and helpers).
+          runtimeLibs = [
             pkgs.dbus
             pkgs.fontconfig
             pkgs.libxkbcommon
@@ -75,61 +65,39 @@
             pkgs.libxrandr
             pkgs.libxcb
           ];
-          desktopRuntimeBins = [
+          # Programs viz shells out to: git for the server, xdg-open for the desktop.
+          runtimeBins = [
+            pkgs.git
             pkgs.xdg-utils
-            pkgs.fontconfig.bin
-            pkgs.openssh
           ];
 
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
-              ./.cargo/config.toml
-              ./clippy.toml
               ./crates/viz-client/assets
               ./crates/viz-client/themes
-              ./crates/viz-desktop/icons
               ./crates/viz-server/migrations
             ];
           };
+
           commonArgs = {
             inherit src;
             strictDeps = true;
+            buildInputs = runtimeLibs;
             nativeBuildInputs = [
               pkgs.pkg-config
-              pkgs.rustPlatform.bindgenHook
             ]
-            ++ lib.optionals pkgs.stdenv.isLinux [
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.clang
               pkgs.mold
             ];
-            cargoVendorDir = craneLib.vendorCargoDeps {
-              inherit src;
-              overrideVendorGitCheckout =
-                ps: drv:
-                if lib.any (p: lib.hasPrefix "git+https://github.com/anomalyco/rune" (p.source or "")) ps then
-                  drv.overrideAttrs {
-                    preInstall = ''
-                      find . -name Cargo.toml.orig -delete
-                      rm -rf spikes
-                    '';
-                  }
-                else
-                  drv;
-            };
+            cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
           };
-          headlessArgs = commonArgs // {
-            cargoExtraArgs = "--locked --package viz --no-default-features";
-          };
-          desktopArgs = commonArgs // {
-            buildInputs = linkedLibs ++ [ pkgs.dbus ];
+          packageArgs = commonArgs // {
             cargoExtraArgs = "--locked --package viz";
           };
-          workspaceArgs = desktopArgs // {
-            cargoExtraArgs = "--locked --workspace";
-          };
-          headlessArtifacts = craneLib.buildDepsOnly (headlessArgs // { doCheck = false; });
+          cargoArtifacts = craneLib.buildDepsOnly (packageArgs // { doCheck = false; });
 
           # The `sqlx` query macros check against a disposable SQLite database
           # built from the server migrations under `dir`.
@@ -140,23 +108,25 @@
             sqlx migrate run --database-url "$DATABASE_URL" --source crates/viz-server/migrations
           '';
           sqlxPreBuild = sqlxDatabases "$TMPDIR";
-          desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });
-          workspaceArtifacts = craneLib.buildDepsOnly (workspaceArgs // { doCheck = false; });
+        in
+        {
+          _module.args.pkgs = import inputs.nixpkgs {
+            inherit system;
+            overlays = [ inputs.rust-overlay.overlays.default ];
+          };
 
-          serverBins = [
-            pkgs.git
-          ];
-          viz =
-            args: cargoArtifacts: pname: wrapArgs:
-            craneLib.buildPackage (
-              args
+          packages = {
+            viz = craneLib.buildPackage (
+              packageArgs
               // {
-                inherit cargoArtifacts pname;
+                inherit cargoArtifacts;
+                pname = "viz";
                 meta.mainProgram = "viz";
                 doCheck = false;
                 nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
-                  pkgs.makeWrapper
                   pkgs.installShellFiles
+                  pkgs.makeWrapper
+                  pkgs.patchelf
                   pkgs.sqlx-cli
                 ];
                 preBuild = sqlxPreBuild;
@@ -167,91 +137,29 @@
                     --zsh <($out/bin/viz completions zsh)
                 '';
                 postFixup = ''
-                  wrapProgram $out/bin/viz ${
-                    lib.escapeShellArgs (
-                      [
-                        "--prefix"
-                        "PATH"
-                        ":"
-                        (lib.makeBinPath serverBins)
-                      ]
-                      ++ wrapArgs
-                    )
-                  }
+                  patchelf --add-rpath "${lib.makeLibraryPath runtimeLibs}" "$out/bin/viz"
+                  wrapProgram "$out/bin/viz" --prefix PATH : "${lib.makeBinPath runtimeBins}"
                 '';
               }
             );
-
-        in
-        {
-          _module.args.pkgs = import inputs.nixpkgs {
-            inherit system;
-            overlays = [ inputs.rust-overlay.overlays.default ];
-          };
-
-          packages = {
-            viz = viz desktopArgs desktopArtifacts "viz" [
-              "--prefix"
-              "LD_LIBRARY_PATH"
-              ":"
-              (lib.makeLibraryPath desktopRuntimeLibs)
-              "--suffix"
-              "PATH"
-              ":"
-              (lib.makeBinPath desktopRuntimeBins)
-            ];
-            headless = viz headlessArgs headlessArtifacts "viz-headless" [ ];
             default = self'.packages.viz;
-          };
-
-          checks = {
-            clippy = craneLib.mkCargoDerivation (
-              workspaceArgs
-              // {
-                cargoArtifacts = workspaceArtifacts;
-                pnameSuffix = "-clippy";
-                # Match `just verify`: debug assertions enable the
-                # desktop scene fixtures that `--all-targets` compiles.
-                CARGO_PROFILE = "dev";
-                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
-                  craneLib.clippy
-                  pkgs.sqlx-cli
-                ];
-                preBuild = sqlxPreBuild;
-                # Match `just verify`: unified workspace Clippy with
-                # `[workspace.lints]` and root `clippy.toml`, headless `viz`
-                # Clippy, and unused crate dependencies for library targets and
-                # the binary-only `viz`.
-                buildPhaseCargoCommand = ''
-                  cargoWithProfile clippy --locked --workspace --all-targets --no-deps -- --deny warnings
-                  cargoWithProfile clippy --locked -p viz --no-default-features --all-targets --no-deps -- --deny warnings
-                  cargoWithProfile clippy --locked --workspace --lib --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
-                  cargoWithProfile clippy --locked -p viz --bins --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
-                '';
-              }
-            );
           };
 
           devShells.default = craneLib.devShell {
             packages = [
-              pkgs.cargo-edit
-              pkgs.cargo-deny
               pkgs.cargo-llvm-cov
               pkgs.cargo-nextest
-              pkgs.just
-              pkgs.rustPlatform.bindgenHook
               pkgs.clang
+              pkgs.just
               pkgs.mold
               pkgs.pkg-config
-              pkgs.nil
               pkgs.python3
               pkgs.sqlx-cli
-              pkgs.sqlite
               config.treefmt.build.wrapper
-            ]
-            ++ linkedLibs;
+            ];
+            buildInputs = runtimeLibs;
 
-            LD_LIBRARY_PATH = lib.makeLibraryPath desktopRuntimeLibs;
+            LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
             shellHook = ''
               mkdir -p target
             ''

@@ -157,4 +157,3 @@ wildcard_enum_match_arm = "warn"
 missing_debug_implementations = "warn"
 unsafe_code = "deny"
 unused_qualifications = "warn"
-

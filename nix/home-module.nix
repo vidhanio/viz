@@ -17,11 +17,6 @@ let
   vizPackages = self.packages.${pkgs.stdenv.hostPlatform.system};
 
   tomlFormat = pkgs.formats.toml { };
-  settings = lib.recursiveUpdate cfg.settings (
-    lib.optionalAttrs applyStylix { client.theme = stylixTheme; }
-  );
-  generatedSettings = tomlFormat.generate "viz-settings.toml" settings;
-
   stylixColors = config.lib.stylix.colors or null;
   stylixPolarity = config.stylix.polarity or "either";
   applyStylix = cfg.stylix.enable && stylixColors != null;
@@ -32,11 +27,10 @@ let
     lib.optionalAttrs (stylixPolarity != "light") { dark.colors = base16; }
     // lib.optionalAttrs (stylixPolarity != "dark") { light.colors = base16; }
     // (cfg.settings.client.theme or { });
-  settingsSource = pkgs.runCommand "viz-config.toml" { } ''
-    settings="$(${lib.getExe pkgs.jaq} --from toml --to toml '.' ${generatedSettings})"
-    printf '%s\n' "$settings" > "$out"
-  '';
-  settingsPath = "${config.xdg.configHome}/viz/config.toml";
+  settings = lib.recursiveUpdate cfg.settings (
+    lib.optionalAttrs applyStylix { client.theme = stylixTheme; }
+  );
+  generatedSettings = tomlFormat.generate "viz-settings.toml" settings;
 in
 {
   options.programs.viz = {
@@ -46,10 +40,7 @@ in
       type = types.package;
       default = vizPackages.viz;
       defaultText = lib.literalExpression "viz.packages.\${system}.viz";
-      description = ''
-        The `viz` package, which runs the server, desktop app, and terminal client. Use
-        `viz.packages.''${system}.headless` on machines without a display.
-      '';
+      description = "The `viz` package, which runs the server, terminal client, and CLI.";
     };
 
     settings = mkOption {
@@ -78,19 +69,6 @@ in
       '';
     };
 
-    mutableSettings = mkOption {
-      type = types.bool;
-      default = false;
-      description = ''
-        Whether to merge {option}`programs.viz.settings` into a writable
-        {file}`$XDG_CONFIG_HOME/viz/config.toml` during activation, instead of linking a
-        read-only file. Declared values win; values added by hand or by viz are preserved; removing
-        a declaration does not remove it from the file; comments are not preserved. New files get
-        mode 0600. Switching back replaces the file only if it is byte-identical to the declared
-        settings. Uses Home Manager's `mkImpureConfigMerger`.
-      '';
-    };
-
     environmentFile = mkOption {
       type = types.nullOr types.path;
       default = null;
@@ -102,27 +80,23 @@ in
       '';
     };
 
-    server = {
-      enable = mkOption {
-        type = types.bool;
-        default = true;
-        description = ''
-          Run `viz server` as the `viz-server.service` systemd user service with
-          `StateDirectory=viz`. Changes to the generated settings trigger a restart.
-        '';
-      };
+    server.enable = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Run `viz server` as the `viz-server.service` systemd user service with
+        `StateDirectory=viz`. Changes to the generated settings trigger a restart.
+      '';
     };
-
-    desktop.enable = mkEnableOption "a launcher entry for the viz desktop app (`viz desktop`)";
 
     stylix.enable = mkOption {
       type = types.bool;
       default = config.stylix.enable or false;
       defaultText = lib.literalExpression "config.stylix.enable or false";
       description = ''
-        Theme the desktop app and terminal client with the Stylix base16 palette for
-        the configured appearance (`dark`, `light`, or both for `either`). An
-        explicit `client.theme` scheme for that appearance takes precedence.
+        Theme the clients with the Stylix base16 palette for the configured appearance
+        (`dark`, `light`, or both for `either`). An explicit `client.theme` scheme for
+        that appearance takes precedence.
       '';
     };
   };
@@ -130,41 +104,9 @@ in
   config = mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
-    xdg.desktopEntries.viz = mkIf cfg.desktop.enable {
-      name = "viz";
-      genericName = "ACP workspace";
-      exec = "${lib.getExe cfg.package} desktop";
-      terminal = false;
-      categories = [ "Development" ];
+    xdg.configFile."viz/config.toml" = mkIf (settings != { }) {
+      source = generatedSettings;
     };
-
-    xdg.configFile = {
-      "viz/config.toml" = mkIf (!cfg.mutableSettings && settings != { }) {
-        source = settingsSource;
-      };
-    };
-
-    home.activation.vizMutableSettings = mkIf (cfg.mutableSettings && settings != { }) (
-      lib.hm.dag.entryAfter [ "linkGeneration" ] (
-        lib.hm.generators.mkImpureConfigMerger {
-          inherit pkgs;
-          format = "toml";
-          empty = "{}";
-          jqOperation = "$dynamic * $static";
-          path = settingsPath;
-          staticSettings = settingsSource;
-          mode = "600";
-        }
-      )
-    );
-
-    home.activation.vizImmutableSettings = mkIf (!cfg.mutableSettings && settings != { }) (
-      lib.hm.dag.entryBetween [ "linkGeneration" ] [ "writeBoundary" ] (
-        lib.hm.generators.mkImpureConfigCleanup {
-          file = config.xdg.configFile."viz/config.toml";
-        }
-      )
-    );
 
     systemd.user.sockets.viz-server = mkIf cfg.server.enable {
       Unit.Description = "viz server local Unix socket";
@@ -182,13 +124,13 @@ in
 
     systemd.user.services.viz-server = mkIf cfg.server.enable {
       Unit = {
-        Description = "viz server environment";
+        Description = "viz server";
         Requires = [ "viz-server.socket" ];
         After = [
           "network.target"
           "viz-server.socket"
         ];
-        X-Restart-Triggers = [ settingsSource ];
+        X-Restart-Triggers = [ generatedSettings ];
       };
       Service = {
         ExecStart = "${lib.getExe cfg.package} server";
@@ -198,8 +140,6 @@ in
         NotifyAccess = "main";
         KillMode = "mixed";
         UMask = "0077";
-        StandardOutput = "journal";
-        StandardError = "journal";
         StateDirectory = "viz";
         StateDirectoryMode = "0700";
       }
