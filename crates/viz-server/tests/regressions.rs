@@ -523,6 +523,12 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         .expect("hide home")
         .rows_affected();
     assert_eq!(hidden_rows, 1, "hidden home row");
+    let error = rpc_err(&client, Request::ThreadGet { id: one.clone() }).await;
+    assert_eq!(
+        error.code,
+        ErrorCode::NotFound,
+        "hidden home visible: {error}"
+    );
     tokio::time::advance(Duration::from_secs(30)).await;
     let mut saw_probe = false;
     for _ in 0..2_000 {
@@ -533,20 +539,36 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         tokio::task::yield_now().await;
     }
     assert!(saw_probe, "healthy timer did not fire");
-    let Response::Timers { timers } = rpc_ok(
-        &client,
-        Request::BotReminders {
-            bot: Some("one".to_owned()),
-        },
-    )
-    .await
-    else {
-        panic!("expected timers");
-    };
-    assert!(
-        timers.iter().any(|timer| timer.id == failing.id),
-        "failed timer was consumed despite rolled-back enqueue: {timers:?}"
-    );
+    let mut timers = Vec::new();
+    for _ in 0..500 {
+        let Response::Timers { timers: current } = rpc_ok(
+            &client,
+            Request::BotReminders {
+                bot: Some("one".to_owned()),
+            },
+        )
+        .await
+        else {
+            panic!("expected timers");
+        };
+        if current.iter().any(|timer| timer.id == failing.id) {
+            timers = current;
+            break;
+        }
+        timers = current;
+        tokio::task::yield_now().await;
+    }
+    if !timers.iter().any(|timer| timer.id == failing.id) {
+        let Response::Timers { timers: all } =
+            rpc_ok(&client, Request::BotReminders { bot: None }).await
+        else {
+            panic!("expected all timers");
+        };
+        panic!(
+            "failed timer was consumed despite rolled-back enqueue: bot_one={timers:?} all={all:?} retry_prompt={}",
+            prompt_present(&client, &one, "retry me").await
+        );
+    }
     assert!(
         !timers.iter().any(|timer| timer.id == canceled.id),
         "canceled timer is still listed"
