@@ -27,12 +27,28 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn start() -> Result<Self> {
-        let mut sandbox = Self::new()?;
+        Self::start_configured("test", |_root| Ok(String::new()))
+    }
+
+    pub fn start_with_extra(extra: &str) -> Result<Self> {
+        let extra = extra.to_owned();
+        Self::start_configured("test", move |_root| Ok(extra))
+    }
+
+    pub fn start_configured(
+        environment: &str,
+        build_extra: impl FnOnce(&Path) -> Result<String>,
+    ) -> Result<Self> {
+        let mut sandbox = Self::new(environment)?;
+        let extra = build_extra(sandbox.dir.path())?;
+        if !extra.is_empty() {
+            sandbox.append_config(&format!("\n{extra}"))?;
+        }
         sandbox.spawn_daemon()?;
         Ok(sandbox)
     }
 
-    fn new() -> Result<Self> {
+    fn new(environment: &str) -> Result<Self> {
         let dir = tempfile::tempdir().context("create temp directory")?;
         let root = dir.path();
         let socket = root.join("rpc.sock");
@@ -45,8 +61,9 @@ impl Sandbox {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.join("config.toml");
         let text = format!(
-            "[server]\nenvironment = \"test\"\nsocket = {}\nstate_dir = {}\n\n\
+            "[server]\nenvironment = {}\nsocket = {}\nstate_dir = {}\n\n\
              [server.harnesses.echo]\nname = \"Echo fixture\"\ncommand = \"python3\"\nargs = [{}]\n",
+            serde_json::to_string(environment)?,
             toml_string(&socket)?,
             toml_string(&state)?,
             toml_string(&fixture)?,
