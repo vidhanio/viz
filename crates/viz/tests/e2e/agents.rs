@@ -493,6 +493,83 @@ fn peer_delegation_runs_on_second_daemon_and_fails_when_offline() -> Result<()> 
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one isolated worktree spawn workflow reads in order"
+)]
+fn isolated_subagent_spawn_uses_a_managed_worktree() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    git(&work, &["init", "-q", "-b", "main"])?;
+    fs::write(sandbox.work().join("note.txt"), "one\n")?;
+    git(&work, &["add", "note.txt"])?;
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )?;
+    let parent = launch_thread(&sandbox, &work, "Isolation parent")?;
+    let child = sandbox.json(&[
+        "agent",
+        "spawn",
+        "--parent",
+        &parent,
+        "--title",
+        "Isolated child",
+        "--key",
+        "isolated-key",
+        "--worktree",
+        "do isolated work",
+    ])?;
+    let child_id = child_thread(&child)?;
+    let outcome = sandbox.json(&["agent", "wait", &child_id, "--timeout", "20"])?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: do isolated work"),
+        "isolated child answer",
+    )?;
+    let detail = sandbox.json(&["thread", "show", &child_id])?;
+    let worktree = detail["summary"]["worktree"]
+        .as_str()
+        .context("child worktree path")?;
+    ensure!(
+        worktree.contains("/worktrees/"),
+        "managed worktree path: {worktree}"
+    );
+    ensure_eq(
+        &detail["summary"]["cwd"],
+        &json!(worktree),
+        "child cwd is its worktree",
+    )?;
+    ensure!(
+        std::path::Path::new(worktree).join("note.txt").is_file(),
+        "worktree checkout has repository files"
+    );
+    ensure!(
+        std::path::Path::new(worktree).join("stray.txt").is_file(),
+        "child ran inside its worktree"
+    );
+    ensure!(
+        !sandbox.work().join("stray.txt").exists(),
+        "child did not write into the parent checkout"
+    );
+    let parent_detail = sandbox.json(&["thread", "show", &parent])?;
+    ensure!(
+        parent_detail["summary"]["worktree"].is_null(),
+        "parent remains in its inherited checkout"
+    );
+    Ok(())
+}
+
+#[test]
 fn peer_bot_home_wakes_when_remote_child_finishes() -> Result<()> {
     let peer = Sandbox::start_configured("peer", |_root| Ok(String::new()))?;
     let peer_endpoint = peer.endpoint()?;
@@ -603,6 +680,20 @@ fn home_wakeup_done(page: &Value, child_id: &str, title: &str, expected: &str) -
                 .is_some_and(|text| text.contains(title))
     });
     result && wakeup && answered
+}
+
+fn git(dir: &str, args: &[&str]) -> Result<()> {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .context("run git")?;
+    ensure!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 fn launch_thread(sandbox: &Sandbox, work: &str, title: &str) -> Result<String> {

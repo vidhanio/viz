@@ -14,10 +14,11 @@ use viz_protocol::{
     OptionKind, OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind,
     PermissionPolicy, Prompt, Question, QuestionAnswer, QuestionField, QuestionFieldKind,
     QuestionOption, Refusal, Request, RequestId, Response, RpcError, SearchHit, SlashCommand,
-    SubscriptionProvider, SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState,
-    ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind,
-    ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, UsageStatus,
-    UsageWindow, UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    SubscriptionProvider, SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadId,
+    ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff,
+    ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage,
+    UsageStatus, UsageWindow, UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot,
+    WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)

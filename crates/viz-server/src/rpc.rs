@@ -750,6 +750,7 @@ fn agent_error(error: agents::Error) -> RpcError {
         agents::Error::Endpoint(error) => RpcError::invalid_input(error.to_string()),
         agents::Error::Store(error) => store_error(error),
         agents::Error::Threads(error) => threads_error(error),
+        agents::Error::Worktrees(error) => worktrees_error(error),
         agents::Error::Rpc(error) => error,
         agents::Error::InvalidInput(message) => RpcError::invalid_input(message),
         agents::Error::NotFound(message) => RpcError::not_found(message),

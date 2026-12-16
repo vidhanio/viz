@@ -111,10 +111,7 @@ impl Context {
         self.output.print(value)
     }
 
-    pub fn print_ok(
-        &self,
-        line: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
-    ) -> Result<()> {
+    pub fn print_ok(&self, line: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> Result<()> {
         self.output.ok(line)
     }
 

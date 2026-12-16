@@ -205,6 +205,7 @@ impl Server {
             bots.clone(),
             &environment.0,
             config,
+            worktrees.clone(),
             cancel.clone(),
             tasks.clone(),
         )?;

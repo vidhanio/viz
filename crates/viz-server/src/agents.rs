@@ -24,6 +24,7 @@ use crate::{
     bots::Bots,
     store::{ChildLink, NewThread, Store, StoreError, StoredThread},
     threads::{ChildFinished, Threads, ThreadsError, TurnInput},
+    worktrees::{Error as WorktreesError, ManagedWorktrees},
 };
 
 const SPAWN_QUEUE_CAPACITY: usize = 64;
@@ -43,6 +44,8 @@ pub enum Error {
     Store(#[from] StoreError),
     #[error(transparent)]
     Threads(#[from] ThreadsError),
+    #[error(transparent)]
+    Worktrees(#[from] WorktreesError),
     #[error(transparent)]
     Rpc(#[from] RpcError),
     #[error("{0}")]
@@ -109,6 +112,7 @@ pub struct Agents {
     bots: Bots,
     environment: String,
     endpoints: Arc<BTreeMap<String, Endpoint>>,
+    worktrees: ManagedWorktrees,
     spawns: mpsc::Sender<SpawnMessage>,
     tasks: TaskTracker,
     cancel: CancellationToken,
@@ -130,6 +134,7 @@ impl Agents {
         bots: Bots,
         environment: &str,
         config: Option<&std::path::Path>,
+        worktrees: ManagedWorktrees,
         cancel: CancellationToken,
         tasks: TaskTracker,
     ) -> Result<Self, Error> {
@@ -145,6 +150,7 @@ impl Agents {
             bots,
             environment: environment.to_owned(),
             endpoints: Arc::new(endpoints),
+            worktrees,
             spawns,
             tasks,
             cancel,
@@ -384,21 +390,23 @@ impl Agents {
         {
             return self.link_summary(link).await;
         }
-        if worktree == WorktreeMode::Isolated {
-            return Err(Error::Unavailable(
-                "managed worktrees are not implemented yet".to_owned(),
-            ));
-        }
         let title = subagent_title(title.as_deref(), &prompt);
         match env.as_deref() {
             None => {
-                self.spawn_local(parent, parent_id, prompt, title, harness, model, key)
-                    .await
+                self.spawn_local(
+                    parent, parent_id, prompt, title, harness, model, key, worktree,
+                )
+                .await
             }
             Some(env) if self.is_local(env) => {
-                self.spawn_local(parent, parent_id, prompt, title, harness, model, key)
-                    .await
+                self.spawn_local(
+                    parent, parent_id, prompt, title, harness, model, key, worktree,
+                )
+                .await
             }
+            Some(_) if worktree == WorktreeMode::Isolated => Err(Error::Unavailable(
+                "isolated worktrees are only supported for local subagents".to_owned(),
+            )),
             Some(env) => {
                 self.spawn_peer(env, &parent, parent_id, prompt, title, harness, model, key)
                     .await
@@ -410,6 +418,10 @@ impl Agents {
         clippy::too_many_arguments,
         reason = "one spawn carries the validated parent, task, and agent selection"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one local spawn creates the worktree, child thread, link, and initial turn"
+    )]
     async fn spawn_local(
         &self,
         parent: StoredThread,
@@ -419,17 +431,41 @@ impl Agents {
         harness: Option<String>,
         model: Option<String>,
         dedup_key: Option<String>,
+        worktree: WorktreeMode,
     ) -> Result<ChildSummary, Error> {
         let parent_ref = ThreadRef {
             env: self.environment.clone(),
             thread_id: parent_id.clone(),
         };
+        let parent_cwd = parent.summary.cwd.clone();
         let mut thread = NewThread::new(parent.summary.cwd, parent.summary.repo);
         thread.title.clone_from(&title);
         thread.harness = harness;
         thread.model = model;
         thread.parent = Some(parent_ref);
-        let stored = self.threads.launch(thread).await?;
+        let created = match worktree {
+            WorktreeMode::Inherit => None,
+            WorktreeMode::Isolated => {
+                let created = self
+                    .worktrees
+                    .create(&parent_cwd, thread.id.as_str())
+                    .await?;
+                let path = created.path.to_string_lossy().into_owned();
+                thread.cwd.clone_from(&path);
+                thread.repo = created.repository.to_string_lossy().into_owned();
+                thread.worktree = Some(path);
+                Some(created)
+            }
+        };
+        let stored = match self.threads.launch(thread).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                if let Some(created) = &created {
+                    created.discard().await;
+                }
+                return Err(error.into());
+            }
+        };
         let child_id = stored.summary.id;
         let child_ref = ThreadRef {
             env: self.environment.clone(),
@@ -448,10 +484,16 @@ impl Agents {
             Ok(link) if link.child == child_ref => link,
             Ok(existing) => {
                 let _deleted = self.threads.delete_thread(child_id).await;
+                if let Some(created) = &created {
+                    created.discard().await;
+                }
                 return self.link_summary(existing).await;
             }
             Err(error) => {
                 let _deleted = self.threads.delete_thread(child_id).await;
+                if let Some(created) = &created {
+                    created.discard().await;
+                }
                 return Err(error.into());
             }
         };
