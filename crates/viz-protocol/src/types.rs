@@ -606,6 +606,15 @@ pub struct QuestionField {
     pub required: bool,
 }
 
+/// One choice in a [`QuestionFieldKind::Select`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    /// Identifier submitted as the field's value.
+    pub id: String,
+    /// Human-readable label.
+    pub label: String,
+}
+
 /// Input widget kind for a [`QuestionField`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -615,11 +624,11 @@ pub enum QuestionFieldKind {
         /// Optional pre-filled default.
         default: Option<String>,
     },
-    /// Selection from enumerated string choices.
+    /// Selection from enumerated choices, resolved by [`QuestionOption::id`].
     Select {
         /// Permitted choices.
-        options: Vec<String>,
-        /// Optional pre-selected choice.
+        options: Vec<QuestionOption>,
+        /// Optional pre-selected choice ID.
         default: Option<String>,
     },
     /// Confirmation or boolean toggle.

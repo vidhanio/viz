@@ -12,10 +12,11 @@ use viz_protocol::{
     GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget, GitWorktree,
     HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory, OptionChoice,
     OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question, QuestionAnswer,
-    QuestionField, QuestionFieldKind, Refusal, Request, RequestId, Response, RpcError, SearchHit,
-    SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary,
-    Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
-    TurnStatus, TurnSummary, Usage, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request, RequestId, Response,
+    RpcError, SearchHit, SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef,
+    ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId,
+    TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome, WireMessage,
+    WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -46,7 +47,16 @@ fn sample_question() -> Question {
                 label: "Environment".into(),
                 description: None,
                 kind: QuestionFieldKind::Select {
-                    options: vec!["staging".into(), "prod".into()],
+                    options: vec![
+                        QuestionOption {
+                            id: "staging".into(),
+                            label: "Staging".into(),
+                        },
+                        QuestionOption {
+                            id: "prod".into(),
+                            label: "Production".into(),
+                        },
+                    ],
                     default: Some("staging".into()),
                 },
                 required: true,

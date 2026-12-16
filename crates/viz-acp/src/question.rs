@@ -1,6 +1,4 @@
-//! Harness requests for input as viz [`Question`]s, and validated answers
-//! back as ACP responses.
-
+//! Harness requests for input as viz [`Question`]s, validated answers back.
 use std::collections::BTreeMap;
 
 use agent_client_protocol::v1::schema::{
@@ -10,40 +8,32 @@ use agent_client_protocol::v1::schema::{
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
-use viz_protocol::{Question, QuestionAnswer, QuestionField, QuestionFieldKind, RequestId};
-
-/// A question the harness is waiting on.
+use viz_protocol::{
+    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, RequestId,
+};
+/// A question the harness is waiting on. Dropping it cancels it; answer
+/// [`QuestionAnswer::Decline`] to refuse it.
 ///
-/// [`answer`](Self::answer) it once the user has. Dropping it unanswered
-/// tells the harness the question was cancelled, as cancelling the turn does;
-/// to refuse, answer [`QuestionAnswer::Decline`] instead.
+/// Validation covers required fields, primitive types, and choices, not
+/// arbitrary JSON Schema constraints.
 #[derive(Debug)]
 pub struct PendingQuestion {
     question: Question,
     reply: Reply,
 }
-
-/// An answer a question cannot take. It carries the question back, so it
-/// can be asked again.
+/// An answer a question cannot take, carrying the question back for retry.
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}")]
 pub struct InvalidAnswer {
-    /// The question, still waiting for a valid answer.
     pub pending: Box<PendingQuestion>,
-    /// What is wrong with the answer.
     pub reason: String,
 }
-
-/// Where a validated answer goes, as the ACP response it becomes.
 #[derive(Debug)]
 enum Reply {
     Permission(Permission, oneshot::Sender<RequestPermissionResponse>),
     Form(Form, oneshot::Sender<CreateElicitationResponse>),
 }
-
 impl PendingQuestion {
-    /// A question for permission request `permission` about `title`, and
-    /// where its response arrives.
     #[must_use]
     pub(crate) fn permission(
         permission: Permission,
@@ -55,7 +45,6 @@ impl PendingQuestion {
         (Self { question, reply }, receiver)
     }
 
-    /// A question for form elicitation `form`, and where its response arrives.
     #[must_use]
     pub(crate) fn form(
         form: Form,
@@ -73,14 +62,12 @@ impl PendingQuestion {
         &self.question
     }
 
-    /// Answers the harness.
-    ///
-    /// An answer to a question the harness has since withdrawn is discarded.
+    /// Answers the harness, or returns the question back with why not.
     ///
     /// # Errors
     ///
-    /// Returns the question back when `answer` leaves out a required field
-    /// or gives a field a value it cannot take.
+    /// Returns the question when the answer is incomplete, has a wrong value,
+    /// or does not choose a listed option by its ID.
     pub fn answer(self, answer: QuestionAnswer) -> Result<(), InvalidAnswer> {
         let Self { question, reply } = self;
         let (reason, reply) = match reply {
@@ -111,18 +98,13 @@ impl PendingQuestion {
         }
     }
 }
-
-/// A `session/request_permission`: one choice among the harness's options.
 #[derive(Debug)]
 pub struct Permission {
     options: Vec<PermissionOption>,
 }
-
 impl Permission {
-    /// The single field holding the chosen option's name.
     pub const FIELD: &str = "choice";
 
-    /// The response when the question is cancelled.
     pub fn cancelled() -> RequestPermissionResponse {
         RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
     }
@@ -137,7 +119,15 @@ impl Permission {
             .iter()
             .find(|option| option.kind == PermissionOptionKind::AllowOnce)
             .or_else(|| self.options.first())
-            .map(|option| option.name.clone());
+            .map(|option| option.option_id.0.to_string());
+        let options = self
+            .options
+            .iter()
+            .map(|option| QuestionOption {
+                id: option.option_id.0.to_string(),
+                label: option.name.clone(),
+            })
+            .collect();
         Question {
             id: RequestId::new(),
             message: format!("Allow {title}?"),
@@ -145,22 +135,13 @@ impl Permission {
                 id: Self::FIELD.to_owned(),
                 label: "Choice".to_owned(),
                 description: None,
-                kind: QuestionFieldKind::Select {
-                    options: self
-                        .options
-                        .iter()
-                        .map(|option| option.name.clone())
-                        .collect(),
-                    default,
-                },
+                kind: QuestionFieldKind::Select { options, default },
                 required: true,
             }],
         }
     }
 
-    /// The option `answer` chose, by name or id. A decline rejects this once
-    /// when the harness offers that, and otherwise cancels: a lasting
-    /// rejection is only ever chosen explicitly.
+    /// Declines reject once when offered, never choosing a lasting rejection.
     fn response(&self, answer: QuestionAnswer) -> Result<RequestPermissionResponse, String> {
         let chosen = match answer {
             QuestionAnswer::Decline => self
@@ -169,13 +150,14 @@ impl Permission {
                 .find(|option| option.kind == PermissionOptionKind::RejectOnce),
             QuestionAnswer::Accept { fields } => {
                 let choice = fields.get(Self::FIELD).and_then(Value::as_str);
-                let chosen = self.options.iter().find(|option| {
-                    choice.is_some_and(|choice| {
-                        option.name == choice || option.option_id.0.as_ref() == choice
-                    })
-                });
+                let chosen = self
+                    .options
+                    .iter()
+                    .find(|option| choice == Some(option.option_id.0.as_ref()));
                 let names = || {
-                    let names: Vec<&str> = (self.options.iter())
+                    let names: Vec<&str> = self
+                        .options
+                        .iter()
                         .map(|option| option.name.as_str())
                         .collect();
                     format!("choose one of: {}", names.join(", "))
@@ -190,13 +172,10 @@ impl Permission {
         }))
     }
 }
-
-/// A form-mode `elicitation/create`: one field per schema property.
 #[derive(Debug)]
 pub struct Form {
     schema: ElicitationSchema,
 }
-
 impl Form {
     pub const fn new(schema: ElicitationSchema) -> Self {
         Self { schema }
@@ -229,22 +208,16 @@ impl Form {
         }
     }
 
-    /// The title, description, and input kind of one property.
     fn field(
         property: &ElicitationPropertySchema,
     ) -> (Option<&String>, Option<&String>, QuestionFieldKind) {
         match property {
             ElicitationPropertySchema::String(string) => {
                 let default = string.default.clone();
-                let kind = Self::choices(property).map_or_else(
-                    || QuestionFieldKind::Text {
-                        default: default.clone(),
-                    },
-                    |options| QuestionFieldKind::Select {
-                        options,
-                        default: default.clone(),
-                    },
-                );
+                let kind = match Self::choices(property) {
+                    Some(options) => QuestionFieldKind::Select { options, default },
+                    None => QuestionFieldKind::Text { default },
+                };
                 (string.title.as_ref(), string.description.as_ref(), kind)
             }
             ElicitationPropertySchema::Boolean(boolean) => (
@@ -281,24 +254,41 @@ impl Form {
         }
     }
 
-    /// The values a string property is limited to, if any.
-    fn choices(property: &ElicitationPropertySchema) -> Option<Vec<String>> {
+    fn choices(property: &ElicitationPropertySchema) -> Option<Vec<QuestionOption>> {
         let ElicitationPropertySchema::String(string) = property else {
             return None;
         };
-        string.enum_values.clone().or_else(|| {
-            let options = string.one_of.as_ref()?;
-            Some(options.iter().map(|option| option.value.clone()).collect())
-        })
+        if let Some(values) = &string.enum_values {
+            return Some(
+                values
+                    .iter()
+                    .map(|value| QuestionOption {
+                        id: value.clone(),
+                        label: value.clone(),
+                    })
+                    .collect(),
+            );
+        }
+        let options = string.one_of.as_ref()?;
+        Some(
+            options
+                .iter()
+                .map(|option| QuestionOption {
+                    id: option.value.clone(),
+                    label: if option.title.is_empty() {
+                        option.value.clone()
+                    } else {
+                        option.title.clone()
+                    },
+                })
+                .collect(),
+        )
     }
 
-    /// The response when the question is cancelled.
     pub fn cancelled() -> CreateElicitationResponse {
         CreateElicitationResponse::new(ElicitationAction::Cancel)
     }
 
-    /// The elicitation response for `answer`, once every required field has
-    /// a value and every value fits its property.
     fn response(&self, answer: QuestionAnswer) -> Result<CreateElicitationResponse, String> {
         let fields = match answer {
             QuestionAnswer::Decline => {
@@ -326,66 +316,61 @@ impl Form {
         Ok(CreateElicitationResponse::new(action))
     }
 
-    /// `value` in the type `property` asks for, read leniently from text, or
-    /// what was expected instead.
     fn value(
         property: &ElicitationPropertySchema,
         value: &Value,
     ) -> Result<ElicitationContentValue, String> {
         let text = value.as_str().map(str::trim);
-        let converted = match property {
+        match property {
             ElicitationPropertySchema::Boolean(_) => value
                 .as_bool()
-                .or_else(|| text?.parse().ok())
-                .map(ElicitationContentValue::Boolean),
+                .or_else(|| text.and_then(|text| text.parse().ok()))
+                .map(ElicitationContentValue::Boolean)
+                .ok_or_else(|| "true or false".to_owned()),
             ElicitationPropertySchema::Integer(_) => value
                 .as_i64()
-                .or_else(|| text?.parse().ok())
-                .map(ElicitationContentValue::Integer),
+                .or_else(|| text.and_then(|text| text.parse().ok()))
+                .map(ElicitationContentValue::Integer)
+                .ok_or_else(|| "a whole number".to_owned()),
             ElicitationPropertySchema::Number(_) => value
                 .as_f64()
-                .or_else(|| text?.parse().ok())
-                .map(ElicitationContentValue::Number),
-            ElicitationPropertySchema::Array(_) => match value {
-                Value::Array(items) => Some(
-                    items
+                .or_else(|| text.and_then(|text| text.parse().ok()))
+                .filter(|number| number.is_finite())
+                .map(ElicitationContentValue::Number)
+                .ok_or_else(|| "a finite number".to_owned()),
+            ElicitationPropertySchema::Array(_) => {
+                let items = match value {
+                    Value::Array(items) => items
                         .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect(),
-                ),
-                Value::String(text) => Some(
-                    text.split(',')
-                        .map(str::trim)
-                        .filter(|item| !item.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                ),
-                Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .map(|items| items.into_iter().map(str::to_owned).collect()),
+                    Value::String(text) => Some(
+                        text.split(',')
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
+                };
+                items
+                    .map(ElicitationContentValue::StringArray)
+                    .ok_or_else(|| "a list of text".to_owned())
             }
-            .map(ElicitationContentValue::StringArray),
             ElicitationPropertySchema::String(_) | ElicitationPropertySchema::Other(_) | _ => {
-                let text = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
+                let Some(text) = value.as_str() else {
+                    return Err("text".to_owned());
+                };
                 match Self::choices(property) {
-                    Some(choices) if !choices.contains(&text) => {
-                        return Err(format!("one of: {}", choices.join(", ")));
+                    Some(choices) if !choices.iter().any(|choice| choice.id == text) => {
+                        let labels: Vec<&str> =
+                            choices.iter().map(|choice| choice.label.as_str()).collect();
+                        Err(format!("one of: {}", labels.join(", ")))
                     }
-                    Some(_) | None => Some(ElicitationContentValue::String(text)),
+                    Some(_) | None => Ok(ElicitationContentValue::String(text.to_owned())),
                 }
             }
-        };
-        converted.ok_or_else(|| {
-            match property {
-                ElicitationPropertySchema::Boolean(_) => "true or false",
-                ElicitationPropertySchema::Integer(_) => "a whole number",
-                ElicitationPropertySchema::Number(_) => "a number",
-                ElicitationPropertySchema::Array(_)
-                | ElicitationPropertySchema::String(_)
-                | ElicitationPropertySchema::Other(_)
-                | _ => "a list of text",
-            }
-            .to_owned()
-        })
+        }
     }
 }

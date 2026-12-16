@@ -14,9 +14,9 @@ pub use crate::{
         GitDiff, GitFileStatus, GitStatus, GitTarget, GitWorktree, HarnessInfo, HarnessOption,
         Hello, MAX_ATTACHMENT_BYTES, NoticeLevel, OptionCategory, OptionChoice, OptionKind,
         OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question, QuestionAnswer, QuestionField,
-        QuestionFieldKind, Refusal, SearchHit, SlashCommand, ThreadDetail, ThreadLiveState,
-        ThreadRef, ThreadStatus, ThreadSummary, Timer, ToolCall, ToolDiff, ToolKind, ToolStatus,
-        TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome, WorkspaceSnapshot,
-        WorktreeMode,
+        QuestionFieldKind, QuestionOption, Refusal, SearchHit, SlashCommand, ThreadDetail,
+        ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer, ToolCall, ToolDiff,
+        ToolKind, ToolStatus, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome,
+        WorkspaceSnapshot, WorktreeMode,
     },
 };

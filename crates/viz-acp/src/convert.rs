@@ -1,282 +1,340 @@
 //! Direct mappings from ACP schema types to `viz-protocol` data.
-
 use agent_client_protocol::v1::schema as acp;
+use serde_json::Value;
 use viz_protocol::{
     HarnessOption, NoticeLevel, OptionCategory, OptionChoice, OptionKind, SlashCommand, ToolCall,
     ToolDiff, ToolKind, ToolStatus,
 };
-
-/// Bytes of tool output, and of each side of its diff, kept in a transcript
-/// entry.
 const MAX_TOOL_TEXT: usize = 64 * 1024;
-
-/// Bytes of a tool's title kept in a transcript entry.
 const MAX_TOOL_TITLE: usize = 1024;
-
-/// Converts an ACP value into the `viz-protocol` value it reports.
 pub trait ToViz {
-    /// The `viz-protocol` representation.
     type Viz;
-
-    /// Builds the `viz-protocol` representation.
     fn to_viz(&self) -> Self::Viz;
 }
-
-/// A tool call as a session keeps it: only what its transcript entry shows,
-/// cut to size as each report arrives, so a chatty tool's raw output is
-/// never retained.
-#[derive(Debug)]
-pub struct CappedTool {
-    call: acp::ToolCall,
-    /// Whether the kept output or diff was cut.
+/// A bounded copy of one displayed text field.
+#[derive(Debug, Clone, Default)]
+struct BoundedText {
+    text: String,
     truncated: bool,
 }
-
-impl CappedTool {
-    pub fn new(mut call: acp::ToolCall) -> Self {
-        let truncated = Self::cap(&mut call);
-        Self { call, truncated }
-    }
-
-    /// Applies a report. A report that replaces the output clears an earlier
-    /// cut.
-    pub fn update(&mut self, fields: acp::ToolCallUpdateFields) {
-        let replaced = fields.content.is_some() || fields.raw_output.is_some();
-        self.call.update(fields);
-        let cut = Self::cap(&mut self.call);
-        self.truncated = cut || (self.truncated && !replaced);
-    }
-
-    pub fn title(&self) -> &str {
-        &self.call.title
-    }
-
-    /// Whether the tool is still running.
-    pub const fn running(&self) -> bool {
-        matches!(
-            self.call.status,
-            acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress
-        )
-    }
-
-    /// Cuts `call` down to what [`ToViz`] reads, returning whether output or
-    /// diff text was lost.
-    fn cap(call: &mut acp::ToolCall) -> bool {
-        Self::cut(&mut call.title, MAX_TOOL_TITLE);
-        call.raw_input = (call.raw_input.take().as_ref())
-            .and_then(Tool::command_in)
-            .map(|mut command| {
-                Self::cut(&mut command, MAX_TOOL_TEXT);
-                serde_json::json!({ "command": command })
-            });
-        let mut budget = MAX_TOOL_TEXT;
-        let mut cut = false;
-        let mut kept_diff = false;
-        call.content.retain_mut(|content| match content {
-            acp::ToolCallContent::Content(content) => {
-                let acp::ContentBlock::Text(text) = &mut content.content else {
-                    return false;
-                };
-                if budget == 0 {
-                    cut = true;
-                    return false;
-                }
-                cut |= Self::cut(&mut text.text, budget);
-                budget -= text.text.len();
-                true
-            }
-            acp::ToolCallContent::Diff(diff) if !kept_diff => {
-                kept_diff = true;
-                cut |= Self::cut(&mut diff.new_text, MAX_TOOL_TEXT);
-                if let Some(old_text) = &mut diff.old_text {
-                    cut |= Self::cut(old_text, MAX_TOOL_TEXT);
-                }
-                true
-            }
-            acp::ToolCallContent::Diff(_)
-            | acp::ToolCallContent::Terminal(_)
-            | acp::ToolCallContent::Session(_)
-            | _ => false,
-        });
-        if let Some(output) = &mut call.raw_output {
-            if let serde_json::Value::String(text) = output {
-                cut |= Self::cut(text, MAX_TOOL_TEXT);
-            } else {
-                let mut text = output.to_string();
-                cut |= Self::cut(&mut text, MAX_TOOL_TEXT);
-                *output = serde_json::Value::String(text);
-            }
+impl BoundedText {
+    fn from(source: &str, max: usize) -> Self {
+        let end = Self::end(source, max);
+        Self {
+            text: source[..end].to_owned(),
+            truncated: end < source.len(),
         }
-        cut
     }
 
-    /// Cuts `text` to at most `max` bytes, returning whether it did.
-    fn cut(text: &mut String, max: usize) -> bool {
-        if text.len() <= max {
-            return false;
+    fn push(&mut self, part: &str, max: usize) {
+        if self.truncated {
+            return;
         }
-        let mut end = max;
+        let end = Self::end(part, max.saturating_sub(self.text.len()));
+        self.text.push_str(&part[..end]);
+        self.truncated = end < part.len();
+    }
+
+    fn end(text: &str, max: usize) -> usize {
+        let mut end = max.min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        text.truncate(end);
-        true
+        end
     }
 }
-
-impl ToViz for CappedTool {
-    type Viz = ToolCall;
-
-    fn to_viz(&self) -> ToolCall {
-        let tool = Tool(&self.call);
-        let diff = tool.diff();
-        ToolCall {
-            title: self.call.title.clone(),
-            kind: tool.kind(),
-            status: match self.call.status {
-                acp::ToolCallStatus::Completed => ToolStatus::Completed,
-                acp::ToolCallStatus::Failed => ToolStatus::Failed,
-                acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress | _ => {
-                    ToolStatus::Running
-                }
-            },
-            command: tool.command(),
-            path: (self.call.locations.first())
-                .map(|location| location.path.display().to_string())
-                .or_else(|| diff.as_ref().map(|diff| diff.path.clone())),
-            output: tool.output(),
-            diff,
-            truncated: self.truncated,
+#[derive(Debug, Clone)]
+struct DiffProjection {
+    path: BoundedText,
+    old_text: Option<BoundedText>,
+    new_text: BoundedText,
+}
+/// Collects only the start of a JSON serialization.
+struct JsonCut {
+    bytes: Vec<u8>,
+    max: usize,
+    truncated: bool,
+}
+impl std::io::Write for JsonCut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = self.max.saturating_sub(self.bytes.len());
+        if buf.len() <= room {
+            self.bytes.extend_from_slice(buf);
+            return Ok(buf.len());
         }
+        self.bytes.extend_from_slice(&buf[..room]);
+        self.truncated = true;
+        Err(std::io::Error::other("truncated"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
-
-/// The parts of an ACP tool call a transcript entry keeps.
-struct Tool<'a>(&'a acp::ToolCall);
-
-impl Tool<'_> {
-    /// The first file edit the call reports.
-    fn diff(&self) -> Option<ToolDiff> {
-        self.0.content.iter().find_map(|content| match content {
-            acp::ToolCallContent::Diff(diff) => Some(ToolDiff {
-                path: diff.path.display().to_string(),
-                old_text: diff.old_text.clone().unwrap_or_default(),
-                new_text: diff.new_text.clone(),
-            }),
-            acp::ToolCallContent::Content(_)
-            | acp::ToolCallContent::Terminal(_)
-            | acp::ToolCallContent::Session(_)
-            | _ => None,
-        })
+fn raw_text(value: &Value, max: usize) -> BoundedText {
+    match value {
+        Value::String(text) => return BoundedText::from(text, max),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {}
     }
-
-    /// An edit with no previous text writes a new file.
-    fn kind(&self) -> ToolKind {
-        let creates = self.0.content.iter().any(|content| {
-            matches!(content, acp::ToolCallContent::Diff(diff) if diff.old_text.is_none())
-        });
-        match self.0.kind {
-            acp::ToolKind::Read => ToolKind::Read,
-            acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move if creates => {
-                ToolKind::Write
-            }
-            acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => ToolKind::Edit,
-            acp::ToolKind::Execute => ToolKind::Bash,
-            acp::ToolKind::Search => ToolKind::Search,
-            acp::ToolKind::Fetch => ToolKind::Fetch,
-            acp::ToolKind::Think | acp::ToolKind::SwitchMode | acp::ToolKind::Other | _ => {
-                ToolKind::Other
-            }
-        }
+    let mut cut = JsonCut {
+        bytes: Vec::new(),
+        max,
+        truncated: false,
+    };
+    if serde_json::to_writer(&mut cut, value).is_err() {
+        cut.truncated = true;
     }
-
-    /// The shell command in the call's raw input.
-    fn command(&self) -> Option<String> {
-        Self::command_in(self.0.raw_input.as_ref()?)
-    }
-
-    /// The shell command in raw tool input, as a string or argv.
-    fn command_in(input: &serde_json::Value) -> Option<String> {
-        match input.get("command")? {
-            serde_json::Value::String(command) => Some(command.clone()),
-            serde_json::Value::Array(words) => Some(
-                words
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::Object(_) => None,
-        }
-    }
-
-    /// The call's text content, else its raw output.
-    fn output(&self) -> Option<String> {
-        let text: Vec<&str> = self
-            .0
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                acp::ToolCallContent::Content(content) => content.content.text(),
-                acp::ToolCallContent::Diff(_)
-                | acp::ToolCallContent::Terminal(_)
-                | acp::ToolCallContent::Session(_)
-                | _ => None,
-            })
-            .collect();
-        if !text.is_empty() {
-            return Some(text.join("\n"));
-        }
-        self.0.raw_output.as_ref().map(|output| {
-            output
-                .as_str()
-                .map_or_else(|| output.to_string(), str::to_owned)
-        })
+    let text = std::str::from_utf8(&cut.bytes).map_or_else(
+        |error| String::from_utf8_lossy(&cut.bytes[..error.valid_up_to()]).into_owned(),
+        str::to_owned,
+    );
+    BoundedText {
+        text,
+        truncated: cut.truncated,
     }
 }
-
-impl ToViz for acp::Plan {
-    type Viz = ToolCall;
-
-    /// A plan is shown as a planning tool whose output is its checklist.
-    fn to_viz(&self) -> ToolCall {
-        let checklist = self
-            .entries
-            .iter()
-            .map(|entry| {
-                let mark = match entry.status {
-                    acp::PlanEntryStatus::Completed => "[x]",
-                    acp::PlanEntryStatus::InProgress => "[~]",
-                    acp::PlanEntryStatus::Pending | _ => "[ ]",
+fn command_of(input: Option<Value>) -> Option<BoundedText> {
+    let Value::Object(mut input) = input? else {
+        return None;
+    };
+    match input.remove("command")? {
+        Value::String(command) => Some(BoundedText::from(&command, MAX_TOOL_TEXT)),
+        Value::Array(words) => {
+            let mut command = BoundedText::default();
+            let mut first = true;
+            for word in words {
+                let Value::String(word) = word else {
+                    continue;
                 };
-                format!("- {mark} {}", entry.content)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let done = self
+                if !first {
+                    command.push(" ", MAX_TOOL_TEXT);
+                }
+                command.push(&word, MAX_TOOL_TEXT);
+                first = false;
+            }
+            Some(command)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
+    }
+}
+fn first_location(locations: Vec<acp::ToolCallLocation>) -> Option<BoundedText> {
+    locations
+        .into_iter()
+        .next()
+        .map(|location| BoundedText::from(&location.path.display().to_string(), MAX_TOOL_TITLE))
+}
+const fn status_of(status: acp::ToolCallStatus) -> ToolStatus {
+    match status {
+        acp::ToolCallStatus::Completed => ToolStatus::Completed,
+        acp::ToolCallStatus::Failed => ToolStatus::Failed,
+        acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress | _ => ToolStatus::Running,
+    }
+}
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Tool(acp::ToolKind),
+    Plan,
+}
+/// Owned projection of the displayed tool fields, each already bounded with
+/// its truncation state kept beside it.
+#[derive(Debug)]
+pub struct ToolProjection {
+    title: BoundedText,
+    kind: Kind,
+    status: ToolStatus,
+    command: Option<BoundedText>,
+    location: Option<BoundedText>,
+    content_text: Option<BoundedText>,
+    raw_output: Option<BoundedText>,
+    diff: Option<DiffProjection>,
+    creates: bool,
+}
+impl ToolProjection {
+    pub fn new(call: acp::ToolCall) -> Self {
+        let mut tool = Self {
+            title: BoundedText::from(&call.title, MAX_TOOL_TITLE),
+            kind: Kind::Tool(call.kind),
+            status: status_of(call.status),
+            command: command_of(call.raw_input),
+            location: first_location(call.locations),
+            content_text: None,
+            raw_output: call
+                .raw_output
+                .as_ref()
+                .map(|value| raw_text(value, MAX_TOOL_TEXT)),
+            diff: None,
+            creates: false,
+        };
+        tool.set_content(call.content);
+        tool
+    }
+
+    pub fn plan(plan: &acp::Plan) -> Self {
+        let mut output = BoundedText::default();
+        for (index, entry) in plan.entries.iter().enumerate() {
+            if index > 0 {
+                output.push("\n", MAX_TOOL_TEXT);
+            }
+            let mark = match entry.status {
+                acp::PlanEntryStatus::Completed => "[x]",
+                acp::PlanEntryStatus::InProgress => "[~]",
+                acp::PlanEntryStatus::Pending | _ => "[ ]",
+            };
+            output.push("- ", MAX_TOOL_TEXT);
+            output.push(mark, MAX_TOOL_TEXT);
+            output.push(" ", MAX_TOOL_TEXT);
+            output.push(&entry.content, MAX_TOOL_TEXT);
+        }
+        let done = plan
             .entries
             .iter()
             .all(|entry| matches!(entry.status, acp::PlanEntryStatus::Completed));
-        ToolCall {
-            title: "Plan".to_owned(),
-            kind: ToolKind::Plan,
+        Self {
+            title: BoundedText::from("Plan", MAX_TOOL_TITLE),
+            kind: Kind::Plan,
             status: if done {
                 ToolStatus::Completed
             } else {
                 ToolStatus::Running
             },
             command: None,
-            path: None,
-            output: Some(checklist),
+            location: None,
+            content_text: Some(output),
+            raw_output: None,
             diff: None,
-            truncated: false,
+            creates: false,
+        }
+    }
+
+    pub fn update(&mut self, fields: acp::ToolCallUpdateFields) {
+        if let Some(title) = fields.title {
+            self.title = BoundedText::from(&title, MAX_TOOL_TITLE);
+        }
+        if let Some(kind) = fields.kind {
+            self.kind = Kind::Tool(kind);
+        }
+        if let Some(status) = fields.status {
+            self.status = status_of(status);
+        }
+        if let Some(content) = fields.content {
+            self.set_content(content);
+        }
+        if let Some(locations) = fields.locations {
+            self.location = first_location(locations);
+        }
+        if let Some(raw_input) = fields.raw_input {
+            self.command = command_of(Some(raw_input));
+        }
+        if let Some(raw_output) = fields.raw_output {
+            self.raw_output = Some(raw_text(&raw_output, MAX_TOOL_TEXT));
+        }
+    }
+
+    pub const fn running(&self) -> bool {
+        matches!(self.status, ToolStatus::Running)
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title.text
+    }
+
+    pub fn snapshot(&self) -> ToolCall {
+        let output = self.content_text.as_ref().or(self.raw_output.as_ref());
+        let diff = self.diff.as_ref().map(|diff| ToolDiff {
+            path: diff.path.text.clone(),
+            old_text: diff
+                .old_text
+                .as_ref()
+                .map_or_else(String::new, |text| text.text.clone()),
+            new_text: diff.new_text.text.clone(),
+        });
+        let path = self
+            .location
+            .as_ref()
+            .map(|location| location.text.clone())
+            .or_else(|| self.diff.as_ref().map(|diff| diff.path.text.clone()));
+        let truncated = self.title.truncated
+            || self.command.as_ref().is_some_and(|text| text.truncated)
+            || self.location.as_ref().is_some_and(|text| text.truncated)
+            || output.is_some_and(|text| text.truncated)
+            || self.diff.as_ref().is_some_and(|diff| {
+                diff.path.truncated
+                    || diff.old_text.as_ref().is_some_and(|text| text.truncated)
+                    || diff.new_text.truncated
+            });
+        ToolCall {
+            title: self.title.text.clone(),
+            kind: self.kind.viz(self.creates),
+            status: self.status,
+            command: self.command.as_ref().map(|text| text.text.clone()),
+            path,
+            output: output.map(|text| text.text.clone()),
+            diff,
+            truncated,
+        }
+    }
+
+    fn set_content(&mut self, content: Vec<acp::ToolCallContent>) {
+        let mut text: Option<BoundedText> = None;
+        let mut has_text = false;
+        let mut diff: Option<DiffProjection> = None;
+        let mut creates = false;
+        for item in content {
+            match item {
+                acp::ToolCallContent::Content(content) => {
+                    let acp::ContentBlock::Text(block) = content.content else {
+                        continue;
+                    };
+                    let slot = text.get_or_insert_with(BoundedText::default);
+                    if has_text {
+                        slot.push("\n", MAX_TOOL_TEXT);
+                    }
+                    slot.push(&block.text, MAX_TOOL_TEXT);
+                    has_text = true;
+                }
+                acp::ToolCallContent::Diff(report) => {
+                    creates |= report.old_text.is_none();
+                    if diff.is_none() {
+                        diff = Some(DiffProjection {
+                            path: BoundedText::from(
+                                &report.path.display().to_string(),
+                                MAX_TOOL_TITLE,
+                            ),
+                            old_text: report
+                                .old_text
+                                .map(|text| BoundedText::from(&text, MAX_TOOL_TEXT)),
+                            new_text: BoundedText::from(&report.new_text, MAX_TOOL_TEXT),
+                        });
+                    }
+                }
+                acp::ToolCallContent::Terminal(_) | acp::ToolCallContent::Session(_) | _ => {}
+            }
+        }
+        self.content_text = text;
+        self.diff = diff;
+        self.creates = creates;
+    }
+}
+impl Kind {
+    const fn viz(self, creates: bool) -> ToolKind {
+        match self {
+            Self::Plan => ToolKind::Plan,
+            Self::Tool(kind) => match kind {
+                acp::ToolKind::Read => ToolKind::Read,
+                acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move if creates => {
+                    ToolKind::Write
+                }
+                acp::ToolKind::Edit | acp::ToolKind::Delete | acp::ToolKind::Move => ToolKind::Edit,
+                acp::ToolKind::Execute => ToolKind::Bash,
+                acp::ToolKind::Search => ToolKind::Search,
+                acp::ToolKind::Fetch => ToolKind::Fetch,
+                acp::ToolKind::Think | acp::ToolKind::SwitchMode | acp::ToolKind::Other | _ => {
+                    ToolKind::Other
+                }
+            },
         }
     }
 }
-
 impl ToViz for acp::SessionConfigOption {
     type Viz = HarnessOption;
 
@@ -327,7 +385,6 @@ impl ToViz for acp::SessionConfigOption {
         }
     }
 }
-
 impl ToViz for acp::SessionConfigOptionCategory {
     type Viz = OptionCategory;
 
@@ -345,7 +402,6 @@ impl ToViz for acp::SessionConfigOptionCategory {
         }
     }
 }
-
 impl ToViz for acp::AvailableCommand {
     type Viz = SlashCommand;
 
@@ -356,7 +412,6 @@ impl ToViz for acp::AvailableCommand {
         }
     }
 }
-
 impl ToViz for acp::NoticeSeverity {
     type Viz = NoticeLevel;
 
@@ -368,13 +423,9 @@ impl ToViz for acp::NoticeSeverity {
         }
     }
 }
-
-/// Reads plain text from ACP content.
 pub trait Text {
-    /// The text this content carries, if it is text.
     fn text(&self) -> Option<&str>;
 }
-
 impl Text for acp::ContentBlock {
     fn text(&self) -> Option<&str> {
         match self {

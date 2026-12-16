@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,7 +26,7 @@ use viz_acp::{
 };
 use viz_protocol::{
     DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, QuestionAnswer,
-    QuestionFieldKind, ToolKind, ToolStatus,
+    QuestionFieldKind, QuestionOption, ToolKind, ToolStatus,
 };
 
 const FIXTURE: &str = concat!(
@@ -239,12 +242,18 @@ fn selected<'a>(options: &'a [HarnessOption], id: &str) -> Option<&'a str> {
         })
 }
 
-fn turn_usage(events: &[HarnessEvent]) -> (Option<u64>, Option<u64>) {
+type TurnUsage = (Option<u64>, Option<u64>, Option<u64>);
+
+fn turn_usage(events: &[HarnessEvent]) -> TurnUsage {
     events
         .iter()
         .find_map(|event| {
             if let HarnessEvent::TurnDone { usage, .. } = event {
-                Some((usage.input_tokens, usage.output_tokens))
+                Some((
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_read_tokens,
+                ))
             } else {
                 None
             }
@@ -258,6 +267,19 @@ fn accept(field: &str, value: Value) -> QuestionAnswer {
     }
 }
 
+fn accept_fields(fields: &[(&str, Value)]) -> QuestionAnswer {
+    QuestionAnswer::Accept {
+        fields: fields
+            .iter()
+            .map(|(field, value)| ((*field).to_owned(), value.clone()))
+            .collect(),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks raw event order and final transcript state in one stream"
+)]
 #[tokio::test]
 async fn deltas_join_contiguous_blocks_and_unfinished_work_fails_at_turn_end() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
@@ -275,11 +297,51 @@ async fn deltas_join_contiguous_blocks_and_unfinished_work_fails_at_turn_end() {
             (DeltaKind::Text, "three"),
         ]
     );
-    let deltas = events
+    let raw_deltas: Vec<(DeltaKind, &str)> = events
         .iter()
-        .filter(|event| matches!(event, HarnessEvent::Delta { .. }))
-        .count();
-    assert!(deltas >= 3, "{events:#?}");
+        .filter_map(|event| {
+            if let HarnessEvent::Delta { kind, chunk, .. } = event {
+                Some((*kind, chunk.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        raw_deltas,
+        [
+            (DeltaKind::Text, "one "),
+            (DeltaKind::Text, "two "),
+            (DeltaKind::Thought, "hmm"),
+            (DeltaKind::Text, "three"),
+        ]
+    );
+    let raw_tools: Vec<(&EntryId, ToolKind, ToolStatus)> = events
+        .iter()
+        .filter_map(|event| {
+            if let HarnessEvent::Tool { entry, call } = event {
+                Some((entry, call.kind, call.status))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(raw_tools.len(), 4, "{raw_tools:#?}");
+    assert_eq!(raw_tools[0].0, raw_tools[2].0, "tool keeps its entry");
+    assert_eq!(raw_tools[1].0, raw_tools[3].0, "plan keeps its entry");
+    assert_ne!(raw_tools[0].0, raw_tools[1].0);
+    assert_eq!(
+        raw_tools
+            .iter()
+            .map(|(_, kind, status)| (*kind, *status))
+            .collect::<Vec<_>>(),
+        [
+            (ToolKind::Bash, ToolStatus::Running),
+            (ToolKind::Plan, ToolStatus::Running),
+            (ToolKind::Bash, ToolStatus::Failed),
+            (ToolKind::Plan, ToolStatus::Failed),
+        ]
+    );
 
     let tools = reported_tools(&events);
     assert_eq!(tools.len(), 2, "{tools:#?}");
@@ -320,6 +382,30 @@ async fn tool_calls_update_their_entry_in_place() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     let events = harnessed.turn("tool").await;
 
+    let raw: Vec<(&EntryId, ToolStatus)> = events
+        .iter()
+        .filter_map(|event| {
+            if let HarnessEvent::Tool { entry, call } = event {
+                Some((entry, call.status))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(raw.len(), 4, "{events:#?}");
+    assert_eq!(raw[0].0, raw[1].0, "the same entry receives both reports");
+    assert_eq!(raw[2].0, raw[3].0, "the same entry receives both reports");
+    assert_ne!(raw[0].0, raw[2].0);
+    assert_eq!(
+        raw.iter().map(|(_, status)| *status).collect::<Vec<_>>(),
+        [
+            ToolStatus::Running,
+            ToolStatus::Completed,
+            ToolStatus::Running,
+            ToolStatus::Failed,
+        ]
+    );
+
     let tools = reported_tools(&events);
     assert_eq!(tools.len(), 2, "{tools:#?}");
     let (ok_entry, ok) = &tools[0];
@@ -336,6 +422,10 @@ async fn tool_calls_update_their_entry_in_place() {
     assert_eq!(text(&events), "echo: tool");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers accept, decline, drop and persistent-only decline paths"
+)]
 #[tokio::test]
 async fn permission_answers_are_validated_and_a_decline_rejects_once() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
@@ -350,20 +440,34 @@ async fn permission_answers_are_validated_and_a_decline_rejects_once() {
         question.fields[0].kind,
         QuestionFieldKind::Select {
             options: vec![
-                "Allow once".to_owned(),
-                "Reject always".to_owned(),
-                "Reject once".to_owned(),
+                QuestionOption {
+                    id: "allow".to_owned(),
+                    label: "Allow once".to_owned(),
+                },
+                QuestionOption {
+                    id: "reject-always".to_owned(),
+                    label: "Reject always".to_owned(),
+                },
+                QuestionOption {
+                    id: "reject-once".to_owned(),
+                    label: "Reject once".to_owned(),
+                },
             ],
-            default: Some("Allow once".to_owned()),
+            default: Some("allow".to_owned()),
         }
     );
-    let invalid = pending
+    let by_label = pending
+        .answer(accept(&field, json!("Allow once")))
+        .expect_err("labels are not IDs");
+    assert!(by_label.reason.contains("choose one of"), "{by_label}");
+    let invalid = by_label
+        .pending
         .answer(accept(&field, json!("Maybe")))
         .expect_err("not an option");
     assert!(invalid.reason.contains("choose one of"), "{invalid}");
     invalid
         .pending
-        .answer(accept(&field, json!("Allow once")))
+        .answer(accept(&field, json!("allow")))
         .expect("valid answer");
     assert_eq!(text(&harnessed.finish().await), "echo: outcome=allow");
 
@@ -432,6 +536,51 @@ async fn form_answers_are_validated_before_the_harness_sees_them() {
 }
 
 #[tokio::test]
+async fn typed_form_answers_reject_malformed_values() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    harnessed.prompt("ask-typed");
+    let pending = harnessed.question().await;
+    let invalid_ratio = pending
+        .answer(accept_fields(&[
+            ("ratio", json!("NaN")),
+            ("tags", json!(["alpha"])),
+            ("note", json!("ok")),
+        ]))
+        .expect_err("non-finite number");
+    assert_eq!(invalid_ratio.reason, "Ratio must be a finite number");
+    let invalid_tags = invalid_ratio
+        .pending
+        .answer(accept_fields(&[
+            ("ratio", json!("1.5")),
+            ("tags", json!([1, "alpha"])),
+            ("note", json!("ok")),
+        ]))
+        .expect_err("array members must be text");
+    assert_eq!(invalid_tags.reason, "Tags must be a list of text");
+    let invalid_note = invalid_tags
+        .pending
+        .answer(accept_fields(&[
+            ("ratio", json!("1.5")),
+            ("tags", json!(["alpha"])),
+            ("note", json!({"x": 1})),
+        ]))
+        .expect_err("objects are not text");
+    assert_eq!(invalid_note.reason, "Note must be text");
+    invalid_note
+        .pending
+        .answer(accept_fields(&[
+            ("ratio", json!("1.5")),
+            ("tags", json!(["alpha", "beta"])),
+            ("note", json!("ok")),
+        ]))
+        .expect("valid answer");
+    assert_eq!(
+        text(&harnessed.finish().await),
+        "echo: typed ratio=1.5 tags=alpha,beta note=ok"
+    );
+}
+
+#[tokio::test]
 async fn cancelling_a_turn_withdraws_its_questions() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     harnessed.prompt("approve-choices");
@@ -441,13 +590,74 @@ async fn cancelling_a_turn_withdraws_its_questions() {
     harnessed.session.cancel().expect("send cancel");
     let events = harnessed.finish().await;
     assert!(
-        matches!(events.as_slice(), [HarnessEvent::Withdrawn(withdrawn), .., HarnessEvent::TurnDone { end: TurnEnd::Cancelled, .. }] if *withdrawn == id),
+        matches!(events.as_slice(), [HarnessEvent::Withdrawn(withdrawn), HarnessEvent::TurnDone { end: TurnEnd::Cancelled, .. }] if *withdrawn == id),
         "{events:#?}"
     );
     pending
-        .answer(accept("choice", json!("Allow once")))
+        .answer(accept("choice", json!("allow")))
         .expect("a late answer is discarded");
     assert_eq!(text(&harnessed.turn("after").await), "echo: after");
+}
+
+#[tokio::test]
+async fn a_question_arriving_after_cancel_is_rejected() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    harnessed.prompt("ask-while-cancelling");
+    let mut events = Vec::new();
+    loop {
+        let event = harnessed.next().await;
+        let waiting = matches!(&event, HarnessEvent::Delta { chunk, .. } if chunk == "waiting");
+        events.push(event);
+        if waiting {
+            break;
+        }
+    }
+    harnessed.session.cancel().expect("send cancel");
+    events.extend(harnessed.finish().await);
+    assert!(
+        matches!(&events[events.len() - 4..], [
+            HarnessEvent::Delta { chunk: first, .. },
+            HarnessEvent::Notice { .. },
+            HarnessEvent::Delta { chunk: late, .. },
+            HarnessEvent::TurnDone { end: TurnEnd::Cancelled, .. },
+        ] if first == "waiting" && late == "late=cancelled"),
+        "{events:#?}"
+    );
+    assert_eq!(text(&events), "waitinglate=cancelled");
+    assert!(
+        notices(&events)
+            .iter()
+            .any(|notice| notice.contains("after the turn was cancelled")),
+        "{events:#?}"
+    );
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            HarnessEvent::Question(_) | HarnessEvent::Withdrawn(_)
+        )),
+        "the late question is rejected without a question event: {events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_response_withdraws_an_answerable_question_before_turn_done() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    harnessed.prompt("ask-then-end");
+    let pending = harnessed.question().await;
+    let id = pending.question().id.clone();
+
+    let events = harnessed.finish().await;
+    assert!(
+        matches!(events.as_slice(), [
+            HarnessEvent::Delta { chunk, .. },
+            HarnessEvent::Withdrawn(withdrawn),
+            HarnessEvent::TurnDone { end: TurnEnd::Completed, .. },
+        ] if chunk == "ended with a question" && *withdrawn == id),
+        "{events:#?}"
+    );
+    pending
+        .answer(accept("choice", json!("allow")))
+        .expect("late answer is discarded");
 }
 
 #[tokio::test]
@@ -458,10 +668,13 @@ async fn a_question_the_harness_withdraws_is_reported() {
 
     let events = harnessed.finish().await;
     assert!(
-        matches!(events.first(), Some(HarnessEvent::Withdrawn(id)) if id == &pending.question().id),
+        matches!(events.as_slice(), [
+            HarnessEvent::Withdrawn(withdrawn),
+            HarnessEvent::Delta { chunk, .. },
+            HarnessEvent::TurnDone { .. },
+        ] if withdrawn == &pending.question().id && chunk == "echo: withdrawn outcome=cancelled"),
         "{events:#?}"
     );
-    assert_eq!(text(&events), "echo: withdrawn outcome=cancelled");
 }
 
 #[tokio::test]
@@ -592,6 +805,7 @@ async fn options_reported_during_replay_survive_a_load_without_options() {
         ]),
         |setup| {
             setup.resume = Some("echo-earlier".to_owned());
+            setup.model = Some("deep".to_owned());
         },
     )
     .await;
@@ -617,35 +831,60 @@ async fn options_reported_during_replay_survive_a_load_without_options() {
             .any(|options| selected(options, "model") == Some("echo")),
         "{options:#?}"
     );
+    assert_eq!(
+        selected(last_options(&events), "model"),
+        Some("deep"),
+        "live options drive setup selection"
+    );
     assert_eq!(text(&events), "echo: restored=load");
+    assert_eq!(text(&harnessed.turn("configured").await), "echo: deep/high");
 }
 
 #[tokio::test]
 async fn turn_usage_counts_the_tokens_each_turn_spent() {
     let mut fresh = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     assert_eq!(
-        turn_usage(&fresh.turn("tokens 100 10").await),
-        (Some(100), Some(10))
+        turn_usage(&fresh.turn("tokens 100 10 7").await),
+        (Some(100), Some(10), Some(7)),
+        "a fresh session has a zero baseline, including cached tokens"
     );
     assert_eq!(
-        turn_usage(&fresh.turn("tokens 150 30").await),
-        (Some(50), Some(20))
+        turn_usage(&fresh.turn("tokens 150 30 9").await),
+        (Some(50), Some(20), Some(2))
     );
     assert_eq!(
         turn_usage(&fresh.turn("hello").await),
-        (None, None),
+        (None, None, None),
         "not reported"
+    );
+    assert_eq!(
+        turn_usage(&fresh.turn("tokens 160 40 10").await),
+        (None, None, None),
+        "a report after a missing one has no trustworthy baseline"
+    );
+    assert_eq!(
+        turn_usage(&fresh.turn("tokens 170 45 12").await),
+        (Some(10), Some(5), Some(2))
+    );
+    assert_eq!(
+        turn_usage(&fresh.turn("tokens 20 2 1").await),
+        (None, None, None),
+        "a decreasing counter resets the measurement to unknown"
+    );
+    assert_eq!(
+        turn_usage(&fresh.turn("tokens 30 5 3").await),
+        (Some(10), Some(3), Some(2))
     );
 
     let (mut resumed, _) = restored("resume").await;
     assert_eq!(
-        turn_usage(&resumed.turn("tokens 900 90").await),
-        (None, None),
+        turn_usage(&resumed.turn("tokens 900 90 9").await),
+        (None, None, None),
         "a restored session's counters include turns viz did not see"
     );
     assert_eq!(
-        turn_usage(&resumed.turn("tokens 950 99").await),
-        (Some(50), Some(9))
+        turn_usage(&resumed.turn("tokens 950 99 12").await),
+        (Some(50), Some(9), Some(3))
     );
 }
 
@@ -762,7 +1001,9 @@ async fn session_reports_become_events() {
 
 /// viz's tools as the test's MCP server.
 #[derive(Debug, Clone)]
-struct Tools;
+struct Tools {
+    cancelled: Arc<AtomicBool>,
+}
 
 #[expect(
     clippy::unused_async_trait_impl,
@@ -797,6 +1038,7 @@ impl ServerHandler for Tools {
     ) -> Result<CallToolResponse, ErrorData> {
         if request.name.as_ref() == "agent_wait" {
             context.ct.cancelled().await;
+            self.cancelled.store(true, Ordering::Release);
         }
         let text = format!("acp {}", request.name);
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
@@ -825,8 +1067,12 @@ for line in sys.stdin:
 "#;
 
 fn mcp_tools() -> McpTools {
+    mcp_tools_with(Arc::new(AtomicBool::new(false)))
+}
+
+fn mcp_tools_with(cancelled: Arc<AtomicBool>) -> McpTools {
     McpTools::new(
-        Tools,
+        Tools { cancelled },
         McpStdio {
             command: "python3".into(),
             args: vec!["-c".to_owned(), STDIO_SERVER.to_owned()],
@@ -867,14 +1113,25 @@ async fn mcp_tools_fall_back_to_a_stdio_subprocess() {
 
 #[tokio::test]
 async fn mcp_request_cancellation_stops_the_handler_and_allows_the_next_request() {
+    let cancelled = Arc::new(AtomicBool::new(false));
     let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_MCP=acp"]), |setup| {
-        setup.tools = Some(mcp_tools());
+        setup.tools = Some(mcp_tools_with(Arc::clone(&cancelled)));
     })
     .await;
 
     assert_eq!(
         text(&harnessed.turn("mcp-cancel-wait thr_child").await),
         "echo: wait=error -32800 list=acp agent_list"
+    );
+    let observed = tokio::time::timeout(PATIENCE, async {
+        while !cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        observed.is_ok(),
+        "the cancelled handler observed its cancellation"
     );
 }
 
@@ -927,6 +1184,54 @@ async fn a_crashed_harness_fails_the_turn_then_exits_and_stays_terminal() {
         "{:#?}",
         events[exited_index]
     );
+
+    let after = harnessed.session.prompt(PromptInput {
+        text: "after crash".to_owned(),
+        attachments: Vec::new(),
+    });
+    assert!(matches!(after, Err(Error::Exited)), "{after:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crashed_harness_with_a_surviving_descendant_still_ends_and_kills_it() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let reply = text(&harnessed.turn("spawn-child").await);
+    let pids = reported_pids(&reply);
+    assert_eq!(pids.len(), 2, "{reply}");
+    assert!(pids.iter().all(|pid| process_alive(*pid)), "{pids:?}");
+
+    harnessed.prompt("crash");
+    let events = harnessed.rest().await;
+    let done: Vec<(usize, &TurnEnd)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            if let HarnessEvent::TurnDone { end, .. } = event {
+                Some((index, end))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(done.len(), 1, "exactly one TurnDone: {events:#?}");
+    let (done_index, end) = done[0];
+    assert!(
+        matches!(end, TurnEnd::Failed { message } if message.contains("fixture crashed on purpose")),
+        "{end:?}"
+    );
+    let exited_index = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::Exited { .. }))
+        .expect("exited event");
+    assert!(done_index < exited_index, "{events:#?}");
+    assert_eq!(
+        exited_index + 1,
+        events.len(),
+        "Exited is terminal: {events:#?}"
+    );
+    assert_eq!(text(&events[..done_index]), "before crash");
+    wait_for_exit(&pids).await;
 
     let after = harnessed.session.prompt(PromptInput {
         text: "after crash".to_owned(),
@@ -1090,44 +1395,92 @@ async fn large_tool_payloads_are_capped_when_the_reader_is_stalled() {
         "the output is capped"
     );
     assert!(call.truncated);
-
-    let release = harnessed.cwd.path().join("diff.release");
-    harnessed.prompt(&format!("big-diff {}", release.display()));
-    wait_for(&PathBuf::from(format!("{}.started", release.display()))).await;
-    std::fs::write(&release, "").expect("release big diff");
-    let events = harnessed.finish().await;
-    let reports = reported_tools(&events);
-    assert_eq!(reports.len(), 1, "{reports:#?}");
-    let (_, call) = &reports[0];
-    assert_eq!(call.status, ToolStatus::Completed);
-    let diff = call.diff.as_ref().expect("diff");
-    assert_eq!(diff.path, "big.txt");
-    assert_eq!(diff.old_text.len(), 64 * 1024);
-    assert_eq!(diff.new_text.len(), 64 * 1024);
-    assert!(call.truncated);
 }
 
 #[tokio::test]
-async fn flooding_updates_with_a_stalled_reader_preserves_order_and_finishes() {
+async fn tool_updates_keep_truncation_state_and_order() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
-    let done = harnessed.cwd.path().join("flood.done");
-    harnessed.prompt(&format!("flood 100 {}", done.display()));
-    wait_for(&done).await;
-    let events = harnessed.finish().await;
-    let mut expected = (0..100)
-        .map(|step| format!("t{step}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    expected.push(' ');
-    assert_eq!(text(&events), expected);
+    let release = harnessed.cwd.path().join("diff.release");
+    let raw_release = PathBuf::from(format!("{}.raw", release.display()));
+    harnessed.prompt(&format!("big-diff {}", release.display()));
+    wait_for(&PathBuf::from(format!("{}.started", release.display()))).await;
+    std::fs::write(&release, "").expect("release big diff");
+
+    let mut events = Vec::new();
+    loop {
+        let event = harnessed.next().await;
+        let completed = matches!(
+            &event,
+            HarnessEvent::Tool { call, .. } if call.status == ToolStatus::Completed
+        );
+        events.push(event);
+        if completed {
+            break;
+        }
+    }
     let reports = reported_tools(&events);
     assert_eq!(reports.len(), 1, "{reports:#?}");
-    let (_, call) = &reports[0];
-    assert_eq!(call.title, "flood");
+    let (entry, status_only) = &reports[0];
+    assert_eq!(status_only.status, ToolStatus::Completed);
+    assert_eq!(status_only.output, None);
+    let diff = status_only.diff.as_ref().expect("diff");
+    assert_eq!(diff.path, "big.txt");
+    assert_eq!(diff.old_text.len(), 64 * 1024);
+    assert_eq!(diff.new_text.len(), 64 * 1024);
+    assert!(
+        status_only.truncated,
+        "a truncated diff stays flagged after a status-only update"
+    );
+
+    wait_for(&PathBuf::from(format!("{}.started", raw_release.display()))).await;
+    std::fs::write(&raw_release, "").expect("release raw output update");
+    let rest = harnessed.finish().await;
+    assert!(
+        matches!(
+            rest.as_slice(),
+            [HarnessEvent::Tool { .. }, HarnessEvent::TurnDone { .. }]
+        ),
+        "raw-output update precedes TurnDone: {rest:#?}"
+    );
+    let reports = reported_tools(&rest);
+    assert_eq!(reports.len(), 1, "{reports:#?}");
+    assert_eq!(&reports[0].0, entry, "the same tool entry is updated");
+    let call = &reports[0].1;
     assert_eq!(call.status, ToolStatus::Completed);
-    let output = call.output.as_deref().unwrap_or_default();
-    assert_eq!(output.len(), 64 * 1024);
-    assert!(output.starts_with("99:"));
-    assert!(call.truncated);
-    assert_eq!(end(&events), &TurnEnd::Completed);
+    assert_eq!(call.output.as_deref(), Some("small output"));
+    let diff = call.diff.as_ref().expect("diff remains displayed");
+    assert_eq!(diff.old_text.len(), 64 * 1024);
+    assert_eq!(diff.new_text.len(), 64 * 1024);
+    assert!(
+        call.truncated,
+        "a truncated diff stays flagged after a raw-output-only update"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn overloaded_event_stream_fails_the_turn_and_terminates_the_session() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let reply = text(&harnessed.turn("spawn-child").await);
+    let pids = reported_pids(&reply);
+    let done = harnessed.cwd.path().join("flood.done");
+    harnessed.prompt(&format!("flood 100 {}", done.display()));
+
+    // Leave the event reader stalled: the producer must fail the session
+    // instead of buffering without bound, and kill the process group.
+    wait_for_exit(&pids).await;
+    let events = harnessed.rest().await;
+    assert!(
+        events.len() <= 66,
+        "the event queue is bounded to its budget plus the terminal pair: {}",
+        events.len()
+    );
+    assert!(
+        matches!(events.as_slice(), [
+            ..,
+            HarnessEvent::TurnDone { end: TurnEnd::Failed { message }, .. },
+            HarnessEvent::Exited { .. },
+        ] if message.contains("fell behind")),
+        "terminal events are not starved: {events:#?}"
+    );
 }

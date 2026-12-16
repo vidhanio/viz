@@ -1,8 +1,8 @@
 //! A live harness session: its process, ACP connection, and commands.
-
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use agent_client_protocol::{
@@ -18,7 +18,7 @@ use agent_client_protocol::{
             MessageMcpRequest, MessageMcpResponse, NewSessionRequest, NewSessionResponse,
             PromptCapabilities, PromptRequest, RequestPermissionRequest, ResumeSessionRequest,
             ResumeSessionResponse, SessionConfigKind, SessionConfigOption,
-            SessionConfigOptionCategory, SessionId, SessionNotification,
+            SessionConfigOptionCategory, SessionId, SessionNotification, SessionUpdate,
             SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, TextContent,
             TextResourceContents,
         },
@@ -27,7 +27,7 @@ use agent_client_protocol::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::{
     process::{ChildStdin, ChildStdout},
-    sync::oneshot,
+    sync::{oneshot, watch},
 };
 use tokio_util::{
     compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _},
@@ -40,48 +40,27 @@ use crate::{
     adapter::{Adapter, Gate, Inbound, Inbox, Origin, Stage},
     harness::Process,
 };
-
-/// What a session opens with.
 #[derive(Debug, Clone)]
 pub struct SessionSetup {
-    /// Absolute working directory.
     pub cwd: PathBuf,
-    /// Native session to restore, if the thread has one.
     pub resume: Option<String>,
-    /// The thread's transcript as plain text. If no native session could be
-    /// restored, it is given to the harness with the first prompt.
     pub seed: Option<String>,
-    /// Model to select, overriding the harness's configured default.
     pub model: Option<String>,
-    /// Option values to select, by option id, applied after the model.
     pub options: BTreeMap<String, OptionValue>,
-    /// viz's MCP tools, offered to the harness.
     pub tools: Option<McpTools>,
 }
-
-/// One prompt: text and attached files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptInput {
-    /// Prompt text.
     pub text: String,
-    /// Attached files.
     pub attachments: Vec<Attachment>,
 }
-
-/// A file attached to a prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
-    /// Original file name.
     pub name: String,
-    /// MIME media type.
     pub mime: String,
-    /// File contents.
     pub data: Vec<u8>,
 }
-
 impl Attachment {
-    /// The attachment as the harness can take it: an image or audio block,
-    /// an embedded resource, or a note that it was left out.
     fn block(&self, accepts: &PromptCapabilities) -> ContentBlock {
         let uri = format!("attachment:{}", self.name);
         if accepts.image && self.mime.starts_with("image/") {
@@ -110,25 +89,17 @@ impl Attachment {
         ContentBlock::Resource(EmbeddedResource::new(resource))
     }
 }
-
-/// The option a desired value is for.
 #[derive(Debug)]
 enum OptionTarget {
-    /// The option with this id.
     Id(String),
-    /// The harness's option in this category, whatever its id.
     Category(SessionConfigOptionCategory),
 }
-
-/// An option value to select when a session opens.
 #[derive(Debug)]
 struct Desired {
     target: OptionTarget,
     value: OptionValue,
 }
-
 impl Desired {
-    /// The option this targets in `options`, unless it already has the value.
     fn pending<'a>(&self, options: &'a [SessionConfigOption]) -> Option<&'a SessionConfigOption> {
         let option = options.iter().find(|option| match &self.target {
             OptionTarget::Id(id) => option.id.0.as_ref() == id,
@@ -146,19 +117,32 @@ impl Desired {
         (!current).then_some(option)
     }
 }
+#[derive(Debug, Clone)]
+struct OptionsWatch {
+    tx: watch::Sender<Option<Vec<SessionConfigOption>>>,
+    rx: watch::Receiver<Option<Vec<SessionConfigOption>>>,
+}
+impl OptionsWatch {
+    fn new() -> Self {
+        let (tx, rx) = watch::channel(None);
+        Self { tx, rx }
+    }
 
-/// The connection to the harness, and the adapter its traffic goes to.
+    fn observe(&self, options: &[SessionConfigOption]) {
+        let _previous = self.tx.send_replace(Some(options.to_vec()));
+    }
+
+    fn latest(&self) -> Option<Vec<SessionConfigOption>> {
+        self.rx.borrow().clone()
+    }
+}
 #[derive(Debug)]
 struct Link {
     connection: ConnectionTo<Agent>,
     inbox: Inbox,
+    options: OptionsWatch,
 }
-
 impl Link {
-    /// Sends `request` and waits for its response. `report` hands the
-    /// adapter what the response says in order with the harness's
-    /// notifications: after everything sent before the response and before
-    /// anything sent after it.
     async fn call<R>(
         &self,
         request: R,
@@ -174,7 +158,6 @@ impl Link {
             .prepare_request(request)
             .on_receiving_result(async move |result| {
                 report(&result, &inbox);
-                // Nobody waits when opening was abandoned.
                 let _abandoned = sender.send(result);
                 Ok(())
             })?;
@@ -183,36 +166,42 @@ impl Link {
         })
     }
 
-    /// Reports the options a setup response carries, if it carries any.
-    fn report_options<T>(
-        options: impl FnOnce(&T) -> Option<&Vec<SessionConfigOption>>,
-    ) -> impl FnOnce(&Result<T, agent_client_protocol::Error>, &Inbox) {
+    fn report_options<T: 'static>(
+        &self,
+        options: impl FnOnce(&T) -> Option<&Vec<SessionConfigOption>> + 'static,
+    ) -> impl FnOnce(&Result<T, agent_client_protocol::Error>, &Inbox) + 'static {
+        let watch = self.options.clone();
         move |result, inbox| {
             if let Some(options) = result.as_ref().ok().and_then(options) {
+                watch.observe(options);
                 inbox.send(Inbound::Options(options.clone()));
             }
         }
     }
-}
 
+    fn report_selected(
+        &self,
+    ) -> impl FnOnce(&Result<SetSessionConfigOptionResponse, agent_client_protocol::Error>, &Inbox)
+    + 'static {
+        let watch = self.options.clone();
+        move |result, inbox| {
+            if let Ok(response) = result {
+                watch.observe(&response.config_options);
+                inbox.send(Inbound::Options(response.config_options.clone()));
+            }
+        }
+    }
+}
 /// A running harness session. Dropping it kills the harness.
-///
-/// Commands are sent from the owner; everything the harness reports arrives
-/// on the [`Events`] stream returned by [`Session::open`]. The stream ends
-/// after [`Exited`](crate::HarnessEvent::Exited) or once the session is
-/// dropped, so a reader that outlives the session still terminates.
 #[derive(Debug)]
 pub struct Session {
     id: SessionId,
     link: Link,
     accepts: PromptCapabilities,
-    /// Transcript for the first prompt of a session that was not restored.
     seed: Option<String>,
     gate: Gate,
     _stop: DropGuard,
 }
-
-/// The harness process and everything its connection task serves.
 struct Driver {
     process: Process,
     stdin: ChildStdin,
@@ -220,48 +209,69 @@ struct Driver {
     inbox: Inbox,
     stop: CancellationToken,
     tools: Option<McpTools>,
+    options: OptionsWatch,
 }
-
 impl Driver {
-    /// Runs the ACP connection until the harness exits or the session is
-    /// dropped, then kills the process group and describes how it ended.
-    ///
-    /// A dropped session abandons the connection at once, even mid-write to
-    /// a harness that stopped reading.
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
     async fn run(self, connected: oneshot::Sender<ConnectionTo<Agent>>) -> String {
         let Self {
-            process,
+            mut process,
             stdin,
             stdout,
             inbox,
             stop,
             tools,
+            options,
         } = self;
         let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
-        let connection = Self::connect(transport, &inbox, tools, async |connection| {
+        let connection = Self::connect(transport, &inbox, tools, options, async |connection| {
             if connected.send(connection.clone()).is_ok() {
                 connection.incoming_closed().await;
             }
             Ok(())
         });
-        let ended = tokio::select! {
-            ended = connection => Some(ended),
-            () = stop.cancelled() => None,
+        tokio::pin!(connection);
+        let (mut ended, leader_exited, stopped) = {
+            let leader = process.wait_leader();
+            tokio::pin!(leader);
+            tokio::select! {
+                ended = &mut connection => (Some(ended), false, false),
+                exited = &mut leader => {
+                    if let Err(error) = exited {
+                        tracing::debug!(%error, "could not observe the harness leader's exit");
+                    }
+                    (None, true, false)
+                }
+                () = stop.cancelled() => (None, false, true),
+            }
         };
+        if stopped {
+            let exit = process.finish().await;
+            inbox.send(Inbound::Exited(exit.clone()));
+            return exit;
+        }
+        if leader_exited {
+            process.start_kill();
+            ended = tokio::time::timeout(Self::DRAIN_TIMEOUT, &mut connection)
+                .await
+                .ok();
+        }
         let mut exit = process.finish().await;
         if let Some(Err(error)) = ended {
             exit = format!("{exit}\nconnection: {error}");
+        } else if leader_exited && ended.is_none() {
+            exit = format!("{exit}\nconnection did not close after the harness exited");
         }
         inbox.send(Inbound::Exited(exit.clone()));
         exit
     }
 
-    /// Connects as an ACP client: updates and questions go to the adapter,
-    /// MCP messages to `tools`.
     async fn connect(
         transport: impl ConnectTo<Client> + 'static,
         inbox: &Inbox,
         tools: Option<McpTools>,
+        options: OptionsWatch,
         main: impl AsyncFnOnce(ConnectionTo<Agent>) -> Result<(), agent_client_protocol::Error>,
     ) -> Result<(), agent_client_protocol::Error> {
         let (updates, permissions, elicitations) = (inbox.clone(), inbox.clone(), inbox.clone());
@@ -270,6 +280,9 @@ impl Driver {
             .name("viz")
             .on_receive_notification(
                 async move |notification: SessionNotification, _connection| {
+                    if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
+                        options.observe(&update.config_options);
+                    }
                     updates.send(Inbound::Update(notification.update));
                     Ok(())
                 },
@@ -298,9 +311,8 @@ impl Driver {
                         return responder.respond_with_error(error);
                     };
                     connection.spawn(async move {
-                        // A cancelled request drops its handler and answers
-                        // `request_cancelled`.
-                        let served = (responder.cancellation())
+                        let served = responder
+                            .cancellation()
                             .run_until_cancelled(async { Ok(tools.serve(request).await) })
                             .await;
                         responder.respond_with_result(served)
@@ -312,50 +324,43 @@ impl Driver {
             .await
     }
 }
-
-/// A session being opened on an initialized connection.
 struct Opening<'a> {
     link: &'a Link,
     agent: AgentCapabilities,
     cwd: &'a Path,
     mcp_servers: Vec<McpServer>,
 }
-
-/// A session's id and its options, if its setup response reported them.
-type Opened = (SessionId, Option<Vec<SessionConfigOption>>);
-
 impl Opening<'_> {
-    /// Restores session `id` with `session/resume`, else with `session/load`
-    /// and its replay muted, as far as the harness supports either. Returns
-    /// `None` when neither restores it.
-    async fn restore(&self, id: &str) -> Option<Opened> {
+    async fn restore(&self, id: &str) -> Option<SessionId> {
         let id = SessionId::new(id);
         let mut failures = Vec::new();
         if self.agent.session_capabilities.resume.is_some() {
             let request = ResumeSessionRequest::new(id.clone(), self.cwd)
                 .mcp_servers(self.mcp_servers.clone());
-            let report = Link::report_options(|resumed: &ResumeSessionResponse| {
-                resumed.config_options.as_ref()
-            });
+            let report = self
+                .link
+                .report_options(|resumed: &ResumeSessionResponse| resumed.config_options.as_ref());
             match self.link.call(request, report).await {
-                Ok(resumed) => return Some((id, resumed.config_options)),
+                Ok(_) => return Some(id),
                 Err(error) => failures.push(format!("resume failed: {error}")),
             }
         }
         if self.agent.load_session {
             let request =
                 LoadSessionRequest::new(id.clone(), self.cwd).mcp_servers(self.mcp_servers.clone());
-            let options =
-                Link::report_options(|loaded: &LoadSessionResponse| loaded.config_options.as_ref());
+            let report = self
+                .link
+                .report_options(|loaded: &LoadSessionResponse| loaded.config_options.as_ref());
             self.link.inbox.send(Inbound::Stage(Stage::Replaying));
-            let loaded = (self.link)
-                .call(request, |result, inbox| {
+            let loaded = self
+                .link
+                .call(request, move |result, inbox| {
                     inbox.send(Inbound::Stage(Stage::Opening));
-                    options(result, inbox);
+                    report(result, inbox);
                 })
                 .await;
             match loaded {
-                Ok(loaded) => return Some((id, loaded.config_options)),
+                Ok(_) => return Some(id),
                 Err(error) => failures.push(format!("load failed: {error}")),
             }
         }
@@ -371,26 +376,19 @@ impl Opening<'_> {
         None
     }
 
-    async fn create(&self) -> Result<Opened, agent_client_protocol::Error> {
+    async fn create(&self) -> Result<SessionId, agent_client_protocol::Error> {
         let request = NewSessionRequest::new(self.cwd).mcp_servers(self.mcp_servers.clone());
-        let report =
-            Link::report_options(|created: &NewSessionResponse| created.config_options.as_ref());
-        let created = self.link.call(request, report).await?;
-        Ok((created.session_id, created.config_options))
+        let report = self
+            .link
+            .report_options(|created: &NewSessionResponse| created.config_options.as_ref());
+        Ok(self.link.call(request, report).await?.session_id)
     }
 
-    /// Selects each desired value the session does not already have, in
-    /// order, since one option's choices can depend on another's value.
-    async fn select(
-        &self,
-        id: &SessionId,
-        options: Option<Vec<SessionConfigOption>>,
-        desired: impl IntoIterator<Item = Desired>,
-    ) {
-        let Some(mut options) = options else {
-            return;
-        };
+    async fn select(&self, id: &SessionId, desired: impl IntoIterator<Item = Desired>) {
         for desired in desired {
+            let Some(options) = self.link.options.latest() else {
+                continue;
+            };
             let Some(option) = desired.pending(&options) else {
                 continue;
             };
@@ -400,37 +398,23 @@ impl Opening<'_> {
                 option.id.clone(),
                 Session::value(&desired.value),
             );
-            match self.link.call(request, Session::report_selected).await {
-                Ok(response) => options = response.config_options,
-                Err(error) => self.link.inbox.send(Inbound::Notice(
+            if let Err(error) = self.link.call(request, self.link.report_selected()).await {
+                self.link.inbox.send(Inbound::Notice(
                     NoticeLevel::Warning,
                     format!("could not set {name}: {error}"),
-                )),
+                ));
             }
         }
     }
 }
-
-/// What opening a session settled.
-struct Started {
-    id: SessionId,
-    accepts: PromptCapabilities,
-    seed: Option<String>,
-}
-
 impl Session {
-    /// Starts `harness` and opens a session: restores `setup.resume` when the
-    /// harness can, otherwise creates one, then selects the desired options.
-    ///
-    /// Questions the harness asks before this returns are cancelled, since
-    /// nobody can answer them yet. To bound startup, wrap this in
-    /// [`tokio::time::timeout`]: dropping the future kills the harness.
+    /// Opens a session; wrap in `tokio::time::timeout` to bound startup, as
+    /// dropping the future kills the harness. Failed restores or option
+    /// selections are reported as `Notice` events.
     ///
     /// # Errors
     ///
-    /// Returns an error if the harness cannot be started or rejects the new
-    /// session. A failed restore or option selection is reported as a
-    /// [`Notice`](crate::HarnessEvent::Notice) instead.
+    /// Fails if the harness cannot start or rejects the new session.
     pub async fn open(
         harness: &HarnessConfig,
         setup: SessionSetup,
@@ -439,7 +423,8 @@ impl Session {
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
         let gate = Gate::new();
-        let (inbox, events) = Adapter::spawn(gate.clone());
+        let (inbox, events) = Adapter::spawn(gate.clone(), stop.clone());
+        let options = OptionsWatch::new();
         let (connected, connection) = oneshot::channel();
         let driver = Driver {
             process,
@@ -448,30 +433,23 @@ impl Session {
             inbox: inbox.clone(),
             stop,
             tools: setup.tools.clone(),
+            options: options.clone(),
         };
         let driver = tokio::spawn(driver.run(connected));
         let opened = async {
             let connection = connection.await.map_err(|_closed| {
                 agent_client_protocol::Error::internal_error().data("the connection closed")
             })?;
-            let link = Link { connection, inbox };
-            let started = Self::start(&link, harness, setup).await?;
-            Ok::<_, agent_client_protocol::Error>((link, started))
+            let link = Link {
+                connection,
+                inbox,
+                options,
+            };
+            Self::start(link, harness, setup, gate, guard).await
         };
         match opened.await {
-            Ok((link, started)) => {
-                let session = Self {
-                    id: started.id,
-                    link,
-                    accepts: started.accepts,
-                    seed: started.seed,
-                    gate,
-                    _stop: guard,
-                };
-                Ok((session, events))
-            }
+            Ok(session) => Ok((session, events)),
             Err(error) => {
-                drop(guard);
                 let exit = driver.await.unwrap_or_default();
                 Err(Error::Startup {
                     error: Box::new(error),
@@ -481,12 +459,13 @@ impl Session {
         }
     }
 
-    /// Initializes the connection, opens the session, and selects options.
     async fn start(
-        link: &Link,
+        link: Link,
         harness: &HarnessConfig,
         setup: SessionSetup,
-    ) -> Result<Started, agent_client_protocol::Error> {
+        gate: Gate,
+        stop: DropGuard,
+    ) -> Result<Self, agent_client_protocol::Error> {
         let capabilities = ClientCapabilities::new()
             .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
         let initialize = InitializeRequest::new(ProtocolVersion::V1)
@@ -494,8 +473,10 @@ impl Session {
             .client_info(Implementation::new("viz", env!("CARGO_PKG_VERSION")));
         let agent = link.call(initialize, |_, _| {}).await?.agent_capabilities;
         let opening = Opening {
-            link,
-            mcp_servers: (setup.tools.iter())
+            link: &link,
+            mcp_servers: setup
+                .tools
+                .iter()
                 .map(|tools| tools.declare(agent.mcp_capabilities.acp))
                 .collect(),
             agent,
@@ -505,35 +486,43 @@ impl Session {
             Some(id) => opening.restore(id).await,
             None => None,
         };
-        let (origin, (id, options)) = match restored {
-            Some(restored) => (Origin::Restored, restored),
+        let (origin, id) = match restored {
+            Some(id) => (Origin::Restored, id),
             None => (Origin::Created, opening.create().await?),
         };
         let desired = [
-            (setup.model.or_else(|| harness.model.clone())).map(|model| Desired {
-                target: OptionTarget::Category(SessionConfigOptionCategory::Model),
-                value: OptionValue::Select(model),
-            }),
-            (harness.effort.clone()).map(|effort| Desired {
+            setup
+                .model
+                .or_else(|| harness.model.clone())
+                .map(|model| Desired {
+                    target: OptionTarget::Category(SessionConfigOptionCategory::Model),
+                    value: OptionValue::Select(model),
+                }),
+            harness.effort.clone().map(|effort| Desired {
                 target: OptionTarget::Category(SessionConfigOptionCategory::ThoughtLevel),
                 value: OptionValue::Select(effort),
             }),
         ];
-        let desired = (desired.into_iter().flatten()).chain((setup.options.into_iter()).map(
-            |(id, value)| Desired {
+        let desired = desired
+            .into_iter()
+            .flatten()
+            .chain(setup.options.into_iter().map(|(id, value)| Desired {
                 target: OptionTarget::Id(id),
                 value,
-            },
-        ));
-        opening.select(&id, options, desired).await;
+            }));
+        opening.select(&id, desired).await;
+        let accepts = opening.agent.prompt_capabilities;
+        let seed = matches!(origin, Origin::Created)
+            .then_some(setup.seed)
+            .flatten();
         link.inbox.send(Inbound::Stage(Stage::Ready(origin)));
-        Ok(Started {
+        Ok(Self {
             id,
-            accepts: opening.agent.prompt_capabilities,
-            seed: match origin {
-                Origin::Created => setup.seed,
-                Origin::Restored => None,
-            },
+            link,
+            accepts,
+            seed,
+            gate,
+            _stop: stop,
         })
     }
 
@@ -545,29 +534,18 @@ impl Session {
         }
     }
 
-    /// Reports the options a `set_config_option` response carries.
-    fn report_selected(
-        result: &Result<SetSessionConfigOptionResponse, agent_client_protocol::Error>,
-        inbox: &Inbox,
-    ) {
-        if let Ok(response) = result {
-            inbox.send(Inbound::Options(response.config_options.clone()));
-        }
-    }
-
-    /// The harness's native id for this session, to restore it later.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id.0
     }
 
-    /// Starts a turn. Once this returns `Ok`, the turn's events arrive,
-    /// ending with exactly one [`TurnDone`](crate::HarnessEvent::TurnDone).
+    /// Starts a turn; its events end with exactly one
+    /// [`TurnDone`](crate::HarnessEvent::TurnDone).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Busy`] while the previous turn is running, and
-    /// [`Error::Exited`] once the harness is gone.
+    /// Returns [`Error::Busy`] while another turn runs, [`Error::Exited`] once
+    /// the harness is gone.
     pub fn prompt(&mut self, input: PromptInput) -> Result<(), Error> {
         self.gate.start()?;
         let text = match self.seed.take() {
@@ -579,38 +557,42 @@ impl Session {
             None => input.text,
         };
         let blocks = std::iter::once(ContentBlock::Text(TextContent::new(text)))
-            .chain((input.attachments.iter()).map(|attachment| attachment.block(&self.accepts)))
+            .chain(
+                input
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.block(&self.accepts)),
+            )
             .collect();
         let inbox = self.link.inbox.clone();
-        let sent = (self.link.connection)
+        let sent = self
+            .link
+            .connection
             .prepare_request(PromptRequest::new(self.id.clone(), blocks))
             .on_receiving_result(async move |result| {
                 inbox.send(Inbound::TurnDone(result));
                 Ok(())
             });
         if let Err(error) = sent {
-            // Not sent: the turn ends at once.
             self.link.inbox.send(Inbound::TurnDone(Err(error)));
         }
         Ok(())
     }
 
-    /// Asks the harness to stop the running turn, and cancels the questions
-    /// it is waiting on, which are then
-    /// [`Withdrawn`](crate::HarnessEvent::Withdrawn). The turn still ends
-    /// with [`TurnDone`](crate::HarnessEvent::TurnDone).
+    /// Stops the running turn and cancels its questions.
     ///
     /// # Errors
     ///
     /// Returns an error if the connection is closed.
     pub fn cancel(&self) -> Result<(), Error> {
         self.link.inbox.send(Inbound::Cancel);
-        (self.link.connection).send_notification(CancelNotification::new(self.id.clone()))?;
+        self.link
+            .connection
+            .send_notification(CancelNotification::new(self.id.clone()))?;
         Ok(())
     }
 
-    /// Selects `value` for option `id`. The resulting options arrive as an
-    /// [`Options`](crate::HarnessEvent::Options) event.
+    /// Selects `value` for option `id`.
     ///
     /// # Errors
     ///
@@ -618,7 +600,7 @@ impl Session {
     pub async fn set_option(&self, id: &str, value: &OptionValue) -> Result<(), Error> {
         let request =
             SetSessionConfigOptionRequest::new(self.id.clone(), id.to_owned(), Self::value(value));
-        self.link.call(request, Self::report_selected).await?;
+        self.link.call(request, self.link.report_selected()).await?;
         Ok(())
     }
 }

@@ -413,6 +413,12 @@ def dispatch(method, params):
             prompt = inspect_prompt(params)
         if prompt == "wait-cancel":
             return wait_cancel(params["sessionId"])
+        if prompt == "ask-while-cancelling":
+            return ask_while_cancelling(params["sessionId"])
+        if prompt == "ask-then-end":
+            return ask_then_end(params["sessionId"])
+        if prompt == "ask-typed":
+            prompt = ask_typed(params["sessionId"])
         if prompt == "crash":
             update(params["sessionId"], {
                 "sessionUpdate": "agent_message_chunk",
@@ -459,15 +465,16 @@ def dispatch(method, params):
             mixed(params["sessionId"])
             return {"stopReason": "end_turn"}
         if prompt.startswith("tokens "):
-            used_in, used_out = (int(value) for value in prompt.split()[1:3])
-            return {
-                "stopReason": "end_turn",
-                "usage": {
-                    "totalTokens": used_in + used_out,
-                    "inputTokens": used_in,
-                    "outputTokens": used_out,
-                },
+            values = [int(value) for value in prompt.split()[1:]]
+            used_in, used_out = values[0], values[1]
+            usage = {
+                "totalTokens": used_in + used_out,
+                "inputTokens": used_in,
+                "outputTokens": used_out,
             }
+            if len(values) > 2:
+                usage["cachedReadTokens"] = values[2]
+            return {"stopReason": "end_turn", "usage": usage}
         if prompt.startswith("flood "):
             count, done = prompt.removeprefix("flood ").split(" ", 1)
             flood(params["sessionId"], int(count), done)
@@ -694,6 +701,9 @@ def mcp_cancel_wait(session_id, child):
             "name": "agent_wait",
             "arguments": {"thread": child, "timeout_ms": 120000},
         })
+        # Let the handler start before cancelling, so cancellation reaches a
+        # running tool rather than an unstarted one.
+        time.sleep(0.1)
         tools.cancel(waiting)
         # Over ACP the cancelled request is answered; over stdio it is not,
         # so the next reply on the connection must be the listing's.
@@ -885,7 +895,7 @@ def big_tool(session_id, release):
 
 
 def big_diff(session_id, release):
-    """Reports a tool with a large diff, then waits for the test to release it."""
+    """Reports a huge diff, then a status-only update, then a small raw output."""
     update(session_id, {
         "sessionUpdate": "tool_call",
         "toolCallId": "big-diff",
@@ -904,6 +914,12 @@ def big_diff(session_id, release):
         "sessionUpdate": "tool_call_update",
         "toolCallId": "big-diff",
         "status": "completed",
+    })
+    hold(f"{release}.raw")
+    update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "big-diff",
+        "rawOutput": "small output",
     })
 
 
@@ -1200,6 +1216,84 @@ def wait_cancel(session_id):
         if json.loads(line).get("method") == "session/cancel":
             break
     return {"stopReason": "cancelled"}
+
+
+def ask_while_cancelling(session_id):
+    """Waits for `session/cancel`, then asks a permission question anyway."""
+    update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "waiting"},
+    })
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("method") == "session/cancel":
+            break
+    outcome, _ = permission_outcome(session_id, "late-question", [
+        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+    ])
+    update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": f"late={outcome}"},
+    })
+    return {"stopReason": "cancelled"}
+
+
+def ask_then_end(session_id):
+    """Asks permission and answers the prompt without waiting for a reply."""
+    send({
+        "id": "fixture-unanswered",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": session_id,
+            "toolCall": {"toolCallId": "fixture-unanswered", "title": "Fixture action"},
+            "options": [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+            ],
+        },
+    })
+    update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "ended with a question"},
+    })
+    return {"stopReason": "end_turn"}
+
+
+def ask_typed(session_id):
+    """Asks a form with number, array, and string fields and reports the answer."""
+    send({
+        "id": "fixture-typed",
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "sessionId": session_id,
+            "message": "Typed values?",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "ratio": {"type": "number", "title": "Ratio"},
+                    "tags": {
+                        "type": "array",
+                        "title": "Tags",
+                        "items": {"type": "string", "enum": ["alpha", "beta"]},
+                    },
+                    "note": {"type": "string", "title": "Note"},
+                },
+                "required": ["ratio", "tags", "note"],
+            },
+        },
+    })
+    reply = json.loads(next(sys.stdin))
+    result = reply.get("result", {})
+    if result.get("action") != "accept":
+        return f"typed declined {result.get('action')}"
+    content = result["content"]
+    return (
+        f"typed ratio={content['ratio']} tags={','.join(content['tags'])} "
+        f"note={content['note']}"
+    )
 
 
 def ask(session_id, busy_until=None):
@@ -2126,6 +2220,8 @@ for line in sys.stdin:
                         "state": {"state": "idle", "stopReason": "cancelled"},
                     },
                 )
+        continue
+    if "method" not in request:
         continue
     try:
         result = dispatch(request["method"], request.get("params", {}))
