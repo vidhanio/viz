@@ -422,6 +422,229 @@ async fn tool_calls_update_their_entry_in_place() {
     assert_eq!(text(&events), "echo: tool");
 }
 
+/// Removes the first tool titled `title` that satisfies `matches`.
+fn take_tool(
+    tools: &mut Vec<(EntryId, viz_protocol::ToolCall)>,
+    title: &str,
+    matches: impl Fn(&viz_protocol::ToolCall) -> bool,
+) -> viz_protocol::ToolCall {
+    let index = tools
+        .iter()
+        .position(|(_, call)| call.title == title && matches(call))
+        .expect("matching tool present");
+    tools.remove(index).1
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks every dsh tool shape and synthetic extraction in one fixture turn"
+)]
+#[tokio::test]
+async fn dsh_tool_calls_are_classified_by_name_and_raw_input() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let events = harnessed.turn("tool-kinds").await;
+    let mut tools = reported_tools(&events);
+
+    let bash = take_tool(&mut tools, "bash", |call| {
+        call.command.as_deref() == Some("echo dsh")
+    });
+    assert_eq!(bash.kind, ToolKind::Bash);
+    assert_eq!(bash.status, ToolStatus::Completed);
+    assert_eq!(bash.command.as_deref(), Some("echo dsh"));
+    assert_eq!(bash.path, None);
+    assert!(bash.diff.is_none());
+    assert_eq!(bash.output.as_deref(), Some("dsh"));
+
+    let edit = take_tool(&mut tools, "edit", |_| true);
+    assert_eq!(edit.kind, ToolKind::Edit);
+    assert_eq!(edit.command, None);
+    assert_eq!(edit.path.as_deref(), Some("src/lib.rs"));
+    let diff = edit.diff.expect("edit synthesizes its diff from rawInput");
+    assert_eq!(
+        (
+            diff.path.as_str(),
+            diff.old_text.as_str(),
+            diff.new_text.as_str()
+        ),
+        ("src/lib.rs", "let old = 1;", "let new = 2;")
+    );
+
+    let write = take_tool(&mut tools, "write", |_| true);
+    assert_eq!(write.kind, ToolKind::Write);
+    assert_eq!(write.path.as_deref(), Some("notes.txt"));
+    let diff = write.diff.expect("write synthesizes its diff from content");
+    assert_eq!(
+        (
+            diff.path.as_str(),
+            diff.old_text.as_str(),
+            diff.new_text.as_str()
+        ),
+        ("notes.txt", "", "hello\n")
+    );
+
+    let read = take_tool(&mut tools, "read", |_| true);
+    assert_eq!(read.kind, ToolKind::Read);
+    assert_eq!(read.path.as_deref(), Some("src/lib.rs"));
+    assert!(read.diff.is_none());
+
+    let grep = take_tool(&mut tools, "grep", |_| true);
+    assert_eq!(grep.kind, ToolKind::Search);
+    assert_eq!(grep.path.as_deref(), Some("src"));
+
+    let search = take_tool(&mut tools, "web_search", |_| true);
+    assert_eq!(search.kind, ToolKind::Search);
+    assert_eq!(search.command, None);
+
+    let fetch = take_tool(&mut tools, "web_fetch", |_| true);
+    assert_eq!(fetch.kind, ToolKind::Fetch);
+
+    let todo = take_tool(&mut tools, "todo_write", |_| true);
+    assert_eq!(todo.kind, ToolKind::Plan);
+
+    let view = take_tool(&mut tools, "str_replace_editor", |call| {
+        call.kind == ToolKind::Read
+    });
+    assert_eq!(
+        view.command, None,
+        "the editor operation is not a shell command"
+    );
+    assert_eq!(view.path.as_deref(), Some("README.md"));
+
+    let replace = take_tool(&mut tools, "str_replace_editor", |call| {
+        call.kind == ToolKind::Edit
+    });
+    assert_eq!(replace.path.as_deref(), Some("README.md"));
+    let diff = replace.diff.expect("str_replace synthesizes its diff");
+    assert_eq!(
+        (diff.old_text.as_str(), diff.new_text.as_str()),
+        ("before", "after")
+    );
+
+    let create = take_tool(&mut tools, "str_replace_editor", |call| {
+        call.kind == ToolKind::Write
+    });
+    assert_eq!(create.path.as_deref(), Some("NEW.md"));
+    let diff = create.diff.expect("create synthesizes its diff");
+    assert_eq!(
+        (diff.old_text.as_str(), diff.new_text.as_str()),
+        ("", "fresh")
+    );
+
+    let command_shape = take_tool(&mut tools, "run", |_| true);
+    assert_eq!(command_shape.kind, ToolKind::Bash);
+    assert_eq!(command_shape.command.as_deref(), Some("echo via cmd"));
+
+    let edit_shape = take_tool(&mut tools, "mutate", |_| true);
+    assert_eq!(edit_shape.kind, ToolKind::Edit);
+    assert_eq!(edit_shape.path.as_deref(), Some("x.rs"));
+    let diff = edit_shape
+        .diff
+        .expect("shape fallback synthesizes its diff");
+    assert_eq!((diff.old_text.as_str(), diff.new_text.as_str()), ("a", "b"));
+}
+
+#[tokio::test]
+async fn other_harness_tool_shapes_follow_the_fallback_rules() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let events = harnessed.turn("tool-kinds").await;
+    let mut tools = reported_tools(&events);
+
+    let pi_bash = take_tool(&mut tools, "echo from pi", |_| true);
+    assert_eq!(pi_bash.kind, ToolKind::Bash);
+    assert_eq!(pi_bash.title, "echo from pi");
+    assert_eq!(pi_bash.command, None, "titles never become commands");
+    assert_eq!(pi_bash.output.as_deref(), Some("from pi"));
+
+    let claude_bash = take_tool(&mut tools, "bash", |call| {
+        call.output.as_deref() == Some("error")
+    });
+    assert_eq!(claude_bash.kind, ToolKind::Bash);
+    assert_eq!(claude_bash.command.as_deref(), Some("ls"));
+
+    let claude_search = take_tool(&mut tools, "Search \"rust\"", |_| true);
+    assert_eq!(claude_search.kind, ToolKind::Search);
+
+    let claude_write = take_tool(&mut tools, "Write out.txt", |_| true);
+    assert_eq!(claude_write.kind, ToolKind::Write);
+    assert_eq!(claude_write.path.as_deref(), Some("out.txt"));
+    let diff = claude_write.diff.expect("write synthesizes its diff");
+    assert_eq!(
+        (diff.old_text.as_str(), diff.new_text.as_str()),
+        ("", "written")
+    );
+
+    let agy_command = take_tool(&mut tools, "echo from agy", |_| true);
+    assert_eq!(agy_command.kind, ToolKind::Bash);
+    assert_eq!(agy_command.command.as_deref(), Some("echo from agy"));
+
+    let agy_read = take_tool(&mut tools, "File README.md", |_| true);
+    assert_eq!(agy_read.kind, ToolKind::Read);
+    assert_eq!(agy_read.path.as_deref(), Some("README.md"));
+
+    let agy_steps = take_tool(&mut tools, "Run update_steps", |_| true);
+    assert_eq!(agy_steps.kind, ToolKind::Plan);
+
+    let omp_todo = take_tool(&mut tools, "todo: list", |_| true);
+    assert_eq!(omp_todo.kind, ToolKind::Plan);
+
+    let omp_search = take_tool(&mut tools, "web_search: rust", |_| true);
+    assert_eq!(omp_search.kind, ToolKind::Search);
+}
+
+#[tokio::test]
+async fn concrete_kinds_and_descriptive_titles_are_not_overridden() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let events = harnessed.turn("tool-kinds").await;
+    let mut tools = reported_tools(&events);
+
+    let fetch = take_tool(&mut tools, "lookup", |_| true);
+    assert_eq!(fetch.kind, ToolKind::Fetch);
+    assert_eq!(fetch.path, None);
+
+    let delete = take_tool(&mut tools, "Delete file", |_| true);
+    assert_eq!(delete.kind, ToolKind::Edit);
+    assert_eq!(delete.path.as_deref(), Some("x.txt"));
+    assert!(delete.diff.is_none());
+
+    let moved = take_tool(&mut tools, "Move file", |_| true);
+    assert_eq!(moved.kind, ToolKind::Edit, "move ignores a write name");
+    assert_eq!(moved.path.as_deref(), Some("old.txt"));
+    assert!(moved.diff.is_none());
+
+    let claude_search = take_tool(&mut tools, "Search \"rust\"", |_| true);
+    assert_eq!(claude_search.kind, ToolKind::Search);
+
+    let descriptive = take_tool(&mut tools, "Run project tests", |_| true);
+    assert_eq!(descriptive.kind, ToolKind::Bash);
+    assert_eq!(descriptive.title, "Run project tests");
+    assert_eq!(
+        descriptive.command, None,
+        "a descriptive execution title is not a command"
+    );
+
+    let terminal_title = take_tool(&mut tools, "Run project checks", |_| true);
+    assert_eq!(terminal_title.kind, ToolKind::Bash);
+    assert_eq!(terminal_title.title, "Run project checks");
+    assert_eq!(
+        terminal_title.command, None,
+        "terminal content does not make a title a command"
+    );
+}
+
+#[tokio::test]
+async fn native_acp_diff_wins_over_raw_input() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let events = harnessed.turn("native-diff").await;
+    let tools = reported_tools(&events);
+    assert_eq!(tools.len(), 1, "{tools:#?}");
+    let (_, call) = &tools[0];
+    assert_eq!(call.kind, ToolKind::Edit);
+    let diff = call.diff.as_ref().expect("native diff");
+    assert_eq!(diff.path, "n.rs");
+    assert_eq!(diff.old_text, "native old");
+    assert_eq!(diff.new_text, "native new");
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "covers accept, decline, drop and persistent-only decline paths"

@@ -488,6 +488,10 @@ def dispatch(method, params):
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
             run_tools(params["sessionId"])
+        if prompt == "tool-kinds":
+            tool_kinds(params["sessionId"])
+        if prompt == "native-diff":
+            native_diff(params["sessionId"])
         if prompt.startswith("big-tool "):
             big_tool(params["sessionId"], prompt.removeprefix("big-tool "))
         if prompt.startswith("big-diff "):
@@ -869,6 +873,185 @@ def run_tools(session_id):
                 ],
             },
         )
+
+
+def tool_kinds(session_id):
+    """Reports tool calls in the shapes the configured harnesses send: dsh
+    puts the tool name in `title` with kind `other` and parsed arguments in
+    rawInput; pi omits rawInput on bash; Antigravity uses CommandLine/Path;
+    Claude and omp report a few kinds misleadingly."""
+    calls = [
+        ("dsh-bash", {
+            "title": "bash", "kind": "other",
+            "rawInput": {"description": "Echo", "command": "echo dsh"},
+        }, "dsh"),
+        ("dsh-edit", {
+            "title": "edit", "kind": "other",
+            "rawInput": {
+                "file_path": "src/lib.rs",
+                "old_string": "let old = 1;",
+                "new_string": "let new = 2;",
+            },
+        }, "updated"),
+        ("dsh-write", {
+            "title": "write", "kind": "other",
+            "rawInput": {"file_path": "notes.txt", "content": "hello\n"},
+        }, "wrote"),
+        ("dsh-read", {
+            "title": "read", "kind": "other",
+            "rawInput": {"file_path": "src/lib.rs", "offset": 1, "limit": 20},
+        }, "1: ..."),
+        ("dsh-grep", {
+            "title": "grep", "kind": "other",
+            "rawInput": {"pattern": "TODO", "path": "src"},
+        }, "src/main.rs:1: TODO"),
+        ("dsh-search", {
+            "title": "web_search", "kind": "other",
+            "rawInput": {"queries": ["acp tool calls"]},
+        }, "results"),
+        ("dsh-fetch", {
+            "title": "web_fetch", "kind": "other",
+            "rawInput": {"url": "https://example.com"},
+        }, "page"),
+        ("dsh-todo", {
+            "title": "todo_write", "kind": "other",
+            "rawInput": {"todos": [{"content": "plan", "status": "in_progress"}]},
+        }, "ok"),
+        ("dsh-view", {
+            "title": "str_replace_editor", "kind": "other",
+            "rawInput": {"command": "view", "path": "README.md"},
+        }, "readme"),
+        ("dsh-replace", {
+            "title": "str_replace_editor", "kind": "other",
+            "rawInput": {
+                "command": "str_replace",
+                "path": "README.md",
+                "old_str": "before",
+                "new_str": "after",
+            },
+        }, "replaced"),
+        ("dsh-create", {
+            "title": "str_replace_editor", "kind": "other",
+            "rawInput": {
+                "command": "create",
+                "path": "NEW.md",
+                "file_text": "fresh",
+            },
+        }, "created"),
+        ("pi-bash", {
+            "title": "echo from pi", "kind": "execute",
+            "content": [{"type": "terminal", "terminalId": "pi-bash"}],
+        }, "from pi"),
+        ("claude-bash", {
+            "title": "bash", "name": "bash", "kind": "other",
+            "rawInput": {"command": "ls"},
+        }, "error"),
+        ("claude-search", {
+            "title": 'Search "rust"', "name": "WebSearch", "kind": "fetch",
+            "rawInput": {"query": "rust", "mode": "standard"},
+        }, "results"),
+        ("claude-write", {
+            "title": "Write out.txt", "name": "Write", "kind": "edit",
+            "rawInput": {"file_path": "out.txt", "content": "written"},
+        }, "wrote"),
+        ("agy-command", {
+            "title": "echo from agy", "name": "run_command", "kind": "execute",
+            "rawInput": {
+                "CommandLine": "echo from agy",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Echo",
+            },
+        }, "from agy"),
+        ("agy-read", {
+            "title": "File README.md", "name": "read_file", "kind": "read",
+            "rawInput": {"Path": "README.md", "StartLine": 1, "EndLine": 10},
+        }, "readme"),
+        ("agy-steps", {
+            "title": "Run update_steps", "name": "update_steps", "kind": "other",
+            "rawInput": {"steps": [{"status": "in_progress", "title": "step"}]},
+        }, "ok"),
+        ("omp-todo", {
+            "title": "todo: list", "name": "todo", "kind": "think",
+            "rawInput": {"op": "list"},
+        }, "ok"),
+        ("omp-search", {
+            "title": "web_search: rust", "name": "web_search", "kind": "fetch",
+            "rawInput": {"query": "rust"},
+        }, "results"),
+        ("concrete-fetch", {
+            "title": "lookup", "kind": "fetch",
+            "rawInput": {"query": "rust"},
+        }, "page"),
+        ("concrete-delete", {
+            "title": "Delete file", "kind": "delete",
+            "rawInput": {"path": "x.txt", "content": "old"},
+        }, "ok"),
+        ("concrete-move", {
+            "title": "Move file", "name": "write", "kind": "move",
+            "rawInput": {"file_path": "old.txt", "content": "contents"},
+        }, "ok"),
+        ("descriptive-execute", {
+            "title": "Run project tests", "kind": "execute",
+        }, "done"),
+        ("terminal-description", {
+            "title": "Run project checks", "kind": "execute",
+            "content": [{"type": "terminal", "terminalId": "terminal-description"}],
+        }, "done"),
+        ("unknown-command", {
+            "title": "run", "kind": "other",
+            "rawInput": {"cmd": "echo via cmd"},
+        }, "cmd"),
+        ("unknown-edit", {
+            "title": "mutate", "kind": "other",
+            "rawInput": {
+                "file_path": "x.rs",
+                "old_string": "a",
+                "new_string": "b",
+            },
+        }, "ok"),
+    ]
+    for call_id, fields, output in calls:
+        update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": call_id,
+            "status": "in_progress",
+            **fields,
+        })
+        update(session_id, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": call_id,
+            "status": "completed",
+            "content": [
+                {"type": "content", "content": {"type": "text", "text": output}}
+            ],
+        })
+
+
+def native_diff(session_id):
+    """Reports an edit whose ACP diff differs from its rawInput text."""
+    update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "native-diff",
+        "title": "edit",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "file_path": "n.rs",
+            "old_string": "stale old",
+            "new_string": "stale new",
+        },
+        "content": [{
+            "type": "diff",
+            "path": "n.rs",
+            "oldText": "native old",
+            "newText": "native new",
+        }],
+    })
+    update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "native-diff",
+        "status": "completed",
+    })
 
 
 def big_tool(session_id, release):
