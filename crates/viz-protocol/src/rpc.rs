@@ -10,9 +10,9 @@ use crate::{
     types::{
         AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
         FileEntry, GitBranch, GitDiff, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
-        NoticeLevel, OptionValue, Patch, Project, QuestionAnswer, SearchHit, SlashCommand,
-        ThreadDetail, ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome,
-        WorkspaceSnapshot, WorktreeMode,
+        NoticeLevel, OptionValue, Patch, QuestionAnswer, SearchHit, SlashCommand, ThreadDetail,
+        ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
+        WorktreeMode,
     },
 };
 
@@ -147,23 +147,10 @@ pub enum Request {
         /// Protocol version spoken by the client.
         protocol_version: u32,
     },
-    /// Fetch the full workspace snapshot (projects, threads, harnesses, bots).
+    /// Fetch the full workspace snapshot (threads, pinned repositories,
+    /// harnesses, bots).
     #[serde(rename = "workspace.snapshot")]
     WorkspaceSnapshot,
-    /// Register a project directory.
-    #[serde(rename = "project.add")]
-    ProjectAdd {
-        /// Absolute directory path.
-        path: String,
-        /// Optional custom display name.
-        name: Option<String>,
-    },
-    /// Unregister a project directory.
-    #[serde(rename = "project.remove")]
-    ProjectRemove {
-        /// Absolute directory path.
-        path: String,
-    },
     /// Create a new thread and optionally submit an initial prompt.
     ///
     /// A peer creating a remote child supplies the explicit `cwd` chosen for
@@ -173,8 +160,6 @@ pub enum Request {
     ThreadLaunch {
         /// Explicit working directory on the target environment.
         cwd: String,
-        /// Associated project path, if any.
-        project: Option<String>,
         /// Optional parent thread reference when this is a subagent child.
         parent: Option<ThreadRef>,
         /// Optional initial title.
@@ -257,15 +242,13 @@ pub enum Request {
         /// Replacement for the complete desired-options map when present.
         options: Option<BTreeMap<String, OptionValue>>,
     },
-    /// Move a thread to a new working directory or project.
+    /// Move a thread to a new working directory.
     #[serde(rename = "thread.move")]
     ThreadMove {
         /// Target thread identifier.
         id: ThreadId,
         /// New working directory path.
         cwd: String,
-        /// Updated project association, if any.
-        project: Option<String>,
     },
     /// Fork a thread's transcript up to an optional entry sequence.
     #[serde(rename = "thread.fork")]
@@ -494,8 +477,6 @@ pub enum Response {
     Hello(Hello),
     /// Reply to [`Request::WorkspaceSnapshot`].
     WorkspaceSnapshot(WorkspaceSnapshot),
-    /// Reply to [`Request::ProjectAdd`].
-    Project(Project),
     /// Reply to thread creation, fetch, update, move, or fork.
     Thread(Box<ThreadDetail>),
     /// Reply to [`Request::ThreadEntries`].
@@ -563,8 +544,8 @@ pub enum Response {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    /// Workspace thread or project summaries changed; clients refresh snapshot
-    /// as needed.
+    /// Workspace thread summaries or pinned repositories changed; clients
+    /// refresh the snapshot as needed.
     ThreadsChanged,
     /// A thread was permanently deleted.
     ThreadDeleted {

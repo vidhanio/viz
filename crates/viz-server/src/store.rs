@@ -18,9 +18,8 @@ use sqlx::{
 };
 use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, Entry, EntryCursor, EntryData, EntryId,
-    MAX_ATTACHMENT_BYTES, OptionValue, Patch, Project, Prompt, SearchHit, ThreadId, ThreadRef,
-    ThreadStatus, ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnStatus, TurnSummary,
-    Usage,
+    MAX_ATTACHMENT_BYTES, OptionValue, Patch, Prompt, SearchHit, ThreadId, ThreadRef, ThreadStatus,
+    ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnStatus, TurnSummary, Usage,
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,7 +61,7 @@ pub enum StoreError {
 pub struct NewThread {
     pub id: ThreadId,
     pub title: String,
-    pub project: Option<String>,
+    pub repo: String,
     pub cwd: String,
     pub worktree: Option<String>,
     pub harness: Option<String>,
@@ -75,11 +74,11 @@ pub struct NewThread {
 
 impl NewThread {
     #[must_use]
-    pub fn new(cwd: impl Into<String>) -> Self {
+    pub fn new(cwd: impl Into<String>, repo: impl Into<String>) -> Self {
         Self {
             id: ThreadId::new(),
             title: String::new(),
-            project: None,
+            repo: repo.into(),
             cwd: cwd.into(),
             worktree: None,
             harness: None,
@@ -184,46 +183,6 @@ impl Store {
         Ok(Self { pool })
     }
 
-    /// Adds a project, or updates the name of the existing project at `path`.
-    /// # Errors
-    /// Returns [`StoreError`] on database failure.
-    pub async fn add_project(&self, path: &str, name: &str) -> Result<Project, StoreError> {
-        let row = sqlx::query_as::<_, ProjectRow>(
-            "INSERT INTO projects (path, name, created_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(path) DO UPDATE SET name = excluded.name
-             RETURNING path, name",
-        )
-        .bind(path)
-        .bind(name)
-        .bind(now_ms())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.into_project())
-    }
-
-    /// Removes the project at `path`, returning whether a row was deleted.
-    /// # Errors
-    /// Returns [`StoreError`] on database failure.
-    pub async fn remove_project(&self, path: &str) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM projects WHERE path = ?1")
-            .bind(path)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Lists registered projects ordered by name and path.
-    /// # Errors
-    /// Returns [`StoreError`] on database failure.
-    pub async fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
-        let rows = sqlx::query_as::<_, ProjectRow>(
-            "SELECT path, name FROM projects ORDER BY name ASC, path ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(ProjectRow::into_project).collect())
-    }
-
     /// Inserts a new thread row and returns its stored form.
     /// # Errors
     /// Returns [`StoreError`] if the insert violates a constraint or fails.
@@ -237,14 +196,14 @@ impl Store {
         let now = now_ms();
         let thread = sqlx::query_as::<_, ThreadRow>(
             "INSERT INTO threads
-             (id, title, project, cwd, worktree, harness, model, options_json, session_id,
+             (id, title, repo, cwd, worktree, harness, model, options_json, session_id,
               parent_env, parent_id, bot, archived, unread, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?14)
              RETURNING *",
         )
         .bind(thread.id.as_str())
         .bind(&thread.title)
-        .bind(thread.project.as_deref())
+        .bind(&thread.repo)
         .bind(&thread.cwd)
         .bind(thread.worktree.as_deref())
         .bind(thread.harness.as_deref())
@@ -344,7 +303,7 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Moves a thread to a new working directory and optional project.
+    /// Moves a thread to a new working directory and derived repository key.
     /// # Errors
     /// Returns [`StoreError::NoThread`] when `id` does not exist, or another
     /// [`StoreError`] on database or decoding failure.
@@ -352,13 +311,13 @@ impl Store {
         &self,
         id: ThreadId,
         cwd: &str,
-        project: Option<&str>,
+        repo: &str,
     ) -> Result<StoredThread, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result =
-            sqlx::query("UPDATE threads SET cwd = ?1, project = ?2, updated_at = ?3 WHERE id = ?4")
+            sqlx::query("UPDATE threads SET cwd = ?1, repo = ?2, updated_at = ?3 WHERE id = ?4")
                 .bind(cwd)
-                .bind(project)
+                .bind(repo)
                 .bind(now_ms())
                 .bind(id.as_str())
                 .execute(&mut *tx)
@@ -1056,7 +1015,7 @@ fn max_attachment_encoded_bytes() -> usize {
 struct ThreadRow {
     id: String,
     title: String,
-    project: Option<String>,
+    repo: String,
     cwd: String,
     worktree: Option<String>,
     harness: Option<String>,
@@ -1094,7 +1053,7 @@ impl ThreadRow {
         Ok(ThreadSummary {
             id,
             title: self.title,
-            project: self.project,
+            repo: self.repo,
             cwd: self.cwd,
             worktree: self.worktree,
             harness: self.harness,
@@ -1186,21 +1145,6 @@ impl EntryRow {
             data,
             created_at: self.created_at,
         })
-    }
-}
-
-#[derive(Debug, FromRow)]
-struct ProjectRow {
-    path: String,
-    name: String,
-}
-
-impl ProjectRow {
-    fn into_project(self) -> Project {
-        Project {
-            path: self.path,
-            name: self.name,
-        }
     }
 }
 

@@ -46,21 +46,15 @@
 
 ---
 
-## 1. Target Schema (~110 LOC, 7 Tables + FTS5, 1 Trigger)
+## 1. Target Schema (~105 LOC, 6 Tables + FTS5, 1 Trigger)
 
-TEXT IDs (`thr_…`, `trn_…`, `ent_…`, `tmr_…`) for readable `sqlite3` debugging. JSON columns are owned by Rust `serde` types (no JSON-field `CHECK` trees).
+TEXT IDs (`thr_…`, `trn_…`, `ent_…`, `tmr_…`) for readable `sqlite3` debugging. JSON columns are owned by Rust `serde` types (no JSON-field `CHECK` trees). A thread's project is the Git main repository root of its `cwd`, derived automatically; the optional top-level `projects` list in `config.toml` only pins repositories shown even without threads.
 
 ```sql
-CREATE TABLE projects (
-    path       TEXT PRIMARY KEY,
-    name       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-) STRICT;
-
 CREATE TABLE threads (
     id           TEXT PRIMARY KEY,
     title        TEXT NOT NULL DEFAULT '',       -- auto-title fills only ''
-    project      TEXT REFERENCES projects(path) ON DELETE SET NULL,
+    repo         TEXT NOT NULL,                  -- git main repo root of cwd, or cwd outside git
     cwd          TEXT NOT NULL,
     worktree     TEXT UNIQUE,                    -- managed worktree under $STATE/worktrees/
     harness      TEXT,
@@ -75,7 +69,7 @@ CREATE TABLE threads (
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX threads_project ON threads(project);
+CREATE INDEX threads_repo ON threads(repo);
 
 -- Real LLM turns only (no configure/switch/open/repo/flush/unprompted rows).
 CREATE TABLE turns (
@@ -154,7 +148,7 @@ CREATE TABLE children (
 - **Wire (`viz-protocol` + `viz-rpc`):**
   - Single framing everywhere: `[u32 len][UTF-8 JSON]`. Delete `postcard`, `encoding.rs`, `mux.rs`, and `uri.rs`.
   - Keep `viz-rpc/src/tailnet.rs` mutual `whois` admission. Clients and daemons dial each configured environment directly on one connection.
-  - **~25 plain typed JSON RPCs** (`hello`, `workspace.snapshot`, `project.{add,remove}`, `thread.{launch,get,entries,send,stop,steer,update,move,fork,delete,wait,cancel_queued,subscribe,unsubscribe}`, `question.answer`, `agent.{spawn,list,show,send,wait,answer,cancel}`, `git.{status,diff,branches,worktrees}`, `file.{read,browse}`, `attachment.get`, `search`, `bot.{remind,reminders,cancel_reminder}`) + **~6 push events** (`ThreadsChanged`, `ThreadDeleted`, `EntryUpserted`, `StreamDelta`, `ThreadLive`, `Notice`).
+  - **~25 plain typed JSON RPCs** (`hello`, `workspace.snapshot`, `thread.{launch,get,entries,send,stop,steer,update,move,fork,delete,wait,cancel_queued,subscribe,unsubscribe}`, `question.answer`, `agent.{spawn,list,show,send,wait,answer,cancel}`, `git.{status,diff,branches,worktrees}`, `file.{read,browse}`, `attachment.get`, `search`, `bot.{remind,reminders,cancel_reminder}`) + **~6 push events** (`ThreadsChanged`, `ThreadDeleted`, `EntryUpserted`, `StreamDelta`, `ThreadLive`, `Notice`).
   - Attachments travel as base64 inside normal JSON RPCs (modest size cap).
 - **Server (`viz-server`):**
   - Single WAL SQLite pool (`synchronous=NORMAL`), one `ThreadActor` per active thread, in-memory `HashMap` for pending ACP questions (`oneshot::Sender`), ~50ms coalesced ephemeral `StreamDelta` broadcast (zero streaming SQLite writes), in-place `entries` upserts at durable boundaries.
@@ -198,7 +192,7 @@ Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`
 | `viz-rpc` | 1.5k | **~0.6k** | `[u32 len][json]` framing, Unix + tailnet `whois` client/server |
 | `viz-git` | 3.7k | **~1.5k** | Git checkout, worktree, status, diff, branches via `git` CLI |
 | `viz-acp` | 12.4k | **~3.0k** | ACP subprocess supervision + direct `HarnessEvent` normalization |
-| `viz-server` | 32.2k | **~4.5k** | 7-table SQLite, thread actors, peer delegation, Discord + timers bots |
+| `viz-server` | 32.2k | **~4.5k** | 6-table SQLite, thread actors, peer delegation, Discord + timers bots |
 | `viz-client` | 9.2k | **~2.5k** | Per-env connections, `Workspace` store, `drafts.json`, turns, commands, `@`, themes |
 | `viz-tui` | 7.1k | **~2.5k** | Guarded alternate-screen Vim Ratatui frontend |
 | `viz-desktop` | 33.9k | **~8.0k** | Direct Rune + `rune-kit-core` 3-pane desktop frontend |
@@ -213,6 +207,6 @@ Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`
 |---|---|---|
 | **W0 · Reset spec** | ✅ | Rewrite `AGENTS.md` + `PLAN.md`; clean abandoned W2 branches |
 | **W1 · Protocol, RPC & crate consolidation** | ✅ | Consolidate 13 → 10 crates; JSON RPCs + 6 events over `LengthDelimitedCodec`; keep `tailnet.rs`, delete `mux.rs`/`postcard`; slim `viz-git`/`viz-config`. Downstream crates (`viz-acp`, `viz-server`, `viz-client`, `viz-tui`, `viz-desktop`, `viz`) intentionally left broken until their wave rewrites them |
-| **W2 · Fresh `viz-acp`, slim `viz-git`, fresh `viz-server`** | — | Direct `HarnessEvent` ACP; strip bot/watch bloat from `viz-git`; 7-table SQLite + ~4.5k-LOC `viz-server` (threads, streaming, subagents, ~500-LOC bots/Discord/timers); focused E2E suite |
+| **W2 · Fresh `viz-acp`, slim `viz-git`, fresh `viz-server`** | — | Direct `HarnessEvent` ACP; strip bot/watch bloat from `viz-git`; 6-table SQLite + ~4.5k-LOC `viz-server` (threads, streaming, subagents, ~500-LOC bots/Discord/timers); focused E2E suite |
 | **W3 · Thin `viz-client`, CLI & fullscreen Vim `viz-tui`** | — | Direct `WorkspaceClient` + `drafts.json` + `@`/`/` + themes; slim `viz` CLI; guarded alternate-screen Vim `viz-tui` |
 | **W4 · Direct Rune `viz-desktop` + `nix build`** | — | Clean 3-pane Rune + `rune-kit-core` desktop, headless light/dark snapshots, `app-audit`, full `just verify` + `just build` |

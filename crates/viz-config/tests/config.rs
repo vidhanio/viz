@@ -73,6 +73,34 @@ fn config_loads_component_tables_and_roots() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
+fn pinned_repos_load_expand_and_default_empty() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let absent = write_config(root.path(), "[server]\n")?;
+    assert_eq!(
+        viz_config::pinned_repos(Some(&absent))?,
+        Vec::<String>::new()
+    );
+
+    let config = write_config(
+        root.path(),
+        "projects = [\"~/Projects/viz\", \"/srv/other\"]\n\n[server]\n",
+    )?;
+    let home = std::env::var("HOME")?;
+    let expanded = std::path::PathBuf::from(home)
+        .join("Projects/viz")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        viz_config::pinned_repos(Some(&config))?,
+        vec![expanded, "/srv/other".to_owned()]
+    );
+
+    let invalid = write_config(root.path(), "projects = \"not-a-list\"\n")?;
+    viz_config::pinned_repos(Some(&invalid)).expect_err("projects must be a list of paths");
+    Ok(())
+}
+
+#[test]
 fn endpoints_validate_addresses() -> Result<(), Box<dyn std::error::Error>> {
     let Endpoint::Tailnet(addr) = "tailnet://studio".parse::<Endpoint>()? else {
         panic!("host-only tailnet endpoint should parse");

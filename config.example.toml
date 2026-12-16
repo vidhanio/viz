@@ -7,6 +7,10 @@
 # Secrets are read from { file = "/run/secrets/x" } (one trailing line ending
 # is removed) or { env = "NAME" }; inline values are rejected.
 
+# Pin repositories shown in clients even when they have no threads. Each entry
+# is a main repository root; `~/` expands to $HOME.
+# projects = ["~/Projects/viz"]
+
 [client]
 # Default to this machine's [server] socket. Select a named environment
 # to connect directly to another daemon.

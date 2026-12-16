@@ -78,7 +78,7 @@ const fn usage() -> Usage {
 }
 
 async fn create_thread(store: &Store, title: &str) -> StoredThread {
-    let mut thread = NewThread::new("/tmp/work");
+    let mut thread = NewThread::new("/tmp/work", "/tmp/work");
     thread.title = title.to_owned();
     store.create_thread(thread).await.expect("create thread")
 }
@@ -143,46 +143,10 @@ fn seqs(page: &EntryPage) -> Vec<i64> {
 }
 
 #[tokio::test]
-async fn projects_add_rename_list_and_remove() {
-    let TestStore { dir: _dir, store } = TestStore::open().await;
-    let project = store.add_project("/tmp/proj", "Proj").await.expect("add");
-    assert_eq!(project.name, "Proj");
-    let renamed = store
-        .add_project("/tmp/proj", "Renamed")
-        .await
-        .expect("rename");
-    assert_eq!(renamed.name, "Renamed");
-    let alpha = store
-        .add_project("/tmp/alpha", "Alpha")
-        .await
-        .expect("alpha");
-    assert_eq!(
-        store.list_projects().await.expect("list"),
-        vec![alpha, renamed.clone()]
-    );
-    assert!(store.remove_project("/tmp/alpha").await.expect("remove"));
-    assert!(
-        !store
-            .remove_project("/tmp/alpha")
-            .await
-            .expect("remove again")
-    );
-    assert_eq!(
-        store.list_projects().await.expect("remaining"),
-        vec![renamed]
-    );
-}
-
-#[tokio::test]
 async fn thread_creation_and_read() {
     let TestStore { dir: _dir, store } = TestStore::open().await;
-    store
-        .add_project("/tmp/proj", "Proj")
-        .await
-        .expect("add project");
-    let mut new_thread = NewThread::new("/tmp/proj");
+    let mut new_thread = NewThread::new("/tmp/proj/src", "/tmp/proj");
     new_thread.title = "Hello".to_owned();
-    new_thread.project = Some("/tmp/proj".to_owned());
     new_thread.harness = Some("claude".to_owned());
     new_thread.model = Some("sonnet".to_owned());
     new_thread.session_id = Some("sess-0".to_owned());
@@ -191,7 +155,8 @@ async fn thread_creation_and_read() {
         .insert("model".to_owned(), OptionValue::Select("sonnet".to_owned()));
     let created = store.create_thread(new_thread).await.expect("create");
     assert_eq!(created.summary.title, "Hello");
-    assert_eq!(created.summary.project.as_deref(), Some("/tmp/proj"));
+    assert_eq!(created.summary.repo, "/tmp/proj");
+    assert_eq!(created.summary.cwd, "/tmp/proj/src");
     assert_eq!(created.summary.harness.as_deref(), Some("claude"));
     assert_eq!(created.summary.status, ThreadStatus::Idle);
     assert_eq!(created.session_id.as_deref(), Some("sess-0"));
@@ -213,7 +178,7 @@ async fn thread_creation_and_read() {
 #[tokio::test]
 async fn thread_update_patch_semantics() {
     let TestStore { dir: _dir, store } = TestStore::open().await;
-    let mut new_thread = NewThread::new("/tmp/work");
+    let mut new_thread = NewThread::new("/tmp/work", "/tmp/work");
     new_thread.harness = Some("claude".to_owned());
     new_thread.model = Some("sonnet".to_owned());
     new_thread.session_id = Some("sess-0".to_owned());
@@ -303,38 +268,24 @@ async fn thread_patch_skips_updated_at_for_empty_or_unread_only() {
 }
 
 #[tokio::test]
-async fn move_and_project_removal_unlink_thread() {
+async fn move_updates_cwd_and_repo() {
     let TestStore { dir: _dir, store } = TestStore::open().await;
-    store
-        .add_project("/tmp/other", "Other")
-        .await
-        .expect("add other");
     let id = create_thread(&store, "movable").await.summary.id;
     let moved = store
-        .move_thread(id.clone(), "/tmp/other", Some("/tmp/other"))
+        .move_thread(id.clone(), "/tmp/other/src", "/tmp/other")
         .await
         .expect("move");
-    assert_eq!(moved.summary.cwd, "/tmp/other");
-    assert_eq!(moved.summary.project.as_deref(), Some("/tmp/other"));
-    assert!(
-        store
-            .remove_project("/tmp/other")
-            .await
-            .expect("remove other")
-    );
-    assert_eq!(
-        store
-            .get_thread(id.clone())
-            .await
-            .expect("get thread")
-            .expect("thread exists")
-            .summary
-            .project,
-        None
-    );
+    assert_eq!(moved.summary.cwd, "/tmp/other/src");
+    assert_eq!(moved.summary.repo, "/tmp/other");
+    let fetched = store
+        .get_thread(id)
+        .await
+        .expect("get thread")
+        .expect("thread exists");
+    assert_eq!(fetched.summary, moved.summary);
     assert!(matches!(
         store
-            .move_thread(ThreadId::new(), "/tmp/nowhere", None)
+            .move_thread(ThreadId::new(), "/tmp/nowhere", "/tmp/nowhere")
             .await,
         Err(StoreError::NoThread(_))
     ));
@@ -917,7 +868,7 @@ async fn concurrent_child_dedup_returns_winner() {
 #[tokio::test]
 async fn deleting_thread_cascades_related_rows() {
     let TestStore { dir: _dir, store } = TestStore::open().await;
-    let mut new_thread = NewThread::new("/tmp/work");
+    let mut new_thread = NewThread::new("/tmp/work", "/tmp/work");
     new_thread.title = "cascade".to_owned();
     new_thread.worktree = Some("/tmp/worktree".to_owned());
     let id = store

@@ -168,3 +168,37 @@ impl Component {
 pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     ConfigPath::resolve(explicit).map(ConfigPath::into_path)
 }
+
+/// Loads the optional top-level `projects` list of pinned repository paths.
+///
+/// Pinned repositories are shown even when they have no threads. A leading
+/// `~/` expands to `$HOME`. A missing default config file or missing key
+/// yields an empty list.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or parsed, if `projects` is not
+/// a list of strings, or if a leading `~/` cannot be expanded.
+pub fn pinned_repos(explicit: Option<&Path>) -> Result<Vec<String>> {
+    let config_path = ConfigPath::resolve(explicit)?;
+    let mut file = config_path.read()?;
+    let Some(value) = file.remove("projects") else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = value.try_into().map_err(|error| Error::Parse {
+        path: config_path.as_path().to_path_buf(),
+        line: None,
+        column: None,
+        message: format!("invalid projects settings: {error}"),
+    })?;
+    paths.into_iter().map(expand_home).collect()
+}
+
+fn expand_home(path: String) -> Result<String> {
+    let Some(rest) = path.strip_prefix("~/") else {
+        return Ok(path);
+    };
+    let home = var("HOME")
+        .filter(|home| home.is_absolute())
+        .ok_or(Error::NoHome { var: "HOME" })?;
+    Ok(home.join(rest).to_string_lossy().into_owned())
+}

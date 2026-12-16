@@ -100,6 +100,46 @@ async fn open_outside_repository_reports_not_repository() -> TestResult<()> {
 }
 
 #[tokio::test]
+async fn main_root_resolves_checkouts_subdirectories_and_worktrees() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let (repository, root) = repository(outer.path()).await?;
+    let canonical_root = root.canonicalize()?;
+    write(&root, "nested/deeper/file.txt", "file\n")?;
+    assert_eq!(
+        Repository::main_root(&root).await?,
+        Some(canonical_root.clone())
+    );
+    assert_eq!(
+        Repository::main_root(&root.join("nested/deeper")).await?,
+        Some(canonical_root.clone())
+    );
+
+    let worktree = outer.path().join("feature");
+    repository
+        .create_worktree(&worktree, "feature", "main")
+        .await?;
+    assert_eq!(
+        Repository::main_root(&worktree).await?,
+        Some(canonical_root.clone())
+    );
+    std::fs::create_dir_all(worktree.join("sub"))?;
+    assert_eq!(
+        Repository::main_root(&worktree.join("sub")).await?,
+        Some(canonical_root.clone())
+    );
+
+    let plain = outer.path().join("plain");
+    std::fs::create_dir_all(&plain)?;
+    assert_eq!(Repository::main_root(&plain).await?, None);
+
+    let bare = outer.path().join("bare.git");
+    std::fs::create_dir_all(&bare)?;
+    git(&bare, &["init", "-q", "--bare"])?;
+    assert_eq!(Repository::main_root(&bare).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn worktrees_add_list_open_and_remove() -> TestResult<()> {
     let outer = tempfile::tempdir()?;
     let (repository, root) = repository(outer.path()).await?;

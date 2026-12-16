@@ -61,10 +61,10 @@ pub struct Hello {
 /// Snapshot of a workspace returned on initial connect or reconnect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
-    /// Registered project directories.
-    pub projects: Vec<Project>,
     /// Threads owned by this environment.
     pub threads: Vec<ThreadSummary>,
+    /// Pinned repository paths from server config, shown even without threads.
+    pub pinned_repos: Vec<String>,
     /// Available ACP harnesses.
     pub harnesses: Vec<HarnessInfo>,
     /// Configured bots.
@@ -193,15 +193,6 @@ pub struct BotInfo {
     pub discord_connected: bool,
 }
 
-/// Registered workspace project directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Project {
-    /// Absolute directory path on the serving machine.
-    pub path: String,
-    /// Display name.
-    pub name: String,
-}
-
 /// Live execution state of a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,8 +303,9 @@ pub struct ThreadSummary {
     pub id: ThreadId,
     /// Display title (empty until set or auto-titled).
     pub title: String,
-    /// Associated registered project path, if any.
-    pub project: Option<String>,
+    /// Repository grouping key: the Git main repository root of `cwd`, or
+    /// `cwd` itself when it is not inside a Git repository.
+    pub repo: String,
     /// Working directory where the thread runs.
     pub cwd: String,
     /// Managed Git worktree path, if isolated.

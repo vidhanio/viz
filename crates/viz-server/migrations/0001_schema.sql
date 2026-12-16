@@ -1,13 +1,7 @@
-CREATE TABLE projects (
-    path       TEXT PRIMARY KEY,
-    name       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-) STRICT;
-
 CREATE TABLE threads (
     id           TEXT PRIMARY KEY,
     title        TEXT NOT NULL DEFAULT '',       -- auto-title fills only ''
-    project      TEXT REFERENCES projects(path) ON DELETE SET NULL,
+    repo         TEXT NOT NULL,                  -- git main repo root of cwd, or cwd outside git
     cwd          TEXT NOT NULL,
     worktree     TEXT UNIQUE,                    -- managed worktree under $STATE/worktrees/
     harness      TEXT,
@@ -22,7 +16,7 @@ CREATE TABLE threads (
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX threads_project ON threads(project);
+CREATE INDEX threads_repo ON threads(repo);
 
 -- Real LLM turns only (no configure/switch/open/repo/flush/unprompted rows).
 CREATE TABLE turns (

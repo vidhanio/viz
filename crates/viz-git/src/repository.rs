@@ -65,6 +65,43 @@ impl Repository {
         })
     }
 
+    /// Resolves the main checkout root of the Git repository containing `path`.
+    ///
+    /// Linked worktrees resolve to the repository's main checkout, including
+    /// managed worktrees under `$STATE/worktrees/`. Returns `Ok(None)` outside
+    /// a Git repository and for bare repositories, which have no worktree.
+    ///
+    /// # Errors
+    /// Returns an error when Git cannot inspect the repository.
+    pub async fn main_root(path: &Path) -> Result<Option<PathBuf>, Error> {
+        let mut git = command(path);
+        git.args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--is-bare-repository",
+        ]);
+        let output = match run(git).await {
+            Ok(output) => output,
+            Err(Error::Git { stderr, .. }) if stderr.contains("not a git repository") => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let lines = output.split(|byte| *byte == b'\n').collect::<Vec<_>>();
+        let [common_dir, bare, ..] = lines.as_slice() else {
+            return Err(Error::Invalid("git rev-parse output"));
+        };
+        if *bare == b"true" {
+            return Ok(None);
+        }
+        let common_dir = canonical(common_dir).await?;
+        let root = common_dir
+            .parent()
+            .ok_or(Error::Invalid("git common directory parent"))?;
+        Ok(Some(root.to_path_buf()))
+    }
+
     /// The repository or worktree root; the Git directory for a bare repo.
     #[must_use]
     pub fn root(&self) -> &Path {

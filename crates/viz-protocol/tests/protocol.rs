@@ -11,7 +11,7 @@ use viz_protocol::{
     EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind,
     GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget, GitWorktree,
     HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory, OptionChoice,
-    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Project, Prompt, Question, QuestionAnswer,
+    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question, QuestionAnswer,
     QuestionField, QuestionFieldKind, Refusal, Request, RequestId, Response, RpcError, SearchHit,
     SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary,
     Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
@@ -104,7 +104,7 @@ fn sample_thread_summary() -> ThreadSummary {
     ThreadSummary {
         id: ThreadId::from_uuid(Uuid::from_u128(1)),
         title: "Refactor protocol".into(),
-        project: Some("/home/dev/viz".into()),
+        repo: "/home/dev/viz".into(),
         cwd: "/home/dev/viz".into(),
         worktree: Some("/state/worktrees/viz/wave-1a".into()),
         harness: Some("claude".into()),
@@ -339,22 +339,8 @@ fn all_requests_responses_and_events_roundtrip() {
         ),
         (Request::WorkspaceSnapshot, "workspace.snapshot"),
         (
-            Request::ProjectAdd {
-                path: "/repo".into(),
-                name: Some("viz".into()),
-            },
-            "project.add",
-        ),
-        (
-            Request::ProjectRemove {
-                path: "/repo".into(),
-            },
-            "project.remove",
-        ),
-        (
             Request::ThreadLaunch {
                 cwd: "/repo".into(),
-                project: Some("/repo".into()),
                 parent: Some(parent_ref),
                 title: Some("Wave 1A".into()),
                 worktree_branch: Some("wave-1a".into()),
@@ -422,7 +408,6 @@ fn all_requests_responses_and_events_roundtrip() {
             Request::ThreadMove {
                 id: thread_id.clone(),
                 cwd: "/other".into(),
-                project: None,
             },
             "thread.move",
         ),
@@ -633,10 +618,6 @@ fn all_requests_responses_and_events_roundtrip() {
         avatar: Some("maya.png".into()),
         discord_connected: true,
     };
-    let project = Project {
-        path: "/repo".into(),
-        name: "viz".into(),
-    };
     let child = ChildSummary {
         parent: ThreadRef {
             env: "local".into(),
@@ -669,12 +650,11 @@ fn all_requests_responses_and_events_roundtrip() {
             version: "0.5.0".into(),
         }),
         Response::WorkspaceSnapshot(WorkspaceSnapshot {
-            projects: vec![project.clone()],
             threads: vec![sample_thread_summary()],
+            pinned_repos: vec!["/repo".into()],
             harnesses: vec![sample_harness()],
             bots: vec![bot],
         }),
-        Response::Project(project),
         Response::Thread(Box::new(ThreadDetail {
             summary: sample_thread_summary(),
             options,
