@@ -5,6 +5,7 @@
 //! shared by both frontends: [`draft`] persistence, [`turns`] grouping, unified
 //! `@` [`completion`], `/` [`commands`], and [`theme`]s.
 
+pub mod brand;
 pub mod client;
 pub mod commands;
 pub mod completion;
