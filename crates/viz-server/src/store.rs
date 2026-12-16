@@ -45,6 +45,15 @@ pub enum StoreError {
     },
     #[error("applying SQLite migrations")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error(
+        "old viz state database at {path}: it was created by a pre-v5 viz and cannot be read by this version; move or delete the old state directory ({directory}) and restart viz"
+    )]
+    LegacyState {
+        /// The incompatible database file.
+        path: PathBuf,
+        /// The state directory that contains it.
+        directory: PathBuf,
+    },
     #[error("SQLite query failed")]
     Database(#[from] sqlx::Error),
     #[error("invalid stored JSON")]
@@ -59,6 +68,26 @@ pub enum StoreError {
     Invalid(String),
     #[error("conflict: {0}")]
     Conflict(String),
+}
+
+impl StoreError {
+    fn legacy_state(path: &Path) -> Self {
+        Self::LegacyState {
+            path: path.to_owned(),
+            directory: path.parent().unwrap_or(path).to_owned(),
+        }
+    }
+
+    const fn is_legacy_migration(error: &sqlx::migrate::MigrateError) -> bool {
+        matches!(
+            error,
+            sqlx::migrate::MigrateError::VersionMissing(_)
+                | sqlx::migrate::MigrateError::VersionMismatch(_)
+                | sqlx::migrate::MigrateError::VersionNotPresent(_)
+                | sqlx::migrate::MigrateError::VersionTooOld(..)
+                | sqlx::migrate::MigrateError::VersionTooNew(..)
+        )
+    }
 }
 
 /// Input for creating a thread row.
@@ -250,7 +279,33 @@ impl Store {
                 path: path.to_owned(),
                 source,
             })?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        let legacy_schema: i64 = sqlx::query_scalar!(
+            r#"SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table'
+                  AND (
+                    name IN (
+                        'environment', 'projects', 'segments', 'runs', 'reminders',
+                        'schedule_firings', 'discord_messages', 'discord_destinations',
+                        'discord_outbox', 'reactions', 'discord_reactions', 'dreams',
+                        'run_requests', 'drafts', 'blobs', 'blob_refs', 'receipts',
+                        'delegated_runs', 'unbound_checkouts'
+                    )
+                    OR (name = 'threads' AND sql LIKE '%user_title%')
+                  )
+            )"#
+        )
+        .fetch_one(&pool)
+        .await?;
+        if legacy_schema != 0 {
+            return Err(StoreError::legacy_state(path));
+        }
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            if StoreError::is_legacy_migration(&error) {
+                return Err(StoreError::legacy_state(path));
+            }
+            return Err(StoreError::Migrate(error));
+        }
         Ok(Self { pool })
     }
 

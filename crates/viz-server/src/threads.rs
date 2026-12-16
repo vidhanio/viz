@@ -1374,6 +1374,7 @@ impl Actor {
                 }
                 other @ (StoreError::Open { .. }
                 | StoreError::Migrate(_)
+                | StoreError::LegacyState { .. }
                 | StoreError::Database(_)
                 | StoreError::Json(_)
                 | StoreError::Corrupt(_)

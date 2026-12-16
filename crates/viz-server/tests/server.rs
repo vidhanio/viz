@@ -1070,6 +1070,39 @@ async fn rejects_invalid_environment_identifiers() {
 }
 
 #[tokio::test]
+async fn rejects_pre_v5_database_with_actionable_error() {
+    let sandbox = Sandbox::new();
+    let database = sandbox.state.join("test/viz.sqlite");
+    fs::create_dir_all(database.parent().expect("database parent")).expect("create state dir");
+    fs::File::create(&database).expect("create old database file");
+    {
+        use sqlx::Connection as _;
+        let mut connection =
+            sqlx::SqliteConnection::connect(&format!("sqlite:{}", database.display()))
+                .await
+                .expect("create old database");
+        sqlx::query(
+            "CREATE TABLE environment (id BLOB PRIMARY KEY, created_at INTEGER NOT NULL) STRICT",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("create old environment table");
+        connection.close().await.expect("close old database");
+    }
+    let error = Server::start(Some(&sandbox.config))
+        .await
+        .expect_err("pre-v5 database must be rejected");
+    let message = error.to_string();
+    assert!(message.contains("pre-v5"), "{message}");
+    assert!(message.contains("move or delete"), "{message}");
+    assert!(!sandbox.socket.exists());
+
+    fs::remove_file(&database).expect("remove old database");
+    let (server, _client) = sandbox.start().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_preserves_replaced_socket_path() {
     let sandbox = Sandbox::new();
     let (server, _client) = sandbox.start().await;
