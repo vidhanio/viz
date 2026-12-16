@@ -176,8 +176,8 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 | Atomic draft files | `tempfile::NamedTempFile::persist` | manual write+rename |
 | Already in use (keep) | `sqlx`, FTS5, `croner`, `git` CLI, `process-wrap`, `listenfd`, `sd-notify`, `serenity`, `clap`, `nucleo-matcher`, `pulldown-cmark`, `similar`, `insta`, `proptest` | — |
 
-**Still to evaluate (decide before W3):**
-- TUI images: `ratatui-image` (Kitty/Sixel/iTerm2 + halfblock fallback, protocol detection) vs a thin hand-rolled Kitty encoder; check ratatui 0.30 compatibility, rendering small inline brand icons in list rows, image placement/cleanup on scroll, and SVG→raster for the vendored brand SVGs (`resvg`).
+**Evaluated (decided before W3):**
+- ~~TUI images~~ → **decided:** `ratatui-image` 13 (`default-features = false, features = ["crossterm"]`; pin `=13.0.0-rc.2` until 13.0.0) for brand icons and transcript images (`SlicedImage` for scrolling), `resvg` (minimal features) rasterizing vendored SVGs at cell size. Skip the capability query under `$TMUX`/`$ZELLIJ` → halfblocks/glyphs. Our own row writer must honour `ForcedWidth` placeholder cells; send an explicit Kitty delete for evicted image ids (upstream lacks it). Mouse: crossterm capture, Shift for native selection; OSC 8 links via raw cell symbols. See [docs/evals/tui-images.md](docs/evals/tui-images.md).
 - ~~TUI Vim composer~~ → **decided:** `tui-textarea-2` (maintained fork; ratatui 0.30) + a small composer-owned Vim reducer (~550–850 LOC). `edtui` rejected (no counts/operator+motion, poor soft-wrap). See [docs/evals/tui-editor.md](docs/evals/tui-editor.md).
 - ~~Shared syntax highlighter~~ → **decided:** `rune-highlights` (already linked via `rune-kit-core`; pure Rust, +0 on desktop, ~3 ms/10k lines, incremental sessions) behind a ~100-LOC role-mapping `viz-client::highlight` module; `syntect`+`two-face` is the fallback. See [docs/evals/highlighter.md](docs/evals/highlighter.md).
 
