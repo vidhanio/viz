@@ -61,7 +61,8 @@ light = "tokyo-night-light"
 # localapi = "/var/run/tailscale/tailscaled.sock"
 
 # Trusted ACP runners run under the server account and own their model credentials.
-# viz does not add a sandbox or interactive permission policy.
+# viz answers harness permission requests per thread; `ask` surfaces them and
+# `allow` answers AllowOnce immediately. This is the harness default.
 # [server.harnesses.claude]
 # Display name for selectors; the table key is still used in requests. Omit to show the key.
 # name = "Claude Code"
@@ -74,6 +75,7 @@ light = "tokyo-night-light"
 # the runner. Thread choices take precedence over these defaults.
 # model = "claude-opus-5-5"
 # effort = "high"
+# permissions = "ask" # or "allow"
 # [server.harnesses.codex]
 # name = "Codex"
 # command = "codex-acp"
@@ -82,31 +84,22 @@ light = "tokyo-night-light"
 # command = "omp"
 # args = ["acp"]
 
-# Bots are loaded at startup. USER.md, avatars/ and bots/ live beside this file.
-# Each bot keeps its Git checkout in <state_dir>/<environment>/bots/<handle>/.
-# Removing a declaration leaves the checkout intact.
+# Bots are loaded at startup. USER.md and bots/ live beside this file.
+# Each bot keeps its home in <state_dir>/bots/<handle>/.
+# Removing a declaration leaves its home intact.
+# name, harness, model and permissions are defaults for a new home thread.
 # [bots.keeper]
 # name = "Keeper"
 # harness = "claude"
 # model = "claude-opus-5-5"
-# avatar = "keeper.png" # avatars/keeper.png
+# permissions = "allow" # unattended home turns auto-allow permissions
 # instructions = { file = "keeper.md" } # bots/keeper.md, or use a literal string
-# memory_chars = 2200 # Unicode-scalar cap on MEMORY.md in the capsule
 #
 # [bots.keeper.discord]
 # token = { file = "/run/secrets/discord-bot" }
 # owner = "123456789012345678"
 #
-# [bots.keeper.dream]
-# after_idle = "2h"
-# cron = "0 4 * * *"
-# tz = "America/Toronto"
-#
 # [[bots.keeper.schedule]]
 # name = "morning"
 # cron = "0 9 * * 1-5"
-# tz = "America/Toronto"
 # prompt = "Check what needs me today."
-# target = "home" # or "isolated" for a separate thread
-# skill = "daily" # include skills/daily/SKILL.md at HEAD
-# Bots may also keep [[schedule]] tables in schedules.toml at their repo HEAD.

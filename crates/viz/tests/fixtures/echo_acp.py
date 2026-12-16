@@ -61,6 +61,9 @@ PROMPT_LOG = os.environ.get("ECHO_ACP_PROMPT_LOG")
 # (`load` also reports a title right after answering), `resume` by
 # `session/resume` too, and `broken-resume` advertises resume but fails it.
 RESUME = os.environ.get("ECHO_ACP_RESUME")
+# When set, the first v1 `session/new` blocks like a slow harness start until
+# the marker path exists, writing `<path>.started` first.
+HOLD_OPEN = os.environ.get("ECHO_ACP_HOLD_OPEN")
 # When set, `session/load` omits `configOptions` from its answer.
 LOAD_NO_OPTIONS = os.environ.get("ECHO_ACP_LOAD_NO_OPTIONS") == "1"
 # When set, `session/load` reports live options while replaying history.
@@ -238,6 +241,8 @@ def dispatch(method, params):
                 speed = params["value"]
         response = {"configOptions": config_options()}
         if method == "session/new":
+            if HOLD_OPEN and not os.path.exists(f"{HOLD_OPEN}.started"):
+                hold(HOLD_OPEN)
             if ASK_ON_OPEN:
                 open_question = permission_outcome(
                     "pending", "open-approval", [

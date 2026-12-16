@@ -186,3 +186,27 @@ define_id!(
     TimerId,
     "tmr_"
 );
+
+impl TimerId {
+    /// Deterministic timer id for the configured schedule `name` of `bot`.
+    ///
+    /// Version 8 ids are reserved for config-managed schedules so
+    /// reconciliation can tell them apart from dynamic reminders.
+    #[must_use]
+    pub fn for_schedule(bot: &str, name: &str) -> Self {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(format!("viz:bot-schedule:{bot}\0{name}"));
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Self::from_uuid(Uuid::new_v8(bytes))
+    }
+
+    /// Whether this id names a config-managed schedule timer.
+    #[must_use]
+    pub fn is_schedule(&self) -> bool {
+        self.as_str()
+            .strip_prefix(Self::PREFIX)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .is_some_and(|uuid| uuid.get_version_num() == 8)
+    }
+}

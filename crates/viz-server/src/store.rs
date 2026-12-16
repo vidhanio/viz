@@ -18,8 +18,9 @@ use sqlx::{
 };
 use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, Entry, EntryCursor, EntryData, EntryId,
-    MAX_ATTACHMENT_BYTES, OptionValue, Patch, Prompt, SearchHit, ThreadId, ThreadRef, ThreadStatus,
-    ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnStatus, TurnSummary, Usage,
+    MAX_ATTACHMENT_BYTES, OptionValue, Patch, PermissionPolicy, Prompt, SearchHit, ThreadId,
+    ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnOutcome,
+    TurnStatus, TurnSummary, Usage, WaitOutcome,
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,6 +68,7 @@ pub struct NewThread {
     pub harness: Option<String>,
     pub model: Option<String>,
     pub options: BTreeMap<String, OptionValue>,
+    pub permissions: Option<PermissionPolicy>,
     pub session_id: Option<String>,
     pub parent: Option<ThreadRef>,
     pub bot: Option<String>,
@@ -84,6 +86,7 @@ impl NewThread {
             harness: None,
             model: None,
             options: BTreeMap::new(),
+            permissions: None,
             session_id: None,
             parent: None,
             bot: None,
@@ -96,6 +99,7 @@ impl NewThread {
 pub struct StoredThread {
     pub summary: ThreadSummary,
     pub options: BTreeMap<String, OptionValue>,
+    pub permissions: PermissionPolicy,
     pub session_id: Option<String>,
     pub created_at: i64,
 }
@@ -110,6 +114,7 @@ pub struct ThreadPatch {
     pub harness: Patch<String>,
     pub model: Patch<String>,
     pub options: Option<BTreeMap<String, OptionValue>>,
+    pub permissions: Option<PermissionPolicy>,
     pub session_id: Patch<String>,
 }
 
@@ -119,6 +124,14 @@ pub struct EntryPage {
     pub entries: Vec<Entry>,
     pub turns: Vec<TurnSummary>,
     pub has_more: bool,
+}
+
+/// Decoded contents of one stored prompt attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentContents {
+    pub name: String,
+    pub mime: String,
+    pub data: Vec<u8>,
 }
 
 /// A running turn claimed by [`Store::start_next_turn`], including its
@@ -188,6 +201,7 @@ impl Store {
     /// Returns [`StoreError`] if the insert violates a constraint or fails.
     pub async fn create_thread(&self, thread: NewThread) -> Result<StoredThread, StoreError> {
         let options_json = serde_json::to_string(&thread.options)?;
+        let permissions = enum_text(&thread.permissions.unwrap_or_default())?;
         let parent_env = thread.parent.as_ref().map(|parent| parent.env.as_str());
         let parent_id = thread
             .parent
@@ -196,9 +210,9 @@ impl Store {
         let now = now_ms();
         let thread = sqlx::query_as::<_, ThreadRow>(
             "INSERT INTO threads
-             (id, title, repo, cwd, worktree, harness, model, options_json, session_id,
-              parent_env, parent_id, bot, archived, unread, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?14)
+             (id, title, repo, cwd, worktree, harness, model, options_json, permissions,
+              session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?15)
              RETURNING *",
         )
         .bind(thread.id.as_str())
@@ -209,6 +223,7 @@ impl Store {
         .bind(thread.harness.as_deref())
         .bind(thread.model.as_deref())
         .bind(&options_json)
+        .bind(&permissions)
         .bind(thread.session_id.as_deref())
         .bind(parent_env)
         .bind(parent_id)
@@ -257,27 +272,41 @@ impl Store {
         let title = patch.title.unwrap_or(current.title);
         let archived = patch.archived.unwrap_or(current.archived != 0);
         let unread = patch.unread.unwrap_or(current.unread != 0);
+        let previous_harness = current.harness.clone();
+        let previous_model = current.model.clone();
         let harness = apply_patch(current.harness, patch.harness);
         let model = apply_patch(current.model, patch.model);
-        let session_id = apply_patch(current.session_id, patch.session_id);
+        let switched = harness != previous_harness || model != previous_model;
+        let session_id = match patch.session_id {
+            Patch::Unchanged if switched => None,
+            Patch::Unchanged => current.session_id,
+            Patch::Clear => None,
+            Patch::Set(id) => Some(id),
+        };
         let options_json = match patch.options {
             Some(options) => serde_json::to_string(&options)?,
             None => current.options_json,
         };
+        let permissions = patch
+            .permissions
+            .unwrap_or(enum_from_sql(&current.permissions)?);
+        let permissions_text = enum_text(&permissions)?;
         sqlx::query(
             "UPDATE threads SET title = ?1, harness = ?2, model = ?3, options_json = ?4,
-             session_id = ?5, archived = ?6, unread = ?7,
+             permissions = ?5, session_id = ?6, archived = ?7, unread = ?8,
              updated_at = CASE
                  WHEN title IS NOT ?1 OR harness IS NOT ?2 OR model IS NOT ?3
-                   OR options_json IS NOT ?4 OR session_id IS NOT ?5 OR archived IS NOT ?6
-                 THEN ?8 ELSE updated_at
+                   OR options_json IS NOT ?4 OR permissions IS NOT ?5
+                   OR session_id IS NOT ?6 OR archived IS NOT ?7
+                 THEN ?9 ELSE updated_at
              END
-             WHERE id = ?9",
+             WHERE id = ?10",
         )
         .bind(&title)
         .bind(harness.as_deref())
         .bind(model.as_deref())
         .bind(&options_json)
+        .bind(&permissions_text)
         .bind(session_id.as_deref())
         .bind(i64::from(archived))
         .bind(i64::from(unread))
@@ -314,17 +343,25 @@ impl Store {
         repo: &str,
     ) -> Result<StoredThread, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result =
-            sqlx::query("UPDATE threads SET cwd = ?1, repo = ?2, updated_at = ?3 WHERE id = ?4")
-                .bind(cwd)
-                .bind(repo)
-                .bind(now_ms())
-                .bind(id.as_str())
-                .execute(&mut *tx)
-                .await?;
-        if result.rows_affected() == 0 {
+        let Some(current) = fetch_thread_row(&mut tx, id.as_str()).await? else {
             return Err(StoreError::NoThread(id));
-        }
+        };
+        let session_id = if current.cwd == cwd {
+            current.session_id
+        } else {
+            None
+        };
+        sqlx::query(
+            "UPDATE threads SET cwd = ?1, repo = ?2, session_id = ?3, updated_at = ?4
+             WHERE id = ?5",
+        )
+        .bind(cwd)
+        .bind(repo)
+        .bind(session_id)
+        .bind(now_ms())
+        .bind(id.as_str())
+        .execute(&mut *tx)
+        .await?;
         let row = fetch_thread_row(&mut tx, id.as_str()).await?;
         let row = row.ok_or_else(|| StoreError::Corrupt("moved thread vanished".to_owned()))?;
         let stored = row.into_stored()?;
@@ -479,41 +516,46 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
     }
 
-    /// Cancels a queued turn of `thread_id` before it starts executing.
+    /// Cancels a queued turn of `thread_id` before it starts running.
     /// # Errors
-    /// Returns [`StoreError::NoTurn`] when `id` is not a turn of `thread_id`,
-    /// [`StoreError::Invalid`] when the turn is not queued, or another
+    /// Returns [`StoreError::NoTurn`] when the turn does not belong to the
+    /// thread, [`StoreError::Invalid`] when it is not queued, or another
     /// [`StoreError`] on database failure.
-    pub async fn cancel_queued_turn(
+    pub async fn cancel_queued(
         &self,
         thread_id: ThreadId,
         id: TurnId,
-    ) -> Result<(), StoreError> {
+    ) -> Result<TurnSummary, StoreError> {
+        let ended_at = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query_as::<_, TurnRow>(
+            "UPDATE turns SET status = 'cancelled', ended_at = ?1
+             WHERE id = ?2 AND thread_id = ?3 AND status = 'queued'
+             RETURNING *",
+        )
+        .bind(ended_at)
+        .bind(id.as_str())
+        .bind(thread_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = row {
+            let _ = touch_thread(&mut tx, thread_id.as_str(), ended_at).await?;
+            let summary = row.into_summary()?;
+            tx.commit().await?;
+            return Ok(summary);
+        }
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM turns WHERE id = ?1 AND thread_id = ?2")
                 .bind(id.as_str())
                 .bind(thread_id.as_str())
                 .fetch_optional(&mut *tx)
                 .await?;
-        match status.as_deref() {
-            None => return Err(StoreError::NoTurn(id)),
-            Some("queued") => {}
-            Some(status) => {
-                return Err(StoreError::Invalid(format!(
-                    "turn {id} is {status}, not queued"
-                )));
-            }
+        match status {
+            Some(status) => Err(StoreError::Invalid(format!(
+                "turn {id} is {status}, not queued"
+            ))),
+            None => Err(StoreError::NoTurn(id)),
         }
-        let now = now_ms();
-        sqlx::query("UPDATE turns SET status = 'cancelled', ended_at = ?1 WHERE id = ?2")
-            .bind(now)
-            .bind(id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        let _ = touch_thread(&mut tx, thread_id.as_str(), now).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Lists every turn of a thread ordered ascending by sequence number.
@@ -657,6 +699,176 @@ impl Store {
         })
     }
 
+    /// Lists every entry of a thread ordered ascending by sequence number.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn read_all_entries(&self, thread_id: ThreadId) -> Result<Vec<Entry>, StoreError> {
+        let rows = sqlx::query_as::<_, EntryRow>(
+            "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+             WHERE thread_id = ?1 ORDER BY seq ASC",
+        )
+        .bind(thread_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(EntryRow::into_entry).collect()
+    }
+
+    /// Lists distinct threads that still have queued turns.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn queued_threads(&self) -> Result<Vec<ThreadId>, StoreError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT thread_id FROM turns WHERE status = 'queued' ORDER BY thread_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        ids.iter().map(|id| parse_thread_id(id)).collect()
+    }
+
+    /// Whether a thread has a queued turn.
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn has_queued_turns(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1 AND status = 'queued')",
+        )
+        .bind(thread_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Whether a thread has a running or queued turn.
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn has_pending_turns(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?1
+             AND status IN ('running', 'queued'))",
+        )
+        .bind(thread_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Inserts the durable prompt entry that starts `turn_id`.
+    /// # Errors
+    /// Returns [`StoreError`] on database or encoding failure.
+    pub async fn upsert_prompt_entry(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        prompt: &Prompt,
+        origin: TurnOrigin,
+    ) -> Result<Entry, StoreError> {
+        let data = EntryData::Prompt {
+            text: prompt.text.clone(),
+            attachments: prompt.attachments.clone(),
+            origin,
+        };
+        self.upsert_entry(thread_id, EntryId::new(), Some(turn_id), data)
+            .await
+    }
+
+    /// Records a thread's native session id.
+    /// # Errors
+    /// Returns [`StoreError`] on database or encoding failure.
+    pub async fn set_session_id(
+        &self,
+        thread_id: ThreadId,
+        session_id: String,
+    ) -> Result<StoredThread, StoreError> {
+        let patch = ThreadPatch {
+            session_id: Patch::Set(session_id),
+            ..ThreadPatch::default()
+        };
+        self.update_thread(thread_id, patch).await
+    }
+
+    /// Sets the title only when the thread still has no title.
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn set_title_if_empty(
+        &self,
+        thread_id: ThreadId,
+        title: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE threads SET title = ?1, updated_at = ?2 WHERE id = ?3 AND title = ''",
+        )
+        .bind(title)
+        .bind(now_ms())
+        .bind(thread_id.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Plain-text transcript seed for a fresh session, skipping `skip` turn.
+    /// Excludes thoughts and tool output; includes prompts, answers,
+    /// compactions, errors, and task results.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn transcript_seed(
+        &self,
+        thread_id: ThreadId,
+        skip: Option<&TurnId>,
+    ) -> Result<Option<String>, StoreError> {
+        let entries = self.read_all_entries(thread_id).await?;
+        let lines: Vec<String> = entries
+            .iter()
+            .filter(|entry| entry.turn_id.as_ref() != skip)
+            .filter_map(|entry| seed_line(&entry.data))
+            .collect();
+        Ok((!lines.is_empty()).then(|| lines.join("\n\n")))
+    }
+
+    /// Latest executed terminal turn outcome and final assistant text block.
+    /// Queued cancellations that never started are skipped; an empty thread
+    /// reports a completed outcome with no answer.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn last_outcome(&self, thread_id: ThreadId) -> Result<WaitOutcome, StoreError> {
+        let turn = sqlx::query_as::<_, TurnRow>(
+            "SELECT * FROM turns t
+             WHERE t.thread_id = ?1
+               AND t.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+               AND (t.status <> 'cancelled'
+                    OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = t.id))
+             ORDER BY t.seq DESC LIMIT 1",
+        )
+        .bind(thread_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(turn) = turn else {
+            return Ok(WaitOutcome::Completed {
+                status: TurnOutcome::Completed,
+                answer: None,
+                error: None,
+            });
+        };
+        let summary = turn.into_summary()?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT data_json FROM entries WHERE turn_id = ?1 ORDER BY seq DESC",
+        )
+        .bind(summary.id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut answer = None;
+        for json in rows {
+            if let EntryData::Text { text } = serde_json::from_str::<EntryData>(&json)? {
+                answer = Some(text);
+                break;
+            }
+        }
+        Ok(WaitOutcome::Completed {
+            status: summary.status.outcome().unwrap_or(TurnOutcome::Completed),
+            answer,
+            error: summary.error,
+        })
+    }
+
     /// Searches indexed transcript entries with FTS5.
     /// Query words are matched as quoted FTS terms; punctuation separates
     /// terms rather than becoming FTS syntax.
@@ -782,6 +994,41 @@ impl Store {
         }))
     }
 
+    /// Loads and decodes the stored attachments referenced by a prompt.
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] when an attachment is missing or its
+    /// stored base64 is corrupt, or another [`StoreError`] on database failure.
+    pub async fn attachments(
+        &self,
+        thread_id: ThreadId,
+        refs: &[AttachmentRef],
+    ) -> Result<Vec<AttachmentContents>, StoreError> {
+        let mut contents = Vec::with_capacity(refs.len());
+        for reference in refs {
+            let Some(data) = self
+                .get_attachment(thread_id.clone(), &reference.digest)
+                .await?
+            else {
+                return Err(StoreError::Invalid(format!(
+                    "attachment {} is missing",
+                    reference.digest
+                )));
+            };
+            let bytes = STANDARD.decode(&data.data_base64).map_err(|error| {
+                StoreError::Invalid(format!(
+                    "attachment {} is invalid: {error}",
+                    reference.digest
+                ))
+            })?;
+            contents.push(AttachmentContents {
+                name: data.name,
+                mime: data.mime,
+                data: bytes,
+            });
+        }
+        Ok(contents)
+    }
+
     /// Adds a timer row.
     ///
     /// # Errors
@@ -790,6 +1037,32 @@ impl Store {
         sqlx::query(
             "INSERT INTO timers (id, bot, due_at, recurrence, prompt, reply_to)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(timer.id.as_str())
+        .bind(&timer.bot)
+        .bind(timer.due_at)
+        .bind(timer.recurrence.as_deref())
+        .bind(&timer.prompt)
+        .bind(timer.reply_to.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(timer)
+    }
+
+    /// Inserts a timer row or replaces the row with the same id.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn upsert_timer(&self, timer: Timer) -> Result<Timer, StoreError> {
+        sqlx::query(
+            "INSERT INTO timers (id, bot, due_at, recurrence, prompt, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 bot = excluded.bot,
+                 due_at = excluded.due_at,
+                 recurrence = excluded.recurrence,
+                 prompt = excluded.prompt,
+                 reply_to = excluded.reply_to",
         )
         .bind(timer.id.as_str())
         .bind(&timer.bot)
@@ -838,6 +1111,23 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TimerRow::into_timer).collect()
+    }
+
+    /// Conditionally advances or deletes a due timer.
+    ///
+    /// Returns whether the timer still had the observed `due_at`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn advance_timer(
+        &self,
+        timer: &Timer,
+        next_due_at: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = consume_timer(&mut tx, timer, next_due_at).await?;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Records a subagent link, returning the existing row when the dedup key
@@ -1008,6 +1298,31 @@ fn page_entries(
     Ok((entries, has_more))
 }
 
+async fn consume_timer(
+    conn: &mut SqliteConnection,
+    timer: &Timer,
+    next_due_at: Option<i64>,
+) -> Result<bool, StoreError> {
+    let result = match next_due_at {
+        Some(due_at) => {
+            sqlx::query("UPDATE timers SET due_at = ?1 WHERE id = ?2 AND due_at = ?3")
+                .bind(due_at)
+                .bind(timer.id.as_str())
+                .bind(timer.due_at)
+                .execute(&mut *conn)
+                .await?
+        }
+        None => {
+            sqlx::query("DELETE FROM timers WHERE id = ?1 AND due_at = ?2")
+                .bind(timer.id.as_str())
+                .bind(timer.due_at)
+                .execute(&mut *conn)
+                .await?
+        }
+    };
+    Ok(result.rows_affected() == 1)
+}
+
 async fn fetch_turns_for(
     conn: &mut SqliteConnection,
     thread_id: &ThreadId,
@@ -1076,6 +1391,7 @@ struct ThreadRow {
     harness: Option<String>,
     model: Option<String>,
     options_json: String,
+    permissions: String,
     session_id: Option<String>,
     parent_env: Option<String>,
     parent_id: Option<String>,
@@ -1124,12 +1440,14 @@ impl ThreadRow {
 
     fn into_stored(self) -> Result<StoredThread, StoreError> {
         let options = serde_json::from_str(&self.options_json)?;
+        let permissions = enum_from_sql(&self.permissions)?;
         let session_id = self.session_id.clone();
         let created_at = self.created_at;
         let summary = self.into_summary()?;
         Ok(StoredThread {
             summary,
             options,
+            permissions,
             session_id,
             created_at,
         })
@@ -1340,6 +1658,22 @@ fn enum_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
 fn enum_from_sql<T: DeserializeOwned>(value: &str) -> Result<T, StoreError> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(|error| StoreError::Corrupt(format!("invalid stored enum {value:?}: {error}")))
+}
+
+fn seed_line(data: &EntryData) -> Option<String> {
+    match data {
+        EntryData::Prompt { text, .. } => Some(format!("user: {text}")),
+        EntryData::Text { text } => Some(format!("assistant: {text}")),
+        EntryData::Compaction { summary } => Some(format!("compaction: {summary}")),
+        EntryData::Error { message } => Some(format!("error: {message}")),
+        EntryData::TaskResult {
+            title,
+            status,
+            summary,
+            ..
+        } => Some(format!("task {title} ({status:?}): {summary}")),
+        EntryData::Thought { .. } | EntryData::Tool(_) => None,
+    }
 }
 
 fn searchable_text(data: &EntryData) -> String {

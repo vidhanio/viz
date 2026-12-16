@@ -9,12 +9,22 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+croner.workspace = true
 hex.workspace = true
+jiff.workspace = true
 listenfd.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 sd-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+serenity = { workspace = true, features = [
+  "builder",
+  "client",
+  "gateway",
+  "http",
+  "model",
+  "rustls_backend",
+] }
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
@@ -31,6 +41,7 @@ tokio = { workspace = true, features = [
 ] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
+viz-acp.workspace = true
 viz-config.workspace = true
 viz-git.workspace = true
 viz-protocol.workspace = true

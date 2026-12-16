@@ -10,8 +10,9 @@ publish.workspace = true
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-uuid = { workspace = true, features = ["v7", "serde"] }
+uuid = { workspace = true, features = ["v7", "v8", "serde"] }
 
 [dev-dependencies]
 proptest.workspace = true

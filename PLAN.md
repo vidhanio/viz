@@ -60,6 +60,7 @@ CREATE TABLE threads (
     harness      TEXT,
     model        TEXT,
     options_json TEXT NOT NULL DEFAULT '{}',     -- desired session options
+    permissions  TEXT NOT NULL DEFAULT 'ask' CHECK (permissions IN ('ask','allow')),
     session_id   TEXT,                           -- native ACP session to resume; NULL -> fresh + seed
     parent_env   TEXT,
     parent_id    TEXT,

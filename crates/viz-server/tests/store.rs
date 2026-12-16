@@ -202,6 +202,7 @@ async fn thread_update_patch_semantics() {
                 harness: Patch::Clear,
                 model: Patch::Set("opus".to_owned()),
                 options: Some(options.clone()),
+                permissions: None,
                 session_id: Patch::Set("sess-1".to_owned()),
             },
         )
