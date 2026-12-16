@@ -5,34 +5,36 @@ use std::{
     fs::{self, DirBuilder, File, Permissions},
     io::{self, ErrorKind},
     net::SocketAddr,
+    ops::ControlFlow,
     os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
+use futures_util::StreamExt as _;
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{broadcast, mpsc},
+    sync::mpsc,
     task::JoinSet,
     time::{sleep, timeout},
 };
+use tokio_stream::{StreamMap, wrappers::BroadcastStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::HarnessConfig;
 use viz_config::{Component, ConfigFile, SocketPath, StateRoot, Tailnet, default_socket};
-use viz_protocol::{Event, HarnessInfo, Request};
-use viz_rpc::{Connection, EventSender, IncomingRequest};
+use viz_protocol::{Event, HarnessInfo, Request, Response, RpcError};
+use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
 use crate::{
     bots::{self, Bots},
-    rpc::{Caller, Rpc},
+    rpc::Rpc,
     store::{Store, StoreError},
     threads::{
-        BotSeed, DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Threads, ThreadsConfig, ThreadsError,
-        TurnTyping,
+        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, ThreadsError,
     },
 };
 
@@ -148,39 +150,40 @@ impl Server {
                 .then(|| harnesses.keys().next().cloned())
                 .flatten()
         });
+        let harnesses = Harnesses {
+            configs: harnesses,
+            default: default_harness,
+        };
         let harness_catalog = harnesses
+            .configs
             .iter()
             .map(|(id, config)| HarnessInfo {
                 id: id.clone(),
                 name: config.name.clone().unwrap_or_else(|| id.clone()),
-                default: default_harness.as_deref() == Some(id.as_str()),
+                default: harnesses.default.as_deref() == Some(id.as_str()),
                 options: Vec::new(),
                 commands: Vec::new(),
             })
             .collect();
-        let bot_permissions = bots::permissions(config)?;
         let store = Store::open(state_dir.join("viz.sqlite")).await?;
         let interrupted = store.mark_running_interrupted().await?;
         if interrupted > 0 {
             tracing::info!(interrupted, "marked running turns interrupted");
         }
-        let (finished, finished_events) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let tasks = TaskTracker::new();
+        let (bots, finished_events) = Bots::open(config, &state, store.clone(), &harnesses).await?;
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {
                 harnesses,
-                default_harness,
-                bot_permissions,
-                finished: Some(finished),
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
                 cancel_grace: DEFAULT_CANCEL_GRACE,
             },
+            bots.clone(),
+            cancel.clone(),
+            tasks.clone(),
         );
-        let bots = Bots::open(config, &state, store.clone(), &threads).await?;
-        let hooks = Arc::new(bots.clone());
-        let typing = Arc::clone(&hooks) as Arc<dyn TurnTyping>;
-        let seed: Arc<dyn BotSeed> = hooks;
-        threads.set_hooks(Some(typing), Some(seed));
         threads.drain_all().await?;
         let rpc = Arc::new(Rpc::new(
             store,
@@ -191,13 +194,16 @@ impl Server {
             bots.clone(),
         ));
         let server = Self {
-            cancel: CancellationToken::new(),
-            tasks: TaskTracker::new(),
+            cancel,
+            tasks,
             _state_lock: state_lock,
         };
-        server
-            .tasks
-            .spawn(bots.run(threads, finished_events, server.cancel.clone()));
+        server.tasks.spawn(bots.run(
+            threads,
+            finished_events,
+            server.cancel.clone(),
+            server.tasks.clone(),
+        ));
         server.spawn_listeners(
             Listeners {
                 unix,
@@ -350,68 +356,186 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (connection, driver) = Connection::split(stream);
-    let (mut requests, responder, events) = connection.into_parts();
-    let connection_cancel = cancel.child_token();
-    let caller = Caller::new(responder, events.clone(), connection_cancel.clone());
-    spawn_workspace_events(rpc.workspace_events(), events, connection_cancel.clone());
+    let (requests, responder, events) = connection.into_parts();
+    let owner = ConnectionOwner {
+        requests,
+        responder,
+        events,
+        workspace: BroadcastStream::new(rpc.workspace_events()),
+        threads: StreamMap::new(),
+        inflight: JoinSet::new(),
+        waits: JoinSet::new(),
+    };
+    let owner_cancel = cancel.child_token();
     tokio::pin!(driver);
     tokio::select! {
         () = cancel.cancelled() => {}
         () = &mut driver => {}
-        () = dispatch_requests(&mut requests, rpc, caller) => {}
+        () = owner.run(rpc, owner_cancel) => {}
     }
-    connection_cancel.cancel();
 }
 
-fn spawn_workspace_events(
-    mut events: broadcast::Receiver<Event>,
-    sender: EventSender,
-    cancel: CancellationToken,
-) {
-    tokio::spawn(async move {
+struct ConnectionOwner {
+    requests: mpsc::Receiver<IncomingRequest>,
+    responder: Responder,
+    events: EventSender,
+    workspace: BroadcastStream<Event>,
+    threads: StreamMap<viz_protocol::ThreadId, BroadcastStream<Event>>,
+    inflight: JoinSet<()>,
+    waits: JoinSet<()>,
+}
+
+impl ConnectionOwner {
+    async fn run(mut self, rpc: Arc<Rpc>, cancel: CancellationToken) {
         loop {
             tokio::select! {
-                () = cancel.cancelled() => break,
-                received = events.recv() => match received {
-                    Ok(event) => if sender.send(event).await.is_err() {
-                        break;
-                    },
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "workspace event stream lagged");
+                () = cancel.cancelled() => return,
+                incoming = self.requests.recv() => {
+                    let Some(incoming) = incoming else { return };
+                    if self.handle(incoming, Arc::clone(&rpc)).await.is_break() {
+                        return;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+                Some((_, received)) = self.threads.next(), if !self.threads.is_empty() => {
+                    match received {
+                        Ok(event) => if self.events.send(event).await.is_err() {
+                            return;
+                        },
+                        Err(_lagged) => return,
+                    }
+                }
+                received = self.workspace.next() => match received {
+                    Some(Ok(event)) => if self.events.send(event).await.is_err() {
+                        return;
+                    },
+                    Some(Err(_lagged)) => if self
+                        .events
+                        .send(Event::ThreadsChanged)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    },
+                    None => return,
+                },
+                Some(result) = self.inflight.join_next(), if !self.inflight.is_empty() => {
+                    if result.is_err() {
+                        tracing::warn!("ordinary RPC task failed");
+                    }
+                }
+                Some(result) = self.waits.join_next(), if !self.waits.is_empty() => {
+                    if result.is_err() {
+                        tracing::warn!("wait RPC task failed");
+                    }
                 }
             }
         }
-    });
-}
+    }
 
-async fn dispatch_requests(
-    requests: &mut mpsc::Receiver<IncomingRequest>,
-    rpc: Arc<Rpc>,
-    caller: Caller,
-) {
-    let mut inflight = JoinSet::new();
-    let mut waits = JoinSet::new();
-    while let Some(incoming) = requests.recv().await {
-        let rpc = Arc::clone(&rpc);
-        let caller = caller.clone();
-        if matches!(
-            &incoming.request,
-            Request::ThreadWait { .. } | Request::AgentWait { .. }
-        ) {
-            waits.spawn(async move { rpc.handle(incoming, &caller).await });
-            while waits.len() >= MAX_IN_FLIGHT_WAITS {
-                let _finished = waits.join_next().await;
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "subscription requests are intercepted; every other request shares admission"
+    )]
+    async fn handle(&mut self, incoming: IncomingRequest, rpc: Arc<Rpc>) -> ControlFlow<()> {
+        let IncomingRequest { id, request } = incoming;
+        match request {
+            Request::ThreadSubscribe { id: thread_id } => {
+                if self.subscribe(id, thread_id, &rpc).await.is_err() {
+                    return ControlFlow::Break(());
+                }
             }
-        } else {
-            inflight.spawn(async move { rpc.handle(incoming, &caller).await });
-            while inflight.len() >= MAX_IN_FLIGHT_REQUESTS {
-                let _finished = inflight.join_next().await;
+            Request::ThreadUnsubscribe { id: thread_id } => {
+                self.threads.remove(&thread_id);
+                if self.responder.reply(id, Ok(Response::Ok)).await.is_err() {
+                    return ControlFlow::Break(());
+                }
+            }
+            request => {
+                let wait = matches!(
+                    &request,
+                    Request::ThreadWait { .. } | Request::AgentWait { .. }
+                );
+                let responder = self.responder.clone();
+                if wait {
+                    return self.admit_wait(id, request, rpc, responder).await;
+                }
+                self.inflight.spawn(async move {
+                    rpc.handle(IncomingRequest { id, request }, &responder)
+                        .await;
+                });
+                while self.inflight.len() >= MAX_IN_FLIGHT_REQUESTS {
+                    let _finished = self.inflight.join_next().await;
+                }
             }
         }
-        while waits.try_join_next().is_some() {}
-        while inflight.try_join_next().is_some() {}
+        while self.inflight.try_join_next().is_some() {}
+        ControlFlow::Continue(())
+    }
+
+    async fn admit_wait(
+        &mut self,
+        id: u64,
+        request: Request,
+        rpc: Arc<Rpc>,
+        responder: Responder,
+    ) -> ControlFlow<()> {
+        while self.waits.try_join_next().is_some() {}
+        if self.waits.len() < MAX_IN_FLIGHT_WAITS {
+            self.waits.spawn(async move {
+                rpc.handle(IncomingRequest { id, request }, &responder)
+                    .await;
+            });
+            return ControlFlow::Continue(());
+        }
+        let error = RpcError::unavailable("too many concurrent waits");
+        if self.responder.reply(id, Err(error)).await.is_err() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    async fn subscribe(
+        &mut self,
+        request_id: u64,
+        thread_id: viz_protocol::ThreadId,
+        rpc: &Rpc,
+    ) -> Result<(), ()> {
+        self.threads.remove(&thread_id);
+        let subscription = match rpc.subscription(thread_id.clone()).await {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                return self
+                    .responder
+                    .reply(request_id, Err(error))
+                    .await
+                    .map_err(|_closed| ());
+            }
+        };
+        let crate::threads::Subscription {
+            detail,
+            page,
+            prefix,
+            events,
+        } = subscription;
+        let baseline = Response::ThreadSubscribed {
+            detail: Box::new(detail),
+            entries: page.entries,
+            turns: page.turns,
+            has_more: page.has_more,
+        };
+        let sent = self
+            .responder
+            .reply_checked(request_id, Ok(baseline))
+            .await
+            .map_err(|_closed| ())?;
+        if !sent {
+            return Ok(());
+        }
+        if let Some(prefix) = prefix {
+            self.events.send(prefix).await.map_err(|_closed| ())?;
+        }
+        self.threads.insert(thread_id, BroadcastStream::new(events));
+        Ok(())
     }
 }
 

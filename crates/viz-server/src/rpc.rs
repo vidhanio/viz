@@ -1,21 +1,18 @@
 //! Dispatch over the typed JSON RPC protocol.
 
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
-use tokio::sync::{Mutex, broadcast};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::broadcast;
 use viz_git::Repository;
 use viz_protocol::{
     EntryCursor, GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget,
-    GitWorktree, HarnessInfo, Hello, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
-    ThreadId, Timer, TimerId, WorkspaceSnapshot,
+    GitWorktree, HarnessInfo, Hello, PROTOCOL_VERSION, Request, Response, RpcError, ThreadId,
+    Timer, TimerId, WorkspaceSnapshot,
 };
-use viz_rpc::{EventSender, IncomingRequest, Responder};
+use viz_rpc::{IncomingRequest, Responder};
 
 use crate::{
     bots::Bots,
@@ -28,53 +25,6 @@ use crate::{
 const DEFAULT_ENTRY_LIMIT: u32 = 100;
 /// Default result count for `search`.
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
-
-/// Per-connection delivery state for RPC handlers that push events.
-#[derive(Debug, Clone)]
-pub struct Caller {
-    responder: Responder,
-    events: EventSender,
-    subscriptions: Arc<Mutex<HashMap<ThreadId, CancellationToken>>>,
-    cancel: CancellationToken,
-}
-
-impl Caller {
-    #[must_use]
-    pub fn new(responder: Responder, events: EventSender, cancel: CancellationToken) -> Self {
-        Self {
-            responder,
-            events,
-            subscriptions: Arc::new(Mutex::new(HashMap::new())),
-            cancel,
-        }
-    }
-
-    /// Sends the response for request `id`, ignoring a closed connection.
-    pub async fn reply(&self, id: u64, result: Result<Response, RpcError>) {
-        let _sent = self.responder.reply(id, result).await;
-    }
-
-    /// Returns a new forwarding token for `thread_id`, cancelling any previous
-    /// subscription to the same thread on this connection.
-    async fn replace_subscription(&self, thread_id: ThreadId) -> CancellationToken {
-        let token = self.cancel.child_token();
-        let previous = {
-            let mut subscriptions = self.subscriptions.lock().await;
-            subscriptions.insert(thread_id, token.clone())
-        };
-        if let Some(previous) = previous {
-            previous.cancel();
-        }
-        token
-    }
-
-    async fn unsubscribe(&self, thread_id: &ThreadId) {
-        let token = self.subscriptions.lock().await.remove(thread_id);
-        if let Some(token) = token {
-            token.cancel();
-        }
-    }
-}
 
 /// Shared RPC dispatcher for one server process.
 #[derive(Debug)]
@@ -118,75 +68,22 @@ impl Rpc {
         self.threads.workspace_events()
     }
 
-    /// Handles one wire request and sends its reply on `caller`.
-    pub async fn handle(&self, incoming: IncomingRequest, caller: &Caller) {
+    /// Handles one ordinary wire request and sends its reply.
+    pub async fn handle(&self, incoming: IncomingRequest, responder: &Responder) {
         let IncomingRequest { id, request } = incoming;
-        if let Request::ThreadSubscribe { id: thread_id } = request {
-            self.subscribe(id, thread_id, caller).await;
-            return;
-        }
-        if let Request::ThreadUnsubscribe { id: thread_id } = request {
-            caller.unsubscribe(&thread_id).await;
-            caller.reply(id, Ok(Response::Ok)).await;
-            return;
-        }
-        caller.reply(id, self.dispatch(request).await).await;
+        let result = self.dispatch(request).await;
+        let _sent = responder.reply(id, result).await;
     }
 
-    async fn subscribe(&self, request_id: u64, thread_id: ThreadId, caller: &Caller) {
-        let subscription = match self.threads.subscribe(thread_id.clone()).await {
-            Ok(subscription) => subscription,
-            Err(error) => {
-                caller.reply(request_id, Err(threads_error(error))).await;
-                return;
-            }
-        };
-        let Subscription {
-            detail,
-            page,
-            prefix,
-            mut events,
-        } = subscription;
-        let baseline = Response::ThreadSubscribed {
-            detail: Box::new(detail),
-            entries: page.entries,
-            turns: page.turns,
-            has_more: page.has_more,
-        };
-        let sent = match caller
-            .responder
-            .reply_checked(request_id, Ok(baseline))
+    /// Obtains a thread subscription baseline and receiver.
+    ///
+    /// # Errors
+    /// Returns an RPC error when the actor cannot snapshot the thread.
+    pub async fn subscription(&self, thread_id: ThreadId) -> Result<Subscription, RpcError> {
+        self.threads
+            .subscribe(thread_id)
             .await
-        {
-            Ok(sent) => sent,
-            Err(_closed) => return,
-        };
-        if !sent {
-            return;
-        }
-        let cancel = caller.replace_subscription(thread_id).await;
-        let event_sender = caller.events.clone();
-        tokio::spawn(async move {
-            if let Some(prefix) = prefix
-                && event_sender.send(prefix).await.is_err()
-            {
-                return;
-            }
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    received = events.recv() => match received {
-                        Ok(event) => if event_sender.send(event).await.is_err() {
-                            break;
-                        },
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "thread subscription lagged");
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        });
+            .map_err(threads_error)
     }
 
     #[expect(
@@ -230,6 +127,7 @@ impl Rpc {
                         "managed worktrees are not implemented yet",
                     ));
                 }
+                let prepared = Store::validate_attachments(&attachments).map_err(store_error)?;
                 let path = Path::new(&cwd);
                 if !path.is_absolute() {
                     return Err(RpcError::invalid_input(
@@ -248,23 +146,11 @@ impl Rpc {
                 thread.options = options;
                 thread.permissions = permissions;
                 thread.parent = parent;
-                let stored = self
-                    .threads
-                    .launch(thread, None)
-                    .await
-                    .map_err(threads_error)?;
+                let stored = self.threads.launch(thread).await.map_err(threads_error)?;
                 if let Some(text) = prompt {
-                    let references = self
-                        .store_attachments(stored.summary.id.clone(), &attachments)
+                    let input = self
+                        .ingest_prompt(stored.summary.id.clone(), text, prepared)
                         .await?;
-                    let input = TurnInput {
-                        prompt: viz_protocol::Prompt {
-                            text,
-                            attachments: references,
-                        },
-                        origin: viz_protocol::TurnOrigin::User,
-                        reply_to: None,
-                    };
                     self.threads
                         .send(stored.summary.id.clone(), input)
                         .await
@@ -282,15 +168,8 @@ impl Rpc {
                 attachments,
             } => {
                 self.require_thread(&id).await?;
-                let references = self.store_attachments(id.clone(), &attachments).await?;
-                let input = TurnInput {
-                    prompt: viz_protocol::Prompt {
-                        text,
-                        attachments: references,
-                    },
-                    origin: viz_protocol::TurnOrigin::User,
-                    reply_to: None,
-                };
+                let prepared = Store::validate_attachments(&attachments).map_err(store_error)?;
+                let input = self.ingest_prompt(id.clone(), text, prepared).await?;
                 let turn = self.threads.send(id, input).await.map_err(threads_error)?;
                 Ok(Response::Turn(turn))
             }
@@ -319,7 +198,6 @@ impl Rpc {
                     model,
                     options,
                     permissions,
-                    session_id: Patch::Unchanged,
                 };
                 self.threads
                     .update(id.clone(), patch)
@@ -422,11 +300,11 @@ impl Rpc {
                 reply_to,
             } => {
                 self.bots
-                    .validate_reminder(&bot, recurrence.as_deref())
+                    .validate_reminder(&bot, recurrence.as_deref(), reply_to.as_deref())
                     .map_err(|error| RpcError::invalid_input(error.to_string()))?;
                 let timer = self
                     .store
-                    .add_timer(Timer {
+                    .upsert_timer(Timer {
                         id: TimerId::new(),
                         bot,
                         due_at,
@@ -447,10 +325,10 @@ impl Rpc {
             }),
             Request::BotCancelReminder { id } => {
                 if self
-                    .store
-                    .delete_timer(id.clone())
+                    .bots
+                    .cancel_reminder(id.clone())
                     .await
-                    .map_err(store_error)?
+                    .map_err(|error| RpcError::invalid_input(error.to_string()))?
                 {
                     Ok(Response::Ok)
                 } else {
@@ -461,7 +339,13 @@ impl Rpc {
     }
 
     async fn workspace_snapshot(&self) -> Result<Response, RpcError> {
-        let threads = self.store.list_threads().await.map_err(store_error)?;
+        let mut threads = self.store.list_threads().await.map_err(store_error)?;
+        let live = self.threads.statuses().await.map_err(threads_error)?;
+        for thread in &mut threads {
+            if let Some(status) = live.get(&thread.id) {
+                thread.status = *status;
+            }
+        }
         Ok(Response::WorkspaceSnapshot(WorkspaceSnapshot {
             threads,
             pinned_repos: self.pinned_repos.clone(),
@@ -478,21 +362,25 @@ impl Rpc {
             .map_err(threads_error)
     }
 
-    async fn store_attachments(
+    async fn ingest_prompt(
         &self,
         thread_id: ThreadId,
-        attachments: &[viz_protocol::AttachmentInput],
-    ) -> Result<Vec<viz_protocol::AttachmentRef>, RpcError> {
-        let mut references = Vec::with_capacity(attachments.len());
-        for attachment in attachments {
-            references.push(
-                self.store
-                    .put_attachment(thread_id.clone(), attachment)
-                    .await
-                    .map_err(store_error)?,
-            );
-        }
-        Ok(references)
+        text: String,
+        attachments: Vec<crate::store::StoredAttachment>,
+    ) -> Result<TurnInput, RpcError> {
+        let references = self
+            .store
+            .put_attachments(thread_id, &attachments)
+            .await
+            .map_err(store_error)?;
+        Ok(TurnInput {
+            prompt: viz_protocol::Prompt {
+                text,
+                attachments: references,
+            },
+            origin: viz_protocol::TurnOrigin::User,
+            reply_to: None,
+        })
     }
 
     async fn thread_entries(

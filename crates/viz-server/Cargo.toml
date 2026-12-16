@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 croner.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 jiff.workspace = true
 listenfd.workspace = true
@@ -39,7 +40,9 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
+tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
+uuid = { workspace = true, features = ["v8"] }
 tracing.workspace = true
 viz-acp.workspace = true
 viz-config.workspace = true

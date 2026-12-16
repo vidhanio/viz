@@ -13,8 +13,9 @@ use tokio::{
     net::UnixStream,
 };
 use viz_protocol::{
-    EntryData, ErrorCode, Event, Prompt, Question, QuestionAnswer, Request, Response, RpcError,
-    ThreadDetail, TurnOrigin, TurnStatus, WaitOutcome, WireMessage,
+    AttachmentInput, EntryData, ErrorCode, Event, Prompt, Question, QuestionAnswer, Request,
+    Response, RpcError, ThreadDetail, ThreadStatus, TurnOrigin, TurnStatus, WaitOutcome,
+    WireMessage,
 };
 use viz_rpc::{Client, Error as RpcClientError, decode_message, encode_message};
 use viz_server::{Server, store::Store};
@@ -187,6 +188,28 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let WaitOutcome::WaitingQuestion { question } = outcome else {
         panic!("expected pending question, got {outcome:?}");
     };
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(
+        snapshot
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .map(|thread| thread.status),
+        Some(ThreadStatus::WaitingQuestion)
+    );
+    let detail = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadGet {
+                id: thread_id.clone(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(detail.summary.status, ThreadStatus::WaitingQuestion);
     let Question::Form { id, .. } = question else {
         panic!("expected form question");
     };
@@ -313,11 +336,16 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
 }
 
 #[tokio::test]
-async fn concurrent_waits_do_not_occupy_request_slots() {
+#[expect(
+    clippy::too_many_lines,
+    clippy::wildcard_enum_match_arm,
+    reason = "one saturated wait workflow reads in order"
+)]
+async fn saturated_waits_reject_excess_and_still_stop() {
     let sandbox = Sandbox::new(true);
     let work = sandbox.root().join("work");
     fs::create_dir(&work).expect("create work directory");
-    let gate = sandbox.root().join("hold");
+    let gate = sandbox.root().join("hold-closed");
     let (server, client) = sandbox.start().await;
     let launched =
         thread(rpc_ok(&client, launch(&work, &format!("hold {}", gate.display()))).await);
@@ -331,47 +359,62 @@ async fn concurrent_waits_do_not_occupy_request_slots() {
     .await
     .expect("held turn started");
 
-    let mut waits = Vec::new();
-    for _ in 0..40 {
-        let client = client.clone();
-        let thread_id = thread_id.clone();
-        waits.push(tokio::spawn(async move {
-            client
-                .call(Request::ThreadWait {
-                    id: thread_id,
+    let mut raw = UnixStream::connect(&sandbox.socket)
+        .await
+        .expect("raw connection");
+    for id in 1..=256 {
+        write_frame(
+            &mut raw,
+            &WireMessage::Request {
+                id,
+                request: Request::ThreadWait {
+                    id: thread_id.clone(),
                     timeout_ms: None,
-                })
-                .await
-        }));
+                },
+            },
+        )
+        .await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let detail = tokio::time::timeout(
-        Duration::from_secs(5),
-        rpc_ok(
-            &client,
-            Request::ThreadGet {
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 257,
+            request: Request::ThreadWait {
+                id: thread_id.clone(),
+                timeout_ms: None,
+            },
+        },
+    )
+    .await;
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 258,
+            request: Request::ThreadStop {
                 id: thread_id.clone(),
             },
-        ),
+        },
     )
-    .await
-    .expect("request slot remained available");
-    let Response::Thread(detail) = detail else {
-        panic!("expected thread detail");
-    };
-    assert_eq!(detail.summary.id, thread_id);
+    .await;
 
-    fs::write(&gate, "go").expect("release held turn");
-    for wait in waits {
-        let response = tokio::time::timeout(PATIENCE, wait)
+    let mut rejected = false;
+    let mut stopped = false;
+    while !rejected || !stopped {
+        let frame = tokio::time::timeout(PATIENCE, read_frame(&mut raw))
             .await
-            .expect("wait joined")
-            .expect("wait task")
-            .expect("wait response");
-        assert!(matches!(
-            wait_outcome(response),
-            WaitOutcome::Completed { .. }
-        ));
+            .expect("response before timeout");
+        match frame {
+            WireMessage::Response { id: 257, result } => {
+                let error = result.expect_err("excess wait rejected");
+                assert_eq!(error.code, ErrorCode::Unavailable);
+                rejected = true;
+            }
+            WireMessage::Response { id: 258, result } => {
+                assert_eq!(result.expect("stop succeeds"), Response::Ok);
+                stopped = true;
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
     }
     server.shutdown().await;
 }
@@ -499,6 +542,358 @@ async fn subscribe_enqueues_its_baseline_before_forwarding_events() {
         "unexpected extra response: {next:?}"
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_launch_attachment_leaves_no_thread() {
+    let sandbox = Sandbox::new(true);
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let (server, client) = sandbox.start().await;
+    let attachments = vec![
+        AttachmentInput {
+            name: "ok.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            data_base64: "aGk=".to_owned(),
+        },
+        AttachmentInput {
+            name: "bad.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            data_base64: "not base64".to_owned(),
+        },
+    ];
+    let error = rpc_err(
+        &client,
+        Request::ThreadLaunch {
+            cwd: work.to_string_lossy().into_owned(),
+            parent: None,
+            title: None,
+            worktree_branch: None,
+            harness: Some("echo".to_owned()),
+            model: None,
+            options: BTreeMap::new(),
+            permissions: None,
+            prompt: Some("hello".to_owned()),
+            attachments,
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    let store = sandbox.store().await;
+    assert_eq!(store.list_threads().await.expect("threads"), Vec::new());
+    drop(store);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_the_old_actor_before_restart() {
+    let sandbox = Sandbox::new(true);
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let gate = sandbox.root().join("hold-shutdown");
+    let (server, client) = sandbox.start().await;
+    let launched =
+        thread(rpc_ok(&client, launch(&work, &format!("hold {}", gate.display()))).await);
+    let thread_id = launched.summary.id;
+    let started = PathBuf::from(format!("{}.started", gate.display()));
+    tokio::time::timeout(PATIENCE, async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("held turn started");
+
+    server.shutdown().await;
+    fs::write(&gate, "go").expect("release old harness");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let server = Server::start(Some(&sandbox.config))
+        .await
+        .expect("restart server");
+    let _client = Client::connect_unix(&sandbox.socket)
+        .await
+        .expect("reconnect client");
+    let store = sandbox.store().await;
+    let turns = store.list_turns(thread_id).await.expect("turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, TurnStatus::Interrupted);
+    drop(store);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::wildcard_enum_match_arm,
+    reason = "one re-subscription workflow reads in order"
+)]
+async fn resubscribe_during_streaming_has_no_stale_delta() {
+    let sandbox = Sandbox::new(true);
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let gate = sandbox.root().join("resubscribe");
+    let (server, client) = sandbox.start().await;
+    let launched = thread(
+        rpc_ok(
+            &client,
+            launch(&work, &format!("partial-prose {}", gate.display())),
+        )
+        .await,
+    );
+    let thread_id = launched.summary.id;
+    let first_gate = PathBuf::from(format!("{}-0.started", gate.display()));
+    tokio::time::timeout(PATIENCE, async {
+        while !first_gate.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first streamed chunk arrived");
+
+    let mut raw = UnixStream::connect(&sandbox.socket)
+        .await
+        .expect("raw connection");
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 1,
+            request: Request::ThreadSubscribe {
+                id: thread_id.clone(),
+            },
+        },
+    )
+    .await;
+    read_until_response(&mut raw, 1).await;
+    loop {
+        let frame = tokio::time::timeout(PATIENCE, read_frame(&mut raw))
+            .await
+            .expect("old stream delta before timeout");
+        if let WireMessage::Event {
+            event: Event::StreamDelta { chunk, .. },
+        } = frame
+            && chunk.contains("before")
+        {
+            break;
+        }
+    }
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 2,
+            request: Request::ThreadSubscribe {
+                id: thread_id.clone(),
+            },
+        },
+    )
+    .await;
+    read_until_response(&mut raw, 2).await;
+    fs::write(format!("{}-0", gate.display()), "go").expect("release first gate");
+    fs::write(format!("{}-1", gate.display()), "go").expect("release second gate");
+
+    let mut before_deltas = 0;
+    loop {
+        let frame = tokio::time::timeout(PATIENCE, read_frame(&mut raw))
+            .await
+            .expect("frame before timeout");
+        match frame {
+            WireMessage::Event {
+                event:
+                    Event::StreamDelta {
+                        thread_id: id,
+                        chunk,
+                        ..
+                    },
+            } if id == thread_id => {
+                if chunk == "before " {
+                    before_deltas += 1;
+                }
+            }
+            WireMessage::Event {
+                event: Event::TurnUpserted(turn),
+            } if turn.thread_id == thread_id && turn.status == TurnStatus::Completed => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        before_deltas, 1,
+        "replacement baseline replayed a stale stream delta"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one unsubscribe workflow reads in order"
+)]
+async fn unsubscribe_ack_stops_thread_events() {
+    let sandbox = Sandbox::new(true);
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let (server, client) = sandbox.start().await;
+    let launched = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadLaunch {
+                cwd: work.to_string_lossy().into_owned(),
+                parent: None,
+                title: None,
+                worktree_branch: None,
+                harness: Some("echo".to_owned()),
+                model: None,
+                options: BTreeMap::new(),
+                permissions: None,
+                prompt: None,
+                attachments: Vec::new(),
+            },
+        )
+        .await,
+    );
+    let thread_id = launched.summary.id;
+
+    let mut raw = UnixStream::connect(&sandbox.socket)
+        .await
+        .expect("raw connection");
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 1,
+            request: Request::ThreadSubscribe {
+                id: thread_id.clone(),
+            },
+        },
+    )
+    .await;
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 2,
+            request: Request::ThreadUnsubscribe {
+                id: thread_id.clone(),
+            },
+        },
+    )
+    .await;
+    read_until_response(&mut raw, 2).await;
+
+    rpc_ok(
+        &client,
+        Request::ThreadSend {
+            id: thread_id.clone(),
+            text: "mixed".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    rpc_ok(
+        &client,
+        Request::ThreadWait {
+            id: thread_id.clone(),
+            timeout_ms: Some(10_000),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    loop {
+        let Ok(frame) =
+            tokio::time::timeout(Duration::from_millis(200), read_frame(&mut raw)).await
+        else {
+            break;
+        };
+        if let WireMessage::Event { event } = frame {
+            assert!(
+                !matches!(
+                    event,
+                    Event::ThreadLive { .. }
+                        | Event::TurnUpserted(_)
+                        | Event::EntryUpserted { .. }
+                        | Event::StreamDelta { .. }
+                ),
+                "thread event after unsubscribe acknowledgement: {event:?}"
+            );
+        }
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_lag_closes_the_connection() {
+    let sandbox = Sandbox::new(true);
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create work directory");
+    let (server, client) = sandbox.start().await;
+    let launched = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadLaunch {
+                cwd: work.to_string_lossy().into_owned(),
+                parent: None,
+                title: None,
+                worktree_branch: None,
+                harness: Some("echo".to_owned()),
+                model: None,
+                options: BTreeMap::new(),
+                permissions: None,
+                prompt: None,
+                attachments: Vec::new(),
+            },
+        )
+        .await,
+    );
+    let thread_id = launched.summary.id;
+    let mut raw = UnixStream::connect(&sandbox.socket)
+        .await
+        .expect("raw connection");
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 1,
+            request: Request::ThreadSubscribe {
+                id: thread_id.clone(),
+            },
+        },
+    )
+    .await;
+    read_until_response(&mut raw, 1).await;
+    rpc_ok(
+        &client,
+        Request::ThreadSend {
+            id: thread_id,
+            text: "churn 600 65536".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut buffer = [0_u8; 8192];
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match raw.read(&mut buffer).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("lagged connection closes");
+    assert!(closed);
+    server.shutdown().await;
+}
+
+async fn read_until_response(stream: &mut UnixStream, expected: u64) {
+    loop {
+        let frame = tokio::time::timeout(PATIENCE, read_frame(stream))
+            .await
+            .expect("response before timeout");
+        if let WireMessage::Response { id, .. } = frame
+            && id == expected
+        {
+            return;
+        }
+    }
 }
 
 async fn write_frame(stream: &mut UnixStream, message: &WireMessage) {

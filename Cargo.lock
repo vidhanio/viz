@@ -5764,6 +5764,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -6353,7 +6354,6 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "sha2",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -6386,6 +6386,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "croner",
+ "futures-util",
  "hex",
  "jiff 1.1.0",
  "listenfd",
@@ -6399,8 +6400,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
+ "uuid",
  "viz-acp",
  "viz-config",
  "viz-git",
