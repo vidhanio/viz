@@ -49,6 +49,9 @@ fn claude_parses_top_level_windows() {
     let body = r#"{
         "five_hour": {"utilization": 37.5, "resets_at": "2026-12-16T12:00:00Z"},
         "seven_day": {"utilization": 62, "resets_at": 1800000000},
+        "seven_day_sonnet": {"utilization": 5, "resets_at": null},
+        "model_scoped": [{"display_name": "Fable", "utilization": 88.0}],
+        "extra_usage": {"is_enabled": true, "used_credits": 250, "monthly_limit": 1000},
         "future_unknown_field": {"ignored": true}
     }"#;
     let ProbedUsage::Available { plan, windows } = claude().parse(body).expect("parse Claude")
@@ -56,7 +59,11 @@ fn claude_parses_top_level_windows() {
         panic!("expected available Claude usage");
     };
     assert_eq!(plan, None);
-    assert_eq!(windows.len(), 2);
+    assert_eq!(windows.len(), 5);
+    assert_eq!(windows[2].label, "Sonnet weekly");
+    assert_eq!(windows[3].label, "Fable");
+    assert_eq!(windows[4].label, "monthly spend");
+    assert!((windows[4].used_percent - 25.0).abs() < f32::EPSILON);
     assert_eq!(windows[0].kind, UsageWindowKind::Session);
     assert_eq!(windows[0].label, "5h");
     assert_eq!(windows[0].window_mins, Some(300));
@@ -108,7 +115,8 @@ fn codex_uses_codex_bucket_and_falls_back_by_plan() {
             "codex": {
                 "planType": "plus",
                 "primary": {"usedPercent": 34.0, "windowDurationMins": 300, "resetsAt": 1800000000},
-                "secondary": {"usedPercent": 56.5, "windowDurationMins": 10080, "resetsAt": 1800604800}
+                "secondary": {"usedPercent": 56.5, "windowDurationMins": 10080, "resetsAt": 1800604800},
+                "individualLimit": {"remainingPercent": 80.0, "resetsAt": 1801209600}
             },
             "other-model": {"primary": {"usedPercent": 99.0, "windowDurationMins": 300}}
         }
@@ -117,7 +125,7 @@ fn codex_uses_codex_bucket_and_falls_back_by_plan() {
         panic!("expected available Codex usage");
     };
     assert_eq!(plan.as_deref(), Some("plus"));
-    assert_eq!(windows.len(), 2);
+    assert_eq!(windows.len(), 3);
     assert_eq!(windows[0].label, "5h");
     assert_eq!(windows[0].kind, UsageWindowKind::Session);
     assert_eq!(windows[0].window_mins, Some(300));
@@ -125,6 +133,8 @@ fn codex_uses_codex_bucket_and_falls_back_by_plan() {
     assert_eq!(windows[1].label, "weekly");
     assert_eq!(windows[1].kind, UsageWindowKind::Weekly);
     assert_eq!(windows[1].window_mins, Some(10_080));
+    assert_eq!(windows[2].label, "monthly credit limit");
+    assert!((windows[2].used_percent - 20.0).abs() < f32::EPSILON);
 
     let envelope = r#"{
         "jsonrpc": "2.0",

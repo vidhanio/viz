@@ -45,6 +45,13 @@ impl UsageParser {
         if let Some(nested) = &payload.rate_limits {
             nested.extend(&mut out);
         }
+        out.extend(
+            payload
+                .extra_usage
+                .as_ref()
+                .and_then(ClaudeMonthly::usage)
+                .or_else(|| payload.spend.as_ref().and_then(ClaudeMonthly::usage)),
+        );
         finish(out, None)
     }
 
@@ -145,6 +152,14 @@ struct ClaudePayload {
     five_hour: Option<ClaudeWindow>,
     #[serde(default, deserialize_with = "lenient")]
     seven_day: Option<ClaudeWindow>,
+    #[serde(default, deserialize_with = "lenient")]
+    seven_day_sonnet: Option<ClaudeWindow>,
+    #[serde(default, deserialize_with = "lenient")]
+    model_scoped: Option<Vec<ClaudeWindow>>,
+    #[serde(default, deserialize_with = "lenient")]
+    extra_usage: Option<ClaudeMonthly>,
+    #[serde(default, deserialize_with = "lenient")]
+    spend: Option<ClaudeMonthly>,
 }
 impl ClaudePayload {
     fn extend(&self, out: &mut Vec<UsageWindow>) {
@@ -158,10 +173,48 @@ impl ClaudePayload {
                 .as_ref()
                 .and_then(|win| win.usage(Weekly, "weekly", Some(10_080))),
         );
+        out.extend(
+            self.seven_day_sonnet
+                .as_ref()
+                .and_then(|win| win.usage(Weekly, "Sonnet weekly", Some(10_080))),
+        );
+        if let Some(scoped) = &self.model_scoped {
+            for item in scoped {
+                let label = item.display_name.as_deref().unwrap_or("model");
+                out.extend(item.usage(Weekly, label, Some(10_080)));
+            }
+        }
+    }
+}
+#[derive(Deserialize)]
+struct ClaudeMonthly {
+    is_enabled: Option<bool>,
+    utilization: Option<f64>,
+    used_credits: Option<f64>,
+    monthly_limit: Option<f64>,
+    resets_at: Option<ResetTime>,
+}
+impl ClaudeMonthly {
+    fn usage(&self) -> Option<UsageWindow> {
+        if self.is_enabled == Some(false) {
+            return None;
+        }
+        let used = self.utilization.or_else(|| {
+            let limit = self.monthly_limit?;
+            (limit > 0.0).then_some(self.used_credits? / limit * 100.0)
+        })?;
+        Some(window(
+            Monthly,
+            "monthly spend",
+            used,
+            None,
+            self.resets_at.as_ref(),
+        ))
     }
 }
 #[derive(Deserialize)]
 struct ClaudeWindow {
+    display_name: Option<String>,
     utilization: Option<f64>,
     used_percentage: Option<f64>,
     resets_at: Option<ResetTime>,
@@ -209,6 +262,12 @@ impl CodexResult {
                 .as_ref()
                 .and_then(|win| win.usage(Slot::Secondary, free)),
         );
+        out.extend(
+            bucket
+                .individual_limit
+                .as_ref()
+                .and_then(CodexIndividual::usage),
+        );
         finish(out, plan)
     }
 }
@@ -220,6 +279,25 @@ struct CodexBucket {
     primary: Option<CodexWindow>,
     #[serde(default, deserialize_with = "lenient")]
     secondary: Option<CodexWindow>,
+    #[serde(default, deserialize_with = "lenient")]
+    individual_limit: Option<CodexIndividual>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexIndividual {
+    remaining_percent: Option<f64>,
+    resets_at: Option<ResetTime>,
+}
+impl CodexIndividual {
+    fn usage(&self) -> Option<UsageWindow> {
+        Some(window(
+            Monthly,
+            "monthly credit limit",
+            100.0 - self.remaining_percent?,
+            None,
+            self.resets_at.as_ref(),
+        ))
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
