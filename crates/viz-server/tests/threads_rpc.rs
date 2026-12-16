@@ -487,6 +487,17 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
         .await
         .expect("shutdown cancels the stalled home commit");
     fs::write(&commit_gate, "go").expect("release home commit");
+    let repository = viz_git::Repository::open(&home_path)
+        .await
+        .expect("open home repository after shutdown");
+    let committed = tokio::time::timeout(PATIENCE, repository.commit_all("after shutdown"))
+        .await
+        .expect("subsequent home commit finishes")
+        .expect("subsequent home commit succeeds");
+    assert!(
+        committed.is_some(),
+        "subsequent home commit created a commit"
+    );
 }
 
 #[tokio::test]

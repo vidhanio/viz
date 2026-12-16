@@ -2,7 +2,11 @@
 
 use std::path::Path;
 
-use crate::{Error, Repository, command, failure, output, run, trim_newline};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    Error, Repository, command, failure, output, output_until, run, run_until, trim_newline,
+};
 
 /// One commit, as a log lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,13 +58,37 @@ impl Repository {
     /// # Errors
     /// Returns an error when Git fails.
     pub async fn commit_all(&self, message: &str) -> Result<Option<Commit>, Error> {
+        self.commit(message, None).await
+    }
+
+    /// Like [`Self::commit_all`], stopping Git gracefully when `cancel` fires.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] after terminating Git when cancelled, or
+    /// another error from Git.
+    pub async fn commit_all_cancellable(
+        &self,
+        message: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Commit>, Error> {
+        self.commit(message, Some(cancel)).await
+    }
+
+    async fn commit(
+        &self,
+        message: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<Commit>, Error> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
         let checkout = self.checkout_path()?;
         let mut git = command(checkout);
         git.args(["add", "--all"]);
-        run(git).await?;
+        run_until(git, cancel).await?;
         let mut git = command(checkout);
         git.args(["diff", "--cached", "--quiet"]);
-        let status = output(&mut git).await?;
+        let status = output_until(&mut git, cancel).await?;
         match status.status.code() {
             Some(0) => return Ok(None),
             Some(1) => {}
@@ -76,7 +104,7 @@ impl Repository {
             "-m",
             message,
         ]);
-        run(git).await?;
+        run_until(git, cancel).await?;
         self.last().await.map(Some)
     }
 

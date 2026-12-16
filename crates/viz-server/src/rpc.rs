@@ -614,6 +614,7 @@ fn git_error(error: viz_git::Error) -> RpcError {
         other @ (viz_git::Error::Git { .. }
         | viz_git::Error::Io(_)
         | viz_git::Error::Worker(_)
-        | viz_git::Error::Invalid(_)) => RpcError::internal(other.to_string()),
+        | viz_git::Error::Invalid(_)
+        | viz_git::Error::Cancelled) => RpcError::internal(other.to_string()),
     }
 }

@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 ignore.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = [
   "fs",
@@ -19,7 +19,9 @@ tokio = { workspace = true, features = [
   "macros",
   "process",
   "rt",
+  "time",
 ] }
+tokio-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

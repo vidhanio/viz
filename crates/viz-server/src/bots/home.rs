@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use tokio_util::sync::CancellationToken;
 use viz_config::{ConfigRoot, StateRoot};
 use viz_git::{Commit, Repository};
 
@@ -58,13 +59,20 @@ impl BotHome {
     }
 
     /// Commits every home change when `.git` exists.
-    pub(super) async fn commit(&self, message: &str) -> Result<Option<Commit>, viz_git::Error> {
+    pub(super) async fn commit(
+        &self,
+        message: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Commit>, viz_git::Error> {
+        if cancel.is_cancelled() {
+            return Err(viz_git::Error::Cancelled);
+        }
         if !tokio::fs::try_exists(self.path.join(".git")).await? {
             return Ok(None);
         }
         Repository::open(&self.path)
             .await?
-            .commit_all(message)
+            .commit_all_cancellable(message, cancel)
             .await
     }
 }

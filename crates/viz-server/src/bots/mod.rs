@@ -194,12 +194,17 @@ impl Bots {
     ///
     /// # Errors
     /// Returns [`Error`] when the home repository cannot be committed.
-    pub async fn commit_home(&self, thread: &ThreadId, turn: &TurnSummary) -> Result<(), Error> {
+    pub async fn commit_home(
+        &self,
+        thread: &ThreadId,
+        turn: &TurnSummary,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         let Some((handle, bot)) = self.bot_by_thread(thread) else {
             return Ok(());
         };
         bot.home
-            .commit(&format!("Home turn {}", turn.id))
+            .commit(&format!("Home turn {}", turn.id), cancel)
             .await
             .map(|_commit| ())
             .map_err(|error| Error::bot(handle, format!("committing home: {error}")))

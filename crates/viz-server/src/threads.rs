@@ -1126,12 +1126,14 @@ impl Actor {
                 self.emit_turn(summary.clone());
                 self.workspace_changed();
                 if self.bots.is_home(&self.thread_id) {
-                    let commit = self.bots.commit_home(&self.thread_id, &summary);
-                    tokio::select! {
-                        () = self.cancel.cancelled() => {}
-                        result = commit => if let Err(error) = result {
-                            tracing::warn!(%error, thread = %self.thread_id, "committing bot home");
-                        }
+                    let result = self
+                        .bots
+                        .commit_home(&self.thread_id, &summary, &self.cancel)
+                        .await;
+                    if let Err(error) = result
+                        && !self.cancel.is_cancelled()
+                    {
+                        tracing::warn!(%error, thread = %self.thread_id, "committing bot home");
                     }
                 }
                 if !self.cancel.is_cancelled() {
