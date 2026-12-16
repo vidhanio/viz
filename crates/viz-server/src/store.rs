@@ -422,7 +422,7 @@ impl Store {
 )
             .fetch_all(&self.pool)
             .await?;
-        map_rows(rows, ThreadRow::into_summary)
+        rows.into_iter().map(ThreadRow::into_summary).collect()
     }
 
     /// Applies a metadata patch to a thread and returns its updated record.
@@ -683,7 +683,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        map_rows(rows, TurnRow::into_summary)
+        rows.into_iter().map(TurnRow::into_summary).collect()
     }
 
     /// Cancels a queued turn of `thread_id` before it starts running.
@@ -853,21 +853,6 @@ impl Store {
         })
     }
 
-    /// Lists every entry of a thread ordered ascending by sequence number.
-    /// # Errors
-    /// Returns [`StoreError`] on database or decoding failure.
-    pub async fn read_all_entries(&self, thread_id: ThreadId) -> Result<Vec<Entry>, StoreError> {
-        let rows = sqlx::query_as!(
-            EntryRow,
-            "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
-             WHERE thread_id = ? ORDER BY seq ASC",
-            thread_id.as_str()
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        map_rows(rows, EntryRow::into_entry)
-    }
-
     /// Lists distinct threads that still have queued turns.
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.
@@ -878,20 +863,6 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         ids.iter().map(|id| parse_thread_id(id)).collect()
-    }
-
-    /// Whether a thread has a running or queued turn.
-    /// # Errors
-    /// Returns [`StoreError`] on database failure.
-    pub async fn has_pending_turns(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
-        let exists: i64 = sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?
-             AND status IN ('running', 'queued'))",
-            thread_id.as_str()
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(exists != 0)
     }
 
     /// Whether a thread has a queued turn.
@@ -905,25 +876,6 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         Ok(exists != 0)
-    }
-
-    /// Inserts the durable prompt entry that starts `turn_id`.
-    /// # Errors
-    /// Returns [`StoreError`] on database or encoding failure.
-    pub async fn upsert_prompt_entry(
-        &self,
-        thread_id: ThreadId,
-        turn_id: TurnId,
-        prompt: &Prompt,
-        origin: TurnOrigin,
-    ) -> Result<Entry, StoreError> {
-        let data = EntryData::Prompt {
-            text: prompt.text.clone(),
-            attachments: prompt.attachments.clone(),
-            origin,
-        };
-        self.upsert_entry(thread_id, EntryId::new(), Some(turn_id), data)
-            .await
     }
 
     /// Records a thread's native session id without touching other metadata.
@@ -977,7 +929,18 @@ impl Store {
         thread_id: ThreadId,
         skip: Option<&TurnId>,
     ) -> Result<Option<String>, StoreError> {
-        let entries = self.read_all_entries(thread_id).await?;
+        let rows = sqlx::query_as!(
+            EntryRow,
+            "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+             WHERE thread_id = ? ORDER BY seq ASC",
+            thread_id.as_str()
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let entries = rows
+            .into_iter()
+            .map(EntryRow::into_entry)
+            .collect::<Result<Vec<_>, _>>()?;
         let lines: Vec<String> = entries
             .iter()
             .filter(|entry| entry.turn_id.as_ref() != skip)
@@ -1083,7 +1046,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        map_rows(rows, SearchRow::into_hit)
+        rows.into_iter().map(SearchRow::into_hit).collect()
     }
 
     /// Decodes and validates an attachment batch before any thread exists.
@@ -1233,7 +1196,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        map_rows(rows, TimerRow::into_timer)
+        rows.into_iter().map(TimerRow::into_timer).collect()
     }
 
     /// Deletes a timer, returning whether a row was removed.
@@ -1257,7 +1220,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        map_rows(rows, TimerRow::into_timer)
+        rows.into_iter().map(TimerRow::into_timer).collect()
     }
 
     /// Conditionally advances or deletes a due timer.
@@ -1360,7 +1323,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        map_rows(rows, ChildRow::into_link)
+        rows.into_iter().map(ChildRow::into_link).collect()
     }
 
     /// Finds the subagent link recorded under `parent_id`'s `dedup_key`.
@@ -1569,13 +1532,6 @@ async fn replace_entry_fts(
     Ok(())
 }
 
-fn map_rows<T, R>(
-    rows: Vec<T>,
-    convert: impl FnMut(T) -> Result<R, StoreError>,
-) -> Result<Vec<R>, StoreError> {
-    rows.into_iter().map(convert).collect()
-}
-
 fn validated_limit(limit: u32) -> Result<u32, StoreError> {
     if limit == 0 || limit > MAX_PAGE_SIZE {
         return Err(StoreError::Invalid(format!(
@@ -1773,7 +1729,7 @@ async fn fetch_turns_for(
     )
     .fetch_all(&mut *conn)
     .await?;
-    map_rows(rows, TurnRow::into_summary)
+    rows.into_iter().map(TurnRow::into_summary).collect()
 }
 
 async fn turn_status_error(

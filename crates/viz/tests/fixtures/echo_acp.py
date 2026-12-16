@@ -583,6 +583,14 @@ def dispatch(method, params):
                 {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
             ], withdraw=True)
             prompt = f"withdrawn outcome={outcome}"
+        if prompt.startswith("expire-permission "):
+            outcome, _ = permission_outcome(
+                params["sessionId"],
+                "fixture-expiring",
+                [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
+                withdraw_gate=prompt.removeprefix("expire-permission ").strip(),
+            )
+            prompt = f"expired outcome={outcome}"
         if prompt == "mixed":
             mixed(params["sessionId"])
             return {"stopReason": "end_turn"}
@@ -2097,11 +2105,18 @@ def request_approval(session_id):
 
 
 def permission_outcome(
-    session_id, id, options, withdraw=False, title="Fixture action", tool_call=None
+    session_id,
+    id,
+    options,
+    withdraw=False,
+    title="Fixture action",
+    tool_call=None,
+    withdraw_gate=None,
 ):
     """Asks for permission with `options` and waits for the answer, first
-    withdrawing the request if `withdraw`. Returns the chosen option id, or
-    `cancelled`, and whether the turn was cancelled meanwhile."""
+    withdrawing the request if `withdraw` or once `withdraw_gate` exists.
+    Returns the chosen option id, or `cancelled`, and whether the turn was
+    cancelled meanwhile."""
     send({
         "id": id,
         "method": "session/request_permission",
@@ -2111,6 +2126,10 @@ def permission_outcome(
             "options": options,
         },
     })
+    if withdraw_gate:
+        while not os.path.exists(withdraw_gate):
+            time.sleep(0.01)
+        withdraw = True
     if withdraw:
         send({"method": "$/cancel_request", "params": {"requestId": id}})
     cancelled = False

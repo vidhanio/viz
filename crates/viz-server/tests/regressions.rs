@@ -460,6 +460,15 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
     };
     let one = home("one");
     let two = home("two");
+    tokio::time::pause();
+    let busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
     let now_ms = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -497,12 +506,6 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
     };
 
     let _ = rpc_ok(&client, Request::ThreadGet { id: one.clone() }).await;
-    tokio::time::pause();
-    let busy = tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
     let db = daemon.state.join("test/viz.sqlite");
     let mut conn = {
         use sqlx::Connection as _;

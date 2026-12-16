@@ -241,55 +241,12 @@ async fn registry_command<R>(
 }
 
 #[derive(Debug, Clone)]
-struct TaskResultDelivery {
-    bots: Bots,
-    registry: mpsc::Sender<RegistryMessage>,
-    tasks: TaskTracker,
-}
-
-impl TaskResultDelivery {
-    async fn record(&self, parent_id: ThreadId, result: ChildFinished) -> ThreadResult<bool> {
-        if !self.bots.is_home(&parent_id) {
-            return Ok(false);
-        }
-        registry_command(&self.registry, parent_id, |reply| Command::ChildFinished {
-            result,
-            reply,
-        })
-        .await
-    }
-
-    fn spawn(
-        &self,
-        link: ChildLink,
-        outcome: TurnOutcome,
-        answer: Option<String>,
-        error: Option<String>,
-    ) {
-        let delivery = self.clone();
-        self.tasks.spawn(async move {
-            let result = ChildFinished {
-                child: link.child,
-                title: link.title,
-                outcome,
-                answer,
-                error,
-            };
-            if let Err(error) = delivery.record(link.parent_id, result).await {
-                tracing::warn!(%error, "recording subagent task result");
-            }
-        });
-    }
-}
-
-#[derive(Debug, Clone)]
 pub struct Threads {
     store: Store,
     registry: mpsc::Sender<RegistryMessage>,
     workspace: broadcast::Sender<Event>,
     settings: Arc<ThreadsConfig>,
     bots: Bots,
-    delivery: TaskResultDelivery,
 }
 
 impl Threads {
@@ -304,28 +261,22 @@ impl Threads {
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
         let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
         let settings = Arc::new(config);
-        let delivery = TaskResultDelivery {
-            bots: bots.clone(),
-            registry: registry.clone(),
-            tasks: tasks.clone(),
-        };
         let threads = Self {
             store,
             registry,
             workspace,
             settings,
             bots,
-            delivery,
         };
         let manager = Registry {
             store: threads.store.clone(),
             settings: Arc::clone(&threads.settings),
             bots: threads.bots.clone(),
             workspace: threads.workspace.clone(),
+            commands: threads.registry.clone(),
             actors: HashMap::new(),
             cancel,
             tasks,
-            delivery: threads.delivery.clone(),
         };
         manager.spawn(requests);
         threads
@@ -342,13 +293,6 @@ impl Threads {
                 .harnesses
                 .permission(thread.harness.as_deref());
             thread.permissions = Some(bot.or(harness).unwrap_or_default());
-        }
-    }
-
-    /// Broadcasts a committed newly created thread to workspace clients.
-    pub fn publish_thread_created(&self) {
-        if self.workspace.send(Event::ThreadsChanged).is_err() {
-            tracing::trace!("workspace event dropped: no subscribers");
         }
     }
 
@@ -482,7 +426,9 @@ impl Threads {
                 Err(error.into())
             }
             Ok(ThreadCreated::Created { thread, child }) => {
-                self.publish_thread_created();
+                if self.workspace.send(Event::ThreadsChanged).is_err() {
+                    tracing::trace!("workspace event dropped: no subscribers");
+                }
                 if prompt.is_some() {
                     let id = child.as_ref().map_or_else(
                         || thread.summary.id.clone(),
@@ -620,7 +566,14 @@ impl Threads {
         parent_id: ThreadId,
         result: ChildFinished,
     ) -> ThreadResult<bool> {
-        self.delivery.record(parent_id, result).await
+        if !self.bots.is_home(&parent_id) {
+            return Ok(false);
+        }
+        registry_command(&self.registry, parent_id, |reply| Command::ChildFinished {
+            result,
+            reply,
+        })
+        .await
     }
 
     pub async fn stop(&self, thread_id: ThreadId) -> ThreadResult<()> {
@@ -780,10 +733,10 @@ struct Registry {
     settings: Arc<ThreadsConfig>,
     bots: Bots,
     workspace: broadcast::Sender<Event>,
+    commands: mpsc::Sender<RegistryMessage>,
     actors: HashMap<ThreadId, ActorHandle>,
     cancel: CancellationToken,
     tasks: TaskTracker,
-    delivery: TaskResultDelivery,
 }
 
 impl Registry {
@@ -823,10 +776,6 @@ impl Registry {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "materializing an actor loads its durable row, child link, and task wiring once"
-    )]
     async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
         if let Some(actor) = self.actors.get(&thread_id) {
             if !actor.commands.is_closed() {
@@ -840,21 +789,14 @@ impl Registry {
         let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (status_tx, status_rx) = watch::channel(stored.summary.status);
-        let bot_child = if stored.summary.parent.is_some() {
-            self.store
-                .child_link(thread_id.clone())
-                .await?
-                .filter(|link| self.bots.is_home(&link.parent_id))
-        } else {
-            None
-        };
         let actor = Actor {
             thread_id: thread_id.clone(),
             store: self.store.clone(),
             settings: Arc::clone(&self.settings),
             bots: self.bots.clone(),
-            bot_child,
-            delivery: self.delivery.clone(),
+            registry: self.commands.clone(),
+            tasks: self.tasks.clone(),
+            child: stored.summary.parent.is_some(),
             workspace: self.workspace.clone(),
             commands: command_rx,
             events,
@@ -974,8 +916,9 @@ struct Actor {
     store: Store,
     settings: Arc<ThreadsConfig>,
     bots: Bots,
-    bot_child: Option<ChildLink>,
-    delivery: TaskResultDelivery,
+    registry: mpsc::Sender<RegistryMessage>,
+    tasks: TaskTracker,
+    child: bool,
     workspace: broadcast::Sender<Event>,
     commands: mpsc::Receiver<Command>,
     events: broadcast::Sender<Event>,
@@ -1044,6 +987,43 @@ impl Actor {
                 Wake::Timer => self.handle_deadline().await,
             }
         }
+    }
+
+    fn deliver_child_result(
+        &self,
+        outcome: TurnOutcome,
+        answer: Option<String>,
+        error: Option<String>,
+    ) {
+        if !self.child {
+            return;
+        }
+        let store = self.store.clone();
+        let bots = self.bots.clone();
+        let registry = self.registry.clone();
+        let thread_id = self.thread_id.clone();
+        self.tasks.spawn(async move {
+            let Ok(Some(link)) = store.child_link(thread_id).await else {
+                return;
+            };
+            if !bots.is_home(&link.parent_id) {
+                return;
+            }
+            let result = ChildFinished {
+                child: link.child,
+                title: link.title,
+                outcome,
+                answer,
+                error,
+            };
+            if let Err(error) = registry_command(&registry, link.parent_id, |reply| {
+                Command::ChildFinished { result, reply }
+            })
+            .await
+            {
+                tracing::warn!(%error, "recording subagent task result");
+            }
+        });
     }
 
     fn resolve_waiters(&mut self, outcome: &Result<WaitOutcome, String>) {
@@ -1458,7 +1438,7 @@ impl Actor {
         if self.running.is_some() {
             return Ok(true);
         }
-        self.store.has_pending_turns(self.thread_id.clone()).await
+        self.store.has_queued_turns(self.thread_id.clone()).await
     }
 
     #[expect(
@@ -1493,6 +1473,10 @@ impl Actor {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "starting a claimed turn persists its prompt and submits harness input"
+    )]
     async fn start_claimed(&mut self, started: StartedTurn) -> bool {
         let typing = started
             .reply_to
@@ -1509,11 +1493,15 @@ impl Actor {
         let id = self.thread_id.clone();
         let prompt = self
             .store
-            .upsert_prompt_entry(
+            .upsert_entry(
                 id,
-                started.summary.id.clone(),
-                &started.summary.prompt,
-                started.summary.origin,
+                EntryId::new(),
+                Some(started.summary.id.clone()),
+                EntryData::Prompt {
+                    text: started.summary.prompt.text.clone(),
+                    attachments: started.summary.prompt.attachments.clone(),
+                    origin: started.summary.origin,
+                },
             )
             .await;
         match prompt {
@@ -1724,10 +1712,7 @@ impl Actor {
                 if !self.cancel.is_cancelled() {
                     self.bots
                         .finished(&summary, started.reply_to.as_deref(), answer.as_deref());
-                    if let Some(link) = self.bot_child.clone() {
-                        self.delivery
-                            .spawn(link, outcome, answer, summary.error.clone());
-                    }
+                    self.deliver_child_result(outcome, answer, summary.error.clone());
                 }
             }
             Err(error) => {

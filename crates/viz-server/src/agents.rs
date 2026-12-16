@@ -8,7 +8,6 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 use viz_config::{Component, Endpoint, Environment};
@@ -25,7 +24,6 @@ use crate::{
 };
 
 const PEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
-const PEER_WATCHERS: usize = 64;
 
 type Result<T> = std::result::Result<T, RpcError>;
 
@@ -63,7 +61,6 @@ pub struct Agents {
     endpoints: Arc<BTreeMap<String, Endpoint>>,
     cancel: CancellationToken,
     tasks: TaskTracker,
-    watch_permits: Arc<Semaphore>,
 }
 
 impl Agents {
@@ -103,7 +100,6 @@ impl Agents {
             endpoints: Arc::new(endpoints),
             cancel,
             tasks,
-            watch_permits: Arc::new(Semaphore::new(PEER_WATCHERS)),
         })
     }
 
@@ -192,7 +188,6 @@ impl Agents {
     }
 
     #[expect(
-        clippy::significant_drop_tightening,
         clippy::too_many_lines,
         reason = "peer launch builds the request, adds the link, and starts its watcher"
     )]
@@ -204,7 +199,7 @@ impl Agents {
     ) -> Result<ChildSummary> {
         let title = subagent_title(spawn.title.as_deref(), &spawn.prompt);
         let (child_id, turn_id) = spawn_ids(&spawn);
-        let watch = self.reserve_watch(&spawn.parent_id)?;
+        let watch = self.bots.is_home(&spawn.parent_id);
         let request = Request::ThreadLaunch {
             cwd: parent.summary.cwd.clone(),
             parent: Some(ThreadRef {
@@ -250,8 +245,8 @@ impl Agents {
         if link.child != child_ref {
             return self.link_summary(link).await;
         }
-        if let Some(permit) = watch {
-            self.start_watch(permit, link, turn_id);
+        if watch {
+            self.start_watch(link, turn_id);
         }
         Ok(ChildSummary {
             parent: ThreadRef {
@@ -319,7 +314,6 @@ impl Agents {
     ///
     /// # Errors
     /// Returns an RPC error when the child or environment is unavailable.
-    #[expect(clippy::significant_drop_tightening, reason = "held for the peer send")]
     pub async fn send(
         &self,
         child: ThreadRef,
@@ -339,10 +333,9 @@ impl Agents {
                 child_id,
                 link,
             } => {
-                let watch = match &link {
-                    Some(link) => self.reserve_watch(&link.parent_id)?,
-                    None => None,
-                };
+                let watch = link
+                    .as_ref()
+                    .is_some_and(|link| self.bots.is_home(&link.parent_id));
                 let request = Request::ThreadSend {
                     id: child_id,
                     text,
@@ -354,14 +347,9 @@ impl Agents {
                 let Response::Turn(turn) = response else {
                     return Err(unexpected(&env, "thread.send", &response));
                 };
-                let remaining = match (watch, link) {
-                    (Some(permit), Some(link)) => {
-                        self.start_watch(permit, link, turn.id.clone());
-                        None
-                    }
-                    (permit, _) => permit,
-                };
-                drop(remaining);
+                if watch && let Some(link) = link {
+                    self.start_watch(link, turn.id.clone());
+                }
                 Ok(turn)
             }
         }
@@ -509,20 +497,9 @@ impl Agents {
         Ok(summary)
     }
 
-    fn reserve_watch(&self, parent_id: &ThreadId) -> Result<Option<OwnedSemaphorePermit>> {
-        if !self.bots.is_home(parent_id) {
-            return Ok(None);
-        }
-        Arc::clone(&self.watch_permits)
-            .try_acquire_owned()
-            .map(Some)
-            .map_err(|_closed| RpcError::unavailable("too many pending remote subagent waits"))
-    }
-
-    fn start_watch(&self, permit: OwnedSemaphorePermit, link: ChildLink, turn_id: TurnId) {
+    fn start_watch(&self, link: ChildLink, turn_id: TurnId) {
         let agents = self.clone();
         let _task = self.tasks.spawn(async move {
-            let _permit = permit;
             if let Err(error) = agents.watch_turn(link, turn_id).await {
                 tracing::warn!(%error, "following peer subagent turn");
             }

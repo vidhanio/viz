@@ -4,9 +4,17 @@
 //! every five minutes or on manual request. Refreshes during a probe join that
 //! batch; failures keep last-good windows as `Stale`.
 
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines},
@@ -43,6 +51,7 @@ pub enum ProbedUsage {
         message: &'static str,
     },
 }
+
 /// Fixed probe failure category plus an optional numeric HTTP or RPC code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Diagnostic {
@@ -51,6 +60,7 @@ pub enum Diagnostic {
     RateLimited(Option<Duration>),
     Rpc(Option<i64>),
 }
+
 impl Diagnostic {
     fn message(self, provider: SubscriptionProvider) -> String {
         let name = provider.display_name();
@@ -70,40 +80,69 @@ impl Diagnostic {
         }
     }
 }
-#[derive(Clone)]
-struct ProbeEnv(BTreeMap<String, OsString>);
-impl ProbeEnv {
-    fn for_harness(harness: &HarnessConfig) -> Result<Self, Diagnostic> {
-        let mut vars = viz_acp::INHERITED_ENV
-            .iter()
-            .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)))
-            .collect::<BTreeMap<_, _>>();
-        for (name, secret) in &harness.env {
-            let value = secret
-                .resolve()
-                .map_err(|_error| Diagnostic::Fixed("probe environment unavailable"))?;
-            vars.insert(name.clone(), OsString::from(value.expose_secret()));
-        }
-        Ok(Self(vars))
-    }
 
-    fn path(&self, name: &str) -> Option<PathBuf> {
-        self.0.get(name).map(PathBuf::from)
-    }
-
-    fn str(&self, name: &str) -> Option<&str> {
-        self.0.get(name).and_then(|value| value.to_str())
-    }
-
-    fn apply(&self, cmd: &mut tokio::process::Command) {
-        cmd.env_clear().envs(self.0.iter());
-    }
+#[derive(Deserialize)]
+pub struct RpcMessage {
+    id: Option<u64>,
+    result: Option<Value>,
+    error: Option<RpcFailure>,
 }
+
+#[derive(Deserialize)]
+struct RpcFailure {
+    code: Option<i64>,
+}
+
+type ProbeEnv = BTreeMap<String, OsString>;
+
+fn harness_env(harness: &HarnessConfig) -> Result<ProbeEnv, Diagnostic> {
+    let mut vars = viz_acp::INHERITED_ENV
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)))
+        .collect::<ProbeEnv>();
+    for (name, secret) in &harness.env {
+        let value = secret
+            .resolve()
+            .map_err(|_error| Diagnostic::Fixed("probe environment unavailable"))?;
+        vars.insert(name.clone(), OsString::from(value.expose_secret()));
+    }
+    Ok(vars)
+}
+
+fn env_path(env: &ProbeEnv, name: &str) -> Option<PathBuf> {
+    env.get(name).map(PathBuf::from)
+}
+
+fn env_str<'a>(env: &'a ProbeEnv, name: &str) -> Option<&'a str> {
+    env.get(name).and_then(|value| value.to_str())
+}
+
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+fn resolve_program(env: &ProbeEnv, program: &str) -> PathBuf {
+    if program.contains('/') {
+        return PathBuf::from(program);
+    }
+    env.get("PATH")
+        .cloned()
+        .or_else(|| std::env::var_os("PATH"))
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(program))
+                .find(|candidate| is_executable(candidate))
+        })
+        .unwrap_or_else(|| PathBuf::from(program))
+}
+
 #[derive(Clone)]
 struct Probe {
     provider: SubscriptionProvider,
     env: Result<ProbeEnv, Diagnostic>,
 }
+
 impl Probe {
     async fn run(self) -> Result<ProbedUsage, Diagnostic> {
         let env = self.env?;
@@ -116,13 +155,15 @@ impl Probe {
     }
 
     async fn claude(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
-        let path = env
-            .path("CLAUDE_CONFIG_DIR")
-            .or_else(|| env.path("HOME").map(|home| home.join(".claude")))
+        let path = env_path(env, "CLAUDE_CONFIG_DIR")
+            .or_else(|| env_path(env, "HOME").map(|home| home.join(".claude")))
             .map(|dir| dir.join(".credentials.json"));
         let token = match path {
             None => None,
-            Some(path) => read_credential(&path, "/claudeAiOauth/accessToken").await?,
+            Some(path) => match read_optional(&path).await? {
+                Some(text) => parse::claude_token(&text)?,
+                None => None,
+            },
         };
         let Some(token) = token else {
             return Ok(ProbedUsage::Unsupported {
@@ -134,7 +175,7 @@ impl Probe {
             });
         };
         let response = http_get(
-            CLAUDE_URL,
+            env_str(env, "VIZ_CLAUDE_USAGE_URL").unwrap_or(CLAUDE_URL),
             &token,
             &[
                 ("anthropic-beta", "oauth-2025-04-20"),
@@ -156,20 +197,21 @@ impl Probe {
     }
 
     async fn opencode(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
-        let key = if let Some(key) = env
-            .str("OPENCODE_API_KEY")
+        let key = if let Some(key) = env_str(env, "OPENCODE_API_KEY")
             .map(str::trim)
             .filter(|key| !key.is_empty())
         {
             Some(key.to_owned())
         } else {
-            let path = env
-                .path("XDG_DATA_HOME")
-                .or_else(|| env.path("HOME").map(|home| home.join(".local/share")))
+            let path = env_path(env, "XDG_DATA_HOME")
+                .or_else(|| env_path(env, "HOME").map(|home| home.join(".local/share")))
                 .map(|dir| dir.join("opencode/auth.json"));
             match path {
                 None => None,
-                Some(path) => read_credential(&path, "/opencode-go/key").await?,
+                Some(path) => match read_optional(&path).await? {
+                    Some(text) => parse::opencode_key(&text)?,
+                    None => None,
+                },
             }
         };
         let Some(key) = key else {
@@ -177,7 +219,13 @@ impl Probe {
                 message: "credentials were not found",
             });
         };
-        let response = http_get(OPENCODE_URL, &key, &[], OPENCODE_TIMEOUT).await?;
+        let response = http_get(
+            env_str(env, "VIZ_OPENCODE_USAGE_URL").unwrap_or(OPENCODE_URL),
+            &key,
+            &[],
+            OPENCODE_TIMEOUT,
+        )
+        .await?;
         if response.status() == reqwest::StatusCode::FORBIDDEN {
             return Ok(ProbedUsage::Unsupported {
                 message: "subscription is not active",
@@ -200,52 +248,20 @@ impl Probe {
             .map_err(|_error| Diagnostic::Fixed("CLI failed"))?
             .map_err(|_error| Diagnostic::Fixed("CLI failed"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
         let parsed = parse::antigravity(&stdout);
         if matches!(parsed, Ok(ProbedUsage::Unsupported { .. })) {
             return parsed;
         }
         if !output.status.success() {
-            let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
-            let signed_out = [
-                "not signed in",
-                "sign in required",
-                "login required",
-                "please log in",
-                "unauthenticated",
-                "not authenticated",
-                "authentication required",
-                "not logged in",
-            ]
-            .iter()
-            .any(|phrase| combined.contains(phrase));
-            return if signed_out {
-                Ok(ProbedUsage::Unsupported {
-                    message: "sign in with the CLI",
-                })
-            } else {
-                Err(Diagnostic::Fixed("CLI failed"))
-            };
+            return Err(Diagnostic::Fixed("CLI failed"));
         }
         parsed
     }
 }
 
-async fn read_credential(
-    path: &std::path::Path,
-    pointer: &str,
-) -> Result<Option<String>, Diagnostic> {
+async fn read_optional(path: &Path) -> Result<Option<String>, Diagnostic> {
     match tokio::fs::read_to_string(path).await {
-        Ok(text) => {
-            let value = serde_json::from_str::<Value>(&text)
-                .map_err(|_error| Diagnostic::Fixed("credentials unreadable"))?;
-            Ok(value
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-                .map(str::to_owned))
-        }
+        Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Diagnostic::Fixed("credentials unreadable")),
     }
@@ -266,6 +282,7 @@ struct CodexAppServer {
     stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
 }
+
 impl CodexAppServer {
     fn start(env: &ProbeEnv) -> Result<Self, Diagnostic> {
         let (mut child, group) = spawn_probe(
@@ -287,38 +304,39 @@ impl CodexAppServer {
     }
 
     async fn query(mut self) -> Result<ProbedUsage, Diagnostic> {
-        self.request(
-            "initialize",
-            json!({"clientInfo": {"name": "viz", "version": env!("CARGO_PKG_VERSION")}}),
-        )
-        .await?;
+        let _: Value = self
+            .request(
+                "initialize",
+                json!({"clientInfo": {"name": "viz", "version": env!("CARGO_PKG_VERSION")}}),
+            )
+            .await?;
         self.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))
             .await?;
-        let account = self.request("account/read", json!({})).await?;
-        let Some(account) = account.get("account") else {
-            return Err(Diagnostic::Fixed("unrecognized response"));
-        };
-        if account.is_null() {
-            return Ok(ProbedUsage::Unsupported {
+        let reply: parse::CodexAccountReply = self.request("account/read", json!({})).await?;
+        match reply.account {
+            parse::CodexAccountField::Missing => Err(Diagnostic::Fixed("unrecognized response")),
+            parse::CodexAccountField::Null => Ok(ProbedUsage::Unsupported {
                 message: "is not signed in",
-            });
+            }),
+            parse::CodexAccountField::Account(account) => match account.kind.as_deref() {
+                None => Err(Diagnostic::Fixed("unrecognized response")),
+                Some("apiKey" | "api_key") => Ok(ProbedUsage::Unsupported {
+                    message: "API-key login has no ChatGPT rate limits",
+                }),
+                Some(_) => {
+                    let limits: parse::CodexResult =
+                        self.request("account/rateLimits/read", Value::Null).await?;
+                    limits.into_probed()
+                }
+            },
         }
-        let Some(account) = account.as_object() else {
-            return Err(Diagnostic::Fixed("unrecognized response"));
-        };
-        let Some(kind) = account.get("type").and_then(Value::as_str) else {
-            return Err(Diagnostic::Fixed("unrecognized response"));
-        };
-        if matches!(kind, "apiKey" | "api_key") {
-            return Ok(ProbedUsage::Unsupported {
-                message: "API-key login has no ChatGPT rate limits",
-            });
-        }
-        let limits = self.request("account/rateLimits/read", Value::Null).await?;
-        parse::codex_result(&limits)
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Diagnostic> {
+    async fn request<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, Diagnostic> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
@@ -330,19 +348,20 @@ impl CodexAppServer {
                 .await
                 .map_err(|_error| Diagnostic::Fixed("invalid response"))?
                 .ok_or(Diagnostic::Fixed("invalid response"))?;
-            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            let Ok(message) = serde_json::from_str::<RpcMessage>(&line) else {
                 continue;
             };
-            if message.get("id").and_then(Value::as_u64) != Some(id) {
+            if message.id != Some(id) {
                 continue;
             }
-            if let Some(error) = message.get("error") {
-                return Err(Diagnostic::Rpc(error.get("code").and_then(Value::as_i64)));
+            if let Some(error) = message.error {
+                return Err(Diagnostic::Rpc(error.code));
             }
-            return message
-                .get("result")
-                .cloned()
-                .ok_or(Diagnostic::Fixed("unrecognized response"));
+            let result = message
+                .result
+                .ok_or(Diagnostic::Fixed("unrecognized response"))?;
+            return serde_json::from_value(result)
+                .map_err(|_error| Diagnostic::Fixed("unrecognized response"));
         }
     }
 
@@ -360,6 +379,7 @@ impl CodexAppServer {
             .map_err(|_error| Diagnostic::Fixed("invalid response"))
     }
 }
+
 fn spawn_probe(
     program: &str,
     args: &[&str],
@@ -367,25 +387,15 @@ fn spawn_probe(
     stdin: Stdio,
     stderr: Stdio,
 ) -> Result<(Child, ProcessGroup), Diagnostic> {
-    let path = env
-        .str("PATH")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PATH").ok());
-    let program = path
-        .and_then(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join(program))
-                .find(|candidate| candidate.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from(program));
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = tokio::process::Command::new(resolve_program(env, program));
     cmd.args(args)
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(stderr)
-        .kill_on_drop(true);
-    env.apply(&mut cmd);
-    cmd.process_group(0);
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(env.iter())
+        .process_group(0);
     let child = cmd
         .spawn()
         .map_err(|_error| Diagnostic::Fixed("CLI failed"))?;
@@ -397,7 +407,9 @@ fn spawn_probe(
     );
     Ok((child, group))
 }
+
 struct ProcessGroup(Option<rustix::process::Pid>);
+
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Some(group) = self.0.take()
@@ -415,6 +427,7 @@ pub struct Subscriptions {
     snapshots: watch::Receiver<Vec<SubscriptionUsage>>,
     refresh: mpsc::Sender<oneshot::Sender<Vec<SubscriptionUsage>>>,
 }
+
 /// Failure from a subscription usage service call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SubscriptionsError {
@@ -422,6 +435,7 @@ pub enum SubscriptionsError {
     #[error("subscription usage service stopped")]
     Closed,
 }
+
 impl Subscriptions {
     /// Starts the service task for providers configured by `harnesses`.
     #[must_use]
@@ -456,13 +470,19 @@ impl Subscriptions {
         response.await.map_err(|_error| SubscriptionsError::Closed)
     }
 }
+
+struct Provider {
+    probe: Probe,
+    usage: SubscriptionUsage,
+    retry_at: Option<Instant>,
+}
+
 struct Service {
-    providers: Vec<Probe>,
-    snapshot: Vec<SubscriptionUsage>,
+    providers: Vec<Provider>,
     watch: watch::Sender<Vec<SubscriptionUsage>>,
     workspace: broadcast::Sender<Event>,
-    retry_at: BTreeMap<SubscriptionProvider, Instant>,
 }
+
 impl Service {
     fn new(
         harnesses: &BTreeMap<String, HarnessConfig>,
@@ -475,32 +495,31 @@ impl Service {
                     .iter()
                     .find(|(id, _)| provider_for_harness(provider, id))
                     .map(|(_, config)| config)?;
-                Some(Probe {
-                    provider,
-                    env: ProbeEnv::for_harness(harness),
+                Some(Provider {
+                    probe: Probe {
+                        provider,
+                        env: harness_env(harness),
+                    },
+                    usage: SubscriptionUsage {
+                        provider,
+                        plan: None,
+                        status: UsageStatus::Unavailable {
+                            message: CHECKING.to_owned(),
+                        },
+                        windows: Vec::new(),
+                        checked_at: None,
+                    },
+                    retry_at: None,
                 })
             })
             .collect::<Vec<_>>();
-        let snapshot = providers
-            .iter()
-            .map(|probe| SubscriptionUsage {
-                provider: probe.provider,
-                plan: None,
-                status: UsageStatus::Unavailable {
-                    message: CHECKING.to_owned(),
-                },
-                windows: Vec::new(),
-                checked_at: None,
-            })
-            .collect::<Vec<_>>();
-        let (watch, snapshots) = watch::channel(snapshot.clone());
+        let snapshot = providers.iter().map(|entry| entry.usage.clone()).collect();
+        let (watch, snapshots) = watch::channel(snapshot);
         (
             Self {
                 providers,
-                snapshot,
                 watch,
                 workspace,
-                retry_at: BTreeMap::new(),
             },
             snapshots,
         )
@@ -512,7 +531,7 @@ impl Service {
     )]
     async fn run(
         mut self,
-        mut refresh_rx: mpsc::Receiver<oneshot::Sender<Vec<SubscriptionUsage>>>,
+        mut refreshes: mpsc::Receiver<oneshot::Sender<Vec<SubscriptionUsage>>>,
         cancel: CancellationToken,
     ) {
         let mut timer = interval_at(Instant::now(), REFRESH_INTERVAL);
@@ -521,7 +540,7 @@ impl Service {
         let mut initial = true;
         loop {
             let mut replies = Vec::new();
-            let mut manual = if initial {
+            let mut requested = if initial {
                 initial = false;
                 false
             } else {
@@ -529,36 +548,35 @@ impl Service {
                     biased;
                     () = cancel.cancelled() => break,
                     _ = timer.tick() => false,
-                    reply = refresh_rx.recv() => {
-                        if let Some(reply) = reply { replies.push(reply); }
-                        true
-                    }
+                    reply = refreshes.recv() => match reply {
+                        Some(reply) => {
+                            replies.push(reply);
+                            true
+                        }
+                        None => break,
+                    },
                 }
             };
-            while let Ok(reply) = refresh_rx.try_recv() {
+            while let Ok(reply) = refreshes.try_recv() {
                 replies.push(reply);
             }
-            manual |= !replies.is_empty();
+            requested |= !replies.is_empty();
             let now = Instant::now();
-            let probes = self
+            let due = self
                 .providers
                 .iter()
-                .filter(|probe| {
-                    self.retry_at
-                        .get(&probe.provider)
-                        .is_none_or(|until| now >= *until)
-                })
-                .cloned()
+                .filter(|entry| entry.retry_at.is_none_or(|until| now >= until))
+                .map(|entry| entry.probe.clone())
                 .collect::<Vec<_>>();
-            if probes.is_empty() {
-                if manual {
+            if due.is_empty() {
+                if requested {
                     self.publish();
                 }
                 self.acknowledge(replies);
                 continue;
             }
             let mut pending = FuturesUnordered::new();
-            for probe in probes {
+            for probe in due {
                 let provider = probe.provider;
                 pending.push(async move { (provider, probe.run().await) });
             }
@@ -570,7 +588,7 @@ impl Service {
                     }
                 } => {}
             }
-            while let Ok(reply) = refresh_rx.try_recv() {
+            while let Ok(reply) = refreshes.try_recv() {
                 replies.push(reply);
             }
             self.publish();
@@ -578,12 +596,20 @@ impl Service {
         }
     }
 
+    fn snapshot(&self) -> Vec<SubscriptionUsage> {
+        self.providers
+            .iter()
+            .map(|entry| entry.usage.clone())
+            .collect()
+    }
+
     fn publish(&self) {
-        self.watch.send_replace(self.snapshot.clone());
+        let snapshot = self.snapshot();
+        self.watch.send_replace(snapshot.clone());
         if self
             .workspace
             .send(Event::SubscriptionsChanged {
-                subscriptions: self.snapshot.clone(),
+                subscriptions: snapshot,
             })
             .is_err()
         {
@@ -592,7 +618,7 @@ impl Service {
     }
 
     fn acknowledge(&self, replies: Vec<oneshot::Sender<Vec<SubscriptionUsage>>>) {
-        let snapshot = self.snapshot.clone();
+        let snapshot = self.snapshot();
         for reply in replies {
             let _sent = reply.send(snapshot.clone());
         }
@@ -603,18 +629,19 @@ impl Service {
         provider: SubscriptionProvider,
         result: Result<ProbedUsage, Diagnostic>,
     ) {
-        let retry = result
-            .as_ref()
-            .err()
-            .and_then(|diagnostic| diagnostic.retry_after());
-        let Some(index) = self
-            .snapshot
-            .iter()
-            .position(|entry| entry.provider == provider)
+        let Some(entry) = self
+            .providers
+            .iter_mut()
+            .find(|entry| entry.probe.provider == provider)
         else {
             return;
         };
-        let updated = match result {
+        entry.retry_at = result
+            .as_ref()
+            .err()
+            .and_then(|diagnostic| diagnostic.retry_after())
+            .and_then(|delay| Instant::now().checked_add(delay));
+        entry.usage = match result {
             Ok(ProbedUsage::Available { plan, windows }) => SubscriptionUsage {
                 provider,
                 plan,
@@ -633,8 +660,7 @@ impl Service {
             },
             Err(diagnostic) => {
                 let message = diagnostic.message(provider);
-                let previous = &self.snapshot[index];
-                if previous.windows.is_empty() {
+                if entry.usage.windows.is_empty() {
                     SubscriptionUsage {
                         provider,
                         plan: None,
@@ -645,19 +671,14 @@ impl Service {
                 } else {
                     SubscriptionUsage {
                         status: UsageStatus::Stale { message },
-                        ..previous.clone()
+                        ..entry.usage.clone()
                     }
                 }
             }
         };
-        if let Some(delay) = retry
-            && let Some(deadline) = Instant::now().checked_add(delay)
-        {
-            self.retry_at.insert(provider, deadline);
-        }
-        self.snapshot[index] = updated;
     }
 }
+
 fn provider_for_harness(provider: SubscriptionProvider, harness: &str) -> bool {
     match provider {
         SubscriptionProvider::Claude => matches!(harness, "claude" | "anthropic"),
@@ -668,6 +689,7 @@ fn provider_for_harness(provider: SubscriptionProvider, harness: &str) -> bool {
         SubscriptionProvider::Antigravity => matches!(harness, "agy" | "antigravity"),
     }
 }
+
 async fn http_get(
     url: &str,
     token: &str,
@@ -688,6 +710,7 @@ async fn http_get(
         .await
         .map_err(|_error| Diagnostic::Fixed("request failed"))
 }
+
 fn status_check(response: &reqwest::Response) -> Result<(), Diagnostic> {
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -699,11 +722,21 @@ fn status_check(response: &reqwest::Response) -> Result<(), Diagnostic> {
             .map(Duration::from_secs);
         return Err(Diagnostic::RateLimited(retry));
     }
-    status
-        .is_success()
-        .then_some(())
-        .ok_or(Diagnostic::Http(status.as_u16()))
+    if status.is_success() {
+        Ok(())
+    } else if status.is_client_error() {
+        Err(Diagnostic::Http(status.as_u16()))
+    } else {
+        Err(Diagnostic::Fixed("request failed"))
+    }
 }
+
 fn now_ms() -> i64 {
-    jiff::Timestamp::now().as_millisecond()
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
 }

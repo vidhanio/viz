@@ -1,0 +1,593 @@
+#![expect(
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    clippy::too_many_lines,
+    reason = "black-box test assertions extract expected wire variants and scenarios read in order"
+)]
+
+//! Black-box daemon coverage for bots, reminders, schedules, and home repos.
+
+mod common;
+
+use std::{
+    fmt::Write as _,
+    fs,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use common::{
+    Daemon, echo_harness, entries, init_home_repo, rpc_err, rpc_ok, send_turn, wait_turn,
+    wait_until,
+};
+use viz_protocol::{
+    EntryData, ErrorCode, Request, Response, ThreadId, Timer, TimerId, TurnOutcome, WaitOutcome,
+};
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("timestamp")
+}
+
+async fn home_thread(client: &viz_rpc::Client, handle: &str) -> ThreadId {
+    match rpc_ok(client, Request::WorkspaceSnapshot).await {
+        Response::WorkspaceSnapshot(snapshot) => snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.handle == handle)
+            .expect("configured bot")
+            .home_thread
+            .clone(),
+        other => panic!("expected snapshot: {other:?}"),
+    }
+}
+
+async fn timers(client: &viz_rpc::Client, bot: Option<&str>) -> Vec<Timer> {
+    match rpc_ok(
+        client,
+        Request::BotReminders {
+            bot: bot.map(str::to_owned),
+        },
+    )
+    .await
+    {
+        Response::Timers { timers } => timers,
+        other => panic!("expected timers: {other:?}"),
+    }
+}
+
+async fn remind(client: &viz_rpc::Client, timer: &Timer) -> Timer {
+    let response = rpc_ok(
+        client,
+        Request::BotRemind {
+            bot: timer.bot.clone(),
+            due_at: timer.due_at,
+            recurrence: timer.recurrence.clone(),
+            prompt: timer.prompt.clone(),
+            reply_to: timer.reply_to.clone(),
+        },
+    )
+    .await;
+    let Response::Timer(created) = response else {
+        panic!("expected timer: {response:?}");
+    };
+    created
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn timers_fire_overdue_recur_skip_stale_and_cancel() {
+    let extra = format!(
+        "{}[bots.one]\nharness = \"echo\"\n[bots.two]\nharness = \"echo\"\n",
+        echo_harness("")
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let one = home_thread(&client, "one").await;
+    let two = home_thread(&client, "two").await;
+    tokio::time::pause();
+    let busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let now = now_ms();
+
+    let overdue = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "one".to_owned(),
+            due_at: now - 120_000,
+            recurrence: None,
+            prompt: "overdue once".to_owned(),
+            reply_to: None,
+        },
+    )
+    .await;
+    let stale = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "one".to_owned(),
+            due_at: now - 120_000,
+            recurrence: Some("* * * * *".to_owned()),
+            prompt: "stale recurring".to_owned(),
+            reply_to: None,
+        },
+    )
+    .await;
+    let late = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "two".to_owned(),
+            due_at: now - 10_000,
+            recurrence: Some("* * * * *".to_owned()),
+            prompt: "late recurring".to_owned(),
+            reply_to: None,
+        },
+    )
+    .await;
+    let cancelled = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "two".to_owned(),
+            due_at: now - 10_000,
+            recurrence: None,
+            prompt: "canceled timer".to_owned(),
+            reply_to: None,
+        },
+    )
+    .await;
+    rpc_ok(
+        &client,
+        Request::BotCancelReminder {
+            id: cancelled.id.clone(),
+        },
+    )
+    .await;
+
+    tokio::time::advance(Duration::from_secs(30)).await;
+    for _ in 0..2_000 {
+        if entry_present(&client, &one, "overdue once").await
+            && entry_present(&client, &two, "late recurring").await
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(entry_present(&client, &one, "overdue once").await);
+    assert!(entry_present(&client, &two, "late recurring").await);
+    assert!(!entry_present(&client, &one, "stale recurring").await);
+    assert!(!entry_present(&client, &two, "canceled timer").await);
+    let one_timers = timers(&client, Some("one")).await;
+    assert_eq!(one_timers.len(), 1);
+    assert_eq!(one_timers[0].id, stale.id);
+    assert_eq!(one_timers[0].recurrence.as_deref(), Some("* * * * *"));
+    assert!(one_timers[0].due_at > now, "{:?}", one_timers[0]);
+    assert_eq!(one_timers[0].due_at % 60_000, 0);
+    let two_timers = timers(&client, Some("two")).await;
+    assert_eq!(two_timers.len(), 1);
+    assert_eq!(two_timers[0].id, late.id);
+    assert!(two_timers[0].due_at > now, "{:?}", two_timers[0]);
+    assert!(
+        timers(&client, None)
+            .await
+            .iter()
+            .all(|timer| { timer.id != overdue.id && timer.id != cancelled.id })
+    );
+
+    let prompt_count = |entries: &[viz_protocol::Entry], text: &str| {
+        entries
+            .iter()
+            .filter(|entry| matches!(&entry.data, EntryData::Prompt { text: prompt, .. } if prompt == text))
+            .count()
+    };
+    let before_one = prompt_count(&entries(&client, &one).await, "overdue once");
+    let before_two = prompt_count(&entries(&client, &two).await, "late recurring");
+    tokio::time::advance(Duration::from_secs(30)).await;
+    for _ in 0..2_000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        prompt_count(&entries(&client, &one).await, "overdue once"),
+        before_one
+    );
+    assert_eq!(
+        prompt_count(&entries(&client, &two).await, "late recurring"),
+        before_two
+    );
+    assert!(!entry_present(&client, &one, "stale recurring").await);
+
+    rpc_ok(&client, Request::BotCancelReminder { id: late.id }).await;
+    assert_eq!(timers(&client, Some("two")).await, Vec::new());
+    busy.abort();
+    server.shutdown().await;
+}
+
+async fn entry_present(client: &viz_rpc::Client, id: &ThreadId, text: &str) -> bool {
+    entries(client, id).await.iter().any(
+        |entry| matches!(&entry.data, EntryData::Prompt { text: prompt, .. } if prompt == text),
+    )
+}
+
+#[tokio::test]
+async fn bot_schedule_sync_is_idempotent_and_uncancellable() {
+    let config = |prompt: &str, keep: bool| {
+        let mut text = echo_harness("");
+        text.push_str("[bots.keeper]\nname = \"Keeper\"\nharness = \"echo\"\n");
+        if keep {
+            write!(
+                text,
+                "[[bots.keeper.schedule]]\nname = \"every-minute\"\ncron = \"* * * * *\"\nprompt = \"{prompt}\"\n"
+            )
+            .expect("format schedule");
+        }
+        text
+    };
+    let daemon = Daemon::new(&config("Check in.", true));
+    let before = now_ms();
+    let server = daemon.start_server().await;
+    let client = daemon.connect().await;
+    let snapshot = match rpc_ok(&client, Request::WorkspaceSnapshot).await {
+        Response::WorkspaceSnapshot(snapshot) => snapshot,
+        other => panic!("expected snapshot: {other:?}"),
+    };
+    let keeper = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "keeper")
+        .expect("keeper bot")
+        .home_thread
+        .clone();
+    let home_threads: Vec<_> = snapshot
+        .threads
+        .iter()
+        .filter(|thread| thread.bot.as_deref() == Some("keeper"))
+        .collect();
+    assert_eq!(home_threads.len(), 1);
+    assert_eq!(home_threads[0].title, "Keeper");
+    assert_eq!(home_threads[0].harness.as_deref(), Some("echo"));
+    assert!(home_threads[0].cwd.ends_with("bots/keeper"));
+    let now = now_ms();
+    let listed = timers(&client, None).await;
+    assert_eq!(listed.len(), 1);
+    let schedule = &listed[0];
+    assert_eq!(schedule.bot, "keeper");
+    assert_eq!(schedule.recurrence.as_deref(), Some("* * * * *"));
+    assert_eq!(schedule.prompt, "Check in.");
+    assert_eq!(schedule.reply_to, None);
+    assert!(schedule.due_at > before && schedule.due_at <= now + 60_000);
+    let schedule_id = schedule.id.clone();
+    let error = rpc_err(
+        &client,
+        Request::BotCancelReminder {
+            id: schedule_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(
+        error.message.contains("config-managed schedules"),
+        "{error}"
+    );
+    server.shutdown().await;
+
+    daemon.write_config(&config("Check in again.", true));
+    let server = daemon.start_server().await;
+    let client = daemon.connect().await;
+    let listed = timers(&client, Some("keeper")).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, schedule_id);
+    assert_eq!(listed[0].prompt, "Check in again.");
+    let snapshot = match rpc_ok(&client, Request::WorkspaceSnapshot).await {
+        Response::WorkspaceSnapshot(snapshot) => snapshot,
+        other => panic!("expected snapshot: {other:?}"),
+    };
+    assert_eq!(
+        snapshot
+            .threads
+            .iter()
+            .filter(|thread| thread.bot.as_deref() == Some("keeper"))
+            .count(),
+        1,
+        "restart must reuse the bot home thread"
+    );
+    assert_eq!(
+        snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.handle == "keeper")
+            .expect("keeper")
+            .home_thread,
+        keeper
+    );
+    let dynamic = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "keeper".to_owned(),
+            due_at: now_ms() + 1_000_000,
+            recurrence: Some("0 * * * *".to_owned()),
+            prompt: "Dynamic".to_owned(),
+            reply_to: None,
+        },
+    )
+    .await;
+    server.shutdown().await;
+
+    daemon.write_config(&config("", false));
+    let server = daemon.start_server().await;
+    let client = daemon.connect().await;
+    let listed = timers(&client, None).await;
+    assert_eq!(listed, vec![dynamic]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn reminder_validation_and_timer_listing() {
+    let extra = format!(
+        "{}[bots.keeper]\nharness = \"echo\"\n[bots.other]\nharness = \"echo\"\n",
+        echo_harness("")
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let bad = [
+        Request::BotRemind {
+            bot: "missing".to_owned(),
+            due_at: now_ms() + 1000,
+            recurrence: None,
+            prompt: "x".to_owned(),
+            reply_to: None,
+        },
+        Request::BotRemind {
+            bot: "keeper".to_owned(),
+            due_at: now_ms() + 1000,
+            recurrence: Some("0 0 * * * *".to_owned()),
+            prompt: "x".to_owned(),
+            reply_to: None,
+        },
+        Request::BotRemind {
+            bot: "keeper".to_owned(),
+            due_at: now_ms() + 1000,
+            recurrence: Some("not cron".to_owned()),
+            prompt: "x".to_owned(),
+            reply_to: None,
+        },
+        Request::BotRemind {
+            bot: "keeper".to_owned(),
+            due_at: now_ms() + 1000,
+            recurrence: None,
+            prompt: "x".to_owned(),
+            reply_to: Some("0".to_owned()),
+        },
+        Request::BotRemind {
+            bot: "keeper".to_owned(),
+            due_at: now_ms() + 1000,
+            recurrence: None,
+            prompt: "x".to_owned(),
+            reply_to: Some("not-a-channel".to_owned()),
+        },
+    ];
+    for request in bad {
+        let error = rpc_err(&client, request).await;
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+    }
+    let base = now_ms();
+    let first = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "keeper".to_owned(),
+            due_at: base + 3_000,
+            recurrence: Some("*/5 * * * *".to_owned()),
+            prompt: "later".to_owned(),
+            reply_to: Some("123456789012345678".to_owned()),
+        },
+    )
+    .await;
+    let second = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "keeper".to_owned(),
+            due_at: base + 1_000,
+            recurrence: None,
+            prompt: "soon".to_owned(),
+            reply_to: None,
+        },
+    )
+    .await;
+    let other = remind(
+        &client,
+        &Timer {
+            id: TimerId::new(),
+            bot: "other".to_owned(),
+            due_at: base + 2_000,
+            recurrence: None,
+            prompt: "other".to_owned(),
+            reply_to: None,
+        },
+    )
+    .await;
+    let all = timers(&client, None).await;
+    assert_eq!(
+        all.iter().map(|timer| timer.id.clone()).collect::<Vec<_>>(),
+        vec![second.id.clone(), other.id, first.id.clone()]
+    );
+    let keeper = timers(&client, Some("keeper")).await;
+    assert_eq!(
+        keeper
+            .iter()
+            .map(|timer| timer.id.clone())
+            .collect::<Vec<_>>(),
+        vec![second.id.clone(), first.id]
+    );
+    assert_eq!(keeper[1].reply_to.as_deref(), Some("123456789012345678"));
+    rpc_ok(
+        &client,
+        Request::BotCancelReminder {
+            id: second.id.clone(),
+        },
+    )
+    .await;
+    let missing = rpc_err(&client, Request::BotCancelReminder { id: TimerId::new() }).await;
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn bot_config_validation_rejects_bad_schedules() {
+    let bad_configs = [
+        format!(
+            "{}[bots.keeper]\n[[bots.keeper.schedule]]\nname = \"bad\"\ncron = \"0 0 * * * *\"\nprompt = \"Never.\"\n",
+            echo_harness("")
+        ),
+        format!(
+            "{}[bots.keeper]\n[[bots.keeper.schedule]]\nname = \"same\"\ncron = \"* * * * *\"\nprompt = \"One.\"\n[[bots.keeper.schedule]]\nname = \"same\"\ncron = \"*/2 * * * *\"\nprompt = \"Two.\"\n",
+            echo_harness("")
+        ),
+        format!(
+            "{}[bots.keeper]\n[[bots.keeper.schedule]]\nname = \"empty\"\ncron = \"* * * * *\"\nprompt = \"   \"\n",
+            echo_harness("")
+        ),
+    ];
+    for config in bad_configs {
+        let daemon = Daemon::new(&config);
+        assert!(
+            viz_server::Server::start(Some(&daemon.config))
+                .await
+                .is_err(),
+            "bad schedule config must fail startup: {config}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn home_commit_ordering_clean_homes_and_failure() {
+    let extra = format!(
+        "{}[bots.keeper]\nharness = \"echo\"\n[bots.clean]\nharness = \"echo\"\n",
+        echo_harness("")
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let keeper = home_thread(&client, "keeper").await;
+    let clean = home_thread(&client, "clean").await;
+    let keeper_home = daemon.state.join("bots/keeper");
+    let clean_home = daemon.state.join("bots/clean");
+    init_home_repo(&keeper_home);
+    init_home_repo(&clean_home);
+    fs::write(clean_home.join("SOUL.md"), "Initial.\n").expect("soul");
+    let _ = common::git(&clean_home, &["add", "SOUL.md"]);
+    let _ = common::git(&clean_home, &["commit", "--quiet", "-m", "Initial"]);
+
+    let first = send_turn(&client, &keeper, "remember one", Vec::new()).await;
+    let second = send_turn(&client, &keeper, "remember two", Vec::new()).await;
+    await_completion(&client, &keeper, &first.id).await;
+    await_completion(&client, &keeper, &second.id).await;
+    wait_until(Duration::from_secs(10), || {
+        let home = keeper_home.clone();
+        let expected = format!("Home turn {}", second.id);
+        async move { commit_exists(&home, &expected) }
+    })
+    .await;
+    let log = common::git(&keeper_home, &["log", "--format=%H%x00%s"]);
+    let entries: Vec<(String, String)> = log
+        .lines()
+        .filter_map(|line| line.split_once('\0'))
+        .map(|(hash, subject)| (hash.to_owned(), subject.to_owned()))
+        .collect();
+    let first_commit = entries
+        .iter()
+        .find(|(_, subject)| subject == &format!("Home turn {}", first.id))
+        .expect("first home commit");
+    let second_commit = entries
+        .iter()
+        .find(|(_, subject)| subject == &format!("Home turn {}", second.id))
+        .expect("second home commit");
+    let first_memory = common::git(
+        &keeper_home,
+        &["show", &format!("{}:MEMORY.md", first_commit.0)],
+    );
+    let second_memory = common::git(
+        &keeper_home,
+        &["show", &format!("{}:MEMORY.md", second_commit.0)],
+    );
+    assert!(first_memory.contains("one") && !first_memory.contains("two"));
+    assert!(second_memory.contains("one") && second_memory.contains("two"));
+    assert!(
+        entries
+            .iter()
+            .position(|(_, subject)| subject == &format!("Home turn {}", second.id))
+            < entries
+                .iter()
+                .position(|(_, subject)| subject == &format!("Home turn {}", first.id)),
+        "second commit must be newer than first"
+    );
+
+    let clean_turn = send_turn(&client, &clean, "NO_REPLY", Vec::new()).await;
+    await_completion(&client, &clean, &clean_turn.id).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let clean_log = common::git(&clean_home, &["log", "--format=%s"]);
+    assert_eq!(clean_log.trim(), "Initial", "clean home must not commit");
+
+    fs::write(keeper_home.join(".git/index.lock"), "locked").expect("lock");
+    let blocked = send_turn(&client, &keeper, "remember blocked", Vec::new()).await;
+    await_completion(&client, &keeper, &blocked.id).await;
+    let detail = common::thread_detail(&client, &keeper).await;
+    assert_eq!(detail.summary.status, viz_protocol::ThreadStatus::Idle);
+    assert!(
+        !commit_exists(&keeper_home, &format!("Home turn {}", blocked.id)),
+        "commit should fail while index.lock exists"
+    );
+    fs::remove_file(keeper_home.join(".git/index.lock")).expect("unlock");
+    let recovered = send_turn(&client, &keeper, "remember recovered", Vec::new()).await;
+    await_completion(&client, &keeper, &recovered.id).await;
+    wait_until(Duration::from_secs(10), || {
+        let home = keeper_home.clone();
+        let expected = format!("Home turn {}", recovered.id);
+        async move { commit_exists(&home, &expected) }
+    })
+    .await;
+    let recovered_commit = common::git(&keeper_home, &["rev-parse", "HEAD"]);
+    let memory = common::git(
+        &keeper_home,
+        &["show", &format!("{}:MEMORY.md", recovered_commit.trim())],
+    );
+    assert!(
+        memory.contains("blocked") && memory.contains("recovered"),
+        "{memory}"
+    );
+    server.shutdown().await;
+}
+
+async fn await_completion(
+    client: &viz_rpc::Client,
+    thread: &ThreadId,
+    turn: &viz_protocol::TurnId,
+) {
+    let outcome = wait_turn(client, thread, turn, 20_000).await;
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "turn failed: {outcome:?}"
+    );
+}
+
+fn commit_exists(home: &std::path::Path, expected: &str) -> bool {
+    let log = common::git(home, &["log", "--format=%s"]);
+    log.lines().any(|line| line == expected)
+}
