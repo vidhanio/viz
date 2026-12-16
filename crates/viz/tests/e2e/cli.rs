@@ -1,0 +1,480 @@
+//! Black-box CLI tests over the real binary and isolated daemons.
+
+use std::{fs, process::Command};
+
+use anyhow::{Context as _, Result, ensure};
+use serde_json::{Value, json};
+
+use super::support::Sandbox;
+
+const EXIT_QUESTION: i32 = 6;
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end CLI workflow reads in order"
+)]
+fn thread_lifecycle_and_json_shapes() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+
+    let detail = sandbox.json(&["thread", "launch", "--cwd", &work, "--title", "Smoke"])?;
+    ensure!(detail.is_object(), "thread detail is an object: {detail}");
+    ensure_eq(&detail["permissions"], &json!("ask"), "permissions")?;
+    let summary = &detail["summary"];
+    ensure_eq(&summary["title"], &json!("Smoke"), "title")?;
+    ensure_eq(&summary["repo"], &json!(work), "derived repo")?;
+    let thread = summary["id"].as_str().context("thread id")?.to_owned();
+    ensure!(thread.starts_with("thr_"), "thread id: {thread}");
+
+    let list = sandbox.json(&["thread", "list"])?;
+    let threads = list.as_array().context("thread list is an array")?;
+    ensure!(
+        threads
+            .iter()
+            .any(|row| row["id"] == thread && row["title"] == "Smoke"),
+        "launched thread missing from list: {list}"
+    );
+
+    let shown = sandbox.json(&["thread", "show", &thread])?;
+    for key in [
+        "summary",
+        "options",
+        "permissions",
+        "available_options",
+        "commands",
+        "pending_question",
+        "running_turn",
+        "queued_turns",
+    ] {
+        ensure!(
+            shown.get(key).is_some(),
+            "thread show missing {key}: {shown}"
+        );
+    }
+
+    let turn = sandbox.json(&["thread", "send", &thread, "hello"])?;
+    let turn_id = turn["id"].as_str().context("turn id")?;
+    ensure!(turn_id.starts_with("trn_"), "turn id: {turn_id}");
+    ensure_eq(&turn["thread_id"], &json!(thread), "turn thread")?;
+    ensure_eq(&turn["prompt"]["text"], &json!("hello"), "turn prompt")?;
+
+    let outcome = sandbox.json(&["thread", "wait", &thread, "--timeout", "20"])?;
+    ensure_eq(&outcome["outcome"], &json!("completed"), "wait outcome")?;
+    ensure_eq(&outcome["status"], &json!("completed"), "turn status")?;
+    ensure!(
+        outcome["answer"]
+            .as_str()
+            .is_some_and(|answer| answer.contains("echo: hello")),
+        "wait answer: {outcome}"
+    );
+
+    let page = sandbox.json(&["thread", "read", &thread])?;
+    ensure!(page["has_more"].is_boolean(), "read has_more: {page}");
+    let entries = page["entries"].as_array().context("entries array")?;
+    let prompt = entries
+        .iter()
+        .find(|entry| entry["data"]["kind"] == "prompt")
+        .context("prompt entry")?;
+    ensure_eq(&prompt["data"]["text"], &json!("hello"), "prompt entry")?;
+    let text = entries
+        .iter()
+        .find(|entry| entry["data"]["kind"] == "text")
+        .context("text entry")?;
+    ensure!(
+        text["data"]["text"]
+            .as_str()
+            .is_some_and(|answer| answer.contains("echo: hello")),
+        "text entry: {text}"
+    );
+
+    let hits = sandbox.json(&["search", "hello"])?;
+    ensure!(
+        hits.as_array().is_some_and(|hits| {
+            hits.iter()
+                .any(|hit| hit["thread_id"] == thread && hit["snippet"].is_string())
+        }),
+        "search hits: {hits}"
+    );
+
+    let harnesses = sandbox.json(&["harness", "list"])?;
+    let harnesses = harnesses.as_array().context("harness list array")?;
+    let echo = harnesses
+        .iter()
+        .find(|harness| harness["id"] == "echo")
+        .context("echo harness")?;
+    ensure_eq(&echo["default"], &json!(true), "echo default")?;
+
+    ensure_eq(&sandbox.json(&["remind", "list"])?, &json!([]), "reminders")?;
+
+    let overflow = sandbox.command_output(&[
+        "remind",
+        "add",
+        "--bot",
+        "keeper",
+        "--in",
+        "999999999999999999",
+        "hi",
+    ])?;
+    ensure!(!overflow.status.success(), "overflow reminder must fail");
+    ensure!(
+        String::from_utf8_lossy(&overflow.stderr).contains("overflows"),
+        "overflow stderr: {}",
+        String::from_utf8_lossy(&overflow.stderr)
+    );
+
+    let environments = sandbox.json(&["env", "list"])?;
+    ensure!(
+        environments.as_array().is_some_and(|environments| {
+            environments
+                .iter()
+                .any(|environment| environment["name"] == "local" && environment["local"] == true)
+        }),
+        "env list: {environments}"
+    );
+
+    let repos = sandbox.json(&["repo", "list"])?;
+    ensure!(
+        repos.as_array().is_some_and(|repos| {
+            repos
+                .iter()
+                .any(|repo| repo["repo"] == work && repo["thread_count"] == 1)
+        }),
+        "repo list: {repos}"
+    );
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one peer-routing workflow reads in order"
+)]
+fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
+    let local = Sandbox::start()?;
+    let other = Sandbox::start()?;
+    local.add_environment("other", &other)?;
+    let local_work = local.work_str();
+    let other_work = other.work_str();
+    git(&other_work, &["init", "-q", "-b", "main"])?;
+
+    let local_id = local.launch(&local_work)?;
+    let remote_detail = local.json(&[
+        "--on",
+        "other",
+        "thread",
+        "launch",
+        "--cwd",
+        &other_work,
+        "--title",
+        "Remote",
+    ])?;
+    let remote_id = remote_detail["summary"]["id"]
+        .as_str()
+        .context("remote thread id")?
+        .to_owned();
+
+    let other_list = other.json(&["thread", "list"])?;
+    ensure!(
+        other_list
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == remote_id)),
+        "remote launch did not reach second daemon: {other_list}"
+    );
+    let local_list = local.json(&["thread", "list"])?;
+    ensure!(
+        local_list
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == local_id)
+                && rows.iter().all(|row| row["id"] != remote_id)),
+        "local list contamination: {local_list}"
+    );
+
+    let explicit_local = local.json(&["--on", "local", "thread", "list"])?;
+    ensure!(
+        explicit_local.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| row["id"] == local_id)
+                && rows.iter().all(|row| row["id"] != remote_id)
+        }),
+        "--on local must select the local daemon: {explicit_local}"
+    );
+    let peer = local.json(&["--on", "other", "thread", "list"])?;
+    ensure!(
+        peer.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| row["id"] == remote_id)
+                && rows.iter().all(|row| row["id"] != local_id)
+        }),
+        "--on other must select the peer daemon: {peer}"
+    );
+
+    let environments = local.json(&["env", "list"])?;
+    let environments = environments.as_array().context("env list array")?;
+    let other_entry = environments
+        .iter()
+        .find(|entry| entry["name"] == "other")
+        .context("other environment entry")?;
+    ensure_eq(
+        &other_entry["endpoint"],
+        &json!(other.endpoint()?),
+        "other endpoint",
+    )?;
+    ensure_eq(&other_entry["local"], &json!(false), "other local flag")?;
+
+    let relative = local.command_output(&["--on", "other", "thread", "launch", "--cwd", "."])?;
+    ensure!(!relative.status.success(), "remote relative cwd must fail");
+    ensure!(
+        String::from_utf8_lossy(&relative.stderr).contains("absolute"),
+        "remote relative stderr: {}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    let implicit_cwd = local.command_output(&["--on", "other", "repo", "status"])?;
+    ensure!(
+        !implicit_cwd.status.success(),
+        "remote cwd default must fail"
+    );
+
+    let status = local.json(&["--on", "other", "repo", "status", &remote_id])?;
+    ensure_eq(&status["branch"], &json!("main"), "remote thread target")?;
+    Ok(())
+}
+
+#[test]
+fn permission_and_form_questions_round_trip() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+
+    sandbox.json(&["thread", "send", &thread, "approve-choices"])?;
+    let question = pending_question(&sandbox, &thread)?;
+    ensure_eq(&question["kind"], &json!("permission"), "permission kind")?;
+    ensure_eq(
+        &question["title"],
+        &json!("Allow Fixture action?"),
+        "permission title",
+    )?;
+    let request = question["id"].as_str().context("request id")?;
+    let option = question["options"]
+        .as_array()
+        .context("permission options")?
+        .iter()
+        .find(|option| option["kind"] == "allow_once")
+        .context("allow_once option")?["id"]
+        .as_str()
+        .context("option id")?
+        .to_owned();
+    let answered = sandbox.json(&["thread", "answer", &thread, request, "--option", &option])?;
+    ensure_eq(&answered, &json!({"kind": "ok"}), "answer acknowledgement")?;
+    let outcome = wait_completed(&sandbox, &thread)?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: outcome=allow"),
+        "permission answer",
+    )?;
+
+    sandbox.json(&["thread", "send", &thread, "ask"])?;
+    let question = pending_question(&sandbox, &thread)?;
+    ensure_eq(&question["kind"], &json!("form"), "form kind")?;
+    ensure_eq(&question["message"], &json!("Which color?"), "form message")?;
+    let request = question["id"].as_str().context("form request id")?;
+    sandbox.json(&["thread", "answer", &thread, request, "--field", "color=red"])?;
+    let outcome = wait_completed(&sandbox, &thread)?;
+    ensure_eq(&outcome["answer"], &json!("echo: color red"), "form answer")?;
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one answer-validation workflow reads in order"
+)]
+fn answers_cover_empty_forms_typed_json_and_validation() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+
+    sandbox.json(&["thread", "send", &thread, "ask-typed"])?;
+    let question = pending_question(&sandbox, &thread)?;
+    let request = question["id"].as_str().context("typed request id")?;
+    sandbox.json(&[
+        "thread",
+        "answer",
+        &thread,
+        request,
+        "--json-field",
+        "ratio=1.5",
+        "--json-field",
+        "tags=[\"alpha\"]",
+        "--field",
+        "note=blue",
+    ])?;
+    let outcome = wait_completed(&sandbox, &thread)?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: typed ratio=1.5 tags=alpha note=blue"),
+        "typed answer",
+    )?;
+
+    sandbox.json(&["thread", "send", &thread, "ask-empty"])?;
+    let question = pending_question(&sandbox, &thread)?;
+    ensure_eq(
+        &question["fields"].as_array().map(Vec::len),
+        &Some(0),
+        "empty form fields",
+    )?;
+    let request = question["id"].as_str().context("empty request id")?;
+    sandbox.json(&["thread", "answer", &thread, request])?;
+    let outcome = wait_completed(&sandbox, &thread)?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: empty accept"),
+        "empty form",
+    )?;
+
+    let duplicate = sandbox.command_output(&[
+        "thread",
+        "answer",
+        &thread,
+        "req_01900000-0000-7000-8000-000000000000",
+        "--field",
+        "color=red",
+        "--field",
+        "color=blue",
+    ])?;
+    ensure!(!duplicate.status.success(), "duplicate field must fail");
+    ensure!(
+        String::from_utf8_lossy(&duplicate.stderr).contains("given more than once"),
+        "duplicate stderr: {}",
+        String::from_utf8_lossy(&duplicate.stderr)
+    );
+
+    let conflicting = sandbox.command_output(&[
+        "thread",
+        "answer",
+        &thread,
+        "req_01900000-0000-7000-8000-000000000000",
+        "--option",
+        "allow",
+        "--decline",
+    ])?;
+    ensure!(!conflicting.status.success(), "conflicting modes must fail");
+    Ok(())
+}
+
+#[test]
+fn failed_wait_human_output_keeps_partial_text() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+    sandbox.json(&["thread", "send", &thread, "crash"])?;
+    let output = sandbox.command_output(&["thread", "wait", &thread, "--timeout", "20"])?;
+    ensure_eq(&output.status.code(), &Some(3), "failed wait exit code")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        stdout.contains("failed:"),
+        "failed outcome missing: {stdout}"
+    );
+    ensure!(
+        stdout.contains("partial answer:\nbefore crash"),
+        "partial answer missing: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stopped_turn_wait_exits_cancelled() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+
+    sandbox.json(&["thread", "send", &thread, "wait-cancel"])?;
+    let stop = sandbox.command_output(&["thread", "stop", &thread])?;
+    ensure!(stop.status.success(), "stop failed");
+    ensure!(
+        String::from_utf8_lossy(&stop.stdout).contains("stop requested"),
+        "stop text: {}",
+        String::from_utf8_lossy(&stop.stdout)
+    );
+    let (code, outcome) = sandbox.json_status(&["thread", "wait", &thread, "--timeout", "20"])?;
+    ensure_eq(&code, &4, "cancelled exit code")?;
+    ensure_eq(&outcome["outcome"], &json!("completed"), "wait outcome")?;
+    ensure_eq(&outcome["status"], &json!("cancelled"), "turn status")?;
+    Ok(())
+}
+
+#[test]
+fn repo_status_and_diff_read_the_checkout() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    git(&work, &["init", "-q", "-b", "main"])?;
+    fs::write(sandbox.work().join("note.txt"), "one\n")?;
+    git(&work, &["add", "note.txt"])?;
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )?;
+    fs::write(sandbox.work().join("note.txt"), "two\n")?;
+
+    let status = sandbox.json(&["repo", "status", &work])?;
+    ensure_eq(&status["branch"], &json!("main"), "git branch")?;
+    ensure!(
+        status["files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| {
+                file["path"] == "note.txt"
+                    && file["status"] == "modified"
+                    && file["staged"] == false
+            })),
+        "git status files: {status}"
+    );
+
+    let diff = sandbox.json(&["repo", "diff", &work])?;
+    let patch = diff["patch"].as_str().context("diff patch")?;
+    ensure!(
+        patch.contains("note.txt") && patch.contains("+two"),
+        "diff patch: {patch}"
+    );
+    Ok(())
+}
+
+fn pending_question(sandbox: &Sandbox, thread: &str) -> Result<Value> {
+    let (code, outcome) = sandbox.json_status(&["thread", "wait", thread, "--timeout", "20"])?;
+    ensure_eq(&code, &EXIT_QUESTION, "question exit code")?;
+    ensure_eq(
+        &outcome["outcome"],
+        &json!("waiting_question"),
+        "question outcome",
+    )?;
+    Ok(outcome["question"].clone())
+}
+
+fn wait_completed(sandbox: &Sandbox, thread: &str) -> Result<Value> {
+    let outcome = sandbox.json(&["thread", "wait", thread, "--timeout", "20"])?;
+    ensure_eq(&outcome["outcome"], &json!("completed"), "wait outcome")?;
+    Ok(outcome)
+}
+
+fn git(work: &str, args: &[&str]) -> Result<()> {
+    let mut command = Command::new("git");
+    command.current_dir(work).args(args);
+    let output = command.output().context("run git")?;
+    ensure!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn ensure_eq<T: PartialEq + std::fmt::Debug>(left: &T, right: &T, what: &str) -> Result<()> {
+    ensure!(left == right, "{what}: expected {right:?}, got {left:?}");
+    Ok(())
+}

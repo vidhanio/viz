@@ -1,0 +1,288 @@
+//! Isolated daemon + real `viz` binary harness for the E2E tests.
+
+use std::{
+    fs,
+    io::{BufRead as _, BufReader, Write as _},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use serde_json::Value;
+use tempfile::TempDir;
+
+const STARTUP: Duration = Duration::from_secs(15);
+
+pub struct Sandbox {
+    dir: TempDir,
+    config: PathBuf,
+    socket: PathBuf,
+    work: PathBuf,
+    log: PathBuf,
+    daemon: Option<Child>,
+}
+
+impl Sandbox {
+    pub fn start() -> Result<Self> {
+        let mut sandbox = Self::new()?;
+        sandbox.spawn_daemon()?;
+        Ok(sandbox)
+    }
+
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir().context("create temp directory")?;
+        let root = dir.path();
+        let socket = root.join("rpc.sock");
+        let state = root.join("state");
+        let work = root.join("work");
+        fs::create_dir(&work).context("create work directory")?;
+        for subdir in ["home", "xdg-config", "xdg-state", "xdg-runtime"] {
+            fs::create_dir(root.join(subdir)).context("create sandbox directory")?;
+        }
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+        let config = root.join("config.toml");
+        let text = format!(
+            "[server]\nenvironment = \"test\"\nsocket = {}\nstate_dir = {}\n\n\
+             [server.harnesses.echo]\nname = \"Echo fixture\"\ncommand = \"python3\"\nargs = [{}]\n",
+            toml_string(&socket)?,
+            toml_string(&state)?,
+            toml_string(&fixture)?,
+        );
+        fs::write(&config, text).context("write sandbox config")?;
+        let log = root.join("server.log");
+        Ok(Self {
+            dir,
+            config,
+            socket,
+            work,
+            log,
+            daemon: None,
+        })
+    }
+
+    fn spawn_daemon(&mut self) -> Result<()> {
+        let log = fs::File::create(&self.log).context("create daemon log")?;
+        let mut command = self.base_command();
+        command.arg("--config").arg(&self.config).arg("server");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        self.daemon = Some(command.spawn().context("spawn viz server")?);
+        self.wait_ready()
+    }
+
+    fn wait_ready(&mut self) -> Result<()> {
+        let deadline = Instant::now() + STARTUP;
+        loop {
+            if UnixStream::connect(&self.socket).is_ok() {
+                return Ok(());
+            }
+            let daemon = self.daemon.as_mut().context("daemon was not spawned")?;
+            if let Some(status) = daemon.try_wait().context("check daemon")? {
+                bail!(
+                    "viz server exited early with {status}; log:\n{}",
+                    self.log_text()
+                );
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "viz server did not bind {}; log:\n{}",
+                    self.socket.display(),
+                    self.log_text()
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn base_command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_viz"));
+        command.current_dir(&self.work);
+        command.env_clear();
+        let root = self.dir.path();
+        command.env("HOME", root.join("home"));
+        command.env("XDG_CONFIG_HOME", root.join("xdg-config"));
+        command.env("XDG_STATE_HOME", root.join("xdg-state"));
+        command.env("XDG_RUNTIME_DIR", root.join("xdg-runtime"));
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        command
+    }
+
+    pub fn work(&self) -> &Path {
+        &self.work
+    }
+
+    pub fn work_str(&self) -> String {
+        self.work.to_string_lossy().into_owned()
+    }
+
+    pub fn endpoint(&self) -> Result<String> {
+        Ok(format!(
+            "unix:{}",
+            self.socket.to_str().context("socket UTF-8")?
+        ))
+    }
+
+    pub fn append_config(&self, extra: &str) -> Result<()> {
+        let mut text = fs::read_to_string(&self.config)?;
+        text.push_str(extra);
+        fs::write(&self.config, text).context("update sandbox config")?;
+        Ok(())
+    }
+
+    pub fn add_environment(&self, name: &str, target: &Self) -> Result<()> {
+        let endpoint = serde_json::to_string(&target.endpoint()?)?;
+        self.append_config(&format!("\n[environments.{name}]\nendpoint = {endpoint}\n"))
+    }
+
+    pub fn launch(&self, work: &str) -> Result<String> {
+        let detail = self.json(&["thread", "launch", "--cwd", work])?;
+        Ok(detail["summary"]["id"]
+            .as_str()
+            .context("thread id")?
+            .to_owned())
+    }
+
+    pub fn command_output(&self, args: &[&str]) -> Result<std::process::Output> {
+        self.command(false, args)
+            .output()
+            .with_context(|| format!("run viz {args:?}"))
+    }
+
+    fn command(&self, json: bool, args: &[&str]) -> Command {
+        let mut command = self.base_command();
+        command.arg("--config").arg(&self.config);
+        if json {
+            command.arg("--json");
+        }
+        command.args(args);
+        command
+    }
+
+    pub fn json_status(&self, args: &[&str]) -> Result<(i32, Value)> {
+        let output = self
+            .command(true, args)
+            .output()
+            .with_context(|| format!("run viz --json {args:?}"))?;
+        let code = output.status.code().unwrap_or(-1);
+        let value: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+            format!(
+                "parse JSON from viz --json {args:?} (exit {code}); stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+        Ok((code, value))
+    }
+
+    pub fn json(&self, args: &[&str]) -> Result<Value> {
+        let (code, value) = self.json_status(args)?;
+        ensure!(code == 0, "viz --json {args:?} exited {code}: {value}");
+        Ok(value)
+    }
+
+    pub fn mcp(&self, thread: &str) -> Result<McpProcess> {
+        let log = fs::OpenOptions::new()
+            .append(true)
+            .open(&self.log)
+            .context("open daemon log for mcp stderr")?;
+        let mut command = self.base_command();
+        command
+            .arg("--config")
+            .arg(&self.config)
+            .arg("mcp")
+            .arg("--thread")
+            .arg(thread);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log));
+        let mut child = command.spawn().context("spawn viz mcp")?;
+        let stdin = child.stdin.take().context("mcp stdin")?;
+        let stdout = child.stdout.take().context("mcp stdout")?;
+        Ok(McpProcess {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            next: 0,
+        })
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if let Some(mut daemon) = self.daemon.take() {
+            drop(daemon.kill());
+            drop(daemon.wait());
+        }
+    }
+}
+
+pub struct McpProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next: u64,
+}
+
+impl McpProcess {
+    pub fn request(&mut self, method: &str, params: &Value) -> Result<Value> {
+        self.next += 1;
+        let id = self.next;
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let stdin = self.stdin.as_mut().context("mcp stdin is closed")?;
+        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+        stdin.flush()?;
+        loop {
+            let mut line = String::new();
+            let read = self.stdout.read_line(&mut line)?;
+            ensure!(read > 0, "viz mcp closed before answering {method}");
+            let reply: Value = serde_json::from_str(&line)?;
+            if reply.get("id").and_then(Value::as_u64) == Some(id) {
+                return Ok(reply);
+            }
+        }
+    }
+
+    pub fn notify(&mut self, method: &str) -> Result<()> {
+        let notification = serde_json::json!({"jsonrpc": "2.0", "method": method});
+        let stdin = self.stdin.as_mut().context("mcp stdin is closed")?;
+        writeln!(stdin, "{}", serde_json::to_string(&notification)?)?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    pub fn close(mut self) -> Result<()> {
+        drop(self.stdin.take());
+        let status = self.child.wait().context("wait for viz mcp")?;
+        ensure!(status.success(), "viz mcp exited with {status}");
+        Ok(())
+    }
+}
+
+impl Drop for McpProcess {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+fn toml_string(value: &Path) -> Result<String> {
+    let text = value.to_str().context("sandbox path is not UTF-8")?;
+    Ok(serde_json::to_string(text)?)
+}

@@ -424,6 +424,8 @@ def dispatch(method, params):
             return ask_then_end(params["sessionId"])
         if prompt == "ask-typed":
             prompt = ask_typed(params["sessionId"])
+        if prompt == "ask-empty":
+            prompt = ask_empty(params["sessionId"])
         if prompt == "crash":
             update(params["sessionId"], {
                 "sessionUpdate": "agent_message_chunk",
@@ -1584,6 +1586,23 @@ def ask_typed(session_id):
         f"typed ratio={content['ratio']} tags={','.join(content['tags'])} "
         f"note={content['note']}"
     )
+
+
+def ask_empty(session_id):
+    """Asks an empty form and reports whether the client accepted it empty."""
+    send({
+        "id": "fixture-empty",
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "sessionId": session_id,
+            "message": "Anything else?",
+            "requestedSchema": {"type": "object", "properties": {}},
+        },
+    })
+    reply = json.loads(next(sys.stdin))
+    result = reply.get("result", {})
+    return f"empty {result.get('action')}"
 
 
 def ask(session_id, busy_until=None):
