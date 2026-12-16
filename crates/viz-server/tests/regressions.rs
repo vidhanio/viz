@@ -496,6 +496,7 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         panic!("expected timer");
     };
 
+    let _ = rpc_ok(&client, Request::ThreadGet { id: one.clone() }).await;
     tokio::time::pause();
     let busy = tokio::spawn(async {
         loop {
@@ -514,12 +515,14 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         .await
         .expect("disable fk");
     let hidden = format!("{one}-hidden");
-    sqlx::query("UPDATE threads SET id = ?1 WHERE id = ?2")
+    let hidden_rows = sqlx::query("UPDATE threads SET id = ?1 WHERE id = ?2")
         .bind(&hidden)
         .bind(one.as_str())
         .execute(&mut conn)
         .await
-        .expect("hide home");
+        .expect("hide home")
+        .rows_affected();
+    assert_eq!(hidden_rows, 1, "hidden home row");
     tokio::time::advance(Duration::from_secs(30)).await;
     let mut saw_probe = false;
     for _ in 0..2_000 {
@@ -548,12 +551,14 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         !timers.iter().any(|timer| timer.id == canceled.id),
         "canceled timer is still listed"
     );
-    sqlx::query("UPDATE threads SET id = ?2 WHERE id = ?1")
+    let restored_rows = sqlx::query("UPDATE threads SET id = ?2 WHERE id = ?1")
         .bind(&hidden)
         .bind(one.as_str())
         .execute(&mut conn)
         .await
-        .expect("restore home");
+        .expect("restore home")
+        .rows_affected();
+    assert_eq!(restored_rows, 1, "restored home row");
     drop(conn);
     tokio::time::advance(Duration::from_secs(30)).await;
     let mut saw_retry = false;
