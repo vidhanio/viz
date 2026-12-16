@@ -160,6 +160,9 @@ async fn run_older_anchor_case(use_pageup: bool) -> Result<(), TuiError> {
     for _ in 0..3 {
         app.wheel(40, 10, true);
     }
+    for _ in 0..2 {
+        app.key(KeyCode::Char('g'));
+    }
     app.wait_quiet().await;
     entries_tx.send(true).expect("release older page");
     let after = app
@@ -441,6 +444,14 @@ async fn delayed_new_completion_keeps_origin_identity() -> Result<(), TuiError> 
     );
     assert_eq!(app.daemon.wait_thread_count(3).await.len(), 3);
     let _ = beta;
+    app.click_sidebar_row("Alpha");
+    app.wait_text("Alpha · idle").await;
+    let frame = app.last.as_ref().expect("frame");
+    assert!(
+        !frame.raw.contains("/new behind"),
+        "completed command leaked into origin draft:\n{}",
+        frame.raw
+    );
     app.shutdown_ok().await;
     Ok(())
 }
@@ -821,6 +832,9 @@ async fn older_history_load_anchors_visible_entry() -> Result<(), TuiError> {
         .await;
     for _ in 0..3 {
         app.wheel(40, 10, true);
+    }
+    for _ in 0..2 {
+        app.key(KeyCode::Char('g'));
     }
     app.wait_quiet().await;
     entries_tx.send(true).expect("release older page");
@@ -1467,6 +1481,183 @@ async fn failed_new_launch_preserves_pending_command_text() -> Result<(), TuiErr
         frame.raw
     );
     assert!(app.daemon.client.snapshot().workspace.threads().is_empty());
+    app.shutdown_ok().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_draft_binding_keeps_selection_and_unbound_edit() -> Result<(), TuiError> {
+    let daemon = TestDaemon::start(&[]).await;
+    let work = daemon.work.clone();
+    let alpha = daemon.launch(&work, "Alpha", None).await;
+    let beta = daemon.launch(&work, "Beta", None).await;
+    let drafts = daemon.drafts();
+    fs::create_dir_all(&drafts).expect("drafts dir");
+    let alpha_draft = drafts.join(format!("{alpha}.md"));
+    fs::write(&alpha_draft, "alpha secret").expect("seed unreadable draft");
+    fs::set_permissions(&alpha_draft, fs::Permissions::from_mode(0o000))
+        .expect("make draft unreadable");
+    let missing = ThreadId::new();
+    let mut app = TuiHarness::new(daemon, Some(missing), None, 80, 24, None).await;
+    app.wait_text("thread not found").await;
+    app.wait_quiet().await;
+    assert!(
+        app.last
+            .as_ref()
+            .expect("frame")
+            .text
+            .contains("no thread selected")
+    );
+    app.type_text("keep me");
+    app.wait_frame(|frame| frame.raw.contains("keep me")).await;
+    app.click_sidebar_row("Alpha");
+    app.wait_text("draft:").await;
+    app.wait_quiet().await;
+    let frame = app.last.as_ref().expect("frame");
+    assert!(
+        frame.text.contains("no thread selected"),
+        "selection changed on failed bind:\n{}",
+        frame.raw
+    );
+    assert!(
+        frame.raw.contains("keep me"),
+        "unbound edit lost:\n{}",
+        frame.raw
+    );
+    fs::set_permissions(&alpha_draft, fs::Permissions::from_mode(0o600))
+        .expect("restore draft permissions");
+    assert_eq!(
+        fs::read_to_string(&alpha_draft).expect("read original draft"),
+        "alpha secret"
+    );
+    app.click_sidebar_row("Beta");
+    app.wait_frame(|frame| frame.text.contains("Beta · idle") && frame.raw.contains("keep me"))
+        .await;
+    let beta_draft = app.daemon.drafts().join(format!("{beta}.md"));
+    wait_draft(&beta_draft, "keep me").await;
+    app.shutdown_ok().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_new_failure_after_switch_restores_only_at_origin() -> Result<(), TuiError> {
+    let daemon = TestDaemon::start(&[]).await;
+    let work = daemon.work.clone();
+    let alpha = daemon.launch(&work, "Alpha", None).await;
+    let beta = daemon.launch(&work, "Beta", None).await;
+    let (fail_tx, fail_rx) = gate();
+    let spec = ProxySpec {
+        launch_failures: 1,
+        launch_failure_gate: Some(fail_rx),
+        ..ProxySpec::default()
+    };
+    let mut app = TuiHarness::new(daemon, Some(alpha.clone()), None, 80, 24, Some(spec)).await;
+    app.wait_text("Alpha · idle").await;
+    app.type_text("/new hello");
+    app.key(KeyCode::Enter);
+    app.wait_proxy(ProxyMethod::Launch).await;
+    app.click_sidebar_row("Beta");
+    app.wait_text("Beta · idle").await;
+    app.wait_quiet().await;
+    let frame = app.last.as_ref().expect("frame");
+    assert!(
+        !frame.raw.contains("/new hello"),
+        "pending command leaked into Beta before failure:\n{}",
+        frame.raw
+    );
+    fail_tx.send(true).expect("release launch failure");
+    app.wait_text("new thread:").await;
+    app.wait_quiet().await;
+    let frame = app.last.as_ref().expect("frame");
+    assert!(frame.text.contains("Beta · idle"), "{}", frame.raw);
+    assert!(
+        !frame.raw.contains("/new hello"),
+        "failed command restored into Beta:\n{}",
+        frame.raw
+    );
+    assert!(!app.daemon.drafts().join(format!("{beta}.md")).exists());
+    app.click_sidebar_row("Alpha");
+    app.wait_text("Alpha · idle").await;
+    app.wait_frame(|frame| frame.raw.contains("/new hello"))
+        .await;
+    app.shutdown_ok().await;
+    Ok(())
+}
+
+async fn run_identical_live_source_case(live: &str) -> Result<(), TuiError> {
+    let daemon = TestDaemon::start(&[]).await;
+    let alpha = daemon.launch(&daemon.work.clone(), "Alpha", None).await;
+    let draft = daemon.drafts().join(format!("{alpha}.md"));
+    fs::create_dir_all(daemon.drafts()).expect("drafts dir");
+    fs::write(&draft, "saved work").expect("seed draft");
+    let (snapshot_tx, snapshot_rx) = gate();
+    let spec = ProxySpec {
+        snapshot_gate: Some(snapshot_rx),
+        ..ProxySpec::default()
+    };
+    let mut app = TuiHarness::new(
+        daemon,
+        Some(alpha),
+        Some("review".to_owned()),
+        80,
+        24,
+        Some(spec),
+    )
+    .await;
+    app.wait_proxy(ProxyMethod::Snapshot).await;
+    app.type_text(live);
+    app.wait_frame(|frame| frame.raw.contains(live)).await;
+    snapshot_tx.send(true).expect("release snapshot");
+    app.wait_frame(|frame| {
+        frame.text.contains("Alpha · idle")
+            && frame.raw.contains("saved work")
+            && frame.raw.contains("CLI prompt merged")
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(&draft).expect("merged draft"),
+        "review\nsaved work"
+    );
+    app.shutdown_ok().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identical_live_and_cli_prompt_not_duplicated() -> Result<(), TuiError> {
+    run_identical_live_source_case("review").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identical_live_and_saved_draft_not_duplicated() -> Result<(), TuiError> {
+    run_identical_live_source_case("saved work").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn form_accepts_shifted_backtab_focus() -> Result<(), TuiError> {
+    let daemon = TestDaemon::start(&[]).await;
+    let id = daemon
+        .launch(&daemon.work.clone(), "BackTab", Some("ask-typed"))
+        .await;
+    daemon
+        .wait_thread(&id, "pending typed form", |detail| {
+            detail.pending_question.is_some()
+        })
+        .await;
+    let mut app = TuiHarness::new(daemon, Some(id.clone()), None, 80, 24, None).await;
+    app.wait_frame(|frame| frame.text.contains("Typed values?") && frame.raw.contains("> * Note:"))
+        .await;
+    app.key(KeyCode::Tab);
+    app.wait_frame(|frame| frame.raw.contains("> * Ratio:"))
+        .await;
+    app.key_mod(KeyCode::BackTab, KeyModifiers::SHIFT);
+    app.wait_frame(|frame| frame.raw.contains("> * Note:"))
+        .await;
+    app.key(KeyCode::Esc);
+    app.daemon
+        .wait_thread(&id, "form cancelled", |detail| {
+            detail.pending_question.is_none() && detail.running_turn.is_none()
+        })
+        .await;
     app.shutdown_ok().await;
     Ok(())
 }

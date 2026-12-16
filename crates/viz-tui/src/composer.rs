@@ -47,13 +47,7 @@ impl Composer {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        let lines: Vec<String> = text::sanitize_content(text)
-            .split('\n')
-            .map(ToOwned::to_owned)
-            .collect();
-        let row = lines.len().saturating_sub(1);
-        let col = lines[row].chars().count();
-        self.textarea.set_lines(lines, (row, col));
+        self.replace_lines(text, (usize::MAX, usize::MAX));
     }
 
     pub fn clear(&mut self) {
@@ -63,7 +57,11 @@ impl Composer {
     /// Replaces composer content while keeping the caret's coordinates relative
     /// to the user's live edit.
     pub fn replace_text_keeping_caret(&mut self, text: &str) {
-        let (row, col) = self.textarea.cursor();
+        let cursor = self.textarea.cursor();
+        self.replace_lines(text, cursor);
+    }
+
+    fn replace_lines(&mut self, text: &str, (row, col): (usize, usize)) {
         let lines: Vec<String> = text::sanitize_content(text)
             .split('\n')
             .map(ToOwned::to_owned)

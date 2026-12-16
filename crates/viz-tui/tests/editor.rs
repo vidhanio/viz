@@ -1,5 +1,4 @@
-//! Plain composer editing, mouse positioning, and `$EDITOR` handoff through
-//! the real runtime seam.
+//! Plain composer editing and mouse positioning through the real runtime seam.
 #![expect(
     clippy::panic,
     clippy::wildcard_enum_match_arm,
@@ -103,7 +102,16 @@ async fn plain_editing_keys_and_newlines() -> Result<(), TuiError> {
     // tui-textarea defaults for undo/redo.
     app.type_text("abc");
     app.key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    let frame = app
+        .wait_frame(|frame| frame.raw.contains("Type a message"))
+        .await;
+    assert!(
+        !frame.raw.contains("abc"),
+        "undo left text behind:\n{}",
+        frame.raw
+    );
     app.key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    app.wait_frame(|frame| frame.raw.contains("abc")).await;
     submit_and_expect(&mut app, &id, 5, "abc").await;
 
     app.shutdown_ok().await;
@@ -173,61 +181,6 @@ async fn composer_click_places_caret() -> Result<(), TuiError> {
     app.click(column.saturating_add(2), row);
     app.type_text("X");
     submit_and_expect(&mut app, &id, 1, "heXllo").await;
-    app.shutdown_ok().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    unsafe_code,
-    reason = "this isolated test process sets VISUAL to its editor fixture"
-)]
-async fn external_editor_handoff_rewrites_composer_and_draft() -> Result<(), TuiError> {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/editor.sh");
-    // SAFETY: nextest runs each integration test in its own process, and no
-    // other test reads VISUAL.
-    unsafe {
-        std::env::set_var("VISUAL", &script);
-    }
-    let daemon = TestDaemon::start(&[]).await;
-    let id = daemon.launch(&daemon.work.clone(), "Editor", None).await;
-    let draft = daemon.drafts().join(format!("{id}.md"));
-    let mut app = TuiHarness::new(daemon, Some(id.clone()), None, 80, 24, None).await;
-    app.wait_text("Editor · idle").await;
-    app.type_text("before");
-    app.wait_frame(|frame| frame.raw.contains("before")).await;
-    app.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
-    let frame = app
-        .wait_frame(|frame| {
-            frame.raw.contains("edited via editor")
-                && frame.raw.contains("second line")
-                && frame.raw.contains("Ctrl+G")
-        })
-        .await;
-    assert!(frame.raw.contains("edited via editor"), "{}", frame.raw);
-    let raw = app.wait_raw_contains(b"<resume>").await;
-    let suspend = raw
-        .windows(b"<suspend>".len())
-        .position(|window| window == b"<suspend>")
-        .expect("suspend marker");
-    let resume = raw
-        .windows(b"<resume>".len())
-        .position(|window| window == b"<resume>")
-        .expect("resume marker");
-    assert!(suspend < resume, "suspend/resume order: {raw:?}");
-    timeout(Duration::from_secs(10), async {
-        loop {
-            if std::fs::read_to_string(&draft).ok().as_deref()
-                == Some("edited via editor\nsecond line")
-            {
-                return;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("edited draft persisted");
-    submit_and_expect(&mut app, &id, 1, "edited via editor\nsecond line").await;
     app.shutdown_ok().await;
     Ok(())
 }

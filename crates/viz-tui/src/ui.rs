@@ -244,13 +244,6 @@ impl Ui {
         self.question_rect = None;
     }
 
-    pub fn restore_selection(&mut self, previous: Option<ThreadId>) {
-        match previous {
-            Some(id) => self.select_thread(id),
-            None => self.clear_thread_selection(),
-        }
-    }
-
     #[must_use]
     pub fn take_evicted_image_ids(&mut self) -> Vec<u32> {
         self.images.take_evicted_ids()
@@ -523,23 +516,24 @@ impl Ui {
         }
     }
 
-    fn select_sidebar_edge(&mut self, last: bool) -> Vec<Action> {
-        let order = &self.geometry.thread_order;
-        let Some(id) = order
-            .get(if last {
-                order.len().saturating_sub(1)
-            } else {
-                0
-            })
-            .cloned()
-        else {
+    fn select_sidebar_edge(&self, last: bool) -> Vec<Action> {
+        let index = if last {
+            self.geometry.thread_order.len().saturating_sub(1)
+        } else {
+            0
+        };
+        self.sidebar_open_index(index)
+    }
+
+    fn sidebar_open_index(&self, index: usize) -> Vec<Action> {
+        let Some(id) = self.geometry.thread_order.get(index).cloned() else {
             return Vec::new();
         };
         if self.selected_thread.as_ref() == Some(&id) {
-            return Vec::new();
+            Vec::new()
+        } else {
+            vec![Action::OpenThread(id)]
         }
-        self.select_thread(id.clone());
-        vec![Action::OpenThread(id)]
     }
 
     fn scroll_sidebar_by_page(&mut self, direction: isize) {
@@ -549,7 +543,7 @@ impl Ui {
         self.scroll_sidebar(direction * step);
     }
 
-    fn select_sidebar_step(&mut self, delta: isize) -> Vec<Action> {
+    fn select_sidebar_step(&self, delta: isize) -> Vec<Action> {
         let order = &self.geometry.thread_order;
         if order.is_empty() {
             return Vec::new();
@@ -564,14 +558,7 @@ impl Ui {
                 .saturating_add(delta);
             usize::try_from(signed).unwrap_or(0).min(order.len() - 1)
         });
-        let Some(id) = order.get(next).cloned() else {
-            return Vec::new();
-        };
-        if self.selected_thread.as_ref() == Some(&id) {
-            return Vec::new();
-        }
-        self.select_thread(id.clone());
-        vec![Action::OpenThread(id)]
+        self.sidebar_open_index(next)
     }
 
     #[expect(
@@ -612,18 +599,21 @@ impl Ui {
                 Vec::new()
             }
             KeyCode::Char('g') => {
-                if self
+                let at_top = self
                     .geometry
                     .transcript
                     .as_ref()
-                    .is_some_and(|geometry| geometry.scroll_top == 0)
+                    .is_some_and(|geometry| geometry.scroll_top == 0);
+                if at_top
                     && self.geometry.can_load_older
                     && let Some(thread_id) = self.selected_thread.clone()
                 {
                     self.capture_older_anchor_at(0);
                     return vec![Action::LoadOlder(thread_id)];
                 }
-                self.older_anchor = None;
+                if !at_top {
+                    self.older_anchor = None;
+                }
                 self.scroll = Scroll::Top(0);
                 Vec::new()
             }
@@ -847,9 +837,6 @@ impl Ui {
         {
             self.focus = Focus::Sidebar;
             self.selection = None;
-            if self.selected_thread.as_ref() != Some(&id) {
-                self.select_thread(id.clone());
-            }
             return vec![Action::OpenThread(id)];
         }
         if rect_contains(self.geometry.transcript_area, column, row) {

@@ -491,7 +491,7 @@ impl Runtime {
                     let sequence = format!("\x1b]52;c;{payload}\x1b\\");
                     write_raw(sequence.as_bytes()).map_err(TuiError::Terminal)?;
                 }
-                Action::EditInEditor => self.edit_externally()?,
+                Action::EditInEditor => self.edit_externally().await?,
                 Action::Notice(message) => self.notice(message),
             }
         }
@@ -660,11 +660,6 @@ impl Runtime {
             self.drive_open();
             return true;
         }
-        let previous = self
-            .draft
-            .active()
-            .cloned()
-            .or_else(|| self.ui.selected_thread().cloned());
         let initial = self
             .initial_prompt_for
             .as_ref()
@@ -686,7 +681,6 @@ impl Runtime {
             Ok(switched) => switched,
             Err(error) => {
                 self.notice(format!("draft: {error}"));
-                self.ui.restore_selection(previous);
                 return false;
             }
         };
@@ -778,13 +772,25 @@ impl Runtime {
         if text.trim().is_empty() {
             return;
         }
-        let Some(thread_id) = self.ui.selected_thread().cloned() else {
-            if self.launching.is_some() {
-                self.notice("new thread launch already in progress");
-            } else {
-                self.start_new_thread(Some(text.clone()), LaunchKind::Submit { submitted: text });
+        let selected = self.ui.selected_thread().cloned();
+        let active = self.draft.active().cloned();
+        let thread_id = match (selected, active) {
+            (Some(thread_id), Some(active)) if thread_id == active => thread_id,
+            (None, None) => {
+                if self.launching.is_some() {
+                    self.notice("new thread launch already in progress");
+                } else {
+                    self.start_new_thread(
+                        Some(text.clone()),
+                        LaunchKind::Submit { submitted: text },
+                    );
+                }
+                return;
             }
-            return;
+            _ => {
+                self.notice("thread draft is not ready");
+                return;
+            }
         };
         if let Err(error) = self.draft.persist_capture(&thread_id, &text).await {
             self.notice(format!("draft: {error}"));
@@ -1134,9 +1140,14 @@ impl Runtime {
                 origin,
                 command_text,
             }) => {
-                if self.ui.selected_thread() != origin.as_ref()
-                    || self.draft.active() != origin.as_ref()
+                if let Some(origin_id) = origin.as_ref()
+                    && let Err(error) = self.draft.clear_captured(origin_id, &command_text).await
                 {
+                    self.notice(format!("draft: {error}"));
+                }
+                let at_origin = self.ui.selected_thread() == origin.as_ref()
+                    && self.draft.active() == origin.as_ref();
+                if !at_origin {
                     self.notice(started());
                     return;
                 }
@@ -1167,30 +1178,53 @@ impl Runtime {
     }
 
     fn restore_failed_launch(&mut self, pending: Option<LaunchKind>) {
+        let selected = self.ui.selected_thread().cloned();
+        let active = self.draft.active().cloned();
+        let text = match pending {
+            Some(LaunchKind::Startup { prompt }) if selected.is_none() => prompt,
+            Some(LaunchKind::Submit { submitted }) if selected.is_none() => submitted,
+            Some(LaunchKind::Command {
+                origin,
+                command_text,
+            }) if selected == origin && active == origin => command_text,
+            _ => return,
+        };
         if !self.ui.composer_text().is_empty() {
             return;
         }
-        let text = match pending {
-            Some(LaunchKind::Startup { prompt }) if self.ui.selected_thread().is_none() => prompt,
-            Some(LaunchKind::Submit { submitted }) => submitted,
-            Some(LaunchKind::Command { command_text, .. }) => command_text,
-            _ => return,
-        };
         self.ui.set_composer_text(&text);
     }
 
-    fn edit_externally(&mut self) -> Result<(), TuiError> {
+    async fn edit_externally(&mut self) -> Result<(), TuiError> {
         let text = self.ui.composer_text();
-        let mut file = tempfile::NamedTempFile::new().map_err(TuiError::Terminal)?;
-        file.write_all(text.as_bytes())
-            .map_err(TuiError::Terminal)?;
-        file.flush().map_err(TuiError::Terminal)?;
+        if let Err(error) = self.draft.flush(&text).await {
+            self.notice(format!("draft: {error}"));
+            return Ok(());
+        }
+        let temp = tempfile::NamedTempFile::new().and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            Ok(file)
+        });
+        let file = match temp {
+            Ok(file) => file,
+            Err(error) => {
+                self.notice(format!("editor: {error}"));
+                return Ok(());
+            }
+        };
         (self.suspend)().map_err(TuiError::Terminal)?;
         let edited = run_editor(file.path());
         (self.resume)().map_err(TuiError::Terminal)?;
         self.redraw = Redraw::Full;
         match edited.and_then(|()| fs::read_to_string(file.path())) {
-            Ok(contents) => self.ui.set_composer_text(&contents),
+            Ok(contents) => {
+                self.ui.set_composer_text(&contents);
+                let current = self.ui.composer_text();
+                if let Err(error) = self.draft.flush(&current).await {
+                    self.notice(format!("draft: {error}"));
+                }
+            }
             Err(error) => self.notice(format!("editor: {error}")),
         }
         Ok(())

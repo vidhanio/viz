@@ -198,6 +198,14 @@ impl QuestionPanel {
         if key.code == KeyCode::Esc {
             return key.modifiers.is_empty().then_some(QuestionAnswer::Cancel);
         }
+        if key.code == KeyCode::BackTab
+            && key.modifiers == KeyModifiers::SHIFT
+            && !fields.is_empty()
+        {
+            self.focused = (self.focused + fields.len() - 1) % fields.len();
+            self.follow_focus = true;
+            return None;
+        }
         if key.modifiers.is_empty() && !fields.is_empty() {
             match key.code {
                 KeyCode::PageUp => {

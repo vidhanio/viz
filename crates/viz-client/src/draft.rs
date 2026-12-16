@@ -257,6 +257,26 @@ impl DraftSlot {
         Ok(())
     }
 
+    /// Clears a previously captured submission at `thread_id` only when the
+    /// draft file still equals `text`.
+    ///
+    /// # Errors
+    /// Returns the draft read/remove error when the file cannot be checked.
+    pub async fn clear_captured(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+    ) -> Result<(), DraftsError> {
+        self.drafts.clear_if_matches(thread_id, text).await?;
+        if let Some(active) = self.active.as_mut()
+            && &active.thread_id == thread_id
+            && active.saved == text
+        {
+            active.saved.clear();
+        }
+        Ok(())
+    }
+
     /// Flushes the outgoing draft, loads `target`'s draft, preserves unbound
     /// edits and any CLI initial prompt, and makes `target` active. Any failure
     /// leaves the previous active draft untouched.
@@ -264,8 +284,10 @@ impl DraftSlot {
     /// Merge is deterministic and never compares substrings:
     /// 1. An existing draft is preserved verbatim unless the CLI prompt is not
     ///    already its leading block; then the prompt is prepended.
-    /// 2. Unbound live composer text is prepended when it differs as a whole
-    ///    draft from the result, so independent edits are never dropped.
+    /// 2. Unbound live composer text is compared as a whole source against both
+    ///    the saved draft and the CLI prompt before concatenation; an identical
+    ///    source is already represented and is not duplicated, while distinct
+    ///    overlapping edits are prepended.
     ///
     /// # Errors
     /// Returns the draft save or read error.
@@ -290,11 +312,15 @@ impl DraftSlot {
         }
         let mut unbound_merged = false;
         if unbound && !current_text.is_empty() {
-            if text.is_empty() {
-                text = current_text.to_owned();
-            } else if text != current_text {
-                text = format!("{current_text}\n{text}");
-                unbound_merged = true;
+            let represented = current_text == existing
+                || initial_prompt.is_some_and(|prompt| prompt == current_text);
+            if !represented {
+                if text.is_empty() {
+                    text = current_text.to_owned();
+                } else if text != current_text {
+                    text = format!("{current_text}\n{text}");
+                    unbound_merged = true;
+                }
             }
         }
         if (unbound || initial_prompt.is_some()) && text != existing {

@@ -91,6 +91,7 @@ pub struct ProxySpec {
     pub first_filebrowse_gate: Option<watch::Receiver<bool>>,
     pub snapshot_gate: Option<watch::Receiver<bool>>,
     pub launch_failures: usize,
+    pub launch_failure_gate: Option<watch::Receiver<bool>>,
 }
 
 pub fn gate() -> (watch::Sender<bool>, watch::Receiver<bool>) {
@@ -224,9 +225,17 @@ async fn relay(
                     }
                     ProxyMethod::Launch if spec.launch_failures > 0 => {
                         spec.launch_failures -= 1;
-                        let _ignored = client_out_tx.send(error_response(id, "injected launch failure"));
-                    }
-                    _ => {
+                        let failure = error_response(id, "injected launch failure");
+                        if let Some(gate) = spec.launch_failure_gate.clone() {
+                            let output = client_out_tx.clone();
+                            tokio::spawn(async move {
+                                wait_gate(gate).await;
+                                let _ignored = output.send(failure);
+                            });
+                        } else {
+                            let _ignored = client_out_tx.send(failure);
+                        }
+                    }                    _ => {
                         let gate = match method {
                             ProxyMethod::Subscribe => spec.subscribe_gate.clone(),
                             ProxyMethod::Launch => spec.launch_gate.clone(),
@@ -521,20 +530,12 @@ impl TuiHarness {
         let stream = futures_util::stream::unfold(events_rx, |mut rx| async move {
             rx.recv().await.map(|event| (event, rx))
         });
-        let suspend_raw = raw_tx.clone();
-        let resume_raw = raw_tx.clone();
         let write_raw = move |bytes: &[u8]| -> io::Result<()> {
             let _ignored = raw_tx.send(bytes.to_vec());
             Ok(())
         };
-        let suspend = move || -> io::Result<()> {
-            let _ignored = suspend_raw.send(b"<suspend>".to_vec());
-            Ok(())
-        };
-        let resume = move || -> io::Result<()> {
-            let _ignored = resume_raw.send(b"<resume>".to_vec());
-            Ok(())
-        };
+        let suspend = || -> io::Result<()> { Ok(()) };
+        let resume = || -> io::Result<()> { Ok(()) };
         let config = daemon.config.clone();
         let task = tokio::spawn(viz_tui::run_with(
             Some(config),

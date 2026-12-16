@@ -157,6 +157,13 @@ impl Sandbox {
         self.work.to_string_lossy().into_owned()
     }
 
+    pub fn draft_path(&self, thread: &str) -> PathBuf {
+        self.dir
+            .path()
+            .join("state/client/drafts")
+            .join(format!("{thread}.md"))
+    }
+
     pub fn endpoint(&self) -> Result<String> {
         Ok(format!(
             "unix:{}",
@@ -194,7 +201,7 @@ impl Sandbox {
         clippy::too_many_lines,
         reason = "spawning a real PTY requires openpty/termios libc calls"
     )]
-    pub fn spawn_tui_pty(&self, thread: &str, visual: Option<&Path>) -> Result<PtySession> {
+    pub fn spawn_tui_pty(&self, thread: &str, env: &[(&str, &str)]) -> Result<PtySession> {
         let (mut master_fd, mut slave_fd) = (0, 0);
         // SAFETY: openpty initializes both descriptors on success.
         let rc = unsafe {
@@ -251,8 +258,8 @@ impl Sandbox {
             .arg("tui")
             .arg("--thread")
             .arg(thread);
-        if let Some(visual) = visual {
-            command.env("VISUAL", visual);
+        for (key, value) in env {
+            command.env(key, value);
         }
         command
             .stdin(Stdio::from(stdin))
