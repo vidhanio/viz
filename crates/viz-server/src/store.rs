@@ -159,7 +159,6 @@ pub enum TurnCompletion {
         error: String,
     },
     Cancelled,
-    Interrupted,
 }
 
 /// Persisted subagent link owned by a parent thread.
@@ -276,27 +275,17 @@ impl Store {
             return Err(StoreError::NoThread(parent_id));
         }
         let stored = insert_thread(&mut tx, thread).await?.into_stored()?;
-        let link = ChildLink {
-            parent_id,
-            child: ThreadRef {
-                env: child_env.to_owned(),
-                thread_id: stored.summary.id.clone(),
-            },
-            dedup_key: dedup_key.map(str::to_owned),
-            title: link_title.to_owned(),
-            created_at: now_ms(),
-        };
-        sqlx::query(
+        let row = sqlx::query_as::<_, ChildRow>(
             "INSERT INTO children (parent_id, env, child_id, dedup_key, title, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING *",
         )
-        .bind(link.parent_id.as_str())
-        .bind(&link.child.env)
-        .bind(link.child.thread_id.as_str())
+        .bind(parent_id.as_str())
+        .bind(child_env)
+        .bind(stored.summary.id.as_str())
         .bind(dedup_key)
-        .bind(&link.title)
-        .bind(link.created_at)
-        .execute(&mut *tx)
+        .bind(link_title)
+        .bind(now_ms())
+        .fetch_one(&mut *tx)
         .await?;
         insert_turn(
             &mut tx,
@@ -308,7 +297,7 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
-        Ok(ChildCreate::Created(link))
+        Ok(ChildCreate::Created(row.into_link()?))
     }
 
     /// Inserts a new thread row and copies the source transcript through
@@ -444,7 +433,7 @@ impl Store {
             .permissions
             .unwrap_or(enum_from_sql(&current.permissions)?);
         let permissions_text = enum_text(&permissions)?;
-        sqlx::query(
+        let row = sqlx::query_as::<_, ThreadRow>(
             "UPDATE threads SET title = ?1, harness = ?2, model = ?3, options_json = ?4,
              permissions = ?5, session_id = ?6, archived = ?7, unread = ?8,
              updated_at = CASE
@@ -453,7 +442,7 @@ impl Store {
                    OR session_id IS NOT ?6 OR archived IS NOT ?7
                  THEN ?9 ELSE updated_at
              END
-             WHERE id = ?10",
+             WHERE id = ?10 RETURNING *",
         )
         .bind(&title)
         .bind(harness.as_deref())
@@ -465,10 +454,8 @@ impl Store {
         .bind(i64::from(unread))
         .bind(now_ms())
         .bind(id.as_str())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        let row = fetch_thread_row(&mut tx, id.as_str()).await?;
-        let row = row.ok_or_else(|| StoreError::Corrupt("updated thread vanished".to_owned()))?;
         let stored = row.into_stored()?;
         tx.commit().await?;
         Ok(ThreadUpdate {
@@ -522,37 +509,20 @@ impl Store {
         } else {
             None
         };
-        sqlx::query(
+        let row = sqlx::query_as::<_, ThreadRow>(
             "UPDATE threads SET cwd = ?1, repo = ?2, session_id = ?3, updated_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 RETURNING *",
         )
         .bind(cwd)
         .bind(repo)
         .bind(session_id)
         .bind(now_ms())
         .bind(id.as_str())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        let row = fetch_thread_row(&mut tx, id.as_str()).await?;
-        let row = row.ok_or_else(|| StoreError::Corrupt("moved thread vanished".to_owned()))?;
         let stored = row.into_stored()?;
         tx.commit().await?;
         Ok(stored)
-    }
-
-    /// Queues a turn on `thread_id` and returns its summary.
-    /// # Errors
-    /// Returns [`StoreError::NoThread`] when the thread does not exist, or
-    /// another [`StoreError`] on database or encoding failure.
-    pub async fn enqueue_turn(
-        &self,
-        thread_id: ThreadId,
-        prompt: Prompt,
-        origin: TurnOrigin,
-        reply_to: Option<&str>,
-    ) -> Result<TurnSummary, StoreError> {
-        self.enqueue_turn_with_id(thread_id, prompt, origin, reply_to, None)
-            .await
     }
 
     /// Queues a turn with an optional preallocated identifier.
@@ -622,7 +592,6 @@ impl Store {
             TurnCompletion::Completed => (TurnStatus::Completed, None),
             TurnCompletion::Failed { error } => (TurnStatus::Failed, Some(error.as_str())),
             TurnCompletion::Cancelled => (TurnStatus::Cancelled, None),
-            TurnCompletion::Interrupted => (TurnStatus::Interrupted, None),
         };
         let usage_json = usage.map(serde_json::to_string).transpose()?;
         let ended_at = now_ms();
@@ -716,21 +685,6 @@ impl Store {
             ))),
             None => Err(StoreError::NoTurn(id)),
         }
-    }
-
-    /// Lists every turn of a thread ordered ascending by sequence number.
-    /// # Errors
-    /// Returns [`StoreError`] on database or decoding failure.
-    pub async fn list_turns(&self, thread_id: ThreadId) -> Result<Vec<TurnSummary>, StoreError> {
-        let rows = sqlx::query_as::<_, TurnRow>(
-            "SELECT * FROM turns WHERE thread_id = ?1 ORDER BY seq ASC",
-        )
-        .bind(thread_id.as_str())
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(TurnRow::into_summary)
-            .collect::<Result<Vec<_>, _>>()
     }
 
     /// Marks every running turn as interrupted at startup, returning how many
@@ -1028,13 +982,7 @@ impl Store {
                 error: None,
             });
         };
-        let summary = turn.into_summary()?;
-        let answer = final_answer(&self.pool, summary.id.as_str()).await?;
-        Ok(WaitOutcome::Completed {
-            status: summary.status.outcome().unwrap_or(TurnOutcome::Completed),
-            answer,
-            error: summary.error,
-        })
+        outcome_for(&self.pool, &turn.into_summary()?).await
     }
 
     /// Resolves one turn's terminal outcome, or reports that it is missing or
@@ -1057,15 +1005,10 @@ impl Store {
             return Ok(TurnWait::Missing);
         };
         let summary = row.into_summary()?;
-        let Some(status) = summary.status.outcome() else {
+        if summary.status.outcome().is_none() {
             return Ok(TurnWait::Active);
-        };
-        let answer = final_answer(&self.pool, summary.id.as_str()).await?;
-        Ok(TurnWait::Finished(WaitOutcome::Completed {
-            status,
-            answer,
-            error: summary.error,
-        }))
+        }
+        Ok(TurnWait::Finished(outcome_for(&self.pool, &summary).await?))
     }
 
     /// Searches indexed transcript entries with FTS5.
@@ -1381,9 +1324,9 @@ impl Store {
     ) -> Result<ChildLink, StoreError> {
         let created_at = now_ms();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let inserted = sqlx::query(
+        let inserted = sqlx::query_as::<_, ChildRow>(
             "INSERT INTO children (parent_id, env, child_id, dedup_key, title, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING RETURNING *",
         )
         .bind(parent_id.as_str())
         .bind(&child.env)
@@ -1391,17 +1334,12 @@ impl Store {
         .bind(dedup_key)
         .bind(title)
         .bind(created_at)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if inserted.rows_affected() == 1 {
+        if let Some(row) = inserted {
+            let link = row.into_link()?;
             tx.commit().await?;
-            return Ok(ChildLink {
-                parent_id,
-                child,
-                dedup_key: dedup_key.map(str::to_owned),
-                title: title.to_owned(),
-                created_at,
-            });
+            return Ok(link);
         }
         let existing = fetch_child(&mut tx, &parent_id, &child, dedup_key).await?;
         if existing.env == child.env
@@ -1639,6 +1577,15 @@ async fn upsert_entry_conn(
         turn_id,
         data,
         created_at: stamp.created_at,
+    })
+}
+
+async fn outcome_for(pool: &SqlitePool, summary: &TurnSummary) -> Result<WaitOutcome, StoreError> {
+    let answer = final_answer(pool, summary.id.as_str()).await?;
+    Ok(WaitOutcome::Completed {
+        status: summary.status.outcome().unwrap_or(TurnOutcome::Completed),
+        answer,
+        error: summary.error.clone(),
     })
 }
 

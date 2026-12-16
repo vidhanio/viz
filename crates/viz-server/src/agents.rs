@@ -20,8 +20,8 @@ use viz_rpc::Client;
 
 use crate::{
     bots::Bots,
-    store::{ChildLink, Store, StoredThread},
-    threads::{ChildFinished, Launch, LaunchKind, Launched, SpawnAdmission, Threads},
+    store::{ChildLink, NewThread, Store, StoredThread},
+    threads::{ChildFinished, ThreadStart, Threads},
 };
 
 const PEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,23 +155,21 @@ impl Agents {
             return Err(RpcError::invalid_input("subagent prompt must not be empty"));
         }
         if let Some(key) = spawn.dedup_key.clone() {
-            match self
+            if let Some(link) = self
                 .threads
                 .reserve_spawn(spawn.parent_id.clone(), key.clone())
                 .await?
             {
-                SpawnAdmission::Existing(link) => return self.link_summary(link).await,
-                SpawnAdmission::Reserved => {
-                    let reservation = SpawnReservation {
-                        threads: self.threads.clone(),
-                        parent_id: spawn.parent_id.clone(),
-                        key: Some(key),
-                    };
-                    let result = self.spawn_ready(spawn).await;
-                    reservation.release().await;
-                    return result;
-                }
+                return self.link_summary(link).await;
             }
+            let reservation = SpawnReservation {
+                threads: self.threads.clone(),
+                parent_id: spawn.parent_id.clone(),
+                key: Some(key),
+            };
+            let result = self.spawn_ready(spawn).await;
+            reservation.release().await;
+            return result;
         }
         self.spawn_ready(spawn).await
     }
@@ -202,33 +200,28 @@ impl Agents {
         let (child_id, turn_id) = spawn_ids(&spawn);
         let worktree_branch =
             (spawn.worktree == WorktreeMode::Isolated).then(|| child_id.as_str().to_owned());
-        let launched = self
+        let mut thread = NewThread::new(parent.summary.cwd, "");
+        thread.id = child_id;
+        thread.title = title;
+        thread.harness = spawn.harness;
+        thread.model = spawn.model;
+        thread.parent = Some(ThreadRef {
+            env: self.environment.clone(),
+            thread_id: spawn.parent_id,
+        });
+        let link = self
             .threads
-            .launch_shared(Launch {
-                thread_id: Some(child_id),
-                turn_id: Some(turn_id),
-                cwd: parent.summary.cwd,
-                parent: Some(ThreadRef {
-                    env: self.environment.clone(),
-                    thread_id: spawn.parent_id,
-                }),
-                title,
+            .launch_child_thread(
+                thread,
                 worktree_branch,
-                harness: spawn.harness,
-                model: spawn.model,
-                options: BTreeMap::new(),
-                permissions: None,
-                prompt: Some(spawn.prompt),
-                attachments: Vec::new(),
-                kind: LaunchKind::Child,
-                dedup_key: spawn.dedup_key,
-            })
+                ThreadStart {
+                    prompt: Some(spawn.prompt),
+                    attachments: Vec::new(),
+                    turn_id: Some(turn_id),
+                    dedup_key: spawn.dedup_key,
+                },
+            )
             .await?;
-        let Launched::Child(link) = launched else {
-            return Err(RpcError::internal(
-                "child launch returned an ordinary thread",
-            ));
-        };
         self.link_summary(link).await
     }
 

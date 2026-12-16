@@ -4,13 +4,7 @@
 //! every five minutes or on manual request. Refreshes during a probe join that
 //! batch; failures keep last-good windows as `Stale`.
 
-use std::{
-    collections::BTreeMap,
-    ffi::OsString,
-    path::PathBuf,
-    process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde::Deserialize;
@@ -27,10 +21,6 @@ use viz_config::ExposeSecret as _;
 use viz_protocol::{Event, SubscriptionProvider, SubscriptionUsage, UsageStatus, UsageWindow};
 
 mod parse;
-pub use self::parse::UsageParser;
-use self::parse::{
-    ClaudeCredentials, CodexAccountReply, CodexResult, OpenCodeAuthEntry, parse_json, parse_value,
-};
 
 const REFRESH_INTERVAL: Duration = Duration::from_mins(5);
 const REFRESH_CHANNEL: usize = 4;
@@ -51,45 +41,19 @@ pub enum ProbedUsage {
         windows: Vec<UsageWindow>,
     },
     Unsupported {
-        reason: UnsupportedReason,
+        message: &'static str,
     },
-}
-/// Confirmed reason a provider has no subscription usage to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnsupportedReason(&'static str);
-impl UnsupportedReason {
-    pub const API_KEY_LOGIN: Self = Self("API-key login has no ChatGPT rate limits");
-    pub const CREDENTIALS_MISSING: Self = Self("credentials were not found");
-    pub const MAC_KEYCHAIN: Self = Self("macOS Keychain credentials are not read");
-    pub const NOT_SIGNED_IN: Self = Self("is not signed in");
-    pub const SIGN_IN_REQUIRED: Self = Self("sign in with the CLI");
-    pub const SUBSCRIPTION_MISSING: Self = Self("subscription is not active");
-
-    /// Fixed user-facing explanation for this category.
-    #[must_use]
-    pub const fn message(self) -> &'static str {
-        self.0
-    }
 }
 /// Fixed probe failure category plus an optional numeric HTTP or RPC code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeDiagnostic {
+pub enum Diagnostic {
     Fixed(&'static str),
     Http(u16),
     RateLimited(Option<Duration>),
     Rpc(Option<i64>),
 }
-impl ProbeDiagnostic {
-    pub const CREDENTIALS_UNREADABLE: Self = Self::Fixed("credentials unreadable");
-    pub const ENVIRONMENT_UNAVAILABLE: Self = Self::Fixed("probe environment unavailable");
-    pub const INVALID_RESPONSE: Self = Self::Fixed("invalid response");
-    pub const PROCESS_FAILED: Self = Self::Fixed("CLI failed");
-    pub const REQUEST_FAILED: Self = Self::Fixed("request failed");
-    pub const UNKNOWN_SHAPE: Self = Self::Fixed("unrecognized response");
-
-    /// Fixed message; only numeric HTTP/RPC codes are included.
-    #[must_use]
-    pub fn message(self, provider: SubscriptionProvider) -> String {
+impl Diagnostic {
+    fn message(self, provider: SubscriptionProvider) -> String {
         let name = provider.display_name();
         match self {
             Self::Fixed(kind) => format!("{name}: {kind}"),
@@ -107,11 +71,8 @@ impl ProbeDiagnostic {
         }
     }
 }
-const fn unsupported(reason: UnsupportedReason) -> ProbedUsage {
-    ProbedUsage::Unsupported { reason }
-}
 #[derive(Deserialize)]
-pub(super) struct RpcMessage {
+pub struct RpcMessage {
     id: Option<u64>,
     result: Option<Value>,
     error: Option<RpcFailure>,
@@ -120,62 +81,18 @@ pub(super) struct RpcMessage {
 struct RpcFailure {
     code: Option<i64>,
 }
-/// Applies one probe result to the previous entry, preserving last-good
-/// windows as stale on failure.
-#[must_use]
-pub fn apply_probe(
-    previous: Option<&SubscriptionUsage>,
-    provider: SubscriptionProvider,
-    result: Result<ProbedUsage, ProbeDiagnostic>,
-) -> SubscriptionUsage {
-    match result {
-        Ok(ProbedUsage::Available { plan, windows }) => SubscriptionUsage {
-            provider,
-            plan,
-            status: UsageStatus::Available,
-            windows,
-            checked_at: Some(now_ms()),
-        },
-        Ok(ProbedUsage::Unsupported { reason }) => SubscriptionUsage {
-            provider,
-            plan: None,
-            status: UsageStatus::Unsupported {
-                message: Some(format!("{}: {}", provider.display_name(), reason.message())),
-            },
-            windows: Vec::new(),
-            checked_at: None,
-        },
-        Err(diagnostic) => {
-            let message = diagnostic.message(provider);
-            match previous.filter(|entry| !entry.windows.is_empty()) {
-                Some(entry) => SubscriptionUsage {
-                    status: UsageStatus::Stale { message },
-                    ..entry.clone()
-                },
-                None => SubscriptionUsage {
-                    provider,
-                    plan: None,
-                    status: UsageStatus::Unavailable { message },
-                    windows: Vec::new(),
-                    checked_at: None,
-                },
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 struct ProbeEnv(BTreeMap<String, OsString>);
 impl ProbeEnv {
-    fn for_harness(harness: &HarnessConfig) -> Result<Self, ProbeDiagnostic> {
+    fn for_harness(harness: &HarnessConfig) -> Result<Self, Diagnostic> {
         let mut vars = viz_acp::INHERITED_ENV
             .iter()
             .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)))
-            .collect::<BTreeMap<String, OsString>>();
+            .collect::<BTreeMap<_, _>>();
         for (name, secret) in &harness.env {
             let value = secret
                 .resolve()
-                .map_err(|_error| ProbeDiagnostic::ENVIRONMENT_UNAVAILABLE)?;
+                .map_err(|_error| Diagnostic::Fixed("probe environment unavailable"))?;
             vars.insert(name.clone(), OsString::from(value.expose_secret()));
         }
         Ok(Self(vars))
@@ -196,10 +113,10 @@ impl ProbeEnv {
 #[derive(Clone)]
 struct Probe {
     provider: SubscriptionProvider,
-    env: Result<ProbeEnv, ProbeDiagnostic>,
+    env: Result<ProbeEnv, Diagnostic>,
 }
 impl Probe {
-    async fn run(self) -> Result<ProbedUsage, ProbeDiagnostic> {
+    async fn run(self) -> Result<ProbedUsage, Diagnostic> {
         let env = self.env?;
         match self.provider {
             SubscriptionProvider::Claude => Self::claude(&env).await,
@@ -209,73 +126,94 @@ impl Probe {
         }
     }
 
-    async fn claude(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+    async fn claude(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
         let dir = env
             .path("CLAUDE_CONFIG_DIR")
             .or_else(|| env.path("HOME").map(|home| home.join(".claude")));
         let token = match dir {
             None => None,
             Some(dir) => match tokio::fs::read_to_string(dir.join(".credentials.json")).await {
-                Ok(text) => parse_json::<ClaudeCredentials>(&text)
-                    .map_err(|_error| ProbeDiagnostic::CREDENTIALS_UNREADABLE)?
-                    .token(),
+                Ok(text) => parse_credential(&text, "/claudeAiOauth/accessToken")?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return Err(ProbeDiagnostic::CREDENTIALS_UNREADABLE),
+                Err(_) => return Err(Diagnostic::Fixed("credentials unreadable")),
             },
         };
-        let Some(token) = token else {
-            let reason = if cfg!(target_os = "macos") {
-                UnsupportedReason::MAC_KEYCHAIN
-            } else {
-                UnsupportedReason::CREDENTIALS_MISSING
-            };
-            return Ok(unsupported(reason));
+        let Some(token) = token.filter(|token| !token.is_empty()) else {
+            return Ok(ProbedUsage::Unsupported {
+                message: if cfg!(target_os = "macos") {
+                    "macOS Keychain credentials are not read"
+                } else {
+                    "credentials were not found"
+                },
+            });
         };
-        let headers = [
-            ("anthropic-beta", "oauth-2025-04-20"),
-            ("user-agent", CLAUDE_UA),
-        ];
-        let response = http_get(CLAUDE_URL, &token, &headers, CLAUDE_TIMEOUT).await?;
+        let response = http_get(
+            CLAUDE_URL,
+            &token,
+            &[
+                ("anthropic-beta", "oauth-2025-04-20"),
+                ("user-agent", CLAUDE_UA),
+            ],
+            CLAUDE_TIMEOUT,
+        )
+        .await?;
         status_check(&response)?;
-        UsageParser::new(SubscriptionProvider::Claude).parse(&body_text(response).await?)
+        let body = response
+            .text()
+            .await
+            .map_err(|_error| Diagnostic::Fixed("invalid response"))?;
+        parse::parse(SubscriptionProvider::Claude, &body)
     }
 
-    async fn codex(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+    async fn codex(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
         timeout(CODEX_TIMEOUT, async {
             CodexAppServer::start(env)?.query().await
         })
         .await
-        .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?
+        .map_err(|_error| Diagnostic::Fixed("CLI failed"))?
     }
 
-    async fn opencode(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+    async fn opencode(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
         let key = env
             .str("OPENCODE_API_KEY")
             .map(str::trim)
             .filter(|key| !key.is_empty())
             .map(str::to_owned)
             .or_else(|| {
-                env.path("XDG_DATA_HOME")
-                    .or_else(|| env.path("HOME").map(|home| home.join(".local/share")))
-                    .and_then(|dir| std::fs::read_to_string(dir.join("opencode/auth.json")).ok())
-                    .and_then(|text| parse_json::<BTreeMap<String, OpenCodeAuthEntry>>(&text).ok())
-                    .and_then(|auth| auth.get("opencode-go").and_then(|entry| entry.key.clone()))
+                let dir = env
+                    .path("XDG_DATA_HOME")
+                    .or_else(|| env.path("HOME").map(|home| home.join(".local/share")))?;
+                let path = dir.join("opencode/auth.json");
+                let value =
+                    serde_json::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok()?;
+                value
+                    .pointer("/opencode-go/key")?
+                    .as_str()
+                    .map(str::to_owned)
             });
         let Some(key) = key
             .map(|key| key.trim().to_owned())
             .filter(|key| !key.is_empty())
         else {
-            return Ok(unsupported(UnsupportedReason::CREDENTIALS_MISSING));
+            return Ok(ProbedUsage::Unsupported {
+                message: "credentials were not found",
+            });
         };
         let response = http_get(OPENCODE_URL, &key, &[], OPENCODE_TIMEOUT).await?;
         if response.status() == reqwest::StatusCode::FORBIDDEN {
-            return Ok(unsupported(UnsupportedReason::SUBSCRIPTION_MISSING));
+            return Ok(ProbedUsage::Unsupported {
+                message: "subscription is not active",
+            });
         }
         status_check(&response)?;
-        UsageParser::new(SubscriptionProvider::OpenCode).parse(&body_text(response).await?)
+        let body = response
+            .text()
+            .await
+            .map_err(|_error| Diagnostic::Fixed("invalid response"))?;
+        parse::parse(SubscriptionProvider::OpenCode, &body)
     }
 
-    async fn antigravity(env: &ProbeEnv) -> Result<ProbedUsage, ProbeDiagnostic> {
+    async fn antigravity(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
         let (child, _group) = spawn_probe(
             "agy",
             &["usage", "--json"],
@@ -285,23 +223,37 @@ impl Probe {
         )?;
         let output = timeout(AGY_TIMEOUT, child.wait_with_output())
             .await
-            .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?
-            .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?;
+            .map_err(|_error| Diagnostic::Fixed("CLI failed"))?
+            .map_err(|_error| Diagnostic::Fixed("CLI failed"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
         if ["sign in", "login", "authenticated"]
             .iter()
-            .any(|n| combined.contains(n))
+            .any(|needle| combined.contains(needle))
         {
-            return Ok(unsupported(UnsupportedReason::SIGN_IN_REQUIRED));
+            return Ok(ProbedUsage::Unsupported {
+                message: "sign in with the CLI",
+            });
         }
         if !output.status.success() {
-            return Err(ProbeDiagnostic::PROCESS_FAILED);
+            return Err(Diagnostic::Fixed("CLI failed"));
         }
-        UsageParser::new(SubscriptionProvider::Antigravity).parse(&stdout)
+        parse::parse(SubscriptionProvider::Antigravity, &stdout)
     }
 }
+
+fn parse_credential(body: &str, pointer: &str) -> Result<Option<String>, Diagnostic> {
+    let value = serde_json::from_str::<Value>(body)
+        .map_err(|_error| Diagnostic::Fixed("credentials unreadable"))?;
+    Ok(value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned))
+}
+
 struct CodexAppServer {
     _group: ProcessGroup,
     _child: Child,
@@ -310,7 +262,7 @@ struct CodexAppServer {
     next_id: u64,
 }
 impl CodexAppServer {
-    fn start(env: &ProbeEnv) -> Result<Self, ProbeDiagnostic> {
+    fn start(env: &ProbeEnv) -> Result<Self, Diagnostic> {
         let (mut child, group) = spawn_probe(
             "codex",
             &["app-server", "--listen", "stdio://"],
@@ -318,8 +270,8 @@ impl CodexAppServer {
             Stdio::piped(),
             Stdio::null(),
         )?;
-        let stdin = child.stdin.take().ok_or(ProbeDiagnostic::PROCESS_FAILED)?;
-        let stdout = child.stdout.take().ok_or(ProbeDiagnostic::PROCESS_FAILED)?;
+        let stdin = child.stdin.take().ok_or(Diagnostic::Fixed("CLI failed"))?;
+        let stdout = child.stdout.take().ok_or(Diagnostic::Fixed("CLI failed"))?;
         Ok(Self {
             _group: group,
             _child: child,
@@ -329,7 +281,7 @@ impl CodexAppServer {
         })
     }
 
-    async fn query(mut self) -> Result<ProbedUsage, ProbeDiagnostic> {
+    async fn query(mut self) -> Result<ProbedUsage, Diagnostic> {
         self.request(
             "initialize",
             json!({"clientInfo": {"name": "viz", "version": env!("CARGO_PKG_VERSION")}}),
@@ -337,21 +289,25 @@ impl CodexAppServer {
         .await?;
         self.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))
             .await?;
-        let account = parse_value::<CodexAccountReply>(
-            self.request("account/read", UsageParser::codex_account_params())
-                .await?,
-        )?;
-        let Some(account) = account.account else {
-            return Ok(unsupported(UnsupportedReason::NOT_SIGNED_IN));
+        let account = self.request("account/read", json!({})).await?;
+        let Some(account) = account.get("account").filter(|account| !account.is_null()) else {
+            return Ok(ProbedUsage::Unsupported {
+                message: "is not signed in",
+            });
         };
-        if matches!(account.kind.as_deref(), Some("apiKey" | "api_key")) {
-            return Ok(unsupported(UnsupportedReason::API_KEY_LOGIN));
+        if matches!(
+            account.get("type").and_then(Value::as_str),
+            Some("apiKey" | "api_key")
+        ) {
+            return Ok(ProbedUsage::Unsupported {
+                message: "API-key login has no ChatGPT rate limits",
+            });
         }
         let limits = self.request("account/rateLimits/read", Value::Null).await?;
-        parse_value::<CodexResult>(limits)?.into_probed()
+        parse::codex_result(&limits)
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, ProbeDiagnostic> {
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Diagnostic> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
@@ -361,8 +317,8 @@ impl CodexAppServer {
                 .stdout
                 .next_line()
                 .await
-                .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)?
-                .ok_or(ProbeDiagnostic::INVALID_RESPONSE)?;
+                .map_err(|_error| Diagnostic::Fixed("invalid response"))?
+                .ok_or(Diagnostic::Fixed("invalid response"))?;
             let Ok(message) = serde_json::from_str::<RpcMessage>(&line) else {
                 continue;
             };
@@ -370,24 +326,26 @@ impl CodexAppServer {
                 continue;
             }
             if let Some(error) = message.error {
-                return Err(ProbeDiagnostic::Rpc(error.code));
+                return Err(Diagnostic::Rpc(error.code));
             }
-            return message.result.ok_or(ProbeDiagnostic::UNKNOWN_SHAPE);
+            return message
+                .result
+                .ok_or(Diagnostic::Fixed("unrecognized response"));
         }
     }
 
-    async fn send(&mut self, message: &Value) -> Result<(), ProbeDiagnostic> {
-        let mut bytes =
-            serde_json::to_vec(message).map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)?;
-        bytes.push(b'\n');
+    async fn send(&mut self, message: &Value) -> Result<(), Diagnostic> {
+        let mut line = serde_json::to_string(message)
+            .map_err(|_error| Diagnostic::Fixed("invalid response"))?;
+        line.push('\n');
         self.stdin
-            .write_all(&bytes)
+            .write_all(line.as_bytes())
             .await
-            .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)?;
+            .map_err(|_error| Diagnostic::Fixed("invalid response"))?;
         self.stdin
             .flush()
             .await
-            .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)
+            .map_err(|_error| Diagnostic::Fixed("invalid response"))
     }
 }
 fn spawn_probe(
@@ -396,7 +354,7 @@ fn spawn_probe(
     env: &ProbeEnv,
     stdin: Stdio,
     stderr: Stdio,
-) -> Result<(Child, ProcessGroup), ProbeDiagnostic> {
+) -> Result<(Child, ProcessGroup), Diagnostic> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .stdin(stdin)
@@ -407,21 +365,16 @@ fn spawn_probe(
     cmd.process_group(0);
     let child = cmd
         .spawn()
-        .map_err(|_error| ProbeDiagnostic::PROCESS_FAILED)?;
-    let group = ProcessGroup::new(&child);
+        .map_err(|_error| Diagnostic::Fixed("CLI failed"))?;
+    let group = ProcessGroup(
+        child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw),
+    );
     Ok((child, group))
 }
 struct ProcessGroup(Option<rustix::process::Pid>);
-impl ProcessGroup {
-    fn new(child: &Child) -> Self {
-        Self(
-            child
-                .id()
-                .and_then(|id| i32::try_from(id).ok())
-                .and_then(rustix::process::Pid::from_raw),
-        )
-    }
-}
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Some(group) = self.0.take()
@@ -496,7 +449,7 @@ impl Service {
         harnesses: &BTreeMap<String, HarnessConfig>,
         workspace: broadcast::Sender<Event>,
     ) -> (Self, watch::Receiver<Vec<SubscriptionUsage>>) {
-        let providers: Vec<Probe> = SubscriptionProvider::ALL
+        let providers = SubscriptionProvider::ALL
             .into_iter()
             .filter_map(|provider| {
                 let harness = harnesses
@@ -508,7 +461,7 @@ impl Service {
                     env: ProbeEnv::for_harness(harness),
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
         let snapshot = providers
             .iter()
             .map(|probe| SubscriptionUsage {
@@ -538,21 +491,14 @@ impl Service {
         let mut timer = interval_at(Instant::now(), REFRESH_INTERVAL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            let mut refreshed = false;
-            tokio::select! {
+            let manual = tokio::select! {
                 () = cancel.cancelled() => break,
-                _ = timer.tick() => {}
-                request = refresh_rx.recv() => {
-                    if request.is_none() { break; }
-                    refreshed = true;
-                }
-            }
-            while refresh_rx.try_recv().is_ok() {
-                refreshed = true;
-            }
+                _ = timer.tick() => false,
+                request = refresh_rx.recv() => request.is_some(),
+            };
+            while refresh_rx.try_recv().is_ok() {}
             let now = Instant::now();
-            let mut probes = FuturesUnordered::new();
-            for probe in self
+            let probes = self
                 .providers
                 .iter()
                 .filter(|probe| {
@@ -561,29 +507,33 @@ impl Service {
                         .is_none_or(|until| now >= *until)
                 })
                 .cloned()
-            {
-                let provider = probe.provider;
-                probes.push(async move { (provider, probe.run().await) });
-            }
+                .collect::<Vec<_>>();
             let ran = !probes.is_empty();
+            if !ran && !manual {
+                continue;
+            }
+            let mut pending = FuturesUnordered::new();
+            for probe in probes {
+                let provider = probe.provider;
+                pending.push(async move { (provider, probe.run().await) });
+            }
             tokio::select! {
                 () = cancel.cancelled() => return,
                 () = async {
-                    while let Some((provider, result)) = probes.next().await {
+                    while let Some((provider, result)) = pending.next().await {
                         self.apply_result(provider, result);
                     }
                 } => {}
             }
             while refresh_rx.try_recv().is_ok() {}
-            if !ran && !refreshed {
-                continue;
-            }
-            let snapshot = self.snapshot.clone();
-            self.watch.send_replace(snapshot.clone());
-            let event = Event::SubscriptionsChanged {
-                subscriptions: snapshot,
-            };
-            if self.workspace.send(event).is_err() {
+            self.watch.send_replace(self.snapshot.clone());
+            if self
+                .workspace
+                .send(Event::SubscriptionsChanged {
+                    subscriptions: self.snapshot.clone(),
+                })
+                .is_err()
+            {
                 tracing::trace!("subscription usage event dropped: no subscribers");
             }
         }
@@ -592,26 +542,61 @@ impl Service {
     fn apply_result(
         &mut self,
         provider: SubscriptionProvider,
-        result: Result<ProbedUsage, ProbeDiagnostic>,
+        result: Result<ProbedUsage, Diagnostic>,
     ) {
-        let retry = result.as_ref().err().and_then(|diag| diag.retry_after());
-        let previous = self
+        let retry = result
+            .as_ref()
+            .err()
+            .and_then(|diagnostic| diagnostic.retry_after());
+        let Some(index) = self
             .snapshot
             .iter()
-            .find(|entry| entry.provider == provider);
-        let updated = apply_probe(previous, provider, result);
+            .position(|entry| entry.provider == provider)
+        else {
+            return;
+        };
+        let updated = match result {
+            Ok(ProbedUsage::Available { plan, windows }) => SubscriptionUsage {
+                provider,
+                plan,
+                status: UsageStatus::Available,
+                windows,
+                checked_at: Some(now_ms()),
+            },
+            Ok(ProbedUsage::Unsupported { message }) => SubscriptionUsage {
+                provider,
+                plan: None,
+                status: UsageStatus::Unsupported {
+                    message: Some(format!("{}: {message}", provider.display_name())),
+                },
+                windows: Vec::new(),
+                checked_at: None,
+            },
+            Err(diagnostic) => {
+                let message = diagnostic.message(provider);
+                let previous = &self.snapshot[index];
+                if previous.windows.is_empty() {
+                    SubscriptionUsage {
+                        provider,
+                        plan: None,
+                        status: UsageStatus::Unavailable { message },
+                        windows: Vec::new(),
+                        checked_at: None,
+                    }
+                } else {
+                    SubscriptionUsage {
+                        status: UsageStatus::Stale { message },
+                        ..previous.clone()
+                    }
+                }
+            }
+        };
         if let Some(delay) = retry
             && let Some(deadline) = Instant::now().checked_add(delay)
         {
             self.retry_at.insert(provider, deadline);
         }
-        if let Some(entry) = self
-            .snapshot
-            .iter_mut()
-            .find(|entry| entry.provider == provider)
-        {
-            *entry = updated;
-        }
+        self.snapshot[index] = updated;
     }
 }
 fn provider_for_harness(provider: SubscriptionProvider, harness: &str) -> bool {
@@ -629,48 +614,37 @@ async fn http_get(
     token: &str,
     headers: &[(&str, &str)],
     timeout: Duration,
-) -> Result<reqwest::Response, ProbeDiagnostic> {
-    let client = reqwest::Client::builder()
+) -> Result<reqwest::Response, Diagnostic> {
+    let mut request = reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .map_err(|_error| ProbeDiagnostic::REQUEST_FAILED)?;
-    let mut request = client.get(url).bearer_auth(token);
+        .map_err(|_error| Diagnostic::Fixed("request failed"))?
+        .get(url)
+        .bearer_auth(token);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
     request
         .send()
         .await
-        .map_err(|_error| ProbeDiagnostic::REQUEST_FAILED)
+        .map_err(|_error| Diagnostic::Fixed("request failed"))
 }
-fn status_check(response: &reqwest::Response) -> Result<(), ProbeDiagnostic> {
+fn status_check(response: &reqwest::Response) -> Result<(), Diagnostic> {
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(ProbeDiagnostic::RateLimited(retry_after(response)));
+        let retry = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        return Err(Diagnostic::RateLimited(retry));
     }
-    if !status.is_success() {
-        return Err(ProbeDiagnostic::Http(status.as_u16()));
-    }
-    Ok(())
-}
-async fn body_text(response: reqwest::Response) -> Result<String, ProbeDiagnostic> {
-    response
-        .text()
-        .await
-        .map_err(|_error| ProbeDiagnostic::INVALID_RESPONSE)
-}
-fn retry_after(response: &reqwest::Response) -> Option<Duration> {
-    response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
+    status
+        .is_success()
+        .then_some(())
+        .ok_or(Diagnostic::Http(status.as_u16()))
 }
 fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_millisecond()
 }

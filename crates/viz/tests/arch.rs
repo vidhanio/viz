@@ -148,6 +148,30 @@ fn crate_dependency_dag_matches_architecture() {
     }
 }
 
+/// The server library exposes only the daemon lifecycle surface; internal
+/// modules stay private so tests drive the real binary or socket.
+#[test]
+fn viz_server_lib_exports_only_daemon_surface() {
+    let content = fs::read_to_string(workspace_root().join("crates/viz-server/src/lib.rs"))
+        .expect("read viz-server lib.rs");
+    let public_lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("pub"))
+        .collect();
+    assert_eq!(
+        public_lines,
+        vec!["pub use crate::server::{ServeError, Server, serve};"],
+        "viz-server lib.rs must only re-export the daemon surface"
+    );
+    assert!(
+        !content
+            .lines()
+            .any(|line| line.trim().starts_with("pub mod")),
+        "viz-server modules must not be public"
+    );
+}
+
 /// Design Rule 2: live state has one owning task, never `Arc<Mutex<_>>` or
 /// `Arc<RwLock<_>>`.
 #[test]

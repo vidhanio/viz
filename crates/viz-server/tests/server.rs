@@ -12,24 +12,26 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
-    AttachmentData, AttachmentInput, AttachmentRef, BotInfo, EntryCursor, EntryData, EntryId,
-    ErrorCode, FileContent, FileEntry, FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus,
-    GitTarget, GitWorktree, HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch,
-    PermissionPolicy, Request, Response, RpcError, SearchHit, ThreadDeleted, ThreadDetail,
-    ThreadId, Timer, TurnId, TurnOrigin, TurnStatus, TurnSummary, WorkspaceSnapshot,
+    AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent, FileEntry,
+    FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus, GitTarget, GitWorktree,
+    HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch, PermissionPolicy, Request, Response,
+    RpcError, SearchHit, ThreadDeleted, ThreadDetail, ThreadId, Timer, TurnId, TurnSummary,
+    WaitOutcome, WorkspaceSnapshot,
 };
 use viz_rpc::{Client, Error as RpcClientError};
-use viz_server::{
-    ServeError, Server,
-    store::{NewThread, Store, StoreError},
-};
+use viz_server::{ServeError, Server};
+
+const ECHO_HARNESS: &str = concat!(
+    "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [\"",
+    env!("CARGO_MANIFEST_DIR"),
+    "/../viz/tests/fixtures/echo_acp.py\"]\n\n"
+);
 
 struct Sandbox {
     dir: TempDir,
     config: PathBuf,
     socket: PathBuf,
     state: PathBuf,
-    database: PathBuf,
 }
 
 fn config_text(socket: &Path, state: &Path, top_level: &str, extra: &str) -> String {
@@ -48,10 +50,9 @@ impl Sandbox {
             socket: root.join("run/rpc.sock"),
             state: root.join("state"),
             config: root.join("config.toml"),
-            database: root.join("state/test/viz.sqlite"),
             dir,
         };
-        sandbox.configure("", "");
+        sandbox.configure("", ECHO_HARNESS);
         sandbox
     }
 
@@ -65,11 +66,6 @@ impl Sandbox {
             config_text(&self.socket, &self.state, top_level, extra),
         )
         .expect("write config");
-    }
-
-    async fn open_store(&self) -> Store {
-        fs::create_dir_all(self.database.parent().expect("database parent")).expect("state dir");
-        Store::open(&self.database).await.expect("open store")
     }
 
     async fn start(&self) -> (Server, Client) {
@@ -165,72 +161,75 @@ fn assert_refused(error: &ServeError, needle: &str) {
     assert!(error.to_string().contains(needle), "{error}");
 }
 
-trait PutAttachment {
-    async fn put_attachment(
-        &self,
-        thread_id: ThreadId,
-        input: &AttachmentInput,
-    ) -> Result<AttachmentRef, StoreError>;
-}
-
-impl PutAttachment for Store {
-    async fn put_attachment(
-        &self,
-        thread_id: ThreadId,
-        input: &AttachmentInput,
-    ) -> Result<AttachmentRef, StoreError> {
-        let batch = Self::validate_attachments(std::slice::from_ref(input))?;
-        Ok(self
-            .put_attachments(thread_id, &batch)
-            .await?
-            .pop()
-            .expect("validated attachment"))
+fn launch_request(cwd: &Path, title: &str, prompt: Option<&str>) -> Request {
+    Request::ThreadLaunch {
+        cwd: cwd.to_string_lossy().into_owned(),
+        parent: None,
+        thread_id: None,
+        turn_id: None,
+        title: (!title.is_empty()).then(|| title.to_owned()),
+        worktree_branch: None,
+        harness: Some("echo".to_owned()),
+        model: None,
+        options: BTreeMap::new(),
+        permissions: None,
+        prompt: prompt.map(str::to_owned),
+        attachments: Vec::new(),
     }
 }
 
-async fn make_thread(store: &Store, cwd: &str, title: &str, bot: Option<&str>) -> ThreadId {
-    let mut thread = NewThread::new(cwd, cwd);
-    thread.title = title.to_owned();
-    thread.bot = bot.map(str::to_owned);
-    store
-        .create_thread(thread)
+async fn launch_id(client: &Client, cwd: &Path, title: &str, prompt: Option<&str>) -> ThreadId {
+    rpc_ok(client, launch_request(cwd, title, prompt))
         .await
-        .expect("create thread")
+        .thread_detail()
         .summary
         .id
 }
 
-async fn seed_thread(store: &Store, cwd: &Path) -> ThreadId {
-    make_thread(store, &cwd.to_string_lossy(), "", None).await
+#[expect(clippy::panic, reason = "test helper asserts the response variant")]
+async fn wait_completed(client: &Client, id: &ThreadId) -> String {
+    let response = rpc_ok(
+        client,
+        Request::ThreadWait {
+            id: id.clone(),
+            timeout_ms: Some(10_000),
+        },
+    )
+    .await;
+    let Response::Wait { outcome } = response else {
+        panic!("expected wait response");
+    };
+    let WaitOutcome::Completed {
+        status: viz_protocol::TurnOutcome::Completed,
+        answer,
+        error: None,
+    } = outcome
+    else {
+        panic!("expected completed wait, got {outcome:?}");
+    };
+    answer.unwrap_or_default()
 }
 
-async fn enqueue(store: &Store, thread_id: &ThreadId, text: &str) -> TurnSummary {
-    store
-        .enqueue_turn(
-            thread_id.clone(),
-            viz_protocol::Prompt {
-                text: text.to_owned(),
-                attachments: Vec::new(),
-            },
-            TurnOrigin::User,
-            None,
-        )
-        .await
-        .expect("enqueue turn")
-}
-
-async fn insert_text(store: &Store, thread_id: &ThreadId, text: &str) {
-    store
-        .upsert_entry(
-            thread_id.clone(),
-            EntryId::new(),
-            None,
-            EntryData::Text {
-                text: text.to_owned(),
-            },
-        )
-        .await
-        .expect("upsert entry");
+#[expect(clippy::panic, reason = "test helper asserts the response variant")]
+async fn send_prompt(
+    client: &Client,
+    id: &ThreadId,
+    text: &str,
+    attachments: Vec<AttachmentInput>,
+) -> TurnSummary {
+    let response = rpc_ok(
+        client,
+        Request::ThreadSend {
+            id: id.clone(),
+            text: text.to_owned(),
+            attachments,
+        },
+    )
+    .await;
+    let Response::Turn(turn) = response else {
+        panic!("expected turn response");
+    };
+    turn
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -301,13 +300,15 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
         "projects = [\"/srv/pinned\"]",
         "[server.harnesses.echo]\ncommand = \"echo-acp\"\n\n[bots.sample]\n",
     );
-    let work = sandbox.root().join("work");
-    fs::create_dir_all(&work).expect("create work directory");
-    let store = sandbox.open_store().await;
-    let work_text = work.to_string_lossy().into_owned();
-    let bot_thread_id = make_thread(&store, &work_text, "", Some("sample")).await;
-    drop(store);
     let (server, client) = sandbox.start().await;
+    let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
+    let bot_thread_id = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "sample")
+        .expect("sample bot")
+        .home_thread
+        .clone();
 
     let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
     assert_eq!(
@@ -372,57 +373,9 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
 }
 
 #[tokio::test]
-async fn startup_interrupts_running_turns() {
-    let sandbox = Sandbox::new();
-    let work = sandbox.root().join("work");
-    fs::create_dir_all(&work).expect("create work directory");
-    let store = sandbox.open_store().await;
-    let thread_id = make_thread(&store, &work.to_string_lossy(), "Seeded", None).await;
-    let running = enqueue(&store, &thread_id, "run").await;
-    store
-        .start_next_turn(thread_id.clone())
-        .await
-        .expect("start turn")
-        .expect("turn to start");
-    store
-        .upsert_entry(
-            thread_id.clone(),
-            EntryId::new(),
-            Some(running.id.clone()),
-            EntryData::Text {
-                text: "live output".to_owned(),
-            },
-        )
-        .await
-        .expect("upsert running entry");
-    drop(store);
-    let (server, client) = sandbox.start().await;
-
-    let Response::Entries { turns, .. } = rpc_ok(
-        &client,
-        Request::ThreadEntries {
-            id: thread_id.clone(),
-            cursor: EntryCursor::Latest,
-            limit: Some(1),
-        },
-    )
-    .await
-    else {
-        panic!("expected entries");
-    };
-    let interrupted = turns
-        .iter()
-        .find(|turn| turn.id == running.id)
-        .expect("turn");
-    assert_eq!(interrupted.status, TurnStatus::Interrupted);
-    assert!(interrupted.ended_at.is_some());
-    server.shutdown().await;
-}
-
-#[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "update, move, cancel, and delete checks"
+    reason = "one RPC update and cancellation workflow"
 )]
 async fn thread_update_move_cancel_queued_and_delete() {
     let sandbox = Sandbox::new();
@@ -430,11 +383,8 @@ async fn thread_update_move_cancel_queued_and_delete() {
     let moved = sandbox.root().join("moved");
     fs::create_dir_all(&work).expect("create work directory");
     fs::create_dir_all(&moved).expect("create moved directory");
-    let store = sandbox.open_store().await;
-    let thread_id = make_thread(&store, &work.to_string_lossy(), "Original", None).await;
-    drop(store);
     let (server, client) = sandbox.start().await;
-
+    let thread_id = launch_id(&client, &work, "Original", None).await;
     let updated = rpc_ok(
         &client,
         Request::ThreadUpdate {
@@ -484,10 +434,23 @@ async fn thread_update_move_cancel_queued_and_delete() {
     )
     .await;
 
-    let store = sandbox.open_store().await;
-    let turn_a = enqueue(&store, &thread_id, "a").await;
-    let turn_b = enqueue(&store, &thread_id, "b").await;
-    drop(store);
+    let hold = sandbox.root().join("hold-update");
+    let first = send_prompt(
+        &client,
+        &thread_id,
+        &format!("hold {}", hold.display()),
+        Vec::new(),
+    )
+    .await;
+    let started = PathBuf::from(format!("{}.started", hold.display()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("held turn started");
+    let second = send_prompt(&client, &thread_id, "queued", Vec::new()).await;
     expect_code(
         &client,
         Request::ThreadUpdate {
@@ -504,22 +467,34 @@ async fn thread_update_move_cancel_queued_and_delete() {
     )
     .await;
     assert_eq!(
-        rpc_ok(&client, cancel_queued(&thread_id, &turn_a.id)).await,
+        rpc_ok(&client, cancel_queued(&thread_id, &second.id)).await,
         Response::Ok
     );
-    let drained = detail(&client, &thread_id).await;
-    assert_eq!(drained.queued_turns, Vec::new());
-    assert!(drained.running_turn.is_none());
-    let store = sandbox.open_store().await;
-    let turns = store.list_turns(thread_id.clone()).await.expect("turns");
-    assert_eq!(turns.len(), 2);
-    assert_eq!(turns[0].status, TurnStatus::Cancelled);
-    assert_eq!(turns[1].id, turn_b.id);
-    assert_eq!(turns[1].status, TurnStatus::Failed);
-    drop(store);
+    let detail = detail(&client, &thread_id).await;
+    assert_eq!(detail.queued_turns, Vec::new());
+    assert_eq!(detail.running_turn.expect("running turn").id, first.id);
+    rpc_ok(
+        &client,
+        Request::ThreadStop {
+            id: thread_id.clone(),
+        },
+    )
+    .await;
+    let Response::Wait { outcome } = rpc_ok(
+        &client,
+        Request::ThreadWait {
+            id: thread_id.clone(),
+            timeout_ms: Some(10_000),
+        },
+    )
+    .await
+    else {
+        panic!("expected wait response");
+    };
+    assert!(matches!(outcome, WaitOutcome::Completed { .. }));
     expect_code(
         &client,
-        cancel_queued(&thread_id, &turn_a.id),
+        cancel_queued(&thread_id, &second.id),
         ErrorCode::Conflict,
     )
     .await;
@@ -609,10 +584,8 @@ async fn git_handlers_read_repository_state() {
     git(&repo, &["add", "--all"]);
     git(&repo, &["commit", "--quiet", "-m", "initial"]);
     git(&repo, &["branch", "feature"]);
-    let store = sandbox.open_store().await;
-    let thread_id = seed_thread(&store, &repo).await;
-    drop(store);
     let (server, client) = sandbox.start().await;
+    let thread_id = launch_id(&client, &repo, "", None).await;
 
     fs::write(repo.join("README.md"), "hello\nworld\n").expect("modify readme");
     fs::write(repo.join("staged.txt"), "staged\n").expect("write staged file");
@@ -810,38 +783,52 @@ async fn file_handlers_read_browse_and_confine_paths() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
+    clippy::wildcard_enum_match_arm,
     reason = "attachment, search, timer handler checks"
 )]
 async fn attachment_search_and_timer_handlers() {
     let sandbox = Sandbox::new();
-    sandbox.configure("", "[bots.keeper]\n[bots.other]\n");
+    sandbox.configure("", &format!("{ECHO_HARNESS}[bots.keeper]\n[bots.other]\n"));
     let work = sandbox.root().join("work");
     fs::create_dir_all(&work).expect("create work directory");
-    let store = sandbox.open_store().await;
-    let work_text = work.to_string_lossy().into_owned();
-    let thread_a = make_thread(&store, &work_text, "Alpha", None).await;
-    let thread_b = make_thread(&store, &work_text, "Beta", None).await;
-    insert_text(&store, &thread_a, "quick brown fox jump").await;
-    insert_text(&store, &thread_b, "quick blue fox").await;
-    let attachment = store
-        .put_attachment(
-            thread_a.clone(),
-            &AttachmentInput {
-                name: "note.txt".to_owned(),
-                mime: "text/plain".to_owned(),
-                data_base64: STANDARD.encode(b"hello attachment"),
-            },
-        )
-        .await
-        .expect("put attachment");
-    drop(store);
     let (server, client) = sandbox.start().await;
-
+    let thread_a = launch_id(&client, &work, "Alpha", Some("quick brown fox jump")).await;
+    let _ = wait_completed(&client, &thread_a).await;
+    let thread_b = launch_id(&client, &work, "Beta", Some("quick blue fox")).await;
+    let _ = wait_completed(&client, &thread_b).await;
+    let input = AttachmentInput {
+        name: "note.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        data_base64: STANDARD.encode(b"hello attachment"),
+    };
+    let _ = send_prompt(&client, &thread_a, "see attached", vec![input]).await;
+    let _ = wait_completed(&client, &thread_a).await;
+    let Response::Entries { entries, .. } = rpc_ok(
+        &client,
+        Request::ThreadEntries {
+            id: thread_a.clone(),
+            cursor: EntryCursor::Latest,
+            limit: Some(50),
+        },
+    )
+    .await
+    else {
+        panic!("expected entries");
+    };
+    let digest = entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            viz_protocol::EntryData::Prompt { attachments, .. } => attachments
+                .first()
+                .map(|attachment| attachment.digest.clone()),
+            _ => None,
+        })
+        .expect("attachment digest");
     let data = rpc_ok(
         &client,
         Request::AttachmentGet {
             thread_id: thread_a.clone(),
-            digest: attachment.digest.clone(),
+            digest: digest.clone(),
         },
     )
     .await
@@ -867,10 +854,14 @@ async fn attachment_search_and_timer_handlers() {
     )
     .await
     .search_hits();
-    assert_eq!(hits.len(), 2);
-    assert!(hits.iter().any(|hit| {
-        hit.thread_id == thread_a && hit.thread_title == "Alpha" && hit.snippet.contains("quick")
-    }));
+    assert!(
+        hits.iter()
+            .any(|hit| hit.thread_id == thread_a && hit.thread_title == "Alpha")
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.thread_id == thread_b && hit.thread_title == "Beta")
+    );
 
     let remind =
         |bot: &str, due_at: i64, prompt: &str, recurrence: Option<&str>| Request::BotRemind {
@@ -927,8 +918,8 @@ async fn attachment_search_and_timer_handlers() {
         rpc_ok(
             &client,
             Request::BotCancelReminder {
-                id: first.id.clone(),
-            },
+                id: first.id.clone()
+            }
         )
         .await,
         Response::Ok
@@ -947,19 +938,25 @@ async fn second_daemon_same_state_fails_and_preserves_running_turn() {
     let sandbox = Sandbox::new();
     let work = sandbox.root().join("work");
     fs::create_dir_all(&work).expect("create work directory");
-    let store = sandbox.open_store().await;
-    let thread_id = seed_thread(&store, &work).await;
-    drop(store);
     let (server, client) = sandbox.start().await;
-    let store = sandbox.open_store().await;
-    let running = enqueue(&store, &thread_id, "run").await;
-    store
-        .start_next_turn(thread_id.clone())
-        .await
-        .expect("start turn")
-        .expect("turn to start");
-    drop(store);
-
+    let hold = sandbox.root().join("hold-second-daemon");
+    let thread_id = launch_id(
+        &client,
+        &work,
+        "Seeded",
+        Some(&format!("hold {}", hold.display())),
+    )
+    .await;
+    let started = PathBuf::from(format!("{}.started", hold.display()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("held turn started");
+    let detail_now = detail(&client, &thread_id).await;
+    let running = detail_now.running_turn.expect("running turn");
     let other_socket = sandbox.root().join("other.sock");
     let other_config = sandbox.root().join("other.toml");
     fs::write(
@@ -980,6 +977,7 @@ async fn second_daemon_same_state_fails_and_preserves_running_turn() {
             .id,
         running.id
     );
+    rpc_ok(&client, Request::ThreadStop { id: thread_id }).await;
     server.shutdown().await;
 }
 

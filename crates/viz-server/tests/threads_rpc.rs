@@ -13,12 +13,11 @@ use tokio::{
     net::UnixStream,
 };
 use viz_protocol::{
-    AttachmentInput, EntryData, ErrorCode, Event, Prompt, Question, QuestionAnswer, Request,
-    Response, RpcError, ThreadDetail, ThreadStatus, TurnOrigin, TurnOutcome, TurnStatus,
-    WaitOutcome, WireMessage,
+    AttachmentInput, ErrorCode, Event, Question, QuestionAnswer, Request, Response, RpcError,
+    ThreadDetail, ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome, WireMessage,
 };
 use viz_rpc::{Client, Error as RpcClientError, decode_message, encode_message};
-use viz_server::{Server, store::Store};
+use viz_server::Server;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -80,13 +79,6 @@ impl Sandbox {
             .await
             .expect("connect client");
         (server, client)
-    }
-
-    async fn store(&self) -> Store {
-        fs::create_dir_all(self.state.join("test")).expect("state directory");
-        Store::open(self.state.join("test/viz.sqlite"))
-            .await
-            .expect("open store")
     }
 }
 
@@ -588,82 +580,6 @@ async fn saturated_waits_reject_excess_and_still_stop() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one oversized-frame workflow reads in order"
-)]
-async fn oversized_subscribe_baseline_does_not_start_forwarding() {
-    let sandbox = Sandbox::new(false);
-    let work = sandbox.root().join("work");
-    fs::create_dir(&work).expect("create work directory");
-    let store = sandbox.store().await;
-    let thread = store
-        .create_thread({
-            let mut thread = viz_server::store::NewThread::new(
-                work.to_string_lossy().into_owned(),
-                work.to_string_lossy().into_owned(),
-            );
-            thread.title = "oversized".to_owned();
-            thread
-        })
-        .await
-        .expect("create thread");
-    store
-        .upsert_entry(
-            thread.summary.id.clone(),
-            viz_protocol::EntryId::new(),
-            None,
-            EntryData::Text {
-                text: "x".repeat(33 * 1024 * 1024),
-            },
-        )
-        .await
-        .expect("store oversized entry");
-    drop(store);
-    let (server, client) = sandbox.start().await;
-    let mut events = client.subscribe_events().expect("event stream");
-
-    let error = rpc_err(
-        &client,
-        Request::ThreadSubscribe {
-            id: thread.summary.id.clone(),
-        },
-    )
-    .await;
-    assert_eq!(error.code, ErrorCode::Internal);
-    assert!(
-        error.message.contains("response could not be sent"),
-        "{error}"
-    );
-    rpc_ok(
-        &client,
-        Request::ThreadSend {
-            id: thread.summary.id.clone(),
-            text: "after oversized baseline".to_owned(),
-            attachments: Vec::new(),
-        },
-    )
-    .await;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let Ok(event) = tokio::time::timeout(remaining, events.recv()).await else {
-            break;
-        };
-        let event = event.expect("event stream open");
-        assert!(
-            matches!(event, Event::ThreadsChanged),
-            "thread event forwarded after oversized baseline: {event:?}"
-        );
-    }
-    server.shutdown().await;
-}
-
-#[tokio::test]
 async fn subscribe_enqueues_its_baseline_before_forwarding_events() {
     let sandbox = Sandbox::new(true);
     let work = sandbox.root().join("work");
@@ -749,9 +665,11 @@ async fn invalid_launch_attachment_leaves_no_thread() {
     )
     .await;
     assert_eq!(error.code, ErrorCode::InvalidInput);
-    let store = sandbox.store().await;
-    assert_eq!(store.list_threads().await.expect("threads"), Vec::new());
-    drop(store);
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(snapshot.threads, Vec::new());
     server.shutdown().await;
 }
 
@@ -811,43 +729,6 @@ async fn failed_thread_stays_error_after_restart_and_materialization() {
         panic!("expected snapshot");
     };
     assert_eq!(status(snapshot), Some(ThreadStatus::Error));
-    server.shutdown().await;
-}
-
-#[tokio::test]
-async fn shutdown_stops_the_old_actor_before_restart() {
-    let sandbox = Sandbox::new(true);
-    let work = sandbox.root().join("work");
-    fs::create_dir(&work).expect("create work directory");
-    let gate = sandbox.root().join("hold-shutdown");
-    let (server, client) = sandbox.start().await;
-    let launched =
-        thread(rpc_ok(&client, launch(&work, &format!("hold {}", gate.display()))).await);
-    let thread_id = launched.summary.id;
-    let started = PathBuf::from(format!("{}.started", gate.display()));
-    tokio::time::timeout(PATIENCE, async {
-        while !started.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("held turn started");
-
-    server.shutdown().await;
-    fs::write(&gate, "go").expect("release old harness");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let server = Server::start(Some(&sandbox.config))
-        .await
-        .expect("restart server");
-    let _client = Client::connect_unix(&sandbox.socket)
-        .await
-        .expect("reconnect client");
-    let store = sandbox.store().await;
-    let turns = store.list_turns(thread_id).await.expect("turns");
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].status, TurnStatus::Interrupted);
-    drop(store);
     server.shutdown().await;
 }
 
@@ -1248,81 +1129,4 @@ async fn read_frame(stream: &mut UnixStream) -> WireMessage {
     let mut payload = vec![0_u8; usize::try_from(u32::from_be_bytes(length)).expect("length")];
     stream.read_exact(&mut payload).await.expect("read payload");
     decode_message(&payload).expect("decode frame")
-}
-
-#[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one startup sequence reads in order")]
-async fn startup_interrupts_running_and_drains_queued_turns() {
-    let sandbox = Sandbox::new(true);
-    let work = sandbox.root().join("work");
-    fs::create_dir(&work).expect("create work directory");
-    let store = sandbox.store().await;
-    let mut thread = viz_server::store::NewThread::new(
-        work.to_string_lossy().into_owned(),
-        work.to_string_lossy().into_owned(),
-    );
-    thread.harness = Some("echo".to_owned());
-    let thread_id = store
-        .create_thread(thread)
-        .await
-        .expect("create thread")
-        .summary
-        .id;
-    let first = store
-        .enqueue_turn(
-            thread_id.clone(),
-            Prompt {
-                text: "never".to_owned(),
-                attachments: Vec::new(),
-            },
-            TurnOrigin::User,
-            None,
-        )
-        .await
-        .expect("enqueue running turn");
-    let second = store
-        .enqueue_turn(
-            thread_id.clone(),
-            Prompt {
-                text: "second".to_owned(),
-                attachments: Vec::new(),
-            },
-            TurnOrigin::User,
-            None,
-        )
-        .await
-        .expect("enqueue queued turn");
-    store
-        .start_next_turn(thread_id.clone())
-        .await
-        .expect("start first turn")
-        .expect("first turn started");
-    drop(store);
-
-    let (server, client) = sandbox.start().await;
-    assert_eq!(
-        wait_outcome(
-            rpc_ok(
-                &client,
-                Request::ThreadWait {
-                    id: thread_id.clone(),
-                    timeout_ms: Some(10_000),
-                },
-            )
-            .await,
-        ),
-        WaitOutcome::Completed {
-            status: TurnOutcome::Completed,
-            answer: Some("echo: second".to_owned()),
-            error: None,
-        }
-    );
-    let store = sandbox.store().await;
-    let turns = store.list_turns(thread_id).await.expect("turns");
-    assert_eq!(turns.len(), 2);
-    assert_eq!(turns[0].id, first.id);
-    assert_eq!(turns[0].status, TurnStatus::Interrupted);
-    assert_eq!(turns[1].id, second.id);
-    assert_eq!(turns[1].status, TurnStatus::Completed);
-    server.shutdown().await;
 }

@@ -18,7 +18,7 @@ use crate::{
     agents::{self, Agents},
     bots::Bots,
     files,
-    store::{Store, StoreError, StoredThread, ThreadPatch},
+    store::{NewThread, Store, StoreError, StoredThread, ThreadPatch},
     subscriptions::{Subscriptions, SubscriptionsError},
     threads::{Subscription, Threads, ThreadsError},
     worktrees::{Error as WorktreesError, ManagedWorktrees},
@@ -136,31 +136,37 @@ impl Rpc {
                 permissions,
                 prompt,
                 attachments,
-            } => match self
-                .threads
-                .launch_shared(crate::threads::Launch {
-                    thread_id,
-                    turn_id,
-                    cwd,
-                    parent,
-                    title: title.unwrap_or_default(),
-                    worktree_branch,
-                    harness,
-                    model,
-                    options,
-                    permissions,
-                    prompt,
-                    attachments,
-                    kind: crate::threads::LaunchKind::Thread,
-                    dedup_key: None,
-                })
-                .await?
-            {
-                crate::threads::Launched::Thread(detail) => Ok(Response::Thread(detail)),
-                crate::threads::Launched::Child(_) => {
-                    Err(RpcError::internal("thread launch returned a child link"))
+            } => {
+                if let Some(id) = thread_id.clone()
+                    && self.store.get_thread(id.clone()).await?.is_some()
+                {
+                    return self.thread_detail(id).await;
                 }
-            },
+                let mut thread = NewThread::new(cwd, "");
+                if let Some(id) = thread_id {
+                    thread.id = id;
+                }
+                thread.title = title.unwrap_or_default();
+                thread.harness = harness;
+                thread.model = model;
+                thread.options = options;
+                thread.permissions = permissions;
+                thread.parent = parent;
+                let stored = self
+                    .threads
+                    .launch_thread(
+                        thread,
+                        worktree_branch,
+                        crate::threads::ThreadStart {
+                            prompt,
+                            attachments,
+                            turn_id,
+                            dedup_key: None,
+                        },
+                    )
+                    .await?;
+                self.thread_detail(stored.summary.id).await
+            }
             Request::ThreadGet { id } => self.thread_detail(id).await,
             Request::ThreadEntries { id, cursor, limit } => {
                 self.thread_entries(id, cursor, limit).await
@@ -211,34 +217,17 @@ impl Rpc {
                 worktree_branch,
             } => {
                 let source = self.require_thread(&id).await?;
-                let launched = self
+                let mut thread = NewThread::new(source.summary.cwd.clone(), source.summary.repo);
+                thread.title = title.unwrap_or_else(|| source.summary.title.clone());
+                thread.harness = source.summary.harness;
+                thread.model = source.summary.model;
+                thread.permissions = Some(source.permissions);
+                thread.options = source.options;
+                let stored = self
                     .threads
-                    .launch_shared(crate::threads::Launch {
-                        thread_id: None,
-                        turn_id: None,
-                        cwd: source.summary.cwd.clone(),
-                        parent: None,
-                        title: title.unwrap_or_else(|| source.summary.title.clone()),
-                        worktree_branch,
-                        harness: source.summary.harness.clone(),
-                        model: source.summary.model.clone(),
-                        options: source.options,
-                        permissions: Some(source.permissions),
-                        prompt: None,
-                        attachments: Vec::new(),
-                        kind: crate::threads::LaunchKind::Fork {
-                            source: id,
-                            up_to_seq,
-                        },
-                        dedup_key: None,
-                    })
+                    .fork_thread(id, thread, worktree_branch, up_to_seq)
                     .await?;
-                match launched {
-                    crate::threads::Launched::Thread(detail) => Ok(Response::Thread(detail)),
-                    crate::threads::Launched::Child(_) => {
-                        Err(RpcError::internal("thread fork returned a child link"))
-                    }
-                }
+                self.thread_detail(stored.summary.id).await
             }
             Request::ThreadDelete { id } => {
                 let stored = self.require_thread(&id).await?;
@@ -469,7 +458,7 @@ impl Rpc {
                 "working directory must be an absolute path",
             ));
         }
-        require_directory(path).await?;
+        files::require_directory(path).await?;
         if self.worktrees.contains(path) {
             let current = self.require_thread(&id).await?;
             let owned = current
@@ -571,22 +560,9 @@ impl Rpc {
                 path
             }
         };
-        require_directory(&path).await?;
+        files::require_directory(&path).await?;
         Repository::open(&path).await.map_err(git_error)
     }
-}
-
-async fn require_directory(path: &Path) -> Result<(), RpcError> {
-    let metadata = tokio::fs::metadata(path)
-        .await
-        .map_err(|error| files::path_error("accessing", path, &error))?;
-    if !metadata.is_dir() {
-        return Err(RpcError::invalid_input(format!(
-            "{} is not a directory",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 fn checkout_root(repo: &Repository) -> Result<String, RpcError> {
@@ -699,8 +675,7 @@ pub fn git_error(error: viz_git::Error) -> RpcError {
         error @ (viz_git::Error::BranchCheckedOut(_) | viz_git::Error::WorktreeExists) => {
             RpcError::conflict(error.to_string())
         }
-        other
-        @ (viz_git::Error::Git { .. }
+        other @ (viz_git::Error::Git { .. }
         | viz_git::Error::Io(_)
         | viz_git::Error::Worker(_)
         | viz_git::Error::Cancelled) => RpcError::internal(other.to_string()),

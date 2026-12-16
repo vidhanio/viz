@@ -1,6 +1,11 @@
 //! Black-box CLI tests over the real binary and isolated daemons.
 
-use std::{fs, process::Command};
+use std::{
+    fs,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
@@ -595,6 +600,58 @@ fn usage_reports_empty_subscriptions_without_providers() -> Result<()> {
         &json!([]),
         "refreshed subscriptions",
     )?;
+    Ok(())
+}
+
+#[test]
+fn crashed_running_turn_is_interrupted_and_queued_turn_drains() -> Result<()> {
+    let mut sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let parent = sandbox.launch(&work)?;
+    let gate = sandbox.work().join("crash-gate");
+    sandbox.json(&[
+        "thread",
+        "send",
+        &parent,
+        &format!("hold {}", gate.display()),
+    ])?;
+    let started = gate.with_extension("started");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        ensure!(Instant::now() < deadline, "held turn did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    sandbox.json(&["thread", "send", &parent, "after crash"])?;
+    sandbox.crash()?;
+    fs::write(&gate, "go")?;
+    sandbox.restart()?;
+    let outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
+    ensure_eq(
+        &outcome["status"],
+        &json!("completed"),
+        "queued drain status",
+    )?;
+    ensure!(
+        outcome["answer"]
+            .as_str()
+            .is_some_and(|answer| answer.ends_with("after crash")),
+        "queued drain answer: {outcome}"
+    );
+    let page = sandbox.json(&["thread", "read", &parent])?;
+    let turns = page["turns"].as_array().context("thread turns")?;
+    ensure!(
+        turns.iter().any(|turn| turn["status"] == "interrupted"
+            && turn["prompt"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("hold "))),
+        "interrupted turn recorded: {page}"
+    );
+    ensure!(
+        turns.iter().any(|turn| {
+            turn["status"] == "completed" && turn["prompt"]["text"] == "after crash"
+        }),
+        "queued turn completed: {page}"
+    );
     Ok(())
 }
 

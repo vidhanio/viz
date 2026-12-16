@@ -4,11 +4,6 @@
 //! questions, waiters, and broadcast. Steering is rejected: ACP v1 cannot
 //! inject input into a running turn.
 
-#![expect(
-    clippy::missing_errors_doc,
-    reason = "ThreadsError documents every failure mode"
-)]
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -31,10 +26,9 @@ use viz_acp::{
 use viz_git::Repository;
 use viz_protocol::{
     ChildSummary, DeltaKind, Entry, EntryCursor, EntryData, EntryId, Event, HarnessOption,
-    NoticeLevel, OptionValue, PermissionKind, PermissionPolicy, Prompt, Question, QuestionAnswer,
-    RequestId, RpcError, SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef,
-    ThreadStatus, Timer, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage,
-    WaitOutcome,
+    NoticeLevel, PermissionKind, PermissionPolicy, Prompt, Question, QuestionAnswer, RequestId,
+    RpcError, SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus,
+    Timer, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome,
 };
 
 use crate::{
@@ -43,7 +37,7 @@ use crate::{
         ChildCreate, ChildLink, EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store,
         StoreError, StoredThread, ThreadPatch, TurnCompletion, TurnWait,
     },
-    worktrees::ManagedWorktrees,
+    worktrees::{CreatedWorktree, ManagedWorktrees},
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -85,41 +79,18 @@ pub struct ThreadsConfig {
     pub worktrees: Option<ManagedWorktrees>,
 }
 
-/// What a shared launch commits after resolving the thread's checkout.
+/// Input for starting a newly launched thread's initial turn.
 #[derive(Debug, Clone)]
-pub(crate) enum LaunchKind {
-    Thread,
-    Child,
-    Fork {
-        source: ThreadId,
-        up_to_seq: Option<i64>,
-    },
-}
-
-/// Input for the worktree-aware thread launch shared by RPC, fork, and
-/// children.
-#[derive(Debug, Clone)]
-pub(crate) struct Launch {
-    pub thread_id: Option<ThreadId>,
-    pub turn_id: Option<TurnId>,
-    pub cwd: String,
-    pub parent: Option<ThreadRef>,
-    pub title: String,
-    pub worktree_branch: Option<String>,
-    pub harness: Option<String>,
-    pub model: Option<String>,
-    pub options: BTreeMap<String, OptionValue>,
-    pub permissions: Option<PermissionPolicy>,
+pub struct ThreadStart {
     pub prompt: Option<String>,
     pub attachments: Vec<viz_protocol::AttachmentInput>,
-    pub kind: LaunchKind,
+    pub turn_id: Option<TurnId>,
     pub dedup_key: Option<String>,
 }
 
-/// Outcome of the shared launch path.
-pub(crate) enum Launched {
-    Thread(Box<ThreadDetail>),
-    Child(ChildLink),
+struct PreparedThread {
+    thread: NewThread,
+    created: Option<CreatedWorktree>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,15 +147,6 @@ struct ChildCompletion {
     outcome: TurnOutcome,
     answer: Option<String>,
     error: Option<String>,
-}
-
-/// Result of reserving a parent's keyed-spawn admission.
-#[derive(Debug)]
-pub enum SpawnAdmission {
-    /// A durable link already exists for this key.
-    Existing(ChildLink),
-    /// The caller now owns the in-flight reservation and must release it.
-    Reserved,
 }
 
 #[derive(Debug)]
@@ -288,58 +250,25 @@ impl Threads {
     }
 
     /// Broadcasts a committed newly created thread to workspace clients.
-    pub(crate) fn publish_thread_created(&self) {
+    pub fn publish_thread_created(&self) {
         if self.workspace.send(Event::ThreadsChanged).is_err() {
             tracing::trace!("workspace event dropped: no subscribers");
         }
     }
 
-    /// Creates an ordinary thread or atomic local child through the one
-    /// worktree-aware launch path.
-    ///
-    /// # Errors
-    /// Returns an RPC error when validation, creation, or the initial send
-    /// fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one launch path validates, creates the worktree, and starts the thread"
-    )]
-    pub(crate) async fn launch_shared(&self, launch: Launch) -> Result<Launched, RpcError> {
-        if matches!(&launch.kind, LaunchKind::Thread)
-            && let Some(id) = launch.thread_id.clone()
-            && self.store.get_thread(id.clone()).await?.is_some()
-        {
-            return Ok(Launched::Thread(Box::new(self.detail(id).await?)));
-        }
-        let Launch {
-            thread_id,
-            turn_id,
-            cwd,
-            parent,
-            title,
-            worktree_branch,
-            harness,
-            model,
-            options,
-            permissions,
-            prompt,
-            attachments,
-            kind,
-            dedup_key,
-        } = launch;
-        if prompt.is_none() && !attachments.is_empty() {
-            return Err(RpcError::invalid_input(
-                "attachments require an initial prompt",
-            ));
-        }
-        let attachments = Store::validate_attachments(&attachments)?;
+    async fn prepare_thread(
+        &self,
+        mut thread: NewThread,
+        worktree_branch: Option<String>,
+    ) -> Result<PreparedThread, RpcError> {
+        let cwd = thread.cwd.clone();
         let path = Path::new(&cwd);
         if !path.is_absolute() {
             return Err(RpcError::invalid_input(
                 "working directory must be an absolute path",
             ));
         }
-        require_directory(path).await?;
+        crate::files::require_directory(path).await?;
         if worktree_branch.is_none()
             && let Some(worktrees) = self.settings.worktrees.as_ref()
             && worktrees.contains(path)
@@ -348,109 +277,130 @@ impl Threads {
                 "managed worktrees must be created with worktree_branch",
             ));
         }
-        let (cwd, worktree, repo, created) = if let Some(branch) = worktree_branch {
+        let created = if let Some(branch) = worktree_branch {
             let worktrees = self
                 .settings
                 .worktrees
                 .as_ref()
                 .ok_or_else(|| RpcError::unavailable("worktree manager unavailable"))?;
             let created = worktrees.create(&cwd, &branch).await?;
-            let path = created.path.to_string_lossy().into_owned();
-            let repository = created.repository.to_string_lossy().into_owned();
-            (path.clone(), Some(path), repository, Some(created))
+            thread.cwd = created.path.to_string_lossy().into_owned();
+            thread.repo = created.repository.to_string_lossy().into_owned();
+            thread.worktree = Some(thread.cwd.clone());
+            Some(created)
         } else {
-            let repo = Repository::main_root(path)
+            thread.repo = Repository::main_root(path)
                 .await
                 .map_err(crate::rpc::git_error)?
-                .map_or_else(|| cwd.clone(), |root| root.to_string_lossy().into_owned());
-            (cwd, None, repo, None)
+                .map_or(cwd, |root| root.to_string_lossy().into_owned());
+            None
         };
-        let mut thread = NewThread::new(cwd, repo);
-        if let Some(id) = thread_id {
-            thread.id = id;
+        Ok(PreparedThread { thread, created })
+    }
+
+    /// Creates an ordinary local thread and starts its optional first turn.
+    ///
+    /// # Errors
+    /// Returns an RPC error when validation, worktree creation, or the send
+    /// fails.
+    pub async fn launch_thread(
+        &self,
+        thread: NewThread,
+        worktree_branch: Option<String>,
+        start: ThreadStart,
+    ) -> Result<StoredThread, RpcError> {
+        if start.prompt.is_none() && !start.attachments.is_empty() {
+            return Err(RpcError::invalid_input(
+                "attachments require an initial prompt",
+            ));
         }
-        thread.title = title;
-        thread.worktree = worktree;
-        thread.harness = harness;
-        thread.model = model;
-        thread.options = options;
-        thread.permissions = permissions;
-        thread.parent = parent;
+        let attachments = Store::validate_attachments(&start.attachments)?;
         let origin = if thread.parent.is_some() {
             TurnOrigin::Agent
         } else {
             TurnOrigin::User
         };
-        match kind {
-            LaunchKind::Thread => {
-                let stored = match self.launch(thread).await {
-                    Ok(stored) => stored,
-                    Err(error) => {
-                        if let Some(created) = &created {
-                            created.discard().await;
-                        }
-                        return Err(error.into());
-                    }
-                };
-                if let Some(text) = prompt {
-                    let references = self
-                        .store
-                        .put_attachments(stored.summary.id.clone(), &attachments)
-                        .await?;
-                    let input = TurnInput {
-                        prompt: Prompt {
-                            text,
-                            attachments: references,
-                        },
-                        origin,
-                        reply_to: None,
-                    };
-                    self.send_with_id(stored.summary.id.clone(), input, turn_id)
-                        .await?;
-                }
-                Ok(Launched::Thread(Box::new(
-                    self.detail(stored.summary.id).await?,
-                )))
+        let PreparedThread { thread, created } =
+            self.prepare_thread(thread, worktree_branch).await?;
+        let stored = match self.launch(thread).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                discard_created(created.as_ref()).await;
+                return Err(error.into());
             }
-            LaunchKind::Child => {
-                let prompt = Prompt {
-                    text: prompt.unwrap_or_default(),
-                    attachments: Vec::new(),
-                };
-                let result = self
-                    .launch_child(thread, dedup_key.as_deref(), prompt, turn_id)
-                    .await;
-                match result {
-                    Ok(ChildCreate::Created(link)) => Ok(Launched::Child(link)),
-                    Ok(ChildCreate::Existing(link)) => {
-                        if let Some(created) = &created {
-                            created.discard().await;
-                        }
-                        Ok(Launched::Child(link))
-                    }
-                    Err(error) => {
-                        if let Some(created) = &created {
-                            created.discard().await;
-                        }
-                        Err(error.into())
-                    }
-                }
+        };
+        if let Some(text) = start.prompt {
+            let references = self
+                .store
+                .put_attachments(stored.summary.id.clone(), &attachments)
+                .await?;
+            let input = TurnInput {
+                prompt: Prompt {
+                    text,
+                    attachments: references,
+                },
+                origin,
+                reply_to: None,
+            };
+            self.send_with_id(stored.summary.id.clone(), input, start.turn_id)
+                .await?;
+        }
+        Ok(stored)
+    }
+
+    /// Persists a forked transcript and publishes the committed thread.
+    ///
+    /// # Errors
+    /// Returns an RPC error when worktree creation or the transaction fails.
+    pub async fn fork_thread(
+        &self,
+        source: ThreadId,
+        thread: NewThread,
+        worktree_branch: Option<String>,
+        up_to_seq: Option<i64>,
+    ) -> Result<StoredThread, RpcError> {
+        let PreparedThread { thread, created } =
+            self.prepare_thread(thread, worktree_branch).await?;
+        let stored = match self.store.fork_thread(source, thread, up_to_seq).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                discard_created(created.as_ref()).await;
+                return Err(error.into());
             }
-            LaunchKind::Fork { source, up_to_seq } => {
-                let stored = match self.store.fork_thread(source, thread, up_to_seq).await {
-                    Ok(stored) => stored,
-                    Err(error) => {
-                        if let Some(created) = &created {
-                            created.discard().await;
-                        }
-                        return Err(error.into());
-                    }
-                };
-                drop(created);
-                self.publish_thread_created();
-                Ok(Launched::Thread(Box::new(
-                    self.detail(stored.summary.id).await?,
-                )))
+        };
+        self.publish_thread_created();
+        Ok(stored)
+    }
+
+    /// Atomically creates a local child link, thread, and initial turn.
+    ///
+    /// # Errors
+    /// Returns an RPC error when validation, worktree creation, or storage
+    /// fails.
+    pub async fn launch_child_thread(
+        &self,
+        thread: NewThread,
+        worktree_branch: Option<String>,
+        start: ThreadStart,
+    ) -> Result<ChildLink, RpcError> {
+        let PreparedThread { thread, created } =
+            self.prepare_thread(thread, worktree_branch).await?;
+        let prompt = Prompt {
+            text: start.prompt.unwrap_or_default(),
+            attachments: Vec::new(),
+        };
+        match self
+            .launch_child(thread, start.dedup_key.as_deref(), prompt, start.turn_id)
+            .await
+        {
+            Ok(ChildCreate::Created(link)) => Ok(link),
+            Ok(ChildCreate::Existing(link)) => {
+                discard_created(created.as_ref()).await;
+                Ok(link)
+            }
+            Err(error) => {
+                discard_created(created.as_ref()).await;
+                Err(error.into())
             }
         }
     }
@@ -459,7 +409,7 @@ impl Threads {
     ///
     /// # Errors
     /// Returns [`ThreadsError`] when the thread is missing or the send fails.
-    pub(crate) async fn send_prompt(
+    pub async fn send_prompt(
         &self,
         thread_id: ThreadId,
         text: String,
@@ -491,7 +441,7 @@ impl Threads {
     ///
     /// # Errors
     /// Returns [`ThreadsError`] when the thread is missing or not a subagent.
-    pub(crate) async fn child_summary(
+    pub async fn child_summary(
         &self,
         thread_id: ThreadId,
         environment: &str,
@@ -566,7 +516,7 @@ impl Threads {
         self.send_with_id(thread_id, input, None).await
     }
 
-    pub(crate) async fn send_with_id(
+    pub async fn send_with_id(
         &self,
         thread_id: ThreadId,
         input: TurnInput,
@@ -581,7 +531,7 @@ impl Threads {
     }
 
     /// Reserves a keyed-spawn slot in the parent actor after checking the
-    /// durable link.
+    /// durable link. Returns the existing link, or `None` when reserved.
     ///
     /// # Errors
     /// Returns [`ThreadsError::Conflict`] while the same key is in flight.
@@ -589,7 +539,7 @@ impl Threads {
         &self,
         parent_id: ThreadId,
         key: String,
-    ) -> ThreadResult<SpawnAdmission> {
+    ) -> ThreadResult<Option<ChildLink>> {
         self.command(parent_id, |reply| Command::ReserveSpawn { key, reply })
             .await
     }
@@ -609,30 +559,29 @@ impl Threads {
         cancel: CancellationToken,
     ) {
         loop {
-            tokio::select! {
+            let completion = tokio::select! {
                 () = cancel.cancelled() => break,
-                Some(completion) = completions.recv() => self.deliver_completion(completion).await,
-                else => break,
+                completion = completions.recv() => completion,
+            };
+            let Some(completion) = completion else {
+                break;
+            };
+            let Ok(Some(link)) = self.store.child_link(completion.child_id).await else {
+                continue;
+            };
+            if !self.bots.is_home(&link.parent_id) {
+                continue;
             }
-        }
-    }
-
-    async fn deliver_completion(&self, completion: ChildCompletion) {
-        let Ok(Some(link)) = self.store.child_link(completion.child_id).await else {
-            return;
-        };
-        if !self.bots.is_home(&link.parent_id) {
-            return;
-        }
-        let result = ChildFinished {
-            child: link.child,
-            title: link.title,
-            outcome: completion.outcome,
-            answer: completion.answer,
-            error: completion.error,
-        };
-        if let Err(error) = self.record_task_result(link.parent_id, result).await {
-            tracing::warn!(%error, "recording subagent task result");
+            let result = ChildFinished {
+                child: link.child,
+                title: link.title,
+                outcome: completion.outcome,
+                answer: completion.answer,
+                error: completion.error,
+            };
+            if let Err(error) = self.record_task_result(link.parent_id, result).await {
+                tracing::warn!(%error, "recording subagent task result");
+            }
         }
     }
 
@@ -694,14 +643,7 @@ impl Threads {
     }
 
     pub async fn wait(&self, id: ThreadId, timeout: Option<Duration>) -> ThreadResult<WaitOutcome> {
-        let wait = self.command(id, Command::Wait);
-        let Some(timeout) = timeout else {
-            return wait.await;
-        };
-        match tokio::time::timeout(timeout, wait).await {
-            Ok(result) => result,
-            Err(_elapsed) => Ok(WaitOutcome::Timeout),
-        }
+        wait_timeout(self.command(id, Command::Wait), timeout).await
     }
 
     /// Waits for one turn to reach a terminal state; questions do not end the
@@ -721,14 +663,11 @@ impl Threads {
             TurnWait::Finished(outcome) => return Ok(outcome),
             TurnWait::Active => {}
         }
-        let wait = self.command(id, |reply| Command::WaitTurn { turn_id, reply });
-        let Some(timeout) = timeout else {
-            return wait.await;
-        };
-        match tokio::time::timeout(timeout, wait).await {
-            Ok(result) => result,
-            Err(_elapsed) => Ok(WaitOutcome::Timeout),
-        }
+        wait_timeout(
+            self.command(id, |reply| Command::WaitTurn { turn_id, reply }),
+            timeout,
+        )
+        .await
     }
 
     pub async fn subscribe(&self, thread_id: ThreadId) -> ThreadResult<Subscription> {
@@ -953,7 +892,7 @@ enum Command {
     },
     ReserveSpawn {
         key: String,
-        reply: Reply<SpawnAdmission>,
+        reply: Reply<Option<ChildLink>>,
     },
     ReleaseSpawn {
         key: String,
@@ -1218,20 +1157,20 @@ impl Actor {
         }
     }
 
-    async fn on_reserve_spawn(&mut self, key: String) -> ThreadResult<SpawnAdmission> {
+    async fn on_reserve_spawn(&mut self, key: String) -> ThreadResult<Option<ChildLink>> {
         if let Some(link) = self
             .store
             .find_child_by_key(self.thread_id.clone(), &key)
             .await?
         {
-            return Ok(SpawnAdmission::Existing(link));
+            return Ok(Some(link));
         }
         if !self.reserved_spawns.insert(key.clone()) {
             return Err(ThreadsError::Conflict(format!(
                 "spawn key {key:?} is already in progress"
             )));
         }
-        Ok(SpawnAdmission::Reserved)
+        Ok(None)
     }
 
     async fn on_child_finished(&mut self, result: ChildFinished) -> ThreadResult<bool> {
@@ -2190,15 +2129,21 @@ fn deliver<T>(sender: oneshot::Sender<T>, value: T) {
     }
 }
 
-async fn require_directory(path: &Path) -> Result<(), RpcError> {
-    let metadata = tokio::fs::metadata(path)
-        .await
-        .map_err(|error| crate::files::path_error("accessing", path, &error))?;
-    if !metadata.is_dir() {
-        return Err(RpcError::invalid_input(format!(
-            "{} is not a directory",
-            path.display()
-        )));
+async fn discard_created(created: Option<&CreatedWorktree>) {
+    if let Some(created) = created {
+        created.discard().await;
     }
-    Ok(())
+}
+
+async fn wait_timeout(
+    wait: impl Future<Output = ThreadResult<WaitOutcome>>,
+    timeout: Option<Duration>,
+) -> ThreadResult<WaitOutcome> {
+    let Some(timeout) = timeout else {
+        return wait.await;
+    };
+    match tokio::time::timeout(timeout, wait).await {
+        Ok(result) => result,
+        Err(_elapsed) => Ok(WaitOutcome::Timeout),
+    }
 }

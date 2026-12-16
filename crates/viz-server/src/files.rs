@@ -183,3 +183,21 @@ pub fn path_error(action: &str, path: &Path, error: &io::Error) -> RpcError {
     };
     RpcError::new(code, format!("{action} {}: {error}", path.display()))
 }
+
+/// Requires `path` to name an existing directory.
+///
+/// # Errors
+/// Returns an RPC error when metadata cannot be read or it is not a directory.
+pub async fn require_directory(path: &Path) -> Result<(), RpcError> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| path_error("accessing", path, &error))?;
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(RpcError::invalid_input(format!(
+            "{} is not a directory",
+            path.display()
+        )))
+    }
+}

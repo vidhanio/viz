@@ -73,12 +73,6 @@ impl ManagedWorktrees {
         Ok(Self { root })
     }
 
-    /// The managed worktree root.
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Creates a worktree for `branch` from the repository containing `cwd`.
     ///
     /// An existing local branch is checked out when it is free; otherwise a

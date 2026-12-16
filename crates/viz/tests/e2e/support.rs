@@ -92,6 +92,17 @@ impl Sandbox {
         self.wait_ready()
     }
 
+    pub fn crash(&mut self) -> Result<()> {
+        let mut daemon = self.daemon.take().context("daemon was not running")?;
+        daemon.kill().context("kill daemon")?;
+        daemon.wait().context("reap daemon")?;
+        Ok(())
+    }
+
+    pub fn restart(&mut self) -> Result<()> {
+        self.spawn_daemon()
+    }
+
     fn wait_ready(&mut self) -> Result<()> {
         let deadline = Instant::now() + STARTUP;
         loop {

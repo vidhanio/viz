@@ -18,7 +18,7 @@ use self::{
     home::BotHome,
 };
 pub use self::{
-    discord::{DISCORD_MESSAGE_CHARS, TypingGuard, chunks, deliver_answer},
+    discord::{TypingGuard, deliver_answer},
     timers::{TIMER_INTERVAL, parse_recurrence},
 };
 use crate::{
