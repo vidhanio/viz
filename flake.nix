@@ -52,20 +52,7 @@
             }
           );
 
-          # Shared libraries loaded at runtime by wgpu/winit (and helpers).
-          runtimeLibs = [
-            pkgs.dbus
-            pkgs.fontconfig
-            pkgs.libxkbcommon
-            pkgs.vulkan-loader
-            pkgs.wayland
-            pkgs.libx11
-            pkgs.libxcursor
-            pkgs.libxi
-            pkgs.libxrandr
-            pkgs.libxcb
-          ];
-          # Programs viz shells out to: git for the server, xdg-open for the desktop.
+          # Programs viz shells out to: git for the server, xdg-open for the TUI.
           runtimeBins = [
             pkgs.git
             pkgs.xdg-utils
@@ -74,7 +61,7 @@
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
-              (craneLib.fileset.commonCargoSources ./.)
+              (lib.fileset.difference (craneLib.fileset.commonCargoSources ./.) ./crates/viz-desktop)
               ./crates/viz-client/assets
               ./crates/viz-client/themes
               ./crates/viz-server/migrations
@@ -84,7 +71,6 @@
           commonArgs = {
             inherit src;
             strictDeps = true;
-            buildInputs = runtimeLibs;
             nativeBuildInputs = [
               pkgs.pkg-config
             ]
@@ -126,7 +112,6 @@
                 nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
                   pkgs.installShellFiles
                   pkgs.makeWrapper
-                  pkgs.patchelf
                   pkgs.sqlx-cli
                 ];
                 preBuild = sqlxPreBuild;
@@ -137,7 +122,6 @@
                     --zsh <($out/bin/viz completions zsh)
                 '';
                 postFixup = ''
-                  patchelf --add-rpath "${lib.makeLibraryPath runtimeLibs}" "$out/bin/viz"
                   wrapProgram "$out/bin/viz" --prefix PATH : "${lib.makeBinPath runtimeBins}"
                 '';
               }
@@ -157,9 +141,6 @@
               pkgs.sqlx-cli
               config.treefmt.build.wrapper
             ];
-            buildInputs = runtimeLibs;
-
-            LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
             shellHook = ''
               mkdir -p target
             ''

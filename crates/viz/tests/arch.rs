@@ -115,14 +115,10 @@ fn crate_dependency_dag_matches_architecture() {
     }
 
     let forbidden_edges: &[(&str, &[&str])] = &[
-        (
-            "viz-rpc",
-            &["viz-client", "viz-server", "viz-desktop", "viz-tui", "viz"],
-        ),
-        ("viz-server", &["viz-client", "viz-desktop", "viz-tui"]),
-        ("viz-client", &["viz-server", "viz-desktop", "viz-tui"]),
-        ("viz-desktop", &["viz-server", "viz-tui"]),
-        ("viz-tui", &["viz-server", "viz-desktop"]),
+        ("viz-rpc", &["viz-client", "viz-server", "viz-tui", "viz"]),
+        ("viz-server", &["viz-client", "viz-tui"]),
+        ("viz-client", &["viz-server", "viz-tui"]),
+        ("viz-tui", &["viz-server"]),
     ];
     for (crate_name, forbidden) in forbidden_edges {
         let actual = dependencies.internal(crate_name);

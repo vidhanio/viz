@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["crates/viz-desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,7 +15,6 @@ name = "viz"
 
 [workspace.dependencies]
 agent-client-protocol = "~5.6.1"
-anstyle-parse = "1"
 anyhow = "1"
 backon = { version = "1.7", default-features = false, features = [
   "std",
@@ -26,11 +26,6 @@ bytes = "1"
 clap = "4"
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 crossterm = "0.29"
-fontique = { version = "0.14", default-features = false, features = [
-  "std",
-  "system",
-  "fontconfig-dlopen",
-] }
 futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
 ignore = "0.4"
@@ -40,7 +35,6 @@ jiff = { version = "1", features = ["serde"] }
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
 libc = "0.2"
 listenfd = "1"
-lucide-static-svg = "1.88"
 mime_guess = "2"
 notify = "9"
 nucleo-matcher = "0.3"
@@ -64,7 +58,6 @@ sqlx = { version = "0.9", default-features = false, features = [
   "macros",
   "sqlx-toml",
 ] }
-rfd = { version = "0.18", default-features = false }
 rustix = "1"
 schemars = "1"
 sd-notify = "0.5"
@@ -80,7 +73,6 @@ shlex = "2"
 similar = "3"
 tempfile = "3"
 terminal-colorsaurus = "1"
-windows-sys = "0.101"
 thiserror = "2"
 tokio = "1"
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -98,16 +90,11 @@ uuid = "1"
 viz-acp = { path = "crates/viz-acp" }
 viz-client = { path = "crates/viz-client" }
 viz-config = { path = "crates/viz-config" }
-viz-desktop = { path = "crates/viz-desktop" }
 viz-git = { path = "crates/viz-git" }
 viz-protocol = { path = "crates/viz-protocol" }
 viz-rpc = { path = "crates/viz-rpc" }
 viz-server = { path = "crates/viz-server" }
 viz-tui = { path = "crates/viz-tui" }
-
-rune = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-rune-kit-core = { default-features = false, git = "https://github.com/anomalyco/rune", branch = "dev" }
-rune-notify = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
 [workspace.lints.clippy]
 cargo = { level = "warn", priority = -1 }

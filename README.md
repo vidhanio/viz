@@ -2,9 +2,9 @@
 
 viz runs persistent ACP threads on one or more configured environments. Threads can delegate tasks locally or to another server; each environment runs its own harnesses and stores its own history.
 
-- Server: Rust, Tokio, and SQLite via Toasty. Server and Rust clients share their Serde wire types.
-- Clients: Rust (desktop app on [Rune](https://github.com/anomalyco/rune); terminal client on [Ratatui](https://ratatui.rs) and crossterm).
-- One binary, `viz`: `viz server`, `viz desktop`, `viz tui` (the default), and one-shot commands.
+- Server: Rust, Tokio, and SQLite via SQLx. Server and Rust clients share their Serde wire types.
+- Clients: Rust terminal client on [Ratatui](https://ratatui.rs) and crossterm, plus the `viz` CLI and MCP bridge. The desktop app is not part of this release.
+- One binary, `viz`: `viz server`, `viz tui` (the default), and one-shot commands.
 
 Status: early.
 
@@ -47,7 +47,6 @@ Status: early.
 
 ### Clients
 
-- **Desktop** (Rune): sidebar of threads grouped into shelves with filters, hover cards, and context menus; a timeline with work log, diff cards, plan cards, and file previews; a composer with completions, attachments, and branch and model pickers; a command palette with thread, project, and message search; project settings; details docked beside the conversation; light and dark base16 themes (including custom ones); and reduced-motion support. Headless scene rendering allows visual verification.
 - **Terminal**: see below.
 - **CLI**: everything the clients do, for scripts and agents. `viz send` pipes a prompt and stdin to a thread and prints the answer; `viz thread new | list | show | read | send | wait | stop | update | archive | unarchive | delete | move | configure | search | draft | answer | retry-setup` works with any thread; `viz project add | list | rename | remove | branches | worktrees | remove-worktree | status | diff | files` reads projects with or without threads; `viz harness list | options` and `viz env list` show the catalog; `viz status` and `viz config` show connection details. Every command takes `--json` (snake_case) and `--on <environment>`; starts take `--key` so a retry never runs twice; waits end in one outcome (completed, failed, cancelled, interrupted, question, timed out, not found, unreachable) with its own exit status (`viz --help`).
 - **Shell completions** for bash, zsh, fish, elvish, and PowerShell via `viz completions <shell>`. The Nix package installs them; elsewhere, generate them with `viz completions <shell>`.
@@ -55,7 +54,7 @@ Status: early.
 
 ### Server and operations
 
-- One SQLite database per environment, with numbered migrations that upgrade existing databases.
+- One SQLite database per environment with a fresh v5 schema. Pre-v5 state directories are not migrated; viz refuses to start on an old `viz.sqlite` and asks you to move or delete it.
 - Local clients use a private `0600` Unix socket, and remote clients use mutually admitted tailnet TCP. The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
 - A Nix flake with a Home Manager module.
 - Secrets in the config are read from a file or from the environment.
@@ -67,13 +66,11 @@ mkdir -p ~/.config/viz
 cp config.example.toml ~/.config/viz/config.toml
 # Enable the ACP harness you want in config.toml.
 nix run .#viz -- server
-# In another terminal, open the desktop app:
-nix run .#viz -- desktop
-# Or work from a terminal in a project directory:
+# In another terminal, work from a project directory:
 nix run .#viz
 ```
 
-One file configures everything: see [`config.example.toml`](config.example.toml). `viz server` reads `[server]`; every client reads the shared `[client]`, including the base16 theme the desktop app and terminal client share. Override the path with `--config` or `VIZ_CONFIG`.
+One file configures everything: see [`config.example.toml`](config.example.toml). `viz server` reads `[server]`; every client reads the shared `[client]`, including the terminal client's base16 theme. Override the path with `--config` or `VIZ_CONFIG`.
 
 Clients default to a private Unix socket. For remote access enable `[server.tailnet]` on the destination and set `endpoint = "tailnet://hostname"` under `[environments.<name>]` on the caller. Both machines must run tailscaled as distinct untagged nodes belonging to the same user. See [config.example.toml](config.example.toml).
 
@@ -95,16 +92,15 @@ viz send "summarize"        # send, print the answer, exit
 git diff | viz send -c "review this"
 ```
 
-Type `/` for commands, `@` to reference files, and `$` to reference the harness's skills. Commands cover threads (`/new`, `/resume`, `/search`, `/continue`, `/settle`, `/archive`, `/delete`), subagents (`/agents`, `/parent`, `/cancel`), where and how a thread runs (`/harness`, `/model`, `/thinking`, `/settings`, `/worktree`), and the session (`/name`, `/session`, `/diff`, `/copy`, `/hotkeys`, `/quit`); the harness's own commands follow. A thread keeps the harness it launched with, so `/harness` applies to new threads; `/worktree` moves an idle thread, and `viz tui -w` starts new threads in a new worktree. While a turn runs, Enter steers it: the turn stops and the message runs next. Ctrl+G edits the prompt in `$VISUAL` or `$EDITOR`, and prompt history persists in `$XDG_STATE_HOME/viz/tui-history.jsonl`. The footer shows the checkout's branch and uncommitted line counts, and `/diff` prints the staged and unstaged patches. Opening a thread loads its whole history. Unsent text is saved as the thread's server draft, shared with the desktop app. Where the terminal reports its background and renders true color, prompts and tool calls sit on panels tinted from it (green when a tool succeeds, red when it fails). Output goes to the terminal's own scrollback, with trimmed entries fetched over the content channel when small enough so tool output shows its real ending.
+Type `/` for commands, `@` to reference files, and `$` to reference the harness's skills. Commands cover threads (`/new`, `/resume`, `/search`, `/continue`, `/settle`, `/archive`, `/delete`), subagents (`/agents`, `/parent`, `/cancel`), where and how a thread runs (`/harness`, `/model`, `/thinking`, `/settings`, `/worktree`), and the session (`/name`, `/session`, `/diff`, `/copy`, `/hotkeys`, `/quit`); the harness's own commands follow. A thread keeps the harness it launched with, so `/harness` applies to new threads; `/worktree` moves an idle thread, and `viz tui -w` starts new threads in a new worktree. While a turn runs, Enter steers it: the turn stops and the message runs next. Ctrl+G edits the prompt in `$VISUAL` or `$EDITOR`, and prompt history persists in `$XDG_STATE_HOME/viz/tui-history.jsonl`. The footer shows the checkout's branch and uncommitted line counts, and `/diff` prints the staged and unstaged patches. Opening a thread loads its whole history. Unsent text is saved as the thread's server draft. Where the terminal reports its background and renders true color, prompts and tool calls sit on panels tinted from it (green when a tool succeeds, red when it fails). Output goes to the terminal's own scrollback, with trimmed entries fetched over the content channel when small enough so tool output shows its real ending.
 
 The TUI reports its state — and active subagents as child records — with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (working, blocked on a question, done, error) and OSC 9;4 progress. It also sets the title (OSC 2) and working directory (OSC 7, local servers only), marks prompts for jumping (OSC 133), copies with OSC 52, and sends OSC 9 notifications while unfocused. It uses the kitty keyboard protocol, bracketed paste, focus reports, and synchronized output where the terminal supports them.
 
 ## Client diagnostics
 
-The CLI and desktop write warnings to stderr by default; the TUI does so only when stderr is redirected. Use `RUST_LOG` to
+The CLI writes warnings to stderr by default; the TUI does so only when stderr is redirected. Use `RUST_LOG` to
 enable connection diagnostics without changing command output:
 
 ```sh
-RUST_LOG=viz_client=debug nix run .#viz -- status
-RUST_LOG=viz_desktop=debug,viz_client=debug nix run .#viz -- desktop
+RUST_LOG=viz_client=debug nix run .#viz -- thread list
 ```
