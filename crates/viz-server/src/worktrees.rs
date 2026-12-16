@@ -112,29 +112,40 @@ impl ManagedWorktrees {
     /// Removes a deleted thread's owned worktree when it is clean.
     ///
     /// Only the thread whose `worktree` field names a managed checkout owns
-    /// it. A worktree shared with another thread, dirty, or failing removal is
-    /// kept and reported. The branch is always kept.
+    /// it. Inherited references keep the owner's checkout alive and the last
+    /// inherited reference cleans it when the owner is already gone. A
+    /// worktree shared with another thread, dirty, or failing removal is kept
+    /// and reported. The branch is always kept.
     pub async fn after_thread_deleted(
         &self,
         summary: &ThreadSummary,
         remaining: &[ThreadSummary],
     ) -> ThreadDeleted {
-        let Some(path) = summary
+        let (path, owned) = if let Some(path) = summary
             .worktree
             .as_deref()
             .map(Path::new)
             .filter(|path| self.contains(path))
-        else {
-            return ThreadDeleted::NoWorktree;
+        {
+            (path.to_path_buf(), true)
+        } else {
+            let Some(path) = containing_worktree(&self.root, Path::new(&summary.cwd)) else {
+                return ThreadDeleted::NoWorktree;
+            };
+            (path, false)
         };
         let path_text = path.to_string_lossy().into_owned();
         if remaining
             .iter()
-            .any(|thread| Self::thread_references(thread, path))
+            .any(|thread| Self::thread_references(thread, &path))
         {
-            return Self::kept(path_text, "another thread uses this worktree");
+            return if owned {
+                Self::kept(path_text, "another thread uses this worktree")
+            } else {
+                ThreadDeleted::NoWorktree
+            };
         }
-        let repository = match Repository::open(path).await {
+        let repository = match Repository::open(&path).await {
             Ok(repository) => repository,
             Err(error) => return Self::kept(path_text, format!("cannot open worktree: {error}")),
         };
@@ -147,7 +158,7 @@ impl ManagedWorktrees {
                 return Self::kept(path_text, format!("cannot inspect worktree: {error}"));
             }
         }
-        match repository.remove_worktree(path).await {
+        match repository.remove_worktree(&path).await {
             Ok(()) => ThreadDeleted::Removed { path: path_text },
             Err(error) => Self::kept(path_text, error.to_string()),
         }
@@ -163,12 +174,18 @@ impl ManagedWorktrees {
         };
         while let Ok(Some(repository)) = repositories.next_entry().await {
             let repository = repository.path();
+            if !is_real_directory(&repository).await {
+                continue;
+            }
             let Ok(mut entries) = tokio::fs::read_dir(&repository).await else {
                 continue;
             };
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
-                if !Self::references(threads, &path) && tokio::fs::remove_dir(&path).await.is_ok() {
+                if is_real_directory(&path).await
+                    && !Self::references(threads, &path)
+                    && tokio::fs::remove_dir(&path).await.is_ok()
+                {
                     tracing::info!(path = %path.display(), "removed empty worktree directory");
                 }
             }
@@ -217,6 +234,20 @@ impl ManagedWorktrees {
                 .as_deref()
                 .is_some_and(|worktree| within(Path::new(worktree), path))
     }
+}
+
+async fn is_real_directory(path: &Path) -> bool {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+}
+
+fn containing_worktree(root: &Path, cwd: &Path) -> Option<PathBuf> {
+    let relative = cwd.strip_prefix(root).ok()?;
+    let mut components = relative.iter();
+    let repository = components.next()?;
+    let worktree = components.next()?;
+    Some(root.join(repository).join(worktree))
 }
 
 fn within(path: &Path, root: &Path) -> bool {

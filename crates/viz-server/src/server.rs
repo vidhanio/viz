@@ -190,8 +190,8 @@ impl Server {
                 harnesses,
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
                 cancel_grace: DEFAULT_CANCEL_GRACE,
-                tools: Some(tools),
-                worktrees: Some(worktrees.clone()),
+                tools,
+                worktrees: worktrees.clone(),
             },
             bots.clone(),
             cancel.clone(),
@@ -407,6 +407,11 @@ where
     }
 }
 
+enum Admission {
+    Ordinary,
+    Wait,
+}
+
 struct ConnectionOwner {
     requests: mpsc::Receiver<IncomingRequest>,
     responder: Responder,
@@ -483,60 +488,56 @@ impl ConnectionOwner {
                 }
             }
             request => {
-                let wait = matches!(
+                let budget = if matches!(
                     &request,
                     Request::ThreadWait { .. }
                         | Request::ThreadWaitTurn { .. }
                         | Request::AgentWait { .. }
-                );
+                ) {
+                    Admission::Wait
+                } else {
+                    Admission::Ordinary
+                };
                 let responder = self.responder.clone();
-                if wait {
-                    return self.admit_wait(id, request, rpc, responder).await;
-                }
-                return self.admit_ordinary(id, request, rpc, responder).await;
+                return self.admit(budget, id, request, rpc, responder).await;
             }
         }
         ControlFlow::Continue(())
     }
 
-    async fn admit_ordinary(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "admission carries the request identity, payload, handler, and response channel"
+    )]
+    async fn admit(
         &mut self,
+        admission: Admission,
         id: u64,
         request: Request,
         rpc: Arc<Rpc>,
         responder: Responder,
     ) -> ControlFlow<()> {
-        while self.inflight.try_join_next().is_some() {}
-        if self.inflight.len() < MAX_IN_FLIGHT_REQUESTS {
-            self.inflight.spawn(async move {
+        let (inflight, limit, message) = match admission {
+            Admission::Ordinary => (
+                &mut self.inflight,
+                MAX_IN_FLIGHT_REQUESTS,
+                "too many concurrent requests",
+            ),
+            Admission::Wait => (
+                &mut self.waits,
+                MAX_IN_FLIGHT_WAITS,
+                "too many concurrent waits",
+            ),
+        };
+        while inflight.try_join_next().is_some() {}
+        if inflight.len() < limit {
+            inflight.spawn(async move {
                 rpc.handle(IncomingRequest { id, request }, &responder)
                     .await;
             });
             return ControlFlow::Continue(());
         }
-        let error = RpcError::unavailable("too many concurrent requests");
-        if self.responder.reply(id, Err(error)).await.is_err() {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-
-    async fn admit_wait(
-        &mut self,
-        id: u64,
-        request: Request,
-        rpc: Arc<Rpc>,
-        responder: Responder,
-    ) -> ControlFlow<()> {
-        while self.waits.try_join_next().is_some() {}
-        if self.waits.len() < MAX_IN_FLIGHT_WAITS {
-            self.waits.spawn(async move {
-                rpc.handle(IncomingRequest { id, request }, &responder)
-                    .await;
-            });
-            return ControlFlow::Continue(());
-        }
-        let error = RpcError::unavailable("too many concurrent waits");
+        let error = RpcError::unavailable(message);
         if self.responder.reply(id, Err(error)).await.is_err() {
             return ControlFlow::Break(());
         }

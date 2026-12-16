@@ -22,7 +22,7 @@ pub use self::{
     timers::{TIMER_INTERVAL, parse_recurrence},
 };
 use crate::{
-    store::{NewThread, Store, StoreError},
+    store::{CreateKind, NewThread, Store, StoreError, ThreadCreate},
     threads::{Harnesses, Threads},
 };
 
@@ -411,11 +411,22 @@ async fn create_home_thread(
     home: &BotHome,
     harnesses: &Harnesses,
 ) -> Result<ThreadId, Error> {
-    let cwd = home.path().display().to_string();
-    let repo = viz_git::Repository::main_root(home.path())
+    let path = tokio::fs::canonicalize(home.path())
+        .await
+        .map_err(|error| Error::bot(handle, format!("resolving home directory: {error}")))?;
+    let cwd = path.display().to_string();
+    let repo = viz_git::Repository::main_root(&path)
         .await
         .map_err(|error| Error::bot(handle, format!("resolving home repository: {error}")))?
-        .map_or_else(|| cwd.clone(), |root| root.display().to_string());
+        .map_or_else(
+            || cwd.clone(),
+            |root| {
+                std::fs::canonicalize(&root)
+                    .unwrap_or(root)
+                    .display()
+                    .to_string()
+            },
+        );
     let mut thread = NewThread::new(cwd, repo);
     thread.title = declaration
         .name
@@ -430,7 +441,23 @@ async fn create_home_thread(
             .or_else(|| harnesses.permission(declaration.harness.as_deref()))
             .unwrap_or_default(),
     );
-    Ok(store.create_thread(thread).await?.summary.id)
+    let created = store
+        .create_thread(ThreadCreate {
+            thread,
+            attachments: Vec::new(),
+            prompt: None,
+            turn_id: None,
+            origin: viz_protocol::TurnOrigin::User,
+            kind: CreateKind::Thread,
+        })
+        .await?;
+    match created {
+        crate::store::ThreadCreated::Created { thread, .. } => Ok(thread.summary.id),
+        crate::store::ThreadCreated::Existing(_)
+        | crate::store::ThreadCreated::ExistingChild(_) => {
+            Err(StoreError::Conflict("bot home thread already exists".to_owned()).into())
+        }
+    }
 }
 
 fn schedule_error(

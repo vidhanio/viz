@@ -873,6 +873,89 @@ fn lost_keyed_spawn_reply_retry_creates_only_one_remote_child() -> Result<()> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one atomic retry window workflow reads in order"
+)]
+fn retry_does_not_succeed_when_committed_thread_lacks_its_turn() -> Result<()> {
+    let peer = Sandbox::start_configured("peer", |_root| Ok(String::new()))?;
+    let peer_socket = PathBuf::from(
+        peer.endpoint()?
+            .strip_prefix("unix:")
+            .context("peer endpoint")?,
+    );
+    let proxy_dir = tempfile::tempdir()?;
+    let proxy_socket = proxy_dir.path().join("proxy.sock");
+    let _proxy = FrameProxy::start_stripping_prompt(&proxy_socket, &peer_socket)?;
+    let proxy_endpoint = format!("unix:{}", proxy_socket.to_str().context("proxy UTF-8")?);
+    let parent = Sandbox::start_configured("test", move |_root| {
+        Ok(format!(
+            "[environments.peer]\nendpoint = {}\n",
+            serde_json::to_string(&proxy_endpoint)?
+        ))
+    })?;
+    let work = parent.work_str();
+    let parent_thread = launch_thread(&parent, &work, "Window parent")?;
+    let spawn = |sandbox: &Sandbox| {
+        sandbox.command_output(&[
+            "agent",
+            "spawn",
+            "--parent",
+            &parent_thread,
+            "--env",
+            "peer",
+            "--title",
+            "Window child",
+            "--key",
+            "window-key",
+            "window task",
+        ])
+    };
+    let first = spawn(&parent)?;
+    ensure!(
+        !first.status.success(),
+        "first spawn should lose its reply: {}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    let retry = spawn(&parent)?;
+    ensure!(
+        !retry.status.success(),
+        "retry must reject a committed thread without its initial turn: {}",
+        String::from_utf8_lossy(&retry.stdout)
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&retry.stdout),
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    ensure!(
+        output.contains("initial turn") || output.contains("conflict"),
+        "retry error should explain the missing initial turn: {output}"
+    );
+    let listed = parent.json(&["agent", "list", "--parent", &parent_thread])?;
+    ensure_eq(
+        &listed.as_array().map(Vec::len),
+        &Some(0),
+        "failed retry must not claim a child",
+    )?;
+    let peer_threads = peer.json(&["thread", "list"])?;
+    let remote = peer_threads
+        .as_array()
+        .context("peer threads")?
+        .iter()
+        .find(|thread| !thread["parent"].is_null())
+        .context("committed remote thread")?;
+    let remote_id = remote["id"].as_str().context("remote thread id")?;
+    let page = peer.json(&["thread", "read", remote_id])?;
+    ensure_eq(
+        &page["entries"].as_array().map(Vec::len),
+        &Some(0),
+        "committed thread should still have no entries",
+    )?;
+    Ok(())
+}
+
+#[test]
 fn hung_peer_does_not_block_unrelated_local_spawn() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let blackhole = Blackhole::start(dir.path())?;
@@ -1039,6 +1122,14 @@ struct FrameProxy {
 
 impl FrameProxy {
     fn start(path: &Path, target: &Path) -> Result<Self> {
+        Self::started(path, target, false)
+    }
+
+    fn start_stripping_prompt(path: &Path, target: &Path) -> Result<Self> {
+        Self::started(path, target, true)
+    }
+
+    fn started(path: &Path, target: &Path, strip_prompt: bool) -> Result<Self> {
         let listener = UnixListener::bind(path).context("bind proxy")?;
         listener
             .set_nonblocking(true)
@@ -1047,11 +1138,17 @@ impl FrameProxy {
         let thread_stop = Arc::clone(&stop);
         let target = target.to_path_buf();
         let drop_first = Arc::new(AtomicBool::new(true));
+        let strip_first = Arc::new(AtomicBool::new(strip_prompt));
         let thread = thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((client, _)) => {
-                        proxy_thread(client, target.clone(), Arc::clone(&drop_first));
+                        proxy_thread(
+                            client,
+                            target.clone(),
+                            Arc::clone(&drop_first),
+                            Arc::clone(&strip_first),
+                        );
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -1076,9 +1173,14 @@ impl Drop for FrameProxy {
     }
 }
 
-fn proxy_thread(client: UnixStream, target: PathBuf, drop_first: Arc<AtomicBool>) {
+fn proxy_thread(
+    client: UnixStream,
+    target: PathBuf,
+    drop_first: Arc<AtomicBool>,
+    strip_first: Arc<AtomicBool>,
+) {
     thread::spawn(move || {
-        if let Err(error) = proxy_connection(client, &target, &drop_first) {
+        if let Err(error) = proxy_connection(client, &target, &drop_first, &strip_first) {
             eprintln!("proxy connection failed: {error}");
         }
     });
@@ -1088,11 +1190,21 @@ fn proxy_connection(
     mut client: UnixStream,
     target: &Path,
     drop_first: &AtomicBool,
+    strip_first: &AtomicBool,
 ) -> io::Result<()> {
     let mut peer = UnixStream::connect(target)?;
-    let request = read_frame(&mut client)?;
+    let mut request = read_frame(&mut client)?;
     let value: Value = serde_json::from_slice(&request)?;
-    let method = value["request"]["method"].as_str().unwrap_or_default();
+    let method = value["request"]["method"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if method == "thread.launch" && strip_first.swap(false, Ordering::AcqRel) {
+        let mut value = value;
+        value["request"]["prompt"] = Value::Null;
+        value["request"]["turn_id"] = Value::Null;
+        request = serde_json::to_vec(&value)?;
+    }
     write_frame(&mut peer, &request)?;
     let response = loop {
         let frame = read_frame(&mut peer)?;

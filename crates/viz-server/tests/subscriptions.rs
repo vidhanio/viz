@@ -76,5 +76,29 @@ async fn server_snapshot_and_refresh_event_without_providers() {
     };
     assert_eq!(subscriptions, Vec::new());
     assert_eq!(next_subscriptions(&mut events).await, Vec::new());
+    let first = client
+        .call(Request::SubscriptionsRefresh)
+        .await
+        .expect("second refresh subscriptions");
+    let Response::Subscriptions { subscriptions } = first else {
+        panic!("expected subscriptions response, got {first:?}");
+    };
+    assert_eq!(subscriptions, Vec::new());
+    assert_eq!(next_subscriptions(&mut events).await, Vec::new());
+    let (left, right) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            client.call(Request::SubscriptionsRefresh),
+            client.call(Request::SubscriptionsRefresh),
+        )
+    })
+    .await
+    .expect("concurrent refreshes acknowledged");
+    let responses: [Result<Response, viz_rpc::Error>; 2] = (left, right).into();
+    for response in responses {
+        let Response::Subscriptions { subscriptions } = response.expect("refresh succeeds") else {
+            panic!("expected subscriptions response");
+        };
+        assert_eq!(subscriptions, Vec::new());
+    }
     server.shutdown().await;
 }

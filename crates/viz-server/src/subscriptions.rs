@@ -7,12 +7,11 @@
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -71,16 +70,6 @@ impl Diagnostic {
         }
     }
 }
-#[derive(Deserialize)]
-pub struct RpcMessage {
-    id: Option<u64>,
-    result: Option<Value>,
-    error: Option<RpcFailure>,
-}
-#[derive(Deserialize)]
-struct RpcFailure {
-    code: Option<i64>,
-}
 #[derive(Clone)]
 struct ProbeEnv(BTreeMap<String, OsString>);
 impl ProbeEnv {
@@ -127,18 +116,15 @@ impl Probe {
     }
 
     async fn claude(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
-        let dir = env
+        let path = env
             .path("CLAUDE_CONFIG_DIR")
-            .or_else(|| env.path("HOME").map(|home| home.join(".claude")));
-        let token = match dir {
+            .or_else(|| env.path("HOME").map(|home| home.join(".claude")))
+            .map(|dir| dir.join(".credentials.json"));
+        let token = match path {
             None => None,
-            Some(dir) => match tokio::fs::read_to_string(dir.join(".credentials.json")).await {
-                Ok(text) => parse_credential(&text, "/claudeAiOauth/accessToken")?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return Err(Diagnostic::Fixed("credentials unreadable")),
-            },
+            Some(path) => read_credential(&path, "/claudeAiOauth/accessToken").await?,
         };
-        let Some(token) = token.filter(|token| !token.is_empty()) else {
+        let Some(token) = token else {
             return Ok(ProbedUsage::Unsupported {
                 message: if cfg!(target_os = "macos") {
                     "macOS Keychain credentials are not read"
@@ -157,12 +143,8 @@ impl Probe {
             CLAUDE_TIMEOUT,
         )
         .await?;
-        status_check(&response)?;
-        let body = response
-            .text()
-            .await
-            .map_err(|_error| Diagnostic::Fixed("invalid response"))?;
-        parse::parse(SubscriptionProvider::Claude, &body)
+        let body = response_text(response).await?;
+        parse::claude(&body)
     }
 
     async fn codex(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
@@ -174,27 +156,23 @@ impl Probe {
     }
 
     async fn opencode(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
-        let key = env
+        let key = if let Some(key) = env
             .str("OPENCODE_API_KEY")
             .map(str::trim)
             .filter(|key| !key.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                let dir = env
-                    .path("XDG_DATA_HOME")
-                    .or_else(|| env.path("HOME").map(|home| home.join(".local/share")))?;
-                let path = dir.join("opencode/auth.json");
-                let value =
-                    serde_json::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok()?;
-                value
-                    .pointer("/opencode-go/key")?
-                    .as_str()
-                    .map(str::to_owned)
-            });
-        let Some(key) = key
-            .map(|key| key.trim().to_owned())
-            .filter(|key| !key.is_empty())
-        else {
+        {
+            Some(key.to_owned())
+        } else {
+            let path = env
+                .path("XDG_DATA_HOME")
+                .or_else(|| env.path("HOME").map(|home| home.join(".local/share")))
+                .map(|dir| dir.join("opencode/auth.json"));
+            match path {
+                None => None,
+                Some(path) => read_credential(&path, "/opencode-go/key").await?,
+            }
+        };
+        let Some(key) = key else {
             return Ok(ProbedUsage::Unsupported {
                 message: "credentials were not found",
             });
@@ -205,12 +183,8 @@ impl Probe {
                 message: "subscription is not active",
             });
         }
-        status_check(&response)?;
-        let body = response
-            .text()
-            .await
-            .map_err(|_error| Diagnostic::Fixed("invalid response"))?;
-        parse::parse(SubscriptionProvider::OpenCode, &body)
+        let body = response_text(response).await?;
+        parse::opencode(&body)
     }
 
     async fn antigravity(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
@@ -227,31 +201,62 @@ impl Probe {
             .map_err(|_error| Diagnostic::Fixed("CLI failed"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
-        if ["sign in", "login", "authenticated"]
-            .iter()
-            .any(|needle| combined.contains(needle))
-        {
-            return Ok(ProbedUsage::Unsupported {
-                message: "sign in with the CLI",
-            });
+        let parsed = parse::antigravity(&stdout);
+        if matches!(parsed, Ok(ProbedUsage::Unsupported { .. })) {
+            return parsed;
         }
         if !output.status.success() {
-            return Err(Diagnostic::Fixed("CLI failed"));
+            let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+            let signed_out = [
+                "not signed in",
+                "sign in required",
+                "login required",
+                "please log in",
+                "unauthenticated",
+                "not authenticated",
+                "authentication required",
+                "not logged in",
+            ]
+            .iter()
+            .any(|phrase| combined.contains(phrase));
+            return if signed_out {
+                Ok(ProbedUsage::Unsupported {
+                    message: "sign in with the CLI",
+                })
+            } else {
+                Err(Diagnostic::Fixed("CLI failed"))
+            };
         }
-        parse::parse(SubscriptionProvider::Antigravity, &stdout)
+        parsed
     }
 }
 
-fn parse_credential(body: &str, pointer: &str) -> Result<Option<String>, Diagnostic> {
-    let value = serde_json::from_str::<Value>(body)
-        .map_err(|_error| Diagnostic::Fixed("credentials unreadable"))?;
-    Ok(value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned))
+async fn read_credential(
+    path: &std::path::Path,
+    pointer: &str,
+) -> Result<Option<String>, Diagnostic> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => {
+            let value = serde_json::from_str::<Value>(&text)
+                .map_err(|_error| Diagnostic::Fixed("credentials unreadable"))?;
+            Ok(value
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Diagnostic::Fixed("credentials unreadable")),
+    }
+}
+
+async fn response_text(response: reqwest::Response) -> Result<String, Diagnostic> {
+    status_check(&response)?;
+    response
+        .text()
+        .await
+        .map_err(|_error| Diagnostic::Fixed("invalid response"))
 }
 
 struct CodexAppServer {
@@ -290,15 +295,21 @@ impl CodexAppServer {
         self.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))
             .await?;
         let account = self.request("account/read", json!({})).await?;
-        let Some(account) = account.get("account").filter(|account| !account.is_null()) else {
+        let Some(account) = account.get("account") else {
+            return Err(Diagnostic::Fixed("unrecognized response"));
+        };
+        if account.is_null() {
             return Ok(ProbedUsage::Unsupported {
                 message: "is not signed in",
             });
+        }
+        let Some(account) = account.as_object() else {
+            return Err(Diagnostic::Fixed("unrecognized response"));
         };
-        if matches!(
-            account.get("type").and_then(Value::as_str),
-            Some("apiKey" | "api_key")
-        ) {
+        let Some(kind) = account.get("type").and_then(Value::as_str) else {
+            return Err(Diagnostic::Fixed("unrecognized response"));
+        };
+        if matches!(kind, "apiKey" | "api_key") {
             return Ok(ProbedUsage::Unsupported {
                 message: "API-key login has no ChatGPT rate limits",
             });
@@ -319,17 +330,18 @@ impl CodexAppServer {
                 .await
                 .map_err(|_error| Diagnostic::Fixed("invalid response"))?
                 .ok_or(Diagnostic::Fixed("invalid response"))?;
-            let Ok(message) = serde_json::from_str::<RpcMessage>(&line) else {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if message.id != Some(id) {
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
-            if let Some(error) = message.error {
-                return Err(Diagnostic::Rpc(error.code));
+            if let Some(error) = message.get("error") {
+                return Err(Diagnostic::Rpc(error.get("code").and_then(Value::as_i64)));
             }
             return message
-                .result
+                .get("result")
+                .cloned()
                 .ok_or(Diagnostic::Fixed("unrecognized response"));
         }
     }
@@ -355,6 +367,17 @@ fn spawn_probe(
     stdin: Stdio,
     stderr: Stdio,
 ) -> Result<(Child, ProcessGroup), Diagnostic> {
+    let path = env
+        .str("PATH")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("PATH").ok());
+    let program = path
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(program))
+                .find(|candidate| candidate.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(program));
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .stdin(stdin)
@@ -390,7 +413,7 @@ impl Drop for ProcessGroup {
 #[derive(Debug, Clone)]
 pub struct Subscriptions {
     snapshots: watch::Receiver<Vec<SubscriptionUsage>>,
-    refresh: mpsc::Sender<()>,
+    refresh: mpsc::Sender<oneshot::Sender<Vec<SubscriptionUsage>>>,
 }
 /// Failure from a subscription usage service call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -425,16 +448,12 @@ impl Subscriptions {
     /// # Errors
     /// Returns [`SubscriptionsError::Closed`] when the service task stopped.
     pub async fn refresh(&self) -> Result<Vec<SubscriptionUsage>, SubscriptionsError> {
-        let mut snapshots = self.snapshots.clone();
+        let (reply, response) = oneshot::channel();
         self.refresh
-            .send(())
+            .send(reply)
             .await
             .map_err(|_error| SubscriptionsError::Closed)?;
-        snapshots
-            .changed()
-            .await
-            .map_err(|_error| SubscriptionsError::Closed)?;
-        Ok(snapshots.borrow().clone())
+        response.await.map_err(|_error| SubscriptionsError::Closed)
     }
 }
 struct Service {
@@ -487,16 +506,39 @@ impl Service {
         )
     }
 
-    async fn run(mut self, mut refresh_rx: mpsc::Receiver<()>, cancel: CancellationToken) {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one service loop owns timer ticks, refresh coalescing, probes, and acknowledgements"
+    )]
+    async fn run(
+        mut self,
+        mut refresh_rx: mpsc::Receiver<oneshot::Sender<Vec<SubscriptionUsage>>>,
+        cancel: CancellationToken,
+    ) {
         let mut timer = interval_at(Instant::now(), REFRESH_INTERVAL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let _initial = timer.tick().await;
+        let mut initial = true;
         loop {
-            let manual = tokio::select! {
-                () = cancel.cancelled() => break,
-                _ = timer.tick() => false,
-                request = refresh_rx.recv() => request.is_some(),
+            let mut replies = Vec::new();
+            let mut manual = if initial {
+                initial = false;
+                false
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    _ = timer.tick() => false,
+                    reply = refresh_rx.recv() => {
+                        if let Some(reply) = reply { replies.push(reply); }
+                        true
+                    }
+                }
             };
-            while refresh_rx.try_recv().is_ok() {}
+            while let Ok(reply) = refresh_rx.try_recv() {
+                replies.push(reply);
+            }
+            manual |= !replies.is_empty();
             let now = Instant::now();
             let probes = self
                 .providers
@@ -508,8 +550,11 @@ impl Service {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let ran = !probes.is_empty();
-            if !ran && !manual {
+            if probes.is_empty() {
+                if manual {
+                    self.publish();
+                }
+                self.acknowledge(replies);
                 continue;
             }
             let mut pending = FuturesUnordered::new();
@@ -525,17 +570,31 @@ impl Service {
                     }
                 } => {}
             }
-            while refresh_rx.try_recv().is_ok() {}
-            self.watch.send_replace(self.snapshot.clone());
-            if self
-                .workspace
-                .send(Event::SubscriptionsChanged {
-                    subscriptions: self.snapshot.clone(),
-                })
-                .is_err()
-            {
-                tracing::trace!("subscription usage event dropped: no subscribers");
+            while let Ok(reply) = refresh_rx.try_recv() {
+                replies.push(reply);
             }
+            self.publish();
+            self.acknowledge(replies);
+        }
+    }
+
+    fn publish(&self) {
+        self.watch.send_replace(self.snapshot.clone());
+        if self
+            .workspace
+            .send(Event::SubscriptionsChanged {
+                subscriptions: self.snapshot.clone(),
+            })
+            .is_err()
+        {
+            tracing::trace!("subscription usage event dropped: no subscribers");
+        }
+    }
+
+    fn acknowledge(&self, replies: Vec<oneshot::Sender<Vec<SubscriptionUsage>>>) {
+        let snapshot = self.snapshot.clone();
+        for reply in replies {
+            let _sent = reply.send(snapshot.clone());
         }
     }
 

@@ -4,22 +4,14 @@ use std::str::FromStr as _;
 
 use UsageWindowKind::{Monthly, Other, Session, Weekly};
 use serde_json::{Map, Value};
-use viz_protocol::{SubscriptionProvider, UsageWindow, UsageWindowKind};
+use viz_protocol::{UsageWindow, UsageWindowKind};
 
 use super::{Diagnostic, ProbedUsage};
 
-/// Parses one provider response into normalized usage windows.
-pub(super) fn parse(provider: SubscriptionProvider, body: &str) -> Result<ProbedUsage, Diagnostic> {
-    match provider {
-        SubscriptionProvider::Claude => claude(&json(body)?),
-        SubscriptionProvider::OpenAi => codex(&json(body)?),
-        SubscriptionProvider::OpenCode => opencode(&json(body)?),
-        SubscriptionProvider::Antigravity => antigravity(body),
-    }
-}
-
-fn claude(value: &Value) -> Result<ProbedUsage, Diagnostic> {
-    let root = object(value)?;
+/// Parses one Claude response into normalized usage windows.
+pub(super) fn claude(body: &str) -> Result<ProbedUsage, Diagnostic> {
+    let value = json(body)?;
+    let root = object(&value)?;
     let mut out = Vec::new();
     let nested = root.get("rate_limits").and_then(Value::as_object);
     for limits in std::iter::once(root).chain(nested) {
@@ -76,22 +68,8 @@ fn monthly_limit(value: Option<&Value>) -> Option<UsageWindow> {
     ))
 }
 
-fn codex(value: &Value) -> Result<ProbedUsage, Diagnostic> {
-    let root = object(value)?;
-    if let Some(error) = root.get("error").filter(|error| !error.is_null()) {
-        return Err(Diagnostic::Rpc(
-            error.pointer("/code").and_then(Value::as_i64),
-        ));
-    }
-    codex_bucket(
-        root.get("result")
-            .and_then(Value::as_object)
-            .unwrap_or(root),
-    )
-}
-
 /// Parses an `account/rateLimits/read` result from the Codex app-server.
-pub fn codex_result(value: &Value) -> Result<ProbedUsage, Diagnostic> {
+pub(super) fn codex_result(value: &Value) -> Result<ProbedUsage, Diagnostic> {
     codex_bucket(object(value)?)
 }
 
@@ -149,8 +127,10 @@ fn codex_slot(value: Option<&Value>, slot: Slot, free: bool) -> Option<UsageWind
     ))
 }
 
-fn opencode(value: &Value) -> Result<ProbedUsage, Diagnostic> {
-    let root = object(value)?;
+/// Parses one `OpenCode` response into normalized usage windows.
+pub(super) fn opencode(body: &str) -> Result<ProbedUsage, Diagnostic> {
+    let value = json(body)?;
+    let root = object(&value)?;
     let usage = obj(root, "usage").unwrap_or(root);
     let mut out = Vec::new();
     for (key, kind, label, mins) in [
@@ -175,7 +155,8 @@ fn opencode(value: &Value) -> Result<ProbedUsage, Diagnostic> {
     finish(out, None)
 }
 
-fn antigravity(body: &str) -> Result<ProbedUsage, Diagnostic> {
+/// Parses one `Antigravity` CLI response into normalized usage windows.
+pub(super) fn antigravity(body: &str) -> Result<ProbedUsage, Diagnostic> {
     let trimmed = body.trim();
     let value = json(trimmed).or_else(|_| {
         let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
@@ -190,10 +171,16 @@ fn antigravity(body: &str) -> Result<ProbedUsage, Diagnostic> {
     if let Some(status) = text(root, "status")
         && !status.eq_ignore_ascii_case("SUCCESS")
     {
-        let lower = status.to_ascii_lowercase();
-        return if ["auth", "sign", "login"]
-            .iter()
-            .any(|word| lower.contains(word))
+        let upper = status.trim().to_ascii_uppercase();
+        return if [
+            "UNAUTHENTICATED",
+            "UNAUTHORIZED",
+            "AUTH_REQUIRED",
+            "NOT_AUTHENTICATED",
+            "LOGIN_REQUIRED",
+        ]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
         {
             Ok(ProbedUsage::Unsupported {
                 message: "sign in with the CLI",

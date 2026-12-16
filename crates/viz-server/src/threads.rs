@@ -5,7 +5,7 @@
 //! inject input into a running turn.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     future::Future,
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -34,8 +34,8 @@ use viz_protocol::{
 use crate::{
     bots::{Bots, TypingGuard},
     store::{
-        ChildCreate, ChildLink, EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store,
-        StoreError, StoredThread, ThreadPatch, TurnCompletion, TurnWait,
+        ChildLink, CreateKind, EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store, StoreError,
+        StoredThread, ThreadCreate, ThreadCreated, ThreadPatch, TurnCompletion, TurnWait,
     },
     worktrees::{CreatedWorktree, ManagedWorktrees},
 };
@@ -75,17 +75,43 @@ pub struct ThreadsConfig {
     pub harnesses: Harnesses,
     pub idle_timeout: Duration,
     pub cancel_grace: Duration,
-    pub tools: Option<crate::tools::ThreadTools>,
-    pub worktrees: Option<ManagedWorktrees>,
+    pub tools: crate::tools::ThreadTools,
+    pub worktrees: ManagedWorktrees,
 }
 
-/// Input for starting a newly launched thread's initial turn.
+/// What kind of thread creation the shared launch path should perform.
 #[derive(Debug, Clone)]
-pub struct ThreadStart {
+pub enum LaunchTarget {
+    Thread,
+    Child {
+        dedup_key: Option<String>,
+    },
+    Fork {
+        source: ThreadId,
+        up_to_seq: Option<i64>,
+    },
+}
+
+/// One validated request for the shared atomic thread creation path.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub thread: NewThread,
+    pub worktree_branch: Option<String>,
     pub prompt: Option<String>,
     pub attachments: Vec<viz_protocol::AttachmentInput>,
     pub turn_id: Option<TurnId>,
-    pub dedup_key: Option<String>,
+    pub target: LaunchTarget,
+}
+
+/// Result of the shared thread creation path.
+pub enum Launched {
+    Thread(StoredThread),
+    Child(ChildLink),
+}
+
+enum ManagedReference {
+    Allowed,
+    Forbidden,
 }
 
 struct PreparedThread {
@@ -139,14 +165,18 @@ impl ChildFinished {
     }
 }
 
-/// One terminal turn observed by a child thread, handed to the completion
-/// worker outside the actor's progress path.
-#[derive(Debug, Clone)]
-struct ChildCompletion {
-    child_id: ThreadId,
-    outcome: TurnOutcome,
-    answer: Option<String>,
-    error: Option<String>,
+/// Lifetime token for one keyed-spawn reservation; dropping it closes the
+/// parent actor's admission endpoint.
+#[derive(Debug)]
+pub struct SpawnToken {
+    _receiver: oneshot::Receiver<()>,
+}
+
+/// Result of keyed-spawn admission.
+#[derive(Debug)]
+pub enum SpawnAdmission {
+    Existing(ChildLink),
+    Reserved(SpawnToken),
 }
 
 #[derive(Debug)]
@@ -181,6 +211,77 @@ type StoreResult<T> = Result<T, StoreError>;
 
 type Reply<T> = oneshot::Sender<ThreadResult<T>>;
 
+async fn registry_handle(
+    registry: &mpsc::Sender<RegistryMessage>,
+    thread_id: ThreadId,
+) -> ThreadResult<mpsc::Sender<Command>> {
+    let (reply, response) = oneshot::channel();
+    registry
+        .send(RegistryMessage::Handle { thread_id, reply })
+        .await
+        .map_err(|_closed| ThreadsError::Closed)?;
+    response
+        .await
+        .map_err(|_closed| ThreadsError::Closed)?
+        .map_err(ThreadsError::from)
+}
+
+async fn registry_command<R>(
+    registry: &mpsc::Sender<RegistryMessage>,
+    thread_id: ThreadId,
+    make: impl FnOnce(Reply<R>) -> Command,
+) -> ThreadResult<R> {
+    let commands = registry_handle(registry, thread_id).await?;
+    let (reply, response) = oneshot::channel();
+    commands
+        .send(make(reply))
+        .await
+        .map_err(|_closed| ThreadsError::Closed)?;
+    response.await.map_err(|_closed| ThreadsError::Closed)?
+}
+
+#[derive(Debug, Clone)]
+struct TaskResultDelivery {
+    bots: Bots,
+    registry: mpsc::Sender<RegistryMessage>,
+    tasks: TaskTracker,
+}
+
+impl TaskResultDelivery {
+    async fn record(&self, parent_id: ThreadId, result: ChildFinished) -> ThreadResult<bool> {
+        if !self.bots.is_home(&parent_id) {
+            return Ok(false);
+        }
+        registry_command(&self.registry, parent_id, |reply| Command::ChildFinished {
+            result,
+            reply,
+        })
+        .await
+    }
+
+    fn spawn(
+        &self,
+        link: ChildLink,
+        outcome: TurnOutcome,
+        answer: Option<String>,
+        error: Option<String>,
+    ) {
+        let delivery = self.clone();
+        self.tasks.spawn(async move {
+            let result = ChildFinished {
+                child: link.child,
+                title: link.title,
+                outcome,
+                answer,
+                error,
+            };
+            if let Err(error) = delivery.record(link.parent_id, result).await {
+                tracing::warn!(%error, "recording subagent task result");
+            }
+        });
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Threads {
     store: Store,
@@ -188,6 +289,7 @@ pub struct Threads {
     workspace: broadcast::Sender<Event>,
     settings: Arc<ThreadsConfig>,
     bots: Bots,
+    delivery: TaskResultDelivery,
 }
 
 impl Threads {
@@ -201,14 +303,19 @@ impl Threads {
     ) -> Self {
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
         let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
-        let (completions, completion_rx) = mpsc::unbounded_channel();
         let settings = Arc::new(config);
+        let delivery = TaskResultDelivery {
+            bots: bots.clone(),
+            registry: registry.clone(),
+            tasks: tasks.clone(),
+        };
         let threads = Self {
             store,
             registry,
             workspace,
             settings,
             bots,
+            delivery,
         };
         let manager = Registry {
             store: threads.store.clone(),
@@ -216,14 +323,10 @@ impl Threads {
             bots: threads.bots.clone(),
             workspace: threads.workspace.clone(),
             actors: HashMap::new(),
-            cancel: cancel.clone(),
+            cancel,
             tasks,
-            completions,
+            delivery: threads.delivery.clone(),
         };
-        let worker = threads.clone();
-        let _completion_task = manager.tasks.spawn(async move {
-            worker.run_completions(completion_rx, cancel).await;
-        });
         manager.spawn(requests);
         threads
     }
@@ -242,13 +345,6 @@ impl Threads {
         }
     }
 
-    pub async fn launch(&self, mut thread: NewThread) -> ThreadResult<StoredThread> {
-        self.apply_default_permissions(&mut thread);
-        let stored = self.store.create_thread(thread).await?;
-        self.publish_thread_created();
-        Ok(stored)
-    }
-
     /// Broadcasts a committed newly created thread to workspace clients.
     pub fn publish_thread_created(&self) {
         if self.workspace.send(Event::ThreadsChanged).is_err() {
@@ -260,147 +356,168 @@ impl Threads {
         &self,
         mut thread: NewThread,
         worktree_branch: Option<String>,
+        managed_reference: ManagedReference,
     ) -> Result<PreparedThread, RpcError> {
-        let cwd = thread.cwd.clone();
-        let path = Path::new(&cwd);
+        let raw = thread.cwd.clone();
+        let path = Path::new(&raw);
         if !path.is_absolute() {
             return Err(RpcError::invalid_input(
                 "working directory must be an absolute path",
             ));
         }
         crate::files::require_directory(path).await?;
+        let path = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|error| crate::files::path_error("resolving", path, &error))?;
+        let cwd = path.to_string_lossy().into_owned();
         if worktree_branch.is_none()
-            && let Some(worktrees) = self.settings.worktrees.as_ref()
-            && worktrees.contains(path)
+            && self.settings.worktrees.contains(&path)
+            && matches!(managed_reference, ManagedReference::Forbidden)
         {
             return Err(RpcError::invalid_input(
                 "managed worktrees must be created with worktree_branch",
             ));
         }
         let created = if let Some(branch) = worktree_branch {
-            let worktrees = self
-                .settings
-                .worktrees
-                .as_ref()
-                .ok_or_else(|| RpcError::unavailable("worktree manager unavailable"))?;
-            let created = worktrees.create(&cwd, &branch).await?;
-            thread.cwd = created.path.to_string_lossy().into_owned();
-            thread.repo = created.repository.to_string_lossy().into_owned();
+            let created = self.settings.worktrees.create(&cwd, &branch).await?;
+            let worktree = tokio::fs::canonicalize(&created.path)
+                .await
+                .map_err(|error| crate::files::path_error("resolving", &created.path, &error))?;
+            let repository =
+                tokio::fs::canonicalize(&created.repository)
+                    .await
+                    .map_err(|error| {
+                        crate::files::path_error("resolving", &created.repository, &error)
+                    })?;
+            thread.cwd = worktree.to_string_lossy().into_owned();
+            thread.repo = repository.to_string_lossy().into_owned();
             thread.worktree = Some(thread.cwd.clone());
             Some(created)
         } else {
-            thread.repo = Repository::main_root(path)
+            thread.repo = Repository::main_root(&path)
                 .await
                 .map_err(crate::rpc::git_error)?
-                .map_or(cwd, |root| root.to_string_lossy().into_owned());
+                .map_or_else(
+                    || cwd.clone(),
+                    |root| {
+                        std::fs::canonicalize(&root)
+                            .unwrap_or(root)
+                            .to_string_lossy()
+                            .into_owned()
+                    },
+                );
+            thread.cwd = cwd;
             None
         };
         Ok(PreparedThread { thread, created })
     }
 
-    /// Creates an ordinary local thread and starts its optional first turn.
+    /// Creates a thread, attachments, optional initial queued turn, child
+    /// link, or fork transcript through one atomic Store transaction.
     ///
     /// # Errors
-    /// Returns an RPC error when validation, worktree creation, or the send
+    /// Returns an RPC error when validation, worktree creation, or storage
     /// fails.
-    pub async fn launch_thread(
-        &self,
-        thread: NewThread,
-        worktree_branch: Option<String>,
-        start: ThreadStart,
-    ) -> Result<StoredThread, RpcError> {
-        if start.prompt.is_none() && !start.attachments.is_empty() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one creation path validates, prepares, commits, and starts the initial turn"
+    )]
+    pub async fn create(&self, launch: Launch) -> Result<Launched, RpcError> {
+        let Launch {
+            mut thread,
+            worktree_branch,
+            prompt,
+            attachments,
+            turn_id,
+            target,
+        } = launch;
+        if prompt.is_none() && !attachments.is_empty() {
             return Err(RpcError::invalid_input(
                 "attachments require an initial prompt",
             ));
         }
-        let attachments = Store::validate_attachments(&start.attachments)?;
+        let attachments = Store::validate_attachments(&attachments)?;
+        self.apply_default_permissions(&mut thread);
         let origin = if thread.parent.is_some() {
             TurnOrigin::Agent
         } else {
             TurnOrigin::User
         };
-        let PreparedThread { thread, created } =
-            self.prepare_thread(thread, worktree_branch).await?;
-        let stored = match self.launch(thread).await {
-            Ok(stored) => stored,
-            Err(error) => {
-                discard_created(created.as_ref()).await;
-                return Err(error.into());
+        let is_child = matches!(target, LaunchTarget::Child { .. });
+        let is_thread = matches!(target, LaunchTarget::Thread);
+        let existing = is_thread && self.store.get_thread(thread.id.clone()).await?.is_some();
+        let prepared = if existing {
+            PreparedThread {
+                thread,
+                created: None,
             }
-        };
-        if let Some(text) = start.prompt {
-            let references = self
-                .store
-                .put_attachments(stored.summary.id.clone(), &attachments)
-                .await?;
-            let input = TurnInput {
-                prompt: Prompt {
-                    text,
-                    attachments: references,
-                },
-                origin,
-                reply_to: None,
+        } else {
+            let managed_reference = if is_thread && thread.parent.is_none() {
+                ManagedReference::Forbidden
+            } else {
+                ManagedReference::Allowed
             };
-            self.send_with_id(stored.summary.id.clone(), input, start.turn_id)
-                .await?;
-        }
-        Ok(stored)
-    }
-
-    /// Persists a forked transcript and publishes the committed thread.
-    ///
-    /// # Errors
-    /// Returns an RPC error when worktree creation or the transaction fails.
-    pub async fn fork_thread(
-        &self,
-        source: ThreadId,
-        thread: NewThread,
-        worktree_branch: Option<String>,
-        up_to_seq: Option<i64>,
-    ) -> Result<StoredThread, RpcError> {
-        let PreparedThread { thread, created } =
-            self.prepare_thread(thread, worktree_branch).await?;
-        let stored = match self.store.fork_thread(source, thread, up_to_seq).await {
-            Ok(stored) => stored,
-            Err(error) => {
-                discard_created(created.as_ref()).await;
-                return Err(error.into());
-            }
+            self.prepare_thread(thread, worktree_branch, managed_reference)
+                .await?
         };
-        self.publish_thread_created();
-        Ok(stored)
-    }
-
-    /// Atomically creates a local child link, thread, and initial turn.
-    ///
-    /// # Errors
-    /// Returns an RPC error when validation, worktree creation, or storage
-    /// fails.
-    pub async fn launch_child_thread(
-        &self,
-        thread: NewThread,
-        worktree_branch: Option<String>,
-        start: ThreadStart,
-    ) -> Result<ChildLink, RpcError> {
-        let PreparedThread { thread, created } =
-            self.prepare_thread(thread, worktree_branch).await?;
-        let prompt = Prompt {
-            text: start.prompt.unwrap_or_default(),
-            attachments: Vec::new(),
+        let kind = match target {
+            LaunchTarget::Thread => CreateKind::Thread,
+            LaunchTarget::Child { dedup_key } => CreateKind::Child { dedup_key },
+            LaunchTarget::Fork { source, up_to_seq } => CreateKind::Fork { source, up_to_seq },
         };
-        match self
-            .launch_child(thread, start.dedup_key.as_deref(), prompt, start.turn_id)
-            .await
-        {
-            Ok(ChildCreate::Created(link)) => Ok(link),
-            Ok(ChildCreate::Existing(link)) => {
-                discard_created(created.as_ref()).await;
-                Ok(link)
-            }
+        let created = self
+            .store
+            .create_thread(ThreadCreate {
+                thread: prepared.thread,
+                attachments,
+                prompt: prompt.clone(),
+                turn_id,
+                origin,
+                kind,
+            })
+            .await;
+        match created {
             Err(error) => {
-                discard_created(created.as_ref()).await;
+                discard_created(prepared.created.as_ref()).await;
                 Err(error.into())
+            }
+            Ok(ThreadCreated::Created { thread, child }) => {
+                self.publish_thread_created();
+                if prompt.is_some() {
+                    let id = child.as_ref().map_or_else(
+                        || thread.summary.id.clone(),
+                        |link| link.child.thread_id.clone(),
+                    );
+                    if let Err(error) = self.drain(id.clone()).await {
+                        tracing::warn!(%error, thread = %id, "starting initial turn");
+                    }
+                }
+                if is_child {
+                    let child = child.ok_or_else(|| {
+                        RpcError::internal("child creation returned no child link")
+                    })?;
+                    Ok(Launched::Child(child))
+                } else {
+                    Ok(Launched::Thread(thread))
+                }
+            }
+            Ok(ThreadCreated::Existing(thread)) => {
+                discard_created(prepared.created.as_ref()).await;
+                if prompt.is_some()
+                    && let Err(error) = self.drain(thread.summary.id.clone()).await
+                {
+                    tracing::warn!(%error, thread = %thread.summary.id, "draining retried launch");
+                }
+                Ok(Launched::Thread(thread))
+            }
+            Ok(ThreadCreated::ExistingChild(link)) => {
+                discard_created(prepared.created.as_ref()).await;
+                if prompt.is_some()
+                    && let Err(error) = self.drain(link.child.thread_id.clone()).await
+                {
+                    tracing::warn!(%error, thread = %link.child.thread_id, "draining retried child");
+                }
+                Ok(Launched::Child(link))
             }
         }
     }
@@ -474,64 +591,13 @@ impl Threads {
         })
     }
 
-    /// Atomically creates a local child thread, its parent link, and its
-    /// initial queued turn, then starts the child actor draining it.
-    ///
-    /// # Errors
-    /// Returns [`ThreadsError`] on database or actor failure.
-    pub async fn launch_child(
-        &self,
-        mut thread: NewThread,
-        dedup_key: Option<&str>,
-        prompt: Prompt,
-        turn_id: Option<TurnId>,
-    ) -> ThreadResult<ChildCreate> {
-        let Some(parent) = thread.parent.clone() else {
-            return Err(StoreError::Invalid("child thread requires a parent".to_owned()).into());
-        };
-        self.apply_default_permissions(&mut thread);
-        let title = thread.title.clone();
-        let created = self
-            .store
-            .create_child_thread(
-                thread,
-                parent.thread_id,
-                &parent.env,
-                &title,
-                dedup_key,
-                prompt,
-                turn_id,
-            )
-            .await?;
-        if let ChildCreate::Created(link) = &created {
-            self.publish_thread_created();
-            if let Err(error) = self.drain(link.child.thread_id.clone()).await {
-                tracing::warn!(%error, thread = %link.child.thread_id, "starting child turn");
-            }
-        }
-        Ok(created)
-    }
-
     pub async fn send(&self, thread_id: ThreadId, input: TurnInput) -> ThreadResult<TurnSummary> {
-        self.send_with_id(thread_id, input, None).await
-    }
-
-    pub async fn send_with_id(
-        &self,
-        thread_id: ThreadId,
-        input: TurnInput,
-        turn_id: Option<TurnId>,
-    ) -> ThreadResult<TurnSummary> {
-        self.command(thread_id, |reply| Command::Send {
-            input,
-            turn_id,
-            reply,
-        })
-        .await
+        self.command(thread_id, |reply| Command::Send { input, reply })
+            .await
     }
 
     /// Reserves a keyed-spawn slot in the parent actor after checking the
-    /// durable link. Returns the existing link, or `None` when reserved.
+    /// durable link. The returned token owns the reservation lifetime.
     ///
     /// # Errors
     /// Returns [`ThreadsError::Conflict`] while the same key is in flight.
@@ -539,50 +605,9 @@ impl Threads {
         &self,
         parent_id: ThreadId,
         key: String,
-    ) -> ThreadResult<Option<ChildLink>> {
+    ) -> ThreadResult<SpawnAdmission> {
         self.command(parent_id, |reply| Command::ReserveSpawn { key, reply })
             .await
-    }
-
-    /// Releases an in-flight keyed-spawn reservation.
-    ///
-    /// # Errors
-    /// Returns [`ThreadsError`] when the parent actor is gone.
-    pub async fn release_spawn(&self, parent_id: ThreadId, key: String) -> ThreadResult<()> {
-        self.command(parent_id, |reply| Command::ReleaseSpawn { key, reply })
-            .await
-    }
-
-    async fn run_completions(
-        self,
-        mut completions: mpsc::UnboundedReceiver<ChildCompletion>,
-        cancel: CancellationToken,
-    ) {
-        loop {
-            let completion = tokio::select! {
-                () = cancel.cancelled() => break,
-                completion = completions.recv() => completion,
-            };
-            let Some(completion) = completion else {
-                break;
-            };
-            let Ok(Some(link)) = self.store.child_link(completion.child_id).await else {
-                continue;
-            };
-            if !self.bots.is_home(&link.parent_id) {
-                continue;
-            }
-            let result = ChildFinished {
-                child: link.child,
-                title: link.title,
-                outcome: completion.outcome,
-                answer: completion.answer,
-                error: completion.error,
-            };
-            if let Err(error) = self.record_task_result(link.parent_id, result).await {
-                tracing::warn!(%error, "recording subagent task result");
-            }
-        }
     }
 
     /// Records a finished child subagent in a bot home thread and queues a
@@ -595,11 +620,7 @@ impl Threads {
         parent_id: ThreadId,
         result: ChildFinished,
     ) -> ThreadResult<bool> {
-        if !self.bots.is_home(&parent_id) {
-            return Ok(false);
-        }
-        self.command(parent_id, |reply| Command::ChildFinished { result, reply })
-            .await
+        self.delivery.record(parent_id, result).await
     }
 
     pub async fn stop(&self, thread_id: ThreadId) -> ThreadResult<()> {
@@ -658,11 +679,6 @@ impl Threads {
         turn_id: TurnId,
         timeout: Option<Duration>,
     ) -> ThreadResult<WaitOutcome> {
-        match self.store.turn_wait(id.clone(), turn_id.clone()).await? {
-            TurnWait::Missing => return Err(StoreError::NoTurn(turn_id).into()),
-            TurnWait::Finished(outcome) => return Ok(outcome),
-            TurnWait::Active => {}
-        }
         wait_timeout(
             self.command(id, |reply| Command::WaitTurn { turn_id, reply }),
             timeout,
@@ -739,25 +755,7 @@ impl Threads {
         thread_id: ThreadId,
         make: impl FnOnce(Reply<R>) -> Command,
     ) -> ThreadResult<R> {
-        let commands = self.handle(thread_id).await?;
-        let (reply, response) = oneshot::channel();
-        commands
-            .send(make(reply))
-            .await
-            .map_err(|_closed| ThreadsError::Closed)?;
-        response.await.map_err(|_closed| ThreadsError::Closed)?
-    }
-
-    async fn handle(&self, thread_id: ThreadId) -> ThreadResult<mpsc::Sender<Command>> {
-        let (reply, response) = oneshot::channel();
-        self.registry
-            .send(RegistryMessage::Handle { thread_id, reply })
-            .await
-            .map_err(|_closed| ThreadsError::Closed)?;
-        response
-            .await
-            .map_err(|_closed| ThreadsError::Closed)?
-            .map_err(ThreadsError::from)
+        registry_command(&self.registry, thread_id, make).await
     }
 }
 
@@ -785,7 +783,7 @@ struct Registry {
     actors: HashMap<ThreadId, ActorHandle>,
     cancel: CancellationToken,
     tasks: TaskTracker,
-    completions: mpsc::UnboundedSender<ChildCompletion>,
+    delivery: TaskResultDelivery,
 }
 
 impl Registry {
@@ -825,6 +823,10 @@ impl Registry {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "materializing an actor loads its durable row, child link, and task wiring once"
+    )]
     async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
         if let Some(actor) = self.actors.get(&thread_id) {
             if !actor.commands.is_closed() {
@@ -838,12 +840,21 @@ impl Registry {
         let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (status_tx, status_rx) = watch::channel(stored.summary.status);
+        let bot_child = if stored.summary.parent.is_some() {
+            self.store
+                .child_link(thread_id.clone())
+                .await?
+                .filter(|link| self.bots.is_home(&link.parent_id))
+        } else {
+            None
+        };
         let actor = Actor {
             thread_id: thread_id.clone(),
             store: self.store.clone(),
             settings: Arc::clone(&self.settings),
             bots: self.bots.clone(),
-            completions: self.completions.clone(),
+            bot_child,
+            delivery: self.delivery.clone(),
             workspace: self.workspace.clone(),
             commands: command_rx,
             events,
@@ -852,7 +863,7 @@ impl Registry {
             questions: BTreeMap::new(),
             waiters: Vec::new(),
             turn_waiters: Vec::new(),
-            reserved_spawns: BTreeSet::new(),
+            reserved_spawns: BTreeMap::new(),
             block: None,
             stream_due: None,
             cancel_deadline: None,
@@ -883,7 +894,6 @@ impl Registry {
 enum Command {
     Send {
         input: TurnInput,
-        turn_id: Option<TurnId>,
         reply: Reply<TurnSummary>,
     },
     WaitTurn {
@@ -892,11 +902,7 @@ enum Command {
     },
     ReserveSpawn {
         key: String,
-        reply: Reply<Option<ChildLink>>,
-    },
-    ReleaseSpawn {
-        key: String,
-        reply: Reply<()>,
+        reply: Reply<SpawnAdmission>,
     },
     ChildFinished {
         result: ChildFinished,
@@ -968,7 +974,8 @@ struct Actor {
     store: Store,
     settings: Arc<ThreadsConfig>,
     bots: Bots,
-    completions: mpsc::UnboundedSender<ChildCompletion>,
+    bot_child: Option<ChildLink>,
+    delivery: TaskResultDelivery,
     workspace: broadcast::Sender<Event>,
     commands: mpsc::Receiver<Command>,
     events: broadcast::Sender<Event>,
@@ -977,7 +984,7 @@ struct Actor {
     questions: BTreeMap<RequestId, PendingQuestion>,
     waiters: Vec<Reply<WaitOutcome>>,
     turn_waiters: Vec<(TurnId, Reply<WaitOutcome>)>,
-    reserved_spawns: BTreeSet<String>,
+    reserved_spawns: BTreeMap<String, oneshot::Sender<()>>,
     block: Option<Block>,
     stream_due: Option<Instant>,
     cancel_deadline: Option<Instant>,
@@ -991,6 +998,13 @@ struct Actor {
     slash_commands: Vec<SlashCommand>,
     halted: Option<String>,
     cancel: CancellationToken,
+}
+async fn next_harness_wake(harness: &mut Harness) -> Wake {
+    match harness {
+        Harness::Opening(future) => Wake::Opened(future.as_mut().await),
+        Harness::Ready { events, .. } => Wake::Event(events.recv().await),
+        Harness::Closed => std::future::pending().await,
+    }
 }
 impl Actor {
     async fn run(mut self) {
@@ -1007,24 +1021,11 @@ impl Actor {
                     ..
                 } = &mut self;
                 let timer = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now));
-                match harness {
-                    Harness::Opening(future) => tokio::select! {
-                        () = cancel.cancelled() => Wake::Stop,
-                        command = commands.recv() => Wake::Command(command),
-                        opened = future.as_mut() => Wake::Opened(opened),
-                        () = timer, if deadline.is_some() => Wake::Timer,
-                    },
-                    Harness::Ready { events, .. } => tokio::select! {
-                        () = cancel.cancelled() => Wake::Stop,
-                        command = commands.recv() => Wake::Command(command),
-                        event = events.recv() => Wake::Event(event),
-                        () = timer, if deadline.is_some() => Wake::Timer,
-                    },
-                    Harness::Closed => tokio::select! {
-                        () = cancel.cancelled() => Wake::Stop,
-                        command = commands.recv() => Wake::Command(command),
-                        () = timer, if deadline.is_some() => Wake::Timer,
-                    },
+                tokio::select! {
+                    () = cancel.cancelled() => Wake::Stop,
+                    command = commands.recv() => Wake::Command(command),
+                    wake = next_harness_wake(harness) => wake,
+                    () = timer, if deadline.is_some() => Wake::Timer,
                 }
             };
             match wake {
@@ -1042,6 +1043,27 @@ impl Actor {
                 }
                 Wake::Timer => self.handle_deadline().await,
             }
+        }
+    }
+
+    fn resolve_waiters(&mut self, outcome: &Result<WaitOutcome, String>) {
+        for waiter in self.waiters.drain(..) {
+            deliver(
+                waiter,
+                match outcome {
+                    Ok(outcome) => Ok(outcome.clone()),
+                    Err(message) => Err(ThreadsError::Execution(message.clone())),
+                },
+            );
+        }
+    }
+
+    fn fail_waiters(&mut self, message: &str) {
+        for waiter in self.waiters.drain(..) {
+            deliver(waiter, Err(ThreadsError::Execution(message.to_owned())));
+        }
+        for (_, waiter) in self.turn_waiters.drain(..) {
+            deliver(waiter, Err(ThreadsError::Execution(message.to_owned())));
         }
     }
 
@@ -1068,18 +1090,10 @@ impl Actor {
 
     async fn handle_command(&mut self, command: Command) -> ControlFlow<()> {
         match command {
-            Command::Send {
-                input,
-                turn_id,
-                reply,
-            } => deliver(reply, self.on_send(input, turn_id).await),
+            Command::Send { input, reply } => deliver(reply, self.on_send(input).await),
             Command::WaitTurn { turn_id, reply } => self.on_wait_turn(turn_id, reply).await,
             Command::ReserveSpawn { key, reply } => {
                 deliver(reply, self.on_reserve_spawn(key).await);
-            }
-            Command::ReleaseSpawn { key, reply } => {
-                self.reserved_spawns.remove(&key);
-                deliver(reply, Ok(()));
             }
             Command::ChildFinished { result, reply } => {
                 deliver(reply, self.on_child_finished(result).await);
@@ -1119,26 +1133,20 @@ impl Actor {
         ControlFlow::Continue(())
     }
 
-    async fn on_send(
-        &mut self,
-        input: TurnInput,
-        turn_id: Option<TurnId>,
-    ) -> ThreadResult<TurnSummary> {
-        if let Some(reason) = &self.halted {
-            return Err(ThreadsError::Execution(reason.clone()));
-        }
+    async fn on_send(&mut self, input: TurnInput) -> ThreadResult<TurnSummary> {
+        self.ensure_running()?;
         let id = self.thread_id.clone();
         let queued = self
             .store
-            .enqueue_turn_with_id(
-                id,
-                input.prompt,
-                input.origin,
-                input.reply_to.as_deref(),
-                turn_id,
-            )
+            .enqueue_turn(id, input.prompt, input.origin, input.reply_to.as_deref())
             .await?;
         self.after_enqueue(queued).await
+    }
+
+    fn ensure_running(&self) -> ThreadResult<()> {
+        self.halted.as_ref().map_or(Ok(()), |reason| {
+            Err(ThreadsError::Execution(reason.clone()))
+        })
     }
 
     async fn on_wait_turn(&mut self, turn_id: TurnId, reply: Reply<WaitOutcome>) {
@@ -1157,26 +1165,29 @@ impl Actor {
         }
     }
 
-    async fn on_reserve_spawn(&mut self, key: String) -> ThreadResult<Option<ChildLink>> {
+    async fn on_reserve_spawn(&mut self, key: String) -> ThreadResult<SpawnAdmission> {
+        self.reserved_spawns.retain(|_, sender| !sender.is_closed());
         if let Some(link) = self
             .store
             .find_child_by_key(self.thread_id.clone(), &key)
             .await?
         {
-            return Ok(Some(link));
+            return Ok(SpawnAdmission::Existing(link));
         }
-        if !self.reserved_spawns.insert(key.clone()) {
+        if self.reserved_spawns.contains_key(&key) {
             return Err(ThreadsError::Conflict(format!(
                 "spawn key {key:?} is already in progress"
             )));
         }
-        Ok(None)
+        let (sender, receiver) = oneshot::channel();
+        self.reserved_spawns.insert(key, sender);
+        Ok(SpawnAdmission::Reserved(SpawnToken {
+            _receiver: receiver,
+        }))
     }
 
     async fn on_child_finished(&mut self, result: ChildFinished) -> ThreadResult<bool> {
-        if let Some(reason) = &self.halted {
-            return Err(ThreadsError::Execution(reason.clone()));
-        }
+        self.ensure_running()?;
         let summary = result.summary();
         let wakeup = result.wakeup_prompt();
         let (entry, turn) = self
@@ -1200,9 +1211,7 @@ impl Actor {
         timer: Timer,
         next_due_at: Option<i64>,
     ) -> ThreadResult<Option<TurnSummary>> {
-        if let Some(reason) = &self.halted {
-            return Err(ThreadsError::Execution(reason.clone()));
-        }
+        self.ensure_running()?;
         let id = self.thread_id.clone();
         let Some(queued) = self.store.fire_timer(id, &timer, next_due_at).await? else {
             return Ok(None);
@@ -1380,7 +1389,9 @@ impl Actor {
             .update_thread(self.thread_id.clone(), patch)
             .await
             .map_err(|error| match error {
-                StoreError::Invalid(message) => ThreadsError::Conflict(message),
+                StoreError::Invalid(message) | StoreError::Conflict(message) => {
+                    ThreadsError::Conflict(message)
+                }
                 other @ (StoreError::Open { .. }
                 | StoreError::Migrate(_)
                 | StoreError::Database(_)
@@ -1431,15 +1442,10 @@ impl Actor {
             return Err(busy_conflict());
         }
         let deleted = self.store.delete_thread(self.thread_id.clone()).await?;
-        if deleted
-            && self
-                .workspace
-                .send(Event::ThreadDeleted {
-                    id: self.thread_id.clone(),
-                })
-                .is_err()
-        {
-            tracing::trace!("workspace event dropped: no subscribers");
+        if deleted {
+            self.send_workspace(Event::ThreadDeleted {
+                id: self.thread_id.clone(),
+            });
         }
         Ok(deleted)
     }
@@ -1576,11 +1582,7 @@ impl Actor {
             seed: None,
             model: stored.summary.model,
             options: stored.options,
-            tools: self
-                .settings
-                .tools
-                .as_ref()
-                .map(|tools| tools.mcp_tools(&self.thread_id)),
+            tools: Some(self.settings.tools.mcp_tools(&self.thread_id)),
         };
         let future = Box::pin(async move {
             let input = prepare_input(store.clone(), thread_id.clone(), prompt).await?;
@@ -1722,17 +1724,21 @@ impl Actor {
                 if !self.cancel.is_cancelled() {
                     self.bots
                         .finished(&summary, started.reply_to.as_deref(), answer.as_deref());
-                    let _sent = self.completions.send(ChildCompletion {
-                        child_id: self.thread_id.clone(),
-                        outcome,
-                        answer,
-                        error: summary.error.clone(),
-                    });
+                    if let Some(link) = self.bot_child.clone() {
+                        self.delivery
+                            .spawn(link, outcome, answer, summary.error.clone());
+                    }
                 }
             }
             Err(error) => {
                 self.terminal_failure(format!("could not finish turn: {error}"));
             }
+        }
+    }
+
+    fn send_workspace(&self, event: Event) {
+        if self.workspace.send(event).is_err() {
+            tracing::trace!("workspace event dropped: no subscribers");
         }
     }
 
@@ -1755,12 +1761,7 @@ impl Actor {
         self.questions.clear();
         self.block = None;
         self.stream_due = None;
-        for waiter in self.waiters.drain(..) {
-            deliver(waiter, Err(ThreadsError::Execution(message.clone())));
-        }
-        for (_, waiter) in self.turn_waiters.drain(..) {
-            deliver(waiter, Err(ThreadsError::Execution(message.clone())));
-        }
+        self.fail_waiters(&message);
         self.emit(Event::Notice {
             level: NoticeLevel::Error,
             message,
@@ -1783,15 +1784,12 @@ impl Actor {
         }
         self.emit_live(None, None);
         if !self.waiters.is_empty() {
-            self.waiters.retain(|waiter| !waiter.is_closed());
-            let outcome = self.store.last_outcome(self.thread_id.clone()).await;
-            for waiter in self.waiters.drain(..) {
-                let result = match &outcome {
-                    Ok(outcome) => Ok(outcome.clone()),
-                    Err(error) => Err(ThreadsError::Execution(error.to_string())),
-                };
-                deliver(waiter, result);
-            }
+            let outcome = self
+                .store
+                .last_outcome(self.thread_id.clone())
+                .await
+                .map_err(|error| error.to_string());
+            self.resolve_waiters(&outcome);
         }
         self.idle_deadline = (matches!(&self.harness, Harness::Ready { .. })
             && self.running.is_none())
@@ -1959,10 +1957,7 @@ impl Actor {
         let question = pending.question().clone();
         self.questions.insert(question.id().clone(), pending);
         self.emit_live(None, None);
-        let outcome = WaitOutcome::WaitingQuestion { question };
-        for waiter in self.waiters.drain(..) {
-            deliver(waiter, Ok(outcome.clone()));
-        }
+        self.resolve_waiters(&Ok(WaitOutcome::WaitingQuestion { question }));
     }
 
     fn auto_answer_questions(&mut self) {
@@ -2033,9 +2028,7 @@ impl Actor {
         if status != self.status {
             self.status = status;
             let _previous = self.status_tx.send_replace(status);
-            if self.workspace.send(Event::ThreadsChanged).is_err() {
-                tracing::trace!("workspace event dropped: no subscribers");
-            }
+            self.send_workspace(Event::ThreadsChanged);
         }
         let event = Event::ThreadLive {
             thread_id: self.thread_id.clone(),
@@ -2057,9 +2050,7 @@ impl Actor {
     }
 
     fn workspace_changed(&self) {
-        if self.workspace.send(Event::ThreadsChanged).is_err() {
-            tracing::trace!("workspace event dropped: no subscribers");
-        }
+        self.send_workspace(Event::ThreadsChanged);
     }
 }
 async fn prepare_input(

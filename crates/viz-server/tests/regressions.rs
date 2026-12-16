@@ -1,0 +1,1220 @@
+#![expect(
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "black-box assertions extract expected wire variants"
+)]
+
+//! Black-box daemon regression tests over the RPC socket and echo fixture.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use tempfile::TempDir;
+use viz_protocol::{
+    AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, OptionValue, Patch,
+    PermissionPolicy, Request, Response, RpcError, SubscriptionProvider, SubscriptionUsage,
+    ThreadId, TurnId, UsageStatus, WaitOutcome,
+};
+use viz_rpc::Client;
+use viz_server::Server;
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../viz/tests/fixtures/echo_acp.py"
+);
+const SENTINEL: &str = "DO-NOT-LEAK-BEARER-SENTINEL";
+
+struct Daemon {
+    _dir: TempDir,
+    root: PathBuf,
+    config: PathBuf,
+    socket: PathBuf,
+    state: PathBuf,
+}
+
+impl Daemon {
+    fn new(extra: &str) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let socket = root.join("run/rpc.sock");
+        let state = root.join("state");
+        let config = root.join("config.toml");
+        let text = format!(
+            "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n{extra}",
+            socket.to_str().expect("socket UTF-8"),
+            state.to_str().expect("state UTF-8"),
+        );
+        fs::write(&config, text).expect("write config");
+        Self {
+            _dir: dir,
+            root,
+            config,
+            socket,
+            state,
+        }
+    }
+
+    async fn start(&self) -> (Server, Client) {
+        let server = Server::start(Some(&self.config))
+            .await
+            .expect("start server");
+        let client = Client::connect_unix(&self.socket)
+            .await
+            .expect("connect client");
+        (server, client)
+    }
+}
+
+fn secret_file(path: &Path, value: &str) -> PathBuf {
+    fs::write(path, value).expect("write secret fixture");
+    path.to_path_buf()
+}
+
+fn secret_entry(name: &str, path: &Path) -> String {
+    format!(
+        "{name} = {{ file = {} }}",
+        serde_json::to_string(path.to_str().expect("path UTF-8")).expect("json")
+    )
+}
+
+async fn rpc_ok(client: &Client, request: Request) -> Response {
+    let label = format!("{request:?}");
+    client
+        .call(request)
+        .await
+        .unwrap_or_else(|error| panic!("RPC failed for {label}: {error:?}"))
+}
+
+async fn rpc_err(client: &Client, request: Request) -> RpcError {
+    match client.call(request).await {
+        Ok(response) => panic!("RPC unexpectedly succeeded: {response:?}"),
+        Err(viz_rpc::Error::Rpc(error)) => error,
+        Err(error) => panic!("unexpected transport error: {error:?}"),
+    }
+}
+
+fn launch_request(cwd: &Path) -> Request {
+    Request::ThreadLaunch {
+        cwd: cwd.to_string_lossy().into_owned(),
+        parent: None,
+        thread_id: None,
+        turn_id: None,
+        title: Some("Regression".to_owned()),
+        worktree_branch: None,
+        harness: Some("echo".to_owned()),
+        model: None,
+        options: BTreeMap::new(),
+        permissions: None,
+        prompt: None,
+        attachments: Vec::new(),
+    }
+}
+
+async fn launch(client: &Client, cwd: &Path) -> ThreadId {
+    let response = rpc_ok(client, launch_request(cwd)).await;
+    let Response::Thread(detail) = response else {
+        panic!("expected thread detail, got {response:?}");
+    };
+    detail.summary.id
+}
+
+async fn send(client: &Client, id: &ThreadId, text: &str) -> TurnId {
+    let response = rpc_ok(
+        client,
+        Request::ThreadSend {
+            id: id.clone(),
+            text: text.to_owned(),
+            attachments: Vec::<AttachmentInput>::new(),
+        },
+    )
+    .await;
+    let Response::Turn(turn) = response else {
+        panic!("expected turn, got {response:?}");
+    };
+    turn.id
+}
+
+async fn wait_outcome(client: &Client, id: &ThreadId) -> WaitOutcome {
+    let response = rpc_ok(
+        client,
+        Request::ThreadWait {
+            id: id.clone(),
+            timeout_ms: Some(20_000),
+        },
+    )
+    .await;
+    let Response::Wait { outcome } = response else {
+        panic!("expected wait, got {response:?}");
+    };
+    outcome
+}
+
+async fn completed_answer(client: &Client, id: &ThreadId, text: &str) -> String {
+    let _turn = send(client, id, text).await;
+    match wait_outcome(client, id).await {
+        WaitOutcome::Completed {
+            status: viz_protocol::TurnOutcome::Completed,
+            answer,
+            error: None,
+        } => answer.expect("answer"),
+        other => panic!("expected completed turn, got {other:?}"),
+    }
+}
+
+fn session_id(answer: &str) -> String {
+    answer
+        .rsplit("session=")
+        .next()
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("session id in answer")
+        .to_owned()
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "file did not appear: {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one settings/session update workflow reads in order"
+)]
+async fn rejected_active_update_keeps_session_and_idle_model_change_reopens() {
+    let extra = format!("[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n");
+    let daemon = Daemon::new(&extra);
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let first_session = session_id(&completed_answer(&client, &thread, "session-id").await);
+    let gate = daemon.root.join("active-gate");
+    let _held = send(&client, &thread, &format!("hold {}", gate.display())).await;
+    wait_for_file(&PathBuf::from(format!("{}.started", gate.display())));
+    let error = rpc_err(
+        &client,
+        Request::ThreadUpdate {
+            id: thread.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Unchanged,
+            model: Patch::Set("deep".to_owned()),
+            options: Some(BTreeMap::from([(
+                "thinking".to_owned(),
+                OptionValue::Boolean(true),
+            )])),
+            permissions: Some(PermissionPolicy::Allow),
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let detail = match rpc_ok(&client, Request::ThreadGet { id: thread.clone() }).await {
+        Response::Thread(detail) => *detail,
+        other => panic!("expected thread detail: {other:?}"),
+    };
+    assert_eq!(detail.summary.model, None);
+    assert_eq!(detail.permissions, PermissionPolicy::Ask);
+    assert!(!detail.options.contains_key("thinking"));
+    fs::write(&gate, "go").expect("release gate");
+    assert!(matches!(
+        wait_outcome(&client, &thread).await,
+        WaitOutcome::Completed { .. }
+    ));
+    let kept_session = session_id(&completed_answer(&client, &thread, "session-id").await);
+    assert_eq!(
+        kept_session, first_session,
+        "rejected update changed session"
+    );
+
+    match rpc_ok(
+        &client,
+        Request::ThreadUpdate {
+            id: thread.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Unchanged,
+            model: Patch::Set("deep".to_owned()),
+            options: None,
+            permissions: None,
+        },
+    )
+    .await
+    {
+        Response::Thread(detail) => assert_eq!(detail.summary.model.as_deref(), Some("deep")),
+        other => panic!("expected update result: {other:?}"),
+    }
+    let fresh_session = session_id(&completed_answer(&client, &thread, "session-id").await);
+    assert_ne!(fresh_session, first_session, "model change reused session");
+    let configured = completed_answer(&client, &thread, "configured").await;
+    assert!(
+        configured.contains("deep"),
+        "configured answer: {configured}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one controlled-time idle harness expiry workflow reads in order"
+)]
+async fn idle_waits_do_not_retain_the_harness() {
+    let dir = tempfile::tempdir().expect("temp");
+    let resume = secret_file(&dir.path().join("resume"), "load");
+    let extra = format!(
+        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
+         [server.harnesses.echo.env]\n{}\n",
+        secret_entry("ECHO_ACP_RESUME", &resume)
+    );
+    let daemon = Daemon::new(&extra);
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let before = session_id(&completed_answer(&client, &thread, "session-id").await);
+
+    tokio::time::pause();
+    let busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    for _ in 0..4 {
+        let response = rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: thread.clone(),
+                timeout_ms: None,
+            },
+        )
+        .await;
+        let Response::Wait { outcome } = response else {
+            panic!("expected wait response: {response:?}");
+        };
+        assert!(
+            matches!(outcome, WaitOutcome::Completed { .. }),
+            "idle wait outcome: {outcome:?}"
+        );
+        tokio::time::advance(Duration::from_secs(90)).await;
+        tokio::task::yield_now().await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let Response::Thread(detail) =
+            rpc_ok(&client, Request::ThreadGet { id: thread.clone() }).await
+        else {
+            panic!("expected detail");
+        };
+        if detail.available_options.is_empty() && detail.commands.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idle harness was not dropped: {detail:?}"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let _turn = send(&client, &thread, "restored-by").await;
+    let restored = match rpc_ok(
+        &client,
+        Request::ThreadWait {
+            id: thread.clone(),
+            timeout_ms: None,
+        },
+    )
+    .await
+    {
+        Response::Wait {
+            outcome:
+                WaitOutcome::Completed {
+                    status: viz_protocol::TurnOutcome::Completed,
+                    answer,
+                    error: None,
+                },
+        } => answer.expect("restored answer"),
+        other => panic!("expected restored completion: {other:?}"),
+    };
+    assert!(
+        restored.contains("restored=load"),
+        "restored answer: {restored}"
+    );
+    let _turn = send(&client, &thread, "session-id").await;
+    let after = match rpc_ok(
+        &client,
+        Request::ThreadWait {
+            id: thread.clone(),
+            timeout_ms: None,
+        },
+    )
+    .await
+    {
+        Response::Wait {
+            outcome:
+                WaitOutcome::Completed {
+                    status: viz_protocol::TurnOutcome::Completed,
+                    answer,
+                    error: None,
+                },
+        } => session_id(&answer.expect("session answer")),
+        other => panic!("expected session completion: {other:?}"),
+    };
+    assert_eq!(after, before, "resumed session id changed");
+    busy.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_subscribe_baseline_does_not_start_forwarding() {
+    let extra = format!("[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n");
+    let daemon = Daemon::new(&extra);
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    // `entries` tool output is capped at 64 KiB per entry, so `churn`
+    // accumulates a single oversized assistant text baseline instead.
+    let _turn = send(&client, &thread, "churn 210 180000").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let Response::Thread(detail) =
+            rpc_ok(&client, Request::ThreadGet { id: thread.clone() }).await
+        else {
+            panic!("expected detail");
+        };
+        if detail.running_turn.is_none() && detail.queued_turns.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "churn never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut events = client.subscribe_events().expect("events");
+    let error = rpc_err(&client, Request::ThreadSubscribe { id: thread.clone() }).await;
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(
+        error.message.contains("response could not be sent"),
+        "{error}"
+    );
+    let _ = send(&client, &thread, "after oversized baseline").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(event) = tokio::time::timeout(remaining, events.recv()).await else {
+            break;
+        };
+        let event = event.expect("event stream");
+        assert!(
+            matches!(event, Event::ThreadsChanged),
+            "thread event forwarded after oversized baseline: {event:?}"
+        );
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one timer tick workflow covers firing, cancellation, and rollback eligibility"
+)]
+async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
+    let extra = format!(
+        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
+         [bots.one]\nharness = \"echo\"\n\
+         [bots.two]\nharness = \"echo\"\n"
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    let home = |handle: &str| {
+        snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.handle == handle)
+            .expect("configured bot")
+            .home_thread
+            .clone()
+    };
+    let one = home("one");
+    let two = home("two");
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("timestamp");
+    let remind = |bot: &str, due_at: i64, prompt: &str| Request::BotRemind {
+        bot: bot.to_owned(),
+        due_at,
+        recurrence: None,
+        prompt: prompt.to_owned(),
+        reply_to: None,
+    };
+    let Response::Timer(failing) = rpc_ok(&client, remind("one", now_ms - 3_000, "retry me")).await
+    else {
+        panic!("expected timer");
+    };
+    let Response::Timer(canceled) =
+        rpc_ok(&client, remind("one", now_ms - 2_000, "cancel me")).await
+    else {
+        panic!("expected timer");
+    };
+    rpc_ok(
+        &client,
+        Request::BotCancelReminder {
+            id: canceled.id.clone(),
+        },
+    )
+    .await;
+    let Response::Timer(trigger) =
+        rpc_ok(&client, remind("two", now_ms - 1_000, "tick probe")).await
+    else {
+        panic!("expected timer");
+    };
+
+    tokio::time::pause();
+    let busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let db = daemon.state.join("test/viz.sqlite");
+    let mut conn = {
+        use sqlx::Connection as _;
+        sqlx::SqliteConnection::connect(&format!("sqlite:{}", db.display()))
+            .await
+            .expect("open db")
+    };
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut conn)
+        .await
+        .expect("disable fk");
+    let hidden = format!("{one}-hidden");
+    sqlx::query("UPDATE threads SET id = ?1 WHERE id = ?2")
+        .bind(&hidden)
+        .bind(one.as_str())
+        .execute(&mut conn)
+        .await
+        .expect("hide home");
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let mut saw_probe = false;
+    for _ in 0..2_000 {
+        if prompt_present(&client, &two, "tick probe").await {
+            saw_probe = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(saw_probe, "healthy timer did not fire");
+    let Response::Timers { timers } = rpc_ok(
+        &client,
+        Request::BotReminders {
+            bot: Some("one".to_owned()),
+        },
+    )
+    .await
+    else {
+        panic!("expected timers");
+    };
+    assert!(
+        timers.iter().any(|timer| timer.id == failing.id),
+        "failed timer was consumed despite rolled-back enqueue: {timers:?}"
+    );
+    assert!(
+        !timers.iter().any(|timer| timer.id == canceled.id),
+        "canceled timer is still listed"
+    );
+    sqlx::query("UPDATE threads SET id = ?2 WHERE id = ?1")
+        .bind(&hidden)
+        .bind(one.as_str())
+        .execute(&mut conn)
+        .await
+        .expect("restore home");
+    drop(conn);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let mut saw_retry = false;
+    for _ in 0..2_000 {
+        if prompt_present(&client, &one, "retry me").await {
+            saw_retry = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(saw_retry, "failed timer was not retried after rollback");
+    let Response::Timers { timers } = rpc_ok(
+        &client,
+        Request::BotReminders {
+            bot: Some("one".to_owned()),
+        },
+    )
+    .await
+    else {
+        panic!("expected timers");
+    };
+    assert!(
+        !timers
+            .iter()
+            .any(|timer| timer.id == failing.id || timer.id == trigger.id),
+        "one-shot timers should be consumed: {timers:?}"
+    );
+    assert!(!prompt_present(&client, &one, "cancel me").await);
+    busy.abort();
+    server.shutdown().await;
+}
+
+async fn prompt_present(client: &Client, id: &ThreadId, text: &str) -> bool {
+    let Ok(Response::Entries { entries, .. }) = client
+        .call(Request::ThreadEntries {
+            id: id.clone(),
+            cursor: EntryCursor::Latest,
+            limit: Some(50),
+        })
+        .await
+    else {
+        return false;
+    };
+    entries.iter().any(
+        |entry| matches!(&entry.data, EntryData::Prompt { text: prompt, .. } if prompt == text),
+    )
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one stalled-actor cancellation workflow reads in order"
+)]
+async fn canceled_keyed_spawn_releases_reservation_for_retry() {
+    let extra = format!(
+        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
+         [bots.keeper]\nharness = \"echo\"\n"
+    );
+    let daemon = Daemon::new(&extra);
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    let home = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "keeper")
+        .expect("keeper bot")
+        .home_thread
+        .clone();
+    let home_path = daemon.state.join("bots/keeper");
+    for args in [
+        vec![
+            "init".to_owned(),
+            "--quiet".to_owned(),
+            "--initial-branch=main".to_owned(),
+        ],
+        vec![
+            "config".to_owned(),
+            "user.name".to_owned(),
+            "Test".to_owned(),
+        ],
+        vec![
+            "config".to_owned(),
+            "user.email".to_owned(),
+            "test@example.com".to_owned(),
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&home_path)
+            .args(&args)
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {args:?}");
+    }
+    let commit_gate = daemon.root.join("commit-gate");
+    let commit_started = daemon.root.join("commit-started");
+    let filter = daemon.root.join("stall-filter.sh");
+    fs::write(
+        &filter,
+        format!(
+            "#!/bin/sh\ntouch {commit_started:?}\nwhile [ ! -f {commit_gate:?} ]; \
+             do sleep 0.01; done\ncat\n"
+        ),
+    )
+    .expect("write filter");
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod filter");
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&home_path)
+        .args(["config", "filter.stall.clean"])
+        .arg(&filter)
+        .status()
+        .expect("configure filter");
+    assert!(status.success());
+    fs::write(home_path.join(".gitattributes"), "MEMORY.md filter=stall\n").expect("gitattributes");
+    let _ = send(&client, &home, "remember blocked").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !commit_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "commit did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let first_socket = daemon.socket.clone();
+    let parent_for_first = home.clone();
+    let first = tokio::spawn(async move {
+        let first_client = Client::connect_unix(&first_socket)
+            .await
+            .expect("first connect");
+        let _first_result = first_client
+            .call(Request::AgentSpawn {
+                parent_id: parent_for_first,
+                prompt: "retry task".to_owned(),
+                title: Some("Retried".to_owned()),
+                env: None,
+                worktree: viz_protocol::WorktreeMode::Inherit,
+                harness: None,
+                model: None,
+                dedup_key: Some("cancel-key".to_owned()),
+            })
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    let _aborted = first.await;
+
+    let retry_socket = daemon.socket.clone();
+    let parent_for_retry = home.clone();
+    let retry = tokio::spawn(async move {
+        let retry_client = Client::connect_unix(&retry_socket)
+            .await
+            .expect("retry connect");
+        retry_client
+            .call(Request::AgentSpawn {
+                parent_id: parent_for_retry,
+                prompt: "retry task".to_owned(),
+                title: Some("Retried".to_owned()),
+                env: None,
+                worktree: viz_protocol::WorktreeMode::Inherit,
+                harness: None,
+                model: None,
+                dedup_key: Some("cancel-key".to_owned()),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fs::write(&commit_gate, "go").expect("release commit");
+    let spawned = tokio::time::timeout(Duration::from_secs(15), retry)
+        .await
+        .expect("retry did not finish")
+        .expect("retry task");
+    let spawned = spawned.unwrap_or_else(|error| panic!("retry failed: {error:?}"));
+    let Response::Child(child) = spawned else {
+        panic!("expected child response: {spawned:?}");
+    };
+    let child_id = child.child.thread_id;
+    let Response::Wait { outcome } = rpc_ok(
+        &client,
+        Request::ThreadWait {
+            id: child_id.clone(),
+            timeout_ms: Some(20_000),
+        },
+    )
+    .await
+    else {
+        panic!("expected wait response");
+    };
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Completed {
+                status: viz_protocol::TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "child outcome: {outcome:?}"
+    );
+    let Response::Children { children } = rpc_ok(
+        &client,
+        Request::AgentList {
+            parent_id: home.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected children response");
+    };
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].child.thread_id, child_id);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one stalled bot completion workflow reads in order"
+)]
+async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
+    let extra = format!(
+        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
+         [bots.alpha]\nharness = \"echo\"\n\
+         [bots.beta]\nharness = \"echo\"\n"
+    );
+    let daemon = Daemon::new(&extra);
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    let home = |handle: &str| {
+        snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.handle == handle)
+            .expect("bot")
+            .home_thread
+            .clone()
+    };
+    let alpha = home("alpha");
+    let beta = home("beta");
+    let alpha_path = daemon.state.join("bots/alpha");
+    for args in [
+        vec![
+            "init".to_owned(),
+            "--quiet".to_owned(),
+            "--initial-branch=main".to_owned(),
+        ],
+        vec![
+            "config".to_owned(),
+            "user.name".to_owned(),
+            "Test".to_owned(),
+        ],
+        vec![
+            "config".to_owned(),
+            "user.email".to_owned(),
+            "test@example.com".to_owned(),
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&alpha_path)
+            .args(&args)
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {args:?}");
+    }
+    let gate = daemon.root.join("alpha-gate");
+    let started = daemon.root.join("alpha-started");
+    let filter = daemon.root.join("alpha-filter.sh");
+    fs::write(
+        &filter,
+        format!(
+            "#!/bin/sh\ntouch {started:?}\nwhile [ ! -f {gate:?} ]; \
+             do sleep 0.01; done\ncat\n"
+        ),
+    )
+    .expect("filter");
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&alpha_path)
+        .args(["config", "filter.stall.clean"])
+        .arg(&filter)
+        .status()
+        .expect("git config");
+    assert!(status.success());
+    fs::write(
+        alpha_path.join(".gitattributes"),
+        "MEMORY.md filter=stall\n",
+    )
+    .expect("gitattributes");
+    let _ = send(&client, &alpha, "remember blocked").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "commit did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let child = |parent: ThreadId, prompt: &'static str| Request::AgentSpawn {
+        parent_id: parent,
+        prompt: prompt.to_owned(),
+        title: Some(prompt.to_owned()),
+        env: None,
+        worktree: viz_protocol::WorktreeMode::Inherit,
+        harness: Some("echo".to_owned()),
+        model: None,
+        dedup_key: None,
+    };
+    for (parent, prompt) in [(&alpha, "alpha child"), (&beta, "beta child")] {
+        let Response::Child(child) = rpc_ok(&client, child(parent.clone(), prompt)).await else {
+            panic!("expected child");
+        };
+        let Response::Wait { outcome } = rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: child.child.thread_id,
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await
+        else {
+            panic!("expected wait");
+        };
+        assert!(
+            matches!(outcome, WaitOutcome::Completed { .. }),
+            "child outcome: {outcome:?}"
+        );
+    }
+    let beta_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if task_result_present(&client, &beta).await {
+            break;
+        }
+        assert!(!gate.exists(), "test gate must stay closed");
+        assert!(
+            tokio::time::Instant::now() < beta_deadline,
+            "stalled alpha home delayed beta child completion"
+        );
+        assert!(
+            !task_result_present(&client, &alpha).await,
+            "alpha wakeup must remain blocked until its commit finishes"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(task_result_present(&client, &beta).await);
+    fs::write(&gate, "go").expect("release alpha commit");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if task_result_present(&client, &alpha).await {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "alpha wakeup never resumed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.shutdown().await;
+}
+
+async fn task_result_present(client: &Client, id: &ThreadId) -> bool {
+    let Ok(Response::Entries { entries, .. }) = client
+        .call(Request::ThreadEntries {
+            id: id.clone(),
+            cursor: EntryCursor::Latest,
+            limit: Some(50),
+        })
+        .await
+    else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            EntryData::TaskResult { child, .. } if !child.thread_id.as_str().is_empty()
+        )
+    })
+}
+
+fn find_usage(
+    snapshot: &[SubscriptionUsage],
+    provider: SubscriptionProvider,
+) -> &SubscriptionUsage {
+    snapshot
+        .iter()
+        .find(|entry| entry.provider == provider)
+        .expect("provider snapshot")
+}
+
+async fn refresh(client: &Client) -> Vec<SubscriptionUsage> {
+    match rpc_ok(client, Request::SubscriptionsRefresh).await {
+        Response::Subscriptions { subscriptions } => subscriptions,
+        other => panic!("expected subscriptions: {other:?}"),
+    }
+}
+
+async fn refresh_event(
+    client: &Client,
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+) -> Vec<SubscriptionUsage> {
+    let refreshed = refresh(client).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "no matching subscriptions event");
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .expect("event before timeout")
+            .expect("event channel open");
+        if let Event::SubscriptionsChanged { subscriptions } = event
+            && serde_json::to_value(&subscriptions).expect("json")
+                == serde_json::to_value(&refreshed).expect("json")
+        {
+            assert!(
+                !serde_json::to_string(&subscriptions)
+                    .expect("json")
+                    .contains(SENTINEL),
+                "sentinel leaked in subscription event"
+            );
+            return subscriptions;
+        }
+    }
+}
+
+const CODEX_SEL: &str = r#"
+import json, os, pathlib, sys
+mode = pathlib.Path(__MODE__).read_text().strip()
+home = pathlib.Path(os.environ["HOME"])
+if not (home / ".codex" / "fixture-credentials").is_file():
+    sys.stderr.write("fixture credentials missing\n")
+    sys.exit(2)
+for raw in sys.stdin:
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        break
+    if "id" not in msg:
+        continue
+    mid = msg["id"]
+    method = msg.get("method")
+    if method == "initialize":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    elif method == "account/read":
+        if mode == "missing":
+            out = {"jsonrpc": "2.0", "id": mid, "result": {}}
+        elif mode == "null":
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"account": None}}
+        elif mode == "api_key":
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"account": {"type": "apiKey"}}}
+        else:
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"account": {"type": "chatgpt"}}}
+    elif method == "account/rateLimits/read":
+        if mode == "rpc_error":
+            out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Bearer __SENTINEL__"}}
+        elif mode == "bad_limits":
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"rateLimits": {}}}
+        else:
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"rateLimits": {
+                "planType": "plus",
+                "primary": {"usedPercent": 25.0, "windowDurationMins": 300, "resetsAt": 1234567890}
+            }}}
+    else:
+        continue
+    print(json.dumps(out), flush=True)
+"#;
+
+const AGY_SEL: &str = r#"
+import json, os, pathlib, sys
+mode = pathlib.Path(__MODE__).read_text().strip()
+home = pathlib.Path(os.environ["HOME"])
+if not (home / ".agy" / "fixture-credentials").is_file():
+    sys.stderr.write("fixture credentials missing\n")
+    sys.exit(2)
+if mode == "success":
+    print(json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [{
+        "name": "Gemini", "buckets": [{"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-16T12:00:00Z"}]
+    }]}}}))
+elif mode == "malformed":
+    print('{"status":"SUCCESS"}')
+elif mode == "signed_out":
+    print(json.dumps({"status": "UNAUTHENTICATED Bearer __SENTINEL__"}))
+    sys.exit(1)
+elif mode == "text_signed_out":
+    print("not signed in __SENTINEL__", file=sys.stderr)
+    sys.exit(1)
+elif mode == "failed_authenticated":
+    print("FAILED authenticated Bearer __SENTINEL__", file=sys.stderr)
+    sys.exit(1)
+elif mode == "failed_json":
+    print(json.dumps({"status": "FAILED authenticated Bearer __SENTINEL__"}))
+"#;
+
+fn script(path: &Path, body: &str, mode: &Path) {
+    let body = format!(
+        "#!/usr/bin/env python3\n{}",
+        body.replace(
+            "__MODE__",
+            &format!("{:?}", mode.to_str().expect("mode UTF-8"))
+        )
+        .replace("__SENTINEL__", SENTINEL)
+    );
+    fs::write(path, body).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture PATH providers exercise redaction, stale preservation, and classification"
+)]
+async fn usage_redaction_last_good_and_provider_classifications() {
+    let dir = tempfile::tempdir().expect("temp");
+    let root = dir.path();
+    let bin = root.join("bin");
+    let home = root.join("home");
+    fs::create_dir_all(&bin).expect("bin");
+    fs::create_dir_all(home.join(".codex")).expect("codex home");
+    fs::create_dir_all(home.join(".agy")).expect("agy home");
+    fs::create_dir_all(home.join(".local/share/opencode")).expect("opencode home");
+    fs::write(home.join(".codex/fixture-credentials"), "fixture-codex").expect("codex cred");
+    fs::write(home.join(".agy/fixture-credentials"), "fixture-agy").expect("agy cred");
+    let codex_mode = root.join("codex-mode");
+    let agy_mode = root.join("agy-mode");
+    fs::write(&codex_mode, "success").expect("codex mode");
+    fs::write(&agy_mode, "success").expect("agy mode");
+    let opencode_auth = home.join(".local/share/opencode/auth.json");
+    fs::write(&opencode_auth, "{not-json").expect("opencode auth");
+    script(&bin.join("codex"), CODEX_SEL, &codex_mode);
+    script(&bin.join("agy"), AGY_SEL, &agy_mode);
+    let path_value = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let path_file = secret_file(&root.join("path"), &path_value);
+    let home_file = secret_file(&root.join("home-file"), home.to_str().expect("home UTF-8"));
+    let xdg_file = secret_file(
+        &root.join("xdg"),
+        home.join(".local/share").to_str().expect("xdg UTF-8"),
+    );
+    let env_config = format!(
+        "{}\n{}\n{}\n",
+        secret_entry("HOME", &home_file),
+        secret_entry("PATH", &path_file),
+        secret_entry("XDG_DATA_HOME", &xdg_file),
+    );
+    let mut extra = String::new();
+    for harness in ["codex", "agy", "opencode"] {
+        write!(
+            extra,
+            "[server.harnesses.{harness}]\ncommand = \"{harness}\"\nargs = []\n\
+             [server.harnesses.{harness}.env]\n{env_config}\n"
+        )
+        .expect("format config");
+    }
+    let daemon = Daemon::new(&extra);
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let mut events = client.subscribe_events().expect("events");
+
+    let initial = refresh_event(&client, &mut events).await;
+    let codex = find_usage(&initial, SubscriptionProvider::OpenAi);
+    assert_eq!(codex.status, UsageStatus::Available);
+    assert_eq!(codex.windows.len(), 1);
+    let codex_windows = codex.windows.clone();
+    let agy = find_usage(&initial, SubscriptionProvider::Antigravity);
+    assert_eq!(agy.status, UsageStatus::Available);
+    assert_eq!(agy.windows.len(), 1);
+    let agy_windows = agy.windows.clone();
+    let opencode = find_usage(&initial, SubscriptionProvider::OpenCode);
+    assert!(
+        matches!(&opencode.status, UsageStatus::Unavailable { message } if message.contains("OpenCode: credentials unreadable")),
+        "opencode invalid credentials: {:?}",
+        opencode.status
+    );
+
+    fs::write(&opencode_auth, "{}").expect("opencode empty auth");
+    fs::write(&codex_mode, "rpc_error").expect("codex mode");
+    fs::write(&agy_mode, "failed_authenticated").expect("agy mode");
+    let failed = refresh_event(&client, &mut events).await;
+    let codex = find_usage(&failed, SubscriptionProvider::OpenAi);
+    assert!(
+        matches!(&codex.status, UsageStatus::Stale { message } if message.contains("OpenAI: RPC -32603")),
+        "codex stale: {:?}",
+        codex.status
+    );
+    assert_eq!(codex.windows, codex_windows);
+    let agy = find_usage(&failed, SubscriptionProvider::Antigravity);
+    assert!(
+        matches!(&agy.status, UsageStatus::Stale { message } if message.contains("Antigravity: CLI failed")),
+        "agy stale: {:?}",
+        agy.status
+    );
+    assert_eq!(agy.windows, agy_windows);
+    let opencode = find_usage(&failed, SubscriptionProvider::OpenCode);
+    assert!(
+        matches!(&opencode.status, UsageStatus::Unsupported { message: Some(message) } if message.contains("OpenCode: credentials were not found")),
+        "opencode unsupported: {:?}",
+        opencode.status
+    );
+    let serialized = serde_json::to_string(&failed).expect("json");
+    assert!(
+        !serialized.contains(SENTINEL),
+        "sentinel leaked: {serialized}"
+    );
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected snapshot");
+    };
+    assert!(
+        !serde_json::to_string(&snapshot)
+            .expect("json")
+            .contains(SENTINEL),
+        "sentinel leaked in snapshot"
+    );
+
+    fs::write(&codex_mode, "missing").expect("codex mode");
+    fs::write(&agy_mode, "signed_out").expect("agy mode");
+    let classified = refresh(&client).await;
+    let codex = find_usage(&classified, SubscriptionProvider::OpenAi);
+    assert!(
+        matches!(&codex.status, UsageStatus::Stale { message } if message.contains("OpenAI: unrecognized response")),
+        "missing account must be an error: {:?}",
+        codex.status
+    );
+    let agy = find_usage(&classified, SubscriptionProvider::Antigravity);
+    assert!(
+        matches!(&agy.status, UsageStatus::Unsupported { message: Some(message) } if message.contains("sign in with the CLI") && !message.contains(SENTINEL)),
+        "signed out agy: {:?}",
+        agy.status
+    );
+
+    fs::write(&agy_mode, "failed_json").expect("agy mode");
+    fs::write(&codex_mode, "null").expect("codex mode");
+    let classified = refresh(&client).await;
+    let agy = find_usage(&classified, SubscriptionProvider::Antigravity);
+    assert!(
+        matches!(&agy.status, UsageStatus::Unavailable { message } if message.contains("Antigravity: unrecognized response"))
+            || matches!(&agy.status, UsageStatus::Stale { .. }),
+        "failed status containing authenticated must not be unsupported: {:?}",
+        agy.status
+    );
+    assert!(!matches!(&agy.status, UsageStatus::Unsupported { .. }));
+    let codex = find_usage(&classified, SubscriptionProvider::OpenAi);
+    assert!(
+        matches!(&codex.status, UsageStatus::Unsupported { message: Some(message) } if message.contains("is not signed in")),
+        "null account: {:?}",
+        codex.status
+    );
+    server.shutdown().await;
+}

@@ -11,7 +11,7 @@ use std::{
 use tempfile::TempDir;
 use viz_protocol::{
     AttachmentInput, ErrorCode, OptionValue, Patch, PermissionPolicy, Request, Response,
-    ThreadDeleted, ThreadDetail, WaitOutcome,
+    ThreadDeleted, ThreadDetail, WaitOutcome, WorktreeMode,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::Server;
@@ -376,6 +376,12 @@ async fn startup_sweep_removes_only_empty_orphan_directories() {
     fs::write(dirty_path.join(".git"), "gitdir: /nonexistent/worktree\n")
         .expect("break worktree git link");
     let root = sandbox.worktrees_root().join("repo");
+    let outside = sandbox.root().join("outside");
+    fs::create_dir_all(outside.join("empty-target")).expect("outside dir");
+    let linked_repository = sandbox.worktrees_root().join("linked-repo");
+    std::os::unix::fs::symlink(&outside, &linked_repository).expect("symlink repository");
+    let linked_worktree = root.join("linked-worktree");
+    std::os::unix::fs::symlink(&outside, &linked_worktree).expect("symlink worktree");
     let empty_orphan = root.join("empty-orphan");
     fs::create_dir_all(&empty_orphan).expect("create empty orphan directory");
     let nonempty_orphan = root.join("nonempty-orphan");
@@ -409,6 +415,15 @@ async fn startup_sweep_removes_only_empty_orphan_directories() {
     assert!(
         dirty_path.join("scratch.txt").is_file(),
         "dirty checkout with a broken Git link must stay"
+    );
+    assert!(
+        outside.join("empty-target").is_dir(),
+        "sweep must not traverse repository symlinks"
+    );
+    assert!(
+        fs::symlink_metadata(&linked_worktree)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink()),
+        "sweep must not remove worktree symlinks"
     );
     let _ = client;
     server.shutdown().await;
@@ -846,6 +861,174 @@ async fn fork_copies_referenced_attachments_and_survives_source_delete() {
     assert_eq!(data.name, "note.txt");
     assert_eq!(data.mime, "text/plain");
     assert_eq!(data.data_base64, "aGk=");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one inherited worktree ownership workflow reads in order"
+)]
+async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let (server, client) = sandbox.start().await;
+    let owner = thread(rpc_ok(&client, launch_worktree(&repo, "shared", "Owner")).await);
+    let worktree = PathBuf::from(owner.summary.cwd.clone());
+    assert_eq!(
+        owner.summary.worktree.as_deref(),
+        Some(worktree.to_string_lossy().as_ref())
+    );
+    let forked = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadFork {
+                id: owner.summary.id.clone(),
+                up_to_seq: None,
+                title: Some("Fork".to_owned()),
+                worktree_branch: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(forked.summary.cwd, owner.summary.cwd);
+    assert_eq!(forked.summary.worktree, None, "fork must not own checkout");
+    let Response::Child(child) = rpc_ok(
+        &client,
+        Request::AgentSpawn {
+            parent_id: owner.summary.id.clone(),
+            prompt: "inherit worktree".to_owned(),
+            title: Some("Child".to_owned()),
+            env: None,
+            worktree: WorktreeMode::Inherit,
+            harness: Some("echo".to_owned()),
+            model: None,
+            dedup_key: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected child response");
+    };
+    let child_id = child.child.thread_id.clone();
+    let child_detail = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadGet {
+                id: child_id.clone(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(child_detail.summary.cwd, owner.summary.cwd);
+    assert_eq!(child_detail.summary.worktree, None);
+    let outcome = wait_outcome(
+        rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: child_id.clone(),
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await,
+    );
+    assert!(
+        matches!(outcome, WaitOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+
+    let Response::ThreadDeleted(deleted) = rpc_ok(
+        &client,
+        Request::ThreadDelete {
+            id: owner.summary.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected delete response");
+    };
+    assert!(
+        matches!(&deleted, ThreadDeleted::Kept { path, .. } if path == &worktree.to_string_lossy()),
+        "owner delete must keep referenced checkout: {deleted:?}"
+    );
+    assert!(worktree.join("README.md").is_file());
+    let Response::ThreadDeleted(deleted) = rpc_ok(
+        &client,
+        Request::ThreadDelete {
+            id: forked.summary.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected delete response");
+    };
+    assert!(
+        matches!(deleted, ThreadDeleted::NoWorktree),
+        "inherited fork does not own the checkout: {deleted:?}"
+    );
+    assert!(worktree.join("README.md").is_file());
+    let Response::ThreadDeleted(deleted) =
+        rpc_ok(&client, Request::ThreadDelete { id: child_id }).await
+    else {
+        panic!("expected delete response");
+    };
+    assert!(
+        matches!(&deleted, ThreadDeleted::Removed { path } if path == &worktree.to_string_lossy()),
+        "last inherited reference should clean the checkout: {deleted:?}"
+    );
+    assert!(!worktree.exists());
+    assert_eq!(
+        git(&repo, &["branch", "--list", "shared"])
+            .trim()
+            .lines()
+            .count(),
+        1
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn launch_and_move_through_symlinks_persist_canonical_paths() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let canonical_repo = fs::canonicalize(&repo).expect("canonical repo");
+    let link = sandbox.root().join("repo-link");
+    std::os::unix::fs::symlink(&repo, &link).expect("symlink repo");
+    let target = sandbox.root().join("target");
+    fs::create_dir(&target).expect("target dir");
+    let canonical_target = fs::canonicalize(&target).expect("canonical target");
+    let target_link = sandbox.root().join("target-link");
+    std::os::unix::fs::symlink(&target, &target_link).expect("symlink target");
+    let (server, client) = sandbox.start().await;
+    let launched = thread(rpc_ok(&client, launch(&link, "Linked")).await);
+    assert_eq!(
+        launched.summary.cwd,
+        canonical_repo.to_string_lossy().into_owned()
+    );
+    assert_eq!(
+        launched.summary.repo,
+        canonical_repo.to_string_lossy().into_owned()
+    );
+    let moved = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadMove {
+                id: launched.summary.id,
+                cwd: target_link.to_string_lossy().into_owned(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        moved.summary.cwd,
+        canonical_target.to_string_lossy().into_owned()
+    );
+    assert_eq!(
+        moved.summary.repo,
+        canonical_target.to_string_lossy().into_owned()
+    );
     server.shutdown().await;
 }
 

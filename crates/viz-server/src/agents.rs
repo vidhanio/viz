@@ -21,7 +21,7 @@ use viz_rpc::Client;
 use crate::{
     bots::Bots,
     store::{ChildLink, NewThread, Store, StoredThread},
-    threads::{ChildFinished, ThreadStart, Threads},
+    threads::{ChildFinished, SpawnAdmission, Threads},
 };
 
 const PEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,51 +42,15 @@ pub struct Spawn {
     pub dedup_key: Option<String>,
 }
 
-enum Destination {
-    Local,
-    Peer(String),
-}
-
-struct Resolved {
-    env: String,
-    child_id: ThreadId,
-    link: Option<ChildLink>,
-}
-
-struct SpawnReservation {
-    threads: Threads,
-    parent_id: ThreadId,
-    key: Option<String>,
-}
-
-impl SpawnReservation {
-    async fn release(mut self) {
-        let Some(key) = self.key.take() else {
-            return;
-        };
-        if let Err(error) = self
-            .threads
-            .release_spawn(self.parent_id.clone(), key)
-            .await
-        {
-            tracing::warn!(%error, "releasing spawn reservation");
-        }
-    }
-}
-
-impl Drop for SpawnReservation {
-    fn drop(&mut self) {
-        let Some(key) = self.key.take() else {
-            return;
-        };
-        let threads = self.threads.clone();
-        let parent_id = self.parent_id.clone();
-        tokio::spawn(async move {
-            if let Err(error) = threads.release_spawn(parent_id, key).await {
-                tracing::debug!(%error, "releasing cancelled spawn reservation");
-            }
-        });
-    }
+enum Target {
+    Local {
+        child_id: ThreadId,
+    },
+    Peer {
+        env: String,
+        child_id: ThreadId,
+        link: Option<ChildLink>,
+    },
 }
 
 /// Shared handle for subagent links, destination routing, and thread ops.
@@ -155,21 +119,14 @@ impl Agents {
             return Err(RpcError::invalid_input("subagent prompt must not be empty"));
         }
         if let Some(key) = spawn.dedup_key.clone() {
-            if let Some(link) = self
+            match self
                 .threads
-                .reserve_spawn(spawn.parent_id.clone(), key.clone())
+                .reserve_spawn(spawn.parent_id.clone(), key)
                 .await?
             {
-                return self.link_summary(link).await;
+                SpawnAdmission::Existing(link) => return self.link_summary(link).await,
+                SpawnAdmission::Reserved(_token) => return self.spawn_ready(spawn).await,
             }
-            let reservation = SpawnReservation {
-                threads: self.threads.clone(),
-                parent_id: spawn.parent_id.clone(),
-                key: Some(key),
-            };
-            let result = self.spawn_ready(spawn).await;
-            reservation.release().await;
-            return result;
         }
         self.spawn_ready(spawn).await
     }
@@ -180,18 +137,24 @@ impl Agents {
             .get_thread(spawn.parent_id.clone())
             .await?
             .ok_or_else(|| RpcError::not_found(format!("no thread {}", spawn.parent_id)))?;
-        let destination = match spawn.env.as_deref() {
-            None => Destination::Local,
-            Some(env) => self.destination(env)?,
+        let peer_env = match spawn.env.as_deref() {
+            None => None,
+            Some(env) if env == self.environment => None,
+            Some(env) if self.endpoints.contains_key(env) => Some(env.to_owned()),
+            Some(env) => {
+                return Err(RpcError::invalid_input(format!(
+                    "unknown environment {env}"
+                )));
+            }
         };
-        if matches!(destination, Destination::Peer(_)) && spawn.worktree == WorktreeMode::Isolated {
+        if peer_env.is_some() && spawn.worktree == WorktreeMode::Isolated {
             return Err(RpcError::unavailable(
                 "isolated worktrees are only supported for local subagents",
             ));
         }
-        match destination {
-            Destination::Local => self.spawn_local(parent, spawn).await,
-            Destination::Peer(env) => self.spawn_peer(env, &parent, spawn).await,
+        match peer_env {
+            None => self.spawn_local(parent, spawn).await,
+            Some(env) => self.spawn_peer(env, &parent, spawn).await,
         }
     }
 
@@ -209,23 +172,30 @@ impl Agents {
             env: self.environment.clone(),
             thread_id: spawn.parent_id,
         });
-        let link = self
+        let launched = self
             .threads
-            .launch_child_thread(
+            .create(crate::threads::Launch {
                 thread,
                 worktree_branch,
-                ThreadStart {
-                    prompt: Some(spawn.prompt),
-                    attachments: Vec::new(),
-                    turn_id: Some(turn_id),
+                prompt: Some(spawn.prompt),
+                attachments: Vec::new(),
+                turn_id: Some(turn_id),
+                target: crate::threads::LaunchTarget::Child {
                     dedup_key: spawn.dedup_key,
                 },
-            )
+            })
             .await?;
+        let crate::threads::Launched::Child(link) = launched else {
+            return Err(RpcError::internal("child launch returned a thread detail"));
+        };
         self.link_summary(link).await
     }
 
-    #[expect(clippy::significant_drop_tightening, reason = "peer launch")]
+    #[expect(
+        clippy::significant_drop_tightening,
+        clippy::too_many_lines,
+        reason = "peer launch builds the request, adds the link, and starts its watcher"
+    )]
     async fn spawn_peer(
         &self,
         env: String,
@@ -265,27 +235,36 @@ impl Agents {
             )));
         }
         let child_ref = ThreadRef {
-            env,
+            env: env.clone(),
             thread_id: child_id,
         };
         let link = self
             .store
             .add_child(
-                spawn.parent_id,
+                spawn.parent_id.clone(),
                 child_ref.clone(),
                 spawn.dedup_key.as_deref(),
                 &title,
             )
             .await?;
-        let remaining = match (watch, link.child == child_ref) {
-            (Some(permit), true) => {
-                self.start_watch(permit, link.clone(), turn_id);
-                None
-            }
-            (permit, _) => permit,
-        };
-        drop(remaining);
-        self.link_summary(link).await
+        if link.child != child_ref {
+            return self.link_summary(link).await;
+        }
+        if let Some(permit) = watch {
+            self.start_watch(permit, link, turn_id);
+        }
+        Ok(ChildSummary {
+            parent: ThreadRef {
+                env: self.environment.clone(),
+                thread_id: spawn.parent_id,
+            },
+            child: child_ref,
+            title,
+            status: detail.summary.status,
+            pending_question: detail.pending_question,
+            last_answer: None,
+            error: None,
+        })
     }
 
     /// Lists a parent's children, degrading unavailable children individually.
@@ -327,12 +306,12 @@ impl Agents {
         if let Some(link) = self.store.child_link(child.thread_id.clone()).await? {
             return self.link_summary(link).await;
         }
-        match self.destination(&child.env)? {
-            Destination::Local => Ok(self
+        match self.target(child, None)? {
+            Target::Local { child_id, .. } => Ok(self
                 .threads
-                .child_summary(child.thread_id, &self.environment)
+                .child_summary(child_id, &self.environment)
                 .await?),
-            Destination::Peer(env) => self.peer_summary(&env, child.thread_id).await,
+            Target::Peer { env, child_id, .. } => self.peer_summary(&env, child_id).await,
         }
     }
 
@@ -350,19 +329,22 @@ impl Agents {
         if text.trim().is_empty() {
             return Err(RpcError::invalid_input("subagent prompt must not be empty"));
         }
-        let resolved = self.resolve(child).await?;
-        match self.destination(&resolved.env)? {
-            Destination::Local => Ok(self
+        match self.resolve(child).await? {
+            Target::Local { child_id, .. } => Ok(self
                 .threads
-                .send_prompt(resolved.child_id, text, attachments, TurnOrigin::Agent)
+                .send_prompt(child_id, text, attachments, TurnOrigin::Agent)
                 .await?),
-            Destination::Peer(env) => {
-                let watch = match &resolved.link {
+            Target::Peer {
+                env,
+                child_id,
+                link,
+            } => {
+                let watch = match &link {
                     Some(link) => self.reserve_watch(&link.parent_id)?,
                     None => None,
                 };
                 let request = Request::ThreadSend {
-                    id: resolved.child_id,
+                    id: child_id,
                     text,
                     attachments,
                 };
@@ -372,7 +354,7 @@ impl Agents {
                 let Response::Turn(turn) = response else {
                     return Err(unexpected(&env, "thread.send", &response));
                 };
-                let remaining = match (watch, resolved.link) {
+                let remaining = match (watch, link) {
                     (Some(permit), Some(link)) => {
                         self.start_watch(permit, link, turn.id.clone());
                         None
@@ -390,14 +372,13 @@ impl Agents {
     /// # Errors
     /// Returns an RPC error when the child or environment is unavailable.
     pub async fn wait(&self, child: ThreadRef, timeout: Option<Duration>) -> Result<WaitOutcome> {
-        let resolved = self.resolve(child).await?;
-        match self.destination(&resolved.env)? {
-            Destination::Local => Ok(self.threads.wait(resolved.child_id, timeout).await?),
-            Destination::Peer(env) => {
+        match self.resolve(child).await? {
+            Target::Local { child_id, .. } => Ok(self.threads.wait(child_id, timeout).await?),
+            Target::Peer { env, child_id, .. } => {
                 let timeout_ms =
                     timeout.map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
                 let request = Request::ThreadWait {
-                    id: resolved.child_id,
+                    id: child_id,
                     timeout_ms,
                 };
                 match self.peer_request(&env, request, timeout).await {
@@ -422,17 +403,16 @@ impl Agents {
         request_id: RequestId,
         answer: QuestionAnswer,
     ) -> Result<()> {
-        let resolved = self.resolve(child).await?;
-        match self.destination(&resolved.env)? {
-            Destination::Local => {
+        match self.resolve(child).await? {
+            Target::Local { child_id, .. } => {
                 self.threads
-                    .answer_question(resolved.child_id, request_id, answer)
+                    .answer_question(child_id, request_id, answer)
                     .await?;
                 Ok(())
             }
-            Destination::Peer(env) => {
+            Target::Peer { env, child_id, .. } => {
                 let request = Request::QuestionAnswer {
-                    thread_id: resolved.child_id,
+                    thread_id: child_id,
                     request_id,
                     answer,
                 };
@@ -449,16 +429,13 @@ impl Agents {
     /// # Errors
     /// Returns an RPC error when the child or environment is unavailable.
     pub async fn cancel(&self, child: ThreadRef) -> Result<()> {
-        let resolved = self.resolve(child).await?;
-        match self.destination(&resolved.env)? {
-            Destination::Local => {
-                self.threads.stop(resolved.child_id).await?;
+        match self.resolve(child).await? {
+            Target::Local { child_id, .. } => {
+                self.threads.stop(child_id).await?;
                 Ok(())
             }
-            Destination::Peer(env) => {
-                let request = Request::ThreadStop {
-                    id: resolved.child_id,
-                };
+            Target::Peer { env, child_id, .. } => {
+                let request = Request::ThreadStop { id: child_id };
                 let response = self
                     .peer_request(&env, request, Some(PEER_OPERATION_TIMEOUT))
                     .await?;
@@ -469,40 +446,43 @@ impl Agents {
 
     // ----- helpers -----
 
-    fn destination(&self, env: &str) -> Result<Destination> {
-        if env == self.environment {
-            return Ok(Destination::Local);
-        }
-        if self.endpoints.contains_key(env) {
-            return Ok(Destination::Peer(env.to_owned()));
-        }
-        Err(RpcError::invalid_input(format!(
-            "unknown environment {env}"
-        )))
-    }
-
-    async fn resolve(&self, child: ThreadRef) -> Result<Resolved> {
-        let link = self.store.child_link(child.thread_id.clone()).await?;
+    fn target(&self, child: ThreadRef, link: Option<ChildLink>) -> Result<Target> {
         let (env, child_id) = match &link {
             Some(link) => (link.child.env.clone(), link.child.thread_id.clone()),
             None => (child.env, child.thread_id),
         };
-        Ok(Resolved {
-            env,
-            child_id,
-            link,
-        })
+        if env == self.environment {
+            Ok(Target::Local { child_id })
+        } else if self.endpoints.contains_key(&env) {
+            Ok(Target::Peer {
+                env,
+                child_id,
+                link,
+            })
+        } else {
+            Err(RpcError::invalid_input(format!(
+                "unknown environment {env}"
+            )))
+        }
+    }
+
+    async fn resolve(&self, child: ThreadRef) -> Result<Target> {
+        let link = self.store.child_link(child.thread_id.clone()).await?;
+        self.target(child, link)
     }
 
     async fn link_summary(&self, link: ChildLink) -> Result<ChildSummary> {
-        let thread_id = link.child.thread_id.clone();
-        let mut summary = match self.destination(&link.child.env)? {
-            Destination::Local => {
+        let thread_ref = ThreadRef {
+            env: link.child.env.clone(),
+            thread_id: link.child.thread_id.clone(),
+        };
+        let mut summary = match self.target(thread_ref, Some(link.clone()))? {
+            Target::Local { child_id, .. } => {
                 self.threads
-                    .child_summary(thread_id, &self.environment)
+                    .child_summary(child_id, &self.environment)
                     .await?
             }
-            Destination::Peer(env) => self.peer_summary(&env, thread_id).await?,
+            Target::Peer { env, child_id, .. } => self.peer_summary(&env, child_id).await?,
         };
         summary.parent = ThreadRef {
             env: self.environment.clone(),

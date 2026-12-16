@@ -137,11 +137,6 @@ impl Rpc {
                 prompt,
                 attachments,
             } => {
-                if let Some(id) = thread_id.clone()
-                    && self.store.get_thread(id.clone()).await?.is_some()
-                {
-                    return self.thread_detail(id).await;
-                }
                 let mut thread = NewThread::new(cwd, "");
                 if let Some(id) = thread_id {
                     thread.id = id;
@@ -152,20 +147,19 @@ impl Rpc {
                 thread.options = options;
                 thread.permissions = permissions;
                 thread.parent = parent;
-                let stored = self
+                let launched = self
                     .threads
-                    .launch_thread(
+                    .create(crate::threads::Launch {
                         thread,
                         worktree_branch,
-                        crate::threads::ThreadStart {
-                            prompt,
-                            attachments,
-                            turn_id,
-                            dedup_key: None,
-                        },
-                    )
+                        prompt,
+                        attachments,
+                        turn_id,
+                        target: crate::threads::LaunchTarget::Thread,
+                    })
                     .await?;
-                self.thread_detail(stored.summary.id).await
+                self.thread_detail(launched_thread(launched)?.summary.id)
+                    .await
             }
             Request::ThreadGet { id } => self.thread_detail(id).await,
             Request::ThreadEntries { id, cursor, limit } => {
@@ -223,11 +217,22 @@ impl Rpc {
                 thread.model = source.summary.model;
                 thread.permissions = Some(source.permissions);
                 thread.options = source.options;
-                let stored = self
+                let launched = self
                     .threads
-                    .fork_thread(id, thread, worktree_branch, up_to_seq)
+                    .create(crate::threads::Launch {
+                        thread,
+                        worktree_branch,
+                        prompt: None,
+                        attachments: Vec::new(),
+                        turn_id: None,
+                        target: crate::threads::LaunchTarget::Fork {
+                            source: id,
+                            up_to_seq,
+                        },
+                    })
                     .await?;
-                self.thread_detail(stored.summary.id).await
+                self.thread_detail(launched_thread(launched)?.summary.id)
+                    .await
             }
             Request::ThreadDelete { id } => {
                 let stored = self.require_thread(&id).await?;
@@ -459,7 +464,11 @@ impl Rpc {
             ));
         }
         files::require_directory(path).await?;
-        if self.worktrees.contains(path) {
+        let path = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|error| files::path_error("resolving", path, &error))?;
+        let cwd = path.to_string_lossy().into_owned();
+        if self.worktrees.contains(&path) {
             let current = self.require_thread(&id).await?;
             let owned = current
                 .summary
@@ -472,10 +481,18 @@ impl Rpc {
                 ));
             }
         }
-        let repo = Repository::main_root(path)
+        let repo = Repository::main_root(&path)
             .await
             .map_err(git_error)?
-            .map_or_else(|| cwd.clone(), |root| path_string(&root));
+            .map_or_else(
+                || cwd.clone(),
+                |root| {
+                    std::fs::canonicalize(&root)
+                        .unwrap_or(root)
+                        .to_string_lossy()
+                        .into_owned()
+                },
+            );
         self.threads.move_thread(id.clone(), cwd, repo).await?;
         self.thread_detail(id).await
     }
@@ -646,6 +663,15 @@ impl From<ThreadsError> for RpcError {
     }
 }
 
+fn launched_thread(launched: crate::threads::Launched) -> Result<StoredThread, RpcError> {
+    match launched {
+        crate::threads::Launched::Thread(thread) => Ok(thread),
+        crate::threads::Launched::Child(_) => {
+            Err(RpcError::internal("thread creation returned a child link"))
+        }
+    }
+}
+
 fn subscriptions_error(error: SubscriptionsError) -> RpcError {
     match error {
         SubscriptionsError::Closed => RpcError::unavailable(error.to_string()),
@@ -658,6 +684,7 @@ impl From<StoreError> for RpcError {
             StoreError::NoThread(id) => Self::not_found(format!("no thread {id}")),
             StoreError::NoTurn(id) => Self::not_found(format!("no turn {id}")),
             StoreError::Invalid(message) => Self::invalid_input(message),
+            StoreError::Conflict(message) => Self::conflict(message),
             other @ (StoreError::Open { .. }
             | StoreError::Migrate(_)
             | StoreError::Database(_)
