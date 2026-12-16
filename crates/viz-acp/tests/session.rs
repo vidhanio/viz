@@ -26,7 +26,7 @@ use viz_acp::{
 };
 use viz_protocol::{
     DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, PermissionChoice,
-    PermissionKind, Question, QuestionAnswer, ToolKind, ToolStatus,
+    PermissionKind, PermissionPolicy, Question, QuestionAnswer, ToolKind, ToolStatus,
 };
 
 const FIXTURE: &str = concat!(
@@ -52,6 +52,7 @@ fn fixture(vars: &[&str]) -> HarnessConfig {
         env: BTreeMap::new(),
         model: None,
         effort: None,
+        permissions: PermissionPolicy::Ask,
     }
 }
 
@@ -1649,6 +1650,7 @@ async fn a_harness_that_fails_to_start_reports_its_stderr() {
         env: BTreeMap::new(),
         model: None,
         effort: None,
+        permissions: PermissionPolicy::Ask,
     };
     let cwd = TempDir::new().expect("create working directory");
     let setup = SessionSetup {
@@ -1747,6 +1749,7 @@ async fn dropping_an_open_future_kills_the_harness() {
         env: BTreeMap::new(),
         model: None,
         effort: None,
+        permissions: PermissionPolicy::Ask,
     };
     let setup = SessionSetup {
         cwd: cwd.path().to_path_buf(),

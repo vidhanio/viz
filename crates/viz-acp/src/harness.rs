@@ -16,6 +16,7 @@ use tokio::{
     task::JoinHandle,
 };
 use viz_config::{ExposeSecret as _, Secret};
+use viz_protocol::PermissionPolicy;
 
 use crate::Error;
 
@@ -61,6 +62,9 @@ pub struct HarnessConfig {
     pub env: BTreeMap<String, Secret>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Default permission policy for threads using this harness.
+    #[serde(default)]
+    pub permissions: PermissionPolicy,
 }
 
 /// Signals the harness process group once and disarms, so a reaped group id

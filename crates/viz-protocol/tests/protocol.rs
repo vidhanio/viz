@@ -11,12 +11,12 @@ use viz_protocol::{
     EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind,
     GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget, GitWorktree,
     HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory, OptionChoice,
-    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind, Prompt,
-    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request,
-    RequestId, Response, RpcError, SearchHit, SlashCommand, ThreadDetail, ThreadId,
-    ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff,
-    ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage,
-    WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind,
+    PermissionPolicy, Prompt, Question, QuestionAnswer, QuestionField, QuestionFieldKind,
+    QuestionOption, Refusal, Request, RequestId, Response, RpcError, SearchHit, SlashCommand,
+    ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer,
+    TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
+    TurnSummary, Usage, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -388,6 +388,7 @@ fn all_requests_responses_and_events_roundtrip() {
                 harness: Some("claude".into()),
                 model: Some("opus".into()),
                 options: options.clone(),
+                permissions: Some(PermissionPolicy::Allow),
                 prompt: Some("Start".into()),
                 attachments: vec![AttachmentInput {
                     name: "note.txt".into(),
@@ -442,6 +443,7 @@ fn all_requests_responses_and_events_roundtrip() {
                 harness: Patch::Unchanged,
                 model: Patch::Set("sonnet".into()),
                 options: Some(options.clone()),
+                permissions: Some(PermissionPolicy::Allow),
             },
             "thread.update",
         ),
@@ -699,6 +701,7 @@ fn all_requests_responses_and_events_roundtrip() {
         Response::Thread(Box::new(ThreadDetail {
             summary: sample_thread_summary(),
             options,
+            permissions: PermissionPolicy::Ask,
             available_options: sample_harness().options,
             commands: sample_harness().commands,
             pending_question: Some(sample_question()),
@@ -716,6 +719,7 @@ fn all_requests_responses_and_events_roundtrip() {
             detail: Box::new(ThreadDetail {
                 summary: sample_thread_summary(),
                 options: BTreeMap::new(),
+                permissions: PermissionPolicy::Allow,
                 available_options: sample_harness().options,
                 commands: sample_harness().commands,
                 pending_question: None,
@@ -996,6 +1000,7 @@ fn title_only_thread_update_defaults_settings_to_unchanged() {
         harness,
         model,
         options,
+        permissions,
         ..
     } = request
     else {
@@ -1005,6 +1010,7 @@ fn title_only_thread_update_defaults_settings_to_unchanged() {
     assert_eq!(harness, Patch::Unchanged);
     assert_eq!(model, Patch::Unchanged);
     assert!(options.is_none());
+    assert!(permissions.is_none());
 }
 
 proptest! {

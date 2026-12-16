@@ -10,9 +10,9 @@ use crate::{
     types::{
         AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
         FileEntry, GitBranch, GitDiff, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
-        NoticeLevel, OptionValue, Patch, QuestionAnswer, SearchHit, SlashCommand, ThreadDetail,
-        ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
-        WorktreeMode,
+        NoticeLevel, OptionValue, Patch, PermissionPolicy, QuestionAnswer, SearchHit, SlashCommand,
+        ThreadDetail, ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome,
+        WorkspaceSnapshot, WorktreeMode,
     },
 };
 
@@ -172,6 +172,9 @@ pub enum Request {
         model: Option<String>,
         /// Initial desired harness options.
         options: BTreeMap<String, OptionValue>,
+        /// Optional permission policy override; omitted uses the configured
+        /// bot or harness default.
+        permissions: Option<PermissionPolicy>,
         /// Optional initial prompt to send immediately.
         prompt: Option<String>,
         /// Attachments for the initial prompt.
@@ -241,6 +244,8 @@ pub enum Request {
         model: Patch<String>,
         /// Replacement for the complete desired-options map when present.
         options: Option<BTreeMap<String, OptionValue>>,
+        /// Replacement permission policy when present.
+        permissions: Option<PermissionPolicy>,
     },
     /// Move a thread to a new working directory.
     #[serde(rename = "thread.move")]

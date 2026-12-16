@@ -156,6 +156,17 @@ pub enum OptionValue {
     Boolean(bool),
 }
 
+/// Policy for answering harness permission requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionPolicy {
+    /// Surface permission requests as pending questions.
+    #[default]
+    Ask,
+    /// Immediately answer permission requests with an `AllowOnce` choice.
+    Allow,
+}
+
 /// Patch for a nullable thread setting.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -335,6 +346,8 @@ pub struct ThreadDetail {
     pub summary: ThreadSummary,
     /// Desired session option overrides persisted for this thread.
     pub options: BTreeMap<String, OptionValue>,
+    /// Permission request handling policy for this thread.
+    pub permissions: PermissionPolicy,
     /// Live options advertised by the active harness session.
     pub available_options: Vec<HarnessOption>,
     /// Live slash commands advertised by the active harness session.
