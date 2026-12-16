@@ -372,6 +372,26 @@ pub struct ThreadDetail {
     pub queued_turns: Vec<TurnSummary>,
 }
 
+/// What happened to a deleted thread's managed worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "worktree", rename_all = "snake_case")]
+pub enum ThreadDeleted {
+    /// The thread did not run in a managed worktree.
+    NoWorktree,
+    /// The managed worktree was removed; its branch was kept.
+    Removed {
+        /// Path of the removed worktree.
+        path: String,
+    },
+    /// The managed worktree was kept; its branch was kept.
+    Kept {
+        /// Path of the kept worktree.
+        path: String,
+        /// Why the worktree was kept.
+        reason: String,
+    },
+}
+
 /// Summary of one persisted LLM turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnSummary {

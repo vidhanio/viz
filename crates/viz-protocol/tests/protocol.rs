@@ -14,9 +14,9 @@ use viz_protocol::{
     OptionKind, OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind,
     PermissionPolicy, Prompt, Question, QuestionAnswer, QuestionField, QuestionFieldKind,
     QuestionOption, Refusal, Request, RequestId, Response, RpcError, SearchHit, SlashCommand,
-    ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer,
-    TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
-    TurnSummary, Usage, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary,
+    Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
+    TurnStatus, TurnSummary, Usage, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -459,6 +459,7 @@ fn all_requests_responses_and_events_roundtrip() {
                 id: thread_id.clone(),
                 up_to_seq: Some(4),
                 title: Some("Fork".into()),
+                worktree_branch: Some("fork/work".into()),
             },
             "thread.fork",
         ),
@@ -708,6 +709,9 @@ fn all_requests_responses_and_events_roundtrip() {
             running_turn: Some(sample_running_turn()),
             queued_turns: vec![sample_turn_summary()],
         })),
+        Response::ThreadDeleted(ThreadDeleted::Removed {
+            path: "/state/worktrees/viz/wave-1a".into(),
+        }),
         Response::Entries {
             entries: vec![sample_entry(EntryData::Text {
                 text: "Done".into(),

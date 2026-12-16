@@ -86,6 +86,9 @@ impl Text for ThreadDetail {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         self.summary.write_text(out)?;
         writeln!(out, "  cwd: {}", self.summary.cwd)?;
+        if let Some(worktree) = &self.summary.worktree {
+            writeln!(out, "  worktree: {worktree}")?;
+        }
         let harness = self.summary.harness.as_deref().unwrap_or("-");
         let model = self.summary.model.as_deref().unwrap_or("-");
         let permissions = self.permissions.wire_name();

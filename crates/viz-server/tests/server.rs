@@ -15,8 +15,8 @@ use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, BotInfo, EntryCursor, EntryData, EntryId,
     ErrorCode, FileContent, FileEntry, FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus,
     GitTarget, GitWorktree, HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch,
-    PermissionPolicy, Request, Response, RpcError, SearchHit, ThreadDetail, ThreadId, Timer,
-    TurnId, TurnOrigin, TurnStatus, TurnSummary, WorkspaceSnapshot,
+    PermissionPolicy, Request, Response, RpcError, SearchHit, ThreadDeleted, ThreadDetail,
+    ThreadId, Timer, TurnId, TurnOrigin, TurnStatus, TurnSummary, WorkspaceSnapshot,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{
@@ -537,7 +537,7 @@ async fn thread_update_move_cancel_queued_and_delete() {
             },
         )
         .await,
-        Response::Ok
+        Response::ThreadDeleted(ThreadDeleted::NoWorktree)
     );
     expect_code(
         &client,

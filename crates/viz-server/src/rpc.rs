@@ -18,8 +18,10 @@ use crate::{
     agents::{self, Agents},
     bots::Bots,
     files,
+    fork::{Error as ForkError, Fork, ForkRequest},
     store::{Store, StoreError, StoredThread, ThreadPatch},
     threads::{Subscription, Threads, ThreadsError, TurnInput},
+    worktrees::{Error as WorktreesError, ManagedWorktrees},
 };
 
 /// Default page size for `thread.entries`.
@@ -37,6 +39,7 @@ pub struct Rpc {
     harnesses: Vec<HarnessInfo>,
     bots: Bots,
     agents: Agents,
+    worktrees: ManagedWorktrees,
 }
 
 impl Rpc {
@@ -54,6 +57,7 @@ impl Rpc {
         harnesses: Vec<HarnessInfo>,
         bots: Bots,
         agents: Agents,
+        worktrees: ManagedWorktrees,
     ) -> Self {
         Self {
             store,
@@ -63,6 +67,7 @@ impl Rpc {
             harnesses,
             bots,
             agents,
+            worktrees,
         }
     }
 
@@ -131,11 +136,6 @@ impl Rpc {
                         "attachments require an initial prompt",
                     ));
                 }
-                if worktree_branch.is_some() {
-                    return Err(RpcError::unavailable(
-                        "managed worktrees are not implemented yet",
-                    ));
-                }
                 let prepared = Store::validate_attachments(&attachments).map_err(store_error)?;
                 let path = Path::new(&cwd);
                 if !path.is_absolute() {
@@ -144,12 +144,25 @@ impl Rpc {
                     ));
                 }
                 require_directory(path).await?;
-                let repo = Repository::main_root(path)
-                    .await
-                    .map_err(git_error)?
-                    .map_or_else(|| cwd.clone(), |root| path_string(&root));
+                let (cwd, worktree, repo, created) = if let Some(branch) = worktree_branch {
+                    let created = self
+                        .worktrees
+                        .create(&cwd, &branch)
+                        .await
+                        .map_err(worktrees_error)?;
+                    let path = path_string(&created.path);
+                    let repository = path_string(&created.repository);
+                    (path.clone(), Some(path), repository, Some(created))
+                } else {
+                    let repo = Repository::main_root(path)
+                        .await
+                        .map_err(git_error)?
+                        .map_or_else(|| cwd.clone(), |root| path_string(&root));
+                    (cwd, None, repo, None)
+                };
                 let mut thread = crate::store::NewThread::new(cwd, repo);
                 thread.title = title.unwrap_or_default();
+                thread.worktree = worktree;
                 thread.harness = harness;
                 thread.model = model;
                 thread.options = options;
@@ -160,7 +173,15 @@ impl Rpc {
                 } else {
                     viz_protocol::TurnOrigin::User
                 };
-                let stored = self.threads.launch(thread).await.map_err(threads_error)?;
+                let stored = match self.threads.launch(thread).await {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        if let Some(created) = &created {
+                            created.discard().await;
+                        }
+                        return Err(threads_error(error));
+                    }
+                };
                 if let Some(text) = prompt {
                     let input = self
                         .ingest_prompt(stored.summary.id.clone(), text, prepared, origin)
@@ -222,20 +243,43 @@ impl Rpc {
                 self.thread_detail(id).await
             }
             Request::ThreadMove { id, cwd } => self.thread_move(id, cwd).await,
-            Request::ThreadFork { .. } => {
-                Err(RpcError::unavailable("thread.fork is not implemented yet"))
+            Request::ThreadFork {
+                id,
+                up_to_seq,
+                title,
+                worktree_branch,
+            } => {
+                let stored = Fork::new(
+                    self.store.clone(),
+                    self.threads.clone(),
+                    self.worktrees.clone(),
+                )
+                .create(ForkRequest {
+                    source: id,
+                    up_to_seq,
+                    title,
+                    worktree_branch,
+                })
+                .await
+                .map_err(fork_error)?;
+                self.thread_detail(stored.summary.id).await
             }
             Request::ThreadDelete { id } => {
-                if self
+                let stored = self.require_thread(&id).await?;
+                if !self
                     .threads
                     .delete_thread(id.clone())
                     .await
                     .map_err(threads_error)?
                 {
-                    Ok(Response::Ok)
-                } else {
-                    Err(RpcError::not_found(format!("no thread {id}")))
+                    return Err(RpcError::not_found(format!("no thread {id}")));
                 }
+                let remaining = self.store.list_threads().await.map_err(store_error)?;
+                let outcome = self
+                    .worktrees
+                    .after_thread_deleted(&stored.summary, &remaining)
+                    .await;
+                Ok(Response::ThreadDeleted(outcome))
             }
             Request::ThreadWait { id, timeout_ms } => {
                 let timeout = timeout_ms.map(Duration::from_millis);
@@ -653,6 +697,23 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn worktrees_error(error: WorktreesError) -> RpcError {
+    match error {
+        WorktreesError::Git(error) => git_error(error),
+        WorktreesError::Io(error) => RpcError::internal(error.to_string()),
+        WorktreesError::InvalidInput(message) => RpcError::invalid_input(message),
+        WorktreesError::Conflict(message) => RpcError::conflict(message),
+    }
+}
+
+fn fork_error(error: ForkError) -> RpcError {
+    match error {
+        ForkError::Store(error) => store_error(error),
+        ForkError::Threads(error) => threads_error(error),
+        ForkError::Worktrees(error) => worktrees_error(error),
+    }
+}
+
 fn threads_error(error: ThreadsError) -> RpcError {
     match error {
         ThreadsError::Store(StoreError::Invalid(message)) | ThreadsError::Conflict(message) => {
@@ -696,13 +757,16 @@ fn store_error(error: StoreError) -> RpcError {
 
 fn git_error(error: viz_git::Error) -> RpcError {
     match error {
-        error @ (viz_git::Error::NotRepository | viz_git::Error::Bare) => {
-            RpcError::invalid_input(error.to_string())
+        error @ (viz_git::Error::NotRepository
+        | viz_git::Error::Bare
+        | viz_git::Error::Invalid(_)) => RpcError::invalid_input(error.to_string()),
+        error @ (viz_git::Error::BranchCheckedOut(_) | viz_git::Error::WorktreeExists) => {
+            RpcError::conflict(error.to_string())
         }
-        other @ (viz_git::Error::Git { .. }
+        other
+        @ (viz_git::Error::Git { .. }
         | viz_git::Error::Io(_)
         | viz_git::Error::Worker(_)
-        | viz_git::Error::Invalid(_)
         | viz_git::Error::Cancelled) => RpcError::internal(other.to_string()),
     }
 }

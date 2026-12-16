@@ -38,6 +38,7 @@ use crate::{
         DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, ThreadsError,
     },
     tools::ToolHub,
+    worktrees::ManagedWorktrees,
 };
 
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -174,6 +175,16 @@ impl Server {
         if interrupted > 0 {
             tracing::info!(interrupted, "marked running turns interrupted");
         }
+        let worktrees_dir = state.environment("worktrees");
+        let worktrees = ManagedWorktrees::open(worktrees_dir.clone())
+            .await
+            .map_err(|source| io_error("creating worktrees directory", &worktrees_dir, &source))?;
+        worktrees.sweep(&store.list_threads().await?).await;
+        let worktrees_dir = state.environment("worktrees");
+        let worktrees = ManagedWorktrees::open(worktrees_dir.clone())
+            .await
+            .map_err(|source| io_error("creating worktrees directory", &worktrees_dir, &source))?;
+        worktrees.sweep(&store.list_threads().await?).await;
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
         let (bots, discord_replies) = Bots::open(config, &state, store.clone(), &harnesses).await?;
@@ -207,6 +218,7 @@ impl Server {
             harness_catalog,
             bots.clone(),
             agents,
+            worktrees,
         ));
         let server = Self {
             cancel,

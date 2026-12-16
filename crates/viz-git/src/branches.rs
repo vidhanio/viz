@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{Error, Repository, bytes_path, command, run, trim_newline};
+use crate::{Error, Repository, bytes_path, command, output, run, trim_newline};
 
 /// A local or remote-tracking branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +76,57 @@ impl Repository {
         git.args(["worktree", "add", "-b", branch, "--"])
             .arg(path)
             .arg(base);
+        run(git).await?;
+        Ok(())
+    }
+
+    /// Adds a linked worktree at `path` for `branch`.
+    ///
+    /// An existing local branch is checked out when no worktree already has
+    /// it checked out; otherwise the branch is created from `HEAD`.
+    ///
+    /// # Errors
+    /// Returns an error when `path` is not absolute or already exists, the
+    /// branch is invalid or checked out elsewhere, or Git cannot add the
+    /// worktree.
+    pub async fn add_worktree(&self, path: &Path, branch: &str) -> Result<(), Error> {
+        if !path.is_absolute() {
+            return Err(Error::Invalid("absolute worktree path"));
+        }
+        let mut validate = command(self.open_path());
+        validate.args(["check-ref-format", "--branch", branch]);
+        if run(validate).await.is_err() {
+            return Err(Error::Invalid("branch name"));
+        }
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(_) => return Err(Error::WorktreeExists),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut lookup = command(self.open_path());
+        lookup.args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ]);
+        let exists = output(&mut lookup).await?.status.success();
+        let mut git = command(self.open_path());
+        if exists {
+            if self
+                .worktrees()
+                .await?
+                .iter()
+                .any(|worktree| worktree.branch.as_deref() == Some(branch))
+            {
+                return Err(Error::BranchCheckedOut(branch.to_owned()));
+            }
+            git.args(["worktree", "add", "--"]).arg(path).arg(branch);
+        } else {
+            git.args(["worktree", "add", "-b", branch, "--"])
+                .arg(path)
+                .arg("HEAD");
+        }
         run(git).await?;
         Ok(())
     }

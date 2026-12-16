@@ -54,6 +54,12 @@ pub enum Error {
     /// Git printed output this crate could not parse.
     #[error("invalid {0}")]
     Invalid(&'static str),
+    /// The branch is already checked out in a worktree.
+    #[error("branch {0} is already checked out")]
+    BranchCheckedOut(String),
+    /// A file or directory already exists at the worktree path.
+    #[error("worktree path already exists")]
+    WorktreeExists,
     /// The repository has no working tree.
     #[error("repository has no working tree")]
     Bare,

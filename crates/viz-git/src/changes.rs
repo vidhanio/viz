@@ -156,6 +156,12 @@ impl FileState {
 }
 
 impl Status {
+    /// Whether the checkout has no staged, unstaged, or untracked changes.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        self.staged.is_empty() && self.unstaged.is_empty() && self.untracked.is_empty()
+    }
+
     fn parse(output: &[u8]) -> Result<Self, Error> {
         let mut status = Self::default();
         let mut records = output.split(|byte| *byte == 0);

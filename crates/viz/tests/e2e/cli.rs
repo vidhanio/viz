@@ -483,6 +483,105 @@ fn wait_completed(sandbox: &Sandbox, thread: &str) -> Result<Value> {
     Ok(outcome)
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one CLI fork and worktree workflow reads in order"
+)]
+fn thread_fork_and_worktree_launch() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    git(&work, &["init", "-q", "-b", "main"])?;
+    fs::write(sandbox.work().join("note.txt"), "one\n")?;
+    git(&work, &["add", "note.txt"])?;
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let source = sandbox.json(&["thread", "launch", "--cwd", &work, "--title", "Source"])?;
+    let source_id = source["summary"]["id"]
+        .as_str()
+        .context("source thread id")?
+        .to_owned();
+    sandbox.json(&["thread", "send", &source_id, "hello"])?;
+    let outcome = sandbox.json(&["thread", "wait", &source_id, "--timeout", "20"])?;
+    ensure_eq(&outcome["answer"], &json!("echo: hello"), "source answer")?;
+
+    let forked = sandbox.json(&["thread", "fork", &source_id, "--title", "Fork"])?;
+    let fork_id = forked["summary"]["id"]
+        .as_str()
+        .context("forked thread id")?
+        .to_owned();
+    ensure!(fork_id != source_id, "fork must be a new thread");
+    ensure_eq(&forked["summary"]["title"], &json!("Fork"), "fork title")?;
+    ensure_eq(
+        &forked["summary"]["cwd"],
+        &source["summary"]["cwd"],
+        "fork cwd",
+    )?;
+    ensure_eq(
+        &forked["summary"]["repo"],
+        &source["summary"]["repo"],
+        "fork repo",
+    )?;
+    let page = sandbox.json(&["thread", "read", &fork_id])?;
+    ensure!(
+        page["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| {
+                entry["data"]["kind"] == "prompt" && entry["data"]["text"] == "hello"
+            })),
+        "forked transcript: {page}"
+    );
+    sandbox.json(&["thread", "send", &fork_id, "next"])?;
+    let outcome = sandbox.json(&["thread", "wait", &fork_id, "--timeout", "20"])?;
+    let answer = outcome["answer"].as_str().context("fork answer")?;
+    ensure!(
+        answer.contains("</context>")
+            && answer.contains("user: hello")
+            && answer.contains("assistant: echo: hello"),
+        "fork must be seeded from the source transcript: {answer}"
+    );
+
+    let worktree = sandbox.json(&[
+        "thread",
+        "launch",
+        "--cwd",
+        &work,
+        "--title",
+        "Worktree",
+        "--worktree-branch",
+        "feature/cli",
+    ])?;
+    ensure_eq(
+        &worktree["summary"]["repo"],
+        &source["summary"]["repo"],
+        "worktree repo grouping",
+    )?;
+    let checkout = worktree["summary"]["worktree"]
+        .as_str()
+        .context("worktree path")?;
+    ensure!(
+        checkout.ends_with("worktrees/") || checkout.contains("/worktrees/"),
+        "managed worktree path: {checkout}"
+    );
+    ensure!(
+        std::path::Path::new(checkout).join("note.txt").is_file(),
+        "worktree checkout exists: {checkout}"
+    );
+    Ok(())
+}
+
 fn git(work: &str, args: &[&str]) -> Result<()> {
     let mut command = Command::new("git");
     command.current_dir(work).args(args);

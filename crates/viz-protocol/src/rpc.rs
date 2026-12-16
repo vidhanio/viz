@@ -11,7 +11,7 @@ use crate::{
         AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
         FileEntry, GitBranch, GitDiff, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
         NoticeLevel, OptionValue, Patch, PermissionPolicy, QuestionAnswer, SearchHit, SlashCommand,
-        ThreadDetail, ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome,
+        ThreadDeleted, ThreadDetail, ThreadLiveState, ThreadRef, Timer, TurnSummary, WaitOutcome,
         WorkspaceSnapshot, WorktreeMode,
     },
 };
@@ -265,6 +265,9 @@ pub enum Request {
         up_to_seq: Option<i64>,
         /// Optional title for the forked thread.
         title: Option<String>,
+        /// Optional branch name to create an isolated managed worktree for the
+        /// forked thread.
+        worktree_branch: Option<String>,
     },
     /// Permanently delete a thread and its attachments.
     #[serde(rename = "thread.delete")]
@@ -484,6 +487,8 @@ pub enum Response {
     WorkspaceSnapshot(WorkspaceSnapshot),
     /// Reply to thread creation, fetch, update, move, or fork.
     Thread(Box<ThreadDetail>),
+    /// Reply to [`Request::ThreadDelete`].
+    ThreadDeleted(ThreadDeleted),
     /// Reply to [`Request::ThreadEntries`].
     Entries {
         /// Transcript entries ordered ascending by sequence number.

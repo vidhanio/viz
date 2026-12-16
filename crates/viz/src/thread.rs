@@ -35,6 +35,8 @@ pub enum ThreadCommand {
         /// Thread identifier.
         thread: ThreadId,
     },
+    /// Fork a thread into a new thread with a copy of its transcript.
+    Fork(ForkArgs),
     /// Answer a pending question or permission request.
     Answer {
         /// Thread identifier.
@@ -53,6 +55,7 @@ impl ThreadCommand {
             Self::Send(args) => Self::send(context, args).await,
             Self::Wait(args) => Self::wait(context, args).await,
             Self::Stop { thread } => Self::stop(context, thread).await,
+            Self::Fork(args) => Self::fork(context, args).await,
             Self::Answer { thread, answer } => Self::answer(context, thread, &answer).await,
         }
     }
@@ -65,7 +68,7 @@ impl ThreadCommand {
                 cwd,
                 parent: None,
                 title: args.title,
-                worktree_branch: None,
+                worktree_branch: args.worktree_branch,
                 harness: args.harness,
                 model: args.model,
                 options: BTreeMap::new(),
@@ -153,6 +156,22 @@ impl ThreadCommand {
         })
     }
 
+    async fn fork(context: &Context, args: ForkArgs) -> Result<Exit> {
+        let response = context
+            .request(Request::ThreadFork {
+                id: args.thread,
+                up_to_seq: args.up_to_seq,
+                title: args.title,
+                worktree_branch: args.worktree_branch,
+            })
+            .await?;
+        let Response::Thread(detail) = response else {
+            return Err(Error::unexpected("thread.fork", &response));
+        };
+        context.print(detail.as_ref())?;
+        Ok(Exit::Success)
+    }
+
     async fn answer(context: &Context, thread: ThreadId, args: &AnswerArgs) -> Result<Exit> {
         let (request_id, answer) = args.resolve()?;
         let response = context
@@ -175,6 +194,9 @@ pub struct LaunchArgs {
     /// Display title.
     #[arg(long)]
     title: Option<String>,
+    /// Create a managed worktree on this branch for the new thread.
+    #[arg(long)]
+    worktree_branch: Option<String>,
     /// Harness identifier.
     #[arg(long)]
     harness: Option<String>,
@@ -192,6 +214,22 @@ impl LaunchArgs {
         let text = self.prompt.join(" ");
         (!text.trim().is_empty()).then_some(text)
     }
+}
+
+/// `viz thread fork`.
+#[derive(Debug, Args)]
+pub struct ForkArgs {
+    /// Source thread identifier.
+    thread: ThreadId,
+    /// Copy entries up to and including this sequence number.
+    #[arg(long)]
+    up_to_seq: Option<i64>,
+    /// Display title; defaults to the source title.
+    #[arg(long)]
+    title: Option<String>,
+    /// Create a managed worktree on this branch for the forked thread.
+    #[arg(long)]
+    worktree_branch: Option<String>,
 }
 #[derive(Debug, Args)]
 pub struct ListArgs {

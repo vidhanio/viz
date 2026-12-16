@@ -1,0 +1,630 @@
+//! Managed worktrees and thread forking over the real RPC transport and
+//! `echo_acp.py` fixture, using temporary Git repositories.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use tempfile::TempDir;
+use viz_protocol::{
+    ErrorCode, OptionValue, Patch, PermissionPolicy, Request, Response, ThreadDeleted,
+    ThreadDetail, WaitOutcome,
+};
+use viz_rpc::{Client, Error as RpcClientError};
+use viz_server::Server;
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../viz/tests/fixtures/echo_acp.py"
+);
+
+struct Sandbox {
+    dir: TempDir,
+    config: PathBuf,
+    socket: PathBuf,
+    state: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let root = dir.path();
+        let sandbox = Self {
+            socket: root.join("run/rpc.sock"),
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            dir,
+        };
+        let text = format!(
+            "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n\n\
+             [server.harnesses.echo]\ncommand = \"env\"\nargs = [\"python3\", {:?}]\n",
+            sandbox.socket.to_str().expect("UTF-8 socket"),
+            sandbox.state.to_str().expect("UTF-8 state"),
+            FIXTURE,
+        );
+        fs::write(&sandbox.config, text).expect("write config");
+        sandbox
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    async fn start(&self) -> (Server, Client) {
+        let server = Server::start(Some(&self.config))
+            .await
+            .expect("start server");
+        let client = Client::connect_unix(&self.socket)
+            .await
+            .expect("connect client");
+        (server, client)
+    }
+
+    fn worktrees_root(&self) -> PathBuf {
+        fs::canonicalize(&self.state)
+            .expect("canonical state")
+            .join("worktrees")
+    }
+}
+
+#[expect(
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "test helpers extract the expected wire variants"
+)]
+fn thread(response: Response) -> ThreadDetail {
+    match response {
+        Response::Thread(detail) => *detail,
+        other => panic!("expected thread detail, got {other:?}"),
+    }
+}
+
+#[expect(
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "test helper extracts the delete outcome"
+)]
+fn deleted(response: Response) -> ThreadDeleted {
+    match response {
+        Response::ThreadDeleted(outcome) => outcome,
+        other => panic!("expected thread deleted, got {other:?}"),
+    }
+}
+
+#[expect(clippy::panic, reason = "test helper reports an unexpected RPC error")]
+async fn rpc_err(client: &Client, request: Request) -> viz_protocol::RpcError {
+    match client.call(request).await {
+        Err(RpcClientError::Rpc(error)) => error,
+        other => panic!("expected RPC error, got {other:?}"),
+    }
+}
+
+async fn rpc_ok(client: &Client, request: Request) -> Response {
+    client.call(request).await.expect("RPC succeeds")
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            dir.to_str().expect("UTF-8 git path"),
+            "-c",
+            "user.name=viz",
+            "-c",
+            "user.email=viz@example.invalid",
+        ])
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn init_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("create repo directory");
+    git(dir, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(dir.join("README.md"), "hello\n").expect("write readme");
+    git(dir, &["add", "--all"]);
+    git(dir, &["commit", "--quiet", "-m", "initial"]);
+}
+
+fn launch_worktree(cwd: &Path, branch: &str, title: &str) -> Request {
+    Request::ThreadLaunch {
+        cwd: cwd.to_string_lossy().into_owned(),
+        parent: None,
+        title: Some(title.to_owned()),
+        worktree_branch: Some(branch.to_owned()),
+        harness: Some("echo".to_owned()),
+        model: None,
+        options: BTreeMap::new(),
+        permissions: None,
+        prompt: None,
+        attachments: Vec::new(),
+    }
+}
+
+fn launch(cwd: &Path, title: &str) -> Request {
+    Request::ThreadLaunch {
+        cwd: cwd.to_string_lossy().into_owned(),
+        parent: None,
+        title: Some(title.to_owned()),
+        worktree_branch: None,
+        harness: Some("echo".to_owned()),
+        model: None,
+        options: BTreeMap::new(),
+        permissions: None,
+        prompt: None,
+        attachments: Vec::new(),
+    }
+}
+
+#[expect(
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "test helper extracts the expected wait response"
+)]
+fn wait_outcome(response: Response) -> WaitOutcome {
+    match response {
+        Response::Wait { outcome } => outcome,
+        other => panic!("expected wait response, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one worktree launch and branch-reuse workflow reads in order"
+)]
+async fn worktree_launch_uses_main_repo_and_managed_path() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let canonical_repo = fs::canonicalize(&repo).expect("canonical repo");
+    let (server, client) = sandbox.start().await;
+
+    let launched =
+        thread(rpc_ok(&client, launch_worktree(&repo, "feature/build", "Worktree")).await);
+    let expected_path = sandbox.worktrees_root().join("repo").join("feature-build");
+    assert_eq!(launched.summary.title, "Worktree");
+    assert_eq!(launched.summary.repo, canonical_repo.to_string_lossy());
+    assert_eq!(
+        launched.summary.cwd,
+        expected_path.to_string_lossy().into_owned()
+    );
+    assert_eq!(
+        launched.summary.worktree.as_deref(),
+        Some(expected_path.to_string_lossy().as_ref())
+    );
+    assert!(expected_path.join("README.md").is_file());
+    assert_eq!(
+        git(&expected_path, &["branch", "--show-current"]).trim(),
+        "feature/build"
+    );
+
+    let normal = thread(rpc_ok(&client, launch(&repo, "Main")).await);
+    assert_eq!(normal.summary.repo, launched.summary.repo);
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    else {
+        panic!("expected workspace snapshot");
+    };
+    assert_eq!(
+        snapshot
+            .threads
+            .iter()
+            .filter(|thread| thread.repo == canonical_repo.to_string_lossy())
+            .count(),
+        2
+    );
+
+    git(&repo, &["branch", "existing"]);
+    let existing = thread(rpc_ok(&client, launch_worktree(&repo, "existing", "Existing")).await);
+    assert_eq!(
+        git(
+            Path::new(&existing.summary.cwd),
+            &["branch", "--show-current"]
+        )
+        .trim(),
+        "existing"
+    );
+    let error = rpc_err(&client, launch_worktree(&repo, "existing", "Again")).await;
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let error = rpc_err(&client, launch_worktree(&repo, "main", "Main")).await;
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let Response::GitWorktrees { worktrees } = rpc_ok(
+        &client,
+        Request::GitWorktrees {
+            target: viz_protocol::GitTarget::Path {
+                path: repo.to_string_lossy().into_owned(),
+            },
+        },
+    )
+    .await
+    else {
+        panic!("expected worktrees response");
+    };
+    assert_eq!(worktrees.len(), 3);
+    assert!(
+        worktrees
+            .iter()
+            .any(|worktree| worktree.branch.as_deref() == Some("feature/build"))
+    );
+    assert!(
+        worktrees
+            .iter()
+            .any(|worktree| worktree.branch.as_deref() == Some("existing"))
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one clean-delete and dirty-keep workflow reads in order"
+)]
+async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let (server, client) = sandbox.start().await;
+
+    let clean = thread(rpc_ok(&client, launch_worktree(&repo, "clean", "Clean")).await);
+    let clean_path = PathBuf::from(clean.summary.cwd.clone());
+    assert!(clean_path.is_dir());
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete {
+                id: clean.summary.id.clone(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        outcome,
+        ThreadDeleted::Removed {
+            path: clean_path.to_string_lossy().into_owned(),
+        }
+    );
+    assert!(!clean_path.exists());
+    assert!(
+        git(&repo, &["branch", "--list", "clean"])
+            .trim()
+            .contains("clean")
+    );
+
+    let dirty = thread(rpc_ok(&client, launch_worktree(&repo, "dirty", "Dirty")).await);
+    let dirty_path = PathBuf::from(dirty.summary.cwd.clone());
+    fs::write(dirty_path.join("scratch.txt"), "not committed\n").expect("dirty worktree");
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete {
+                id: dirty.summary.id.clone(),
+            },
+        )
+        .await,
+    );
+    assert!(
+        matches!(&outcome, ThreadDeleted::Kept { path, reason }
+            if path == &dirty_path.to_string_lossy() && reason.contains("local changes")),
+        "expected kept dirty worktree, got {outcome:?}"
+    );
+    assert!(dirty_path.join("scratch.txt").is_file());
+    assert!(
+        git(&repo, &["branch", "--list", "dirty"])
+            .trim()
+            .contains("dirty")
+    );
+    assert!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .contains(dirty_path.to_string_lossy().as_ref())
+    );
+    let error = rpc_err(
+        &client,
+        Request::ThreadGet {
+            id: dirty.summary.id,
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::NotFound);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_sweep_removes_orphan_directories_only() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let (server, client) = sandbox.start().await;
+    let referenced =
+        thread(rpc_ok(&client, launch_worktree(&repo, "referenced", "Referenced")).await);
+    let referenced_path = PathBuf::from(referenced.summary.cwd.clone());
+    server.shutdown().await;
+
+    let root = sandbox.worktrees_root().join("repo");
+    let orphan = root.join("orphan");
+    fs::create_dir_all(&orphan).expect("create orphan directory");
+    fs::write(orphan.join("leftover.txt"), "stale\n").expect("write orphan file");
+    let known = root.join("known");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "known",
+            known.to_str().expect("UTF-8 known worktree"),
+            "HEAD",
+        ],
+    );
+
+    let (server, client) = sandbox.start().await;
+    assert!(!orphan.exists(), "orphan directory must be swept");
+    assert!(known.join(".git").exists(), "git-known worktree must stay");
+    assert!(referenced_path.is_dir(), "referenced worktree must stay");
+    let _ = client;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fork workflow checks settings, transcript copy, and seeding in order"
+)]
+async fn fork_copies_settings_and_seeds_the_transcript() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.root().join("work");
+    fs::create_dir(&work).expect("create working directory");
+    let (server, client) = sandbox.start().await;
+
+    let source = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadLaunch {
+                cwd: work.to_string_lossy().into_owned(),
+                parent: None,
+                title: Some("Source".to_owned()),
+                worktree_branch: None,
+                harness: Some("echo".to_owned()),
+                model: None,
+                options: BTreeMap::new(),
+                permissions: None,
+                prompt: None,
+                attachments: Vec::new(),
+            },
+        )
+        .await,
+    );
+    let source_id = source.summary.id.clone();
+    let options = BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]);
+    let updated = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadUpdate {
+                id: source_id.clone(),
+                title: None,
+                archived: None,
+                unread: None,
+                harness: Patch::Unchanged,
+                model: Patch::Set("deep".to_owned()),
+                options: Some(options.clone()),
+                permissions: Some(PermissionPolicy::Allow),
+            },
+        )
+        .await,
+    );
+    assert_eq!(updated.permissions, PermissionPolicy::Allow);
+
+    rpc_ok(
+        &client,
+        Request::ThreadSend {
+            id: source_id.clone(),
+            text: "hello".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    let outcome = wait_outcome(
+        rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: source_id.clone(),
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await,
+    );
+    assert!(
+        matches!(&outcome, WaitOutcome::Completed { answer: Some(answer), .. } if answer == "echo: hello"),
+        "source turn outcome: {outcome:?}"
+    );
+
+    let forked = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadFork {
+                id: source_id.clone(),
+                up_to_seq: None,
+                title: Some("Fork".to_owned()),
+                worktree_branch: None,
+            },
+        )
+        .await,
+    );
+    assert_ne!(forked.summary.id, source_id);
+    assert_eq!(forked.summary.title, "Fork");
+    assert_eq!(forked.summary.cwd, source.summary.cwd);
+    assert_eq!(forked.summary.repo, source.summary.repo);
+    assert_eq!(forked.summary.harness, source.summary.harness);
+    assert_eq!(forked.summary.model.as_deref(), Some("deep"));
+    assert_eq!(forked.options, options);
+    assert_eq!(forked.permissions, PermissionPolicy::Allow);
+
+    let Response::Entries { entries, .. } = rpc_ok(
+        &client,
+        Request::ThreadEntries {
+            id: forked.summary.id.clone(),
+            cursor: viz_protocol::EntryCursor::Latest,
+            limit: Some(50),
+        },
+    )
+    .await
+    else {
+        panic!("expected entries response");
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(&entry.data, viz_protocol::EntryData::Prompt { text, .. } if text == "hello"))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(&entry.data, viz_protocol::EntryData::Text { text } if text == "echo: hello"))
+    );
+
+    rpc_ok(
+        &client,
+        Request::ThreadSend {
+            id: forked.summary.id.clone(),
+            text: "continue".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    let outcome = wait_outcome(
+        rpc_ok(
+            &client,
+            Request::ThreadWait {
+                id: forked.summary.id.clone(),
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await,
+    );
+    let WaitOutcome::Completed {
+        answer: Some(answer),
+        ..
+    } = outcome
+    else {
+        panic!("expected completed fork turn, got {outcome:?}");
+    };
+    assert!(
+        answer.contains("</context>")
+            && answer.contains("user: hello")
+            && answer.contains("assistant: echo: hello"),
+        "fork must seed the source transcript: {answer}"
+    );
+    assert!(
+        answer.ends_with("\n</context>\n\ncontinue") || answer.contains("</context>\n\ncontinue"),
+        "fork prompt must follow the seed: {answer}"
+    );
+
+    let Response::Entries { entries, .. } = rpc_ok(
+        &client,
+        Request::ThreadEntries {
+            id: source_id.clone(),
+            cursor: viz_protocol::EntryCursor::Latest,
+            limit: Some(50),
+        },
+    )
+    .await
+    else {
+        panic!("expected source entries response");
+    };
+    let prompt_seq = entries
+        .iter()
+        .find(|entry| matches!(&entry.data, viz_protocol::EntryData::Prompt { text, .. } if text == "hello"))
+        .expect("source prompt entry")
+        .seq;
+    let partial = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadFork {
+                id: source_id,
+                up_to_seq: Some(prompt_seq),
+                title: None,
+                worktree_branch: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(partial.summary.title, "Source");
+    let Response::Entries { entries, .. } = rpc_ok(
+        &client,
+        Request::ThreadEntries {
+            id: partial.summary.id,
+            cursor: viz_protocol::EntryCursor::Latest,
+            limit: Some(50),
+        },
+    )
+    .await
+    else {
+        panic!("expected partial entries response");
+    };
+    assert_eq!(
+        entries.len(),
+        1,
+        "only the entry through the cut may be copied: {entries:?}"
+    );
+    assert!(
+        matches!(&entries[0].data, viz_protocol::EntryData::Prompt { text, .. } if text == "hello")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_with_worktree_branch_creates_an_isolated_worktree() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let canonical_repo = fs::canonicalize(&repo).expect("canonical repo");
+    let (server, client) = sandbox.start().await;
+    let source = thread(rpc_ok(&client, launch(&repo, "Source")).await);
+    assert_eq!(
+        source.summary.repo,
+        canonical_repo.to_string_lossy().into_owned()
+    );
+    let forked = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadFork {
+                id: source.summary.id.clone(),
+                up_to_seq: None,
+                title: Some("Fork".to_owned()),
+                worktree_branch: Some("fork/work".to_owned()),
+            },
+        )
+        .await,
+    );
+    let expected_path = sandbox.worktrees_root().join("repo").join("fork-work");
+    assert_eq!(forked.summary.title, "Fork");
+    assert_eq!(
+        forked.summary.repo,
+        canonical_repo.to_string_lossy().into_owned()
+    );
+    assert_eq!(
+        forked.summary.cwd,
+        expected_path.to_string_lossy().into_owned()
+    );
+    assert_eq!(
+        forked.summary.worktree.as_deref(),
+        Some(expected_path.to_string_lossy().as_ref())
+    );
+    assert!(expected_path.join("README.md").is_file());
+    assert_eq!(
+        git(&expected_path, &["branch", "--show-current"]).trim(),
+        "fork/work"
+    );
+    assert_ne!(forked.summary.id, source.summary.id);
+    server.shutdown().await;
+}
