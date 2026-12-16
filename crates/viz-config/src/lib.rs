@@ -13,7 +13,7 @@ pub use secrecy::{ExposeSecret, SecretString};
 pub use crate::{
     endpoint::{Endpoint, Environment, ResolveEndpointError, Tailnet, TailnetAddr},
     error::{Error, Result},
-    file::{CONFIG_ENV, Component, config_path, pinned_repos},
+    file::{CONFIG_ENV, Component, ConfigFile, config_path, pinned_repos},
     paths::{ConfigRoot, MAX_UNIX_SOCKET_PATH, SocketPath, StateRoot, default_socket, runtime_dir},
     secret::{MAX_SECRET_BYTES, ResolveSecretError, Secret},
 };

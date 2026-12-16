@@ -25,6 +25,15 @@ use viz_rpc::{
     },
 };
 
+fn connection<S>(stream: S) -> Connection
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (connection, driver) = Connection::split(stream);
+    tokio::spawn(driver);
+    connection
+}
+
 fn hello(version: u32, environment: &str) -> Response {
     Response::Hello(Hello {
         protocol_version: version,
@@ -143,7 +152,7 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
-        let (mut requests, responder, events) = Connection::spawn(stream).into_parts();
+        let (mut requests, responder, events) = connection(stream).into_parts();
 
         while let Some(incoming) = requests.recv().await {
             match incoming.request {
@@ -250,7 +259,7 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
 async fn concurrent_requests_correlate_out_of_order() -> Result<(), Box<dyn std::error::Error>> {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let server = tokio::spawn(async move {
-        let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
+        let (mut requests, responder, _events) = connection(server_io).into_parts();
         let mut pending = Vec::new();
         while pending.len() < 2 {
             let Some(incoming) = requests.recv().await else {
@@ -282,7 +291,7 @@ async fn dropped_call_ignores_late_reply() -> Result<(), Box<dyn std::error::Err
     let (first_seen_tx, first_seen_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
-        let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
+        let (mut requests, responder, _events) = connection(server_io).into_parts();
         let first = requests.recv().await.expect("first request");
         let _sent = first_seen_tx.send(());
         let _released = release_rx.await;
@@ -350,7 +359,7 @@ async fn event_receivers_close_on_disconnect_while_client_clone_lives()
 async fn full_request_queue_still_delivers_queued_response()
 -> Result<(), Box<dyn std::error::Error>> {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let mut connection = Connection::spawn(server_io);
+    let mut connection = connection(server_io);
     let (client_read, client_write) = tokio::io::split(client_io);
     let mut writer = FramedWrite::new(client_write, JsonCodec::<()>::new());
     let mut reader = FramedRead::new(client_read, JsonCodec::<WireMessage>::new());
@@ -395,7 +404,7 @@ async fn oversized_request_fails_only_its_caller() -> Result<(), Box<dyn std::er
     let (first_seen_tx, first_seen_rx) = oneshot::channel();
     let (reply_tx, reply_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
-        let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
+        let (mut requests, responder, _events) = connection(server_io).into_parts();
         let first = requests.recv().await.expect("first request");
         let _sent = first_seen_tx.send(());
         let _replied = reply_rx.await;
@@ -431,7 +440,7 @@ async fn oversized_response_returns_rpc_error_without_disconnect()
 -> Result<(), Box<dyn std::error::Error>> {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let server = tokio::spawn(async move {
-        let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
+        let (mut requests, responder, _events) = connection(server_io).into_parts();
         let first = requests.recv().await.expect("first request");
         let huge = Response::FileContent(FileContent {
             path: "huge.txt".into(),
@@ -466,7 +475,7 @@ async fn oversized_response_returns_rpc_error_without_disconnect()
 #[tokio::test]
 async fn writer_failure_tears_down_connection() -> Result<(), Box<dyn std::error::Error>> {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let mut connection = Connection::spawn(FailWrites(server_io));
+    let mut connection = connection(FailWrites(server_io));
     let client = Client::from_stream(client_io);
     let call_client = client.clone();
     let call = tokio::spawn(async move { call_client.call(Request::WorkspaceSnapshot).await });

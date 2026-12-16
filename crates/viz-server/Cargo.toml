@@ -10,16 +10,35 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 hex.workspace = true
-serde.workspace = true
+listenfd.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+sd-notify.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+viz-config.workspace = true
+viz-git.workspace = true
 viz-protocol.workspace = true
+viz-rpc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

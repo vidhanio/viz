@@ -461,6 +461,60 @@ impl Store {
         Ok(summary)
     }
 
+    /// Lists the running and queued turns of a thread ordered by sequence.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn active_turns(&self, thread_id: ThreadId) -> Result<Vec<TurnSummary>, StoreError> {
+        let rows = sqlx::query_as::<_, TurnRow>(
+            "SELECT * FROM turns
+             WHERE thread_id = ?1 AND status IN ('running', 'queued')
+             ORDER BY seq ASC",
+        )
+        .bind(thread_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(TurnRow::into_summary)
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    /// Cancels a queued turn of `thread_id` before it starts executing.
+    /// # Errors
+    /// Returns [`StoreError::NoTurn`] when `id` is not a turn of `thread_id`,
+    /// [`StoreError::Invalid`] when the turn is not queued, or another
+    /// [`StoreError`] on database failure.
+    pub async fn cancel_queued_turn(
+        &self,
+        thread_id: ThreadId,
+        id: TurnId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM turns WHERE id = ?1 AND thread_id = ?2")
+                .bind(id.as_str())
+                .bind(thread_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        match status.as_deref() {
+            None => return Err(StoreError::NoTurn(id)),
+            Some("queued") => {}
+            Some(status) => {
+                return Err(StoreError::Invalid(format!(
+                    "turn {id} is {status}, not queued"
+                )));
+            }
+        }
+        let now = now_ms();
+        sqlx::query("UPDATE turns SET status = 'cancelled', ended_at = ?1 WHERE id = ?2")
+            .bind(now)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        let _ = touch_thread(&mut tx, thread_id.as_str(), now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Lists every turn of a thread ordered ascending by sequence number.
     /// # Errors
     /// Returns [`StoreError`] on database or decoding failure.

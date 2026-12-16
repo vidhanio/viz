@@ -117,21 +117,65 @@ impl ConfigPath {
         file.read_to_string(&mut text)?;
         Ok(text)
     }
+}
 
-    /// Removes `key` from the parsed file and deserializes it, defaulting when
-    /// the table is absent.
-    fn take<T: DeserializeOwned + Default>(&self, file: &mut toml::Table, key: &str) -> Result<T> {
-        file.remove(key).map_or_else(
-            || Ok(T::default()),
-            |table| {
-                table.try_into().map_err(|error| Error::Parse {
-                    path: self.as_path().to_path_buf(),
-                    line: None,
-                    column: None,
-                    message: format!("invalid [{key}] settings: {error}"),
-                })
-            },
-        )
+/// One parsed configuration file, read once and shared by every component.
+#[derive(Debug)]
+pub struct ConfigFile {
+    path: PathBuf,
+    table: toml::Table,
+}
+
+impl ConfigFile {
+    /// Reads and parses the configuration file once.
+    ///
+    /// # Errors
+    /// Returns an error if the location cannot be resolved, if an explicit or
+    /// environment-configured file does not exist, or if the file cannot be
+    /// read or parsed.
+    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+        let config_path = ConfigPath::resolve(explicit)?;
+        let table = config_path.read()?;
+        Ok(Self {
+            path: config_path.into_path(),
+            table,
+        })
+    }
+
+    /// Removes and deserializes one component's table, defaulting when absent.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot be deserialized.
+    pub fn section<T: DeserializeOwned + Default>(&mut self, component: Component) -> Result<T> {
+        let key = component.table();
+        let Some(table) = self.table.remove(key) else {
+            return Ok(T::default());
+        };
+        table.try_into().map_err(|error| Error::Parse {
+            path: self.path.clone(),
+            line: None,
+            column: None,
+            message: format!("invalid [{key}] settings: {error}"),
+        })
+    }
+
+    /// Removes and deserializes the optional top-level `projects` list of
+    /// pinned repository paths.
+    ///
+    /// # Errors
+    /// Returns an error if `projects` is not a list of strings or if a leading
+    /// `~/` cannot be expanded.
+    pub fn pinned_repos(&mut self) -> Result<Vec<String>> {
+        let Some(value) = self.table.remove("projects") else {
+            return Ok(Vec::new());
+        };
+        let paths: Vec<String> = value.try_into().map_err(|error| Error::Parse {
+            path: self.path.clone(),
+            line: None,
+            column: None,
+            message: format!("invalid projects settings: {error}"),
+        })?;
+        paths.into_iter().map(expand_home).collect()
     }
 }
 
@@ -155,9 +199,7 @@ impl Component {
     /// environment-configured file does not exist, or if the file cannot be
     /// read or deserialized.
     pub fn load<T: DeserializeOwned + Default>(self, explicit: Option<&Path>) -> Result<T> {
-        let config_path = ConfigPath::resolve(explicit)?;
-        let mut file = config_path.read()?;
-        config_path.take(&mut file, self.table())
+        ConfigFile::load(explicit)?.section(self)
     }
 }
 
@@ -179,18 +221,7 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
 /// Returns an error if the file cannot be read or parsed, if `projects` is not
 /// a list of strings, or if a leading `~/` cannot be expanded.
 pub fn pinned_repos(explicit: Option<&Path>) -> Result<Vec<String>> {
-    let config_path = ConfigPath::resolve(explicit)?;
-    let mut file = config_path.read()?;
-    let Some(value) = file.remove("projects") else {
-        return Ok(Vec::new());
-    };
-    let paths: Vec<String> = value.try_into().map_err(|error| Error::Parse {
-        path: config_path.as_path().to_path_buf(),
-        line: None,
-        column: None,
-        message: format!("invalid projects settings: {error}"),
-    })?;
-    paths.into_iter().map(expand_home).collect()
+    ConfigFile::load(explicit)?.pinned_repos()
 }
 
 fn expand_home(path: String) -> Result<String> {

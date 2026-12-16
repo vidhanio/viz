@@ -1,6 +1,8 @@
 //! Server-side RPC connection wrapper splitting reads, replies, and push
 //! events.
 
+use std::future::Future;
+
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
@@ -41,18 +43,18 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Spawns one supervised task for `stream` and returns its split handles.
+    /// Splits `stream` into request/response handles and the driver future
+    /// that owns its framed reader and writer.
     ///
-    /// The task owns both framed halves; a fatal read or write error closes the
-    /// socket and the request stream.
-    #[must_use]
-    pub fn spawn<S>(stream: S) -> Self
+    /// The caller owns and drives the returned future (for example through a
+    /// `TaskTracker`); dropping it closes the socket and the request stream.
+    pub fn split<S>(stream: S) -> (Self, impl Future<Output = ()> + Send + 'static)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<Bytes>(OUTGOING_QUEUE_CAPACITY);
-        tokio::spawn(async move {
+        let driver = async move {
             let (read, write) = tokio::io::split(stream);
             let reader = FramedRead::new(read, JsonCodec::<WireMessage>::new());
             let writer = FramedWrite::new(write, JsonCodec::<()>::new());
@@ -61,9 +63,8 @@ impl Connection {
                 reason = write_loop(writer, outgoing_rx) => reason,
             };
             tracing::debug!(reason, "rpc server connection ended");
-        });
-
-        Self {
+        };
+        let connection = Self {
             requests,
             responder: Responder {
                 outgoing: outgoing_tx.clone(),
@@ -71,7 +72,8 @@ impl Connection {
             events: EventSender {
                 outgoing: outgoing_tx,
             },
-        }
+        };
+        (connection, driver)
     }
 
     /// Consumes the connection and returns `(requests, responder, events)`.
