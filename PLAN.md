@@ -157,7 +157,7 @@ CREATE TABLE children (
   - Define one small internal `HarnessEvent` enum (`TextDelta`, `ThoughtDelta`, `Tool` (full snapshot; finished once its status is terminal), `Question`, `Usage`, `Options`, `Commands`, `Title`, `Compaction`, `Error`, `Notice`, `TurnDone`, `Exited`) and map ACP v1 directly into it — eliminating v1↔v2 JSON/diff/base64 roundtrips, `turn_driver` replay/outbox FSM, and `failure.rs` certainty matrices.
   - One harness process (own process group, killed on drop) per `Session`; one adapter task owns normalization state and mints `EntryId`s. Restore = `session/resume`, else muted `session/load`, else fresh session + transcript seed on the first prompt. ACP v1 has no steer.
 - **Client (`viz-client`), CLI (`viz`), TUI (`viz-tui`), Desktop (`viz-desktop`):**
-  - **Zero `sqlx` / zero `client.sqlite` / zero offline outbox in `viz-client`.** Drafts live in memory, autosaved to `$STATE/client/drafts.json`; composer clears only when `thread.send` returns OK.
+  - **Zero `sqlx` / zero `client.sqlite` / zero offline outbox in `viz-client`.** Drafts autosave per thread to `$STATE/client/drafts/<thread_id>.md`; composer clears only when `thread.send` returns OK.
   - Per-environment connection task maintaining an in-memory `Workspace` snapshot + live `StreamDelta` overlay; reconnect refetches snapshots.
   - Unified `@` completion (files, threads, bots, models) + `/` commands; shared turn grouping, formatting, and base16 themes live in `viz-client`.
   - Fullscreen alternate-screen Vim `viz-tui` (~2–3k LOC); direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC) with one clean 3-pane screen.
@@ -173,7 +173,7 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 | ACP | `agent-client-protocol` `Client.v1()` connection builder + v1 schema types, mapped straight to `HarnessEvent` | v1↔v2 reshaping, `turn_driver`, own normalizer |
 | Reconnect backoff | `backon` | hand-written retry loops |
 | Shutdown / task lifetime | `tokio-util` `CancellationToken` + `TaskTracker` | ad-hoc shutdown plumbing |
-| Atomic `drafts.json` | `tempfile::NamedTempFile::persist` | manual write+rename |
+| Atomic draft files | `tempfile::NamedTempFile::persist` | manual write+rename |
 | Already in use (keep) | `sqlx`, FTS5, `croner`, `git` CLI, `process-wrap`, `listenfd`, `sd-notify`, `serenity`, `clap`, `nucleo-matcher`, `pulldown-cmark`, `similar`, `insta`, `proptest` | — |
 
 **Still to evaluate (decide before W3):**
@@ -199,7 +199,7 @@ Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`
 | `viz-git` | 3.7k | **~1.5k** | Git checkout, worktree, status, diff, branches via `git` CLI |
 | `viz-acp` | 12.4k | **~3.0k** | ACP subprocess supervision + direct `HarnessEvent` normalization |
 | `viz-server` | 32.2k | **~4.5k** | 6-table SQLite, thread actors, peer delegation, Discord + timers bots |
-| `viz-client` | 9.2k | **~2.5k** | Per-env connections, `Workspace` store, `drafts.json`, turns, commands, `@`, themes |
+| `viz-client` | 9.2k | **~2.5k** | Per-env connections, `Workspace` store, per-thread drafts, turns, commands, `@`, themes |
 | `viz-tui` | 7.1k | **~2.5k** | Guarded alternate-screen Vim Ratatui frontend |
 | `viz-desktop` | 33.9k | **~8.0k** | Direct Rune + `rune-kit-core` 3-pane desktop frontend |
 | `viz` (binary) | 4.0k | **~1.8k** | CLI, daemon launch, TUI/desktop entrypoints, `tests/arch.rs`, `tests/e2e/` |
@@ -214,5 +214,5 @@ Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`
 | **W0 · Reset spec** | ✅ | Rewrite `AGENTS.md` + `PLAN.md`; clean abandoned W2 branches |
 | **W1 · Protocol, RPC & crate consolidation** | ✅ | Consolidate 13 → 10 crates; JSON RPCs + 6 events over `LengthDelimitedCodec`; keep `tailnet.rs`, delete `mux.rs`/`postcard`; slim `viz-git`/`viz-config`. Downstream crates (`viz-acp`, `viz-server`, `viz-client`, `viz-tui`, `viz-desktop`, `viz`) intentionally left broken until their wave rewrites them |
 | **W2 · Fresh `viz-acp`, slim `viz-git`, fresh `viz-server`** | — | Direct `HarnessEvent` ACP; strip bot/watch bloat from `viz-git`; 6-table SQLite + ~4.5k-LOC `viz-server` (threads, streaming, subagents, ~500-LOC bots/Discord/timers); focused E2E suite |
-| **W3 · Thin `viz-client`, CLI & fullscreen Vim `viz-tui`** | — | Direct `WorkspaceClient` + `drafts.json` + `@`/`/` + themes; slim `viz` CLI; guarded alternate-screen Vim `viz-tui` |
+| **W3 · Thin `viz-client`, CLI & fullscreen Vim `viz-tui`** | — | Direct `WorkspaceClient` + per-thread drafts + `@`/`/` + themes; slim `viz` CLI; guarded alternate-screen Vim `viz-tui` |
 | **W4 · Direct Rune `viz-desktop` + `nix build`** | — | Clean 3-pane Rune + `rune-kit-core` desktop, headless light/dark snapshots, `app-audit`, full `just verify` + `just build` |

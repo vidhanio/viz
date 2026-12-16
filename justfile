@@ -1,7 +1,5 @@
 server_db := justfile_directory() / "target/sqlx-server.sqlite3"
-client_db := justfile_directory() / "target/sqlx-client.sqlite3"
 export DATABASE_URL := "sqlite:" + server_db
-export CLIENT_DATABASE_URL := "sqlite:" + client_db
 
 nextest := "cargo nextest run --no-fail-fast --status-level pass --failure-output immediate"
 
@@ -13,11 +11,9 @@ nextest := "cargo nextest run --no-fail-fast --status-level pass --failure-outpu
 [private]
 db:
     mkdir -p target
-    rm -f "{{ server_db }}" "{{ server_db }}-shm" "{{ server_db }}-wal" "{{ client_db }}" "{{ client_db }}-shm" "{{ client_db }}-wal"
+    rm -f "{{ server_db }}" "{{ server_db }}-shm" "{{ server_db }}-wal"
     sqlx database create --database-url "$DATABASE_URL"
     sqlx migrate run --database-url "$DATABASE_URL" --source crates/viz-server/migrations
-    sqlx database create --database-url "$CLIENT_DATABASE_URL"
-    sqlx migrate run --database-url "$CLIENT_DATABASE_URL" --source crates/viz-client/migrations
 
 [private]
 run-clippy *flags:

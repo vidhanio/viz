@@ -1,0 +1,520 @@
+//! In-process viz-rpc protocol server and fixtures for client integration
+//! tests.
+
+#![expect(
+    dead_code,
+    reason = "shared test support exposes helpers used by several test binaries"
+)]
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
+};
+use viz_client::{
+    ClientOptions, ClientState, Endpoint, ExponentialBuilder, SocketPath, WorkspaceClient,
+    protocol::{
+        BotInfo, Entry, EntryCursor, EntryData, EntryId, Event, FileEntry, HarnessInfo,
+        HarnessOption, Hello, OptionCategory, OptionChoice, OptionKind, PROTOCOL_VERSION, Prompt,
+        Request, Response, RpcError, ThreadDetail, ThreadId, ThreadStatus, ThreadSummary, TurnId,
+        TurnOrigin, TurnStatus, TurnSummary, WaitOutcome, WorkspaceSnapshot,
+    },
+};
+use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
+
+/// Per-thread server state.
+#[derive(Debug, Clone)]
+pub struct ThreadData {
+    pub detail: ThreadDetail,
+    pub entries: Vec<Entry>,
+    pub turns: Vec<TurnSummary>,
+}
+
+impl ThreadData {
+    pub const fn new(summary: ThreadSummary) -> Self {
+        Self {
+            detail: sample_detail(summary),
+            entries: Vec::new(),
+            turns: Vec::new(),
+        }
+    }
+}
+
+/// Mutable server behavior read by each connection handler.
+#[derive(Debug, Clone)]
+pub struct ServerData {
+    pub snapshot: WorkspaceSnapshot,
+    pub threads: BTreeMap<ThreadId, ThreadData>,
+    pub page_size: usize,
+    pub files: Vec<FileEntry>,
+    pub send_result: Result<TurnSummary, RpcError>,
+    pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
+    pub subscribe_events: BTreeMap<ThreadId, Vec<Event>>,
+    pub send_gate: Option<watch::Receiver<bool>>,
+    pub wait_gate: Option<watch::Receiver<bool>>,
+    pub unsubscribe_gate: Option<watch::Receiver<bool>>,
+    pub log: Option<mpsc::UnboundedSender<Request>>,
+}
+
+impl ServerData {
+    pub fn new(thread: ThreadSummary) -> Self {
+        let snapshot = sample_snapshot(vec![thread.clone()], Vec::new());
+        let mut threads = BTreeMap::new();
+        let id = thread.id.clone();
+        threads.insert(id, ThreadData::new(thread));
+        Self {
+            snapshot,
+            threads,
+            page_size: 100,
+            files: Vec::new(),
+            send_result: Err(RpcError::unavailable("no send configured")),
+            subscribe_errors: BTreeMap::new(),
+            subscribe_events: BTreeMap::new(),
+            send_gate: None,
+            wait_gate: None,
+            unsubscribe_gate: None,
+            log: None,
+        }
+    }
+
+    pub fn add_thread(&mut self, thread: ThreadSummary) -> &mut ThreadData {
+        let id = thread.id.clone();
+        if !self
+            .snapshot
+            .threads
+            .iter()
+            .any(|existing| existing.id == id)
+        {
+            self.snapshot.threads.push(thread.clone());
+        }
+        self.threads.insert(id.clone(), ThreadData::new(thread));
+        self.threads.get_mut(&id).expect("inserted thread")
+    }
+
+    pub fn thread_mut(&mut self, id: &ThreadId) -> &mut ThreadData {
+        self.threads.get_mut(id).expect("thread fixture")
+    }
+
+    pub fn set_page(&mut self, id: &ThreadId, entries: Vec<Entry>, turns: Vec<TurnSummary>) {
+        let thread = self.thread_mut(id);
+        thread.entries = entries;
+        thread.turns = turns;
+    }
+}
+
+/// Sample harness catalog with one model option.
+pub fn sample_harness() -> HarnessInfo {
+    HarnessInfo {
+        id: "echo".into(),
+        name: "Echo".into(),
+        default: true,
+        options: vec![HarnessOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some(OptionCategory::Model),
+            kind: OptionKind::Select {
+                value: "sonnet".into(),
+                choices: vec![
+                    OptionChoice {
+                        value: "claude-sonnet-4".into(),
+                        name: "Claude Sonnet 4".into(),
+                        description: None,
+                        group: Some("Anthropic".into()),
+                    },
+                    OptionChoice {
+                        value: "claude-opus-4".into(),
+                        name: "Claude Opus 4".into(),
+                        description: None,
+                        group: Some("Anthropic".into()),
+                    },
+                ],
+            },
+        }],
+        commands: Vec::new(),
+    }
+}
+
+pub fn sample_bot(handle: &str, name: &str, home_thread: ThreadId) -> BotInfo {
+    BotInfo {
+        handle: handle.into(),
+        name: name.into(),
+        home_thread,
+        avatar: None,
+        discord_connected: false,
+    }
+}
+
+pub fn sample_thread(id: ThreadId, title: &str) -> ThreadSummary {
+    ThreadSummary {
+        id,
+        title: title.into(),
+        repo: "/repo".into(),
+        cwd: "/repo".into(),
+        worktree: None,
+        harness: Some("echo".into()),
+        model: Some("sonnet".into()),
+        parent: None,
+        bot: None,
+        archived: false,
+        unread: false,
+        status: ThreadStatus::Idle,
+        updated_at: 1_700_000_000_000,
+    }
+}
+
+pub const fn sample_detail(summary: ThreadSummary) -> ThreadDetail {
+    ThreadDetail {
+        summary,
+        options: BTreeMap::new(),
+        available_options: Vec::new(),
+        commands: Vec::new(),
+        pending_question: None,
+        running_turn: None,
+        queued_turns: Vec::new(),
+    }
+}
+
+pub fn sample_snapshot(threads: Vec<ThreadSummary>, bots: Vec<BotInfo>) -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        threads,
+        pinned_repos: Vec::new(),
+        harnesses: vec![sample_harness()],
+        bots,
+    }
+}
+
+pub fn sample_turn(
+    thread_id: &ThreadId,
+    id: TurnId,
+    seq: i64,
+    status: TurnStatus,
+    text: &str,
+) -> TurnSummary {
+    TurnSummary {
+        id,
+        thread_id: thread_id.clone(),
+        seq,
+        status,
+        prompt: Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+        },
+        origin: TurnOrigin::User,
+        error: None,
+        usage: None,
+        created_at: 1_700_000_000_000 + seq,
+        ended_at: status.is_terminal().then_some(1_700_000_000_500 + seq),
+    }
+}
+
+pub const fn sample_entry(
+    seq: i64,
+    id: EntryId,
+    thread_id: ThreadId,
+    turn_id: Option<TurnId>,
+    data: EntryData,
+) -> Entry {
+    Entry {
+        seq,
+        id,
+        thread_id,
+        turn_id,
+        data,
+        created_at: 1_700_000_000_000 + seq,
+    }
+}
+
+/// Connection controls for the currently accepted server connection.
+pub struct ConnectionControl {
+    events: EventSender,
+    close: oneshot::Sender<()>,
+}
+
+impl ConnectionControl {
+    pub async fn push(&self, event: Event) {
+        self.events.send(event).await.expect("push event");
+    }
+
+    pub fn disconnect(self) {
+        let _sent = self.close.send(());
+    }
+}
+
+/// Unix-socket in-process viz-rpc server.
+pub struct TestServer {
+    endpoint: Endpoint,
+    data: watch::Sender<ServerData>,
+    ready: mpsc::UnboundedReceiver<ConnectionControl>,
+    accept_task: JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+
+impl TestServer {
+    pub fn start(data: ServerData) -> Self {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let socket = directory.path().join("viz.sock");
+        let listener = UnixListener::bind(&socket).expect("bind test socket");
+        let endpoint = Endpoint::Unix(SocketPath::new(socket).expect("socket path"));
+        let (data_tx, data_rx) = watch::channel(data);
+        let (ready_tx, ready_rx) = mpsc::unbounded_channel();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let data_rx = data_rx.clone();
+                let ready_tx = ready_tx.clone();
+                tokio::spawn(async move {
+                    serve_connection(stream, data_rx, ready_tx).await;
+                });
+            }
+        });
+        Self {
+            endpoint,
+            data: data_tx,
+            ready: ready_rx,
+            accept_task,
+            _directory: directory,
+        }
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        self.endpoint.clone()
+    }
+
+    pub fn update(&self, data: ServerData) {
+        self.data.send_replace(data);
+    }
+
+    pub async fn next_connection(&mut self) -> ConnectionControl {
+        tokio::time::timeout(Duration::from_secs(5), self.ready.recv())
+            .await
+            .expect("connection accepted before timeout")
+            .expect("accept loop alive")
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_connection(
+    stream: UnixStream,
+    data_rx: watch::Receiver<ServerData>,
+    ready_tx: mpsc::UnboundedSender<ConnectionControl>,
+) {
+    let (mut requests, responder, events) = Connection::spawn(stream).into_parts();
+    let (close_tx, mut close_rx) = oneshot::channel();
+    if ready_tx
+        .send(ConnectionControl {
+            events: events.clone(),
+            close: close_tx,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let mut handlers = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut close_rx => break,
+            incoming = requests.recv() => {
+                let Some(incoming) = incoming else { break; };
+                let data = data_rx.borrow().clone();
+                if let Some(log) = &data.log {
+                    let _sent = log.send(incoming.request.clone());
+                }
+                let responder = responder.clone();
+                let events = events.clone();
+                handlers.spawn(async move {
+                    reply(incoming, data, responder, events).await;
+                });
+            }
+            Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
+        }
+    }
+    handlers.abort_all();
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the test server only implements requests used by client tests"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test server dispatch table reads clearly as one protocol switch"
+)]
+async fn reply(
+    incoming: IncomingRequest,
+    data: ServerData,
+    responder: Responder,
+    events: EventSender,
+) {
+    let id = incoming.id;
+    let mut follow = Vec::new();
+    let result = match incoming.request {
+        Request::Hello { .. } => Ok(Response::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            environment: "test".into(),
+            version: "0.5.0".into(),
+        })),
+        Request::WorkspaceSnapshot => Ok(Response::WorkspaceSnapshot(data.snapshot.clone())),
+        Request::ThreadGet { id: thread_id } => data.threads.get(&thread_id).map_or_else(
+            || Err(RpcError::not_found("missing thread")),
+            |thread| Ok(Response::Thread(Box::new(thread.detail.clone()))),
+        ),
+        Request::ThreadEntries {
+            id: thread_id,
+            cursor,
+            limit,
+        } => data.threads.get(&thread_id).map_or_else(
+            || Err(RpcError::not_found("missing thread")),
+            |thread| {
+                let limit = limit.map_or(data.page_size, |limit| {
+                    usize::try_from(limit).unwrap_or(usize::MAX)
+                });
+                Ok(page_response(thread, cursor, limit))
+            },
+        ),
+        Request::ThreadSubscribe { id: thread_id } => {
+            if let Some(error) = data.subscribe_errors.get(&thread_id) {
+                Err(error.clone())
+            } else if let Some(thread) = data.threads.get(&thread_id) {
+                follow = data
+                    .subscribe_events
+                    .get(&thread_id)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(subscribed_response(thread, data.page_size))
+            } else {
+                Err(RpcError::not_found("missing thread"))
+            }
+        }
+        Request::ThreadUnsubscribe { .. } => {
+            wait_gate(data.unsubscribe_gate.as_ref()).await;
+            Ok(Response::Ok)
+        }
+        Request::ThreadStop { .. } | Request::ThreadSteer { .. } => Ok(Response::Ok),
+        Request::ThreadSend { .. } => {
+            wait_gate(data.send_gate.as_ref()).await;
+            data.send_result.clone().map(Response::Turn)
+        }
+        Request::ThreadWait { .. } => {
+            wait_gate(data.wait_gate.as_ref()).await;
+            Ok(Response::Wait {
+                outcome: WaitOutcome::Timeout,
+            })
+        }
+        Request::FileBrowse { .. } => Ok(Response::Files {
+            entries: data.files.clone(),
+        }),
+        other => Err(RpcError::invalid_input(format!(
+            "unhandled request: {other:?}"
+        ))),
+    };
+    if responder.reply(id, result).await.is_err() {
+        return;
+    }
+    for event in follow {
+        if events.send(event).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn wait_gate(gate: Option<&watch::Receiver<bool>>) {
+    let Some(gate) = gate else {
+        return;
+    };
+    let mut gate = gate.clone();
+    if *gate.borrow() {
+        return;
+    }
+    let _waited = gate.wait_for(|ready| *ready).await;
+}
+
+fn subscribed_response(thread: &ThreadData, page_size: usize) -> Response {
+    let (slice, has_more) = slice_page(&thread.entries, EntryCursor::Latest, page_size);
+    Response::ThreadSubscribed {
+        detail: Box::new(thread.detail.clone()),
+        entries: slice.to_vec(),
+        turns: referenced_turns(&thread.turns, slice),
+        has_more,
+    }
+}
+
+fn page_response(thread: &ThreadData, cursor: EntryCursor, limit: usize) -> Response {
+    let (slice, has_more) = slice_page(&thread.entries, cursor, limit);
+    Response::Entries {
+        entries: slice.to_vec(),
+        turns: referenced_turns(&thread.turns, slice),
+        has_more,
+    }
+}
+
+fn slice_page(entries: &[Entry], cursor: EntryCursor, limit: usize) -> (&[Entry], bool) {
+    match cursor {
+        EntryCursor::Latest => {
+            let start = entries.len().saturating_sub(limit);
+            (&entries[start..], start > 0)
+        }
+        EntryCursor::Before { seq } => {
+            let end = entries.partition_point(|entry| entry.seq < seq);
+            let start = end.saturating_sub(limit);
+            (&entries[start..end], start > 0)
+        }
+        EntryCursor::After { seq } => {
+            let start = entries.partition_point(|entry| entry.seq <= seq);
+            let end = (start + limit).min(entries.len());
+            (&entries[start..end], end < entries.len())
+        }
+    }
+}
+
+fn referenced_turns(turns: &[TurnSummary], entries: &[Entry]) -> Vec<TurnSummary> {
+    turns
+        .iter()
+        .filter(|turn| {
+            entries
+                .iter()
+                .any(|entry| entry.turn_id.as_ref() == Some(&turn.id))
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn fast_options() -> ClientOptions {
+    ClientOptions {
+        reconnect: ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(5))
+            .with_max_delay(Duration::from_millis(20))
+            .without_max_times(),
+        ..ClientOptions::default()
+    }
+}
+
+pub async fn wait_for<F>(client: &WorkspaceClient, predicate: F) -> Arc<ClientState>
+where
+    F: Fn(&ClientState) -> bool,
+{
+    let mut state = client.state();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let matched = {
+            let current = state.borrow();
+            predicate(current.as_ref())
+        };
+        if matched {
+            let current = state.borrow();
+            return Arc::clone(&current);
+        }
+        let now = tokio::time::Instant::now();
+        assert!(now < deadline, "condition was not reached before timeout");
+        tokio::time::timeout(deadline - now, state.changed())
+            .await
+            .expect("state change before timeout")
+            .expect("client task alive");
+    }
+}

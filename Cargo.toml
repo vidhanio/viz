@@ -16,6 +16,10 @@ name = "viz"
 agent-client-protocol = "~5.6.1"
 anstyle-parse = "1"
 anyhow = "1"
+backon = { version = "1.7", default-features = false, features = [
+  "std",
+  "tokio-sleep",
+] }
 base64 = "0.23"
 blake3 = "1"
 bytes = "1"

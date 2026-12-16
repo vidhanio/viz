@@ -1,400 +1,561 @@
-//! Indexed replica of a server environment's workspace with optional
-//! optimistic thread edits.
-//!
-//! The replica folds full snapshots and incremental changes. Only thread
-//! summaries carry optimistic overrides: an edit stays visible until both its
-//! own acknowledgment and the workspace revision that includes it arrive.
+//! In-memory mirror of one environment's workspace.
 
-use std::collections::{BTreeMap, HashMap};
-
-use viz_protocol::{
-    ChildThread, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
-use crate::Ticket;
+use viz_protocol::{
+    BotInfo, DeltaKind, Entry, EntryCursor, EntryId, HarnessInfo, HarnessOption, SlashCommand,
+    ThreadDetail, ThreadId, ThreadLiveState, ThreadStatus, ThreadSummary, TurnStatus, TurnSummary,
+    WorkspaceSnapshot,
+};
 
-/// Indexed client replica of one environment's `workspace.watch` state.
-///
-/// Projects and threads keep O(log n) lookup maps alongside display-order
-/// vectors, drafts are indexed by [`DraftId`], delegated children keep
-/// newest-first order, and optimistic thread edits overlay server values until
-/// the server revision catches up.
-#[derive(Debug, Clone, Default)]
-pub struct WorkspaceReplica {
-    /// Latest applied server workspace revision (`0` before first snapshot).
-    rev: u64,
-    projects: BTreeMap<String, Project>,
-    project_order: Vec<String>,
-    threads: BTreeMap<ThreadId, ThreadSummary>,
-    thread_order: Vec<ThreadId>,
-    draft_summaries: BTreeMap<DraftId, viz_protocol::DraftSummary>,
-    delegated: Vec<ChildThread>,
-    edits: HashMap<ThreadId, Overlay>,
+use crate::turns::{TurnGroup, contains_turn, find_turn, group_turns};
+
+/// Ephemeral streaming text for one entry, split by delta kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverlayEntry {
+    text: String,
+    thought: String,
+    tool_output: String,
 }
 
-/// An optimistic field override. Independent edits compose over incoming rows.
-#[derive(Debug, Clone)]
-pub enum Edit {
-    /// User-provided name.
-    Title(String),
-    /// Project assignment.
-    Project(Option<String>),
-    /// Done or reopened.
-    Standing(viz_protocol::Standing),
-    /// Archive membership.
-    Archived(bool),
-    /// Attention marker.
-    Unread(bool),
-}
-
-#[derive(Debug, Clone)]
-struct PendingEdit {
-    ticket: Ticket,
-    field: Edit,
-    acknowledged: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-struct Overlay {
-    value: ThreadSummary,
-    pending: Vec<PendingEdit>,
-}
-
-impl Overlay {
-    fn project(&mut self, server: &ThreadSummary, rev: u64) -> bool {
-        self.pending
-            .retain(|edit| edit.acknowledged.is_none_or(|ack| rev < ack));
-        if self.pending.is_empty() {
-            return false;
+impl OverlayEntry {
+    #[must_use]
+    pub fn text(&self, kind: DeltaKind) -> &str {
+        match kind {
+            DeltaKind::Text => &self.text,
+            DeltaKind::Thought => &self.thought,
+            DeltaKind::ToolOutput => &self.tool_output,
         }
-        self.value.clone_from(server);
-        for edit in &self.pending {
-            match &edit.field {
-                Edit::Title(title) => self.value.title.clone_from(title),
-                Edit::Project(project) => self.value.project.clone_from(project),
-                Edit::Standing(standing) => self.value.lifecycle.standing = *standing,
-                Edit::Archived(archived) => self.value.lifecycle.archived = *archived,
-                Edit::Unread(unread) => self.value.lifecycle.unread = *unread,
+    }
+
+    fn append(&mut self, kind: DeltaKind, chunk: &str) {
+        match kind {
+            DeltaKind::Text => self.text.push_str(chunk),
+            DeltaKind::Thought => self.thought.push_str(chunk),
+            DeltaKind::ToolOutput => self.tool_output.push_str(chunk),
+        }
+    }
+}
+
+/// Live `StreamDelta` overlay for one open thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamOverlay {
+    entries: BTreeMap<EntryId, OverlayEntry>,
+}
+
+impl StreamOverlay {
+    /// Appends `chunk` to the live text for `(entry_id, kind)`.
+    pub fn push(&mut self, entry_id: EntryId, kind: DeltaKind, chunk: &str) {
+        self.entries
+            .entry(entry_id)
+            .or_default()
+            .append(kind, chunk);
+    }
+
+    /// Removes all streaming text for `entry_id`; returns whether any existed.
+    pub fn clear_entry(&mut self, entry_id: &EntryId) -> bool {
+        self.entries.remove(entry_id).is_some()
+    }
+
+    /// Removes every streaming entry.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Streaming text for `entry_id`, if any.
+    #[must_use]
+    pub fn get(&self, entry_id: &EntryId) -> Option<&OverlayEntry> {
+        self.entries.get(entry_id)
+    }
+
+    /// Iterates over streaming entries in entry-id order.
+    pub fn iter(&self) -> impl Iterator<Item = (&EntryId, &OverlayEntry)> {
+        self.entries.iter()
+    }
+
+    /// Whether no streaming chunks are buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Committed transcript payload loaded for a thread.
+#[derive(Debug, Clone)]
+struct Transcript {
+    entries: Vec<Entry>,
+    turns: Vec<TurnSummary>,
+    has_more_older: bool,
+}
+
+/// A loaded thread: its live detail, committed transcript, and stream overlay.
+#[derive(Debug, Clone)]
+pub struct ThreadView {
+    detail: Arc<ThreadDetail>,
+    transcript: Arc<Transcript>,
+    overlay: StreamOverlay,
+}
+
+impl ThreadView {
+    pub(crate) fn from_parts(
+        detail: ThreadDetail,
+        entries: Vec<Entry>,
+        turns: Vec<TurnSummary>,
+        has_more_older: bool,
+    ) -> Self {
+        let mut view = Self {
+            detail: Arc::new(detail),
+            transcript: Arc::new(Transcript {
+                entries,
+                turns: Vec::new(),
+                has_more_older,
+            }),
+            overlay: StreamOverlay::default(),
+        };
+        for turn in turns {
+            view.merge_turn(turn);
+        }
+        view.merge_live_turns();
+        view
+    }
+
+    /// Full live thread detail.
+    #[must_use]
+    pub fn detail(&self) -> &ThreadDetail {
+        self.detail.as_ref()
+    }
+
+    /// Committed transcript entries ordered ascending by sequence number.
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        &self.transcript.entries
+    }
+
+    /// Known turn summaries, including the running and queued turns.
+    #[must_use]
+    pub fn turns(&self) -> &[TurnSummary] {
+        &self.transcript.turns
+    }
+
+    /// Whether older transcript entries exist before [`Self::entries`].
+    #[must_use]
+    pub fn has_more_older(&self) -> bool {
+        self.transcript.has_more_older
+    }
+
+    /// Ephemeral streaming overlay for this thread.
+    #[must_use]
+    pub const fn overlay(&self) -> &StreamOverlay {
+        &self.overlay
+    }
+
+    /// Transcript grouped by turn, including running and queued turns that do
+    /// not have entries yet.
+    #[must_use]
+    pub fn turn_groups(&self) -> Vec<TurnGroup<'_>> {
+        let mut groups = group_turns(&self.transcript.entries, &self.transcript.turns);
+        let pending = self
+            .detail
+            .running_turn
+            .iter()
+            .chain(self.detail.queued_turns.iter());
+        for turn in pending {
+            if contains_turn(&groups, &turn.id) {
+                continue;
+            }
+            let summary = find_turn(&self.transcript.turns, &turn.id).unwrap_or(turn);
+            groups.push(TurnGroup {
+                turn_id: Some(&summary.id),
+                summary: Some(summary),
+                entries: Vec::new(),
+            });
+        }
+        groups
+    }
+
+    pub(crate) fn update_detail(&mut self, detail: ThreadDetail) {
+        self.detail = Arc::new(detail);
+        self.merge_live_turns();
+    }
+
+    pub(crate) fn apply_turn(&mut self, turn: TurnSummary) {
+        self.merge_turn(turn.clone());
+        let Self {
+            detail, overlay, ..
+        } = self;
+        let detail = Arc::make_mut(detail);
+        match turn.status {
+            TurnStatus::Running => {
+                detail.running_turn = Some(turn.clone());
+                detail.queued_turns.retain(|queued| queued.id != turn.id);
+            }
+            TurnStatus::Queued => {
+                if !detail
+                    .queued_turns
+                    .iter()
+                    .any(|queued| queued.id == turn.id)
+                {
+                    detail.queued_turns.push(turn);
+                }
+            }
+            TurnStatus::Completed
+            | TurnStatus::Failed
+            | TurnStatus::Cancelled
+            | TurnStatus::Interrupted => {
+                if detail
+                    .running_turn
+                    .as_ref()
+                    .is_some_and(|running| running.id == turn.id)
+                {
+                    detail.running_turn = None;
+                    overlay.clear();
+                }
+                detail.queued_turns.retain(|queued| queued.id != turn.id);
             }
         }
+    }
+
+    pub(crate) fn prepend_page(
+        &mut self,
+        mut entries: Vec<Entry>,
+        turns: Vec<TurnSummary>,
+        has_more_older: bool,
+    ) {
+        let transcript = Arc::make_mut(&mut self.transcript);
+        entries.append(&mut transcript.entries);
+        transcript.entries = entries;
+        for turn in turns {
+            merge_turn_in(transcript, turn);
+        }
+        transcript.has_more_older = has_more_older;
+    }
+
+    pub(crate) fn upsert_entry(&mut self, entry: Entry) -> bool {
+        let overlay_changed = self.overlay.clear_entry(&entry.id);
+        let transcript = Arc::make_mut(&mut self.transcript);
+        if let Some(index) = transcript
+            .entries
+            .iter()
+            .position(|existing| existing.id == entry.id)
+        {
+            transcript.entries[index] = entry;
+            return true;
+        }
+        if transcript.has_more_older
+            && transcript
+                .entries
+                .first()
+                .is_some_and(|first| entry.seq < first.seq)
+        {
+            return overlay_changed;
+        }
+        let position = transcript
+            .entries
+            .partition_point(|existing| existing.seq <= entry.seq);
+        transcript.entries.insert(position, entry);
         true
     }
-}
 
-/// A directory owner. The handshake identifies the gateway by name too.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Owner {
-    /// Endpoint before its first handshake.
-    #[default]
-    Gateway,
-    /// Environment identified by the server.
-    Named(String),
-}
-
-/// An execution destination within the directory.
-pub type ThreadTarget = (Owner, ThreadId);
-
-impl Owner {
-    /// Server name for navigation, once known.
-    #[must_use]
-    pub fn name(&self) -> Option<&str> {
-        match self {
-            Self::Gateway => None,
-            Self::Named(name) => Some(name),
-        }
+    pub(crate) fn push_delta(&mut self, entry_id: EntryId, kind: DeltaKind, chunk: &str) {
+        self.overlay.push(entry_id, kind, chunk);
     }
 
-    /// Switch destination when this owner differs from the current one.
-    #[must_use]
-    pub fn remote_from(&self, current: &Self) -> Option<&str> {
-        self.name().filter(|_| self != current)
-    }
-
-    pub(crate) fn replica<'a>(
-        &self,
-        replicas: &'a BTreeMap<Self, WorkspaceReplica>,
-    ) -> &'a WorkspaceReplica {
-        static EMPTY: std::sync::LazyLock<WorkspaceReplica> =
-            std::sync::LazyLock::new(WorkspaceReplica::default);
-        replicas.get(self).unwrap_or(&EMPTY)
-    }
-
-    /// Parent within this owner's selection.
-    #[must_use]
-    pub(crate) fn local_parent(&self, thread: &ThreadSummary) -> Option<ThreadId> {
-        thread.parent.filter(|_| {
-            thread
-                .parent_environment
-                .as_deref()
-                .is_none_or(|name| Some(name) == self.name())
-        })
-    }
-}
-
-/// One child joined to its execution owner's summary when available.
-#[derive(Debug, Clone)]
-pub struct Subagent<'a> {
-    /// Execution destination.
-    pub target: ThreadTarget,
-    /// Current title or delivery label.
-    pub title: &'a str,
-    /// Execution state.
-    pub summary: Option<&'a ThreadSummary>,
-    /// Origin's delivery record.
-    pub delivery: Option<&'a ChildThread>,
-    /// Whether navigation can open the child.
-    pub can_open: bool,
-}
-
-impl Subagent<'_> {
-    /// Combined delivery and execution status for directory views.
-    #[must_use]
-    pub fn standing(&self) -> viz_transcript::present::AgentStanding {
-        viz_transcript::present::AgentStanding::for_subagent(self.delivery, self.summary)
-    }
-}
-
-impl WorkspaceReplica {
-    /// The latest applied server workspace revision, `0` before a snapshot.
-    #[must_use]
-    pub const fn rev(&self) -> u64 {
-        self.rev
-    }
-
-    /// Builds a replica from a full [`WorkspaceSnapshot`] at revision `rev`.
-    #[must_use]
-    pub fn from_snapshot(rev: u64, snapshot: WorkspaceSnapshot) -> Self {
-        let mut replica = Self {
-            rev,
-            delegated: snapshot.delegated,
-            draft_summaries: snapshot
-                .draft_summaries
-                .into_iter()
-                .map(|draft| (draft.id, draft))
-                .collect(),
-            ..Self::default()
-        };
-        replica.project_order.reserve(snapshot.projects.len());
-        for project in snapshot.projects {
-            let path = project.path.clone();
-            if replica.projects.insert(path.clone(), project).is_none() {
-                replica.project_order.push(path);
-            }
-        }
-        replica.thread_order.reserve(snapshot.threads.len());
-        for thread in snapshot.threads {
-            let id = thread.id;
-            if replica.threads.insert(id, thread).is_none() {
-                replica.thread_order.push(id);
-            }
-        }
-        replica
-    }
-
-    /// Advances the applied revision and expires reconciled optimistic edits.
-    pub(crate) fn advance_rev(&mut self, rev: u64) {
-        self.rev = rev;
-        self.edits.retain(|id, overlay| {
-            self.threads
-                .get(id)
-                .is_some_and(|server| overlay.project(server, rev))
-        });
-    }
-
-    /// Applies one incremental [`WorkspaceChange`] delta.
-    pub(crate) fn apply_change(&mut self, change: WorkspaceChange) {
-        match change {
-            WorkspaceChange::ThreadUpsert { thread } => self.upsert_thread(*thread),
-            WorkspaceChange::ThreadRemoved { thread } => {
-                // A deletion also invalidates any optimistic edit.
-                self.edits.remove(&thread);
-                self.threads.remove(&thread);
-                self.thread_order.retain(|id| *id != thread);
-            }
-            WorkspaceChange::ProjectUpsert { project } => self.upsert_project(*project),
-            WorkspaceChange::ProjectRemoved { project } => {
-                self.projects.remove(&project);
-                self.project_order.retain(|path| *path != project);
-            }
-            WorkspaceChange::DraftRemoved { draft } => {
-                self.draft_summaries.remove(&draft);
-            }
-            WorkspaceChange::ChildUpsert { child: task } => self.upsert_child(*task),
-            WorkspaceChange::ChildRemoved { thread: task } => {
-                self.delegated.retain(|child| child.id != task);
-            }
-            WorkspaceChange::DraftSummaryUpsert { draft } => {
-                self.draft_summaries.insert(draft.id, *draft);
-            }
-            WorkspaceChange::Resync => {}
-        }
-    }
-
-    /// A copy of the authoritative directory for a newly attached view.
-    #[must_use]
-    pub fn snapshot(&self) -> WorkspaceSnapshot {
-        WorkspaceSnapshot {
-            projects: self.projects().cloned().collect(),
-            draft_summaries: self.draft_summaries.values().cloned().collect(),
-            threads: self.threads().cloned().collect(),
-            delegated: self.delegated.clone(),
-        }
-    }
-
-    /// Apply an ordered batch and expire local overlays covered by it.
-    pub fn apply_batch(&mut self, rev: u64, changes: impl IntoIterator<Item = WorkspaceChange>) {
-        for change in changes {
-            self.apply_change(change);
-        }
-        self.advance_rev(rev);
-    }
-
-    /// Inserts or replaces a project and keeps display order sorted by
-    /// `(name, path)`.
-    fn upsert_project(&mut self, project: Project) {
-        let path = project.path.clone();
-        if self.projects.insert(path.clone(), project).is_none() {
-            self.project_order.push(path);
-        }
-        self.project_order
-            .sort_unstable_by(|left_path, right_path| {
-                let left = self.projects.get(left_path);
-                let right = self.projects.get(right_path);
-                match (left, right) {
-                    (Some(left), Some(right)) => left
-                        .name
-                        .cmp(&right.name)
-                        .then_with(|| left.path.cmp(&right.path)),
-                    _ => left_path.cmp(right_path),
-                }
-            });
-    }
-
-    /// Looks up a project by its absolute path.
-    #[must_use]
-    pub fn project(&self, path: &str) -> Option<&Project> {
-        self.projects.get(path)
-    }
-
-    /// Projects in display order.
-    pub fn projects(&self) -> impl Iterator<Item = &Project> {
-        self.project_order
+    fn merge_live_turns(&mut self) {
+        let live: Vec<TurnSummary> = self
+            .detail
+            .running_turn
             .iter()
-            .filter_map(|path| self.project(path))
-    }
-
-    /// Whether any projects are cached.
-    #[must_use]
-    pub fn has_projects(&self) -> bool {
-        !self.projects.is_empty()
-    }
-
-    // ----- Threads -----------------------------------------------------
-
-    /// Inserts or updates a single thread summary in place (newest first on
-    /// insert).
-    fn upsert_thread(&mut self, thread: ThreadSummary) {
-        let id = thread.id;
-        if self.threads.insert(id, thread).is_none() {
-            self.thread_order.insert(0, id);
+            .chain(self.detail.queued_turns.iter())
+            .cloned()
+            .collect();
+        for turn in live {
+            self.merge_turn(turn);
         }
     }
 
-    /// Looks up a thread summary by id, preferring a pending optimistic edit.
+    fn merge_turn(&mut self, turn: TurnSummary) {
+        merge_turn_in(Arc::make_mut(&mut self.transcript), turn);
+    }
+}
+
+fn merge_turn_in(transcript: &mut Transcript, turn: TurnSummary) {
+    match transcript
+        .turns
+        .iter_mut()
+        .find(|existing| existing.id == turn.id)
+    {
+        Some(existing) => *existing = turn,
+        None => transcript.turns.push(turn),
+    }
+}
+
+/// Threads grouped by repository for frontend navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoGroup<'a> {
+    pub repo: &'a str,
+    pub label: &'a str,
+    pub pinned: bool,
+    pub threads: Vec<&'a ThreadSummary>,
+}
+
+/// In-memory workspace for one environment.
+#[derive(Debug, Clone, Default)]
+pub struct Workspace {
+    snapshot: Option<Arc<WorkspaceSnapshot>>,
+    threads: BTreeMap<ThreadId, Arc<ThreadView>>,
+}
+
+impl Workspace {
+    /// Latest server workspace snapshot, once connected.
     #[must_use]
-    pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
-        self.edits
-            .get(&id)
-            .map(|edit| &edit.value)
-            .or_else(|| self.threads.get(&id))
+    pub fn snapshot(&self) -> Option<&WorkspaceSnapshot> {
+        self.snapshot.as_deref()
     }
 
-    /// Hold a field until both its acknowledgment and directory revision
-    /// arrive.
-    pub fn hold_thread_edit(&mut self, ticket: Ticket, id: ThreadId, field: Edit) {
-        let Some(server) = self.threads.get(&id) else {
+    /// Thread summaries from the latest snapshot.
+    #[must_use]
+    pub fn threads(&self) -> &[ThreadSummary] {
+        self.snapshot
+            .as_deref()
+            .map_or(&[], |snapshot| snapshot.threads.as_slice())
+    }
+
+    /// Harness catalog from the latest snapshot.
+    #[must_use]
+    pub fn harnesses(&self) -> &[HarnessInfo] {
+        self.snapshot
+            .as_deref()
+            .map_or(&[], |snapshot| snapshot.harnesses.as_slice())
+    }
+
+    /// Bot catalog from the latest snapshot.
+    #[must_use]
+    pub fn bots(&self) -> &[BotInfo] {
+        self.snapshot
+            .as_deref()
+            .map_or(&[], |snapshot| snapshot.bots.as_slice())
+    }
+
+    /// Summary for one thread from the latest snapshot.
+    #[must_use]
+    pub fn thread_summary(&self, id: &ThreadId) -> Option<&ThreadSummary> {
+        self.threads().iter().find(|summary| &summary.id == id)
+    }
+
+    /// Threads grouped by repository. Pinned repositories come first in
+    /// configured order even when they have no threads; remaining repositories
+    /// follow by most recent thread activity, tie-broken by path. Threads
+    /// within each group are ordered newest first, and each label is the
+    /// repository directory's basename.
+    #[must_use]
+    pub fn repo_groups(&self) -> Vec<RepoGroup<'_>> {
+        let Some(snapshot) = self.snapshot() else {
+            return Vec::new();
+        };
+        let mut by_repo: BTreeMap<&str, Vec<&ThreadSummary>> = BTreeMap::new();
+        for thread in &snapshot.threads {
+            by_repo
+                .entry(thread.repo.as_str())
+                .or_default()
+                .push(thread);
+        }
+        for threads in by_repo.values_mut() {
+            threads.sort_by(|left, right| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| right.id.cmp(&left.id))
+            });
+        }
+        let mut pinned_seen = BTreeSet::new();
+        let mut groups = Vec::with_capacity(by_repo.len().max(snapshot.pinned_repos.len()));
+        for repo in &snapshot.pinned_repos {
+            let repo = repo.as_str();
+            if !pinned_seen.insert(repo) {
+                continue;
+            }
+            let threads = by_repo.remove(repo).unwrap_or_default();
+            groups.push(RepoGroup {
+                repo,
+                label: repo_label(repo),
+                pinned: true,
+                threads,
+            });
+        }
+        let mut remaining: Vec<(&str, Vec<&ThreadSummary>)> = by_repo.into_iter().collect();
+        remaining.sort_by(|(left_repo, left_threads), (right_repo, right_threads)| {
+            let left_activity = left_threads
+                .first()
+                .map_or(i64::MIN, |thread| thread.updated_at);
+            let right_activity = right_threads
+                .first()
+                .map_or(i64::MIN, |thread| thread.updated_at);
+            right_activity
+                .cmp(&left_activity)
+                .then_with(|| left_repo.cmp(right_repo))
+        });
+        groups.extend(remaining.into_iter().map(|(repo, threads)| RepoGroup {
+            repo,
+            label: repo_label(repo),
+            pinned: false,
+            threads,
+        }));
+        groups
+    }
+
+    /// Loaded detail and entries for an open thread.
+    #[must_use]
+    pub fn thread(&self, id: &ThreadId) -> Option<&ThreadView> {
+        self.threads.get(id).map(Arc::as_ref)
+    }
+
+    pub(crate) fn loaded_thread_ids(&self) -> Vec<ThreadId> {
+        self.threads.keys().cloned().collect()
+    }
+
+    pub(crate) fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+        let snapshot = Arc::new(snapshot);
+        self.threads.retain(|thread_id, view| {
+            let Some(summary) = snapshot
+                .threads
+                .iter()
+                .find(|summary| &summary.id == thread_id)
+            else {
+                return false;
+            };
+            let view = Arc::make_mut(view);
+            Arc::make_mut(&mut view.detail).summary.clone_from(summary);
+            true
+        });
+        self.snapshot = Some(snapshot);
+    }
+
+    pub(crate) fn insert_thread(&mut self, id: ThreadId, view: ThreadView) {
+        self.threads.insert(id, Arc::new(view));
+    }
+
+    pub(crate) fn remove_thread(&mut self, id: &ThreadId) {
+        self.threads.remove(id);
+        if let Some(snapshot) = &mut self.snapshot {
+            let snapshot = Arc::make_mut(snapshot);
+            snapshot.threads.retain(|summary| &summary.id != id);
+        }
+    }
+
+    pub(crate) fn unload_thread(&mut self, id: &ThreadId) {
+        self.threads.remove(id);
+    }
+
+    pub(crate) fn update_detail(&mut self, id: &ThreadId, detail: ThreadDetail) {
+        if let Some(view) = self.threads.get_mut(id) {
+            Arc::make_mut(view).update_detail(detail);
+        }
+    }
+
+    pub(crate) fn apply_turn(&mut self, turn: TurnSummary) -> bool {
+        let Some(view) = self.threads.get_mut(&turn.thread_id) else {
+            return false;
+        };
+        Arc::make_mut(view).apply_turn(turn);
+        true
+    }
+
+    pub(crate) fn upsert_entry(&mut self, entry: Entry) -> bool {
+        let thread_id = entry.thread_id.clone();
+        let Some(view) = self.threads.get_mut(&thread_id) else {
+            return false;
+        };
+        Arc::make_mut(view).upsert_entry(entry)
+    }
+
+    pub(crate) fn push_delta(
+        &mut self,
+        thread_id: &ThreadId,
+        entry_id: EntryId,
+        kind: DeltaKind,
+        chunk: &str,
+    ) -> bool {
+        let Some(view) = self.threads.get_mut(thread_id) else {
+            return false;
+        };
+        Arc::make_mut(view).push_delta(entry_id, kind, chunk);
+        true
+    }
+
+    pub(crate) fn prepend_page(
+        &mut self,
+        id: &ThreadId,
+        entries: Vec<Entry>,
+        turns: Vec<TurnSummary>,
+        has_more_older: bool,
+    ) {
+        if let Some(view) = self.threads.get_mut(id) {
+            Arc::make_mut(view).prepend_page(entries, turns, has_more_older);
+        }
+    }
+
+    pub(crate) fn apply_live(
+        &mut self,
+        thread_id: &ThreadId,
+        state: ThreadLiveState,
+        available_options: Option<Vec<HarnessOption>>,
+        commands: Option<Vec<SlashCommand>>,
+    ) {
+        let status = state.status();
+        let pending_question = match state {
+            ThreadLiveState::WaitingQuestion { question } => Some(question),
+            ThreadLiveState::Idle | ThreadLiveState::Working | ThreadLiveState::Error => None,
+        };
+        if let Some(snapshot) = &mut self.snapshot {
+            let snapshot = Arc::make_mut(snapshot);
+            if let Some(summary) = snapshot
+                .threads
+                .iter_mut()
+                .find(|summary| &summary.id == thread_id)
+            {
+                summary.status = status;
+            }
+        }
+        let Some(view) = self.threads.get_mut(thread_id) else {
             return;
         };
-        let overlay = self.edits.entry(id).or_insert_with(|| Overlay {
-            value: server.clone(),
-            pending: Vec::new(),
-        });
-        overlay.pending.push(PendingEdit {
-            ticket,
-            field,
-            acknowledged: None,
-        });
-        overlay.project(server, self.rev);
+        let view = Arc::make_mut(view);
+        let detail = Arc::make_mut(&mut view.detail);
+        detail.summary.status = status;
+        detail.pending_question = pending_question;
+        if let Some(options) = available_options {
+            detail.available_options = options;
+        }
+        if let Some(commands) = commands {
+            detail.commands = commands;
+        }
+        if matches!(status, ThreadStatus::Idle | ThreadStatus::Error) {
+            view.overlay.clear();
+        }
     }
 
-    /// An accepted write supersedes earlier intentions for the same field.
-    pub fn acknowledge_thread_edit(&mut self, ticket: Ticket, rev: u64) {
-        for overlay in self.edits.values_mut() {
-            let mut accepted = Vec::new();
-            for edit in &mut overlay.pending {
-                if edit.ticket == ticket {
-                    edit.acknowledged = Some(rev);
-                    accepted.push(std::mem::discriminant(&edit.field));
-                }
+    pub(crate) fn clear_overlays(&mut self) {
+        for view in self.threads.values_mut() {
+            let view = Arc::make_mut(view);
+            if !view.overlay.is_empty() {
+                view.overlay.clear();
             }
-            overlay.pending.retain(|edit| {
-                edit.ticket >= ticket || !accepted.contains(&std::mem::discriminant(&edit.field))
-            });
-        }
-        self.advance_rev(self.rev);
-    }
-
-    /// Revert just the rejected write.
-    pub(crate) fn finish_thread_edit(&mut self, ticket: Ticket) {
-        for overlay in self.edits.values_mut() {
-            overlay.pending.retain(|edit| edit.ticket != ticket);
-        }
-        self.advance_rev(self.rev);
-    }
-
-    /// Drops every optimistic edit after a disconnect.
-    pub fn clear_thread_edits(&mut self) {
-        self.edits.clear();
-    }
-
-    /// Mutable lookup for a stored thread summary by id.
-    pub fn summary_mut(&mut self, id: ThreadId) -> Option<&mut ThreadSummary> {
-        self.threads.get_mut(&id)
-    }
-
-    /// Thread summaries in display order.
-    pub fn threads(&self) -> impl Iterator<Item = &ThreadSummary> {
-        self.thread_order.iter().filter_map(|id| self.summary(*id))
-    }
-
-    /// Number of cached threads.
-    #[must_use]
-    pub fn thread_count(&self) -> usize {
-        self.threads.len()
-    }
-
-    // ----- Drafts ------------------------------------------------------
-
-    /// One saved draft's directory entry.
-    #[must_use]
-    pub fn draft_summary(&self, id: DraftId) -> Option<&viz_protocol::DraftSummary> {
-        self.draft_summaries.get(&id)
-    }
-
-    // ----- Tasks -------------------------------------------------------
-
-    /// Inserts or updates one delegated task (newest first on insert).
-    fn upsert_child(&mut self, task: ChildThread) {
-        if let Some(existing) = self.delegated.iter_mut().find(|item| item.id == task.id) {
-            *existing = task;
-        } else {
-            self.delegated.insert(0, task);
         }
     }
+}
 
-    /// Cached delegated tasks.
-    #[must_use]
-    pub fn delegated(&self) -> &[ChildThread] {
-        &self.delegated
-    }
+/// Cursor describing the oldest loaded entry, used when paging backwards.
+pub(crate) fn older_cursor(entries: &[Entry]) -> Option<EntryCursor> {
+    entries
+        .first()
+        .map(|entry| EntryCursor::Before { seq: entry.seq })
+}
+
+fn repo_label(repo: &str) -> &str {
+    let trimmed = repo.trim_end_matches('/');
+    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if name.is_empty() { repo } else { name }
 }

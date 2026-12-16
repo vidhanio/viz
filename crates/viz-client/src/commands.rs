@@ -1,22 +1,11 @@
-//! The commands viz runs itself, in one table shared by both clients.
-//!
-//! A [`CommandSpec`] holds what a command is called (its palette title, slash
-//! name, aliases, argument hint, and description) and which [`Surface`]s
-//! offer it. Each client keeps one exhaustive `match CommandId` that performs
-//! it; nothing here runs a command. Harness slash commands are separate: a
-//! viz command shadows a harness command of the same name or alias on a
-//! surface that types it.
+//! Slash commands shared by both clients.
 
 use viz_protocol::{SlashCommand, ThreadSummary};
-
-use crate::triage::{Shelf, ThreadTriage as _};
 
 /// A command viz runs itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
     New,
-    NewScratch,
-    Resume,
     Search,
     Model,
     Thinking,
@@ -25,71 +14,84 @@ pub enum CommandId {
     Branch,
     Attach,
     Detach,
-    Env,
     Name,
     Session,
     Diff,
     Agents,
-    Parent,
     Cancel,
     Continue,
-    Copy,
     Stop,
-    Settle,
-    Read,
     Archive,
+    Unread,
     Delete,
-    AddProject,
-    Projects,
-    Sidebar,
-    Inspector,
-    Hotkeys,
-    Quit,
 }
 
 /// Where a command is offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
-    /// The terminal client's `/` commands.
     TuiSlash,
-    /// The desktop command palette.
-    DesktopPalette,
-    /// The desktop composer's `/` completion.
     DesktopSlash,
+    DesktopPalette,
 }
 
 impl Surface {
-    /// Whether the surface takes typed `/name` commands.
     const fn is_slash(self) -> bool {
         matches!(self, Self::TuiSlash | Self::DesktopSlash)
     }
 }
 
-/// How a command is named and described, and where it is offered.
-#[derive(Debug)]
+/// Names, descriptions, and availability of one command.
+#[derive(Debug, Clone, Copy)]
 pub struct CommandSpec {
     pub id: CommandId,
-    /// Imperative title for lists such as the palette ("Settle thread").
-    /// [`CommandId::title`] adjusts toggles to the thread's state.
     pub title: &'static str,
-    /// Name typed after `/`, when it has one.
     pub slash: Option<&'static str>,
     pub aliases: &'static [&'static str],
-    /// The arguments it takes, if any. Completing a command with arguments
-    /// waits for them instead of running it.
     pub args: Option<&'static str>,
     pub description: &'static str,
     pub surfaces: &'static [Surface],
 }
 
 impl CommandSpec {
-    /// Whether the spec is offered on `surface`.
+    const fn slash(
+        id: CommandId,
+        title: &'static str,
+        slash: &'static str,
+        description: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            slash: Some(slash),
+            aliases: &[],
+            args: None,
+            description,
+            surfaces: ALL,
+        }
+    }
+
+    const fn aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    const fn args(mut self, args: &'static str) -> Self {
+        self.args = Some(args);
+        self
+    }
+
+    const fn surfaces(mut self, surfaces: &'static [Surface]) -> Self {
+        self.surfaces = surfaces;
+        self
+    }
+
+    /// Whether this command is offered on `surface`.
     #[must_use]
     pub fn on(&self, surface: Surface) -> bool {
         self.surfaces.contains(&surface)
     }
 
-    /// Whether `name` is the slash name or an alias.
+    /// Whether `name` matches the slash name or an alias.
     #[must_use]
     pub fn named(&self, name: &str) -> bool {
         self.slash
@@ -105,395 +107,218 @@ use Surface::{DesktopPalette as PALETTE, DesktopSlash as DESKTOP, TuiSlash as TU
 
 const ALL: &[Surface] = &[TUI, PALETTE, DESKTOP];
 const TUI_ONLY: &[Surface] = &[TUI];
-const PALETTE_ONLY: &[Surface] = &[PALETTE];
 const DESKTOP_ONLY: &[Surface] = &[PALETTE, DESKTOP];
+
+const NEW: CommandSpec =
+    CommandSpec::slash(CommandId::New, "New thread", "new", "Start a new thread")
+        .aliases(&["clear"]);
+const SEARCH: CommandSpec = CommandSpec::slash(
+    CommandId::Search,
+    "Search transcripts",
+    "search",
+    "Search every thread's transcript",
+)
+.aliases(&["find"])
+.args("<text>")
+.surfaces(TUI_ONLY);
+const MODEL: CommandSpec = CommandSpec::slash(
+    CommandId::Model,
+    "Choose model",
+    "model",
+    "Choose the harness and model",
+)
+.aliases(&["harness", "agent"]);
+const THINKING: CommandSpec = CommandSpec::slash(
+    CommandId::Thinking,
+    "Choose thinking level",
+    "thinking",
+    "Choose the thinking level",
+)
+.aliases(&["effort"])
+.surfaces(TUI_ONLY);
+const SETTINGS: CommandSpec = CommandSpec::slash(
+    CommandId::HarnessSettings,
+    "Harness options",
+    "settings",
+    "Change the harness's other options",
+)
+.aliases(&["options"])
+.surfaces(TUI_ONLY);
+const WORKTREE: CommandSpec = CommandSpec::slash(
+    CommandId::Worktree,
+    "Switch worktree",
+    "worktree",
+    "Switch, create, or remove a worktree",
+)
+.aliases(&["checkout"])
+.surfaces(TUI_ONLY);
+const BRANCH: CommandSpec = CommandSpec::slash(
+    CommandId::Branch,
+    "Worktree from branch",
+    "branch",
+    "Create a worktree from a local or remote branch",
+)
+.aliases(&["branches"])
+.surfaces(TUI_ONLY);
+const ATTACH: CommandSpec = CommandSpec::slash(
+    CommandId::Attach,
+    "Attach file",
+    "attach",
+    "Attach a local file to the next prompt",
+)
+.args("<path>")
+.surfaces(TUI_ONLY);
+const DETACH: CommandSpec = CommandSpec::slash(
+    CommandId::Detach,
+    "Remove attachment",
+    "detach",
+    "Remove a pending attachment",
+)
+.surfaces(TUI_ONLY);
+const NAME: CommandSpec = CommandSpec::slash(
+    CommandId::Name,
+    "Rename thread",
+    "name",
+    "Rename this thread",
+)
+.aliases(&["rename", "title"])
+.args("<title>")
+.surfaces(TUI_ONLY);
+const SESSION: CommandSpec = CommandSpec::slash(
+    CommandId::Session,
+    "Thread details",
+    "session",
+    "Show this thread's details",
+)
+.aliases(&["info"])
+.surfaces(TUI_ONLY);
+const DIFF: CommandSpec = CommandSpec::slash(
+    CommandId::Diff,
+    "Show changes",
+    "diff",
+    "Show the working tree's changes and patches",
+)
+.aliases(&["changes"])
+.surfaces(TUI_ONLY);
+const AGENTS: CommandSpec = CommandSpec::slash(
+    CommandId::Agents,
+    "Subagents",
+    "agents",
+    "Open a subagent or inspect its task",
+)
+.aliases(&["subagents", "tasks"])
+.surfaces(TUI_ONLY);
+const CANCEL: CommandSpec = CommandSpec::slash(
+    CommandId::Cancel,
+    "Cancel subagent task",
+    "cancel",
+    "Cancel a subagent, terminal, or tool call without stopping the turn",
+)
+.surfaces(TUI_ONLY);
+const CONTINUE: CommandSpec = CommandSpec::slash(
+    CommandId::Continue,
+    "Continue",
+    "continue",
+    "Ask the agent to pick up where its last turn stopped",
+)
+.aliases(&["retry"])
+.surfaces(TUI_ONLY);
+const STOP: CommandSpec = CommandSpec::slash(
+    CommandId::Stop,
+    "Stop response",
+    "stop",
+    "Stop the running turn",
+);
+const ARCHIVE: CommandSpec = CommandSpec::slash(
+    CommandId::Archive,
+    "Archive thread",
+    "archive",
+    "Archive this thread",
+);
+const UNREAD: CommandSpec = CommandSpec::slash(
+    CommandId::Unread,
+    "Mark thread unread",
+    "unread",
+    "Mark this thread read or unread",
+)
+.aliases(&["read"])
+.surfaces(DESKTOP_ONLY);
+const DELETE: CommandSpec = CommandSpec::slash(
+    CommandId::Delete,
+    "Delete thread",
+    "delete",
+    "Delete this thread",
+);
 
 /// Every command, in palette and completion order.
 pub const COMMANDS: &[CommandSpec] = &[
-    CommandSpec {
-        id: CommandId::New,
-        title: "New thread",
-        slash: Some("new"),
-        aliases: &["clear"],
-        args: None,
-        description: "Start a new thread",
-        surfaces: ALL,
-    },
-    CommandSpec {
-        id: CommandId::AddProject,
-        title: "Add project",
-        slash: None,
-        aliases: &[],
-        args: None,
-        description: "Add a folder as a project",
-        surfaces: PALETTE_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Projects,
-        title: "Browse projects",
-        slash: None,
-        aliases: &[],
-        args: None,
-        description: "Browse and manage projects",
-        surfaces: PALETTE_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Resume,
-        title: "Switch thread",
-        slash: Some("resume"),
-        aliases: &["threads"],
-        args: None,
-        description: "Switch to another thread",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Search,
-        title: "Search transcripts",
-        slash: Some("search"),
-        aliases: &["find"],
-        args: Some("<text>"),
-        description: "Search every thread's transcript",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Model,
-        title: "Choose model",
-        slash: Some("model"),
-        aliases: &["harness", "agent"],
-        args: None,
-        description: "Choose the harness and model",
-        surfaces: ALL,
-    },
-    CommandSpec {
-        id: CommandId::Thinking,
-        title: "Choose thinking level",
-        slash: Some("thinking"),
-        aliases: &["effort"],
-        args: None,
-        description: "Choose the thinking level",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::HarnessSettings,
-        title: "Harness options",
-        slash: Some("settings"),
-        aliases: &["options"],
-        args: None,
-        description: "Change the harness's other options",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Worktree,
-        title: "Switch worktree",
-        slash: Some("worktree"),
-        aliases: &["checkout"],
-        args: None,
-        description: "Switch, create, or remove a worktree",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Branch,
-        title: "Worktree from branch",
-        slash: Some("branch"),
-        aliases: &["branches"],
-        args: None,
-        description: "Create a worktree from a local or remote branch",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Attach,
-        title: "Attach file",
-        slash: Some("attach"),
-        aliases: &[],
-        args: Some("<path>"),
-        description: "Attach a local file to the next prompt",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Detach,
-        title: "Remove attachment",
-        slash: Some("detach"),
-        aliases: &[],
-        args: None,
-        description: "Remove a pending attachment",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Env,
-        title: "Switch environment",
-        slash: Some("env"),
-        aliases: &["environment", "environments"],
-        args: None,
-        description: "Switch to another environment",
-        surfaces: ALL,
-    },
-    CommandSpec {
-        id: CommandId::NewScratch,
-        title: "New thread without a project",
-        slash: None,
-        aliases: &[],
-        args: None,
-        description: "Start a thread outside any project",
-        surfaces: PALETTE_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Sidebar,
-        title: "Toggle sidebar",
-        slash: None,
-        aliases: &[],
-        args: None,
-        description: "Show or hide the sidebar",
-        surfaces: PALETTE_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Inspector,
-        title: "Toggle inspector",
-        slash: None,
-        aliases: &[],
-        args: None,
-        description: "Show or hide the inspector",
-        surfaces: PALETTE_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Name,
-        title: "Rename thread",
-        slash: Some("name"),
-        aliases: &["rename", "title"],
-        args: Some("<title>"),
-        description: "Rename this thread",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Session,
-        title: "Thread details",
-        slash: Some("session"),
-        aliases: &["info"],
-        args: None,
-        description: "Show this thread's details",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Diff,
-        title: "Show changes",
-        slash: Some("diff"),
-        aliases: &["changes"],
-        args: None,
-        description: "Show the working tree's changes and patches",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Agents,
-        title: "Subagents",
-        slash: Some("agents"),
-        aliases: &["subagents", "tasks"],
-        args: None,
-        description: "Open a subagent or inspect its task",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Parent,
-        title: "Go to parent thread",
-        slash: Some("parent"),
-        aliases: &["back"],
-        args: None,
-        description: "Return to the thread that started this one",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Cancel,
-        title: "Cancel subagent task",
-        slash: Some("cancel"),
-        aliases: &[],
-        args: None,
-        description: "Cancel a subagent, terminal, or tool call without stopping the turn",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Continue,
-        title: "Continue",
-        slash: Some("continue"),
-        aliases: &["retry"],
-        args: None,
-        description: "Ask the agent to pick up where its last turn stopped",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Copy,
-        title: "Copy last answer",
-        slash: Some("copy"),
-        aliases: &[],
-        args: None,
-        description: "Copy the last answer to the clipboard",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Settle,
-        title: "Settle thread",
-        slash: Some("settle"),
-        aliases: &["done"],
-        args: None,
-        description: "Mark this thread done",
-        surfaces: ALL,
-    },
-    CommandSpec {
-        id: CommandId::Read,
-        title: "Mark thread unread",
-        slash: Some("unread"),
-        aliases: &["read"],
-        args: None,
-        description: "Mark this thread read or unread",
-        surfaces: DESKTOP_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Archive,
-        title: "Archive thread",
-        slash: Some("archive"),
-        aliases: &[],
-        args: None,
-        description: "Archive this thread",
-        surfaces: ALL,
-    },
-    CommandSpec {
-        id: CommandId::Delete,
-        title: "Delete thread",
-        slash: Some("delete"),
-        aliases: &[],
-        args: None,
-        description: "Delete this thread",
-        surfaces: ALL,
-    },
-    CommandSpec {
-        id: CommandId::Stop,
-        title: "Stop response",
-        slash: Some("stop"),
-        aliases: &[],
-        args: None,
-        description: "Stop the running turn",
-        surfaces: ALL,
-    },
-    CommandSpec {
-        id: CommandId::Hotkeys,
-        title: "Keyboard shortcuts",
-        slash: Some("hotkeys"),
-        aliases: &["help", "keys"],
-        args: None,
-        description: "Show keyboard shortcuts",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Quit,
-        title: "Quit",
-        slash: Some("quit"),
-        aliases: &["exit", "q"],
-        args: None,
-        description: "Leave viz; the thread keeps running",
-        surfaces: TUI_ONLY,
-    },
+    NEW, SEARCH, MODEL, THINKING, SETTINGS, WORKTREE, BRANCH, ATTACH, DETACH, NAME, SESSION, DIFF,
+    AGENTS, CANCEL, CONTINUE, STOP, ARCHIVE, UNREAD, DELETE,
 ];
+
+/// Parsed `/command args` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedCommand<'a> {
+    pub command: CommandId,
+    pub args: &'a str,
+}
 
 impl CommandId {
     /// This command's row in [`COMMANDS`].
-    ///
-    /// # Panics
-    ///
-    /// Never: a test checks every id has exactly one row.
     #[must_use]
-    pub fn spec(self) -> &'static CommandSpec {
-        COMMANDS
-            .iter()
-            .find(|spec| spec.id == self)
-            .expect("every command has a spec")
+    pub const fn spec(self) -> &'static CommandSpec {
+        match self {
+            Self::New => &NEW,
+            Self::Search => &SEARCH,
+            Self::Model => &MODEL,
+            Self::Thinking => &THINKING,
+            Self::HarnessSettings => &SETTINGS,
+            Self::Worktree => &WORKTREE,
+            Self::Branch => &BRANCH,
+            Self::Attach => &ATTACH,
+            Self::Detach => &DETACH,
+            Self::Name => &NAME,
+            Self::Session => &SESSION,
+            Self::Diff => &DIFF,
+            Self::Agents => &AGENTS,
+            Self::Cancel => &CANCEL,
+            Self::Continue => &CONTINUE,
+            Self::Stop => &STOP,
+            Self::Archive => &ARCHIVE,
+            Self::Unread => &UNREAD,
+            Self::Delete => &DELETE,
+        }
     }
 
-    /// The title for `thread`'s current state: toggles read as what they
-    /// will do ("Reopen thread" for a settled one).
+    /// The title for `thread`'s current state, so toggles describe their action
+    /// ("Unarchive thread" for an archived thread).
     #[must_use]
-    pub fn title(self, thread: Option<&ThreadSummary>) -> &'static str {
+    pub const fn title(self, thread: Option<&ThreadSummary>) -> &'static str {
         match (self, thread) {
-            (Self::Settle, Some(thread)) if thread.shelf() == Shelf::Settled => "Reopen thread",
-            (Self::Read, Some(thread)) if thread.lifecycle.unread => "Mark thread read",
-            (Self::Archive, Some(thread)) if thread.lifecycle.archived => "Unarchive thread",
+            (Self::Archive, Some(thread)) if thread.archived => "Unarchive thread",
+            (Self::Unread, Some(thread)) if thread.unread => "Mark thread read",
             _ => self.spec().title,
         }
     }
-
-    /// Whether the command can run now.
-    #[must_use]
-    pub fn available(self, cx: &CommandContext<'_>) -> bool {
-        match self {
-            Self::Sidebar | Self::Hotkeys | Self::Quit => true,
-            Self::Inspector => cx.selected,
-            _ if !cx.connected => false,
-            Self::New => !cx.drafting,
-            Self::Model | Self::Thinking | Self::HarnessSettings => cx.can_pick_model,
-            Self::Projects => cx.has_projects,
-            Self::Env => cx.environments > 1,
-            Self::Settle => cx
-                .open()
-                .is_some_and(|thread| thread.shelf() != Shelf::Working),
-            Self::Read | Self::Archive | Self::Delete | Self::Name | Self::Session => {
-                cx.open().is_some()
-            }
-            Self::Stop => cx.selected && cx.busy,
-            Self::NewScratch
-            | Self::AddProject
-            | Self::Resume
-            | Self::Search
-            | Self::Worktree
-            | Self::Branch
-            | Self::Attach
-            | Self::Detach
-            | Self::Diff
-            | Self::Agents
-            | Self::Parent
-            | Self::Cancel
-            | Self::Continue
-            | Self::Copy => true,
-        }
-    }
 }
 
-/// What [`CommandId::available`] needs to know about the client.
-#[derive(Debug, Clone, Copy, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts a client reports about its own state"
-)]
-pub struct CommandContext<'a> {
-    pub connected: bool,
-    /// A thread or draft is selected.
-    pub selected: bool,
-    /// The selection is an unsent draft.
-    pub drafting: bool,
-    /// The selected thread, when it is a real thread.
-    pub thread: Option<&'a ThreadSummary>,
-    pub busy: bool,
-    pub has_projects: bool,
-    pub can_pick_model: bool,
-    pub environments: usize,
-}
-
-impl<'a> CommandContext<'a> {
-    /// The selected thread when it is open, not a draft.
-    fn open(&self) -> Option<&'a ThreadSummary> {
-        self.thread.filter(|_| !self.drafting)
-    }
-}
-
-/// The commands offered on `surface`, in table order.
+/// Commands offered on `surface`, in table order.
 pub fn on(surface: Surface) -> impl Iterator<Item = &'static CommandSpec> {
     COMMANDS.iter().filter(move |spec| spec.on(surface))
 }
 
-/// Parses `/name args` into a command offered on `surface` and its
-/// arguments.
+/// Parses `/name args` into a command offered on `surface` and its arguments.
 #[must_use]
-pub fn parse(text: &str, surface: Surface) -> Option<(CommandId, &str)> {
+pub fn parse(text: &str, surface: Surface) -> Option<ParsedCommand<'_>> {
     let rest = text.strip_prefix('/')?;
     let (name, args) = rest
         .split_once(char::is_whitespace)
         .map_or((rest, ""), |(name, args)| (name, args.trim()));
-    lookup(name, surface).map(|spec| (spec.id, args))
+    let spec = lookup(name, surface)?;
+    Some(ParsedCommand {
+        command: spec.id,
+        args,
+    })
 }
 
 /// The command typed as `name` (without `/`) on `surface`.

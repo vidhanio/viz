@@ -87,11 +87,9 @@
               (craneLib.fileset.commonCargoSources ./.)
               ./.cargo/config.toml
               ./clippy.toml
-              ./crates/viz-config/themes
+              ./crates/viz-client/themes
               ./crates/viz-desktop/icons
               ./crates/viz-server/migrations
-              ./crates/viz-client/migrations
-              ./crates/viz-client/sqlx.toml
             ];
           };
           commonArgs = {
@@ -132,16 +130,13 @@
           };
           headlessArtifacts = craneLib.buildDepsOnly (headlessArgs // { doCheck = false; });
 
-          # The `sqlx` query macros check against disposable SQLite databases
-          # built from each crate's migrations under `dir`.
+          # The `sqlx` query macros check against a disposable SQLite database
+          # built from the server migrations under `dir`.
           sqlxDatabases = dir: ''
             export DATABASE_URL="sqlite:${dir}/sqlx-server.sqlite3"
-            export CLIENT_DATABASE_URL="sqlite:${dir}/sqlx-client.sqlite3"
-            rm -f "${dir}/sqlx-server.sqlite3"* "${dir}/sqlx-client.sqlite3"*
+            rm -f "${dir}/sqlx-server.sqlite3"*
             sqlx database create --database-url "$DATABASE_URL"
             sqlx migrate run --database-url "$DATABASE_URL" --source crates/viz-server/migrations
-            sqlx database create --database-url "$CLIENT_DATABASE_URL"
-            sqlx migrate run --database-url "$CLIENT_DATABASE_URL" --source crates/viz-client/migrations
           '';
           sqlxPreBuild = sqlxDatabases "$TMPDIR";
           desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });

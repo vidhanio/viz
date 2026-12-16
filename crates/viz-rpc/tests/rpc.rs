@@ -21,7 +21,8 @@ use viz_rpc::{
     Client, Connection, Endpoint, Error, JsonCodec, MAX_FRAME_BYTES, SocketPath, encode_message,
     protocol::{
         DeltaKind, EntryId, ErrorCode, Event, FileContent, Hello, NoticeLevel, PROTOCOL_VERSION,
-        Request, Response, RpcError, ThreadId, WireMessage,
+        Request, Response, RpcError, ThreadDetail, ThreadId, ThreadStatus, ThreadSummary,
+        WireMessage,
     },
 };
 
@@ -164,8 +165,39 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
                         .expect("reply hello");
                 }
                 Request::ThreadSubscribe { id } => {
+                    let detail = ThreadDetail {
+                        summary: ThreadSummary {
+                            id: id.clone(),
+                            title: "Thread".into(),
+                            repo: "/repo".into(),
+                            cwd: "/repo".into(),
+                            worktree: None,
+                            harness: None,
+                            model: None,
+                            parent: None,
+                            bot: None,
+                            archived: false,
+                            unread: false,
+                            status: ThreadStatus::Idle,
+                            updated_at: 0,
+                        },
+                        options: std::collections::BTreeMap::default(),
+                        available_options: Vec::new(),
+                        commands: Vec::new(),
+                        pending_question: None,
+                        running_turn: None,
+                        queued_turns: Vec::new(),
+                    };
                     responder
-                        .ok(incoming.id, Response::Ok)
+                        .ok(
+                            incoming.id,
+                            Response::ThreadSubscribed {
+                                detail: Box::new(detail),
+                                entries: Vec::new(),
+                                turns: Vec::new(),
+                                has_more: false,
+                            },
+                        )
                         .await
                         .expect("reply subscribe");
                     events
@@ -214,7 +246,19 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
             id: thread_id.clone(),
         })
         .await?;
-    assert_eq!(subscribed, Response::Ok);
+    let Response::ThreadSubscribed {
+        detail,
+        entries,
+        turns,
+        has_more,
+    } = subscribed
+    else {
+        panic!("unexpected subscribe response: {subscribed:?}");
+    };
+    assert_eq!(detail.summary.id, thread_id);
+    assert_eq!(entries.len(), 0);
+    assert_eq!(turns.len(), 0);
+    assert!(!has_more);
 
     for sub in [&mut sub_one, &mut sub_two] {
         let first = time::timeout(Duration::from_secs(2), sub.recv()).await??;

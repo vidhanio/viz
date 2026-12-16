@@ -20,7 +20,6 @@ pub struct ClientConfig {
 
 impl ClientConfig {
     /// Resolves the selected environment, defaulting to this machine.
-    ///
     /// # Errors
     /// Returns configuration or socket resolution errors.
     pub fn endpoint(&self, config: Option<&Path>) -> Result<Endpoint, ResolveEndpointError> {

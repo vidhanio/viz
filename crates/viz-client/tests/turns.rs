@@ -1,0 +1,94 @@
+//! Integration tests for shared turn grouping.
+
+mod support;
+
+use support::{sample_entry, sample_turn};
+use viz_client::{
+    group_turns,
+    protocol::{EntryData, EntryId, ThreadId, TurnId, TurnOrigin},
+};
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture covers multiple turns and entries without a turn"
+)]
+fn groups_entries_by_turn_and_attaches_summaries() {
+    let thread_id = ThreadId::new();
+    let first_turn = TurnId::new();
+    let second_turn = TurnId::new();
+    let first = sample_turn(
+        &thread_id,
+        first_turn.clone(),
+        1,
+        viz_client::protocol::TurnStatus::Completed,
+        "one",
+    );
+    let second = sample_turn(
+        &thread_id,
+        second_turn.clone(),
+        2,
+        viz_client::protocol::TurnStatus::Running,
+        "two",
+    );
+    let entries = vec![
+        sample_entry(
+            1,
+            EntryId::new(),
+            thread_id.clone(),
+            Some(first_turn.clone()),
+            EntryData::Prompt {
+                text: "one".into(),
+                attachments: Vec::new(),
+                origin: TurnOrigin::User,
+            },
+        ),
+        sample_entry(
+            2,
+            EntryId::new(),
+            thread_id.clone(),
+            Some(first_turn.clone()),
+            EntryData::Text {
+                text: "answer".into(),
+            },
+        ),
+        sample_entry(
+            3,
+            EntryId::new(),
+            thread_id.clone(),
+            None,
+            EntryData::Compaction {
+                summary: "compacted".into(),
+            },
+        ),
+        sample_entry(
+            4,
+            EntryId::new(),
+            thread_id,
+            Some(second_turn.clone()),
+            EntryData::Text {
+                text: "working".into(),
+            },
+        ),
+    ];
+    let turns = [first, second];
+    let groups = group_turns(&entries, &turns);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].turn_id, Some(&first_turn));
+    assert_eq!(
+        groups[0].summary.map(|summary| &summary.id),
+        Some(&first_turn)
+    );
+    assert_eq!(groups[0].entries.len(), 2);
+    assert_eq!(groups[1].turn_id, None);
+    assert!(groups[1].summary.is_none());
+    assert_eq!(groups[1].entries.len(), 1);
+    assert_eq!(groups[2].turn_id, Some(&second_turn));
+    assert_eq!(
+        groups[2].summary.map(|summary| &summary.id),
+        Some(&second_turn)
+    );
+    assert_eq!(groups[2].entries.len(), 1);
+    assert_eq!(groups[0].summary.map(|summary| summary.seq), Some(1));
+    assert_eq!(groups[2].summary.map(|summary| summary.seq), Some(2));
+}
