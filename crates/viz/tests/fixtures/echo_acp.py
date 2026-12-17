@@ -29,6 +29,9 @@ class TurnFailure(Exception):
 
 
 system_prompt = ""
+# How the last system prompt arrived: `acp` (`systemPrompt` on session/new,
+# load, or resume) or `prompt` (a `<system>` block leading the first prompt).
+system_via = None
 # The selected model; `deep` alone offers thinking levels.
 model = "echo"
 effort = "high"
@@ -118,7 +121,7 @@ def config_options():
 
 def dispatch(method, params):
     global system_prompt, model, effort, speed, additional_dirs, subagents_advertised, last_session_id
-    global restored_by, open_question
+    global restored_by, open_question, system_via
     if V2 and method == "initialize" and params.get("protocolVersion", 0) >= 2:
         return v2_initialize()
     if V2 and method in V2_METHODS:
@@ -187,6 +190,7 @@ def dispatch(method, params):
         cwds[session] = params.get("cwd")
         last_session_id = session
         restored_by = "resume"
+        take_system_prompt(params)
         return {"configOptions": config_options()}
     if method == "session/load" and loadable:
         session = params["sessionId"]
@@ -210,6 +214,7 @@ def dispatch(method, params):
         cwds[session] = params.get("cwd")
         last_session_id = session
         restored_by = "load"
+        take_system_prompt(params)
         if RESUME == "load":
             # A live report right after the answer, which must not be muted.
             after_response.append(lambda: update(session, {
@@ -244,17 +249,16 @@ def dispatch(method, params):
             last_session_id = response["sessionId"]
             cwds[last_session_id] = params.get("cwd")
             additional_dirs = list(params.get("additionalDirectories") or [])
-            system_prompt = "".join(
-                block["text"]
-                for block in (params.get("systemPrompt") or {}).get("content", [])
-                if block["type"] == "text"
-            )
+            take_system_prompt(params)
         return response
     if method == "session/prompt":
         last_session_id = params["sessionId"]
         prompt = "".join(
             block["text"] for block in params["prompt"] if block["type"] == "text"
         )
+        if prompt.startswith("<system>\n") and "\n</system>\n\n" in prompt:
+            told, prompt = prompt.removeprefix("<system>\n").split("\n</system>\n\n", 1)
+            system_prompt, system_via = told, "prompt"
         if PROMPT_LOG:
             with open(PROMPT_LOG, "a") as file:
                 file.write(json.dumps({"session": params["sessionId"], "prompt": prompt}) + "\n")
@@ -449,6 +453,8 @@ def dispatch(method, params):
             })
             print("fixture crashed on purpose", file=sys.stderr, flush=True)
             os._exit(3)
+        if prompt == "system-prompt":
+            prompt = f"via={system_via}\n{system_prompt}"
         if prompt == "restored-by":
             prompt = f"restored={restored_by}"
         if prompt == "open-question":
@@ -803,6 +809,20 @@ def shell(session_id, command):
         text=True,
     )
     return f"exit={done.returncode}\n{done.stdout}{done.stderr}"
+
+
+def take_system_prompt(params):
+    """Records the `systemPrompt` a session request carries, if any."""
+    global system_prompt, system_via
+    given = params.get("systemPrompt")
+    if given is None:
+        return
+    if given.get("mode") != "append":
+        raise ValueError(f"unexpected systemPrompt mode {given.get('mode')}")
+    system_prompt = "".join(
+        block["text"] for block in given.get("content", []) if block["type"] == "text"
+    )
+    system_via = "acp"
 
 
 def update(session_id, body):

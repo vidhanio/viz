@@ -19,7 +19,7 @@ use agent_client_protocol::{
             RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
             SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionId,
             SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-            SetSessionConfigOptionResponse, TextContent, TextResourceContents,
+            SetSessionConfigOptionResponse, SystemPrompt, TextContent, TextResourceContents,
         },
     },
 };
@@ -44,6 +44,9 @@ pub struct SessionSetup {
     pub cwd: PathBuf,
     pub resume: Option<String>,
     pub seed: Option<String>,
+    /// Instructions for the agent: sent as the ACP system prompt when the
+    /// harness takes one, else ahead of a fresh session's first prompt.
+    pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub options: BTreeMap<String, OptionValue>,
     /// Extra environment for the harness process, set over its configured
@@ -199,7 +202,8 @@ pub struct Session {
     id: SessionId,
     link: Link,
     accepts: PromptCapabilities,
-    seed: Option<String>,
+    /// Text the first prompt of a fresh session leads with.
+    preamble: Option<String>,
     gate: Gate,
     _stop: DropGuard,
 }
@@ -308,13 +312,40 @@ struct Opening<'a> {
     link: &'a Link,
     agent: AgentCapabilities,
     cwd: &'a Path,
+    /// The system prompt, when the harness takes one over ACP.
+    system_prompt: Option<SystemPrompt>,
 }
-impl Opening<'_> {
+impl<'a> Opening<'a> {
+    /// Opens sessions with `system_prompt` over ACP when the agent takes one;
+    /// returns the system prompt it could not send.
+    fn new(
+        link: &'a Link,
+        agent: AgentCapabilities,
+        cwd: &'a Path,
+        system_prompt: Option<String>,
+    ) -> (Self, Option<String>) {
+        let (system_prompt, unsent) = match system_prompt {
+            Some(text) if agent.session_capabilities.system_prompt.is_some() => {
+                let content = vec![ContentBlock::Text(TextContent::new(text))];
+                (Some(SystemPrompt::new(content)), None)
+            }
+            unsent => (None, unsent),
+        };
+        let opening = Self {
+            link,
+            agent,
+            cwd,
+            system_prompt,
+        };
+        (opening, unsent)
+    }
+
     async fn restore(&self, id: &str) -> Option<SessionId> {
         let id = SessionId::new(id);
         let mut failures = Vec::new();
         if self.agent.session_capabilities.resume.is_some() {
-            let request = ResumeSessionRequest::new(id.clone(), self.cwd);
+            let request = ResumeSessionRequest::new(id.clone(), self.cwd)
+                .system_prompt(self.system_prompt.clone());
             let report = self
                 .link
                 .report_options(|resumed: &ResumeSessionResponse| resumed.config_options.as_ref());
@@ -324,7 +355,8 @@ impl Opening<'_> {
             }
         }
         if self.agent.load_session {
-            let request = LoadSessionRequest::new(id.clone(), self.cwd);
+            let request = LoadSessionRequest::new(id.clone(), self.cwd)
+                .system_prompt(self.system_prompt.clone());
             let report = self
                 .link
                 .report_options(|loaded: &LoadSessionResponse| loaded.config_options.as_ref());
@@ -354,7 +386,7 @@ impl Opening<'_> {
     }
 
     async fn create(&self) -> Result<SessionId, agent_client_protocol::Error> {
-        let request = NewSessionRequest::new(self.cwd);
+        let request = NewSessionRequest::new(self.cwd).system_prompt(self.system_prompt.clone());
         let report = self
             .link
             .report_options(|created: &NewSessionResponse| created.config_options.as_ref());
@@ -448,11 +480,8 @@ impl Session {
             .client_capabilities(capabilities)
             .client_info(Implementation::new("viz", env!("CARGO_PKG_VERSION")));
         let agent = link.call(initialize, |_, _| {}).await?.agent_capabilities;
-        let opening = Opening {
-            link: &link,
-            agent,
-            cwd: &setup.cwd,
-        };
+        let (opening, unsent_system_prompt) =
+            Opening::new(&link, agent, &setup.cwd, setup.system_prompt);
         let restored = match &setup.resume {
             Some(id) => opening.restore(id).await,
             None => None,
@@ -483,18 +512,33 @@ impl Session {
             }));
         opening.select(&id, desired).await;
         let accepts = opening.agent.prompt_capabilities;
-        let seed = matches!(origin, Origin::Created)
-            .then_some(setup.seed)
-            .flatten();
+        let preamble = match origin {
+            Origin::Created => Self::preamble(unsent_system_prompt, setup.seed),
+            Origin::Restored => None,
+        };
         link.inbox.send(Inbound::Stage(Stage::Ready(origin)));
         Ok(Self {
             id,
             link,
             accepts,
-            seed,
+            preamble,
             gate,
             _stop: stop,
         })
+    }
+
+    /// What a fresh session's first prompt leads with: the system prompt the
+    /// harness could not take over ACP, then the earlier transcript.
+    fn preamble(system_prompt: Option<String>, seed: Option<String>) -> Option<String> {
+        let system_prompt = system_prompt.map(|text| format!("<system>\n{text}\n</system>\n\n"));
+        let seed = seed.map(|seed| {
+            format!(
+                "<context>\nThis conversation continues from an earlier session whose \
+                 transcript follows.\n\n{seed}\n</context>\n\n"
+            )
+        });
+        let preamble: String = system_prompt.into_iter().chain(seed).collect();
+        (!preamble.is_empty()).then_some(preamble)
     }
 
     fn value(value: &OptionValue) -> agent_client_protocol::v1::schema::SessionConfigOptionValue {
@@ -520,12 +564,11 @@ impl Session {
     pub fn prompt(&mut self, input: PromptInput) -> Result<(), Error> {
         self.gate.start()?;
         self.link.inbox.send(Inbound::TurnStarted);
-        let text = match self.seed.take() {
-            Some(seed) => format!(
-                "<context>\nThis conversation continues from an earlier session whose \
-                 transcript follows.\n\n{seed}\n</context>\n\n{}",
-                input.text
-            ),
+        let text = match self.preamble.take() {
+            Some(mut preamble) => {
+                preamble.push_str(&input.text);
+                preamble
+            }
             None => input.text,
         };
         let blocks = std::iter::once(ContentBlock::Text(TextContent::new(text)))

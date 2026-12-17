@@ -62,31 +62,13 @@ impl Sandbox {
         for subdir in ["home", "xdg-config", "xdg-state", "xdg-runtime"] {
             fs::create_dir(root.join(subdir)).context("create sandbox directory")?;
         }
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.join("config.toml");
-        let mut harness_args = Self::coverage_env()
-            .into_iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>();
-        harness_args.push("python3".to_owned());
-        harness_args.push(
-            fixture
-                .to_str()
-                .context("fixture path is not UTF-8")?
-                .to_owned(),
-        );
-        let harness_args = harness_args
-            .iter()
-            .map(serde_json::to_string)
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .join(", ");
         let text = format!(
-            "[server]\nenvironment = {}\nsocket = {}\nstate_dir = {}\n\n\
-             [server.harnesses.echo]\nname = \"Echo fixture\"\ncommand = \"env\"\nargs = [{}]\n",
+            "[server]\nenvironment = {}\nsocket = {}\nstate_dir = {}\n\n{}",
             serde_json::to_string(environment)?,
             toml_string(&socket)?,
             toml_string(&state)?,
-            harness_args,
+            Self::fixture_harness("echo", "Echo fixture", &[])?,
         );
         fs::write(&config, text).context("write sandbox config")?;
         let log = root.join("server.log");
@@ -98,6 +80,33 @@ impl Sandbox {
             log,
             daemon: None,
         })
+    }
+
+    /// A `[server.harnesses.<id>]` table running the echo fixture with
+    /// `fixture_args`, for configs that declare more than the default `echo`.
+    pub fn fixture_harness(id: &str, name: &str, fixture_args: &[&str]) -> Result<String> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+        let mut args = Self::coverage_env()
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>();
+        args.push("python3".to_owned());
+        args.push(
+            fixture
+                .to_str()
+                .context("fixture path is not UTF-8")?
+                .to_owned(),
+        );
+        args.extend(fixture_args.iter().map(|arg| (*arg).to_owned()));
+        let args = args
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join(", ");
+        Ok(format!(
+            "[server.harnesses.{id}]\nname = {}\ncommand = \"env\"\nargs = [{args}]\n",
+            serde_json::to_string(name)?
+        ))
     }
 
     fn spawn_daemon(&mut self) -> Result<()> {

@@ -48,6 +48,13 @@ const STREAM_INTERVAL: Duration = Duration::from_millis(50);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
+/// What every new harness session is told about viz; `{thread}` is replaced
+/// by the session's thread ID.
+const SYSTEM_PROMPT: &str = "You are running inside viz, which runs coding agents as threads. \
+Your thread ID is {thread} (also in $VIZ_THREAD). Use the `viz` CLI from your shell to work \
+with viz: `viz --help` lists commands, `viz agent --help` spawns and manages subagents \
+(child threads you can wait on and answer), `viz remind --help` schedules bot reminders, \
+and `viz search <query>` searches every thread's transcript.";
 
 /// Configured harnesses and their default permission policies.
 #[derive(Debug, Clone, Default)]
@@ -1545,6 +1552,11 @@ impl Actor {
         true
     }
 
+    /// The viz system prompt for this thread's harness sessions.
+    fn system_prompt(&self) -> String {
+        SYSTEM_PROMPT.replace("{thread}", self.thread_id.as_str())
+    }
+
     /// Environment for this thread's harness: `viz` commands an agent runs
     /// act as this thread on this daemon.
     fn harness_env(&self) -> BTreeMap<String, String> {
@@ -1582,6 +1594,7 @@ impl Actor {
             cwd: PathBuf::from(stored.summary.cwd),
             resume: stored.session_id,
             seed: None,
+            system_prompt: Some(self.system_prompt()),
             model: stored.summary.model,
             options: stored.options,
             env: self.harness_env(),
