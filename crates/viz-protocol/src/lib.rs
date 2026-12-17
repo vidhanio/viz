@@ -3,7 +3,6 @@
 
 pub mod ids;
 pub mod rpc;
-pub mod tools;
 pub mod types;
 
 pub use crate::{

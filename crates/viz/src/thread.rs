@@ -7,7 +7,6 @@ use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
 use viz_protocol::{
     EntryCursor, PermissionPolicy, QuestionAnswer, Request, RequestId, Response, ThreadId,
-    tools::AnswerInput,
 };
 
 use crate::{
@@ -312,21 +311,34 @@ pub struct AnswerArgs {
     cancel: bool,
 }
 impl AnswerArgs {
+    /// The request and its answer.
+    ///
+    /// # Errors
+    /// Fails when more than one kind of answer is chosen or a field is given
+    /// twice.
     pub(crate) fn resolve(&self) -> Result<(RequestId, QuestionAnswer)> {
-        let fields = self
-            .fields
-            .iter()
-            .chain(self.json_fields.iter())
-            .cloned()
-            .collect();
-        let answer = AnswerInput {
-            option: self.option.clone(),
-            fields,
-            decline: self.decline,
-            cancel: self.cancel,
+        let has_fields = !self.fields.is_empty() || !self.json_fields.is_empty();
+        let choices = [self.option.is_some(), has_fields, self.decline, self.cancel];
+        if choices.iter().filter(|chosen| **chosen).count() > 1 {
+            return Err(Error::InvalidInput("contradictory answer choices".into()));
         }
-        .resolve()
-        .map_err(Error::InvalidInput)?;
+        let answer = if self.cancel {
+            QuestionAnswer::Cancel
+        } else if self.decline {
+            QuestionAnswer::Decline
+        } else if let Some(option_id) = self.option.clone() {
+            QuestionAnswer::Permission { option_id }
+        } else {
+            let mut fields = BTreeMap::new();
+            for (name, value) in self.fields.iter().chain(&self.json_fields) {
+                if fields.insert(name.clone(), value.clone()).is_some() {
+                    return Err(Error::InvalidInput(format!(
+                        "answer field {name} given more than once"
+                    )));
+                }
+            }
+            QuestionAnswer::Accept { fields }
+        };
         Ok((self.request.clone(), answer))
     }
 }

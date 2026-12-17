@@ -1,4 +1,4 @@
-//! Black-box delegation, bot wakeup, and ACP-hosted MCP tests.
+//! Black-box delegation, bot wakeup, and harness-run CLI tests.
 
 use std::{
     fs,
@@ -207,77 +207,6 @@ fn local_subagents_spawn_list_wait_send_answer_and_cancel() -> Result<()> {
     let (code, outcome) = sandbox.json_status(&["agent", "wait", &cancel_id, "--timeout", "20"])?;
     ensure_eq(&code, &CANCELLED_EXIT, "cancelled wait exit")?;
     ensure_eq(&outcome["status"], &json!("cancelled"), "cancelled status")?;
-    Ok(())
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one ACP-hosted MCP tool round trip reads in order"
-)]
-fn acp_hosted_mcp_tools_act_as_the_session_thread() -> Result<()> {
-    let sandbox = Sandbox::start_configured("test", |root| {
-        let env_file = root.join("mcp-env");
-        fs::write(&env_file, "acp\n")?;
-        Ok(format!(
-            "[server.harnesses.echo.env]\nECHO_ACP_MCP = {{ file = {} }}\n",
-            serde_json::to_string(env_file.to_str().context("env path UTF-8")?)?
-        ))
-    })?;
-    let work = sandbox.work_str();
-    let parent = launch_thread(&sandbox, &work, "MCP parent")?;
-
-    sandbox.json(&["thread", "send", &parent, "mcp tools"])?;
-    let outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
-    let answer = outcome["answer"].as_str().context("mcp tools answer")?;
-    for tool in [
-        "agent_spawn",
-        "agent_list",
-        "agent_show",
-        "agent_send",
-        "agent_wait",
-        "agent_answer",
-        "agent_cancel",
-        "remind",
-        "reminders",
-        "cancel_reminder",
-        "search",
-    ] {
-        ensure!(answer.contains(tool), "missing tool {tool}: {answer}");
-    }
-
-    let spawn = r#"{"prompt":"from acp mcp","title":"MCP child","key":"mcp-key"}"#;
-    sandbox.json(&[
-        "thread",
-        "send",
-        &parent,
-        &format!("mcp agent_spawn {spawn}"),
-    ])?;
-    let outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
-    ensure!(
-        outcome["answer"]
-            .as_str()
-            .is_some_and(|answer| answer.contains("MCP child")),
-        "mcp spawn answer: {outcome}"
-    );
-    let listed = sandbox.json(&["agent", "list", "--parent", &parent])?;
-    let children = listed.as_array().context("mcp child list")?;
-    ensure_eq(&children.len(), &1, "mcp child count")?;
-    ensure_eq(
-        &children[0]["title"],
-        &json!("MCP child"),
-        "mcp child title",
-    )?;
-    let child_id = children[0]["child"]["thread_id"]
-        .as_str()
-        .context("mcp child id")?
-        .to_owned();
-    let outcome = sandbox.json(&["agent", "wait", &child_id, "--timeout", "20"])?;
-    ensure_eq(
-        &outcome["answer"],
-        &json!("echo: from acp mcp"),
-        "mcp child answer",
-    )?;
     Ok(())
 }
 
@@ -622,42 +551,6 @@ fn peer_bot_home_wakes_when_remote_child_finishes() -> Result<()> {
     ensure!(
         home_wakeup_done(&page, &child_id, "Peer wake", "echo: peer wake task"),
         "peer wakeup missing: {page}"
-    );
-    Ok(())
-}
-
-#[test]
-fn server_sessions_get_tools_over_stdio_fallback_when_acp_unavailable() -> Result<()> {
-    let sandbox = Sandbox::start()?;
-    let work = sandbox.work_str();
-    let parent = launch_thread(&sandbox, &work, "Stdio MCP parent")?;
-    sandbox.json(&["thread", "send", &parent, "mcp tools"])?;
-    let outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
-    let answer = outcome["answer"]
-        .as_str()
-        .context("stdio mcp tools answer")?;
-    for tool in [
-        "agent_spawn",
-        "agent_list",
-        "agent_show",
-        "agent_send",
-        "agent_wait",
-        "agent_answer",
-        "agent_cancel",
-        "remind",
-        "reminders",
-        "cancel_reminder",
-        "search",
-    ] {
-        ensure!(answer.contains(tool), "missing tool {tool}: {answer}");
-    }
-    sandbox.json(&["thread", "send", &parent, "mcp agent_list {}"])?;
-    let outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
-    ensure!(
-        outcome["answer"]
-            .as_str()
-            .is_some_and(|answer| answer.contains("children")),
-        "stdio mcp agent_list answer: {outcome}"
     );
     Ok(())
 }
@@ -1010,69 +903,6 @@ fn hung_peer_does_not_block_unrelated_local_spawn() -> Result<()> {
         total < Duration::from_secs(10),
         "hung peer spawn was not bounded: {total:?}"
     );
-    Ok(())
-}
-
-#[test]
-fn hosted_mcp_empty_form_answer_matches_cli() -> Result<()> {
-    let sandbox = Sandbox::start_configured("test", |root| {
-        let env_file = root.join("mcp-env");
-        fs::write(&env_file, "acp\n")?;
-        Ok(format!(
-            "[server.harnesses.echo.env]\nECHO_ACP_MCP = {{ file = {} }}\n",
-            serde_json::to_string(env_file.to_str().context("env path UTF-8")?)?
-        ))
-    })?;
-    let work = sandbox.work_str();
-    let parent = launch_thread(&sandbox, &work, "MCP parent")?;
-
-    let child = spawn_child(&sandbox, &parent, "MCP empty", "mcp-empty", "ask-empty")?;
-    let child_id = child_thread(&child)?;
-    let (code, question) = sandbox.json_status(&["agent", "wait", &child_id, "--timeout", "20"])?;
-    ensure_eq(&code, &QUESTION_EXIT, "hosted mcp question exit")?;
-    let request = question["question"]["id"]
-        .as_str()
-        .context("hosted mcp request id")?
-        .to_owned();
-    let args = json!({
-        "child": child_id,
-        "request_id": request,
-        "fields": {},
-    });
-    sandbox.json(&[
-        "thread",
-        "send",
-        &parent,
-        &format!("mcp agent_answer {args}"),
-    ])?;
-    let parent_outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
-    ensure_eq(
-        &parent_outcome["status"],
-        &json!("completed"),
-        "hosted mcp parent turn",
-    )?;
-    let outcome = sandbox.json(&["agent", "wait", &child_id, "--timeout", "20"])?;
-    ensure_eq(
-        &outcome["answer"],
-        &json!("echo: empty accept"),
-        "hosted mcp empty form answer",
-    )?;
-
-    let cli_child = spawn_child(&sandbox, &parent, "CLI empty", "cli-empty", "ask-empty")?;
-    let cli_id = child_thread(&cli_child)?;
-    let (code, question) = sandbox.json_status(&["agent", "wait", &cli_id, "--timeout", "20"])?;
-    ensure_eq(&code, &QUESTION_EXIT, "cli question exit")?;
-    let request = question["question"]["id"]
-        .as_str()
-        .context("cli request id")?
-        .to_owned();
-    sandbox.json(&["agent", "answer", &cli_id, &request])?;
-    let outcome = sandbox.json(&["agent", "wait", &cli_id, "--timeout", "20"])?;
-    ensure_eq(
-        &outcome["answer"],
-        &json!("echo: empty accept"),
-        "cli empty form answer",
-    )?;
     Ok(())
 }
 

@@ -10,10 +10,8 @@ publish.workspace = true
 [dependencies]
 agent-client-protocol = { workspace = true, features = [
   "unstable_end_turn_token_usage",
-  "unstable_mcp_over_acp",
 ] }
 base64.workspace = true
-rmcp = { workspace = true, features = ["server"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -33,7 +31,6 @@ viz-protocol.workspace = true
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
-rmcp = { workspace = true, features = ["server"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

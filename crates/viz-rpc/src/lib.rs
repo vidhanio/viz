@@ -4,7 +4,6 @@
 mod client;
 mod error;
 pub mod frame;
-pub mod mcp;
 mod server;
 pub mod tailnet;
 
@@ -15,6 +14,5 @@ pub use crate::{
     client::Client,
     error::{Error, Result},
     frame::{JsonCodec, MAX_FRAME_BYTES, decode_message, encode_message},
-    mcp::McpService,
     server::{Connection, EventSender, IncomingRequest, Responder},
 };

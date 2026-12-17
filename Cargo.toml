@@ -45,7 +45,6 @@ process-wrap = { version = "11", default-features = false, features = [
   "process-group",
 ] }
 proptest = "1"
-rmcp = { version = "3", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = [
@@ -59,7 +58,6 @@ sqlx = { version = "0.9", default-features = false, features = [
   "sqlx-toml",
 ] }
 rustix = "1"
-schemars = "1"
 sd-notify = "0.5"
 secrecy = { version = "0.10", features = ["serde"] }
 serenity = { version = "0.12", default-features = false }

@@ -3,7 +3,7 @@
 viz runs persistent ACP threads on one or more configured environments. Threads can delegate tasks locally or to another server; each environment runs its own harnesses and stores its own history.
 
 - Server: Rust, Tokio, and SQLite via SQLx. Server and Rust clients share their Serde wire types.
-- Clients: Rust terminal client on [Ratatui](https://ratatui.rs) and crossterm, plus the `viz` CLI and MCP bridge. The desktop app is not part of this release.
+- Clients: Rust terminal client on [Ratatui](https://ratatui.rs) and crossterm, plus the `viz` CLI. The desktop app is not part of this release.
 - One binary, `viz`: `viz server`, `viz tui` (the default), and one-shot commands.
 
 Status: early.
@@ -43,7 +43,7 @@ Status: early.
 
 - A thread can delegate a self-contained task to a child thread, optionally in a new worktree or on another environment. Nothing is pushed into the parent: it waits on or lists its child threads by thread ID to read results, sees when a child is waiting on a question, and answers it wherever the child runs. A parent can cancel its subagents by thread ID.
 - Environments link to peers over the owner’s tailnet. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
-- Agents drive viz through MCP tools. Each session gets a `viz` MCP server, carried over its ACP connection when the harness supports that and otherwise run as `viz mcp`, bound to its thread by a proof only its server can mint, so every tool acts as that thread: `agent_spawn | agent_send | agent_list | agent_show | agent_wait | agent_question | agent_answer | agent_cancel` start and manage its own subagents, and `environments_list` shows where they can delegate. A one-line system prompt (sent ahead of the first message when a harness cannot take one) tells the agent its thread ID and environment.
+- Agents drive viz through the `viz` CLI from their shell tool. The server sets `VIZ_THREAD` (and `VIZ_CONFIG` when it was started with an explicit config) in every harness process, so `viz agent spawn | list` default to the calling thread as parent, `viz remind add` to the calling bot, and every command reaches the daemon that ran the harness.
 
 ### Clients
 

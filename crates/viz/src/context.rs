@@ -75,11 +75,6 @@ impl Context {
         Self::open(endpoint, remote, Output::new(json)).await
     }
 
-    pub async fn connect_mcp(config: Option<PathBuf>, on: Option<String>) -> Result<Self> {
-        let (endpoint, remote) = Self::resolve_endpoint(config.as_deref(), on.as_deref())?;
-        Self::open(endpoint, remote, Output::new(false)).await
-    }
-
     /// The thread whose harness runs this command, from `$VIZ_THREAD`.
     fn harness_thread() -> Result<Option<ThreadId>> {
         let Some(value) = std::env::var_os(THREAD_ENV) else {
@@ -110,11 +105,6 @@ impl Context {
 
     pub async fn request(&self, request: Request) -> Result<Response> {
         Ok(self.client.call(request).await?)
-    }
-
-    #[must_use]
-    pub fn mcp_service(&self, thread: ThreadId) -> viz_rpc::McpService {
-        viz_rpc::McpService::ready(self.client.clone(), self.hello.environment.clone(), thread)
     }
 
     pub async fn snapshot(&self) -> Result<WorkspaceSnapshot> {

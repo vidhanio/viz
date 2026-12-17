@@ -76,7 +76,6 @@ pub struct ThreadsConfig {
     pub harnesses: Harnesses,
     pub idle_timeout: Duration,
     pub cancel_grace: Duration,
-    pub tools: crate::tools::ThreadTools,
     pub worktrees: ManagedWorktrees,
     /// The daemon's config file when one was chosen explicitly, passed to
     /// harnesses as `$VIZ_CONFIG` so their `viz` commands reach this daemon.
@@ -1586,7 +1585,6 @@ impl Actor {
             model: stored.summary.model,
             options: stored.options,
             env: self.harness_env(),
-            tools: Some(self.settings.tools.mcp_tools(&self.thread_id)),
         };
         let future = Box::pin(async move {
             let input = prepare_input(store.clone(), thread_id.clone(), prompt).await?;

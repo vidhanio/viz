@@ -3,26 +3,14 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Duration,
 };
 
-use rmcp::{
-    ErrorData, RoleServer, ServerHandler,
-    model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    },
-    service::RequestContext,
-};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use viz_acp::{
-    Attachment, Error, Events, HarnessConfig, HarnessEvent, McpStdio, McpTools, PendingQuestion,
-    PromptInput, Session, SessionSetup, TurnEnd,
+    Attachment, Error, Events, HarnessConfig, HarnessEvent, PendingQuestion, PromptInput, Session,
+    SessionSetup, TurnEnd,
 };
 use viz_protocol::{
     DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, PermissionChoice,
@@ -84,7 +72,6 @@ impl Harnessed {
             model: None,
             options: BTreeMap::new(),
             env: BTreeMap::new(),
-            tools: None,
         };
         setup(&mut session_setup);
         let (session, events) = Session::open(harness, session_setup)
@@ -1398,149 +1385,6 @@ async fn session_reports_become_events() {
     );
 }
 
-/// viz's tools as the test's MCP server.
-#[derive(Debug, Clone)]
-struct Tools {
-    cancelled: Arc<AtomicBool>,
-}
-
-#[expect(
-    clippy::unused_async_trait_impl,
-    reason = "rmcp's handler methods are futures; these answer at once"
-)]
-impl ServerHandler for Tools {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        let schema = Arc::new(JsonObject::from_iter([(
-            "type".to_owned(),
-            json!("object"),
-        )]));
-        let tool = |name, description| Tool::new(name, description, Arc::clone(&schema));
-        Ok(ListToolsResult::with_all_items(vec![
-            tool("agent_list", "Lists subagents"),
-            tool("agent_wait", "Waits for a subagent"),
-            tool("whoami", "Names the server"),
-        ]))
-    }
-
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        if request.name.as_ref() == "agent_wait" {
-            context.ct.cancelled().await;
-            self.cancelled.store(true, Ordering::Release);
-        }
-        let text = format!("acp {}", request.name);
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
-    }
-}
-
-/// A minimal stdio MCP server that names the tool it was called with and
-/// the thread in its environment.
-const STDIO_SERVER: &str = r#"
-import json, os, sys
-for line in sys.stdin:
-    message = json.loads(line)
-    if "id" not in message:
-        continue
-    if message["method"] == "initialize":
-        result = {
-            "protocolVersion": message["params"]["protocolVersion"],
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "stdio", "version": "1"},
-        }
-    else:
-        name = message["params"]["name"]
-        text = f"stdio {name} {os.environ['VIZ_THREAD']}"
-        result = {"content": [{"type": "text", "text": text}]}
-    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
-"#;
-
-fn mcp_tools() -> McpTools {
-    mcp_tools_with(Arc::new(AtomicBool::new(false)))
-}
-
-fn mcp_tools_with(cancelled: Arc<AtomicBool>) -> McpTools {
-    McpTools::new(
-        Tools { cancelled },
-        McpStdio {
-            command: "python3".into(),
-            args: vec!["-c".to_owned(), STDIO_SERVER.to_owned()],
-            env: vec![("VIZ_THREAD".to_owned(), "thr_test".to_owned())],
-        },
-    )
-}
-
-#[tokio::test]
-async fn mcp_tools_are_served_over_acp() {
-    let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_MCP=acp"]), |setup| {
-        setup.tools = Some(mcp_tools());
-    })
-    .await;
-
-    assert_eq!(
-        text(&harnessed.turn("mcp tools").await),
-        "echo: agent_list agent_wait whoami"
-    );
-    assert_eq!(
-        text(&harnessed.turn("mcp whoami {}").await),
-        "echo: acp whoami"
-    );
-}
-
-#[tokio::test]
-async fn mcp_tools_fall_back_to_a_stdio_subprocess() {
-    let mut harnessed = Harnessed::open(&fixture(&[]), |setup| {
-        setup.tools = Some(mcp_tools());
-    })
-    .await;
-
-    assert_eq!(
-        text(&harnessed.turn("mcp whoami {}").await),
-        "echo: stdio whoami thr_test"
-    );
-}
-
-#[tokio::test]
-async fn mcp_request_cancellation_stops_the_handler_and_allows_the_next_request() {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_MCP=acp"]), |setup| {
-        setup.tools = Some(mcp_tools_with(Arc::clone(&cancelled)));
-    })
-    .await;
-
-    assert_eq!(
-        text(&harnessed.turn("mcp-cancel-wait thr_child").await),
-        "echo: wait=error -32800 list=acp agent_list"
-    );
-    let observed = tokio::time::timeout(PATIENCE, async {
-        while !cancelled.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    assert!(
-        observed.is_ok(),
-        "the cancelled handler observed its cancellation"
-    );
-}
-
-#[test]
-fn mcp_debug_output_redacts_environment_values() {
-    let debug = format!("{:?}", mcp_tools());
-    assert!(!debug.contains("thr_test"), "{debug}");
-    assert!(debug.contains("VIZ_THREAD"), "{debug}");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crashed_harness_fails_the_turn_then_exits_and_stays_terminal() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
@@ -1661,7 +1505,6 @@ async fn a_harness_that_fails_to_start_reports_its_stderr() {
         model: None,
         options: BTreeMap::new(),
         env: BTreeMap::new(),
-        tools: None,
     };
 
     let error = Session::open(&harness, setup)
@@ -1760,7 +1603,6 @@ async fn dropping_an_open_future_kills_the_harness() {
         model: None,
         options: BTreeMap::new(),
         env: BTreeMap::new(),
-        tools: None,
     };
     let opened = tokio::time::timeout(Duration::from_secs(1), Session::open(&harness, setup));
     assert!(

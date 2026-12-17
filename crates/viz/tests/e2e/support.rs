@@ -2,13 +2,13 @@
 
 use std::{
     fs,
-    io::{self, BufRead as _, BufReader, Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     os::{
         fd::{AsRawFd as _, FromRawFd as _},
         unix::{net::UnixStream, process::CommandExt as _},
     },
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -413,92 +413,11 @@ impl Sandbox {
         ensure!(code == 0, "viz --json {args:?} exited {code}: {value}");
         Ok(value)
     }
-
-    pub fn mcp(&self, thread: &str) -> Result<McpProcess> {
-        let log = fs::OpenOptions::new()
-            .append(true)
-            .open(&self.log)
-            .context("open daemon log for mcp stderr")?;
-        let mut command = self.base_command();
-        command
-            .arg("--config")
-            .arg(&self.config)
-            .arg("mcp")
-            .arg("--thread")
-            .arg(thread);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(log));
-        let mut child = command.spawn().context("spawn viz mcp")?;
-        let stdin = child.stdin.take().context("mcp stdin")?;
-        let stdout = child.stdout.take().context("mcp stdout")?;
-        Ok(McpProcess {
-            child,
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-            next: 0,
-        })
-    }
 }
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
         self.stop_daemon();
-    }
-}
-
-pub struct McpProcess {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    next: u64,
-}
-
-impl McpProcess {
-    pub fn request(&mut self, method: &str, params: &Value) -> Result<Value> {
-        self.next += 1;
-        let id = self.next;
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let stdin = self.stdin.as_mut().context("mcp stdin is closed")?;
-        writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
-        stdin.flush()?;
-        loop {
-            let mut line = String::new();
-            let read = self.stdout.read_line(&mut line)?;
-            ensure!(read > 0, "viz mcp closed before answering {method}");
-            let reply: Value = serde_json::from_str(&line)?;
-            if reply.get("id").and_then(Value::as_u64) == Some(id) {
-                return Ok(reply);
-            }
-        }
-    }
-
-    pub fn notify(&mut self, method: &str) -> Result<()> {
-        let notification = serde_json::json!({"jsonrpc": "2.0", "method": method});
-        let stdin = self.stdin.as_mut().context("mcp stdin is closed")?;
-        writeln!(stdin, "{}", serde_json::to_string(&notification)?)?;
-        stdin.flush()?;
-        Ok(())
-    }
-
-    pub fn close(mut self) -> Result<()> {
-        drop(self.stdin.take());
-        let status = self.child.wait().context("wait for viz mcp")?;
-        ensure!(status.success(), "viz mcp exited with {status}");
-        Ok(())
-    }
-}
-
-impl Drop for McpProcess {
-    fn drop(&mut self) {
-        drop(self.child.kill());
-        drop(self.child.wait());
     }
 }
 

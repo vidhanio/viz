@@ -36,8 +36,6 @@ speed = "standard"
 additional_dirs = []
 subagents_advertised = False
 last_session_id = None
-# The MCP servers each session was opened with, by session id.
-mcp_servers = {}
 # Each session's working directory, by session ID.
 cwds = {}
 # Run after the current response is sent, as output with no prompt running.
@@ -45,9 +43,6 @@ after_response = []
 # Failed prompt invocations seen anywhere under this checkout, so a resend is
 # visible to the smoke test even if it reopens the session first.
 ATTEMPTS = os.path.join(os.getcwd(), ".echo-acp-attempts")
-# `acp` when the harness reaches MCP servers over ACP (`mcp/message`), so it
-# takes viz's tools that way and refuses them as a subprocess.
-MCP_OVER_ACP = os.environ.get("ECHO_ACP_MCP") == "acp"
 NO_SYSTEM_PROMPT = "--no-system-prompt" in sys.argv
 # When set, v1 advertises native `session/set_title`; the smoke tests use a
 # prefixed title path to hold there (`before-prompt:<path>`) or report an open
@@ -174,7 +169,6 @@ def dispatch(method, params):
                     "embeddedContext": True,
                 },
                 "sessionCapabilities": session_caps,
-                "mcpCapabilities": {"acp": MCP_OVER_ACP},
             },
         }
     if method == "session/fork":
@@ -182,7 +176,6 @@ def dispatch(method, params):
             raise ValueError("unsupported ACP method: session/fork")
         additional_dirs = list(params.get("additionalDirectories") or [])
         forked = f"fork-{params['sessionId']}-{uuid.uuid4().hex}"
-        mcp_servers[forked] = params.get("mcpServers") or []
         return {"sessionId": forked, "configOptions": config_options()}
     loadable = str(params.get("sessionId", "")).startswith("fork-") or (
         RESUME is not None and str(params.get("sessionId", "")).startswith("echo-")
@@ -191,7 +184,6 @@ def dispatch(method, params):
         if RESUME != "resume" or not loadable:
             raise ValueError("resume failed")
         session = params["sessionId"]
-        mcp_servers[session] = params.get("mcpServers") or []
         cwds[session] = params.get("cwd")
         last_session_id = session
         restored_by = "resume"
@@ -215,7 +207,6 @@ def dispatch(method, params):
                 "configOptions": config_options(),
             })
         additional_dirs = list(params.get("additionalDirectories") or [])
-        mcp_servers[session] = params.get("mcpServers") or []
         cwds[session] = params.get("cwd")
         last_session_id = session
         restored_by = "load"
@@ -251,7 +242,6 @@ def dispatch(method, params):
                 )[0]
             response["sessionId"] = f"echo-{uuid.uuid4().hex}"
             last_session_id = response["sessionId"]
-            mcp_servers[last_session_id] = params.get("mcpServers") or []
             cwds[last_session_id] = params.get("cwd")
             additional_dirs = list(params.get("additionalDirectories") or [])
             system_prompt = "".join(
@@ -314,8 +304,6 @@ def dispatch(method, params):
             os.makedirs(os.path.join(cwd, "memory"), exist_ok=True)
             with open(os.path.join(cwd, "memory", "2026-01-01.md"), "a") as file:
                 file.write("daily note\n")
-            reply = mcp_call(params["sessionId"], "reply", {"text": "flush should not reply"})
-            react = mcp_call(params["sessionId"], "react", {"emoji": "👍"})
             send(
                 {
                     "method": "session/update",
@@ -325,7 +313,7 @@ def dispatch(method, params):
                             "sessionUpdate": "agent_message_chunk",
                             "content": {
                                 "type": "text",
-                                "text": f"flushed notes; reply={reply}; react={react}",
+                                "text": "flushed notes",
                             },
                         },
                     },
@@ -351,13 +339,8 @@ def dispatch(method, params):
                 }
             )
             return {"stopReason": "end_turn"}
-        if prompt == "delegate":
-            delegate(params["sessionId"])
         if prompt.startswith("sh "):
             prompt = shell(params["sessionId"], prompt.removeprefix("sh "))
-        if prompt.startswith("mcp "):
-            name, _, arguments = prompt.removeprefix("mcp ").partition(" ")
-            prompt = mcp_call(params["sessionId"], name, json.loads(arguments or "{}"))
         if prompt.startswith("remember "):
             # Edits a file in the session's directory, as an agent keeping
             # notes does.
@@ -373,14 +356,6 @@ def dispatch(method, params):
             with open(os.path.join(cwds[params["sessionId"]], "MEMORY.md"), "a") as file:
                 file.write("dreamt\n")
             prompt = "dreamt"
-        if prompt.startswith("mcp-cancel-wait "):
-            prompt = mcp_cancel_wait(params["sessionId"], prompt.removeprefix("mcp-cancel-wait "))
-        if prompt == "binding":
-            prompt = viz_binding(params["sessionId"])
-        if prompt == "context":
-            told = "viz tools" in system_prompt
-            inherited = "VIZ_SOCKET" in os.environ
-            prompt = f"thread={own_thread()} told={told} inherited={inherited}"
         if prompt == "auth-required":
             raise AuthRequired("credentials must be renewed")
         if prompt == "ask":
@@ -693,8 +668,6 @@ def dispatch(method, params):
             })
         if prompt.startswith("stream-compact "):
             stream_compact(params["sessionId"], prompt.removeprefix("stream-compact "))
-        if prompt.startswith("interleave-reply "):
-            interleave_reply(params["sessionId"], prompt.removeprefix("interleave-reply "))
         if prompt == "compact-empty":
             update(params["sessionId"], {
                 "sessionUpdate": "compaction_update",
@@ -830,205 +803,6 @@ def shell(session_id, command):
         text=True,
     )
     return f"exit={done.returncode}\n{done.stdout}{done.stderr}"
-
-
-def own_thread():
-    """The thread the system prompt says the agent runs as."""
-    found = re.search(r"as thread (thr_[0-9A-Za-z_-]+)", system_prompt)
-    return found.group(1) if found else None
-
-
-def viz_server(session_id):
-    """The session's `viz` MCP server, or why the harness cannot reach it."""
-    server = next(
-        (server for server in mcp_servers.get(session_id, []) if server.get("name") == "viz"),
-        None,
-    )
-    if server is None:
-        return None, "error: no viz tools"
-    if MCP_OVER_ACP != (server.get("type") == "acp"):
-        return None, f"error: viz tools over {server.get('type')}"
-    return server, None
-
-
-def viz_binding(session_id):
-    """The binding the session's stdio `viz` MCP server was declared with."""
-    server, refused = viz_server(session_id)
-    if refused:
-        return refused
-    env = {variable["name"]: variable["value"] for variable in server.get("env", [])}
-    return env.get("VIZ_BINDING", "error: no binding")
-
-
-def tool_text(reply):
-    """A `tools/call` reply as the agent reads it, led by `error: ` when it
-    failed."""
-    if "error" in reply:
-        return f"error: {reply['error']['message']}"
-    text = "".join(block["text"] for block in reply["result"]["content"])
-    return f"error: {text}" if reply["result"].get("isError") else text
-
-
-def mcp_call(session_id, name, arguments):
-    """Calls viz tool `name` as a harness does: reaches the session's `viz` MCP
-    server, initializes it, and calls the tool. Returns the tool's text, led
-    by `error: ` when it failed."""
-    server, refused = viz_server(session_id)
-    if refused:
-        return refused
-    with mcp_connect(server) as tools:
-        if name == "tools":
-            listed = tools.request("tools/list", {})["result"]["tools"]
-            return " ".join(sorted(tool["name"] for tool in listed))
-        return tool_text(tools.request("tools/call", {"name": name, "arguments": arguments}))
-
-
-def mcp_cancel_wait(session_id, child):
-    """Waits through the session's viz tools on subagent `child`, which keeps
-    running, and cancels the wait; then lists subagents on the same
-    connection. Reports how the wait ended and the listing's text."""
-    server, refused = viz_server(session_id)
-    if refused:
-        return refused
-    with mcp_connect(server) as tools:
-        waiting = tools.send("tools/call", {
-            "name": "agent_wait",
-            "arguments": {"thread": child, "timeout_ms": 120000},
-        })
-        # Let the handler start before cancelling, so cancellation reaches a
-        # running tool rather than an unstarted one.
-        time.sleep(0.1)
-        tools.cancel(waiting)
-        # Over ACP the cancelled request is answered; over stdio it is not,
-        # so the next reply on the connection must be the listing's.
-        if MCP_OVER_ACP:
-            ended = tools.reply(waiting)
-            wait = f"error {ended['error']['code']}" if "error" in ended else "answered"
-        else:
-            wait = "unanswered"
-        listed = tools.request("tools/call", {"name": "agent_list", "arguments": {}})
-    return f"wait={wait} list={tool_text(listed)}"
-
-
-class mcp_connect:
-    """An initialized MCP session with `server`, over ACP or as a stdio
-    subprocess as the harness reaches it."""
-
-    def __init__(self, server):
-        self.transport = mcp_over_acp(server) if MCP_OVER_ACP else mcp_subprocess(server)
-
-    def __enter__(self):
-        self.transport.request("initialize", {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "viz-echo", "version": "1"},
-        })
-        self.transport.notify("notifications/initialized", None)
-        return self.transport
-
-    def __exit__(self, *_):
-        self.transport.close()
-
-
-class mcp_subprocess:
-    """An MCP session with `server` run as a stdio subprocess."""
-
-    def __init__(self, server):
-        env = dict(os.environ)
-        env.update({variable["name"]: variable["value"] for variable in server.get("env", [])})
-        self.process = subprocess.Popen(
-            [server["command"], *server.get("args", [])],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env=env,
-            text=True,
-        )
-        self.next_id = 0
-
-    def close(self):
-        self.process.stdin.close()
-        self.process.wait()
-
-    def write(self, message):
-        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-        self.process.stdin.flush()
-
-    def notify(self, method, params):
-        message = {"method": method}
-        if params is not None:
-            message["params"] = params
-        self.write(message)
-
-    def send(self, method, params):
-        """Sends request `method` and returns its id."""
-        self.next_id += 1
-        self.write({"id": self.next_id, "method": method, "params": params})
-        return self.next_id
-
-    def reply(self, id):
-        """The next message from the server, which must answer `id`."""
-        reply = json.loads(self.process.stdout.readline())
-        if reply.get("id") != id:
-            raise ValueError(f"expected the reply to {id}, got {reply}")
-        return reply
-
-    def request(self, method, params):
-        return self.reply(self.send(method, params))
-
-    def cancel(self, id):
-        self.notify("notifications/cancelled", {"requestId": id})
-
-
-class mcp_over_acp:
-    """An MCP session with `server` over this ACP connection: each MCP
-    message is an `mcp/message` request to the client."""
-
-    next_id = 0
-
-    def __init__(self, server):
-        self.server = server["serverId"]
-
-    def close(self):
-        pass
-
-    def send(self, method, params):
-        """Sends `method` and returns the id of its `mcp/message`."""
-        mcp_over_acp.next_id += 1
-        id = f"mcp-{mcp_over_acp.next_id}"
-        body = {"serverId": self.server, "requestId": id, "method": method}
-        if params is not None:
-            body["params"] = params
-        send({"id": id, "method": "mcp/message", "params": body})
-        return id
-
-    def notify(self, method, params):
-        self.reply(self.send(method, params))
-
-    def reply(self, id):
-        while True:
-            reply = json.loads(next(sys.stdin))
-            if reply.get("id") == id:
-                break
-        if "error" in reply:
-            return {"error": reply["error"]}
-        return reply["result"]
-
-    def request(self, method, params):
-        return self.reply(self.send(method, params))
-
-    def cancel(self, id):
-        send({"method": "$/cancel_request", "params": {"requestId": id}})
-
-
-def delegate(session_id):
-    """Delegates the same task twice through the session's viz tools; the
-    shared key makes the second call return the first task."""
-    for _ in range(2):
-        mcp_call(session_id, "agent_spawn", {
-            "text": "fixture child",
-            "title": "Fixture child",
-            "request_id": "668ebb2f-66a4-4b1a-9aeb-98687394bde8",
-        })
 
 
 def update(session_id, body):
@@ -1455,21 +1229,6 @@ def hold(path):
     open(f"{path}.started", "w").close()
     while not os.path.exists(path):
         time.sleep(0.01)
-
-
-def interleave_reply(session_id, gate):
-    """Streams a thought, waits until the test sees it live, commits an
-    independent bot reply through the MCP tool, then waits again before
-    finishing the turn."""
-    update(session_id, {
-        "sessionUpdate": "agent_thought_chunk",
-        "content": {"type": "text", "text": "pending interleaved thought"},
-    })
-    hold(f"{gate}-thought")
-    reply = mcp_call(session_id, "reply", {"text": "independent reply"})
-    if reply.startswith("error: "):
-        raise ValueError(reply)
-    hold(f"{gate}-reply")
 
 
 def stream_compact(session_id, gate):
@@ -2257,7 +2016,6 @@ def v2_initialize():
         "capabilities": {
             "session": {
                 "prompt": {"image": {}, "audio": {}, "embeddedContext": {}},
-                "mcp": {"stdio": {}},
                 "systemPrompt": {},
                 "additionalDirectories": {},
             }
@@ -2283,7 +2041,6 @@ def v2_new(params):
     sessions = v2_load()
     sessions[session] = {"messages": []}
     v2_save(sessions)
-    mcp_servers[session] = params.get("mcpServers") or []
     cwds[session] = params.get("cwd")
     return {"sessionId": session}
 
@@ -2293,7 +2050,6 @@ def v2_resume(params):
     sessions = v2_load()
     if session not in sessions:
         raise TurnFailure(-32002, f"session not found: {session}")
-    mcp_servers[session] = params.get("mcpServers") or []
     cwds[session] = params.get("cwd")
     if params.get("replayFrom"):
         for message in sessions[session]["messages"]:
@@ -2429,14 +2185,6 @@ def v2_prompt(request):
     if flush_hold and command.startswith("Your context is about to be compacted"):
         hold(flush_hold)
         raise SystemExit(0)
-    reply_react = ""
-    if (
-        os.environ.get("ECHO_ACP_REPLY_ON_RESUME") == "1"
-        and command == "Continue from where you left off."
-    ):
-        reply = mcp_call(session, "reply", {"text": "resume flush reply"})
-        react = mcp_call(session, "react", {"emoji": "👍"})
-        reply_react = f"; reply={reply}; react={react}"
     stop_reason = "end_turn"
     exit_after = None
     if command == "tool-stream":
@@ -2474,7 +2222,7 @@ def v2_prompt(request):
                          "background": []})
         return
     answer_id = f"agent-{uuid.uuid4().hex}"
-    answer = f"echo: {text}{reply_react}"
+    answer = f"echo: {text}"
     update(session, {
         "sessionUpdate": "agent_message_chunk",
         "messageId": answer_id,

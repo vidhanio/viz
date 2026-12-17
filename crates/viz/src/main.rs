@@ -4,7 +4,6 @@ mod completers;
 mod completions;
 mod context;
 mod error;
-mod mcp;
 mod output;
 mod remind;
 mod repo;
@@ -65,12 +64,6 @@ enum Command {
     Env {
         #[command(subcommand)]
         command: catalog::EnvCommand,
-    },
-    /// Serve this thread's viz tools over MCP on stdin and stdout.
-    Mcp {
-        /// Thread identifier these tools act as.
-        #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
-        thread: ThreadId,
     },
     #[command(flatten)]
     Client(ClientCommand),
@@ -175,10 +168,6 @@ fn run(cli: Cli) -> Result<Exit> {
             Ok(Exit::Success)
         }
         Command::Env { command } => command.run(config.as_deref(), json),
-        Command::Mcp { thread } => block_on(async move {
-            mcp::McpBridge::relay(config, on, thread).await?;
-            Ok(Exit::Success)
-        }),
         Command::Client(command) => block_on(async move {
             let context = Context::connect(config, json, on).await?;
             command.run(&context).await

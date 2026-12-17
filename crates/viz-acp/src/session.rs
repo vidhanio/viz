@@ -9,18 +9,17 @@ use agent_client_protocol::{
     Agent, ByteStreams, Client, ConnectTo, JsonRpcRequest,
     schema::ProtocolVersion,
     v1::{
-        ConnectionTo, Responder,
+        ConnectionTo,
         schema::{
             AgentCapabilities, AudioContent, BlobResourceContents, CancelNotification,
             ClientCapabilities, ContentBlock, CreateElicitationRequest, ElicitationCapabilities,
             ElicitationFormCapabilities, EmbeddedResource, EmbeddedResourceResource, ImageContent,
-            Implementation, InitializeRequest, LoadSessionRequest, LoadSessionResponse, McpServer,
-            MessageMcpRequest, MessageMcpResponse, NewSessionRequest, NewSessionResponse,
-            PromptCapabilities, PromptRequest, RequestPermissionRequest, ResumeSessionRequest,
-            ResumeSessionResponse, SessionConfigKind, SessionConfigOption,
-            SessionConfigOptionCategory, SessionId, SessionNotification, SessionUpdate,
-            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, TextContent,
-            TextResourceContents,
+            Implementation, InitializeRequest, LoadSessionRequest, LoadSessionResponse,
+            NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
+            RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
+            SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionId,
+            SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+            SetSessionConfigOptionResponse, TextContent, TextResourceContents,
         },
     },
 };
@@ -36,7 +35,7 @@ use tokio_util::{
 use viz_protocol::{NoticeLevel, OptionValue};
 
 use crate::{
-    Error, Events, HarnessConfig, McpTools,
+    Error, Events, HarnessConfig,
     adapter::{Adapter, Gate, Inbound, Inbox, Origin, Stage},
     harness::Process,
 };
@@ -50,7 +49,6 @@ pub struct SessionSetup {
     /// Extra environment for the harness process, set over its configured
     /// environment.
     pub env: BTreeMap<String, String>,
-    pub tools: Option<McpTools>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptInput {
@@ -211,7 +209,6 @@ struct Driver {
     stdout: ChildStdout,
     inbox: Inbox,
     stop: CancellationToken,
-    tools: Option<McpTools>,
     options: OptionsWatch,
 }
 impl Driver {
@@ -224,11 +221,10 @@ impl Driver {
             stdout,
             inbox,
             stop,
-            tools,
             options,
         } = self;
         let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
-        let connection = Self::connect(transport, &inbox, tools, options, async |connection| {
+        let connection = Self::connect(transport, &inbox, options, async |connection| {
             if connected.send(connection.clone()).is_ok() {
                 connection.incoming_closed().await;
             }
@@ -273,7 +269,6 @@ impl Driver {
     async fn connect(
         transport: impl ConnectTo<Client> + 'static,
         inbox: &Inbox,
-        tools: Option<McpTools>,
         options: OptionsWatch,
         main: impl AsyncFnOnce(ConnectionTo<Agent>) -> Result<(), agent_client_protocol::Error>,
     ) -> Result<(), agent_client_protocol::Error> {
@@ -305,24 +300,6 @@ impl Driver {
                 },
                 agent_client_protocol::on_receive_request!(),
             )
-            .on_receive_request(
-                async move |request: MessageMcpRequest,
-                            responder: Responder<MessageMcpResponse>,
-                            connection| {
-                    let Some(tools) = tools.clone() else {
-                        let error = agent_client_protocol::Error::method_not_found();
-                        return responder.respond_with_error(error);
-                    };
-                    connection.spawn(async move {
-                        let served = responder
-                            .cancellation()
-                            .run_until_cancelled(async { Ok(tools.serve(request).await) })
-                            .await;
-                        responder.respond_with_result(served)
-                    })
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
             .connect_with(transport, main)
             .await
     }
@@ -331,15 +308,13 @@ struct Opening<'a> {
     link: &'a Link,
     agent: AgentCapabilities,
     cwd: &'a Path,
-    mcp_servers: Vec<McpServer>,
 }
 impl Opening<'_> {
     async fn restore(&self, id: &str) -> Option<SessionId> {
         let id = SessionId::new(id);
         let mut failures = Vec::new();
         if self.agent.session_capabilities.resume.is_some() {
-            let request = ResumeSessionRequest::new(id.clone(), self.cwd)
-                .mcp_servers(self.mcp_servers.clone());
+            let request = ResumeSessionRequest::new(id.clone(), self.cwd);
             let report = self
                 .link
                 .report_options(|resumed: &ResumeSessionResponse| resumed.config_options.as_ref());
@@ -349,8 +324,7 @@ impl Opening<'_> {
             }
         }
         if self.agent.load_session {
-            let request =
-                LoadSessionRequest::new(id.clone(), self.cwd).mcp_servers(self.mcp_servers.clone());
+            let request = LoadSessionRequest::new(id.clone(), self.cwd);
             let report = self
                 .link
                 .report_options(|loaded: &LoadSessionResponse| loaded.config_options.as_ref());
@@ -380,7 +354,7 @@ impl Opening<'_> {
     }
 
     async fn create(&self) -> Result<SessionId, agent_client_protocol::Error> {
-        let request = NewSessionRequest::new(self.cwd).mcp_servers(self.mcp_servers.clone());
+        let request = NewSessionRequest::new(self.cwd);
         let report = self
             .link
             .report_options(|created: &NewSessionResponse| created.config_options.as_ref());
@@ -435,7 +409,6 @@ impl Session {
             stdout,
             inbox: inbox.clone(),
             stop,
-            tools: setup.tools.clone(),
             options: options.clone(),
         };
         let driver = tokio::spawn(driver.run(connected));
@@ -477,11 +450,6 @@ impl Session {
         let agent = link.call(initialize, |_, _| {}).await?.agent_capabilities;
         let opening = Opening {
             link: &link,
-            mcp_servers: setup
-                .tools
-                .iter()
-                .map(|tools| tools.declare(agent.mcp_capabilities.acp))
-                .collect(),
             agent,
             cwd: &setup.cwd,
         };

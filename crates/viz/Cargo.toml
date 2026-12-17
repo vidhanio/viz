@@ -1,6 +1,6 @@
 [package]
 name = "viz"
-description = "viz: the server, one-shot CLI commands, terminal client, and MCP bridge"
+description = "viz: the server, one-shot CLI commands, and terminal client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
-rmcp = { workspace = true, features = ["macros", "server", "transport-io"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

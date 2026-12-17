@@ -25,7 +25,7 @@ use tokio::{
 use tokio_stream::{StreamMap, wrappers::BroadcastStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::HarnessConfig;
-use viz_config::{Component, ConfigFile, Endpoint, SocketPath, StateRoot, Tailnet, default_socket};
+use viz_config::{Component, ConfigFile, SocketPath, StateRoot, Tailnet, default_socket};
 use viz_protocol::{Event, HarnessInfo, Request, Response, RpcError};
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
@@ -38,7 +38,6 @@ use crate::{
     threads::{
         DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, ThreadsError,
     },
-    tools::ThreadTools,
     worktrees::ManagedWorktrees,
 };
 
@@ -186,14 +185,12 @@ impl Server {
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
         let (bots, discord_replies) = Bots::open(config, &state, store.clone(), &harnesses).await?;
-        let tools = ThreadTools::new(&environment.0, Endpoint::Unix(socket.clone()), config);
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {
                 harnesses,
                 idle_timeout: DEFAULT_IDLE_TIMEOUT,
                 cancel_grace: DEFAULT_CANCEL_GRACE,
-                tools,
                 worktrees: worktrees.clone(),
                 config_path,
             },

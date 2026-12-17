@@ -78,8 +78,6 @@ pub enum Error {
     InvalidInput(String),
     #[error("nothing to send")]
     NothingToSend,
-    #[error("viz mcp: {0}")]
-    Mcp(String),
     #[error("terminal client: {0}")]
     Tui(String),
 }

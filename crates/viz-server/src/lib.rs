@@ -9,7 +9,6 @@ mod server;
 mod store;
 mod subscriptions;
 mod threads;
-mod tools;
 mod worktrees;
 
 pub use crate::server::{ServeError, Server, serve};
