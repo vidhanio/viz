@@ -1,11 +1,12 @@
 use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
-use viz_protocol::{Request, Response, ThreadId, WorktreeMode};
+use viz_protocol::{Request, Response, ThreadId, ThreadSettings, WorktreeMode};
 
 use crate::{
     completers::Value as CompletionValue,
     context::Context,
     error::{Error, Exit, Result},
+    settings::SettingsArgs,
     thread::AnswerArgs,
 };
 #[derive(Debug, Subcommand)]
@@ -64,7 +65,7 @@ impl AgentCommand {
                 env: args.env,
                 worktree,
                 harness: args.harness,
-                model: args.model,
+                settings: args.settings.apply(ThreadSettings::default()),
                 dedup_key: args.key,
             })
             .await?;
@@ -169,9 +170,8 @@ pub struct SpawnArgs {
     /// Harness identifier.
     #[arg(long, add = ArgValueCompleter::new(CompletionValue::Harness))]
     harness: Option<String>,
-    /// Model identifier.
-    #[arg(long)]
-    model: Option<String>,
+    #[command(flatten)]
+    settings: SettingsArgs,
     /// Create a dedicated managed worktree.
     #[arg(long)]
     worktree: bool,

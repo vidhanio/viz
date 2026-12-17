@@ -20,8 +20,8 @@ use common::{
     wait_until,
 };
 use viz_protocol::{
-    EntryData, ErrorCode, PermissionPolicy, Request, Response, ThreadId, Timer, TimerId,
-    TurnOutcome, WaitOutcome,
+    AccessMode, EntryData, ErrorCode, Request, Response, ThreadId, Timer, TimerId, TurnOutcome,
+    WaitOutcome,
 };
 
 fn now_ms() -> i64 {
@@ -594,18 +594,18 @@ fn commit_exists(home: &std::path::Path, expected: &str) -> bool {
 }
 
 #[tokio::test]
-async fn bot_permission_defaults_reach_the_home_thread() {
+async fn bot_settings_reach_the_home_thread() {
     let extra = format!(
-        "{}[bots.keeper]\npermissions = \"allow\"\nharness = \"echo\"\n",
+        "{}[bots.keeper]\nharness = \"echo\"\n[bots.keeper.settings]\naccess = \"read_only\"\n",
         echo_harness("")
     );
     let daemon = Daemon::new(&extra);
     let (server, client) = daemon.start().await;
     let home = home_thread(&client, "keeper").await;
     let detail = common::thread_detail(&client, &home).await;
-    assert_eq!(detail.permissions, PermissionPolicy::Allow);
-    let turn = send_turn(&client, &home, "approve-choices", Vec::new()).await;
+    assert_eq!(detail.summary.settings.access, Some(AccessMode::ReadOnly));
+    let turn = send_turn(&client, &home, "approve-read-edit", Vec::new()).await;
     let answer = common::completed_answer_from(wait_turn(&client, &home, &turn.id, 20_000).await);
-    assert!(answer.ends_with("outcome=allow"), "{answer}");
+    assert!(answer.ends_with("read=allow edit=reject"), "{answer}");
     server.shutdown().await;
 }

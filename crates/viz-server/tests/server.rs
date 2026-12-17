@@ -12,10 +12,10 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
-    AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent, FileEntry,
-    FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus, GitTarget, GitWorktree,
-    HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch, PermissionPolicy, Request, Response,
-    RpcError, SearchHit, ThreadDeleted, ThreadDetail, ThreadId, Timer, TurnId, TurnSummary,
+    AccessMode, AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent,
+    FileEntry, FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus, GitTarget, GitWorktree,
+    HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
+    SearchHit, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer, TurnId, TurnSummary,
     WaitOutcome, WorkspaceSnapshot,
 };
 use viz_rpc::{Client, Error as RpcClientError};
@@ -170,9 +170,7 @@ fn launch_request(cwd: &Path, title: &str, prompt: Option<&str>) -> Request {
         title: (!title.is_empty()).then(|| title.to_owned()),
         worktree_branch: None,
         harness: Some("echo".to_owned()),
-        model: None,
-        options: BTreeMap::new(),
-        permissions: None,
+        settings: ThreadSettings::default(),
         prompt: prompt.map(str::to_owned),
         attachments: Vec::new(),
     }
@@ -393,12 +391,12 @@ async fn thread_update_move_cancel_queued_and_delete() {
             archived: Some(true),
             unread: None,
             harness: Patch::Set("echo".to_owned()),
-            model: Patch::Set("model-1".to_owned()),
-            options: Some(BTreeMap::from([(
-                "thinking".to_owned(),
-                OptionValue::Boolean(true),
-            )])),
-            permissions: Some(PermissionPolicy::Allow),
+            settings: Some(ThreadSettings {
+                model: Some("model-1".to_owned()),
+                access: Some(AccessMode::ReadOnly),
+                options: BTreeMap::from([("thinking".to_owned(), OptionValue::Boolean(true))]),
+                ..ThreadSettings::default()
+            }),
         },
     )
     .await
@@ -408,14 +406,14 @@ async fn thread_update_move_cancel_queued_and_delete() {
             updated.summary.title.as_str(),
             updated.summary.archived,
             updated.summary.harness.as_deref(),
-            updated.permissions,
-            updated.options.get("thinking").cloned(),
+            updated.summary.settings.access,
+            updated.summary.settings.options.get("thinking").cloned(),
         ),
         (
             "Renamed",
             true,
             Some("echo"),
-            PermissionPolicy::Allow,
+            Some(AccessMode::ReadOnly),
             Some(OptionValue::Boolean(true))
         )
     );
@@ -459,9 +457,7 @@ async fn thread_update_move_cancel_queued_and_delete() {
             archived: None,
             unread: None,
             harness: Patch::Set("other".to_owned()),
-            model: Patch::Unchanged,
-            options: None,
-            permissions: None,
+            settings: None,
         },
         ErrorCode::Conflict,
     )

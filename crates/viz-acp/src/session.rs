@@ -16,10 +16,10 @@ use agent_client_protocol::{
             ElicitationFormCapabilities, EmbeddedResource, EmbeddedResourceResource, ImageContent,
             Implementation, InitializeRequest, LoadSessionRequest, LoadSessionResponse,
             NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
-            RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
-            SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionId,
-            SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-            SetSessionConfigOptionResponse, SystemPrompt, TextContent, TextResourceContents,
+            PromptResponse, RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
+            SessionConfigOption, SessionId, SessionModeId, SessionModeState, SessionNotification,
+            SessionUpdate, SetSessionConfigOptionResponse, StopReason, SystemPrompt, TextContent,
+            TextResourceContents,
         },
     },
 };
@@ -32,12 +32,13 @@ use tokio_util::{
     compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _},
     sync::{CancellationToken, DropGuard},
 };
-use viz_protocol::{NoticeLevel, OptionValue};
+use viz_protocol::{NoticeLevel, ThreadSettings};
 
 use crate::{
     Error, Events, HarnessConfig,
     adapter::{Adapter, Gate, Inbound, Inbox, Origin, Stage},
     harness::Process,
+    settings::{Selection, Setting},
 };
 #[derive(Debug, Clone)]
 pub struct SessionSetup {
@@ -47,8 +48,6 @@ pub struct SessionSetup {
     /// Instructions for the agent: sent as the ACP system prompt when the
     /// harness takes one, else ahead of a fresh session's first prompt.
     pub system_prompt: Option<String>,
-    pub model: Option<String>,
-    pub options: BTreeMap<String, OptionValue>,
     /// Extra environment for the harness process, set over its configured
     /// environment.
     pub env: BTreeMap<String, String>,
@@ -57,6 +56,9 @@ pub struct SessionSetup {
 pub struct PromptInput {
     pub text: String,
     pub attachments: Vec<Attachment>,
+    /// The thread's settings, applied to the session before the prompt is
+    /// sent; unset fields take the harness's configured defaults.
+    pub settings: ThreadSettings,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
@@ -93,58 +95,57 @@ impl Attachment {
         ContentBlock::Resource(EmbeddedResource::new(resource))
     }
 }
-#[derive(Debug)]
-enum OptionTarget {
-    Id(String),
-    Category(SessionConfigOptionCategory),
-}
-#[derive(Debug)]
-struct Desired {
-    target: OptionTarget,
-    value: OptionValue,
-}
-impl Desired {
-    fn pending<'a>(&self, options: &'a [SessionConfigOption]) -> Option<&'a SessionConfigOption> {
-        let option = options.iter().find(|option| match &self.target {
-            OptionTarget::Id(id) => option.id.0.as_ref() == id,
-            OptionTarget::Category(category) => option.category.as_ref() == Some(category),
-        })?;
-        let current = match (&option.kind, &self.value) {
-            (SessionConfigKind::Select(select), OptionValue::Select(value)) => {
-                select.current_value.0.as_ref() == value
-            }
-            (SessionConfigKind::Boolean(boolean), OptionValue::Boolean(value)) => {
-                boolean.current_value == *value
-            }
-            _ => false,
-        };
-        (!current).then_some(option)
-    }
-}
+/// What the harness last reported about its session: config options and
+/// legacy ACP session modes.
 #[derive(Debug, Clone)]
-struct OptionsWatch {
-    tx: watch::Sender<Option<Vec<SessionConfigOption>>>,
-    rx: watch::Receiver<Option<Vec<SessionConfigOption>>>,
+struct Reported {
+    options: watch::Sender<Option<Vec<SessionConfigOption>>>,
+    modes: watch::Sender<Option<SessionModeState>>,
 }
-impl OptionsWatch {
+impl Reported {
     fn new() -> Self {
-        let (tx, rx) = watch::channel(None);
-        Self { tx, rx }
+        Self {
+            options: watch::Sender::new(None),
+            modes: watch::Sender::new(None),
+        }
     }
 
     fn observe(&self, options: &[SessionConfigOption]) {
-        let _previous = self.tx.send_replace(Some(options.to_vec()));
+        let _previous = self.options.send_replace(Some(options.to_vec()));
     }
 
     fn latest(&self) -> Option<Vec<SessionConfigOption>> {
-        self.rx.borrow().clone()
+        self.options.borrow().clone()
+    }
+
+    fn observe_modes(&self, modes: Option<&SessionModeState>) {
+        if let Some(modes) = modes {
+            let _previous = self.modes.send_replace(Some(modes.clone()));
+        }
+    }
+
+    /// Records the options or current mode a session update reports.
+    fn observe_update(&self, update: &SessionUpdate) {
+        if let SessionUpdate::ConfigOptionUpdate(update) = update {
+            self.observe(&update.config_options);
+        } else if let SessionUpdate::CurrentModeUpdate(update) = update {
+            self.observe_current_mode(&update.current_mode_id);
+        }
+    }
+
+    fn observe_current_mode(&self, mode: &SessionModeId) {
+        self.modes.send_modify(|modes| {
+            if let Some(modes) = modes {
+                modes.current_mode_id = mode.clone();
+            }
+        });
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Link {
     connection: ConnectionTo<Agent>,
     inbox: Inbox,
-    options: OptionsWatch,
+    reported: Reported,
 }
 impl Link {
     async fn call<R>(
@@ -170,15 +171,77 @@ impl Link {
         })
     }
 
-    fn report_options<T: 'static>(
+    /// Applies `settings` to session `id`: model, thinking, access, then
+    /// other options, each only when the harness reports a different
+    /// value. Failures are noted, never fatal to the turn.
+    async fn reconcile(&self, id: &SessionId, settings: &ThreadSettings) {
+        for setting in Setting::all(settings) {
+            let options = self.reported.latest().unwrap_or_default();
+            let modes = self.reported.modes.borrow().clone();
+            let Some(selection) = setting.selection(id, &options, modes.as_ref()) else {
+                continue;
+            };
+            let applied = match selection {
+                Selection::Option(request) => {
+                    self.call(request, self.report_selected()).await.map(drop)
+                }
+                Selection::Mode(request) => {
+                    let report = self.report_mode(request.mode_id.clone());
+                    self.call(request, report).await.map(drop)
+                }
+            };
+            if let Err(error) = applied {
+                self.inbox.send(Inbound::Notice(
+                    NoticeLevel::Warning,
+                    format!("could not select {setting}: {error}"),
+                ));
+            }
+        }
+    }
+
+    /// Sends a turn's prompt; its result ends the turn.
+    fn send_prompt(&self, request: PromptRequest) {
+        let done = self.inbox.clone();
+        let sent = self
+            .connection
+            .prepare_request(request)
+            .on_receiving_result(async move |result| {
+                done.send(Inbound::TurnDone(result));
+                Ok(())
+            });
+        if let Err(error) = sent {
+            self.inbox.send(Inbound::TurnDone(Err(error)));
+        }
+    }
+
+    /// Records the options and modes a session/new, load, or resume
+    /// response carries.
+    fn report_opened<T: 'static>(
         &self,
         options: impl FnOnce(&T) -> Option<&Vec<SessionConfigOption>> + 'static,
+        modes: impl FnOnce(&T) -> Option<&SessionModeState> + 'static,
     ) -> impl FnOnce(&Result<T, agent_client_protocol::Error>, &Inbox) + 'static {
-        let watch = self.options.clone();
+        let reported = self.reported.clone();
         move |result, inbox| {
-            if let Some(options) = result.as_ref().ok().and_then(options) {
-                watch.observe(options);
+            let Ok(response) = result else {
+                return;
+            };
+            reported.observe_modes(modes(response));
+            if let Some(options) = options(response) {
+                reported.observe(options);
                 inbox.send(Inbound::Options(options.clone()));
+            }
+        }
+    }
+
+    fn report_mode<T>(
+        &self,
+        mode: SessionModeId,
+    ) -> impl FnOnce(&Result<T, agent_client_protocol::Error>, &Inbox) + 'static {
+        let reported = self.reported.clone();
+        move |result, _inbox| {
+            if result.is_ok() {
+                reported.observe_current_mode(&mode);
             }
         }
     }
@@ -187,10 +250,10 @@ impl Link {
         &self,
     ) -> impl FnOnce(&Result<SetSessionConfigOptionResponse, agent_client_protocol::Error>, &Inbox)
     + 'static {
-        let watch = self.options.clone();
+        let reported = self.reported.clone();
         move |result, inbox| {
             if let Ok(response) = result {
-                watch.observe(&response.config_options);
+                reported.observe(&response.config_options);
                 inbox.send(Inbound::Options(response.config_options.clone()));
             }
         }
@@ -204,6 +267,11 @@ pub struct Session {
     accepts: PromptCapabilities,
     /// Text the first prompt of a fresh session leads with.
     preamble: Option<String>,
+    /// The harness's configured settings, under each prompt's own.
+    defaults: ThreadSettings,
+    /// Cancelled by [`Session::cancel`], so a prompt still waiting on its
+    /// settings is never sent.
+    turn: CancellationToken,
     gate: Gate,
     _stop: DropGuard,
 }
@@ -213,7 +281,7 @@ struct Driver {
     stdout: ChildStdout,
     inbox: Inbox,
     stop: CancellationToken,
-    options: OptionsWatch,
+    reported: Reported,
 }
 impl Driver {
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -225,10 +293,10 @@ impl Driver {
             stdout,
             inbox,
             stop,
-            options,
+            reported,
         } = self;
         let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
-        let connection = Self::connect(transport, &inbox, options, async |connection| {
+        let connection = Self::connect(transport, &inbox, reported, async |connection| {
             if connected.send(connection.clone()).is_ok() {
                 connection.incoming_closed().await;
             }
@@ -273,7 +341,7 @@ impl Driver {
     async fn connect(
         transport: impl ConnectTo<Client> + 'static,
         inbox: &Inbox,
-        options: OptionsWatch,
+        reported: Reported,
         main: impl AsyncFnOnce(ConnectionTo<Agent>) -> Result<(), agent_client_protocol::Error>,
     ) -> Result<(), agent_client_protocol::Error> {
         let (updates, permissions, elicitations) = (inbox.clone(), inbox.clone(), inbox.clone());
@@ -282,9 +350,7 @@ impl Driver {
             .name("viz")
             .on_receive_notification(
                 async move |notification: SessionNotification, _connection| {
-                    if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
-                        options.observe(&update.config_options);
-                    }
+                    reported.observe_update(&notification.update);
                     updates.send(Inbound::Update(notification.update));
                     Ok(())
                 },
@@ -346,9 +412,10 @@ impl<'a> Opening<'a> {
         if self.agent.session_capabilities.resume.is_some() {
             let request = ResumeSessionRequest::new(id.clone(), self.cwd)
                 .system_prompt(self.system_prompt.clone());
-            let report = self
-                .link
-                .report_options(|resumed: &ResumeSessionResponse| resumed.config_options.as_ref());
+            let report = self.link.report_opened(
+                |resumed: &ResumeSessionResponse| resumed.config_options.as_ref(),
+                |resumed| resumed.modes.as_ref(),
+            );
             match self.link.call(request, report).await {
                 Ok(_) => return Some(id),
                 Err(error) => failures.push(format!("resume failed: {error}")),
@@ -357,9 +424,10 @@ impl<'a> Opening<'a> {
         if self.agent.load_session {
             let request = LoadSessionRequest::new(id.clone(), self.cwd)
                 .system_prompt(self.system_prompt.clone());
-            let report = self
-                .link
-                .report_options(|loaded: &LoadSessionResponse| loaded.config_options.as_ref());
+            let report = self.link.report_opened(
+                |loaded: &LoadSessionResponse| loaded.config_options.as_ref(),
+                |loaded| loaded.modes.as_ref(),
+            );
             self.link.inbox.send(Inbound::Stage(Stage::Replaying));
             let loaded = self
                 .link
@@ -387,39 +455,17 @@ impl<'a> Opening<'a> {
 
     async fn create(&self) -> Result<SessionId, agent_client_protocol::Error> {
         let request = NewSessionRequest::new(self.cwd).system_prompt(self.system_prompt.clone());
-        let report = self
-            .link
-            .report_options(|created: &NewSessionResponse| created.config_options.as_ref());
+        let report = self.link.report_opened(
+            |created: &NewSessionResponse| created.config_options.as_ref(),
+            |created| created.modes.as_ref(),
+        );
         Ok(self.link.call(request, report).await?.session_id)
-    }
-
-    async fn select(&self, id: &SessionId, desired: impl IntoIterator<Item = Desired>) {
-        for desired in desired {
-            let Some(options) = self.link.options.latest() else {
-                continue;
-            };
-            let Some(option) = desired.pending(&options) else {
-                continue;
-            };
-            let name = option.name.clone();
-            let request = SetSessionConfigOptionRequest::new(
-                id.clone(),
-                option.id.clone(),
-                Session::value(&desired.value),
-            );
-            if let Err(error) = self.link.call(request, self.link.report_selected()).await {
-                self.link.inbox.send(Inbound::Notice(
-                    NoticeLevel::Warning,
-                    format!("could not set {name}: {error}"),
-                ));
-            }
-        }
     }
 }
 impl Session {
     /// Opens a session; wrap in `tokio::time::timeout` to bound startup, as
-    /// dropping the future kills the harness. Failed restores or option
-    /// selections are reported as `Notice` events.
+    /// dropping the future kills the harness. Failed restores are reported as
+    /// `Notice` events.
     ///
     /// # Errors
     ///
@@ -433,7 +479,7 @@ impl Session {
         let guard = stop.clone().drop_guard();
         let gate = Gate::new();
         let (inbox, events) = Adapter::spawn(gate.clone(), stop.clone());
-        let options = OptionsWatch::new();
+        let reported = Reported::new();
         let (connected, connection) = oneshot::channel();
         let driver = Driver {
             process,
@@ -441,7 +487,7 @@ impl Session {
             stdout,
             inbox: inbox.clone(),
             stop,
-            options: options.clone(),
+            reported: reported.clone(),
         };
         let driver = tokio::spawn(driver.run(connected));
         let opened = async {
@@ -451,7 +497,7 @@ impl Session {
             let link = Link {
                 connection,
                 inbox,
-                options,
+                reported,
             };
             Self::start(link, harness, setup, gate, guard).await
         };
@@ -490,27 +536,6 @@ impl Session {
             Some(id) => (Origin::Restored, id),
             None => (Origin::Created, opening.create().await?),
         };
-        let desired = [
-            setup
-                .model
-                .or_else(|| harness.model.clone())
-                .map(|model| Desired {
-                    target: OptionTarget::Category(SessionConfigOptionCategory::Model),
-                    value: OptionValue::Select(model),
-                }),
-            harness.effort.clone().map(|effort| Desired {
-                target: OptionTarget::Category(SessionConfigOptionCategory::ThoughtLevel),
-                value: OptionValue::Select(effort),
-            }),
-        ];
-        let desired = desired
-            .into_iter()
-            .flatten()
-            .chain(setup.options.into_iter().map(|(id, value)| Desired {
-                target: OptionTarget::Id(id),
-                value,
-            }));
-        opening.select(&id, desired).await;
         let accepts = opening.agent.prompt_capabilities;
         let preamble = match origin {
             Origin::Created => Self::preamble(unsent_system_prompt, setup.seed),
@@ -522,6 +547,8 @@ impl Session {
             link,
             accepts,
             preamble,
+            defaults: harness.settings.clone(),
+            turn: CancellationToken::new(),
             gate,
             _stop: stop,
         })
@@ -541,14 +568,6 @@ impl Session {
         (!preamble.is_empty()).then_some(preamble)
     }
 
-    fn value(value: &OptionValue) -> agent_client_protocol::v1::schema::SessionConfigOptionValue {
-        use agent_client_protocol::v1::schema::SessionConfigOptionValue;
-        match value {
-            OptionValue::Select(value) => SessionConfigOptionValue::value_id(value.clone()),
-            OptionValue::Boolean(value) => SessionConfigOptionValue::boolean(*value),
-        }
-    }
-
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id.0
@@ -563,7 +582,10 @@ impl Session {
     /// the harness is gone.
     pub fn prompt(&mut self, input: PromptInput) -> Result<(), Error> {
         self.gate.start()?;
-        self.link.inbox.send(Inbound::TurnStarted);
+        let settings = input.settings.or(&self.defaults);
+        let access = settings.access.unwrap_or_default();
+        self.link.inbox.send(Inbound::TurnStarted(access));
+        self.turn = CancellationToken::new();
         let text = match self.preamble.take() {
             Some(mut preamble) => {
                 preamble.push_str(&input.text);
@@ -579,18 +601,17 @@ impl Session {
                     .map(|attachment| attachment.block(&self.accepts)),
             )
             .collect();
-        let inbox = self.link.inbox.clone();
-        let sent = self
-            .link
-            .connection
-            .prepare_request(PromptRequest::new(self.id.clone(), blocks))
-            .on_receiving_result(async move |result| {
-                inbox.send(Inbound::TurnDone(result));
-                Ok(())
-            });
-        if let Err(error) = sent {
-            self.link.inbox.send(Inbound::TurnDone(Err(error)));
-        }
+        let request = PromptRequest::new(self.id.clone(), blocks);
+        let (link, turn) = (self.link.clone(), self.turn.clone());
+        tokio::spawn(async move {
+            link.reconcile(&request.session_id, &settings).await;
+            if turn.is_cancelled() {
+                let cancelled = PromptResponse::new(StopReason::Cancelled);
+                link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
+            } else {
+                link.send_prompt(request);
+            }
+        });
         Ok(())
     }
 
@@ -600,22 +621,11 @@ impl Session {
     ///
     /// Returns an error if the connection is closed.
     pub fn cancel(&self) -> Result<(), Error> {
+        self.turn.cancel();
         self.link.inbox.send(Inbound::Cancel);
         self.link
             .connection
             .send_notification(CancelNotification::new(self.id.clone()))?;
-        Ok(())
-    }
-
-    /// Selects `value` for option `id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the harness rejects the value.
-    pub async fn set_option(&self, id: &str, value: &OptionValue) -> Result<(), Error> {
-        let request =
-            SetSessionConfigOptionRequest::new(self.id.clone(), id.to_owned(), Self::value(value));
-        self.link.call(request, self.link.report_selected()).await?;
         Ok(())
     }
 }

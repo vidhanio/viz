@@ -7,18 +7,17 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use uuid::Uuid;
 use viz_protocol::{
-    AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind, Entry,
-    EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind,
-    GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget, GitWorktree,
-    HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory, OptionChoice,
-    OptionKind, OptionValue, PROTOCOL_VERSION, Patch, PermissionChoice, PermissionKind,
-    PermissionPolicy, Prompt, Question, QuestionAnswer, QuestionField, QuestionFieldKind,
-    QuestionOption, Refusal, Request, RequestId, Response, RpcError, SearchHit, SlashCommand,
-    SubscriptionProvider, SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadId,
-    ThreadLiveState, ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff,
-    ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage,
-    UsageStatus, UsageWindow, UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot,
-    WorktreeMode,
+    AccessMode, AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind,
+    Entry, EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry,
+    FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget,
+    GitWorktree, HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory,
+    OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question,
+    QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request, RequestId,
+    Response, RpcError, SearchHit, SlashCommand, SubscriptionProvider, SubscriptionUsage,
+    ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadSettings,
+    ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId,
+    TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, UsageStatus, UsageWindow,
+    UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -71,36 +70,6 @@ fn sample_question() -> Question {
                     default: Some(false),
                 },
                 required: true,
-            },
-        ],
-    }
-}
-
-fn sample_permission_question() -> Question {
-    Question::Permission {
-        id: RequestId::from_uuid(Uuid::from_u128(11)),
-        tool: EntryId::from_uuid(Uuid::from_u128(12)),
-        title: "Allow bash?".into(),
-        options: vec![
-            PermissionChoice {
-                id: "once".into(),
-                label: "Allow once".into(),
-                kind: PermissionKind::AllowOnce,
-            },
-            PermissionChoice {
-                id: "always".into(),
-                label: "Allow always".into(),
-                kind: PermissionKind::AllowAlways,
-            },
-            PermissionChoice {
-                id: "reject".into(),
-                label: "Reject once".into(),
-                kind: PermissionKind::RejectOnce,
-            },
-            PermissionChoice {
-                id: "reject-always".into(),
-                label: "Reject always".into(),
-                kind: PermissionKind::RejectAlways,
             },
         ],
     }
@@ -177,7 +146,12 @@ fn sample_thread_summary() -> ThreadSummary {
         cwd: "/home/dev/viz".into(),
         worktree: Some("/state/worktrees/viz/wave-1a".into()),
         harness: Some("claude".into()),
-        model: Some("opus".into()),
+        settings: ThreadSettings {
+            model: Some("opus".into()),
+            thinking: Some("high".into()),
+            access: Some(AccessMode::ReadOnly),
+            options: BTreeMap::from([("fast".into(), OptionValue::Boolean(true))]),
+        },
         parent: Some(ThreadRef {
             env: "local".into(),
             thread_id: ThreadId::from_uuid(Uuid::from_u128(2)),
@@ -418,9 +392,12 @@ fn all_requests_responses_and_events_roundtrip() {
                 title: Some("Wave 1A".into()),
                 worktree_branch: Some("wave-1a".into()),
                 harness: Some("claude".into()),
-                model: Some("opus".into()),
-                options: options.clone(),
-                permissions: Some(PermissionPolicy::Allow),
+                settings: ThreadSettings {
+                    model: Some("opus".into()),
+                    thinking: None,
+                    access: Some(AccessMode::FullAccess),
+                    options: options.clone(),
+                },
                 prompt: Some("Start".into()),
                 attachments: vec![AttachmentInput {
                     name: "note.txt".into(),
@@ -473,9 +450,12 @@ fn all_requests_responses_and_events_roundtrip() {
                 archived: Some(false),
                 unread: Some(false),
                 harness: Patch::Unchanged,
-                model: Patch::Set("sonnet".into()),
-                options: Some(options.clone()),
-                permissions: Some(PermissionPolicy::Allow),
+                settings: Some(ThreadSettings {
+                    model: Some("sonnet".into()),
+                    thinking: Some("low".into()),
+                    access: Some(AccessMode::ReadOnly),
+                    options: options.clone(),
+                }),
             },
             "thread.update",
         ),
@@ -553,7 +533,11 @@ fn all_requests_responses_and_events_roundtrip() {
                 env: Some("peer".into()),
                 worktree: WorktreeMode::Isolated,
                 harness: Some("codex".into()),
-                model: None,
+                settings: ThreadSettings {
+                    thinking: Some("high".into()),
+                    access: Some(AccessMode::ReadOnly),
+                    ..ThreadSettings::default()
+                },
                 dedup_key: Some("audit-1".into()),
             },
             "agent.spawn",
@@ -751,8 +735,6 @@ fn all_requests_responses_and_events_roundtrip() {
         },
         Response::Thread(Box::new(ThreadDetail {
             summary: sample_thread_summary(),
-            options,
-            permissions: PermissionPolicy::Ask,
             available_options: sample_harness().options,
             commands: sample_harness().commands,
             pending_question: Some(sample_question()),
@@ -772,8 +754,6 @@ fn all_requests_responses_and_events_roundtrip() {
         Response::ThreadSubscribed {
             detail: Box::new(ThreadDetail {
                 summary: sample_thread_summary(),
-                options: BTreeMap::new(),
-                permissions: PermissionPolicy::Allow,
                 available_options: sample_harness().options,
                 commands: sample_harness().commands,
                 pending_question: None,
@@ -948,49 +928,55 @@ fn all_requests_responses_and_events_roundtrip() {
 }
 
 #[test]
-fn permission_questions_and_answers_roundtrip() {
-    let question = sample_permission_question();
-    assert_json_roundtrip(&question);
-    assert_json_roundtrip(&ThreadLiveState::WaitingQuestion {
-        question: question.clone(),
-    });
-    let value = serde_json::to_value(&question).expect("serialize permission question");
-    assert_eq!(value["kind"], json!("permission"));
-    assert_eq!(
-        value["tool"],
-        json!("ent_00000000-0000-0000-0000-00000000000c")
-    );
-    assert_eq!(value["title"], json!("Allow bash?"));
-    let kinds: Vec<&str> = value["options"]
-        .as_array()
-        .expect("options array")
-        .iter()
-        .map(|option| option["kind"].as_str().expect("option kind"))
-        .collect();
-    assert_eq!(
-        kinds,
-        ["allow_once", "allow_always", "reject_once", "reject_always"]
-    );
+fn question_answers_roundtrip() {
     for answer in [
-        QuestionAnswer::Permission {
-            option_id: "once".into(),
-        },
         QuestionAnswer::Accept {
-            fields: BTreeMap::new(),
+            fields: BTreeMap::from([("name".into(), json!("viz"))]),
         },
         QuestionAnswer::Decline,
         QuestionAnswer::Cancel,
     ] {
         assert_json_roundtrip(&answer);
     }
-    let thread_id = ThreadId::from_uuid(Uuid::from_u128(1));
-    assert_json_roundtrip(&Request::QuestionAnswer {
-        thread_id,
-        request_id: RequestId::from_uuid(Uuid::from_u128(11)),
-        answer: QuestionAnswer::Permission {
-            option_id: "once".into(),
-        },
-    });
+    let value = serde_json::to_value(sample_question()).expect("serialize question");
+    assert_eq!(value["kind"], json!("form"));
+}
+
+#[test]
+fn thread_settings_take_unset_fields_from_defaults() {
+    let defaults = ThreadSettings {
+        model: Some("default-model".into()),
+        thinking: Some("medium".into()),
+        access: Some(AccessMode::ReadOnly),
+        options: BTreeMap::from([
+            ("fast".into(), OptionValue::Boolean(false)),
+            ("style".into(), OptionValue::Select("terse".into())),
+        ]),
+    };
+    let thread = ThreadSettings {
+        thinking: Some("high".into()),
+        options: BTreeMap::from([("fast".into(), OptionValue::Boolean(true))]),
+        ..ThreadSettings::default()
+    };
+    assert_eq!(
+        thread.or(&defaults),
+        ThreadSettings {
+            model: Some("default-model".into()),
+            thinking: Some("high".into()),
+            access: Some(AccessMode::ReadOnly),
+            options: BTreeMap::from([
+                ("fast".into(), OptionValue::Boolean(true)),
+                ("style".into(), OptionValue::Select("terse".into())),
+            ]),
+        }
+    );
+    let empty: ThreadSettings = serde_json::from_value(json!({})).expect("empty settings");
+    assert_eq!(empty, ThreadSettings::default());
+    let access: ThreadSettings =
+        serde_json::from_value(json!({ "access": "read_only" })).expect("access only");
+    assert_eq!(access.access, Some(AccessMode::ReadOnly));
+    serde_json::from_value::<ThreadSettings>(json!({ "effort": "high" }))
+        .expect_err("unknown fields are rejected");
 }
 
 #[test]
@@ -1055,9 +1041,7 @@ fn title_only_thread_update_defaults_settings_to_unchanged() {
     let Request::ThreadUpdate {
         title,
         harness,
-        model,
-        options,
-        permissions,
+        settings,
         ..
     } = request
     else {
@@ -1065,9 +1049,7 @@ fn title_only_thread_update_defaults_settings_to_unchanged() {
     };
     assert_eq!(title.as_deref(), Some("Renamed"));
     assert_eq!(harness, Patch::Unchanged);
-    assert_eq!(model, Patch::Unchanged);
-    assert!(options.is_none());
-    assert!(permissions.is_none());
+    assert!(settings.is_none());
 }
 
 proptest! {

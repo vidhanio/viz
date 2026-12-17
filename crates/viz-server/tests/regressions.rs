@@ -17,9 +17,9 @@ use std::{
 
 use tempfile::TempDir;
 use viz_protocol::{
-    AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, OptionValue, Patch,
-    PermissionPolicy, Request, Response, RpcError, SubscriptionProvider, SubscriptionUsage,
-    ThreadId, TurnId, UsageStatus, WaitOutcome,
+    AccessMode, AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, OptionValue, Patch,
+    Request, Response, RpcError, SubscriptionProvider, SubscriptionUsage, ThreadId, ThreadSettings,
+    TurnId, UsageStatus, WaitOutcome,
 };
 use viz_rpc::Client;
 use viz_server::Server;
@@ -108,9 +108,7 @@ fn launch_request(cwd: &Path) -> Request {
         title: Some("Regression".to_owned()),
         worktree_branch: None,
         harness: Some("echo".to_owned()),
-        model: None,
-        options: BTreeMap::new(),
-        permissions: None,
+        settings: ThreadSettings::default(),
         prompt: None,
         attachments: Vec::new(),
     }
@@ -191,10 +189,13 @@ fn wait_for_file(path: &Path) {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one settings/session update workflow reads in order"
+    reason = "one mid-turn settings and harness-switch workflow reads in order"
 )]
-async fn rejected_active_update_keeps_session_and_idle_model_change_reopens() {
-    let extra = format!("[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n");
+async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait() {
+    let extra = format!(
+        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
+         [server.harnesses.other]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n"
+    );
     let daemon = Daemon::new(&extra);
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
@@ -204,7 +205,15 @@ async fn rejected_active_update_keeps_session_and_idle_model_change_reopens() {
     let gate = daemon.root.join("active-gate");
     let _held = send(&client, &thread, &format!("hold {}", gate.display())).await;
     wait_for_file(&PathBuf::from(format!("{}.started", gate.display())));
-    let error = rpc_err(
+    let queued = send(&client, &thread, "settings").await;
+
+    let settings = ThreadSettings {
+        model: Some("deep".to_owned()),
+        thinking: Some("low".to_owned()),
+        access: Some(AccessMode::ReadOnly),
+        options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
+    };
+    let updated = match rpc_ok(
         &client,
         Request::ThreadUpdate {
             id: thread.clone(),
@@ -212,32 +221,58 @@ async fn rejected_active_update_keeps_session_and_idle_model_change_reopens() {
             archived: None,
             unread: None,
             harness: Patch::Unchanged,
-            model: Patch::Set("deep".to_owned()),
-            options: Some(BTreeMap::from([(
-                "thinking".to_owned(),
-                OptionValue::Boolean(true),
-            )])),
-            permissions: Some(PermissionPolicy::Allow),
+            settings: Some(settings.clone()),
+        },
+    )
+    .await
+    {
+        Response::Thread(detail) => *detail,
+        other => panic!("expected update result: {other:?}"),
+    };
+    assert_eq!(updated.summary.settings, settings, "accepted mid-turn");
+
+    let error = rpc_err(
+        &client,
+        Request::ThreadUpdate {
+            id: thread.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Set("other".to_owned()),
+            settings: None,
         },
     )
     .await;
     assert_eq!(error.code, ErrorCode::Conflict);
-    let detail = match rpc_ok(&client, Request::ThreadGet { id: thread.clone() }).await {
-        Response::Thread(detail) => *detail,
-        other => panic!("expected thread detail: {other:?}"),
-    };
-    assert_eq!(detail.summary.model, None);
-    assert_eq!(detail.permissions, PermissionPolicy::Ask);
-    assert!(!detail.options.contains_key("thinking"));
+    assert!(error.message.contains("switch harness"), "{error:?}");
+
     fs::write(&gate, "go").expect("release gate");
-    assert!(matches!(
-        wait_outcome(&client, &thread).await,
-        WaitOutcome::Completed { .. }
-    ));
+    let response = rpc_ok(
+        &client,
+        Request::ThreadWaitTurn {
+            id: thread.clone(),
+            turn_id: queued,
+            timeout_ms: Some(20_000),
+        },
+    )
+    .await;
+    let Response::Wait {
+        outcome: WaitOutcome::Completed {
+            answer: Some(answer),
+            ..
+        },
+    } = response
+    else {
+        panic!("expected the queued turn to complete: {response:?}");
+    };
+    assert!(
+        answer.ends_with("mode=read-only model=deep thinking=low"),
+        "the queued turn runs with the new settings: {answer}"
+    );
     let kept_session = session_id(&completed_answer(&client, &thread, "session-id").await);
     assert_eq!(
         kept_session, first_session,
-        "rejected update changed session"
+        "settings never reopen the session"
     );
 
     match rpc_ok(
@@ -247,23 +282,25 @@ async fn rejected_active_update_keeps_session_and_idle_model_change_reopens() {
             title: None,
             archived: None,
             unread: None,
-            harness: Patch::Unchanged,
-            model: Patch::Set("deep".to_owned()),
-            options: None,
-            permissions: None,
+            harness: Patch::Set("other".to_owned()),
+            settings: None,
         },
     )
     .await
     {
-        Response::Thread(detail) => assert_eq!(detail.summary.model.as_deref(), Some("deep")),
+        Response::Thread(detail) => {
+            assert_eq!(detail.summary.harness.as_deref(), Some("other"));
+            assert_eq!(
+                detail.summary.settings, settings,
+                "settings survive a switch"
+            );
+        }
         other => panic!("expected update result: {other:?}"),
     }
     let fresh_session = session_id(&completed_answer(&client, &thread, "session-id").await);
-    assert_ne!(fresh_session, first_session, "model change reused session");
-    let configured = completed_answer(&client, &thread, "configured").await;
-    assert!(
-        configured.contains("deep"),
-        "configured answer: {configured}"
+    assert_ne!(
+        fresh_session, first_session,
+        "an idle harness switch reopens"
     );
     server.shutdown().await;
 }
@@ -728,7 +765,7 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
                 env: None,
                 worktree: viz_protocol::WorktreeMode::Inherit,
                 harness: None,
-                model: None,
+                settings: ThreadSettings::default(),
                 dedup_key: Some("cancel-key".to_owned()),
             })
             .await;
@@ -751,7 +788,7 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
                 env: None,
                 worktree: viz_protocol::WorktreeMode::Inherit,
                 harness: None,
-                model: None,
+                settings: ThreadSettings::default(),
                 dedup_key: Some("cancel-key".to_owned()),
             })
             .await
@@ -901,7 +938,7 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
         env: None,
         worktree: viz_protocol::WorktreeMode::Inherit,
         harness: Some("echo".to_owned()),
-        model: None,
+        settings: ThreadSettings::default(),
         dedup_key: None,
     };
     for (parent, prompt) in [(&alpha, "alpha child"), (&beta, "beta child")] {

@@ -26,8 +26,12 @@ fn thread_lifecycle_and_json_shapes() -> Result<()> {
 
     let detail = sandbox.json(&["thread", "launch", "--cwd", &work, "--title", "Smoke"])?;
     ensure!(detail.is_object(), "thread detail is an object: {detail}");
-    ensure_eq(&detail["permissions"], &json!("ask"), "permissions")?;
     let summary = &detail["summary"];
+    ensure_eq(
+        &summary["settings"],
+        &json!({"model": null, "thinking": null, "access": null, "options": {}}),
+        "unset settings",
+    )?;
     ensure_eq(&summary["title"], &json!("Smoke"), "title")?;
     ensure_eq(&summary["repo"], &json!(work), "derived repo")?;
     let thread = summary["id"].as_str().context("thread id")?.to_owned();
@@ -45,8 +49,6 @@ fn thread_lifecycle_and_json_shapes() -> Result<()> {
     let shown = sandbox.json(&["thread", "show", &thread])?;
     for key in [
         "summary",
-        "options",
-        "permissions",
         "available_options",
         "commands",
         "pending_question",
@@ -266,37 +268,10 @@ fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
 }
 
 #[test]
-fn permission_and_form_questions_round_trip() -> Result<()> {
+fn form_questions_round_trip() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-
-    sandbox.json(&["thread", "send", &thread, "approve-choices"])?;
-    let question = pending_question(&sandbox, &thread)?;
-    ensure_eq(&question["kind"], &json!("permission"), "permission kind")?;
-    ensure_eq(
-        &question["title"],
-        &json!("Allow Fixture action?"),
-        "permission title",
-    )?;
-    let request = question["id"].as_str().context("request id")?;
-    let option = question["options"]
-        .as_array()
-        .context("permission options")?
-        .iter()
-        .find(|option| option["kind"] == "allow_once")
-        .context("allow_once option")?["id"]
-        .as_str()
-        .context("option id")?
-        .to_owned();
-    let answered = sandbox.json(&["thread", "answer", &thread, request, "--option", &option])?;
-    ensure_eq(&answered, &json!({"kind": "ok"}), "answer acknowledgement")?;
-    let outcome = wait_completed(&sandbox, &thread)?;
-    ensure_eq(
-        &outcome["answer"],
-        &json!("echo: outcome=allow"),
-        "permission answer",
-    )?;
 
     sandbox.json(&["thread", "send", &thread, "ask"])?;
     let question = pending_question(&sandbox, &thread)?;

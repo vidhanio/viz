@@ -8,7 +8,7 @@ use viz_protocol::{
     WaitOutcome,
 };
 
-use crate::error::Result;
+use crate::{error::Result, settings::Access};
 #[derive(Debug, Clone, Copy)]
 pub struct Output {
     json: bool,
@@ -95,15 +95,19 @@ impl Text for ThreadDetail {
         if let Some(worktree) = &self.summary.worktree {
             writeln!(out, "  worktree: {worktree}")?;
         }
+        let settings = &self.summary.settings;
         let harness = self.summary.harness.as_deref().unwrap_or("-");
-        let model = self.summary.model.as_deref().unwrap_or("-");
-        let permissions = self.permissions.wire_name();
+        let model = settings.model.as_deref().unwrap_or("-");
+        let thinking = settings.thinking.as_deref().unwrap_or("-");
+        let access = settings
+            .access
+            .map_or_else(|| "-".to_owned(), |access| Access::from(access).to_string());
         writeln!(
             out,
-            "  harness: {harness} model: {model} permissions: {permissions}"
+            "  harness: {harness} model: {model} thinking: {thinking} access: {access}"
         )?;
-        if !self.options.is_empty() {
-            let options = self
+        if !settings.options.is_empty() {
+            let options = settings
                 .options
                 .iter()
                 .map(|(name, value)| format!("{name}={value:?}"))
@@ -125,30 +129,14 @@ impl Text for ThreadDetail {
 }
 impl Text for Question {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        match self {
-            Self::Permission {
-                id,
-                tool,
-                title,
-                options,
-            } => {
-                writeln!(out, "question {id} (permission): {title}")?;
-                writeln!(out, "  tool: {tool}")?;
-                for option in options {
-                    let kind = option.kind.wire_name();
-                    writeln!(out, "  --option {} {} ({kind})", option.id, option.label)?;
-                }
-            }
-            Self::Form {
-                id,
-                message,
-                fields,
-            } => {
-                writeln!(out, "question {id}: {message}")?;
-                for field in fields {
-                    writeln!(out, "  --field {}=… {}", field.id, field.label)?;
-                }
-            }
+        let Self::Form {
+            id,
+            message,
+            fields,
+        } = self;
+        writeln!(out, "question {id}: {message}")?;
+        for field in fields {
+            writeln!(out, "  --field {}=… {}", field.id, field.label)?;
         }
         Ok(())
     }

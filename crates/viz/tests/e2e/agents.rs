@@ -124,13 +124,7 @@ fn local_subagents_spawn_list_wait_send_answer_and_cancel() -> Result<()> {
         "updated last answer",
     )?;
 
-    let permission = spawn_child(
-        &sandbox,
-        &parent,
-        "Permission",
-        "permission-key",
-        "approve-choices",
-    )?;
+    let permission = spawn_child(&sandbox, &parent, "Question", "question-key", "question")?;
     let permission_id = child_thread(&permission)?;
     let (code, question) =
         sandbox.json_status(&["agent", "wait", &permission_id, "--timeout", "20"])?;
@@ -142,35 +136,19 @@ fn local_subagents_spawn_list_wait_send_answer_and_cancel() -> Result<()> {
     )?;
     ensure_eq(
         &question["question"]["kind"],
-        &json!("permission"),
-        "permission kind",
+        &json!("form"),
+        "question kind",
     )?;
     let request = question["question"]["id"]
         .as_str()
-        .context("permission request id")?
+        .context("question request id")?
         .to_owned();
-    let option = question["question"]["options"]
-        .as_array()
-        .context("permission options")?
-        .iter()
-        .find(|option| option["kind"] == "allow_once")
-        .context("allow_once choice")?["id"]
-        .as_str()
-        .context("allow_once id")?
-        .to_owned();
-    sandbox.json(&[
-        "agent",
-        "answer",
-        &permission_id,
-        &request,
-        "--option",
-        &option,
-    ])?;
+    sandbox.json(&["agent", "answer", &permission_id, &request])?;
     let outcome = sandbox.json(&["agent", "wait", &permission_id, "--timeout", "20"])?;
     ensure_eq(
         &outcome["answer"],
-        &json!("echo: outcome=allow"),
-        "permission answer",
+        &json!("echo: outcome=accept"),
+        "question answer",
     )?;
 
     let form = spawn_child(&sandbox, &parent, "Form", "form-key", "ask")?;
@@ -354,10 +332,10 @@ fn peer_delegation_runs_on_second_daemon_and_fails_when_offline() -> Result<()> 
         "--env",
         "peer",
         "--title",
-        "Peer permission",
+        "Peer question",
         "--key",
         "peer-permission",
-        "approve-choices",
+        "question",
     ])?;
     let permission_id = child_thread(&permission)?;
     let (code, question) =
@@ -367,28 +345,12 @@ fn peer_delegation_runs_on_second_daemon_and_fails_when_offline() -> Result<()> 
         .as_str()
         .context("peer permission id")?
         .to_owned();
-    let option = question["question"]["options"]
-        .as_array()
-        .context("peer permission options")?
-        .iter()
-        .find(|option| option["kind"] == "allow_once")
-        .context("peer allow_once")?["id"]
-        .as_str()
-        .context("peer allow_once id")?
-        .to_owned();
-    parent.json(&[
-        "agent",
-        "answer",
-        &permission_id,
-        &request,
-        "--option",
-        &option,
-    ])?;
+    parent.json(&["agent", "answer", &permission_id, &request])?;
     let outcome = parent.json(&["agent", "wait", &permission_id, "--timeout", "20"])?;
     ensure_eq(
         &outcome["answer"],
-        &json!("echo: outcome=allow"),
-        "peer permission answer",
+        &json!("echo: outcome=accept"),
+        "peer question answer",
     )?;
 
     let started = Instant::now();

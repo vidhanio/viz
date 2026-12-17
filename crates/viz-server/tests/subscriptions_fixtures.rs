@@ -11,7 +11,6 @@
 mod common;
 
 use std::{
-    collections::BTreeMap,
     fmt::Write as _,
     fs,
     net::SocketAddr,
@@ -679,9 +678,7 @@ async fn refresh_coalesces_slow_probe_and_acknowledges_during_backoff() {
             title: Some("Refresh barrier".to_owned()),
             worktree_branch: None,
             harness: Some("claude".to_owned()),
-            model: None,
-            options: BTreeMap::new(),
-            permissions: None,
+            settings: viz_protocol::ThreadSettings::default(),
             prompt: None,
             attachments: Vec::new(),
         },

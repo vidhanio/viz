@@ -36,6 +36,11 @@ system_via = None
 model = "echo"
 effort = "high"
 speed = "standard"
+# When set, access modes are legacy ACP session modes (Claude Code's ids)
+# chosen by `session/set_mode`, not a `mode` config option.
+LEGACY_MODES = os.environ.get("ECHO_ACP_LEGACY_MODES") == "1"
+# The selected access mode.
+mode = "default" if LEGACY_MODES else "ask"
 additional_dirs = []
 subagents_advertised = False
 last_session_id = None
@@ -68,23 +73,51 @@ LOAD_NO_OPTIONS = os.environ.get("ECHO_ACP_LOAD_NO_OPTIONS") == "1"
 LOAD_LIVE_OPTIONS = os.environ.get("ECHO_ACP_LOAD_LIVE_OPTIONS") == "1"
 # How the last restored session was restored.
 restored_by = None
-# When set, `session/new` asks for permission before answering.
+# When set, `session/new` asks a form question before answering.
 ASK_ON_OPEN = os.environ.get("ECHO_ACP_ASK_ON_OPEN") == "1"
 open_question = None
-# When set, `session/load` asks for permission while replaying history.
+# When set, `session/load` asks a form question while replaying history.
 ASK_ON_LOAD = os.environ.get("ECHO_ACP_ASK_ON_LOAD") == "1"
 
 
+def session_modes():
+    """Legacy ACP session modes, when the fixture uses them."""
+    if not LEGACY_MODES:
+        return None
+    return {
+        "currentModeId": mode,
+        "availableModes": [
+            {"id": "default", "name": "Default"},
+            {"id": "plan", "name": "Plan"},
+            {"id": "bypassPermissions", "name": "Bypass permissions"},
+        ],
+    }
+
+
+def opened(response):
+    """`response` with the session modes a new or restored session reports."""
+    modes = session_modes()
+    if modes is not None:
+        response["modes"] = modes
+    return response
+
+
 def config_options():
-    options = [
+    options = [] if LEGACY_MODES else [
         {
             "id": "mode",
             "name": "Access",
             "category": "mode",
             "type": "select",
-            "currentValue": "ask",
-            "options": [{"value": "ask", "name": "Ask"}],
+            "currentValue": mode,
+            "options": [
+                {"value": "ask", "name": "Ask"},
+                {"value": "read-only", "name": "Read only"},
+                {"value": "full-access", "name": "Full access"},
+            ],
         },
+    ]
+    options += [
         {
             "id": "model",
             "name": "Model",
@@ -121,7 +154,7 @@ def config_options():
 
 def dispatch(method, params):
     global system_prompt, model, effort, speed, additional_dirs, subagents_advertised, last_session_id
-    global restored_by, open_question, system_via
+    global restored_by, open_question, system_via, mode
     if V2 and method == "initialize" and params.get("protocolVersion", 0) >= 2:
         return v2_initialize()
     if V2 and method in V2_METHODS:
@@ -191,13 +224,16 @@ def dispatch(method, params):
         last_session_id = session
         restored_by = "resume"
         take_system_prompt(params)
-        return {"configOptions": config_options()}
+        return opened({"configOptions": config_options()})
+    if method == "session/set_mode":
+        if not LEGACY_MODES:
+            raise ValueError("unsupported ACP method: session/set_mode")
+        mode = params["modeId"]
+        return {}
     if method == "session/load" and loadable:
         session = params["sessionId"]
         if ASK_ON_LOAD:
-            permission_outcome(session, "load-approval", [
-                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-            ])
+            question_outcome(session, "load-question")
         # A loaded session replays its history before answering.
         update(session, {
             "sessionUpdate": "agent_message_chunk",
@@ -222,11 +258,13 @@ def dispatch(method, params):
                 "title": "live after load",
             }))
         if LOAD_NO_OPTIONS:
-            return {}
-        return {"configOptions": config_options()}
+            return opened({})
+        return opened({"configOptions": config_options()})
     if method in ("session/new", "session/set_config_option"):
         if method == "session/set_config_option":
             if params["configId"] == "model":
+                if params["value"] not in ("echo", "deep"):
+                    raise ValueError(f"unknown model {params['value']}")
                 model = params["value"]
                 effort = "high"
             elif params["configId"] == "effort":
@@ -235,21 +273,20 @@ def dispatch(method, params):
                 effort = params["value"]
             elif params["configId"] == "speed":
                 speed = params["value"]
+            elif params["configId"] == "mode" and not LEGACY_MODES:
+                mode = params["value"]
         response = {"configOptions": config_options()}
         if method == "session/new":
             if HOLD_OPEN and not os.path.exists(f"{HOLD_OPEN}.started"):
                 hold(HOLD_OPEN)
             if ASK_ON_OPEN:
-                open_question = permission_outcome(
-                    "pending", "open-approval", [
-                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-                    ],
-                )[0]
+                open_question = question_outcome("pending", "open-question")[0]
             response["sessionId"] = f"echo-{uuid.uuid4().hex}"
             last_session_id = response["sessionId"]
             cwds[last_session_id] = params.get("cwd")
             additional_dirs = list(params.get("additionalDirectories") or [])
             take_system_prompt(params)
+            opened(response)
         return response
     if method == "session/prompt":
         last_session_id = params["sessionId"]
@@ -289,6 +326,24 @@ def dispatch(method, params):
         if "</context>\n\n" in prompt:
             before, prompt = prompt.rsplit("</context>\n\n", 1)
             context_seed = f"{before}</context>\n\n"
+        if prompt == "settings":
+            thinking = effort if model == "deep" else "-"
+            prompt = f"mode={mode} model={model} thinking={thinking}"
+        if prompt == "approve-read-edit":
+            outcomes = []
+            for kind in ("read", "edit"):
+                outcome, cancelled = permission_outcome(
+                    params["sessionId"], f"fixture-{kind}",
+                    [
+                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject once", "kind": "reject_once"},
+                    ],
+                    tool_call={"toolCallId": f"fixture-{kind}", "title": f"Fixture {kind}", "kind": kind},
+                )
+                if cancelled:
+                    return {"stopReason": "cancelled"}
+                outcomes.append(f"{kind}={outcome}")
+            prompt = " ".join(outcomes)
         if prompt == "configured":
             prompt = f"{model}/{effort}" if model == "deep" else model
         if prompt.startswith("usage "):
@@ -468,25 +523,6 @@ def dispatch(method, params):
                 open(f"{gate}.stalled", "w").close()
                 time.sleep(600)
             after_response.append(stop_reading)
-        if prompt == "approve-choices":
-            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-choices", [
-                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
-                {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
-            ])
-            if cancelled:
-                return {"stopReason": "cancelled"}
-            prompt = f"outcome={outcome}"
-        if prompt == "approve-all-kinds":
-            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-kinds", [
-                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
-                {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
-                {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
-            ])
-            if cancelled:
-                return {"stopReason": "cancelled"}
-            prompt = f"outcome={outcome}"
         if prompt == "approve-unseen":
             outcome, cancelled = permission_outcome(
                 params["sessionId"], "fixture-unseen",
@@ -561,17 +597,19 @@ def dispatch(method, params):
             if cancelled:
                 return {"stopReason": "cancelled"}
             prompt = f"outcome={outcome}"
-        if prompt == "approve-withdraw":
-            outcome, _ = permission_outcome(params["sessionId"], "fixture-withdrawn", [
-                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-            ], withdraw=True)
+        if prompt == "question":
+            outcome, cancelled = question_outcome(params["sessionId"], "fixture-question")
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
+        if prompt == "ask-withdraw":
+            outcome, _ = question_outcome(params["sessionId"], "fixture-withdrawn", withdraw=True)
             prompt = f"withdrawn outcome={outcome}"
-        if prompt.startswith("expire-permission "):
-            outcome, _ = permission_outcome(
+        if prompt.startswith("expire-question "):
+            outcome, _ = question_outcome(
                 params["sessionId"],
                 "fixture-expiring",
-                [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}],
-                withdraw_gate=prompt.removeprefix("expire-permission ").strip(),
+                withdraw_gate=prompt.removeprefix("expire-question ").strip(),
             )
             prompt = f"expired outcome={outcome}"
         if prompt == "mixed":
@@ -597,8 +635,6 @@ def dispatch(method, params):
             prompt = f"pids {os.getpid()} {child.pid}"
         if prompt == "session-id":
             prompt = f"session={params['sessionId']}"
-        if prompt == "approve":
-            prompt = request_approval(params["sessionId"])
         if prompt == "tool":
             run_tools(params["sessionId"])
         if prompt == "search-update":
@@ -1371,7 +1407,7 @@ def wait_cancel(session_id):
 
 
 def ask_while_cancelling(session_id):
-    """Waits for `session/cancel`, then asks a permission question anyway."""
+    """Waits for `session/cancel`, then asks a question anyway."""
     update(session_id, {
         "sessionUpdate": "agent_message_chunk",
         "content": {"type": "text", "text": "waiting"},
@@ -1383,9 +1419,7 @@ def ask_while_cancelling(session_id):
             continue
         if message.get("method") == "session/cancel":
             break
-    outcome, _ = permission_outcome(session_id, "late-question", [
-        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-    ])
+    outcome, _ = question_outcome(session_id, "late-question")
     update(session_id, {
         "sessionUpdate": "agent_message_chunk",
         "content": {"type": "text", "text": f"late={outcome}"},
@@ -1394,16 +1428,15 @@ def ask_while_cancelling(session_id):
 
 
 def ask_then_end(session_id):
-    """Asks permission and answers the prompt without waiting for a reply."""
+    """Asks a question and answers the prompt without waiting for a reply."""
     send({
         "id": "fixture-unanswered",
-        "method": "session/request_permission",
+        "method": "elicitation/create",
         "params": {
+            "mode": "form",
             "sessionId": session_id,
-            "toolCall": {"toolCallId": "fixture-unanswered", "title": "Fixture action"},
-            "options": [
-                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-            ],
+            "message": "Go ahead?",
+            "requestedSchema": {"type": "object", "properties": {}},
         },
     })
     update(session_id, {
@@ -1896,40 +1929,10 @@ def inspect_prompt(params):
     )
 
 
-def request_approval(session_id):
-    send(
-        {
-            "id": "fixture-approval",
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": session_id,
-                "toolCall": {"toolCallId": "fixture-call", "title": "Fixture action"},
-                "options": [
-                    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"}
-                ],
-            },
-        }
-    )
-    reply = json.loads(next(sys.stdin))
-    if reply.get("id") != "fixture-approval":
-        raise ValueError("expected the ACP permission response")
-    outcome = reply["result"]["outcome"]
-    return outcome.get("optionId", outcome["outcome"])
-
-
-def permission_outcome(
-    session_id,
-    id,
-    options,
-    withdraw=False,
-    title="Fixture action",
-    tool_call=None,
-    withdraw_gate=None,
-):
-    """Asks for permission with `options` and waits for the answer, first
-    withdrawing the request if `withdraw` or once `withdraw_gate` exists.
-    Returns the chosen option id, or `cancelled`, and whether the turn was
-    cancelled meanwhile."""
+def permission_outcome(session_id, id, options, title="Fixture action", tool_call=None):
+    """Asks for permission with `options` and waits for the answer. Returns
+    the chosen option id, or `cancelled`, and whether the turn was cancelled
+    meanwhile."""
     send({
         "id": id,
         "method": "session/request_permission",
@@ -1939,12 +1942,37 @@ def permission_outcome(
             "options": options,
         },
     })
+    return awaited(id)
+
+
+def question_outcome(session_id, id, withdraw=False, withdraw_gate=None):
+    """Asks an empty form and waits for the answer, first withdrawing it if
+    `withdraw` or once `withdraw_gate` exists. Returns the answer's action and
+    whether the turn was cancelled meanwhile."""
+    send({
+        "id": id,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "sessionId": session_id,
+            "message": "Go ahead?",
+            "requestedSchema": {"type": "object", "properties": {}},
+        },
+    })
     if withdraw_gate:
         while not os.path.exists(withdraw_gate):
             time.sleep(0.01)
         withdraw = True
     if withdraw:
         send({"method": "$/cancel_request", "params": {"requestId": id}})
+    message, cancelled = awaited(id)
+    return message.get("result", {}).get("action", "error"), cancelled
+
+
+def awaited(id):
+    """Reads stdin up to the response to request `id`; returns the result
+    (permission option id or `cancelled`, or the raw message for other
+    requests) and whether a `session/cancel` arrived meanwhile."""
     cancelled = False
     for line in sys.stdin:
         message = json.loads(line)
@@ -1952,7 +1980,9 @@ def permission_outcome(
             cancelled = True
         if message.get("id") == id:
             break
-    outcome = message["result"]["outcome"]
+    outcome = message.get("result", {}).get("outcome")
+    if outcome is None:
+        return message, cancelled
     return outcome.get("optionId", outcome["outcome"]), cancelled
 
 

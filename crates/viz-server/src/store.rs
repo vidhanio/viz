@@ -5,7 +5,6 @@
 //! SQLite database through `DATABASE_URL`.
 
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -20,9 +19,9 @@ use sqlx::{
 };
 use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, Entry, EntryCursor, EntryData, EntryId,
-    MAX_ATTACHMENT_BYTES, OptionValue, Patch, PermissionPolicy, Prompt, SearchHit, ThreadId,
-    ThreadRef, ThreadStatus, ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnOutcome,
-    TurnStatus, TurnSummary, Usage, WaitOutcome,
+    MAX_ATTACHMENT_BYTES, Patch, Prompt, SearchHit, ThreadId, ThreadRef, ThreadSettings,
+    ThreadStatus, ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
+    TurnSummary, Usage, WaitOutcome,
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -99,9 +98,7 @@ pub struct NewThread {
     pub cwd: String,
     pub worktree: Option<String>,
     pub harness: Option<String>,
-    pub model: Option<String>,
-    pub options: BTreeMap<String, OptionValue>,
-    pub permissions: Option<PermissionPolicy>,
+    pub settings: ThreadSettings,
     pub session_id: Option<String>,
     pub parent: Option<ThreadRef>,
     pub bot: Option<String>,
@@ -117,9 +114,7 @@ impl NewThread {
             cwd: cwd.into(),
             worktree: None,
             harness: None,
-            model: None,
-            options: BTreeMap::new(),
-            permissions: None,
+            settings: ThreadSettings::default(),
             session_id: None,
             parent: None,
             bot: None,
@@ -131,8 +126,6 @@ impl NewThread {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredThread {
     pub summary: ThreadSummary,
-    pub options: BTreeMap<String, OptionValue>,
-    pub permissions: PermissionPolicy,
     pub session_id: Option<String>,
     pub created_at: i64,
 }
@@ -144,9 +137,7 @@ pub struct ThreadPatch {
     pub archived: Option<bool>,
     pub unread: Option<bool>,
     pub harness: Patch<String>,
-    pub model: Patch<String>,
-    pub options: Option<BTreeMap<String, OptionValue>>,
-    pub permissions: Option<PermissionPolicy>,
+    pub settings: Option<ThreadSettings>,
 }
 
 /// The committed result of a thread metadata update.
@@ -154,8 +145,8 @@ pub struct ThreadPatch {
 pub struct ThreadUpdate {
     /// The updated thread row.
     pub thread: StoredThread,
-    /// Whether execution settings changed and invalidated the session.
-    pub execution_changed: bool,
+    /// Whether the harness changed, which ends the harness session.
+    pub harness_changed: bool,
 }
 
 /// One page of transcript entries and the turn summaries they reference.
@@ -465,7 +456,7 @@ impl Store {
     /// [`StoreError`] on database or encoding failure.
     #[expect(
         clippy::too_many_lines,
-        reason = "metadata and session invalidation stay in one transaction"
+        reason = "metadata and the harness-switch session reset stay in one transaction"
     )]
     pub async fn update_thread(
         &self,
@@ -476,19 +467,18 @@ impl Store {
         let Some(current) = fetch_thread_row(&mut tx, id.as_str()).await? else {
             return Err(StoreError::NoThread(id));
         };
+        let settings = match patch.settings {
+            Some(settings) => SettingsColumns::new(&settings)?,
+            None => current.settings_columns(),
+        };
         let title = patch.title.unwrap_or(current.title);
         let archived = patch.archived.unwrap_or(current.archived != 0);
         let unread = patch.unread.unwrap_or(current.unread != 0);
         let harness = patch.harness.apply(current.harness.clone());
-        let model = patch.model.apply(current.model.clone());
-        let options_json = match patch.options {
-            Some(options) => serde_json::to_string(&options)?,
-            None => current.options_json.clone(),
-        };
-        let execution_changed = harness != current.harness
-            || model != current.model
-            || options_json != current.options_json;
-        if execution_changed {
+        let harness_changed = harness != current.harness;
+        if harness_changed {
+            // The stored session belongs to the old harness, which may still
+            // be running or about to run a turn.
             let pending: i64 = sqlx::query_scalar!(
                 "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?
                  AND status IN ('running', 'queued'))",
@@ -498,42 +488,41 @@ impl Store {
             .await?;
             if pending != 0 {
                 return Err(StoreError::Invalid(
-                    "thread is active or has queued turns".to_owned(),
+                    "cannot switch harness while the thread is active or has queued turns"
+                        .to_owned(),
                 ));
             }
         }
-        let session_id = if execution_changed {
+        let session_id = if harness_changed {
             None
         } else {
             current.session_id.clone()
         };
-        let permissions = patch
-            .permissions
-            .unwrap_or(enum_from_sql(&current.permissions)?);
-        let permissions_text = enum_text(&permissions)?;
         sqlx::query!(
-            "UPDATE threads SET title = ?, harness = ?, model = ?, options_json = ?,
-             permissions = ?, session_id = ?, archived = ?, unread = ?,
+            "UPDATE threads SET title = ?, harness = ?, model = ?, thinking = ?, access = ?,
+             options_json = ?, session_id = ?, archived = ?, unread = ?,
              updated_at = CASE
-                 WHEN title IS NOT ? OR harness IS NOT ? OR model IS NOT ?
-                   OR options_json IS NOT ? OR permissions IS NOT ?
+                 WHEN title IS NOT ? OR harness IS NOT ? OR model IS NOT ? OR thinking IS NOT ?
+                   OR access IS NOT ? OR options_json IS NOT ?
                    OR session_id IS NOT ? OR archived IS NOT ?
                  THEN ? ELSE updated_at
              END
              WHERE id = ?",
             &title,
             harness.as_deref(),
-            model.as_deref(),
-            &options_json,
-            &permissions_text,
+            settings.model,
+            settings.thinking,
+            settings.access,
+            settings.options_json,
             session_id.as_deref(),
             i64::from(archived),
             i64::from(unread),
             &title,
             harness.as_deref(),
-            model.as_deref(),
-            &options_json,
-            &permissions_text,
+            settings.model,
+            settings.thinking,
+            settings.access,
+            settings.options_json,
             session_id.as_deref(),
             i64::from(archived),
             now_ms(),
@@ -548,7 +537,7 @@ impl Store {
         tx.commit().await?;
         Ok(ThreadUpdate {
             thread: stored,
-            execution_changed,
+            harness_changed,
         })
     }
 
@@ -1487,8 +1476,7 @@ async fn insert_thread(
     conn: &mut SqliteConnection,
     thread: NewThread,
 ) -> Result<ThreadRow, StoreError> {
-    let options_json = serde_json::to_string(&thread.options)?;
-    let permissions = enum_text(&thread.permissions.unwrap_or_default())?;
+    let settings = SettingsColumns::new(&thread.settings)?;
     let parent_env = thread.parent.as_ref().map(|parent| parent.env.as_str());
     let parent_id = thread
         .parent
@@ -1497,18 +1485,19 @@ async fn insert_thread(
     let now = now_ms();
     sqlx::query!(
         "INSERT INTO threads
-         (id, title, repo, cwd, worktree, harness, model, options_json, permissions,
+         (id, title, repo, cwd, worktree, harness, model, thinking, access, options_json,
           session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
         thread.id.as_str(),
         &thread.title,
         &thread.repo,
         &thread.cwd,
         thread.worktree.as_deref(),
         thread.harness.as_deref(),
-        thread.model.as_deref(),
-        &options_json,
-        &permissions,
+        settings.model,
+        settings.thinking,
+        settings.access,
+        settings.options_json,
         thread.session_id.as_deref(),
         parent_env,
         parent_id,
@@ -1859,8 +1848,9 @@ struct ThreadRow {
     worktree: Option<String>,
     harness: Option<String>,
     model: Option<String>,
+    thinking: Option<String>,
+    access: Option<String>,
     options_json: String,
-    permissions: String,
     session_id: Option<String>,
     parent_env: Option<String>,
     parent_id: Option<String>,
@@ -1884,8 +1874,18 @@ impl ThreadRow {
         }
     }
 
+    fn settings_columns(&self) -> SettingsColumns {
+        SettingsColumns {
+            model: self.model.clone(),
+            thinking: self.thinking.clone(),
+            access: self.access.clone(),
+            options_json: self.options_json.clone(),
+        }
+    }
+
     fn into_summary(self) -> Result<ThreadSummary, StoreError> {
         let status = self.status();
+        let settings = self.settings_columns().into_settings()?;
         let id = parse_thread_id(&self.id)?;
         let parent = parse_parent(self.parent_env, self.parent_id)?;
         Ok(ThreadSummary {
@@ -1895,7 +1895,7 @@ impl ThreadRow {
             cwd: self.cwd,
             worktree: self.worktree,
             harness: self.harness,
-            model: self.model,
+            settings,
             parent,
             bot: self.bot,
             archived: self.archived != 0,
@@ -1906,17 +1906,42 @@ impl ThreadRow {
     }
 
     fn into_stored(self) -> Result<StoredThread, StoreError> {
-        let options = serde_json::from_str(&self.options_json)?;
-        let permissions = enum_from_sql(&self.permissions)?;
         let session_id = self.session_id.clone();
         let created_at = self.created_at;
         let summary = self.into_summary()?;
         Ok(StoredThread {
             summary,
-            options,
-            permissions,
             session_id,
             created_at,
+        })
+    }
+}
+
+/// The `threads` columns that hold a [`ThreadSettings`].
+#[derive(Debug)]
+struct SettingsColumns {
+    model: Option<String>,
+    thinking: Option<String>,
+    access: Option<String>,
+    options_json: String,
+}
+
+impl SettingsColumns {
+    fn new(settings: &ThreadSettings) -> Result<Self, StoreError> {
+        Ok(Self {
+            model: settings.model.clone(),
+            thinking: settings.thinking.clone(),
+            access: settings.access.as_ref().map(enum_text).transpose()?,
+            options_json: serde_json::to_string(&settings.options)?,
+        })
+    }
+
+    fn into_settings(self) -> Result<ThreadSettings, StoreError> {
+        Ok(ThreadSettings {
+            model: self.model,
+            thinking: self.thinking,
+            access: self.access.as_deref().map(enum_from_sql).transpose()?,
+            options: serde_json::from_str(&self.options_json)?,
         })
     }
 }

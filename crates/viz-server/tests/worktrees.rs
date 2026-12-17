@@ -10,8 +10,8 @@ use std::{
 
 use tempfile::TempDir;
 use viz_protocol::{
-    AttachmentInput, ErrorCode, OptionValue, Patch, PermissionPolicy, Request, Response,
-    ThreadDeleted, ThreadDetail, WaitOutcome, WorktreeMode,
+    AccessMode, AttachmentInput, ErrorCode, OptionValue, Patch, Request, Response, ThreadDeleted,
+    ThreadDetail, ThreadSettings, WaitOutcome, WorktreeMode,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::Server;
@@ -145,9 +145,7 @@ fn launch_worktree(cwd: &Path, branch: &str, title: &str) -> Request {
         title: Some(title.to_owned()),
         worktree_branch: Some(branch.to_owned()),
         harness: Some("echo".to_owned()),
-        model: None,
-        options: BTreeMap::new(),
-        permissions: None,
+        settings: ThreadSettings::default(),
         prompt: None,
         attachments: Vec::new(),
     }
@@ -162,9 +160,7 @@ fn launch(cwd: &Path, title: &str) -> Request {
         title: Some(title.to_owned()),
         worktree_branch: None,
         harness: Some("echo".to_owned()),
-        model: None,
-        options: BTreeMap::new(),
-        permissions: None,
+        settings: ThreadSettings::default(),
         prompt: None,
         attachments: Vec::new(),
     }
@@ -451,9 +447,7 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
                 title: Some("Source".to_owned()),
                 worktree_branch: None,
                 harness: Some("echo".to_owned()),
-                model: None,
-                options: BTreeMap::new(),
-                permissions: None,
+                settings: ThreadSettings::default(),
                 prompt: None,
                 attachments: Vec::new(),
             },
@@ -461,7 +455,12 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
         .await,
     );
     let source_id = source.summary.id.clone();
-    let options = BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]);
+    let settings = ThreadSettings {
+        model: Some("deep".to_owned()),
+        thinking: Some("low".to_owned()),
+        access: Some(AccessMode::ReadOnly),
+        options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
+    };
     let updated = thread(
         rpc_ok(
             &client,
@@ -471,14 +470,12 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
                 archived: None,
                 unread: None,
                 harness: Patch::Unchanged,
-                model: Patch::Set("deep".to_owned()),
-                options: Some(options.clone()),
-                permissions: Some(PermissionPolicy::Allow),
+                settings: Some(settings.clone()),
             },
         )
         .await,
     );
-    assert_eq!(updated.permissions, PermissionPolicy::Allow);
+    assert_eq!(updated.summary.settings, settings);
 
     rpc_ok(
         &client,
@@ -521,9 +518,7 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     assert_eq!(forked.summary.cwd, source.summary.cwd);
     assert_eq!(forked.summary.repo, source.summary.repo);
     assert_eq!(forked.summary.harness, source.summary.harness);
-    assert_eq!(forked.summary.model.as_deref(), Some("deep"));
-    assert_eq!(forked.options, options);
-    assert_eq!(forked.permissions, PermissionPolicy::Allow);
+    assert_eq!(forked.summary.settings, settings, "a fork copies settings");
 
     let Response::Entries { entries, .. } = rpc_ok(
         &client,
@@ -903,7 +898,7 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
             env: None,
             worktree: WorktreeMode::Inherit,
             harness: Some("echo".to_owned()),
-            model: None,
+            settings: ThreadSettings::default(),
             dedup_key: None,
         },
     )

@@ -3,15 +3,14 @@ use std::collections::BTreeMap;
 
 use agent_client_protocol::v1::schema::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
-    ElicitationPropertySchema, ElicitationSchema, PermissionOption, PermissionOptionId,
-    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionResponse,
-    SelectedPermissionOutcome,
+    ElicitationPropertySchema, ElicitationSchema, PermissionOption, PermissionOptionKind,
+    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome, ToolKind,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
 use viz_protocol::{
-    EntryId, PermissionChoice, PermissionKind, Question, QuestionAnswer, QuestionField,
-    QuestionFieldKind, QuestionOption, RequestId,
+    AccessMode, Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption,
+    RequestId,
 };
 /// A question the harness is waiting on. Dropping it cancels it; answer
 /// [`QuestionAnswer::Decline`] or [`QuestionAnswer::Cancel`] to refuse it.
@@ -21,7 +20,8 @@ use viz_protocol::{
 #[derive(Debug)]
 pub struct PendingQuestion {
     question: Question,
-    reply: Reply,
+    form: Form,
+    sender: oneshot::Sender<CreateElicitationResponse>,
 }
 /// An answer a question cannot take, carrying the question back for retry.
 #[derive(Debug, thiserror::Error)]
@@ -30,24 +30,7 @@ pub struct InvalidAnswer {
     pub pending: Box<PendingQuestion>,
     pub reason: String,
 }
-#[derive(Debug)]
-enum Reply {
-    Permission(Permission, oneshot::Sender<RequestPermissionResponse>),
-    Form(Form, oneshot::Sender<CreateElicitationResponse>),
-}
 impl PendingQuestion {
-    #[must_use]
-    pub(crate) fn permission(
-        permission: Permission,
-        tool: EntryId,
-        title: &str,
-    ) -> (Self, oneshot::Receiver<RequestPermissionResponse>) {
-        let (sender, receiver) = oneshot::channel();
-        let question = permission.question(tool, title);
-        let reply = Reply::Permission(permission, sender);
-        (Self { question, reply }, receiver)
-    }
-
     #[must_use]
     pub(crate) fn form(
         form: Form,
@@ -55,8 +38,12 @@ impl PendingQuestion {
     ) -> (Self, oneshot::Receiver<CreateElicitationResponse>) {
         let (sender, receiver) = oneshot::channel();
         let question = form.question(message);
-        let reply = Reply::Form(form, sender);
-        (Self { question, reply }, receiver)
+        let pending = Self {
+            question,
+            form,
+            sender,
+        };
+        (pending, receiver)
     }
 
     /// What to show the user.
@@ -72,110 +59,70 @@ impl PendingQuestion {
     /// Returns the question when the answer is incomplete, has a wrong value,
     /// or does not choose a listed option by its ID.
     pub fn answer(self, answer: QuestionAnswer) -> Result<(), InvalidAnswer> {
-        let Self { question, reply } = self;
-        let (reason, reply) = match reply {
-            Reply::Permission(permission, sender) => match permission.response(answer) {
-                Ok(response) => {
-                    Self::deliver(sender, response);
-                    return Ok(());
+        match self.form.response(answer) {
+            Ok(response) => {
+                if self.sender.send(response).is_err() {
+                    tracing::debug!("answer discarded: the harness withdrew its question");
                 }
-                Err(reason) => (reason, Reply::Permission(permission, sender)),
-            },
-            Reply::Form(form, sender) => match form.response(answer) {
-                Ok(response) => {
-                    Self::deliver(sender, response);
-                    return Ok(());
-                }
-                Err(reason) => (reason, Reply::Form(form, sender)),
-            },
-        };
-        Err(InvalidAnswer {
-            pending: Box::new(Self { question, reply }),
-            reason,
-        })
-    }
-
-    fn deliver<T>(sender: oneshot::Sender<T>, response: T) {
-        if sender.send(response).is_err() {
-            tracing::debug!("answer discarded: the harness withdrew its question");
+                Ok(())
+            }
+            Err(reason) => Err(InvalidAnswer {
+                pending: Box::new(self),
+                reason,
+            }),
         }
     }
 }
+/// A harness permission request, answered from the thread's access mode
+/// rather than by a person.
 #[derive(Debug)]
 pub struct Permission {
     options: Vec<PermissionOption>,
+    kind: Option<ToolKind>,
 }
 impl Permission {
-    pub fn cancelled() -> RequestPermissionResponse {
-        RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+    pub const fn new(options: Vec<PermissionOption>, kind: Option<ToolKind>) -> Self {
+        Self { options, kind }
     }
 
-    pub const fn new(options: Vec<PermissionOption>) -> Self {
-        Self { options }
-    }
-
-    fn question(&self, tool: EntryId, title: &str) -> Question {
-        let options = self.options.iter().map(Self::choice).collect();
-        Question::Permission {
-            id: RequestId::new(),
-            tool,
-            title: format!("Allow {title}?"),
-            options,
+    /// Whether `access` lets the harness run the tool: everything under full
+    /// access, only reading, searching, fetching, or thinking when read-only.
+    pub const fn allowed(&self, access: AccessMode) -> bool {
+        match access {
+            AccessMode::FullAccess => true,
+            AccessMode::ReadOnly => matches!(
+                self.kind,
+                Some(ToolKind::Read | ToolKind::Search | ToolKind::Fetch | ToolKind::Think)
+            ),
         }
     }
 
-    /// Declines reject once when offered, never choosing a lasting rejection.
-    fn response(&self, answer: QuestionAnswer) -> Result<RequestPermissionResponse, String> {
-        match answer {
-            QuestionAnswer::Permission { option_id } => self
-                .options
-                .iter()
-                .find(|option| option.option_id.0.as_ref() == option_id)
-                .map_or_else(
-                    || Err(self.choices()),
-                    |option| Ok(Self::selected(option.option_id.clone())),
-                ),
-            QuestionAnswer::Decline => Ok(self
-                .options
-                .iter()
-                .find(|option| option.kind == PermissionOptionKind::RejectOnce)
-                .map_or_else(Self::cancelled, |option| {
-                    Self::selected(option.option_id.clone())
-                })),
-            QuestionAnswer::Cancel => Ok(Self::cancelled()),
-            QuestionAnswer::Accept { .. } => Err(self.choices()),
-        }
-    }
-
-    fn choices(&self) -> String {
-        let choices: Vec<String> = self
-            .options
-            .iter()
-            .map(|option| format!("{} ({})", option.name, option.option_id.0))
-            .collect();
-        format!("choose one of: {}", choices.join(", "))
-    }
-
-    fn selected(option_id: PermissionOptionId) -> RequestPermissionResponse {
-        RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
-            SelectedPermissionOutcome::new(option_id),
-        ))
-    }
-
-    fn choice(option: &PermissionOption) -> PermissionChoice {
-        let kind = match option.kind {
-            PermissionOptionKind::AllowOnce => PermissionKind::AllowOnce,
-            PermissionOptionKind::AllowAlways => PermissionKind::AllowAlways,
-            PermissionOptionKind::RejectAlways => PermissionKind::RejectAlways,
-            // RejectOnce and future ACP kinds are never styled as implicit
-            // allows.
-            PermissionOptionKind::RejectOnce | _ => PermissionKind::RejectOnce,
+    /// Allows once (else always) when `access` permits the tool and rejects
+    /// once (else always) when it does not; cancels when the harness offers
+    /// neither.
+    pub fn response(&self, access: AccessMode) -> RequestPermissionResponse {
+        let preferred: [PermissionOptionKind; 2] = if self.allowed(access) {
+            [
+                PermissionOptionKind::AllowOnce,
+                PermissionOptionKind::AllowAlways,
+            ]
+        } else {
+            [
+                PermissionOptionKind::RejectOnce,
+                PermissionOptionKind::RejectAlways,
+            ]
         };
-        PermissionChoice {
-            id: option.option_id.0.to_string(),
-            label: option.name.clone(),
-            kind,
-        }
+        preferred
+            .iter()
+            .find_map(|kind| self.options.iter().find(|option| option.kind == *kind))
+            .map_or_else(
+                || RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
+                |option| {
+                    RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                        SelectedPermissionOutcome::new(option.option_id.clone()),
+                    ))
+                },
+            )
     }
 }
 #[derive(Debug)]
@@ -304,9 +251,6 @@ impl Form {
                 return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
             }
             QuestionAnswer::Accept { fields } => fields,
-            QuestionAnswer::Permission { .. } => {
-                return Err("this question takes form fields".to_owned());
-            }
         };
         let mut content = BTreeMap::new();
         for (id, property) in &self.schema.properties {

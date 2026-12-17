@@ -144,9 +144,7 @@ fn launch(cwd: &Path, prompt: &str) -> Request {
         title: Some("Actor".to_owned()),
         worktree_branch: None,
         harness: Some("echo".to_owned()),
-        model: None,
-        options: BTreeMap::new(),
-        permissions: None,
+        settings: viz_protocol::ThreadSettings::default(),
         prompt: Some(prompt.to_owned()),
         attachments: Vec::new(),
     }
@@ -174,7 +172,10 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
 
     let launched = thread(rpc_ok(&client, launch(&work, "ask")).await);
     let thread_id = launched.summary.id.clone();
-    assert_eq!(launched.permissions, viz_protocol::PermissionPolicy::Ask);
+    assert_eq!(
+        launched.summary.settings,
+        viz_protocol::ThreadSettings::default()
+    );
     let outcome = wait_outcome(
         rpc_ok(
             &client,
@@ -210,9 +211,7 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
         .await,
     );
     assert_eq!(detail.summary.status, ThreadStatus::WaitingQuestion);
-    let Question::Form { id, .. } = question else {
-        panic!("expected form question");
-    };
+    let Question::Form { id, .. } = question;
     rpc_ok(
         &client,
         Request::QuestionAnswer {
@@ -292,15 +291,19 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
                 archived: None,
                 unread: None,
                 harness: viz_protocol::Patch::Unchanged,
-                model: viz_protocol::Patch::Unchanged,
-                options: None,
-                permissions: Some(viz_protocol::PermissionPolicy::Allow),
+                settings: Some(viz_protocol::ThreadSettings {
+                    access: Some(viz_protocol::AccessMode::ReadOnly),
+                    ..viz_protocol::ThreadSettings::default()
+                }),
             },
         )
         .await,
     );
     assert_eq!(updated.summary.title, "Renamed");
-    assert_eq!(updated.permissions, viz_protocol::PermissionPolicy::Allow);
+    assert_eq!(
+        updated.summary.settings.access,
+        Some(viz_protocol::AccessMode::ReadOnly)
+    );
 
     let moved = sandbox.root().join("moved");
     fs::create_dir(&moved).expect("create moved directory");
@@ -656,9 +659,7 @@ async fn invalid_launch_attachment_leaves_no_thread() {
             title: None,
             worktree_branch: None,
             harness: Some("echo".to_owned()),
-            model: None,
-            options: BTreeMap::new(),
-            permissions: None,
+            settings: viz_protocol::ThreadSettings::default(),
             prompt: Some("hello".to_owned()),
             attachments,
         },
@@ -853,9 +854,7 @@ async fn unsubscribe_ack_stops_thread_events() {
                 title: None,
                 worktree_branch: None,
                 harness: Some("echo".to_owned()),
-                model: None,
-                options: BTreeMap::new(),
-                permissions: None,
+                settings: viz_protocol::ThreadSettings::default(),
                 prompt: None,
                 attachments: Vec::new(),
             },
@@ -955,9 +954,7 @@ async fn thread_lag_closes_the_connection() {
                 title: None,
                 worktree_branch: None,
                 harness: Some("echo".to_owned()),
-                model: None,
-                options: BTreeMap::new(),
-                permissions: None,
+                settings: viz_protocol::ThreadSettings::default(),
                 prompt: None,
                 attachments: Vec::new(),
             },
@@ -1036,10 +1033,6 @@ async fn thread_lag_closes_the_connection() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the oversized event setup reads in one wire sequence"
-)]
 async fn oversized_thread_event_closes_the_connection() {
     let sandbox = Sandbox::new(true);
     let work = sandbox.root().join("work");
@@ -1056,9 +1049,7 @@ async fn oversized_thread_event_closes_the_connection() {
                 title: None,
                 worktree_branch: None,
                 harness: Some("echo".to_owned()),
-                model: None,
-                options: BTreeMap::new(),
-                permissions: None,
+                settings: viz_protocol::ThreadSettings::default(),
                 prompt: None,
                 attachments: Vec::new(),
             },

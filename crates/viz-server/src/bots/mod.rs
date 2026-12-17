@@ -11,7 +11,7 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_config::{ConfigRoot, StateRoot};
-use viz_protocol::{BotInfo, PermissionPolicy, ThreadId, Timer, TurnStatus, TurnSummary};
+use viz_protocol::{BotInfo, ThreadId, Timer, TurnStatus, TurnSummary};
 
 use self::{
     config::{Declaration, Declarations, Instructions},
@@ -23,7 +23,7 @@ pub use self::{
 };
 use crate::{
     store::{CreateKind, NewThread, Store, StoreError, ThreadCreate},
-    threads::{Harnesses, Threads},
+    threads::Threads,
 };
 
 /// One deliverable Discord reply, already filtered and bounded.
@@ -55,7 +55,6 @@ impl Error {
 #[derive(Debug, Clone)]
 struct Bot {
     name: String,
-    permissions: Option<PermissionPolicy>,
     home: BotHome,
     thread: ThreadId,
     instructions: Option<String>,
@@ -72,8 +71,8 @@ pub struct Bots {
 
 impl Bots {
     /// Loads bots, prepares homes, ensures home threads, and syncs schedules.
-    /// `name`, `harness`, `model`, and `permissions` are creation defaults for
-    /// new home threads.
+    /// `name`, `harness`, and `settings` are creation defaults for new home
+    /// threads.
     ///
     /// # Errors
     /// Returns [`Error`] when config, files, credentials, store, schedules, or
@@ -82,7 +81,6 @@ impl Bots {
         explicit: Option<&Path>,
         state: &StateRoot,
         store: Store,
-        harnesses: &Harnesses,
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         let root = ConfigRoot::resolve(explicit)?;
@@ -99,7 +97,7 @@ impl Bots {
                 .find(|summary| summary.bot.as_deref() == Some(handle))
             {
                 Some(summary) => summary.id.clone(),
-                None => create_home_thread(&store, handle, declaration, &home, harnesses).await?,
+                None => create_home_thread(&store, handle, declaration, &home).await?,
             };
             let instructions = match &declaration.instructions {
                 Some(Instructions::Text(text)) => Some(text.clone()),
@@ -122,7 +120,6 @@ impl Bots {
                         .name
                         .clone()
                         .unwrap_or_else(|| handle.to_owned()),
-                    permissions: declaration.permissions,
                     home,
                     thread,
                     instructions,
@@ -153,12 +150,6 @@ impl Bots {
                 discord_connected: bot.discord.as_ref().is_some_and(discord::Bridge::connected),
             })
             .collect()
-    }
-
-    /// Declared permission policy for `handle`, if any.
-    #[must_use]
-    pub fn permission(&self, handle: &str) -> Option<PermissionPolicy> {
-        self.by_handle.get(handle).and_then(|bot| bot.permissions)
     }
 
     /// Whether `thread` is the configured home of a bot.
@@ -409,7 +400,6 @@ async fn create_home_thread(
     handle: &str,
     declaration: &Declaration,
     home: &BotHome,
-    harnesses: &Harnesses,
 ) -> Result<ThreadId, Error> {
     let path = tokio::fs::canonicalize(home.path())
         .await
@@ -433,14 +423,8 @@ async fn create_home_thread(
         .clone()
         .unwrap_or_else(|| handle.to_owned());
     thread.harness.clone_from(&declaration.harness);
-    thread.model.clone_from(&declaration.model);
+    thread.settings.clone_from(&declaration.settings);
     thread.bot = Some(handle.to_owned());
-    thread.permissions = Some(
-        declaration
-            .permissions
-            .or_else(|| harnesses.permission(declaration.harness.as_deref()))
-            .unwrap_or_default(),
-    );
     let created = store
         .create_thread(ThreadCreate {
             thread,

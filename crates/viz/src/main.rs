@@ -8,6 +8,7 @@ mod output;
 mod remind;
 mod repo;
 mod search;
+mod settings;
 mod thread;
 mod tui;
 mod usage;

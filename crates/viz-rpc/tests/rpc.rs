@@ -173,7 +173,7 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
                             cwd: "/repo".into(),
                             worktree: None,
                             harness: None,
-                            model: None,
+                            settings: viz_rpc::protocol::ThreadSettings::default(),
                             parent: None,
                             bot: None,
                             archived: false,
@@ -181,8 +181,6 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
                             status: ThreadStatus::Idle,
                             updated_at: 0,
                         },
-                        options: std::collections::BTreeMap::default(),
-                        permissions: viz_rpc::protocol::PermissionPolicy::Ask,
                         available_options: Vec::new(),
                         commands: Vec::new(),
                         pending_question: None,
@@ -511,7 +509,7 @@ async fn oversized_response_returns_rpc_error_without_disconnect()
     assert!(rpc.message.contains("response"));
 
     let reply = call_hello(client.clone(), PROTOCOL_VERSION).await?;
-    assert_eq!(reply, "env-1");
+    assert_eq!(reply, format!("env-{PROTOCOL_VERSION}"));
     drop(client);
     server.await?;
     Ok(())

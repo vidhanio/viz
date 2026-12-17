@@ -6,13 +6,14 @@ use std::{
 use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
 use viz_protocol::{
-    EntryCursor, PermissionPolicy, QuestionAnswer, Request, RequestId, Response, ThreadId,
+    EntryCursor, Patch, QuestionAnswer, Request, RequestId, Response, ThreadId, ThreadSettings,
 };
 
 use crate::{
     completers::Value as CompletionValue,
     context::Context,
     error::{Error, Exit, Result},
+    settings::SettingsArgs,
 };
 #[derive(Debug, Subcommand)]
 pub enum ThreadCommand {
@@ -38,9 +39,11 @@ pub enum ThreadCommand {
         #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
         thread: ThreadId,
     },
+    /// Change a thread's settings; they apply from its next turn.
+    Set(SetArgs),
     /// Fork a thread into a new thread with a copy of its transcript.
     Fork(ForkArgs),
-    /// Answer a pending question or permission request.
+    /// Answer a pending question.
     Answer {
         /// Thread identifier.
         #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
@@ -59,6 +62,7 @@ impl ThreadCommand {
             Self::Send(args) => Self::send(context, args).await,
             Self::Wait(args) => Self::wait(context, args).await,
             Self::Stop { thread } => Self::stop(context, thread).await,
+            Self::Set(args) => Self::set(context, args).await,
             Self::Fork(args) => Self::fork(context, args).await,
             Self::Answer { thread, answer } => Self::answer(context, thread, &answer).await,
         }
@@ -76,9 +80,7 @@ impl ThreadCommand {
                 title: args.title,
                 worktree_branch: args.worktree_branch,
                 harness: args.harness,
-                model: args.model,
-                options: BTreeMap::new(),
-                permissions: args.permissions,
+                settings: args.settings.apply(ThreadSettings::default()),
                 prompt,
                 attachments: Vec::new(),
             })
@@ -162,6 +164,35 @@ impl ThreadCommand {
         })
     }
 
+    async fn set(context: &Context, args: SetArgs) -> Result<Exit> {
+        if args.settings.is_empty() {
+            return Err(Error::InvalidInput("no setting given to change".into()));
+        }
+        let response = context
+            .request(Request::ThreadGet {
+                id: args.thread.clone(),
+            })
+            .await?;
+        let Response::Thread(detail) = response else {
+            return Err(Error::unexpected("thread.get", &response));
+        };
+        let response = context
+            .request(Request::ThreadUpdate {
+                id: args.thread,
+                title: None,
+                archived: None,
+                unread: None,
+                harness: Patch::Unchanged,
+                settings: Some(args.settings.apply(detail.summary.settings)),
+            })
+            .await?;
+        let Response::Thread(detail) = response else {
+            return Err(Error::unexpected("thread.update", &response));
+        };
+        context.print(detail.as_ref())?;
+        Ok(Exit::Success)
+    }
+
     async fn fork(context: &Context, args: ForkArgs) -> Result<Exit> {
         let response = context
             .request(Request::ThreadFork {
@@ -206,12 +237,8 @@ pub struct LaunchArgs {
     /// Harness identifier.
     #[arg(long, add = ArgValueCompleter::new(CompletionValue::Harness))]
     harness: Option<String>,
-    /// Model identifier.
-    #[arg(long)]
-    model: Option<String>,
-    /// Permission policy: `ask` or `allow`.
-    #[arg(long, value_parser = parse_permissions)]
-    permissions: Option<PermissionPolicy>,
+    #[command(flatten)]
+    settings: SettingsArgs,
     /// Initial prompt.
     prompt: Vec<String>,
 }
@@ -220,6 +247,16 @@ impl LaunchArgs {
         let text = self.prompt.join(" ");
         (!text.trim().is_empty()).then_some(text)
     }
+}
+
+/// `viz thread set`.
+#[derive(Debug, Args)]
+pub struct SetArgs {
+    /// Thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
+    thread: ThreadId,
+    #[command(flatten)]
+    settings: SettingsArgs,
 }
 
 /// `viz thread fork`.
@@ -294,9 +331,6 @@ pub struct WaitArgs {
 pub struct AnswerArgs {
     /// Pending request identifier.
     request: RequestId,
-    /// Select a permission choice by ID.
-    #[arg(long)]
-    option: Option<String>,
     /// String form field as `name=value`; repeatable.
     #[arg(long = "field", value_name = "NAME=VALUE", value_parser = parse_text_field)]
     fields: Vec<(String, serde_json::Value)>,
@@ -318,7 +352,7 @@ impl AnswerArgs {
     /// twice.
     pub(crate) fn resolve(&self) -> Result<(RequestId, QuestionAnswer)> {
         let has_fields = !self.fields.is_empty() || !self.json_fields.is_empty();
-        let choices = [self.option.is_some(), has_fields, self.decline, self.cancel];
+        let choices = [has_fields, self.decline, self.cancel];
         if choices.iter().filter(|chosen| **chosen).count() > 1 {
             return Err(Error::InvalidInput("contradictory answer choices".into()));
         }
@@ -326,8 +360,6 @@ impl AnswerArgs {
             QuestionAnswer::Cancel
         } else if self.decline {
             QuestionAnswer::Decline
-        } else if let Some(option_id) = self.option.clone() {
-            QuestionAnswer::Permission { option_id }
         } else {
             let mut fields = BTreeMap::new();
             for (name, value) in self.fields.iter().chain(&self.json_fields) {
@@ -358,11 +390,4 @@ fn parse_json_field(text: &str) -> Result<(String, serde_json::Value), String> {
     let value = serde_json::from_str(raw)
         .map_err(|error| format!("invalid JSON for field {name}: {error}"))?;
     Ok((name.to_owned(), value))
-}
-fn parse_permissions(text: &str) -> std::result::Result<PermissionPolicy, String> {
-    match text {
-        "ask" => Ok(PermissionPolicy::Ask),
-        "allow" => Ok(PermissionPolicy::Allow),
-        _ => Err("expected ask or allow".into()),
-    }
 }

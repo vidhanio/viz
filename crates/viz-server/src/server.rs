@@ -184,7 +184,7 @@ impl Server {
         worktrees.sweep(&store.list_threads().await?).await;
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
-        let (bots, discord_replies) = Bots::open(config, &state, store.clone(), &harnesses).await?;
+        let (bots, discord_replies) = Bots::open(config, &state, store.clone()).await?;
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {

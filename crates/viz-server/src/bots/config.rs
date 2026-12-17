@@ -2,18 +2,19 @@ use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
 use viz_config::{Component, Secret};
-use viz_protocol::PermissionPolicy;
+use viz_protocol::ThreadSettings;
 
 use super::Error;
 
-// `name`, `harness`, and `model` are creation defaults for a new home thread.
+// `name`, `harness`, and `settings` are creation defaults for a new home
+// thread.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Declaration {
     pub(super) name: Option<String>,
     pub(super) harness: Option<String>,
-    pub(super) model: Option<String>,
-    pub(super) permissions: Option<PermissionPolicy>,
+    #[serde(default)]
+    pub(super) settings: ThreadSettings,
     pub(super) instructions: Option<Instructions>,
     pub(super) discord: Option<DiscordDecl>,
     #[serde(default)]

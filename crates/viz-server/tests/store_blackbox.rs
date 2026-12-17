@@ -17,9 +17,10 @@ use common::{
     rpc_ok, send, send_turn, send_with, thread_detail, wait_turn, wait_until,
 };
 use viz_protocol::{
-    AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, OptionValue, Patch,
-    PermissionPolicy, Request, Response, SearchHit, ThreadId, ThreadStatus, ToolCall, ToolKind,
-    ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode,
+    AccessMode, AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode,
+    OptionValue, Patch, Request, Response, SearchHit, ThreadId, ThreadSettings, ThreadStatus,
+    ToolCall, ToolKind, ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome,
+    WorktreeMode,
 };
 
 fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
@@ -232,9 +233,7 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
         title: Some("Rollback".to_owned()),
         worktree_branch: None,
         harness: Some("echo".to_owned()),
-        model: None,
-        options: BTreeMap::new(),
-        permissions: None,
+        settings: ThreadSettings::default(),
         prompt: Some("rollback".to_owned()),
         attachments: vec![attachment("note.txt", "text/plain", b"hello")],
     };
@@ -259,9 +258,7 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
             title: Some("Rolled back".to_owned()),
             worktree_branch: None,
             harness: Some("echo".to_owned()),
-            model: None,
-            options: BTreeMap::new(),
-            permissions: None,
+            settings: ThreadSettings::default(),
             prompt: Some("ok".to_owned()),
             attachments: Vec::new(),
         },
@@ -288,9 +285,7 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
             title: Some("Invalid".to_owned()),
             worktree_branch: None,
             harness: Some("echo".to_owned()),
-            model: None,
-            options: BTreeMap::new(),
-            permissions: None,
+            settings: ThreadSettings::default(),
             prompt: Some("bad".to_owned()),
             attachments: vec![AttachmentInput {
                 name: "bad.txt".to_owned(),
@@ -326,7 +321,7 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
         env: None,
         worktree: WorktreeMode::Inherit,
         harness: Some("echo".to_owned()),
-        model: None,
+        settings: ThreadSettings::default(),
         dedup_key: Some("race-key".to_owned()),
     };
     let database = daemon.state.join("test/viz.sqlite");
@@ -465,7 +460,7 @@ async fn deleting_thread_cascades_entries_attachments_children_and_search() {
             env: None,
             worktree: WorktreeMode::Inherit,
             harness: Some("echo".to_owned()),
-            model: None,
+            settings: ThreadSettings::default(),
             dedup_key: None,
         },
     )
@@ -755,7 +750,7 @@ async fn thread_update_patch_semantics() {
     let initial = thread_detail(&client, &thread).await;
     assert_eq!(initial.summary.title, "Test thread");
     assert_eq!(initial.summary.harness.as_deref(), Some("echo"));
-    assert_eq!(initial.permissions, PermissionPolicy::Ask);
+    assert_eq!(initial.summary.settings, ThreadSettings::default());
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let response = rpc_ok(
@@ -766,9 +761,7 @@ async fn thread_update_patch_semantics() {
             archived: None,
             unread: Some(true),
             harness: Patch::Unchanged,
-            model: Patch::Unchanged,
-            options: None,
-            permissions: None,
+            settings: None,
         },
     )
     .await;
@@ -786,9 +779,7 @@ async fn thread_update_patch_semantics() {
             archived: None,
             unread: None,
             harness: Patch::Unchanged,
-            model: Patch::Unchanged,
-            options: None,
-            permissions: None,
+            settings: None,
         },
     )
     .await;
@@ -798,7 +789,12 @@ async fn thread_update_patch_semantics() {
     assert_eq!(empty.summary.updated_at, initial.summary.updated_at);
 
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let options = BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]);
+    let settings = ThreadSettings {
+        model: Some("deep".to_owned()),
+        thinking: Some("low".to_owned()),
+        access: Some(AccessMode::ReadOnly),
+        options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
+    };
     let response = rpc_ok(
         &client,
         Request::ThreadUpdate {
@@ -807,9 +803,7 @@ async fn thread_update_patch_semantics() {
             archived: Some(true),
             unread: Some(true),
             harness: Patch::Clear,
-            model: Patch::Set("deep".to_owned()),
-            options: Some(options.clone()),
-            permissions: Some(PermissionPolicy::Allow),
+            settings: Some(settings.clone()),
         },
     )
     .await;
@@ -820,9 +814,7 @@ async fn thread_update_patch_semantics() {
     assert!(patched.summary.archived);
     assert!(patched.summary.unread);
     assert_eq!(patched.summary.harness, None);
-    assert_eq!(patched.summary.model.as_deref(), Some("deep"));
-    assert_eq!(patched.options, options);
-    assert_eq!(patched.permissions, PermissionPolicy::Allow);
+    assert_eq!(patched.summary.settings, settings);
     assert!(patched.summary.updated_at > initial.summary.updated_at);
 
     let response = rpc_ok(
@@ -833,9 +825,7 @@ async fn thread_update_patch_semantics() {
             archived: None,
             unread: None,
             harness: Patch::Unchanged,
-            model: Patch::Unchanged,
-            options: None,
-            permissions: None,
+            settings: None,
         },
     )
     .await;
@@ -843,9 +833,10 @@ async fn thread_update_patch_semantics() {
         panic!("expected update result");
     };
     assert_eq!(again.summary.title, "Again");
-    assert_eq!(again.summary.model.as_deref(), Some("deep"));
-    assert_eq!(again.options, options);
-    assert_eq!(again.permissions, PermissionPolicy::Allow);
+    assert_eq!(
+        again.summary.settings, settings,
+        "settings: None keeps them"
+    );
     server.shutdown().await;
 }
 

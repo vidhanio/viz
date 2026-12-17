@@ -27,9 +27,9 @@ use viz_config::{CONFIG_ENV, THREAD_ENV};
 use viz_git::Repository;
 use viz_protocol::{
     ChildSummary, DeltaKind, Entry, EntryCursor, EntryData, EntryId, Event, HarnessOption,
-    NoticeLevel, PermissionKind, PermissionPolicy, Prompt, Question, QuestionAnswer, RequestId,
-    RpcError, SlashCommand, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus,
-    Timer, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome,
+    NoticeLevel, Prompt, QuestionAnswer, RequestId, RpcError, SlashCommand, ThreadDetail, ThreadId,
+    ThreadLiveState, ThreadRef, ThreadStatus, Timer, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
+    TurnSummary, Usage, WaitOutcome,
 };
 
 use crate::{
@@ -67,14 +67,6 @@ impl Harnesses {
     #[must_use]
     pub fn config(&self, id: &str) -> Option<&HarnessConfig> {
         self.configs.get(id)
-    }
-
-    /// The configured policy for `harness`, falling back to the default
-    /// harness.
-    #[must_use]
-    pub fn permission(&self, harness: Option<&str>) -> Option<PermissionPolicy> {
-        let id = harness.or(self.default.as_deref())?;
-        self.configs.get(id).map(|config| config.permissions)
     }
 }
 
@@ -115,7 +107,7 @@ pub struct Launch {
 
 /// Result of the shared thread creation path.
 pub enum Launched {
-    Thread(StoredThread),
+    Thread(Box<StoredThread>),
     Child(ChildLink),
 }
 
@@ -292,20 +284,6 @@ impl Threads {
         threads
     }
 
-    fn apply_default_permissions(&self, thread: &mut NewThread) {
-        if thread.permissions.is_none() {
-            let bot = thread
-                .bot
-                .as_deref()
-                .and_then(|bot| self.bots.permission(bot));
-            let harness = self
-                .settings
-                .harnesses
-                .permission(thread.harness.as_deref());
-            thread.permissions = Some(bot.or(harness).unwrap_or_default());
-        }
-    }
-
     async fn prepare_thread(
         &self,
         mut thread: NewThread,
@@ -378,7 +356,7 @@ impl Threads {
     )]
     pub async fn create(&self, launch: Launch) -> Result<Launched, RpcError> {
         let Launch {
-            mut thread,
+            thread,
             worktree_branch,
             prompt,
             attachments,
@@ -391,7 +369,6 @@ impl Threads {
             ));
         }
         let attachments = Store::validate_attachments(&attachments)?;
-        self.apply_default_permissions(&mut thread);
         let origin = if thread.parent.is_some() {
             TurnOrigin::Agent
         } else {
@@ -454,7 +431,7 @@ impl Threads {
                     })?;
                     Ok(Launched::Child(child))
                 } else {
-                    Ok(Launched::Thread(thread))
+                    Ok(Launched::Thread(Box::new(thread)))
                 }
             }
             Ok(ThreadCreated::Existing(thread)) => {
@@ -464,7 +441,7 @@ impl Threads {
                 {
                     tracing::warn!(%error, thread = %thread.summary.id, "draining retried launch");
                 }
-                Ok(Launched::Thread(thread))
+                Ok(Launched::Thread(Box::new(thread)))
             }
             Ok(ThreadCreated::ExistingChild(link)) => {
                 discard_created(prepared.created.as_ref()).await;
@@ -824,7 +801,6 @@ impl Registry {
                 .then_some(TurnOutcome::Failed),
             status: stored.summary.status,
             status_tx,
-            permissions: stored.permissions,
             session_id: stored.session_id,
             options: Vec::new(),
             slash_commands: Vec::new(),
@@ -892,8 +868,9 @@ enum Command {
     },
     Delete(Reply<bool>),
 }
-type OpenFuture =
-    Pin<Box<dyn Future<Output = Result<(Session, Events, PromptInput), String>> + Send>>;
+/// An opened harness session, its events, and the prompt that opened it.
+type Opened = Result<(Session, Events, PromptInput), String>;
+type OpenFuture = Pin<Box<dyn Future<Output = Opened> + Send>>;
 #[expect(
     clippy::large_enum_variant,
     reason = "the actor owns its ready session directly"
@@ -916,7 +893,7 @@ struct Block {
 }
 enum Wake {
     Command(Option<Command>),
-    Opened(Result<(Session, Events, PromptInput), String>),
+    Opened(Box<Opened>),
     Event(Option<HarnessEvent>),
     Timer,
     Stop,
@@ -945,7 +922,6 @@ struct Actor {
     last_turn: Option<TurnOutcome>,
     status: ThreadStatus,
     status_tx: watch::Sender<ThreadStatus>,
-    permissions: PermissionPolicy,
     session_id: Option<String>,
     options: Vec<HarnessOption>,
     slash_commands: Vec<SlashCommand>,
@@ -954,7 +930,7 @@ struct Actor {
 }
 async fn next_harness_wake(harness: &mut Harness) -> Wake {
     match harness {
-        Harness::Opening(future) => Wake::Opened(future.as_mut().await),
+        Harness::Opening(future) => Wake::Opened(Box::new(future.as_mut().await)),
         Harness::Ready { events, .. } => Wake::Event(events.recv().await),
         Harness::Closed => std::future::pending().await,
     }
@@ -988,7 +964,7 @@ impl Actor {
                         break;
                     }
                 }
-                Wake::Opened(result) => self.handle_opened(result).await,
+                Wake::Opened(result) => self.handle_opened(*result).await,
                 Wake::Event(Some(event)) => self.handle_event(event).await,
                 Wake::Event(None) => {
                     self.harness_gone("harness event stream closed".to_owned())
@@ -1341,8 +1317,6 @@ impl Actor {
         summary.status = self.live_state().status();
         Ok(ThreadDetail {
             summary,
-            options: stored.options,
-            permissions: stored.permissions,
             available_options: self.options.clone(),
             commands: self.slash_commands.clone(),
             pending_question,
@@ -1391,14 +1365,10 @@ impl Actor {
                 | StoreError::NoThread(_)
                 | StoreError::NoTurn(_)) => other.into(),
             })?;
-        if updated.execution_changed {
+        if updated.harness_changed {
             self.drop_session();
         }
         self.session_id.clone_from(&updated.thread.session_id);
-        self.permissions = updated.thread.permissions;
-        if self.permissions == PermissionPolicy::Allow && !self.questions.is_empty() {
-            self.auto_answer_questions();
-        }
         self.workspace_changed();
         Ok(updated.thread)
     }
@@ -1595,8 +1565,6 @@ impl Actor {
             resume: stored.session_id,
             seed: None,
             system_prompt: Some(self.system_prompt()),
-            model: stored.summary.model,
-            options: stored.options,
             env: self.harness_env(),
         };
         let future = Box::pin(async move {
@@ -1664,7 +1632,7 @@ impl Actor {
         }
     }
 
-    async fn handle_opened(&mut self, result: Result<(Session, Events, PromptInput), String>) {
+    async fn handle_opened(&mut self, result: Opened) {
         let (session, events, input) = match result {
             Ok(opened) => opened,
             Err(message) => {
@@ -1963,41 +1931,10 @@ impl Actor {
             }
             return;
         }
-        let Some(pending) = self.auto_answer(pending) else {
-            return;
-        };
         let question = pending.question().clone();
         self.questions.insert(question.id().clone(), pending);
         self.emit_live(None, None);
         self.resolve_waiters(&Ok(WaitOutcome::WaitingQuestion { question }));
-    }
-
-    fn auto_answer_questions(&mut self) {
-        let count = self.questions.len();
-        for (_, pending) in std::mem::take(&mut self.questions) {
-            if let Some(pending) = self.auto_answer(pending) {
-                self.questions
-                    .insert(pending.question().id().clone(), pending);
-            }
-        }
-        if self.questions.len() < count {
-            self.emit_live(None, None);
-        }
-    }
-
-    /// Answers a permission question immediately when the thread allows it,
-    /// returning the question back when it must stay pending.
-    fn auto_answer(&self, pending: PendingQuestion) -> Option<PendingQuestion> {
-        if self.permissions != PermissionPolicy::Allow {
-            return Some(pending);
-        }
-        let Some(answer) = allow_once(pending.question()) else {
-            return Some(pending);
-        };
-        match pending.answer(answer) {
-            Ok(()) => None,
-            Err(InvalidAnswer { pending, .. }) => Some(*pending),
-        }
     }
 
     #[expect(
@@ -2065,11 +2002,20 @@ impl Actor {
         self.send_workspace(Event::ThreadsChanged);
     }
 }
+/// A turn's prompt with its attachments and the thread's settings as they
+/// stand now, so a change made while earlier turns ran applies.
 async fn prepare_input(
     store: Store,
     thread_id: ThreadId,
     prompt: Prompt,
 ) -> Result<PromptInput, String> {
+    let settings = store
+        .get_thread(thread_id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("thread {thread_id} no longer exists"))?
+        .summary
+        .settings;
     let contents = store
         .attachments(thread_id, &prompt.attachments)
         .await
@@ -2085,6 +2031,7 @@ async fn prepare_input(
     Ok(PromptInput {
         text: prompt.text,
         attachments,
+        settings,
     })
 }
 
@@ -2112,17 +2059,6 @@ async fn seed(
     Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
 }
 
-fn allow_once(question: &Question) -> Option<QuestionAnswer> {
-    let Question::Permission { options, .. } = question else {
-        return None;
-    };
-    options
-        .iter()
-        .find(|option| option.kind == PermissionKind::AllowOnce)
-        .map(|option| QuestionAnswer::Permission {
-            option_id: option.id.clone(),
-        })
-}
 fn busy_conflict() -> ThreadsError {
     ThreadsError::Conflict("thread is active or has queued turns".to_owned())
 }

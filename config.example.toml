@@ -61,8 +61,10 @@ light = "tokyo-night-light"
 # localapi = "/var/run/tailscale/tailscaled.sock"
 
 # Trusted ACP runners run under the server account and own their model credentials.
-# viz answers harness permission requests per thread; `ask` surfaces them and
-# `allow` answers AllowOnce immediately. This is the harness default.
+# viz never asks a human for permission: each thread's access selects the
+# harness's matching session mode before every prompt and answers permission
+# requests itself (`full_access` allows all, `read_only` only reads, searches,
+# fetches, and thinks).
 # [server.harnesses.claude]
 # Display name for selectors; the table key is still used in requests. Omit to show the key.
 # name = "Claude Code"
@@ -71,11 +73,13 @@ light = "tokyo-night-light"
 # Arguments, default []; extra environment (Secret values), default {}.
 # Only the runner's own credentials and its explicitly configured extra environment are used.
 # env.ANTHROPIC_API_KEY = { env = "ANTHROPIC_API_KEY" }
-# Optional defaults; if unset, use the runner's values. Use values reported by
-# the runner. Thread choices take precedence over these defaults.
+# Optional settings defaults; if unset, use the runner's values. Use values
+# reported by the runner. A thread's own settings take precedence.
+# [server.harnesses.claude.settings]
 # model = "claude-opus-5-5"
-# effort = "high"
-# permissions = "ask" # or "allow"
+# thinking = "high"     # the runner's thought-level option
+# access = "full_access" # default; or "read_only"
+# options.fast = true   # other runner options by ID
 # [server.harnesses.codex]
 # name = "Codex"
 # command = "codex-acp"
@@ -87,12 +91,11 @@ light = "tokyo-night-light"
 # Bots are loaded at startup. USER.md and bots/ live beside this file.
 # Each bot keeps its home in <state_dir>/bots/<handle>/.
 # Removing a declaration leaves its home intact.
-# name, harness, model and permissions are defaults for a new home thread.
+# name, harness and settings are defaults for a new home thread.
 # [bots.keeper]
 # name = "Keeper"
 # harness = "claude"
-# model = "claude-opus-5-5"
-# permissions = "allow" # unattended home turns auto-allow permissions
+# settings = { model = "claude-opus-5-5", access = "read_only" }
 # instructions = { file = "keeper.md" } # bots/keeper.md, or use a literal string
 #
 # [bots.keeper.discord]

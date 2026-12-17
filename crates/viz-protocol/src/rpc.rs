@@ -1,7 +1,7 @@
 //! JSON wire envelope, typed RPC requests and responses, errors, and push
 //! events.
 
-use std::{collections::BTreeMap, fmt};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +10,8 @@ use crate::{
     types::{
         AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
         FileEntry, GitBranch, GitDiff, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
-        NoticeLevel, OptionValue, Patch, PermissionPolicy, QuestionAnswer, SearchHit, SlashCommand,
-        SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadLiveState, ThreadRef, Timer,
+        NoticeLevel, Patch, QuestionAnswer, SearchHit, SlashCommand, SubscriptionUsage,
+        ThreadDeleted, ThreadDetail, ThreadLiveState, ThreadRef, ThreadSettings, Timer,
         TurnSummary, WaitOutcome, WorkspaceSnapshot, WorktreeMode,
     },
 };
@@ -175,13 +175,9 @@ pub enum Request {
         worktree_branch: Option<String>,
         /// Optional harness identifier.
         harness: Option<String>,
-        /// Optional model identifier.
-        model: Option<String>,
-        /// Initial desired harness options.
-        options: BTreeMap<String, OptionValue>,
-        /// Optional permission policy override; omitted uses the configured
-        /// bot or harness default.
-        permissions: Option<PermissionPolicy>,
+        /// Initial desired harness settings.
+        #[serde(default)]
+        settings: ThreadSettings,
         /// Optional initial prompt to send immediately.
         prompt: Option<String>,
         /// Attachments for the initial prompt.
@@ -232,7 +228,7 @@ pub enum Request {
         /// Inline base64 attachments.
         attachments: Vec<AttachmentInput>,
     },
-    /// Update thread metadata or desired harness options.
+    /// Update thread metadata or desired harness settings.
     #[serde(rename = "thread.update")]
     ThreadUpdate {
         /// Target thread identifier.
@@ -246,13 +242,9 @@ pub enum Request {
         /// Patch for the selected harness identifier.
         #[serde(default)]
         harness: Patch<String>,
-        /// Patch for the selected model identifier.
-        #[serde(default)]
-        model: Patch<String>,
-        /// Replacement for the complete desired-options map when present.
-        options: Option<BTreeMap<String, OptionValue>>,
-        /// Replacement permission policy when present.
-        permissions: Option<PermissionPolicy>,
+        /// Replacement for the thread's desired settings when present;
+        /// accepted at any time and applied from the next turn.
+        settings: Option<ThreadSettings>,
     },
     /// Move a thread to a new working directory.
     #[serde(rename = "thread.move")]
@@ -352,8 +344,9 @@ pub enum Request {
         worktree: WorktreeMode,
         /// Optional harness identifier.
         harness: Option<String>,
-        /// Optional model identifier.
-        model: Option<String>,
+        /// Desired harness settings for the subagent.
+        #[serde(default)]
+        settings: ThreadSettings,
         /// Optional idempotency key unique per parent thread.
         dedup_key: Option<String>,
     },

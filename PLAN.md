@@ -74,9 +74,11 @@ CREATE TABLE threads (
     cwd          TEXT NOT NULL,
     worktree     TEXT UNIQUE,                    -- managed worktree under $STATE/worktrees/
     harness      TEXT,
+    -- desired settings (ThreadSettings); NULL takes the harness default
     model        TEXT,
-    options_json TEXT NOT NULL DEFAULT '{}',     -- desired session options
-    access       TEXT NOT NULL DEFAULT 'full_access' CHECK (access IN ('full_access','read_only')),
+    thinking     TEXT,
+    access       TEXT CHECK (access IN ('full_access','read_only')),
+    options_json TEXT NOT NULL DEFAULT '{}',
     session_id   TEXT,                           -- native ACP session to resume; NULL -> fresh + seed
     parent_env   TEXT,
     parent_id    TEXT,
@@ -205,7 +207,7 @@ User decision (2026-12-16): a thread runs in exactly one of two access modes; th
 
 - **`full_access` (default):** viz selects the harness's own full-access ACP session mode when it offers one (Codex `full-access`, Claude `bypassPermissions`, Antigravity `yolo`, …; matched by known ids) so the harness runs unsandboxed (needed for `viz` CLI orchestration over the socket), and answers any `session/request_permission` with the allow-once option.
 - **`read_only`:** viz selects the harness's read-only mode when it offers one (Codex `read-only`, Claude `plan`/`dontAsk`-style, …) and answers permission requests by rejecting anything that is not a read (`PermissionKind` read/search/fetch/think allowed; edit/delete/move/execute/other rejected).
-- **Storage & config:** `threads.access TEXT NOT NULL DEFAULT 'full_access' CHECK (access IN ('full_access','read_only'))` (renames `permissions`; no migration shim); default configurable per harness / bot in `config.toml`, overridable per thread (`thread.update`, `viz thread launch --access`, `viz agent spawn --access`). A change applies from the next turn (mode re-selected before the prompt).
+- **Storage & config:** access is one field of the thread's `ThreadSettings` (model, thinking, access, options), stored as `threads.access TEXT CHECK (access IN ('full_access','read_only'))` (renames `permissions`; no migration shim). `NULL` takes the harness default (`[server.harnesses.<id>.settings]`), else `full_access`; bots write their `settings` into a new home thread. Settings change at any time through `thread.update` (`viz thread set`, `viz thread launch --access`, `viz agent spawn --access`); the actor reconciles them with the session before every prompt, so a change applies from the next turn. Only a harness switch needs an idle thread.
 - **Questions:** ACP elicitation (`Form { message, fields }`) stays an in-memory pending question answered by the user (`question.answer`) or a parent agent (`agent.answer`). The `Permission` question variant, `PermissionChoice`, and the TUI `y/a/n` prompt are deleted.
 - **Clients:** access mode is always visible in the TUI status line, toggled by one key/command; the sidebar shows threads waiting on a form question.
 

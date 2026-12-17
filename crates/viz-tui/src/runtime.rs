@@ -1,7 +1,7 @@
 //! Fullscreen runtime: connection, draft safety, async effects, coalesced
 //! redraws, terminal driving, and image/clipboard output.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     env, fs,
     future::Future,
     io::{self, IsTerminal as _, Write as _},
@@ -864,9 +864,7 @@ impl Runtime {
                 title: None,
                 worktree_branch: None,
                 harness,
-                model: None,
-                options: BTreeMap::new(),
-                permissions: None,
+                settings: viz_client::protocol::ThreadSettings::default(),
                 prompt: prompt.filter(|prompt| !prompt.trim().is_empty()),
                 attachments: Vec::<AttachmentInput>::new(),
             };

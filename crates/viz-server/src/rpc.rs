@@ -131,9 +131,7 @@ impl Rpc {
                 title,
                 worktree_branch,
                 harness,
-                model,
-                options,
-                permissions,
+                settings,
                 prompt,
                 attachments,
             } => {
@@ -143,9 +141,7 @@ impl Rpc {
                 }
                 thread.title = title.unwrap_or_default();
                 thread.harness = harness;
-                thread.model = model;
-                thread.options = options;
-                thread.permissions = permissions;
+                thread.settings = settings;
                 thread.parent = parent;
                 let launched = self
                     .threads
@@ -187,18 +183,14 @@ impl Rpc {
                 archived,
                 unread,
                 harness,
-                model,
-                options,
-                permissions,
+                settings,
             } => {
                 let patch = ThreadPatch {
                     title,
                     archived,
                     unread,
                     harness,
-                    model,
-                    options,
-                    permissions,
+                    settings,
                 };
                 self.threads.update(id.clone(), patch).await?;
                 self.thread_detail(id).await
@@ -214,9 +206,7 @@ impl Rpc {
                 let mut thread = NewThread::new(source.summary.cwd.clone(), source.summary.repo);
                 thread.title = title.unwrap_or_else(|| source.summary.title.clone());
                 thread.harness = source.summary.harness;
-                thread.model = source.summary.model;
-                thread.permissions = Some(source.permissions);
-                thread.options = source.options;
+                thread.settings = source.summary.settings;
                 let launched = self
                     .threads
                     .create(crate::threads::Launch {
@@ -286,7 +276,7 @@ impl Rpc {
                 env,
                 worktree,
                 harness,
-                model,
+                settings,
                 dedup_key,
             } => self
                 .agents
@@ -297,7 +287,7 @@ impl Rpc {
                     env,
                     worktree,
                     harness,
-                    model,
+                    settings,
                     dedup_key,
                 })
                 .await
@@ -665,7 +655,7 @@ impl From<ThreadsError> for RpcError {
 
 fn launched_thread(launched: crate::threads::Launched) -> Result<StoredThread, RpcError> {
     match launched {
-        crate::threads::Launched::Thread(thread) => Ok(thread),
+        crate::threads::Launched::Thread(thread) => Ok(*thread),
         crate::threads::Launched::Child(_) => {
             Err(RpcError::internal("thread creation returned a child link"))
         }

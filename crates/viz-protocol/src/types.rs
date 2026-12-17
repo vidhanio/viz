@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{EntryId, RequestId, ThreadId, TimerId, TurnId};
 
 /// Wire protocol version spoken by v5 servers and clients.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum decoded size in bytes of one attachment (10 MiB).
 pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
@@ -275,15 +275,52 @@ pub enum OptionValue {
     Boolean(bool),
 }
 
-/// Policy for answering harness permission requests.
+/// What a thread's harness may do. viz never asks a human for permission:
+/// it selects the harness's matching session mode and answers permission
+/// requests itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PermissionPolicy {
-    /// Surface permission requests as pending questions.
+pub enum AccessMode {
+    /// Run unrestricted: select the harness's full-access mode and allow
+    /// every permission request once.
     #[default]
-    Ask,
-    /// Immediately answer permission requests with an `AllowOnce` choice.
-    Allow,
+    FullAccess,
+    /// Only read: select the harness's read-only mode and reject permission
+    /// requests for anything but reading, searching, fetching, or thinking.
+    ReadOnly,
+}
+
+/// What a thread asks of its harness session.
+///
+/// Unset fields fall back to the harness's configured defaults. The thread
+/// actor reconciles these settings with the live session before each
+/// prompt, so a change made mid-turn applies from the next turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThreadSettings {
+    /// Model to select (the harness's model-category option).
+    pub model: Option<String>,
+    /// Thinking level to select (the harness's thought-level option).
+    pub thinking: Option<String>,
+    /// What the harness may do.
+    pub access: Option<AccessMode>,
+    /// Other harness options by option ID.
+    pub options: BTreeMap<String, OptionValue>,
+}
+
+impl ThreadSettings {
+    /// These settings with every unset field taken from `defaults`.
+    #[must_use]
+    pub fn or(self, defaults: &Self) -> Self {
+        let mut options = defaults.options.clone();
+        options.extend(self.options);
+        Self {
+            model: self.model.or_else(|| defaults.model.clone()),
+            thinking: self.thinking.or_else(|| defaults.thinking.clone()),
+            access: self.access.or(defaults.access),
+            options,
+        }
+    }
 }
 
 /// Patch for a nullable thread setting.
@@ -454,8 +491,8 @@ pub struct ThreadSummary {
     pub worktree: Option<String>,
     /// Selected harness identifier, if set.
     pub harness: Option<String>,
-    /// Selected model identifier, if set.
-    pub model: Option<String>,
+    /// The thread's desired harness settings.
+    pub settings: ThreadSettings,
     /// Parent thread reference when this thread is a subagent.
     pub parent: Option<ThreadRef>,
     /// Bot handle when this thread is a bot's home thread.
@@ -475,10 +512,6 @@ pub struct ThreadSummary {
 pub struct ThreadDetail {
     /// Core thread metadata.
     pub summary: ThreadSummary,
-    /// Desired session option overrides persisted for this thread.
-    pub options: BTreeMap<String, OptionValue>,
-    /// Permission request handling policy for this thread.
-    pub permissions: PermissionPolicy,
     /// Live options advertised by the active harness session.
     pub available_options: Vec<HarnessOption>,
     /// Live slash commands advertised by the active harness session.
@@ -750,18 +783,6 @@ pub enum DeltaKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Question {
-    /// A tool action the harness wants permission to run.
-    Permission {
-        /// Identifier matching the in-memory response channel.
-        id: RequestId,
-        /// Tool-call entry whose command, path, or diff is being approved.
-        tool: EntryId,
-        /// Human-readable prompt for the permission request.
-        title: String,
-        /// Choices offered by the harness, selected by
-        /// [`PermissionChoice::id`].
-        options: Vec<PermissionChoice>,
-    },
     /// A structured elicitation form.
     Form {
         /// Identifier matching the in-memory response channel.
@@ -778,7 +799,7 @@ impl Question {
     #[must_use]
     pub const fn id(&self) -> &RequestId {
         match self {
-            Self::Permission { id, .. } | Self::Form { id, .. } => id,
+            Self::Form { id, .. } => id,
         }
     }
 
@@ -786,36 +807,9 @@ impl Question {
     #[must_use]
     pub fn message(&self) -> &str {
         match self {
-            Self::Permission { title, .. } => title,
             Self::Form { message, .. } => message,
         }
     }
-}
-
-/// One permission choice offered by the harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionChoice {
-    /// Identifier submitted in [`QuestionAnswer::Permission`].
-    pub id: String,
-    /// Human-readable label.
-    pub label: String,
-    /// What selecting this choice means; "always" choices are remembered by
-    /// the harness, not by viz.
-    pub kind: PermissionKind,
-}
-
-/// Meaning of a [`PermissionChoice`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionKind {
-    /// Allow this action once.
-    AllowOnce,
-    /// Allow this action and remember it.
-    AllowAlways,
-    /// Reject this action once.
-    RejectOnce,
-    /// Reject this action and remember it.
-    RejectAlways,
 }
 
 /// One input field inside a [`Question::Form`].
@@ -869,11 +863,6 @@ pub enum QuestionFieldKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum QuestionAnswer {
-    /// Choose a permission option by its ID.
-    Permission {
-        /// Selected [`PermissionChoice::id`].
-        option_id: String,
-    },
     /// Accept the prompt with keyed field values.
     Accept {
         /// Values keyed by [`QuestionField::id`].

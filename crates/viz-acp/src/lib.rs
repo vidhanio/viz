@@ -6,6 +6,7 @@ mod error;
 mod harness;
 mod question;
 mod session;
+mod settings;
 
 pub use crate::{
     adapter::{Events, HarnessEvent, TurnEnd},

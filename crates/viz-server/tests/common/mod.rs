@@ -6,7 +6,6 @@
 )]
 
 use std::{
-    collections::BTreeMap,
     fs,
     future::Future,
     path::{Path, PathBuf},
@@ -156,9 +155,7 @@ pub fn launch_request(cwd: &Path, prompt: Option<&str>) -> Request {
         title: Some("Test thread".to_owned()),
         worktree_branch: None,
         harness: Some("echo".to_owned()),
-        model: None,
-        options: BTreeMap::new(),
-        permissions: None,
+        settings: viz_protocol::ThreadSettings::default(),
         prompt: prompt.map(str::to_owned),
         attachments: Vec::new(),
     }

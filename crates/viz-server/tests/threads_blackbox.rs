@@ -16,8 +16,8 @@ use common::{
     wait_turn,
 };
 use viz_protocol::{
-    ErrorCode, Event, NoticeLevel, Patch, PermissionPolicy, Question, QuestionAnswer, Request,
-    Response, ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome,
+    AccessMode, ErrorCode, Event, NoticeLevel, Patch, Question, QuestionAnswer, Request, Response,
+    ThreadSettings, ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome,
 };
 
 fn waiting_question(outcome: WaitOutcome) -> Question {
@@ -43,34 +43,18 @@ async fn wait_question(client: &viz_rpc::Client, thread: &viz_protocol::ThreadId
 }
 
 #[tokio::test]
-async fn permission_questions_answer_auto_policy_and_forms_mid_thread() {
+async fn permissions_follow_access_and_forms_reach_the_owner_mid_thread() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
     let thread = launch(&client, &work).await;
 
-    let turn = send_turn(&client, &thread, "approve-choices", Vec::new()).await;
-    let question = wait_question(&client, &thread).await;
-    assert_eq!(question.message(), "Allow Fixture action?");
-    let Question::Permission { id, options, .. } = &question else {
-        panic!("expected permission question: {question:?}");
-    };
-    assert!(options.iter().any(|option| option.id == "allow"));
-    rpc_ok(
-        &client,
-        Request::QuestionAnswer {
-            thread_id: thread.clone(),
-            request_id: id.clone(),
-            answer: QuestionAnswer::Permission {
-                option_id: "allow".to_owned(),
-            },
-        },
-    )
-    .await;
+    let turn = send_turn(&client, &thread, "approve-read-edit", Vec::new()).await;
     assert_eq!(
         common::completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
-        "echo: outcome=allow"
+        "echo: read=allow edit=allow",
+        "full access allows everything without asking"
     );
 
     rpc_ok(
@@ -81,26 +65,25 @@ async fn permission_questions_answer_auto_policy_and_forms_mid_thread() {
             archived: None,
             unread: None,
             harness: Patch::Unchanged,
-            model: Patch::Unchanged,
-            options: None,
-            permissions: Some(PermissionPolicy::Allow),
+            settings: Some(ThreadSettings {
+                access: Some(AccessMode::ReadOnly),
+                ..ThreadSettings::default()
+            }),
         },
     )
     .await;
-    let turn = send_turn(&client, &thread, "approve-choices", Vec::new()).await;
+    let turn = send_turn(&client, &thread, "approve-read-edit", Vec::new()).await;
     assert_eq!(
         common::completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
-        "echo: outcome=allow"
+        "echo: read=allow edit=reject"
     );
     let detail = thread_detail(&client, &thread).await;
     assert!(detail.pending_question.is_none());
-    assert_eq!(detail.permissions, PermissionPolicy::Allow);
+    assert_eq!(detail.summary.settings.access, Some(AccessMode::ReadOnly));
 
     let turn = send_turn(&client, &thread, "ask-typed", Vec::new()).await;
     let question = wait_question(&client, &thread).await;
-    let Question::Form { id, message, .. } = &question else {
-        panic!("expected form question: {question:?}");
-    };
+    let Question::Form { id, message, .. } = &question;
     assert_eq!(message, "Typed values?");
     rpc_ok(
         &client,
@@ -123,60 +106,26 @@ async fn permission_questions_answer_auto_policy_and_forms_mid_thread() {
         "{answer}"
     );
 
-    rpc_ok(
-        &client,
-        Request::ThreadUpdate {
-            id: thread.clone(),
-            title: None,
-            archived: None,
-            unread: None,
-            harness: Patch::Unchanged,
-            model: Patch::Unchanged,
-            options: None,
-            permissions: Some(PermissionPolicy::Ask),
-        },
-    )
-    .await;
-    let turn = send_turn(&client, &thread, "approve-choices", Vec::new()).await;
-    let question = wait_question(&client, &thread).await;
-    let Question::Permission { id, .. } = &question else {
-        panic!("expected permission question: {question:?}");
-    };
-    rpc_ok(
-        &client,
-        Request::QuestionAnswer {
-            thread_id: thread.clone(),
-            request_id: id.clone(),
-            answer: QuestionAnswer::Permission {
-                option_id: "reject-once".to_owned(),
-            },
-        },
-    )
-    .await;
-    assert_eq!(
-        common::completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
-        "echo: outcome=reject-once"
-    );
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn permission_questions_expire_withdraw_and_clear_on_stop() {
+async fn questions_expire_withdraw_and_clear_on_stop() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
     let thread = launch(&client, &work).await;
-    let gate = daemon.root.join("permission-expire.gate");
+    let gate = daemon.root.join("question-expire.gate");
     let turn = send_turn(
         &client,
         &thread,
-        &format!("expire-permission {}", gate.display()),
+        &format!("expire-question {}", gate.display()),
         Vec::new(),
     )
     .await;
     let question = wait_question(&client, &thread).await;
-    assert_eq!(question.message(), "Allow Fixture action?");
+    assert_eq!(question.message(), "Go ahead?");
     assert!(
         thread_detail(&client, &thread)
             .await
@@ -186,14 +135,14 @@ async fn permission_questions_expire_withdraw_and_clear_on_stop() {
     fs::write(&gate, "expire").expect("expire gate");
     let outcome = wait_turn(&client, &thread, &turn.id, 20_000).await;
     let answer = common::completed_answer_from(outcome);
-    assert!(answer.contains("expired outcome=cancelled"), "{answer}");
+    assert!(answer.contains("expired outcome=cancel"), "{answer}");
     let detail = thread_detail(&client, &thread).await;
     assert!(detail.pending_question.is_none());
     assert_eq!(detail.summary.status, ThreadStatus::Idle);
 
-    let turn = send_turn(&client, &thread, "approve-choices", Vec::new()).await;
+    let turn = send_turn(&client, &thread, "question", Vec::new()).await;
     let question = wait_question(&client, &thread).await;
-    assert_eq!(question.message(), "Allow Fixture action?");
+    assert_eq!(question.message(), "Go ahead?");
     rpc_ok(&client, Request::ThreadStop { id: thread.clone() }).await;
     let outcome = wait_turn(&client, &thread, &turn.id, 15_000).await;
     assert!(
@@ -281,7 +230,12 @@ async fn seeds_exclude_thoughts_tools_and_current_turn() {
         "[server.harnesses.echo.env]\n{}",
         common::harness_env(&[("ECHO_ACP_PROMPT_LOG", &log_secret)])
     );
-    let daemon = Daemon::new(&format!("{}{env}", echo_harness("")));
+    let relay = echo_harness("").replace("[server.harnesses.echo]", "[server.harnesses.relay]");
+    let relay_env = env.replace(
+        "[server.harnesses.echo.env]",
+        "[server.harnesses.relay.env]",
+    );
+    let daemon = Daemon::new(&format!("{}{env}\n{relay}{relay_env}", echo_harness("")));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
@@ -301,10 +255,8 @@ async fn seeds_exclude_thoughts_tools_and_current_turn() {
             title: None,
             archived: None,
             unread: None,
-            harness: Patch::Unchanged,
-            model: Patch::Set("deep".to_owned()),
-            options: None,
-            permissions: None,
+            harness: Patch::Set("relay".to_owned()),
+            settings: None,
         },
     )
     .await;

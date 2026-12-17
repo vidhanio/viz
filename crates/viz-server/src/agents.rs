@@ -13,7 +13,8 @@ use uuid::Uuid;
 use viz_config::{Component, Endpoint, Environment};
 use viz_protocol::{
     AttachmentInput, ChildSummary, QuestionAnswer, Request, RequestId, Response, RpcError,
-    ThreadId, ThreadRef, ThreadStatus, TurnId, TurnOrigin, TurnSummary, WaitOutcome, WorktreeMode,
+    ThreadId, ThreadRef, ThreadSettings, ThreadStatus, TurnId, TurnOrigin, TurnSummary,
+    WaitOutcome, WorktreeMode,
 };
 use viz_rpc::Client;
 
@@ -36,7 +37,7 @@ pub struct Spawn {
     pub env: Option<String>,
     pub worktree: WorktreeMode,
     pub harness: Option<String>,
-    pub model: Option<String>,
+    pub settings: ThreadSettings,
     pub dedup_key: Option<String>,
 }
 
@@ -163,7 +164,7 @@ impl Agents {
         thread.id = child_id;
         thread.title = title;
         thread.harness = spawn.harness;
-        thread.model = spawn.model;
+        thread.settings = spawn.settings;
         thread.parent = Some(ThreadRef {
             env: self.environment.clone(),
             thread_id: spawn.parent_id,
@@ -211,9 +212,7 @@ impl Agents {
             title: Some(title.clone()),
             worktree_branch: None,
             harness: spawn.harness,
-            model: spawn.model,
-            options: BTreeMap::new(),
-            permissions: None,
+            settings: spawn.settings,
             prompt: Some(spawn.prompt),
             attachments: Vec::new(),
         };

@@ -13,8 +13,8 @@ use viz_acp::{
     SessionSetup, TurnEnd,
 };
 use viz_protocol::{
-    DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, PermissionChoice,
-    PermissionKind, PermissionPolicy, Question, QuestionAnswer, ToolKind, ToolStatus,
+    AccessMode, DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, Question,
+    QuestionAnswer, ThreadSettings, ToolKind, ToolStatus,
 };
 
 const FIXTURE: &str = concat!(
@@ -38,9 +38,7 @@ fn fixture(vars: &[&str]) -> HarnessConfig {
         command: "env".to_owned(),
         args,
         env: BTreeMap::new(),
-        model: None,
-        effort: None,
-        permissions: PermissionPolicy::Ask,
+        settings: ThreadSettings::default(),
     }
 }
 
@@ -70,8 +68,6 @@ impl Harnessed {
             resume: None,
             seed: None,
             system_prompt: None,
-            model: None,
-            options: BTreeMap::new(),
             env: BTreeMap::new(),
         };
         setup(&mut session_setup);
@@ -93,12 +89,22 @@ impl Harnessed {
     }
 
     fn prompt(&mut self, text: &str) {
+        self.prompt_with(text, ThreadSettings::default());
+    }
+
+    fn prompt_with(&mut self, text: &str, settings: ThreadSettings) {
         self.session
             .prompt(PromptInput {
                 text: text.to_owned(),
                 attachments: Vec::new(),
+                settings,
             })
             .expect("start turn");
+    }
+
+    async fn turn_with(&mut self, text: &str, settings: ThreadSettings) -> Vec<HarnessEvent> {
+        self.prompt_with(text, settings);
+        self.finish().await
     }
 
     /// Events until the stream ends.
@@ -186,22 +192,6 @@ fn reported_tools(events: &[HarnessEvent]) -> Vec<(EntryId, viz_protocol::ToolCa
     tools
 }
 
-/// The tool snapshots for `entry`, in event order.
-fn tool_snapshots<'a>(
-    events: &'a [HarnessEvent],
-    entry: &EntryId,
-) -> Vec<&'a viz_protocol::ToolCall> {
-    events
-        .iter()
-        .filter_map(|event| {
-            let HarnessEvent::Tool { entry: id, call } = event else {
-                return None;
-            };
-            (id == entry).then_some(call)
-        })
-        .collect()
-}
-
 fn notices(events: &[HarnessEvent]) -> Vec<&str> {
     events
         .iter()
@@ -277,12 +267,6 @@ fn turn_usage(events: &[HarnessEvent]) -> TurnUsage {
 fn accept(field: &str, value: Value) -> QuestionAnswer {
     QuestionAnswer::Accept {
         fields: BTreeMap::from([(field.to_owned(), value)]),
-    }
-}
-
-fn choose(option_id: &str) -> QuestionAnswer {
-    QuestionAnswer::Permission {
-        option_id: option_id.to_owned(),
     }
 }
 
@@ -664,192 +648,65 @@ async fn native_acp_diff_wins_over_raw_input() {
     assert_eq!(diff.new_text, "native new");
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers accept, decline, cancel, drop and persistent-only decline paths"
-)]
 #[tokio::test]
-async fn permission_answers_are_validated_and_a_decline_rejects_once() {
+async fn permissions_are_answered_from_the_turns_access() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
-    harnessed.prompt("approve-choices");
-    let (pending, events) = harnessed.question_and_events().await;
-
-    let Question::Permission {
-        tool,
-        title,
-        options,
-        ..
-    } = pending.question()
-    else {
-        panic!("fixture asks a permission question");
-    };
-    assert_eq!(title, "Allow Fixture action?");
-    assert_eq!(
-        options,
-        &[
-            PermissionChoice {
-                id: "allow".to_owned(),
-                label: "Allow once".to_owned(),
-                kind: PermissionKind::AllowOnce,
-            },
-            PermissionChoice {
-                id: "reject-always".to_owned(),
-                label: "Reject always".to_owned(),
-                kind: PermissionKind::RejectAlways,
-            },
-            PermissionChoice {
-                id: "reject-once".to_owned(),
-                label: "Reject once".to_owned(),
-                kind: PermissionKind::RejectOnce,
-            },
-        ]
-    );
+    let events = harnessed.turn("approve-read-edit").await;
+    assert_eq!(text(&events), "echo: read=allow edit=allow");
     assert!(
-        events.iter().any(|event| matches!(
-            event,
-            HarnessEvent::Tool { entry, call }
-                if entry == tool && call.title == "Fixture action"
-        )),
-        "the permission links to the tool entry it created: {events:#?}"
-    );
-
-    let by_label = pending
-        .answer(choose("Allow once"))
-        .expect_err("labels are not IDs");
-    assert!(by_label.reason.contains("choose one of"), "{by_label}");
-    let wrong_shape = by_label
-        .pending
-        .answer(accept("choice", json!("allow")))
-        .expect_err("permissions take an option id");
-    assert!(
-        wrong_shape.reason.contains("choose one of"),
-        "{wrong_shape}"
-    );
-    let invalid = wrong_shape
-        .pending
-        .answer(choose("Maybe"))
-        .expect_err("not an option");
-    assert!(invalid.reason.contains("choose one of"), "{invalid}");
-    invalid
-        .pending
-        .answer(choose("allow"))
-        .expect("valid answer");
-    assert_eq!(text(&harnessed.finish().await), "echo: outcome=allow");
-
-    harnessed.prompt("approve-choices");
-    let pending = harnessed.question().await;
-    pending.answer(QuestionAnswer::Decline).expect("decline");
-    assert_eq!(
-        text(&harnessed.finish().await),
-        "echo: outcome=reject-once",
-        "a decline never picks the lasting rejection"
-    );
-
-    harnessed.prompt("approve-choices");
-    let pending = harnessed.question().await;
-    pending.answer(QuestionAnswer::Cancel).expect("cancel");
-    assert_eq!(
-        text(&harnessed.finish().await),
-        "echo: outcome=cancelled",
-        "a cancelled permission tells the harness cancelled"
-    );
-
-    harnessed.prompt("approve-choices");
-    drop(harnessed.question().await);
-    assert_eq!(
-        text(&harnessed.finish().await),
-        "echo: outcome=cancelled",
-        "a dropped question is cancelled"
-    );
-
-    harnessed.prompt("approve-persistent");
-    let pending = harnessed.question().await;
-    pending.answer(QuestionAnswer::Decline).expect("decline");
-    assert_eq!(
-        text(&harnessed.finish().await),
-        "echo: outcome=cancelled",
-        "a decline never selects a lasting rejection"
-    );
-}
-
-#[tokio::test]
-async fn all_permission_choice_kinds_roundtrip() {
-    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
-    let expected = [
-        ("allow", "Allow once", PermissionKind::AllowOnce),
-        ("allow-always", "Allow always", PermissionKind::AllowAlways),
-        ("reject-once", "Reject once", PermissionKind::RejectOnce),
-        (
-            "reject-always",
-            "Reject always",
-            PermissionKind::RejectAlways,
-        ),
-    ];
-    for (id, label, kind) in expected {
-        harnessed.prompt("approve-all-kinds");
-        let pending = harnessed.question().await;
-        let Question::Permission { options, .. } = pending.question() else {
-            panic!("fixture asks a permission question");
-        };
-        assert_eq!(options.len(), expected.len());
-        let choice = options
+        !events
             .iter()
-            .find(|choice| choice.id == id)
-            .expect("offered choice");
-        assert_eq!((choice.label.as_str(), choice.kind), (label, kind));
-        pending.answer(choose(id)).expect("choose by id");
-        assert_eq!(
-            text(&harnessed.finish().await),
-            format!("echo: outcome={id}")
-        );
-    }
+            .any(|event| matches!(event, HarnessEvent::Question(_))),
+        "nobody is asked: {events:#?}"
+    );
+
+    let read_only = ThreadSettings {
+        access: Some(AccessMode::ReadOnly),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed
+        .turn_with("approve-read-edit", read_only.clone())
+        .await;
+    assert_eq!(text(&events), "echo: read=allow edit=reject");
+    let notices = notices(&events);
+    assert!(
+        notices.contains(&"rejected Fixture edit: this thread is read-only"),
+        "{notices:?}"
+    );
+
+    let events = harnessed.turn_with("approve-persistent", read_only).await;
+    assert_eq!(
+        text(&events),
+        "echo: outcome=reject-always",
+        "without a one-off rejection the lasting one is chosen"
+    );
 }
 
 #[tokio::test]
-async fn permission_links_to_its_existing_and_unseen_tool_entries() {
+async fn auto_answered_permissions_still_report_their_tool_entries() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
 
-    harnessed.prompt("approve-linked");
-    let (pending, events) = harnessed.question_and_events().await;
-    let Question::Permission { tool, title, .. } = pending.question() else {
-        panic!("fixture asks a permission question");
-    };
-    assert_eq!(title, "Allow Linked action?");
-    let snapshots = tool_snapshots(&events, tool);
-    assert_eq!(snapshots.len(), 2, "{snapshots:#?}");
-    assert_eq!(snapshots[0].title, "Linked action");
-    assert_eq!(snapshots[0].command, None);
-    assert_eq!(snapshots[1].title, "Linked action");
-    assert_eq!(
-        snapshots[1].command.as_deref(),
-        Some("echo from permission")
+    let events = harnessed.turn("approve-linked").await;
+    assert_eq!(text(&events), "echo: outcome=allow,allow");
+    let tools = reported_tools(&events);
+    let commands: Vec<Option<&str>> = tools
+        .iter()
+        .filter(|(_, call)| call.title == "Linked action")
+        .map(|(_, call)| call.command.as_deref())
+        .collect();
+    assert!(
+        commands.contains(&Some("echo from permission")) && commands.contains(&Some("echo new")),
+        "a permission's tool call updates its entry: {commands:?}"
     );
-    pending.answer(choose("allow")).expect("allow once");
 
-    let (pending, events) = harnessed.question_and_events().await;
-    let Question::Permission { tool, title, .. } = pending.question() else {
-        panic!("fixture asks a permission question");
-    };
-    assert_eq!(title, "Allow Linked action?");
-    let snapshots = tool_snapshots(&events, tool);
-    assert_eq!(snapshots.len(), 2, "{snapshots:#?}");
-    assert_eq!(snapshots[0].command.as_deref(), Some("echo old"));
-    assert_eq!(snapshots[1].command.as_deref(), Some("echo new"));
-    pending.answer(choose("allow")).expect("allow once");
-    assert_eq!(text(&harnessed.finish().await), "echo: outcome=allow,allow");
-
-    harnessed.prompt("approve-unseen");
-    let (pending, events) = harnessed.question_and_events().await;
-    let Question::Permission { tool, title, .. } = pending.question() else {
-        panic!("fixture asks a permission question");
-    };
-    assert_eq!(title, "Allow Run unseen?");
-    let snapshots = tool_snapshots(&events, tool);
-    assert_eq!(snapshots.len(), 1, "{snapshots:#?}");
-    assert_eq!(snapshots[0].title, "Run unseen");
-    assert_eq!(snapshots[0].command.as_deref(), Some("echo unseen"));
-    pending.answer(choose("allow")).expect("allow once");
-    assert_eq!(text(&harnessed.finish().await), "echo: outcome=allow");
+    let events = harnessed.turn("approve-unseen").await;
+    assert_eq!(text(&events), "echo: outcome=allow");
+    let unseen: Vec<_> = reported_tools(&events)
+        .into_iter()
+        .filter(|(_, call)| call.title == "Run unseen")
+        .collect();
+    assert_eq!(unseen.len(), 1, "{unseen:#?}");
+    assert_eq!(unseen[0].1.command.as_deref(), Some("echo unseen"));
 }
 
 #[tokio::test]
@@ -860,10 +717,7 @@ async fn form_answers_are_validated_before_the_harness_sees_them() {
 
     let Question::Form {
         message, fields, ..
-    } = pending.question()
-    else {
-        panic!("fixture asks a form question");
-    };
+    } = pending.question();
     assert_eq!(message, "Which color?");
     let field = &fields[0];
     assert_eq!(
@@ -947,7 +801,7 @@ async fn typed_form_answers_reject_malformed_values() {
 #[tokio::test]
 async fn cancelling_a_turn_withdraws_its_questions() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
-    harnessed.prompt("approve-choices");
+    harnessed.prompt("question");
     let pending = harnessed.question().await;
     let id = pending.question().id().clone();
 
@@ -956,13 +810,12 @@ async fn cancelling_a_turn_withdraws_its_questions() {
     assert!(
         matches!(events.as_slice(), [
             HarnessEvent::Withdrawn(withdrawn),
-            HarnessEvent::Tool { call, .. },
             HarnessEvent::TurnDone { end: TurnEnd::Cancelled, .. },
-        ] if *withdrawn == id && call.status == ToolStatus::Failed),
+        ] if *withdrawn == id),
         "{events:#?}"
     );
     pending
-        .answer(choose("allow"))
+        .answer(accept_fields(&[]))
         .expect("a late answer is discarded");
     assert_eq!(text(&harnessed.turn("after").await), "echo: after");
 }
@@ -988,10 +841,10 @@ async fn a_question_arriving_after_cancel_is_rejected() {
             HarnessEvent::Notice { .. },
             HarnessEvent::Delta { chunk: late, .. },
             HarnessEvent::TurnDone { end: TurnEnd::Cancelled, .. },
-        ] if first == "waiting" && late == "late=cancelled"),
+        ] if first == "waiting" && late == "late=cancel"),
         "{events:#?}"
     );
-    assert_eq!(text(&events), "waitinglate=cancelled");
+    assert_eq!(text(&events), "waitinglate=cancel");
     assert!(
         notices(&events)
             .iter()
@@ -1019,22 +872,19 @@ async fn a_prompt_response_withdraws_an_answerable_question_before_turn_done() {
         matches!(events.as_slice(), [
             HarnessEvent::Delta { chunk, .. },
             HarnessEvent::Withdrawn(withdrawn),
-            HarnessEvent::Tool { call, .. },
             HarnessEvent::TurnDone { end: TurnEnd::Completed, .. },
-        ] if chunk == "ended with a question"
-            && *withdrawn == id
-            && call.status == ToolStatus::Failed),
+        ] if chunk == "ended with a question" && *withdrawn == id),
         "{events:#?}"
     );
     pending
-        .answer(choose("allow"))
+        .answer(accept_fields(&[]))
         .expect("late answer is discarded");
 }
 
 #[tokio::test]
 async fn a_question_the_harness_withdraws_is_reported() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
-    harnessed.prompt("approve-withdraw");
+    harnessed.prompt("ask-withdraw");
     let pending = harnessed.question().await;
 
     let events = harnessed.finish().await;
@@ -1042,11 +892,9 @@ async fn a_question_the_harness_withdraws_is_reported() {
         matches!(events.as_slice(), [
             HarnessEvent::Withdrawn(withdrawn),
             HarnessEvent::Delta { chunk, .. },
-            HarnessEvent::Tool { call, .. },
             HarnessEvent::TurnDone { .. },
         ] if withdrawn == pending.question().id()
-            && chunk == "echo: withdrawn outcome=cancelled"
-            && call.status == ToolStatus::Failed),
+            && chunk == "echo: withdrawn outcome=cancel"),
         "{events:#?}"
     );
 }
@@ -1056,7 +904,7 @@ async fn questions_asked_while_opening_are_cancelled() {
     let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_ASK_ON_OPEN=1"]), |_setup| {}).await;
 
     let events = harnessed.turn("open-question").await;
-    assert_eq!(text(&events), "echo: open-question=cancelled");
+    assert_eq!(text(&events), "echo: open-question=cancel");
     let notices = notices(&events);
     assert!(
         notices
@@ -1091,12 +939,12 @@ async fn cancelling_while_idle_does_not_cancel_the_next_turn() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     assert_eq!(text(&harnessed.turn("hello").await), "echo: hello");
     harnessed.session.cancel().expect("cancel while idle");
-    harnessed.prompt("approve-choices");
+    harnessed.prompt("question");
     let pending = harnessed.question().await;
     pending
-        .answer(choose("allow"))
+        .answer(accept_fields(&[]))
         .expect("question is answerable");
-    assert_eq!(text(&harnessed.finish().await), "echo: outcome=allow");
+    assert_eq!(text(&harnessed.finish().await), "echo: outcome=accept");
 }
 
 #[tokio::test]
@@ -1108,6 +956,7 @@ async fn cancel_ends_the_running_turn() {
     let busy = harnessed.session.prompt(PromptInput {
         text: "too soon".to_owned(),
         attachments: Vec::new(),
+        settings: ThreadSettings::default(),
     });
     assert!(matches!(busy, Err(Error::Busy)), "{busy:?}");
 
@@ -1192,11 +1041,14 @@ async fn options_reported_during_replay_survive_a_load_without_options() {
         ]),
         |setup| {
             setup.resume = Some("echo-earlier".to_owned());
-            setup.model = Some("deep".to_owned());
         },
     )
     .await;
-    let events = harnessed.turn("restored-by").await;
+    let deep = ThreadSettings {
+        model: Some("deep".to_owned()),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("restored-by", deep.clone()).await;
     let options: Vec<&[HarnessOption]> = events
         .iter()
         .filter_map(|event| {
@@ -1221,10 +1073,13 @@ async fn options_reported_during_replay_survive_a_load_without_options() {
     assert_eq!(
         selected(last_options(&events), "model"),
         Some("deep"),
-        "live options drive setup selection"
+        "live options drive the selection"
     );
     assert_eq!(text(&events), "echo: restored=load");
-    assert_eq!(text(&harnessed.turn("configured").await), "echo: deep/high");
+    assert_eq!(
+        text(&harnessed.turn_with("configured", deep).await),
+        "echo: deep/high"
+    );
 }
 
 #[tokio::test]
@@ -1276,36 +1131,81 @@ async fn turn_usage_counts_the_tokens_each_turn_spent() {
 }
 
 #[tokio::test]
-async fn desired_options_are_selected_in_order() {
+async fn settings_are_reconciled_before_each_prompt() {
     let mut harness = fixture(&[]);
-    harness.effort = Some("low".to_owned());
-    let mut harnessed = Harnessed::open(&harness, |setup| {
-        setup.model = Some("deep".to_owned());
-        setup
-            .options
-            .insert("speed".to_owned(), OptionValue::Select("fast".to_owned()));
-    })
-    .await;
-
-    let events = harnessed.turn("configured").await;
-    assert_eq!(text(&events), "echo: deep/low");
-    let options = last_options(&events);
-    assert_eq!(selected(options, "model"), Some("deep"));
-    assert_eq!(selected(options, "effort"), Some("low"));
-    assert_eq!(selected(options, "speed"), Some("fast"));
-
-    harnessed
-        .session
-        .set_option("model", &OptionValue::Select("echo".to_owned()))
-        .await
-        .expect("select model");
-    let options = loop {
-        if let HarnessEvent::Options(options) = harnessed.next().await {
-            break options;
-        }
+    harness.settings = ThreadSettings {
+        model: Some("deep".to_owned()),
+        thinking: Some("low".to_owned()),
+        ..ThreadSettings::default()
     };
-    assert_eq!(selected(&options, "model"), Some("echo"));
-    assert_eq!(selected(&options, "effort"), None);
+    let mut harnessed = Harnessed::open(&harness, |_setup| {}).await;
+
+    let events = harnessed.turn("settings").await;
+    assert_eq!(
+        text(&events),
+        "echo: mode=full-access model=deep thinking=low",
+        "harness defaults fill unset settings; access defaults to full"
+    );
+
+    let thread = ThreadSettings {
+        thinking: Some("high".to_owned()),
+        access: Some(AccessMode::ReadOnly),
+        options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("settings", thread).await;
+    assert_eq!(
+        text(&events),
+        "echo: mode=read-only model=deep thinking=high"
+    );
+    let options = last_options(&events);
+    assert_eq!(selected(options, "speed"), Some("fast"));
+    assert_eq!(selected(options, "mode"), Some("read-only"));
+
+    let echo = ThreadSettings {
+        model: Some("echo".to_owned()),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("settings", echo).await;
+    assert_eq!(
+        text(&events),
+        "echo: mode=full-access model=echo thinking=-",
+        "a thinking level the selected model lacks is skipped"
+    );
+    assert!(notices(&events).is_empty(), "{events:#?}");
+
+    let unknown = ThreadSettings {
+        model: Some("nope".to_owned()),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("settings", unknown).await;
+    assert!(
+        notices(&events)
+            .iter()
+            .any(|notice| notice.starts_with("could not select model nope")),
+        "{events:#?}"
+    );
+    assert!(
+        text(&events).ends_with("model=echo thinking=-"),
+        "a rejected setting still runs the turn: {events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn access_selects_a_legacy_session_mode_without_a_mode_option() {
+    let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_LEGACY_MODES=1"]), |_setup| {}).await;
+    assert_eq!(
+        text(&harnessed.turn("settings").await),
+        "echo: mode=bypassPermissions model=echo thinking=-"
+    );
+    let read_only = ThreadSettings {
+        access: Some(AccessMode::ReadOnly),
+        ..ThreadSettings::default()
+    };
+    assert_eq!(
+        text(&harnessed.turn_with("settings", read_only).await),
+        "echo: mode=plan model=echo thinking=-"
+    );
 }
 
 #[tokio::test]
@@ -1327,6 +1227,7 @@ async fn attachments_become_content_blocks() {
                     data: b"hello notes".to_vec(),
                 },
             ],
+            settings: ThreadSettings::default(),
         })
         .expect("start turn");
     let reply = text(&harnessed.finish().await);
@@ -1432,6 +1333,7 @@ async fn a_crashed_harness_fails_the_turn_then_exits_and_stays_terminal() {
     let after = harnessed.session.prompt(PromptInput {
         text: "after crash".to_owned(),
         attachments: Vec::new(),
+        settings: ThreadSettings::default(),
     });
     assert!(matches!(after, Err(Error::Exited)), "{after:?}");
 }
@@ -1480,6 +1382,7 @@ async fn a_crashed_harness_with_a_surviving_descendant_still_ends_and_kills_it()
     let after = harnessed.session.prompt(PromptInput {
         text: "after crash".to_owned(),
         attachments: Vec::new(),
+        settings: ThreadSettings::default(),
     });
     assert!(matches!(after, Err(Error::Exited)), "{after:?}");
 }
@@ -1494,9 +1397,7 @@ async fn a_harness_that_fails_to_start_reports_its_stderr() {
             "import sys; sys.stderr.buffer.write(b'x' * 10000 + b'\\nno credentials\\n\\xff\\n'); sys.exit(2)".to_owned(),
         ],
         env: BTreeMap::new(),
-        model: None,
-        effort: None,
-        permissions: PermissionPolicy::Ask,
+        settings: ThreadSettings::default(),
     };
     let cwd = TempDir::new().expect("create working directory");
     let setup = SessionSetup {
@@ -1504,8 +1405,6 @@ async fn a_harness_that_fails_to_start_reports_its_stderr() {
         resume: None,
         seed: None,
         system_prompt: None,
-        model: None,
-        options: BTreeMap::new(),
         env: BTreeMap::new(),
     };
 
@@ -1594,17 +1493,13 @@ async fn dropping_an_open_future_kills_the_harness() {
             format!("echo $$ > '{}'; sleep 600", pidfile.display()),
         ],
         env: BTreeMap::new(),
-        model: None,
-        effort: None,
-        permissions: PermissionPolicy::Ask,
+        settings: ThreadSettings::default(),
     };
     let setup = SessionSetup {
         cwd: cwd.path().to_path_buf(),
         resume: None,
         seed: None,
         system_prompt: None,
-        model: None,
-        options: BTreeMap::new(),
         env: BTreeMap::new(),
     };
     let opened = tokio::time::timeout(Duration::from_secs(1), Session::open(&harness, setup));

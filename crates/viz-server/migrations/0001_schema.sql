@@ -5,9 +5,11 @@ CREATE TABLE threads (
     cwd          TEXT NOT NULL,
     worktree     TEXT UNIQUE,                    -- managed worktree under $STATE/worktrees/
     harness      TEXT,
+    -- desired settings (ThreadSettings); NULL takes the harness default
     model        TEXT,
-    options_json TEXT NOT NULL DEFAULT '{}',     -- desired session options
-    permissions  TEXT NOT NULL DEFAULT 'ask' CHECK (permissions IN ('ask','allow')),
+    thinking     TEXT,
+    access       TEXT CHECK (access IN ('full_access','read_only')),
+    options_json TEXT NOT NULL DEFAULT '{}',
     session_id   TEXT,                           -- native ACP session to resume; NULL -> fresh + seed
     parent_env   TEXT,
     parent_id    TEXT,

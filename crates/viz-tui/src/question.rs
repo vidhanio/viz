@@ -1,13 +1,10 @@
-//! Pending ACP question UI: permission prompts and a compact field form.
+//! Pending ACP question UI: a compact field form.
 use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{buffer::Buffer, layout::Rect};
 use viz_client::{
-    protocol::{
-        PermissionChoice, PermissionKind, Question, QuestionAnswer, QuestionField,
-        QuestionFieldKind, RequestId, ToolCall,
-    },
+    protocol::{Question, QuestionAnswer, QuestionField, QuestionFieldKind, RequestId},
     question::FormValues,
 };
 
@@ -15,13 +12,11 @@ use crate::{
     text::{self, Block, Highlight, Line, Span, WrapMode},
     theme::Theme,
 };
-const DIFF_PREVIEW_LINES: usize = 24;
 #[derive(Debug, Clone)]
 pub struct QuestionPanel {
     question: Question,
     fields: FormValues,
     focused: usize,
-    selected_option: Option<usize>,
     scroll: usize,
     page: usize,
     error: Option<String>,
@@ -31,15 +26,12 @@ pub struct QuestionPanel {
 impl QuestionPanel {
     #[must_use]
     pub fn new(question: Question) -> Self {
-        let fields = match &question {
-            Question::Form { fields, .. } => FormValues::new(fields),
-            Question::Permission { .. } => FormValues::new(&[]),
-        };
+        let Question::Form { fields, .. } = &question;
+        let fields = FormValues::new(fields);
         Self {
             question,
             fields,
             focused: 0,
-            selected_option: None,
             scroll: 0,
             page: 10,
             error: None,
@@ -58,20 +50,13 @@ impl QuestionPanel {
             return (is_ctrl_c(key) || (key.code == KeyCode::Esc && key.modifiers.is_empty()))
                 .then_some(QuestionAnswer::Cancel);
         }
-        match &self.question {
-            Question::Permission { options, .. } => {
-                let options = options.clone();
-                self.permission_key(key, &options)
-            }
-            Question::Form { fields, .. } => {
-                let fields = fields.clone();
-                self.form_key(key, &fields)
-            }
-        }
+        let Question::Form { fields, .. } = &self.question;
+        let fields = fields.clone();
+        self.form_key(key, &fields)
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        if !self.safe || !matches!(self.question, Question::Form { .. }) {
+        if !self.safe {
             return false;
         }
         let text = text::sanitize_line(text);
@@ -95,86 +80,6 @@ impl QuestionPanel {
             self.scroll.saturating_add(page)
         };
         self.follow_focus = false;
-    }
-
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "permission shortcuts ignore unbound keys"
-    )]
-    fn permission_key(
-        &mut self,
-        key: &KeyEvent,
-        options: &[PermissionChoice],
-    ) -> Option<QuestionAnswer> {
-        if is_ctrl_c(key) {
-            return Some(QuestionAnswer::Cancel);
-        }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-        {
-            return None;
-        }
-        if key.code == KeyCode::Esc {
-            return key.modifiers.is_empty().then_some(QuestionAnswer::Cancel);
-        }
-        if key.modifiers.is_empty() {
-            match key.code {
-                KeyCode::PageUp => self.scroll_page(true),
-                KeyCode::PageDown => self.scroll_page(false),
-                KeyCode::Up => self.move_option(options.len(), false),
-                KeyCode::Down => self.move_option(options.len(), true),
-                KeyCode::Enter => {
-                    return self.selected_option.and_then(|index| {
-                        options.get(index).map(|option| QuestionAnswer::Permission {
-                            option_id: option.id.clone(),
-                        })
-                    });
-                }
-                _ => {}
-            }
-        }
-        let ch = plain_char(key)?;
-        match ch {
-            'k' => self.move_option(options.len(), false),
-            'j' => self.move_option(options.len(), true),
-            '1'..='9' => {
-                let index = usize::try_from(ch.to_digit(10)? - 1).unwrap_or(0);
-                return options.get(index).map(|option| QuestionAnswer::Permission {
-                    option_id: option.id.clone(),
-                });
-            }
-            _ => {
-                let kind = match ch {
-                    'y' => PermissionKind::AllowOnce,
-                    'a' => PermissionKind::AllowAlways,
-                    'n' => PermissionKind::RejectOnce,
-                    'N' => PermissionKind::RejectAlways,
-                    _ => return None,
-                };
-                let mut matching = options.iter().filter(|option| option.kind == kind);
-                let option = matching.next()?;
-                if matching.next().is_some() {
-                    return None;
-                }
-                return Some(QuestionAnswer::Permission {
-                    option_id: option.id.clone(),
-                });
-            }
-        }
-        None
-    }
-
-    fn move_option(&mut self, len: usize, forward: bool) {
-        if len == 0 {
-            return;
-        }
-        self.selected_option = Some(match (self.selected_option, forward) {
-            (Some(index), true) => (index + 1).min(len - 1),
-            (Some(index), false) => index.saturating_sub(1),
-            (None, true) => 0,
-            (None, false) => len - 1,
-        });
     }
 
     #[expect(
@@ -268,17 +173,15 @@ impl QuestionPanel {
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::excessive_nesting,
-        reason = "modal layout computes visibility and paints review and choices together"
+        reason = "modal layout computes visibility and paints the form together"
     )]
     pub fn render(
         &mut self,
         buf: &mut Buffer,
         area: Rect,
         theme: &Theme,
-        tool: Option<&ToolCall>,
         pending: bool,
     ) -> Option<Rect> {
         if area.width == 0 || area.height == 0 {
@@ -289,56 +192,8 @@ impl QuestionPanel {
         let content_width = width.saturating_sub(4).max(1);
         let mut review = Block::default();
         let mut footer = Block::default();
-        let mut footer_highlight = None;
         let mut field_rows: Vec<Range<usize>> = Vec::new();
         let (title, mut hints) = match &self.question {
-            Question::Permission { title, options, .. } => {
-                add(
-                    &mut review,
-                    vec![Span::new(
-                        title.clone(),
-                        theme.bold(theme.roles.text_strong),
-                    )],
-                    content_width,
-                );
-                if let Some(tool) = tool {
-                    review.append(Block::blank(), "\n");
-                    review.append(
-                        crate::transcript::tool_block(
-                            tool,
-                            theme,
-                            content_width,
-                            DIFF_PREVIEW_LINES,
-                        ),
-                        "\n",
-                    );
-                }
-                for (index, option) in options.iter().enumerate() {
-                    let selected = self.selected_option == Some(index);
-                    let key = option_shortcut(options, index);
-                    let spans = vec![
-                        Span::new(
-                            if selected { "› " } else { "  " },
-                            theme.bold(theme.roles.accent_text),
-                        ),
-                        Span::new(format!("{key}  "), theme.bold(theme.roles.accent_text)),
-                        Span::new(
-                            option.label.clone(),
-                            if selected {
-                                theme.bold(theme.roles.text_strong)
-                            } else {
-                                theme.fg(theme.roles.text)
-                            },
-                        ),
-                    ];
-                    let start = footer.lines.len();
-                    add(&mut footer, spans, content_width);
-                    if selected {
-                        footer_highlight = Some(start..footer.lines.len());
-                    }
-                }
-                ("permission", permission_hints(options))
-            }
             Question::Form {
                 message, fields, ..
             } => {
@@ -458,7 +313,7 @@ impl QuestionPanel {
             0,
             footer.lines.len(),
             visible_review + gap,
-            footer_highlight.as_ref(),
+            None,
             theme,
         );
         Some(rect)
@@ -568,59 +423,6 @@ fn paint_lines(
 fn add(block: &mut Block, spans: Vec<Span>, width: u16) {
     block.append(Block::wrap(&spans, width, WrapMode::Prose), "\n");
 }
-const fn permission_key(kind: PermissionKind) -> &'static str {
-    match kind {
-        PermissionKind::AllowOnce => "y",
-        PermissionKind::AllowAlways => "a",
-        PermissionKind::RejectOnce => "n",
-        PermissionKind::RejectAlways => "N",
-    }
-}
-fn option_shortcut(options: &[PermissionChoice], index: usize) -> String {
-    let Some(option) = options.get(index) else {
-        return String::new();
-    };
-    let repeated = options
-        .iter()
-        .filter(|other| other.kind == option.kind)
-        .count()
-        > 1;
-    if !repeated {
-        permission_key(option.kind).to_owned()
-    } else if index < 9 {
-        format!("{}", index + 1)
-    } else {
-        "·".to_owned()
-    }
-}
-fn permission_hints(options: &[PermissionChoice]) -> String {
-    let mut parts: Vec<String> = options
-        .iter()
-        .enumerate()
-        .map(|(index, option)| {
-            format!(
-                "{} {}",
-                option_shortcut(options, index),
-                option.label.to_ascii_lowercase()
-            )
-        })
-        .collect();
-    parts.extend([
-        "↑↓ select".to_owned(),
-        "Enter confirm".to_owned(),
-        "Esc cancel".to_owned(),
-    ]);
-    parts.join(" · ")
-}
 fn is_ctrl_c(key: &KeyEvent) -> bool {
     key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c')
-}
-fn plain_char(key: &KeyEvent) -> Option<char> {
-    if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
-        return None;
-    }
-    let KeyCode::Char(ch) = key.code else {
-        return None;
-    };
-    (ch.is_ascii_uppercase() || key.modifiers.is_empty()).then_some(ch)
 }

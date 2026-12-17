@@ -13,7 +13,7 @@
 )]
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     convert::Infallible,
     fs, io,
     path::{Path, PathBuf},
@@ -454,9 +454,7 @@ impl TestDaemon {
             title: Some(title.to_owned()),
             worktree_branch: None,
             harness: None,
-            model: None,
-            options: BTreeMap::new(),
-            permissions: None,
+            settings: viz_client::protocol::ThreadSettings::default(),
             prompt: prompt.map(ToOwned::to_owned),
             attachments: Vec::<AttachmentInput>::new(),
         };

@@ -25,8 +25,8 @@ use agent_client_protocol::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    DeltaKind, EntryId, HarnessOption, NoticeLevel, RequestId, SlashCommand, ToolStatus,
-    TurnOutcome, Usage,
+    AccessMode, DeltaKind, EntryId, HarnessOption, NoticeLevel, RequestId, SlashCommand,
+    ToolStatus, TurnOutcome, Usage,
 };
 
 use crate::{
@@ -188,7 +188,8 @@ pub enum Inbound {
         CreateElicitationRequest,
         Responder<CreateElicitationResponse>,
     ),
-    TurnStarted,
+    /// A turn started under this access mode.
+    TurnStarted(AccessMode),
     Cancel,
     Withdrawn(RequestId),
     Resolved(RequestId),
@@ -299,6 +300,9 @@ pub struct Adapter {
     baseline: Option<Tokens>,
     turn_cancel: Option<CancellationToken>,
     open_questions: Vec<RequestId>,
+    /// How permission requests are answered: the latest turn's access, and
+    /// read-only before the first turn.
+    access: AccessMode,
     done: bool,
 }
 impl Adapter {
@@ -321,6 +325,7 @@ impl Adapter {
             baseline: None,
             turn_cancel: None,
             open_questions: Vec::new(),
+            access: AccessMode::ReadOnly,
             done: false,
         };
         tokio::spawn(adapter.run(inbox));
@@ -409,7 +414,10 @@ impl Adapter {
             Inbound::Options(options) => self.options(&options),
             Inbound::Permission(request, responder) => self.permission(request, responder),
             Inbound::Elicitation(request, responder) => self.elicitation(request, responder),
-            Inbound::TurnStarted => self.turn_cancel = Some(CancellationToken::new()),
+            Inbound::TurnStarted(access) => {
+                self.access = access;
+                self.turn_cancel = Some(CancellationToken::new());
+            }
             Inbound::Cancel => {
                 if self.turn_cancel.is_some() {
                     self.withdraw_questions();
@@ -684,32 +692,36 @@ impl Adapter {
         self.emit(HarnessEvent::Options(options));
     }
 
+    /// Answers a permission request from the thread's access mode, noting
+    /// each rejection so the transcript shows why the harness was refused.
     fn permission(
         &mut self,
         request: RequestPermissionRequest,
         responder: Responder<RequestPermissionResponse>,
     ) {
-        let title = request
-            .tool_call
+        let tool_call = request.tool_call;
+        let tracked = self.tools.get(&tool_call.tool_call_id);
+        let title = tool_call
             .fields
             .title
             .clone()
-            .or_else(|| {
-                let tracked = self.tools.get(&request.tool_call.tool_call_id)?;
-                Some(tracked.tool.title().to_owned())
-            })
+            .or_else(|| tracked.map(|tracked| tracked.tool.title().to_owned()))
             .unwrap_or_else(|| "this action".to_owned());
-        let options = request.options;
-        let tool_call = request.tool_call;
-        let entry = if self.active_turn().is_some() {
-            self.ingest_tool(ToolReport::Update(tool_call), Some(&title))
-                .unwrap_or_default()
-        } else {
-            EntryId::new()
-        };
-        let permission = Permission::new(options);
-        let (pending, answer) = PendingQuestion::permission(permission, entry, &title);
-        self.ask(pending, answer, responder, Permission::cancelled);
+        let kind = tool_call
+            .fields
+            .kind
+            .or_else(|| tracked.and_then(|tracked| tracked.tool.acp_kind()));
+        let permission = Permission::new(request.options, kind);
+        if self.active_turn().is_some() {
+            let _entry = self.ingest_tool(ToolReport::Update(tool_call), Some(&title));
+        }
+        if !permission.allowed(self.access) {
+            self.emit(HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                message: format!("rejected {title}: this thread is read-only"),
+            });
+        }
+        Self::respond(responder, permission.response(self.access));
     }
 
     fn elicitation(

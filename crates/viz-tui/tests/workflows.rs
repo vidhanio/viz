@@ -501,41 +501,6 @@ async fn delayed_stop_completion_keeps_origin_identity() -> Result<(), TuiError>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permission_enter_requires_explicit_selection_and_plain_modifiers() -> Result<(), TuiError>
-{
-    let daemon = TestDaemon::start(&[]).await;
-    let id = daemon
-        .launch(
-            &daemon.work.clone(),
-            "Permission",
-            Some("approve-all-kinds"),
-        )
-        .await;
-    daemon
-        .wait_thread(&id, "pending permission", |detail| {
-            detail.pending_question.is_some()
-        })
-        .await;
-    let mut app = TuiHarness::new(daemon, Some(id.clone()), None, 80, 24, None).await;
-    app.wait_frame(|frame| frame.text.contains("permission") && frame.text.contains("Allow once"))
-        .await;
-    app.key(KeyCode::Enter);
-    sleep(Duration::from_millis(150)).await;
-    app.wait_quiet().await;
-    assert!(app.daemon.thread(&id).await.pending_question.is_some());
-    app.key(KeyCode::Down);
-    app.key_mod(KeyCode::Enter, KeyModifiers::CONTROL);
-    sleep(Duration::from_millis(150)).await;
-    app.wait_quiet().await;
-    assert!(app.daemon.thread(&id).await.pending_question.is_some());
-    app.key(KeyCode::Char('3'));
-    app.wait_text("outcome=reject-once").await;
-    assert!(app.daemon.thread(&id).await.pending_question.is_none());
-    app.shutdown_ok().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_answer_keeps_form_values_and_validation_is_visible() -> Result<(), TuiError> {
     let daemon = TestDaemon::start(&[]).await;
     let id = daemon
@@ -576,13 +541,13 @@ async fn failed_answer_keeps_form_values_and_validation_is_visible() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invisible_permission_dialog_accepts_nothing() -> Result<(), TuiError> {
+async fn invisible_question_dialog_accepts_nothing() -> Result<(), TuiError> {
     let daemon = TestDaemon::start(&[]).await;
     let id = daemon
-        .launch(&daemon.work.clone(), "Tiny", Some("approve-choices"))
+        .launch(&daemon.work.clone(), "Tiny", Some("question"))
         .await;
     daemon
-        .wait_thread(&id, "pending permission", |detail| {
+        .wait_thread(&id, "pending question", |detail| {
             detail.pending_question.is_some()
         })
         .await;
@@ -1005,36 +970,13 @@ async fn explicit_cli_prompt_merges_with_existing_draft() -> Result<(), TuiError
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plain_enter_accepts_explicit_permission_selection() -> Result<(), TuiError> {
+async fn clipped_question_shows_resize_and_only_cancels() -> Result<(), TuiError> {
     let daemon = TestDaemon::start(&[]).await;
     let id = daemon
-        .launch(&daemon.work.clone(), "Permission", Some("approve-choices"))
+        .launch(&daemon.work.clone(), "Clipped", Some("question"))
         .await;
     daemon
-        .wait_thread(&id, "pending permission", |detail| {
-            detail.pending_question.is_some()
-        })
-        .await;
-    let mut app = TuiHarness::new(daemon, Some(id.clone()), None, 80, 24, None).await;
-    app.wait_frame(|frame| frame.text.contains("permission") && frame.text.contains("Allow once"))
-        .await;
-    app.key(KeyCode::Down);
-    app.wait_frame(|frame| frame.text.contains("› y")).await;
-    app.key(KeyCode::Enter);
-    app.wait_text("outcome=allow").await;
-    assert!(app.daemon.thread(&id).await.pending_question.is_none());
-    app.shutdown_ok().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clipped_permission_shows_resize_and_only_cancels() -> Result<(), TuiError> {
-    let daemon = TestDaemon::start(&[]).await;
-    let id = daemon
-        .launch(&daemon.work.clone(), "Clipped", Some("approve-choices"))
-        .await;
-    daemon
-        .wait_thread(&id, "pending permission", |detail| {
+        .wait_thread(&id, "pending question", |detail| {
             detail.pending_question.is_some()
         })
         .await;
@@ -1053,7 +995,7 @@ async fn clipped_permission_shows_resize_and_only_cancels() -> Result<(), TuiErr
     assert!(app.daemon.thread(&id).await.pending_question.is_some());
     app.key(KeyCode::Esc);
     app.daemon
-        .wait_thread(&id, "cancelled permission", |detail| {
+        .wait_thread(&id, "cancelled question", |detail| {
             detail.pending_question.is_none() && detail.running_turn.is_none()
         })
         .await;

@@ -1112,10 +1112,6 @@ impl Ui {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "header composes title, harness, model, status, and paging hints"
-    )]
     fn render_header(&mut self, buf: &mut Buffer, area: Rect, data: &ViewData<'_>) {
         let theme = self.theme.clone();
         let (th, roles) = (&theme, &theme.roles);
@@ -1140,26 +1136,19 @@ impl Ui {
         };
         let (faint, muted) = (th.fg(roles.faint), th.fg(roles.muted));
         let mut spans = vec![Span::new(title, th.bold(roles.text_strong))];
-        for part in [summary.harness.as_deref(), summary.model.as_deref()]
-            .into_iter()
-            .flatten()
+        for part in [
+            summary.harness.as_deref(),
+            summary.settings.model.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             spans.push(Span::new(format!(" · {part}"), muted));
         }
         let status = match summary.status {
             ThreadStatus::Idle => ("idle", faint),
             ThreadStatus::Working => ("working", th.fg(roles.accent_text)),
-            ThreadStatus::WaitingQuestion => {
-                let label = if matches!(
-                    view.detail().pending_question,
-                    Some(Question::Permission { .. })
-                ) {
-                    "waiting for permission"
-                } else {
-                    "waiting for input"
-                };
-                (label, th.bold(roles.danger))
-            }
+            ThreadStatus::WaitingQuestion => ("waiting for input", th.bold(roles.danger)),
             ThreadStatus::Error => ("error", th.fg(roles.danger)),
         };
         spans.push(Span::new(" · ", faint));
@@ -1421,14 +1410,10 @@ impl Ui {
         area: Rect,
         data: &ViewData<'_>,
     ) -> Option<Rect> {
-        let tool = data.open.and_then(|view| {
-            let question = view.detail().pending_question.as_ref()?;
-            view.permission_tool(question)
-        });
         let rendered =
             self.question
                 .as_mut()?
-                .render(buf, area, &self.theme, tool, data.question_submitting);
+                .render(buf, area, &self.theme, data.question_submitting);
         self.question_rect = rendered;
         rendered
     }
