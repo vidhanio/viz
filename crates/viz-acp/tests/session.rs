@@ -83,6 +83,7 @@ impl Harnessed {
             seed: None,
             model: None,
             options: BTreeMap::new(),
+            env: BTreeMap::new(),
             tools: None,
         };
         setup(&mut session_setup);
@@ -1659,6 +1660,7 @@ async fn a_harness_that_fails_to_start_reports_its_stderr() {
         seed: None,
         model: None,
         options: BTreeMap::new(),
+        env: BTreeMap::new(),
         tools: None,
     };
 
@@ -1757,6 +1759,7 @@ async fn dropping_an_open_future_kills_the_harness() {
         seed: None,
         model: None,
         options: BTreeMap::new(),
+        env: BTreeMap::new(),
         tools: None,
     };
     let opened = tokio::time::timeout(Duration::from_secs(1), Session::open(&harness, setup));

@@ -5,7 +5,7 @@ use std::{
 };
 
 use viz_client::ClientConfig;
-use viz_config::{Component, Environment};
+use viz_config::{Component, Environment, THREAD_ENV};
 use viz_protocol::{
     Hello, PROTOCOL_VERSION, Request, Response, ThreadId, ThreadRef, WorkspaceSnapshot,
 };
@@ -61,9 +61,16 @@ impl Context {
         })
     }
 
+    /// Connects to `on`, else `[client] environment`, else this machine. A
+    /// command run by a harness (with `$VIZ_THREAD` set) defaults to this
+    /// machine instead, where its calling thread lives.
     pub async fn connect(config: Option<PathBuf>, json: bool, on: Option<String>) -> Result<Self> {
         let client: ClientConfig = Component::Client.load(config.as_deref())?;
-        let selected = on.or(client.environment);
+        let selected = if Self::harness_thread()?.is_some() {
+            on
+        } else {
+            on.or(client.environment)
+        };
         let (endpoint, remote) = Self::resolve_endpoint(config.as_deref(), selected.as_deref())?;
         Self::open(endpoint, remote, Output::new(json)).await
     }
@@ -71,6 +78,34 @@ impl Context {
     pub async fn connect_mcp(config: Option<PathBuf>, on: Option<String>) -> Result<Self> {
         let (endpoint, remote) = Self::resolve_endpoint(config.as_deref(), on.as_deref())?;
         Self::open(endpoint, remote, Output::new(false)).await
+    }
+
+    /// The thread whose harness runs this command, from `$VIZ_THREAD`.
+    fn harness_thread() -> Result<Option<ThreadId>> {
+        let Some(value) = std::env::var_os(THREAD_ENV) else {
+            return Ok(None);
+        };
+        let text = value
+            .to_str()
+            .ok_or_else(|| Error::InvalidInput(format!("${THREAD_ENV} is not UTF-8")))?;
+        text.parse()
+            .map(Some)
+            .map_err(|error| Error::InvalidInput(format!("${THREAD_ENV}: {error}")))
+    }
+
+    /// `explicit`, else the calling harness's thread from `$VIZ_THREAD`.
+    ///
+    /// # Errors
+    /// Fails when neither names a thread.
+    pub fn calling_thread(explicit: Option<ThreadId>, flag: &str) -> Result<ThreadId> {
+        if let Some(thread) = explicit {
+            return Ok(thread);
+        }
+        Self::harness_thread()?.ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "no thread given: pass {flag} or run inside a viz harness, which sets ${THREAD_ENV}"
+            ))
+        })
     }
 
     pub async fn request(&self, request: Request) -> Result<Response> {

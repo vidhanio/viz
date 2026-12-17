@@ -119,6 +119,9 @@ impl Server {
     pub async fn start(config: Option<&Path>) -> Result<Self, ServeError> {
         let mut file = ConfigFile::load(config)?;
         let mut settings: ServerSettings = file.section(Component::Server)?;
+        let config_path = file
+            .explicit_path()
+            .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
         let pinned_repos = file.pinned_repos()?;
         let environment = EnvironmentId::parse(
             settings
@@ -192,6 +195,7 @@ impl Server {
                 cancel_grace: DEFAULT_CANCEL_GRACE,
                 tools,
                 worktrees: worktrees.clone(),
+                config_path,
             },
             bots.clone(),
             cancel.clone(),

@@ -24,6 +24,11 @@ use crate::{
 /// The environment variable that overrides the config file path.
 pub const CONFIG_ENV: &str = "VIZ_CONFIG";
 
+/// The environment variable naming the thread a harness process runs for.
+/// The server sets it for every harness, so `viz` commands run by an agent
+/// act as that thread by default.
+pub const THREAD_ENV: &str = "VIZ_THREAD";
+
 /// A part of viz that reads its own table of the shared config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Component {
@@ -38,6 +43,7 @@ pub enum Component {
     Client,
 }
 
+#[derive(Debug)]
 enum ConfigPath {
     Explicit(PathBuf),
     Default(PathBuf),
@@ -122,7 +128,7 @@ impl ConfigPath {
 /// One parsed configuration file, read once and shared by every component.
 #[derive(Debug)]
 pub struct ConfigFile {
-    path: PathBuf,
+    path: ConfigPath,
     table: toml::Table,
 }
 
@@ -137,9 +143,19 @@ impl ConfigFile {
         let config_path = ConfigPath::resolve(explicit)?;
         let table = config_path.read()?;
         Ok(Self {
-            path: config_path.into_path(),
+            path: config_path,
             table,
         })
+    }
+
+    /// The file's path when `--config` or [`CONFIG_ENV`] chose it, rather
+    /// than the default location.
+    #[must_use]
+    pub fn explicit_path(&self) -> Option<&Path> {
+        match &self.path {
+            ConfigPath::Explicit(path) => Some(path),
+            ConfigPath::Default(_) => None,
+        }
     }
 
     /// Removes and deserializes one component's table, defaulting when absent.
@@ -152,7 +168,7 @@ impl ConfigFile {
             return Ok(T::default());
         };
         table.try_into().map_err(|error| Error::Parse {
-            path: self.path.clone(),
+            path: self.path.as_path().to_path_buf(),
             line: None,
             column: None,
             message: format!("invalid [{key}] settings: {error}"),
@@ -170,7 +186,7 @@ impl ConfigFile {
             return Ok(Vec::new());
         };
         let paths: Vec<String> = value.try_into().map_err(|error| Error::Parse {
-            path: self.path.clone(),
+            path: self.path.as_path().to_path_buf(),
             line: None,
             column: None,
             message: format!("invalid projects settings: {error}"),

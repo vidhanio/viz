@@ -47,6 +47,9 @@ pub struct SessionSetup {
     pub seed: Option<String>,
     pub model: Option<String>,
     pub options: BTreeMap<String, OptionValue>,
+    /// Extra environment for the harness process, set over its configured
+    /// environment.
+    pub env: BTreeMap<String, String>,
     pub tools: Option<McpTools>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,7 +422,7 @@ impl Session {
         harness: &HarnessConfig,
         setup: SessionSetup,
     ) -> Result<(Self, Events), Error> {
-        let (process, stdin, stdout) = Process::spawn(harness, &setup.cwd)?;
+        let (process, stdin, stdout) = Process::spawn(harness, &setup.cwd, &setup.env)?;
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
         let gate = Gate::new();

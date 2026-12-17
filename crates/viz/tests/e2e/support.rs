@@ -119,6 +119,19 @@ impl Sandbox {
         Ok(())
     }
 
+    /// `$PATH` led by the `viz` under test, so harnesses (which inherit the
+    /// daemon's `$PATH`) run it as an agent runs an installed `viz`.
+    fn path_with_viz() -> std::ffi::OsString {
+        let viz = Path::new(env!("CARGO_BIN_EXE_viz"));
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = viz
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(std::env::split_paths(&inherited));
+        std::env::join_paths(dirs).unwrap_or(inherited)
+    }
+
     /// Coverage instrumentation environment inherited by child processes;
     /// empty outside coverage runs.
     fn coverage_env() -> Vec<(String, String)> {
@@ -200,13 +213,15 @@ impl Sandbox {
         command.env("XDG_CONFIG_HOME", root.join("xdg-config"));
         command.env("XDG_STATE_HOME", root.join("xdg-state"));
         command.env("XDG_RUNTIME_DIR", root.join("xdg-runtime"));
-        if let Some(path) = std::env::var_os("PATH") {
-            command.env("PATH", path);
-        }
+        command.env("PATH", Self::path_with_viz());
         for (name, value) in Self::coverage_env() {
             command.env(name, value);
         }
         command
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config
     }
 
     pub fn work(&self) -> &Path {

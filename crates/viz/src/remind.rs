@@ -34,9 +34,13 @@ impl RemindCommand {
             return Err(Error::InvalidInput("reminder prompt is empty".into()));
         }
         let due_at = args.due_at()?;
+        let bot = match args.bot {
+            Some(bot) => bot,
+            None => Self::calling_bot(context).await?,
+        };
         let response = context
             .request(Request::BotRemind {
-                bot: args.bot,
+                bot,
                 due_at,
                 recurrence: args.recurrence,
                 prompt,
@@ -48,6 +52,22 @@ impl RemindCommand {
         };
         context.print(&timer)?;
         Ok(Exit::Success)
+    }
+
+    /// The bot whose home thread runs this command (`$VIZ_THREAD`).
+    async fn calling_bot(context: &Context) -> Result<String> {
+        let thread = Context::calling_thread(None, "--bot")?;
+        let response = context
+            .request(Request::ThreadGet { id: thread.clone() })
+            .await?;
+        let Response::Thread(detail) = response else {
+            return Err(Error::unexpected("thread.get", &response));
+        };
+        detail.summary.bot.ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "thread {thread} is not a bot's home thread; pass --bot"
+            ))
+        })
     }
 
     async fn list(context: &Context, args: ListArgs) -> Result<Exit> {
@@ -73,9 +93,10 @@ impl RemindCommand {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("when").required(true).args(["at", "in_seconds"])))]
 pub struct AddArgs {
-    /// Bot handle.
+    /// Bot handle; defaults to the bot whose home thread runs this command
+    /// (`$VIZ_THREAD`).
     #[arg(long)]
-    bot: String,
+    bot: Option<String>,
     /// Trigger time as Unix milliseconds.
     #[arg(long, value_name = "UNIX_MS", conflicts_with = "in_seconds")]
     at: Option<i64>,

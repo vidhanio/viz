@@ -1332,6 +1332,185 @@ fn git(dir: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Runs `command` in `thread`'s harness as its shell tool would and returns
+/// what the harness saw: `exit=<code>` and the command's output.
+fn harness_shell(sandbox: &Sandbox, on: &[&str], thread: &str, command: &str) -> Result<String> {
+    let prompt = format!("sh {command}");
+    let send = [on, &["thread", "send", thread, &prompt]].concat();
+    sandbox.json(&send)?;
+    let wait = [on, &["thread", "wait", thread, "--timeout", "30"]].concat();
+    let outcome = sandbox.json(&wait)?;
+    ensure_eq(
+        &outcome["status"],
+        &json!("completed"),
+        "harness shell turn",
+    )?;
+    Ok(outcome["answer"]
+        .as_str()
+        .context("harness shell answer")?
+        .to_owned())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one harness-run CLI workflow reads in order"
+)]
+fn harness_cli_acts_as_the_calling_thread_on_its_daemon() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let parent = launch_thread(&sandbox, &work, "CLI parent")?;
+    // A client default environment applies to the user's own commands but
+    // not to those a harness runs: those act on the daemon that ran it.
+    sandbox.append_config("\n[client]\nenvironment = \"missing\"\n")?;
+    let normal = sandbox.command_output(&["thread", "list"])?;
+    ensure!(
+        !normal.status.success(),
+        "client environment must apply to the user's CLI"
+    );
+    let local: &[&str] = &["--on", "local"];
+
+    let env = harness_shell(
+        &sandbox,
+        local,
+        &parent,
+        "printf '%s\\n%s\\n' \"$VIZ_THREAD\" \"$VIZ_CONFIG\"",
+    )?;
+    let config = sandbox.config_path().to_str().context("config UTF-8")?;
+    ensure_eq(
+        &env,
+        &format!("echo: exit=0\n{parent}\n{config}\n"),
+        "harness environment",
+    )?;
+
+    let spawned = harness_shell(
+        &sandbox,
+        local,
+        &parent,
+        "viz --json agent spawn --title 'CLI child' --key cli-key from harness cli",
+    )?;
+    ensure!(
+        spawned.starts_with("echo: exit=0\n") && spawned.contains("CLI child"),
+        "harness spawn: {spawned}"
+    );
+    let listed = sandbox.json(&["--on", "local", "agent", "list", "--parent", &parent])?;
+    let children = listed.as_array().context("child list")?;
+    ensure_eq(&children.len(), &1, "child count")?;
+    ensure_eq(&children[0]["title"], &json!("CLI child"), "child title")?;
+    let child_id = children[0]["child"]["thread_id"]
+        .as_str()
+        .context("child id")?
+        .to_owned();
+    let outcome = sandbox.json(&[
+        "--on",
+        "local",
+        "agent",
+        "wait",
+        &child_id,
+        "--timeout",
+        "20",
+    ])?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: from harness cli"),
+        "child answer",
+    )?;
+
+    let again = harness_shell(
+        &sandbox,
+        local,
+        &parent,
+        "viz --json agent spawn --title 'CLI child' --key cli-key from harness cli",
+    )?;
+    ensure!(again.contains(&child_id), "dedup key retry: {again}");
+    let own = harness_shell(&sandbox, local, &parent, "viz agent list")?;
+    ensure!(
+        own.starts_with("echo: exit=0\n") && own.contains(&child_id),
+        "harness agent list: {own}"
+    );
+
+    let outside = sandbox.command_output(&["--on", "local", "agent", "list"])?;
+    ensure!(!outside.status.success(), "parent must be required outside");
+    let stderr = String::from_utf8_lossy(&outside.stderr);
+    ensure!(
+        stderr.contains("--parent") && stderr.contains("VIZ_THREAD"),
+        "missing parent error: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn harness_cli_answers_a_subagent_empty_form() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let parent = launch_thread(&sandbox, &work, "Answering parent")?;
+    let child = spawn_child(&sandbox, &parent, "Empty form", "empty-key", "ask-empty")?;
+    let child_id = child_thread(&child)?;
+    let (code, question) = sandbox.json_status(&["agent", "wait", &child_id, "--timeout", "20"])?;
+    ensure_eq(&code, &QUESTION_EXIT, "question exit")?;
+    let request = question["question"]["id"]
+        .as_str()
+        .context("request id")?
+        .to_owned();
+    let answered = harness_shell(
+        &sandbox,
+        &[],
+        &parent,
+        &format!("viz agent answer {child_id} {request}"),
+    )?;
+    ensure!(
+        answered.starts_with("echo: exit=0\n"),
+        "harness answer: {answered}"
+    );
+    let outcome = sandbox.json(&["agent", "wait", &child_id, "--timeout", "20"])?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: empty accept"),
+        "empty form answer",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn harness_cli_reminders_default_to_the_calling_bot() -> Result<()> {
+    let sandbox = Sandbox::start_with_extra("[bots.keeper]\nname = \"Keeper\"\n")?;
+    let threads = sandbox.json(&["thread", "list"])?;
+    let home = threads
+        .as_array()
+        .context("thread list")?
+        .iter()
+        .find(|thread| thread["bot"] == "keeper")
+        .context("keeper home thread")?["id"]
+        .as_str()
+        .context("home id")?
+        .to_owned();
+    let added = harness_shell(
+        &sandbox,
+        &[],
+        &home,
+        "viz --json remind add --in 3600 check the oven",
+    )?;
+    ensure!(
+        added.contains("exit=0\n") && added.contains("check the oven"),
+        "bot reminder: {added}"
+    );
+    let timers = sandbox.json(&["remind", "list", "--bot", "keeper"])?;
+    ensure_eq(
+        &timers.as_array().map(Vec::len),
+        &Some(1),
+        "keeper reminders",
+    )?;
+
+    let work = sandbox.work_str();
+    let plain = launch_thread(&sandbox, &work, "Not a bot")?;
+    let refused = harness_shell(&sandbox, &[], &plain, "viz remind add --in 60 nope")?;
+    ensure!(
+        !refused.contains("exit=0\n") && refused.contains("--bot"),
+        "non-bot reminder: {refused}"
+    );
+    Ok(())
+}
+
 fn launch_thread(sandbox: &Sandbox, work: &str, title: &str) -> Result<String> {
     let detail = sandbox.json(&["thread", "launch", "--cwd", work, "--title", title])?;
     Ok(detail["summary"]["id"]

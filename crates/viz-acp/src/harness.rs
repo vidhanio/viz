@@ -109,10 +109,12 @@ pub struct Process {
 
 impl Process {
     /// Starts `harness` in `cwd` as its own process-group leader with piped
-    /// stdio, returning the process and its stdin/stdout for ACP.
+    /// stdio, returning the process and its stdin/stdout for ACP. `env` is
+    /// set last, over the harness's configured environment.
     pub fn spawn(
         harness: &HarnessConfig,
         cwd: &Path,
+        env: &BTreeMap<String, String>,
     ) -> Result<(Self, ChildStdin, ChildStdout), Error> {
         let mut command = Command::new(&harness.command);
         command
@@ -136,6 +138,7 @@ impl Process {
             })?;
             command.env(name, value.expose_secret());
         }
+        command.envs(env);
         let spawn_error = |source| Error::Spawn {
             command: harness.command.clone(),
             source,

@@ -58,7 +58,7 @@ impl AgentCommand {
         };
         let response = context
             .request(Request::AgentSpawn {
-                parent_id: args.parent,
+                parent_id: Context::calling_thread(args.parent, "--parent")?,
                 prompt,
                 title: args.title,
                 env: args.env,
@@ -78,7 +78,7 @@ impl AgentCommand {
     async fn list(context: &Context, args: ListArgs) -> Result<Exit> {
         let response = context
             .request(Request::AgentList {
-                parent_id: args.parent,
+                parent_id: Context::calling_thread(args.parent, "--parent")?,
             })
             .await?;
         let Response::Children { children } = response else {
@@ -159,9 +159,10 @@ impl AgentCommand {
 }
 #[derive(Debug, Args)]
 pub struct SpawnArgs {
-    /// Parent thread identifier.
+    /// Parent thread identifier; defaults to `$VIZ_THREAD`, the thread whose
+    /// harness runs this command.
     #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
-    parent: ThreadId,
+    parent: Option<ThreadId>,
     /// Optional title.
     #[arg(long)]
     title: Option<String>,
@@ -186,9 +187,9 @@ pub struct SpawnArgs {
 }
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    /// Parent thread identifier.
+    /// Parent thread identifier; defaults to `$VIZ_THREAD`.
     #[arg(long, add = ArgValueCompleter::new(CompletionValue::Thread))]
-    parent: ThreadId,
+    parent: Option<ThreadId>,
 }
 #[derive(Debug, Args)]
 pub struct WaitArgs {

@@ -23,6 +23,7 @@ use viz_acp::{
     Attachment, Error as AcpError, Events, HarnessConfig, HarnessEvent, InvalidAnswer,
     PendingQuestion, PromptInput, Session, SessionSetup, TurnEnd,
 };
+use viz_config::{CONFIG_ENV, THREAD_ENV};
 use viz_git::Repository;
 use viz_protocol::{
     ChildSummary, DeltaKind, Entry, EntryCursor, EntryData, EntryId, Event, HarnessOption,
@@ -77,6 +78,9 @@ pub struct ThreadsConfig {
     pub cancel_grace: Duration,
     pub tools: crate::tools::ThreadTools,
     pub worktrees: ManagedWorktrees,
+    /// The daemon's config file when one was chosen explicitly, passed to
+    /// harnesses as `$VIZ_CONFIG` so their `viz` commands reach this daemon.
+    pub config_path: Option<PathBuf>,
 }
 
 /// What kind of thread creation the shared launch path should perform.
@@ -1542,6 +1546,16 @@ impl Actor {
         true
     }
 
+    /// Environment for this thread's harness: `viz` commands an agent runs
+    /// act as this thread on this daemon.
+    fn harness_env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::from([(THREAD_ENV.to_owned(), self.thread_id.to_string())]);
+        if let Some(config) = &self.settings.config_path {
+            env.insert(CONFIG_ENV.to_owned(), config.to_string_lossy().into_owned());
+        }
+        env
+    }
+
     async fn start_opening(&mut self) -> Result<(), String> {
         let running = self
             .running
@@ -1571,6 +1585,7 @@ impl Actor {
             seed: None,
             model: stored.summary.model,
             options: stored.options,
+            env: self.harness_env(),
             tools: Some(self.settings.tools.mcp_tools(&self.thread_id)),
         };
         let future = Box::pin(async move {

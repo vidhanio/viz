@@ -353,6 +353,8 @@ def dispatch(method, params):
             return {"stopReason": "end_turn"}
         if prompt == "delegate":
             delegate(params["sessionId"])
+        if prompt.startswith("sh "):
+            prompt = shell(params["sessionId"], prompt.removeprefix("sh "))
         if prompt.startswith("mcp "):
             name, _, arguments = prompt.removeprefix("mcp ").partition(" ")
             prompt = mcp_call(params["sessionId"], name, json.loads(arguments or "{}"))
@@ -813,6 +815,21 @@ def failure_tool(session_id):
             "status": "completed",
         },
     )
+
+
+def shell(session_id, command):
+    """Runs `command` as an agent's shell tool does: in the session's
+    directory with the harness's environment, never reading the ACP pipe.
+    Reports the exit code and output."""
+    done = subprocess.run(
+        command,
+        shell=True,
+        cwd=cwds.get(session_id),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    return f"exit={done.returncode}\n{done.stdout}{done.stderr}"
 
 
 def own_thread():
