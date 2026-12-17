@@ -32,7 +32,7 @@
 - Spawning a subagent on an offline peer fails immediately rather than queueing. A remote child's caretaker wait for bot wakeup is held in memory and is lost on a daemon restart; the user retries.
 - Bot memory consolidation ("dreaming") is just a scheduled prompt (`[[bots.<h>.schedule]]`), not a worktree/merge engine.
 - Worktree management uses plain `git worktree`; startup sweeps orphan dirs under `$STATE/worktrees/` with no WAL table.
-- Agents & bots talk to `viz` via the `viz` CLI or a thin MCP bridge (`viz mcp --thread <id>` / ACP-hosted MCP) over the `0600` socket — no HMAC segment tokens or multi-tier auth theater.
+- Agents & bots talk to `viz` **only via the `viz` CLI** (bash) over the `0600` socket — no MCP bridge (removed 2026-12-16, user decision), no HMAC segment tokens or multi-tier auth theater. The server puts `VIZ_THREAD` (and `VIZ_CONFIG` when set) into each harness process's environment so `viz agent …`/`viz remind …` default to the calling thread; this relies on one harness process per thread. Each new ACP session gets a slim viz system prompt (what viz is, its thread id, `viz --help` for orchestration) sent over ACP where the harness supports it, else prepended to the seed prompt.
 - When a bot's subagent finishes, `viz-server` records a `TaskResult` entry and queues a home turn so the bot wakes up automatically.
 
 ### Refactor Agent Stack
@@ -76,7 +76,7 @@ CREATE TABLE threads (
     harness      TEXT,
     model        TEXT,
     options_json TEXT NOT NULL DEFAULT '{}',     -- desired session options
-    permissions  TEXT NOT NULL DEFAULT 'ask' CHECK (permissions IN ('ask','allow')),
+    access       TEXT NOT NULL DEFAULT 'full_access' CHECK (access IN ('full_access','read_only')),
     session_id   TEXT,                           -- native ACP session to resume; NULL -> fresh + seed
     parent_env   TEXT,
     parent_id    TEXT,
@@ -169,7 +169,7 @@ CREATE TABLE children (
   - Attachments travel as base64 inside normal JSON RPCs (modest size cap).
 - **Server (`viz-server`):**
   - Single WAL SQLite pool (`synchronous=NORMAL`), one `ThreadActor` per active thread, in-memory `HashMap` for pending ACP questions (`oneshot::Sender`), ~50ms coalesced ephemeral `StreamDelta` broadcast (zero streaming SQLite writes), in-place `entries` upserts at durable boundaries.
-  - **Bots (~500 LOC):** home thread in `$STATE/bots/<handle>/`, read `USER.md`/`SOUL.md`/`MEMORY.md` on fresh session open, best-effort `git add -A && git commit` after home turns if `.git` exists, single 30s timer loop for reminders + config schedules (no catch-up), simple Discord DM bridge (owner DMs → home turn with `reply_to`, turn end → chunk & POST unless `NO_REPLY`, typing indicator while running), automatic bot wakeup (`TaskResult` + home turn) when a bot's subagent finishes, and thin MCP tools (`agent.*`, `remind`, `search`) over the `0600` socket.
+  - **Bots (~500 LOC):** home thread in `$STATE/bots/<handle>/`, read `USER.md`/`SOUL.md`/`MEMORY.md` on fresh session open, best-effort `git add -A && git commit` after home turns if `.git` exists, single 30s timer loop for reminders + config schedules (no catch-up), simple Discord DM bridge (owner DMs → home turn with `reply_to`, turn end → chunk & POST unless `NO_REPLY`, typing indicator while running), automatic bot wakeup (`TaskResult` + home turn) when a bot's subagent finishes, and the `viz` CLI (`viz agent …`, `viz remind …`, `viz search …`) over the `0600` socket.
 - **ACP (`viz-acp`):**
   - Define one small internal `HarnessEvent` enum (`TextDelta`, `ThoughtDelta`, `Tool` (full snapshot; finished once its status is terminal), `Question`, `Usage`, `Options`, `Commands`, `Title`, `Compaction`, `Error`, `Notice`, `TurnDone`, `Exited`) and map ACP v1 directly into it — eliminating v1↔v2 JSON/diff/base64 roundtrips, `turn_driver` replay/outbox FSM, and `failure.rs` certainty matrices.
   - One harness process (own process group, killed on drop) per `Session`; one adapter task owns normalization state and mints `EntryId`s. Restore = `session/resume`, else muted `session/load`, else fresh session + transcript seed on the first prompt. ACP v1 has no steer.
@@ -177,7 +177,7 @@ CREATE TABLE children (
   - **Zero `sqlx` / zero `client.sqlite` / zero offline outbox in `viz-client`.** Drafts autosave per thread to `$STATE/client/drafts/<thread_id>.md`; composer clears only when `thread.send` returns OK.
   - Per-environment connection task maintaining an in-memory `Workspace` snapshot + live `StreamDelta` overlay; reconnect refetches snapshots.
   - Unified `@` completion (files, threads, bots, models) + `/` commands; shared turn grouping, formatting, and base16 themes live in `viz-client`.
-  - Fullscreen alternate-screen `viz-tui` (~6k LOC) that is a full-fledged modern TUI: **Vim-style navigation keys** (`j`/`k`, `g`/`G`, `h`/`l` between panes, etc.) for moving through the thread list, transcript and dialogs; the **composer is a normal text box** (standard editing keys, no modal Vim) with a keybind to edit the draft in `$VISUAL`/`$EDITOR` like other agent TUIs; **mouse support** (click to focus/select threads and entries, scroll, drag-select, click links), bracketed paste, resize, and **Kitty graphics protocol** images when the terminal supports it — full-color harness/provider brand icons and inline images (attachments, image tool outputs, anything a harness would render via Kitty) — with automatic capability detection and graceful fallback (Sixel/iTerm2 if cheap via the same library, else halfblocks / plain glyphs). Direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC), **rewritten from scratch** (delete the pre-v5 crate wholesale; keep only `icons/files/`). Visual language inspired by OpenCode Dev (`~/Projects/opencode-ref/packages/desktop`, successor to the archived opencode-rune: flat surfaces, hairline borders, soft cards, quiet pills, split diffs) and conventional Rune code structure — but not its architecture (no plugin host, kernel, storage engine, or browser). **Thread tabs** across the top (like OpenCode Dev: harness brand badge + working/unread/waiting dot, close, `+` new) over one workspace screen: sidebar (environments → repos → threads, bots) · thread timeline + composer · Git changes/diff inspector. Colours stay **base16**: themes come from viz-client's base16 schemes, mapped onto semantic roles (background layers, surface/card, hairline, text tiers, accent, diff add/remove, status) in one small mapping (`viz-client::theme::Roles::derive`) shared with the TUI. Design, module layout and build order: [docs/evals/desktop-design.md](docs/evals/desktop-design.md).
+  - Fullscreen alternate-screen `viz-tui` (no size budget) that is a full-fledged modern TUI: **Vim-style navigation keys** (`j`/`k`, `g`/`G`, `h`/`l` between panes, etc.) for moving through the thread list, transcript and dialogs; the **composer is a normal text box** (standard editing keys, no modal Vim) with a keybind to edit the draft in `$VISUAL`/`$EDITOR` like other agent TUIs; **mouse support** (click to focus/select threads and entries, scroll, drag-select, click links), bracketed paste, resize, and **Kitty graphics protocol** images when the terminal supports it — full-color harness/provider brand icons and inline images (attachments, image tool outputs, anything a harness would render via Kitty) — with automatic capability detection and graceful fallback (Sixel/iTerm2 if cheap via the same library, else halfblocks / plain glyphs). Direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC), **rewritten from scratch** (delete the pre-v5 crate wholesale; keep only `icons/files/`). Visual language inspired by OpenCode Dev (`~/Projects/opencode-ref/packages/desktop`, successor to the archived opencode-rune: flat surfaces, hairline borders, soft cards, quiet pills, split diffs) and conventional Rune code structure — but not its architecture (no plugin host, kernel, storage engine, or browser). **Thread tabs** across the top (like OpenCode Dev: harness brand badge + working/unread/waiting dot, close, `+` new) over one workspace screen: sidebar (environments → repos → threads, bots) · thread timeline + composer · Git changes/diff inspector. Colours stay **base16**: themes come from viz-client's base16 schemes, mapped onto semantic roles (background layers, surface/card, hairline, text tiers, accent, diff add/remove, status) in one small mapping (`viz-client::theme::Roles::derive`) shared with the TUI. Design, module layout and build order: [docs/evals/desktop-design.md](docs/evals/desktop-design.md).
 
 > `docs/` is git-ignored: the evaluation write-ups live only in the main checkout (`~/Projects/viz/docs/evals/`). Agents in worktrees must read them by that absolute path. If they are missing (fresh clone), restore them with `git show ee19ab4:docs/evals/<file>.md`.
 
@@ -188,7 +188,6 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 | Area | Use | Instead of |
 |---|---|---|
 | RPC framing | `tokio-util` `LengthDelimitedCodec` (+ `serde_json`) | hand-rolled `frame.rs` |
-| MCP bridge (`viz mcp`, ACP-hosted MCP) | **`rmcp`** (official Rust MCP SDK; each `mcp/message` served via `OneshotTransport`) | hand-rolled MCP JSON-RPC in `viz-acp/src/mcp.rs` |
 | ACP | `agent-client-protocol` `Client.v1()` connection builder + v1 schema types, mapped straight to `HarnessEvent` | v1↔v2 reshaping, `turn_driver`, own normalizer |
 | Reconnect backoff | `backon` | hand-written retry loops |
 | Shutdown / task lifetime | `tokio-util` `CancellationToken` + `TaskTracker` | ad-hoc shutdown plumbing |
@@ -200,14 +199,15 @@ Reach for these by default; hand-roll only what they genuinely can't do.
 - ~~TUI Vim composer~~ → **superseded:** the composer is a plain `tui-textarea-2` text box with standard (non-modal) editing keys plus an open-in-`$VISUAL`/`$EDITOR` keybind; Vim keys are for navigation only. (Earlier evaluation: [docs/evals/tui-editor.md](docs/evals/tui-editor.md).)
 - ~~Shared syntax highlighter~~ → **decided:** `rune-highlights` (already linked via `rune-kit-core`; pure Rust, +0 on desktop, ~3 ms/10k lines, incremental sessions) behind a ~100-LOC role-mapping `viz-client::highlight` module; `syntect`+`two-face` is the fallback. See [docs/evals/highlighter.md](docs/evals/highlighter.md).
 
-### ACP permissions (full support)
+### Access modes (full access / read only)
 
-viz never auto-approves on the harness's behalf. ACP `session/request_permission` is a first-class, in-memory pending question:
+User decision (2026-12-16): a thread runs in exactly one of two access modes; there is no "ask" mode and viz never surfaces ACP permission prompts to a human.
 
-- **Protocol:** `Question` becomes a data-carrying enum — `Permission { tool: EntryId, title, options: [PermissionChoice { id, label, kind: AllowOnce | AllowAlways | RejectOnce | RejectAlways }] }` (linked to the tool-call entry so clients show the command / diff being approved) or `Form { message, fields }` (ACP elicitation). Answers: `Permission { option_id }`, `Accept { fields }`, `Decline`, `Cancel`. Selection is by option id only; "always" choices are remembered by the harness, not by viz.
-- **Server:** the thread actor holds pending permission requests in memory (vanish on restart with the harness, like all questions), publishes them via `ThreadLive::WaitingQuestion` / subscribe baselines, resolves them from `question.answer` (users) or `agent.answer` (parent agents answering their subagents). Turn cancel / exit withdraws them.
-- **Policy:** one per-thread `permissions` setting — `ask` (default) or `allow` (server answers AllowOnce immediately, for unattended bots/subagents); defaults configurable per harness / bot in `config.toml`, overridable per thread (`thread.update`). Harness-native modes (e.g. Claude `acceptEdits`/`bypassPermissions`, Codex sandbox modes) stay ordinary harness options. No viz-side rule engine.
-- **Clients:** permission prompt shows the tool call (command, path, diff) with keyboard shortcuts (TUI: `y` allow once, `a` allow always, `n` reject, `Esc` cancel) and buttons on desktop; a thread waiting on permission is highlighted in the sidebar and raises a notification.
+- **`full_access` (default):** viz selects the harness's own full-access ACP session mode when it offers one (Codex `full-access`, Claude `bypassPermissions`, Antigravity `yolo`, …; matched by known ids) so the harness runs unsandboxed (needed for `viz` CLI orchestration over the socket), and answers any `session/request_permission` with the allow-once option.
+- **`read_only`:** viz selects the harness's read-only mode when it offers one (Codex `read-only`, Claude `plan`/`dontAsk`-style, …) and answers permission requests by rejecting anything that is not a read (`PermissionKind` read/search/fetch/think allowed; edit/delete/move/execute/other rejected).
+- **Storage & config:** `threads.access TEXT NOT NULL DEFAULT 'full_access' CHECK (access IN ('full_access','read_only'))` (renames `permissions`; no migration shim); default configurable per harness / bot in `config.toml`, overridable per thread (`thread.update`, `viz thread launch --access`, `viz agent spawn --access`). A change applies from the next turn (mode re-selected before the prompt).
+- **Questions:** ACP elicitation (`Form { message, fields }`) stays an in-memory pending question answered by the user (`question.answer`) or a parent agent (`agent.answer`). The `Permission` question variant, `PermissionChoice`, and the TUI `y/a/n` prompt are deleted.
+- **Clients:** access mode is always visible in the TUI status line, toggled by one key/command; the sidebar shows threads waiting on a form question.
 
 ### Subscription usage & brand icons
 
@@ -227,33 +227,21 @@ Research: [docs/evals/usage-limits-and-icons.md](docs/evals/usage-limits-and-ico
 
 Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`, `viz-draft-markdown`; move base16 themes out of `viz-config` into `viz-client`):
 
-Actual = raw `src/` lines (comments included) on `slim/v5` after W3. Budgets were revised upward deliberately as features were added (usage limits, ACP permissions, worktrees + fork, Kitty images/mouse, typed provider parsers); accept them unless a review finds concepts to delete.
+Actual = raw `src/` lines (comments included) on `slim/v5` after W3. Budgets were revised upward deliberately as features were added (usage limits, ACP permissions, worktrees + fork, Kitty images/mouse, typed provider parsers); accept them unless a review finds concepts to delete. **`viz-tui` has no size budget** (user decision, 2026-12-16): it is the daily driver and grows with features; reviews still flag duplication and needless layers.
 
 | Crate | Pre-v5 | Original target | **Actual / revised** | Owns |
 |---|---:|---:|---:|---|
 | `viz-protocol` | 6.2k | ~1.4k | **2.4k** | IDs, domain types, JSON RPCs, push events |
 | `viz-config` | 2.1k | ~0.9k | **1.1k** | `ConfigRoot`/`StateRoot`, `config.toml`, `Secret::{File, Env}`, endpoints |
-| `viz-rpc` | 1.5k | ~0.6k | **1.2k** | `[u32 len][json]` framing, Unix + tailnet `whois`, shared `rmcp` MCP service |
+| `viz-rpc` | 1.5k | ~0.6k | **1.2k** | `[u32 len][json]` framing, Unix + tailnet `whois` |
 | `viz-git` | 3.7k | ~1.5k | **1.3k** | Git checkout, worktree, status, diff, branches, repo root via `git` CLI |
 | `viz-acp` | 12.4k | ~3.0k | **3.0k** | ACP subprocess supervision, `HarnessEvent`, tool classification, permissions |
 | `viz-server` | 32.2k | ~4.5k | **9.0k raw / ~8.2k code** | SQLite store, thread actors, subagents/peers, worktrees+fork, bots, usage service |
 | `viz-client` | 9.2k | ~2.5k | **4.5k** | Per-env connections, `Workspace`, drafts, turns/presentation, forms, commands, `@`, themes, brands |
-| `viz-tui` | 7.1k | ~2.5k | **5.7k** | Fullscreen Ratatui client (Vim-style navigation, plain composer + `$EDITOR`, mouse, Kitty images) |
+| `viz-tui` | 7.1k | ~2.5k | **5.7k (no budget)** | Fullscreen Ratatui client (Vim-style navigation, plain composer + `$EDITOR`, mouse, Kitty images) |
 | `viz-desktop` | 33.9k | ~8.0k | **0 (W4)** | Direct Rune + `rune-kit-core` tabbed desktop (design target ~7.5k) |
 | `viz` (binary) | 4.0k | ~1.8k | **1.8k** | CLI, daemon launch, TUI entrypoint, `tests/arch.rs`, `tests/e2e/` |
 
----|---:|---:|---|
-| `viz-protocol` | 6.2k | **~1.4k** | IDs, domain types, ~25 JSON RPCs, ~6 push events |
-| `viz-config` | 2.1k | **~0.9k** | `ConfigRoot`/`StateRoot`, `config.toml`, `Secret::{File, Env}`, endpoints |
-| `viz-rpc` | 1.5k | **~0.6k** | `[u32 len][json]` framing, Unix + tailnet `whois` client/server |
-| `viz-git` | 3.7k | **~1.5k** | Git checkout, worktree, status, diff, branches via `git` CLI |
-| `viz-acp` | 12.4k | **~3.0k** | ACP subprocess supervision + direct `HarnessEvent` normalization |
-| `viz-server` | 32.2k | **~4.5k** | 6-table SQLite, thread actors, peer delegation, Discord + timers bots |
-| `viz-client` | 9.2k | **~2.5k** | Per-env connections, `Workspace` store, per-thread drafts, turns, commands, `@`, themes |
-| `viz-tui` | 7.1k | **~6k** | Guarded alternate-screen Ratatui frontend (Vim-style navigation, plain composer + `$EDITOR`) |
-| `viz-desktop` | 33.9k | **~8.0k** | Direct Rune + `rune-kit-core` 3-pane desktop frontend |
-| `viz` (binary) | 4.0k | **~1.8k** | CLI, daemon launch, TUI/desktop entrypoints, `tests/arch.rs`, `tests/e2e/` |
-| **Total `src/` + SQL** | **~119k** | **~27k** | *(+ ~4–5k focused E2E/integration tests vs 26k today)* |
 
 ---
 
@@ -266,7 +254,8 @@ Actual = raw `src/` lines (comments included) on `slim/v5` after W3. Budgets wer
 | **W2 · Fresh `viz-acp`, slim `viz-git`, fresh `viz-server`** | ✅ | Direct `HarnessEvent` ACP (dsh tool classification, full ACP permissions); git-derived repos; 6-table SQLite with compile-time-checked `sqlx::query!` (+ `arch.rs` guard); thread actors, subagents/peer delegation, worktrees + fork, bots/Discord/timers, usage service, `rmcp` MCP; black-box test suites |
 | **W3 · Thin `viz-client`, CLI & fullscreen `viz-tui`** | ✅ | `WorkspaceClient` + drafts + `@`/`/` + base16 themes + brand icons; slim `viz` CLI (`--json`, `--on <env>`, `viz usage`, `viz mcp`); TUI with Vim-style navigation, plain composer + Ctrl+G `$EDITOR`, mouse/drag-select/OSC52, Kitty images; PTY smoke tests |
 | **Ship · release server + CLI + TUI on `main`** | ✅ | Remove the broken pre-v5 desktop from the build (keep `crates/viz-desktop/{icons/files,AGENTS.md}`), full `just verify` + `just build`, sandbox smoke test, clear error on a pre-v5 state dir (the user wipes old state; no migration), dynamic shell completions (incl. Nushell), deflaked PTY/lag tests; merge `slim/v5` → `main`, user deploys via `vidhanix` and wipes old `~/.local/state/viz` (old sessions are discarded; the daemon refuses a pre-v5 DB with an actionable message) |
-| **W4 · Direct Rune `viz-desktop`** | next | Start fresh from `main`: re-add `crates/viz-desktop` (only `icons/files/` + `AGENTS.md` remain) to the workspace and `viz desktop` to the CLI, re-add Rune + GUI runtime libs. Follow `docs/evals/desktop-design.md`: step 0 spine, then slice 1 (tabs + sidebar + timeline) as a **2-variant bake-off** → Astra picks; then slice 2 composer + permission dialog, slice 3 git inspector + diff, slice 4 polish (usage popover, keymap, notifications, desktop entry + icon always shipped in the `viz` Nix package, no Home Manager toggle). Headless light/dark snapshots, `app-audit`, full `just verify` + `just build`. Cancelled first attempts are kept for reference only on branches `viz/w4-desktop-slice-1-variant-{a,b}` (unfinished WIP) |
+| **W3.5 · `viz-tui` rewrite** | next | User decision (2026-12-16/17): scrap the current `viz-tui` and rewrite from scratch per [docs/evals/tui-design.md](docs/evals/tui-design.md). OpenCode-inspired: fuzzy command palette (Ctrl+P) for most actions, slash commands only where idiomatic; one typed keymap table drives dispatch, palette hints and a unified keybinds help window; thread tabs; collapsible sidebar (environments → projects → threads → subagents, bots); status line (model, thinking, access mode with toggle, context/usage, live harness); full GFM markdown incl. tables + syntax highlighting; Shift+Enter via keyboard enhancement; inline failed-turn errors; no fluff text. **Every shipped feature is complete — no stubs or placeholder views;** anything without server/client support is either added in its slice or cut explicitly. 4–6 vertical slices with PTY tests; visual shell gets a 2-variant bake-off |
+| **W4 · Direct Rune `viz-desktop`** | after W3.5 | Start fresh from `main`: re-add `crates/viz-desktop` (only `icons/files/` + `AGENTS.md` remain) to the workspace and `viz desktop` to the CLI, re-add Rune + GUI runtime libs. Follow `docs/evals/desktop-design.md`: step 0 spine, then slice 1 (tabs + sidebar + timeline) as a **2-variant bake-off** → Astra picks; then slice 2 composer + permission dialog, slice 3 git inspector + diff, slice 4 polish (usage popover, keymap, notifications, desktop entry + icon always shipped in the `viz` Nix package, no Home Manager toggle). Headless light/dark snapshots, `app-audit`, full `just verify` + `just build`. Cancelled first attempts are kept for reference only on branches `viz/w4-desktop-slice-1-variant-{a,b}` (unfinished WIP) |
 
 ## 5. Open Questions & Follow-ups
 

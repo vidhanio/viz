@@ -13,7 +13,7 @@ Aim for the smallest, clearest projection of `viz` into code so an engineer or a
 - **Store facts by lifetime.** Read-only declarative config lives in `$XDG_CONFIG_HOME` (`ConfigRoot`); mutable state lives in SQLite or Git under `$XDG_STATE_HOME` (`StateRoot`).
 - **Defer to existing owners.** Git owns worktrees, diffs, and history; ACP harnesses own sessions; SQLite owns conversations, turns, entries, attachments, timers, and subagent links.
 - **Never write a second Rust type system in SQLite.** Use SQLite for relational FKs, basic status enums, and `one running turn per thread` — never JSON-shape `CHECK` trees or lifecycle triggers duplicating Rust types.
-- **The owner is trusted.** A `0600` local socket or a `whois`-admitted same-user tailnet peer has full access. Keep the `viz` CLI and thin MCP bridge (`viz mcp` over the `0600` socket) free of HMAC segment tokens and multi-tier auth theater.
+- **The owner is trusted.** A `0600` local socket or a `whois`-admitted same-user tailnet peer has full access. Keep the `viz` CLI (the only agent orchestration interface; no MCP) free of HMAC segment tokens and multi-tier auth theater.
 - **Litmus test:** Before adding any table, background task, cache, or state machine, ask: *"What happens to one human on a laptop if we don't build this?"* If the answer is *"once a year they press Retry or reopen the app,"* don't build it.
 
 ## Coding & Review Standards
