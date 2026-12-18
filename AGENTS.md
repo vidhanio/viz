@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Single-user personal workspace for ACP coding harnesses, Git review, lean bots, and tailnet federation. Each computer owns its conversations in SQLite; harnesses own model execution.
+Single-user personal workspace for ACP coding harnesses, Git worktrees, lean bots, and tailnet federation. Each computer owns its conversations in SQLite; harnesses own model execution.
 
 Keep this file slim: anything mechanically checkable belongs in Rust types, SQLite constraints, `[workspace.lints]` ([Cargo.toml](Cargo.toml)), or [crates/viz/tests/arch.rs](crates/viz/tests/arch.rs) — not prose.
 
