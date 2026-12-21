@@ -558,3 +558,166 @@ async fn rapid_picker_selections_serialize_and_both_survive() -> Result<()> {
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_action_preserves_non_local_slash_draft() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Slash attach", None)
+        .await;
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let file = daemon.work.join("notes.txt");
+    fs::write(&file, "hello")?;
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| {
+        frame.text.contains("Type a message…") && frame.text.contains("1/1 online")
+    })
+    .await;
+    app.paste("/compact review the changes");
+    app.wait_frame(|frame| frame.text.contains("/compact review the changes"))
+        .await;
+    wait_drafts(&client_config, "slash draft saved", |drafts| {
+        drafts.text(&key) == "/compact review the changes"
+    })
+    .await;
+
+    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("/attach "))
+        .await;
+    app.type_text(&file.display().to_string());
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame.text.contains("/compact review the changes")
+            && frame.text.contains("📎")
+            && frame.text.contains("notes.txt")
+    })
+    .await;
+    wait_drafts(
+        &client_config,
+        "slash draft and attachment kept",
+        |drafts| {
+            drafts.text(&key) == "/compact review the changes"
+                && drafts.attachments(&key).len() == 1
+        },
+    )
+    .await;
+    assert_eq!(daemon.prompt_texts(&thread).await.len(), 0);
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_harness_switch_survives_model_selection_while_inflight() -> Result<()> {
+    let mut daemon = TestDaemon::start_with_codex("local").await;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Harness switch", Some("seed"))
+        .await;
+    daemon.wait_entry_text(&thread, "echo: seed").await;
+    daemon
+        .wait_thread(&thread, "seed idle", |detail| {
+            detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
+        })
+        .await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(&daemon.socket, root.path(), ProxySpec::default());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    proxy.hold_request_next(ProxyMethod::Update, gate_rx);
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(
+        client_config,
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+
+    app.paste("/model");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Choose model"))
+        .await;
+    app.type_text("Deep");
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadUpdate(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first update request reached proxy");
+
+    app.key_mod(KeyCode::Char('h'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("Choose harness") && frame.text.contains("Codex"))
+        .await;
+    app.type_text("Codex");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| !frame.text.contains("Choose harness"))
+        .await;
+    app.paste("/model");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Choose model"))
+        .await;
+    app.type_text("Deep");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| !frame.text.contains("Choose model"))
+        .await;
+    sleep(Duration::from_millis(120)).await;
+    let update_requests = |proxy: &Proxy| {
+        proxy
+            .requests()
+            .iter()
+            .filter(|request| matches!(request, Request::ThreadUpdate(_)))
+            .count()
+    };
+    assert_eq!(
+        update_requests(&proxy),
+        1,
+        "harness switch and model selection queue behind the in-flight update"
+    );
+
+    let _ignored = gate_tx.send(true);
+    daemon
+        .wait_thread(&thread, "harness codex with model deep", |detail| {
+            detail.summary.harness.as_deref() == Some("codex")
+                && detail.summary.settings.model.as_deref() == Some("deep")
+        })
+        .await;
+    timeout(PATIENCE, async {
+        loop {
+            if update_requests(&proxy) == 2 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queued harness update reached the wire");
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

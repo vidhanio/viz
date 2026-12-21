@@ -142,6 +142,8 @@ impl App {
                 return vec![Effect::RefreshHarnesses { env }];
             }
             Action::AttachFile => {
+                let current = self.composer_text();
+                self.command_base = Some(current);
                 self.focus = Focus::Composer;
                 self.set_composer("/attach ", "/attach ".len());
                 return self.composer_changed(fleet);

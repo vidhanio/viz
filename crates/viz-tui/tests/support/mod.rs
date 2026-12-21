@@ -56,14 +56,26 @@ impl TestDaemon {
     }
 
     pub async fn start_with_extra(environment: &str, extra_toml: &str) -> Self {
+        Self::start_configured(environment, extra_toml, false).await
+    }
+
+    pub async fn start_with_codex(environment: &str) -> Self {
+        Self::start_configured(environment, "", true).await
+    }
+
+    async fn start_configured(environment: &str, extra_toml: &str, with_codex: bool) -> Self {
         let dir = SandboxDir::ephemeral().expect("sandbox");
         let work = dir.work_dir();
         fs::create_dir_all(&work).expect("work dir");
         let config = dir.config_path();
-        ConfigBuilder::new(environment, &dir)
+        let mut builder = ConfigBuilder::new(environment, &dir)
             .harness(mock_acp_harness("echo", "Echo", &[]))
             .default_harness("echo")
-            .probe_settle_ms(20)
+            .probe_settle_ms(20);
+        if with_codex {
+            builder = builder.harness(mock_acp_harness("codex", "Codex", &[]));
+        }
+        builder
             .extra_toml(extra_toml)
             .build()
             .write(&config)

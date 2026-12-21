@@ -349,9 +349,7 @@ impl App {
                         return self.open(&key, fleet);
                     }
                     Err(error) => {
-                        let effects = self.restore_after_local_command();
                         self.notice = format!("new thread: {error}");
-                        return effects;
                     }
                 }
             }

@@ -521,9 +521,15 @@ impl App {
     fn submit_thread_update(
         &mut self,
         key: &ThreadKey,
-        request: PendingThreadUpdate,
+        mut request: PendingThreadUpdate,
     ) -> Vec<Effect> {
         let state = self.thread_updates.entry(key.clone()).or_default();
+        if matches!(request.harness, Patch::Unchanged)
+            && let Some(desired) = state.desired.as_ref()
+            && !matches!(desired.harness, Patch::Unchanged)
+        {
+            request.harness.clone_from(&desired.harness);
+        }
         if state.desired.as_ref() == Some(&request) {
             return vec![];
         }

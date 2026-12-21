@@ -11,7 +11,7 @@ use viz_app::{
     ConnectionStatus, Drafts, Fixture, Workspace,
     protocol::{
         FileEntry, FileEntryKind, HarnessOption, Knowledge, OptionCategory, OptionChoice,
-        OptionKind, SubscriptionId, ThreadBaseline, ThreadSettings, ThreadStatus,
+        OptionKind, Patch, SubscriptionId, ThreadBaseline, ThreadSettings, ThreadStatus,
     },
     theme::{Appearance, Scheme},
 };
@@ -99,6 +99,7 @@ fn live_thinking_fleet(
         thinking: Some("high".into()),
         options: BTreeMap::new(),
     };
+    detail.running_turn = None;
     detail.available_options = vec![
         HarnessOption {
             id: "model".into(),
@@ -558,4 +559,139 @@ fn completion_popup_renders_only_when_composer_is_focused() {
     assert!(render(&app).contains("Commands ·"));
     app.focus = Focus::Sidebar;
     assert!(!render(&app).contains("Commands ·"));
+}
+
+#[test]
+fn attach_action_captures_non_local_slash_draft_as_command_base() {
+    let (fixture, mut app) = fixture_app();
+    let _ignored = app.reduce(paste("/"), &fixture.fleet);
+    let _ignored = app.reduce(paste("compact review the changes"), &fixture.fleet);
+    assert_eq!(app.composer_text(), "/compact review the changes");
+    assert_eq!(app.persisted_text, "/compact review the changes");
+    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    assert_eq!(app.composer_text(), "/attach ");
+    assert_eq!(
+        app.command_base.as_deref(),
+        Some("/compact review the changes")
+    );
+    let _ignored = app.reduce(paste("notes.txt"), &fixture.fleet);
+    let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::AttachFile { path, .. }] if path == "notes.txt"
+    ));
+    assert_eq!(app.composer_text(), "/compact review the changes");
+    assert_eq!(app.persisted_text, "/compact review the changes");
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Save(_)))
+    );
+}
+
+#[test]
+fn late_launch_failure_does_not_touch_switched_tab_composer() {
+    let (fixture, mut app) = fixture_app();
+    app.set_composer("/new first prompt", "/new first prompt".len());
+    let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
+    assert!(matches!(effects.as_slice(), [Effect::LaunchNew { .. }]));
+
+    let _ignored = app.reduce(Msg::Open(fixture.studio_child_key.clone()), &fixture.fleet);
+    let _ignored = app.reduce(Msg::Restore("studio draft".into()), &fixture.fleet);
+    app.set_composer("/attach ", "/attach ".len());
+    let _ignored = app.composer_changed(&fixture.fleet);
+    assert_eq!(app.composer_text(), "/attach ");
+    assert_eq!(app.persisted_text, "studio draft");
+
+    let effects = app.reduce(
+        Msg::Launched {
+            env: fixture.local_env.clone(),
+            origin: crate::LaunchOrigin::NewThread,
+            result: Err("late failure".into()),
+        },
+        &fixture.fleet,
+    );
+    assert!(effects.is_empty());
+    assert_eq!(app.composer_text(), "/attach ");
+    assert_eq!(app.persisted_text, "studio draft");
+    assert!(app.notice.contains("new thread: late failure"));
+}
+
+#[test]
+fn queued_harness_switch_is_preserved_when_selecting_model_before_first_ack() {
+    let fixture = Fixture::new();
+    let fleet = live_thinking_fleet(&fixture, &BTreeMap::new(), Vec::new());
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fleet);
+    let active = DraftTarget::Thread(fixture.active_key.clone());
+    let first = app.dispatch_picker_action(
+        PickerAction::ChooseThinking {
+            target: active.clone(),
+            thinking: Some("low".into()),
+        },
+        &fleet,
+    );
+    assert!(matches!(
+        first.as_slice(),
+        [Effect::UpdateThread { settings, .. }] if settings.thinking.as_deref() == Some("low")
+    ));
+    let harness = app.dispatch_picker_action(
+        PickerAction::ChooseHarness {
+            target: active.clone(),
+            harness: "codex".into(),
+        },
+        &fleet,
+    );
+    assert!(harness.is_empty());
+    let model = app.dispatch_picker_action(
+        PickerAction::ChooseModel {
+            target: active,
+            model: Some("gpt-6.3-astra".into()),
+        },
+        &fleet,
+    );
+    assert!(model.is_empty());
+
+    let mut accepted_low = fleet.summary(&fixture.active_key).expect("summary").clone();
+    accepted_low.harness = Some("claude".into());
+    accepted_low.settings = ThreadSettings {
+        model: Some("live-model".into()),
+        thinking: Some("low".into()),
+        options: BTreeMap::new(),
+    };
+    let queued = app.reduce(
+        Msg::ThreadUpdated {
+            key: fixture.active_key.clone(),
+            result: Ok(accepted_low),
+        },
+        &fleet,
+    );
+    assert!(matches!(
+        queued.as_slice(),
+        [Effect::UpdateThread {
+            harness: Patch::Set(id),
+            settings,
+            ..
+        }] if id == "codex"
+            && settings.model.as_deref() == Some("gpt-6.3-astra")
+    ));
+
+    let mut accepted_switch = fleet.summary(&fixture.active_key).expect("summary").clone();
+    accepted_switch.harness = Some("codex".into());
+    accepted_switch.settings = ThreadSettings {
+        model: Some("gpt-6.3-astra".into()),
+        thinking: None,
+        options: BTreeMap::new(),
+    };
+    let settled = app.reduce(
+        Msg::ThreadUpdated {
+            key: fixture.active_key,
+            result: Ok(accepted_switch),
+        },
+        &fleet,
+    );
+    assert!(settled.is_empty());
 }
