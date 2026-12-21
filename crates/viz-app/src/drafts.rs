@@ -401,13 +401,13 @@ impl Drafts {
         Some(revision)
     }
 
-    /// Discards `key`'s draft, bumping its revision; returns whether one
-    /// existed.
+    /// Discards `key`'s draft (text and attachments), bumps its revision, and
+    /// invalidates any pending submission; returns whether a draft existed.
     pub fn clear(&mut self, key: &ThreadKey) -> bool {
-        let existed = self.drafts.contains_key(key);
-        if existed {
-            let _revision = self.set_text(key, "");
-            self.submissions.remove(key);
+        let existed = self.drafts.remove(key).is_some();
+        let pending = self.submissions.remove(key).is_some();
+        if existed || pending {
+            let _revision = self.next_revision(key);
         }
         existed
     }
@@ -452,13 +452,19 @@ impl Drafts {
     /// Clears `key`'s draft after a successful send of `revision`, unless the
     /// draft was edited in the meantime. Returns whether it was cleared.
     pub fn ack_submission(&mut self, key: &ThreadKey, revision: u64) -> bool {
+        let pending_matches = self
+            .submissions
+            .get(key)
+            .is_some_and(|pending| pending.revision == revision);
+        if pending_matches {
+            self.submissions.remove(key);
+        }
         let matches = self
             .drafts
             .get(key)
             .is_some_and(|draft| draft.revision == revision);
         if matches {
             self.drafts.remove(key);
-            self.submissions.remove(key);
         }
         matches
     }
@@ -481,19 +487,38 @@ impl Drafts {
         self.new_drafts.contains_key(env)
     }
 
+    /// Pending attachments for `env`'s new-thread draft.
+    #[must_use]
+    pub fn new_attachments(&self, env: &EnvId) -> &[AttachmentInput] {
+        self.new_drafts
+            .get(env)
+            .map_or(&[], |draft| draft.attachments.as_slice())
+    }
+
+    /// Current revision of `env`'s new-thread draft, if present.
+    #[must_use]
+    pub fn new_revision(&self, env: &EnvId) -> Option<u64> {
+        self.new_drafts.get(env).map(Draft::revision)
+    }
+
     /// Replaces `env`'s new-thread draft text, bumping its revision and
-    /// returning it.
+    /// returning it. Attachments are preserved.
     pub fn set_new_text(&mut self, env: &EnvId, text: impl Into<String>) -> u64 {
         let text = text.into();
         let revision = self.next_new_revision(env);
-        if text.is_empty() {
+        let attachments = self
+            .new_drafts
+            .get(env)
+            .map(|draft| draft.attachments.clone())
+            .unwrap_or_default();
+        if text.is_empty() && attachments.is_empty() {
             self.new_drafts.remove(env);
         } else {
             self.new_drafts.insert(
                 env.clone(),
                 Draft {
                     text,
-                    attachments: Vec::new(),
+                    attachments,
                     revision,
                 },
             );
@@ -501,12 +526,50 @@ impl Drafts {
         revision
     }
 
-    /// Discards `env`'s new-thread draft; returns whether one existed.
+    /// Appends an attachment to `env`'s new-thread draft, bumping its revision
+    /// and returning it.
+    pub fn add_new_attachment(&mut self, env: &EnvId, attachment: AttachmentInput) -> u64 {
+        let revision = self.next_new_revision(env);
+        let draft = self.new_drafts.entry(env.clone()).or_insert_with(|| Draft {
+            text: String::new(),
+            attachments: Vec::new(),
+            revision,
+        });
+        draft.attachments.push(attachment);
+        draft.revision = revision;
+        revision
+    }
+
+    /// Removes attachment `index` from `env`'s new-thread draft, returning the
+    /// new revision when an attachment was removed.
+    pub fn remove_new_attachment(&mut self, env: &EnvId, index: usize) -> Option<u64> {
+        if index
+            >= self
+                .new_drafts
+                .get(env)
+                .map_or(0, |draft| draft.attachments.len())
+        {
+            return None;
+        }
+        let revision = self.next_new_revision(env);
+        if let Some(draft) = self.new_drafts.get_mut(env) {
+            let _removed = draft.attachments.remove(index);
+            draft.revision = revision;
+            if draft.is_empty() {
+                self.new_drafts.remove(env);
+            }
+        }
+        Some(revision)
+    }
+
+    /// Discards `env`'s new-thread draft (text and attachments), bumps its
+    /// revision, and invalidates any pending submission; returns whether a
+    /// draft existed.
     pub fn clear_new(&mut self, env: &EnvId) -> bool {
-        let existed = self.new_drafts.contains_key(env);
-        if existed {
-            let _revision = self.set_new_text(env, "");
-            self.new_submissions.remove(env);
+        let existed = self.new_drafts.remove(env).is_some();
+        let pending = self.new_submissions.remove(env).is_some();
+        if existed || pending {
+            let _revision = self.next_new_revision(env);
         }
         existed
     }
@@ -515,12 +578,16 @@ impl Drafts {
     /// id.
     #[must_use]
     pub fn begin_new_submission(&mut self, env: &EnvId) -> Option<DraftSubmission> {
-        let (revision, text) = {
+        let (revision, text, attachments) = {
             let draft = self.new_drafts.get(env)?;
-            if draft.text.trim().is_empty() {
+            if draft.text.trim().is_empty() && draft.attachments.is_empty() {
                 return None;
             }
-            (draft.revision, draft.text.clone())
+            (
+                draft.revision,
+                draft.text.clone(),
+                draft.attachments.clone(),
+            )
         };
         let turn_id = match self.new_submissions.get(env) {
             Some(pending) if pending.revision == revision => pending.turn_id.clone(),
@@ -540,20 +607,59 @@ impl Drafts {
             turn_id,
             revision,
             text,
-            attachments: Vec::new(),
+            attachments,
         })
     }
 
     /// Clears `env`'s new-thread draft after a successful send of `revision`.
     pub fn ack_new_submission(&mut self, env: &EnvId, revision: u64) -> bool {
+        let pending_matches = self
+            .new_submissions
+            .get(env)
+            .is_some_and(|pending| pending.revision == revision);
+        if pending_matches {
+            self.new_submissions.remove(env);
+        }
         let matches = self
             .new_drafts
             .get(env)
             .is_some_and(|draft| draft.revision == revision);
         if matches {
             self.new_drafts.remove(env);
-            self.new_submissions.remove(env);
         }
         matches
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(number: u64) -> ThreadKey {
+        ThreadKey::new(
+            EnvId::local(),
+            ThreadId::parse(&format!("thr_01900000-0000-7000-8000-{number:012}"))
+                .expect("valid thread id"),
+        )
+    }
+
+    #[test]
+    fn stale_ack_cleans_matching_pending_even_when_draft_revision_differs() {
+        let mut drafts = Drafts::new();
+        let thread = key(1);
+        let _revision = drafts.set_text(&thread, "one");
+        let submission = drafts.begin_submission(&thread).expect("submission");
+        let _edited = drafts.set_text(&thread, "two");
+        assert!(!drafts.ack_submission(&thread, submission.revision));
+        assert!(!drafts.submissions.contains_key(&thread));
+        assert_eq!(drafts.text(&thread), "two");
+
+        let env = EnvId::local();
+        let _new_revision = drafts.set_new_text(&env, "new one");
+        let new_submission = drafts.begin_new_submission(&env).expect("new submission");
+        let _new_edit = drafts.set_new_text(&env, "new two");
+        assert!(!drafts.ack_new_submission(&env, new_submission.revision));
+        assert!(!drafts.new_submissions.contains_key(&env));
+        assert_eq!(drafts.new_text(&env), "new two");
     }
 }

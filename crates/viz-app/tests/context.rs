@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use viz_app::{
     EnvState, FleetState, ThreadContext, ThreadKey, fixture,
     protocol::{
-        BotInfo, DeltaKind, Entry, EntryData, EntryId, HarnessPresence, Prompt, StreamOverlay,
-        SubscriptionId, ThreadBaseline, ThreadDetail, ThreadId, ThreadSettings, ThreadStatus,
-        ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnStatus, TurnSummary, Usage,
-        WorkspaceSnapshot,
+        BotInfo, DeltaKind, Entry, EntryData, EntryId, HarnessPresence, Hello, PROTOCOL_VERSION,
+        Prompt, StreamOverlay, SubscriptionId, ThreadBaseline, ThreadDetail, ThreadId, ThreadRef,
+        ThreadSettings, ThreadStatus, ThreadSummary, Timer, TimerId, TurnId, TurnOrigin,
+        TurnOutcome, TurnStatus, TurnSummary, Usage, WorkspaceSnapshot,
     },
 };
 use viz_client::{ConnectionStatus, Endpoint, SocketPath, ThreadView, Workspace};
@@ -63,8 +63,7 @@ fn active_thread_context_reports_plan_subagents_usage_and_session() {
     assert_eq!(usage.input_tokens, Some(12_000));
     assert_eq!(usage.output_tokens, Some(2_400));
     assert_eq!(usage.cached_read_tokens, Some(48_000));
-    assert_eq!(usage.latest_cost_usd, Some(0.42));
-    assert!((usage.total_cost_usd - 0.42).abs() < f64::EPSILON);
+    assert_eq!(usage.cost_usd, Some(0.42));
 
     let session = &context.session;
     assert_eq!(session.harness.as_deref(), Some("claude"));
@@ -150,7 +149,7 @@ fn missing_thread_projects_none() {
 }
 
 #[test]
-fn usage_aggregates_total_session_cost_and_uses_latest_usage_turn() {
+fn usage_uses_latest_cumulative_cost_and_preserves_latest_context_window() {
     let thread_id = parsed_thread(1);
     let summary = ThreadSummary {
         id: thread_id.clone(),
@@ -205,6 +204,17 @@ fn usage_aggregates_total_session_cost_and_uses_latest_usage_turn() {
                 cost_usd: Some(0.75),
             }),
         ),
+        turn_summary(
+            3,
+            Some(Usage {
+                context_used: None,
+                context_size: None,
+                input_tokens: Some(7),
+                output_tokens: Some(8),
+                cached_read_tokens: Some(9),
+                cost_usd: None,
+            }),
+        ),
     ];
     let snapshot = WorkspaceSnapshot {
         threads: vec![summary.clone()],
@@ -249,11 +259,156 @@ fn usage_aggregates_total_session_cost_and_uses_latest_usage_turn() {
     assert_eq!(usage.context_used, Some(50));
     assert_eq!(usage.context_size, Some(100));
     assert_eq!(usage.context_ratio, Some(0.5));
-    assert_eq!(usage.input_tokens, Some(4));
-    assert_eq!(usage.output_tokens, Some(5));
-    assert_eq!(usage.cached_read_tokens, Some(6));
-    assert_eq!(usage.latest_cost_usd, Some(0.75));
-    assert!((usage.total_cost_usd - 1.0).abs() < f64::EPSILON);
+    assert_eq!(usage.input_tokens, Some(7));
+    assert_eq!(usage.output_tokens, Some(8));
+    assert_eq!(usage.cached_read_tokens, Some(9));
+    assert_eq!(usage.cost_usd, Some(0.75));
+    assert_eq!(usage.context_used, Some(50));
+    assert_eq!(usage.context_size, Some(100));
+    assert_eq!(usage.context_ratio, Some(0.5));
+}
+
+#[test]
+fn hello_environment_resolves_to_local_fleet_key_for_subagent_dedup() {
+    let active_id = parsed_thread(1);
+    let local_child_id = parsed_thread(2);
+    let studio_child_id = parsed_thread(3);
+    let parent_ref = ThreadRef {
+        env: "workstation".into(),
+        thread_id: active_id.clone(),
+    };
+    let summary = |id: ThreadId, title: &str, repo: &str, status: ThreadStatus| ThreadSummary {
+        id,
+        title: title.into(),
+        repo: repo.into(),
+        cwd: repo.into(),
+        worktree: None,
+        harness: Some("claude".into()),
+        settings: ThreadSettings::default(),
+        parent: None,
+        bot: None,
+        archived: false,
+        unread: false,
+        status,
+        updated_at: 1,
+    };
+    let active_summary = summary(active_id.clone(), "Active", "/r/app", ThreadStatus::Idle);
+    let mut local_child = summary(
+        local_child_id.clone(),
+        "Live local child",
+        "/r/app",
+        ThreadStatus::Working,
+    );
+    local_child.parent = Some(parent_ref.clone());
+    let snapshot = WorkspaceSnapshot {
+        threads: vec![active_summary.clone(), local_child],
+        pinned_repos: Vec::new(),
+        harnesses: Vec::new(),
+        bots: Vec::new(),
+        subscriptions: Vec::new(),
+    };
+    let mut workspace = Workspace::from_snapshot(snapshot);
+    let detail = ThreadDetail {
+        summary: active_summary,
+        available_options: Vec::new(),
+        commands: Vec::new(),
+        pending_question: None,
+        running_turn: None,
+        presence: HarnessPresence::Closed,
+    };
+    let view = ThreadView::from_baseline(ThreadBaseline {
+        subscription_id: SubscriptionId::new(),
+        revision: 1,
+        detail: Box::new(detail),
+        entries: vec![Entry {
+            seq: 1,
+            id: EntryId::new(),
+            thread_id: active_id.clone(),
+            turn_id: None,
+            data: EntryData::TaskResult {
+                child: ThreadRef {
+                    env: "workstation".into(),
+                    thread_id: local_child_id.clone(),
+                },
+                title: "Task title".into(),
+                status: TurnOutcome::Failed,
+                summary: "task summary".into(),
+            },
+            created_at: 1,
+        }],
+        turns: Vec::new(),
+        overlay: None,
+        has_more: false,
+    });
+    workspace.insert_view(active_id.clone(), view);
+    let local_env = EnvState {
+        id: viz_app::EnvId::local(),
+        endpoint: Endpoint::Unix(
+            SocketPath::new(PathBuf::from("/tmp/viz-context-test.sock")).expect("socket"),
+        ),
+        local: true,
+        status: ConnectionStatus::Connected {
+            hello: Hello {
+                protocol_version: PROTOCOL_VERSION,
+                environment: "workstation".into(),
+                version: "0.1.0".into(),
+                server_instance_id: "local-instance".into(),
+            },
+        },
+        workspace_rev: workspace.workspace_rev(),
+        workspace,
+    };
+    let studio_child_id_for_summary = studio_child_id.clone();
+    let mut studio_child = summary(
+        studio_child_id,
+        "Remote child",
+        "/srv/studio",
+        ThreadStatus::Idle,
+    );
+    studio_child.parent = Some(parent_ref);
+    let studio_workspace = Workspace::from_snapshot(WorkspaceSnapshot {
+        threads: vec![studio_child],
+        pinned_repos: Vec::new(),
+        harnesses: Vec::new(),
+        bots: Vec::new(),
+        subscriptions: Vec::new(),
+    });
+    let studio_env = EnvState {
+        id: viz_app::EnvId::parse("studio").expect("studio"),
+        endpoint: Endpoint::Unix(
+            SocketPath::new(PathBuf::from("/tmp/viz-context-studio.sock")).expect("socket"),
+        ),
+        local: false,
+        status: ConnectionStatus::Connected {
+            hello: Hello {
+                protocol_version: PROTOCOL_VERSION,
+                environment: "studio".into(),
+                version: "0.1.0".into(),
+                server_instance_id: "studio-instance".into(),
+            },
+        },
+        workspace_rev: studio_workspace.workspace_rev(),
+        workspace: studio_workspace,
+    };
+    let fleet = FleetState::new(vec![local_env, studio_env], viz_app::EnvId::local());
+    let key = ThreadKey::new(viz_app::EnvId::local(), active_id);
+    let context = ThreadContext::project(&fleet, &key, &[]).expect("context");
+    assert_eq!(context.subagents.len(), 2);
+    let local = context
+        .subagents
+        .iter()
+        .find(|child| child.key.id == local_child_id)
+        .expect("local child");
+    assert_eq!(local.title, "Live local child");
+    assert_eq!(local.status, ThreadStatus::Working);
+    assert!(local.env_badge.is_none());
+    let studio = context
+        .subagents
+        .iter()
+        .find(|child| child.key.id == studio_child_id_for_summary)
+        .expect("studio child");
+    assert_eq!(studio.env_badge.as_deref(), Some("@studio"));
+    assert_eq!(studio.title, "Remote child");
 }
 
 #[test]
@@ -295,12 +450,12 @@ fn streaming_overlay_does_not_add_fake_subagents_or_queue_sections() {
         thread_id: thread_id.clone(),
         turn_id: None,
         data: EntryData::TaskResult {
-            child: viz_app::protocol::ThreadRef {
+            child: ThreadRef {
                 env: "studio".into(),
                 thread_id: parsed_thread(42),
             },
             title: "Peer task".into(),
-            status: viz_app::protocol::TurnOutcome::Failed,
+            status: TurnOutcome::Failed,
             summary: "peer failed".into(),
         },
         created_at: 1,

@@ -38,10 +38,9 @@ pub struct ContextUsage {
     pub output_tokens: Option<u64>,
     /// Cached input tokens read in the latest usage-bearing turn.
     pub cached_read_tokens: Option<u64>,
-    /// Cost reported for the latest usage-bearing turn.
-    pub latest_cost_usd: Option<f64>,
-    /// Total reported cost across every loaded turn in this session.
-    pub total_cost_usd: f64,
+    /// Latest reported cumulative session cost in USD (ACP `UsageUpdate.cost`
+    /// is cumulative, not a per-turn delta).
+    pub cost_usd: Option<f64>,
 }
 
 /// Session settings and live harness state for the active thread.
@@ -140,7 +139,7 @@ impl ThreadContext {
                 let Some(parent) = &child.parent else {
                     continue;
                 };
-                if !parent_matches(parent, key) {
+                if !parent_matches(fleet, parent, key) {
                     continue;
                 }
                 let child_key = ThreadKey::new(child_env.id.clone(), child.id.clone());
@@ -169,8 +168,11 @@ impl ThreadContext {
                     ..
                 } = &entry.data
                 {
-                    let child_env =
-                        EnvId::parse(&child.env).unwrap_or_else(|_error| key.env.clone());
+                    let child_env = fleet
+                        .resolve_env(&child.env)
+                        .cloned()
+                        .or_else(|| EnvId::parse(&child.env).ok())
+                        .unwrap_or_else(|| key.env.clone());
                     let child_key = ThreadKey::new(child_env.clone(), child.thread_id.clone());
                     let env_badge = (child_env != key.env).then(|| format!("@{child_env}"));
                     subagents
@@ -283,11 +285,13 @@ impl ThreadContext {
     }
 }
 
-fn parent_matches(parent: &ThreadRef, key: &ThreadKey) -> bool {
+fn parent_matches(fleet: &FleetState, parent: &ThreadRef, key: &ThreadKey) -> bool {
     if parent.thread_id != key.id {
         return false;
     }
-    EnvId::parse(&parent.env).is_ok_and(|env| env == key.env)
+    fleet
+        .resolve_env(&parent.env)
+        .is_some_and(|env| env == &key.env)
 }
 
 fn display_title(title: &str, id: &viz_protocol::ThreadId) -> String {
@@ -320,24 +324,37 @@ fn context_usage(view: &viz_client::ThreadView) -> Option<ContextUsage> {
         turns.push(running);
     }
     turns.sort_by_key(|turn| turn.seq);
-    let total_cost_usd = turns
-        .iter()
-        .filter_map(|turn| turn.usage.as_ref())
-        .filter_map(|usage| usage.cost_usd)
-        .sum();
-    let usage: &Usage = turns.iter().rev().find_map(|turn| turn.usage.as_ref())?;
-    let context_ratio = match (usage.context_used, usage.context_size) {
+    let mut latest_usage: Option<&Usage> = None;
+    let mut context_used: Option<u64> = None;
+    let mut context_size: Option<u64> = None;
+    let mut cost_usd: Option<f64> = None;
+    for turn in &turns {
+        let Some(usage) = turn.usage.as_ref() else {
+            continue;
+        };
+        latest_usage = Some(usage);
+        if usage.context_used.is_some() {
+            context_used = usage.context_used;
+        }
+        if usage.context_size.is_some() {
+            context_size = usage.context_size;
+        }
+        if usage.cost_usd.is_some() {
+            cost_usd = usage.cost_usd;
+        }
+    }
+    let usage = latest_usage?;
+    let context_ratio = match (context_used, context_size) {
         (Some(used), Some(size)) if size > 0 => Some(used as f32 / size as f32),
         _ => None,
     };
     Some(ContextUsage {
-        context_used: usage.context_used,
-        context_size: usage.context_size,
+        context_used,
+        context_size,
         context_ratio,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
         cached_read_tokens: usage.cached_read_tokens,
-        latest_cost_usd: usage.cost_usd,
-        total_cost_usd,
+        cost_usd,
     })
 }

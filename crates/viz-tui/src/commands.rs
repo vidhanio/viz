@@ -28,19 +28,23 @@ pub struct ParsedCommand<'a> {
 /// Parses `/new` and `/stop` for the legacy TUI.
 pub fn parse(text: &str, surface: Surface) -> Option<ParsedCommand<'_>> {
     let Surface::TuiSlash = surface;
-    if let Some(parsed) = viz_app::commands::parse(text) {
-        if parsed.command == viz_app::commands::LocalCommand::New {
-            return Some(ParsedCommand {
-                command: CommandId::New,
-                args: parsed.args,
-            });
-        }
-        return None;
-    }
     let rest = text.strip_prefix('/')?;
     let (name, args) = rest
         .split_once(char::is_whitespace)
         .map_or((rest, ""), |(name, args)| (name, args.trim()));
+    if name.eq_ignore_ascii_case("new") {
+        let parsed = viz_app::commands::parse(text)?;
+        return (parsed.command == viz_app::commands::LocalCommand::New).then_some(ParsedCommand {
+            command: CommandId::New,
+            args: parsed.args,
+        });
+    }
+    if name.eq_ignore_ascii_case("clear") {
+        return Some(ParsedCommand {
+            command: CommandId::New,
+            args,
+        });
+    }
     name.eq_ignore_ascii_case("stop").then_some(ParsedCommand {
         command: CommandId::Stop,
         args,
@@ -51,6 +55,8 @@ pub fn parse(text: &str, surface: Surface) -> Option<ParsedCommand<'_>> {
 pub fn known_slash(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("stop") {
         Some("stop")
+    } else if name.eq_ignore_ascii_case("clear") {
+        Some("new")
     } else {
         viz_app::commands::lookup(name)
             .map(|spec| spec.slash)
@@ -64,6 +70,17 @@ pub fn known_slash(name: &str) -> Option<&'static str> {
                     .map(|(slash, _aliases)| *slash)
             })
     }
+}
+
+fn is_reserved(name: &str) -> bool {
+    name.eq_ignore_ascii_case("new")
+        || name.eq_ignore_ascii_case("clear")
+        || name.eq_ignore_ascii_case("stop")
+        || viz_app::commands::lookup(name).is_some()
+        || LEGACY_UNAVAILABLE.iter().any(|(slash, aliases)| {
+            slash.eq_ignore_ascii_case(name)
+                || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name))
+        })
 }
 
 const LEGACY_UNAVAILABLE: &[(&str, &[&str])] = &[
@@ -96,8 +113,8 @@ pub fn slash_suggestions(
     let Surface::TuiSlash = surface;
     let prefix = prefix.to_ascii_lowercase();
     let mut suggestions = Vec::new();
-    if let Some(spec) =
-        viz_app::commands::lookup("new").filter(|spec| spec.matches_prefix(prefix.as_str()))
+    if ("new".starts_with(&prefix) || "clear".starts_with(&prefix))
+        && let Some(spec) = viz_app::commands::lookup("new")
     {
         suggestions.push(spec.suggestion());
     }
@@ -110,10 +127,63 @@ pub fn slash_suggestions(
     }
     for suggestion in viz_app::commands::slash_suggestions(prefix.as_str(), harness) {
         let name = suggestion.label.trim_start_matches('/');
-        if viz_app::commands::lookup(name).is_some() || name.eq_ignore_ascii_case("stop") {
+        if is_reserved(name) {
             continue;
         }
         suggestions.push(suggestion);
     }
     suggestions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_alias_parses_as_new_and_double_slash_is_rejected() {
+        let parsed = parse("/clear fix it", Surface::TuiSlash).expect("clear alias");
+        assert_eq!(parsed.command, CommandId::New);
+        assert_eq!(parsed.args, "fix it");
+        assert_eq!(
+            parse("/new fix it", Surface::TuiSlash).map(|parsed| parsed.command),
+            Some(CommandId::New)
+        );
+        assert!(parse("//new", Surface::TuiSlash).is_none());
+        assert_eq!(
+            parse("/stop now", Surface::TuiSlash).map(|parsed| parsed.command),
+            Some(CommandId::Stop)
+        );
+    }
+
+    #[test]
+    fn completion_filters_all_legacy_reserved_harness_names() {
+        let harness = vec![
+            SlashCommand {
+                name: "compact".into(),
+                description: None,
+            },
+            SlashCommand {
+                name: "usage".into(),
+                description: None,
+            },
+            SlashCommand {
+                name: "find".into(),
+                description: None,
+            },
+            SlashCommand {
+                name: "stop".into(),
+                description: None,
+            },
+        ];
+        let suggestions = slash_suggestions(Surface::TuiSlash, "", &harness);
+        let labels: Vec<&str> = suggestions.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, vec!["/new", "/stop", "/compact"]);
+        assert_eq!(
+            slash_suggestions(Surface::TuiSlash, "cl", &harness)
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/new"]
+        );
+    }
 }

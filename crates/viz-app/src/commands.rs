@@ -169,11 +169,10 @@ fn split_slash(text: &str) -> Option<(&str, &str)> {
     Some((name, args))
 }
 
-/// The local command named `name` (with or without leading slash), ignoring
-/// ASCII case.
+/// The local command named `name` (without leading slash), ignoring ASCII
+/// case.
 #[must_use]
 pub fn lookup(name: &str) -> Option<&'static CommandSpec> {
-    let name = name.strip_prefix('/').unwrap_or(name);
     LOCAL_COMMANDS.iter().find(|spec| spec.named(name))
 }
 
@@ -288,5 +287,12 @@ mod tests {
         assert_eq!(parsed.args, "fix the build");
         assert!(parse("/unknown").is_none());
         assert!(parse("plain text").is_none());
+    }
+
+    #[test]
+    fn double_slash_is_not_a_local_command() {
+        assert!(parse("//new").is_none());
+        assert!(parse("//stop").is_none());
+        assert!(lookup("/new").is_none());
     }
 }

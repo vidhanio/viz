@@ -168,7 +168,6 @@ impl ActionSpec {
     /// alias, ignoring ASCII case.
     #[must_use]
     pub fn named(&self, name: &str) -> bool {
-        let name = name.strip_prefix('/').unwrap_or(name);
         self.slash
             .is_some_and(|slash| slash.trim_start_matches('/').eq_ignore_ascii_case(name))
     }

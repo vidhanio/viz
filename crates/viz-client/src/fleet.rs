@@ -122,6 +122,26 @@ impl FleetState {
         self.env(&key.env)?.workspace.thread_summary(&key.id)
     }
 
+    /// Resolves an environment name to its configured [`EnvId`], matching
+    /// either the configured id itself or the connected daemon's handshake
+    /// `Hello.environment`.
+    ///
+    /// A local daemon may use a canonical handshake name (for example
+    /// `"workstation"`) while the fleet keys it as [`EnvId::local`], and
+    /// `ThreadRef.env` records the handshake name. Resolving through this
+    /// helper keeps thread parent links and `TaskResult` children anchored to
+    /// the fleet key.
+    #[must_use]
+    pub fn resolve_env(&self, name: &str) -> Option<&EnvId> {
+        self.envs
+            .iter()
+            .find(|env| {
+                env.id.as_str() == name
+                    || env.hello().is_some_and(|hello| hello.environment == name)
+            })
+            .map(|env| &env.id)
+    }
+
     /// Monotonic revision bumped whenever any environment's state updates.
     #[must_use]
     pub const fn fleet_rev(&self) -> u64 {

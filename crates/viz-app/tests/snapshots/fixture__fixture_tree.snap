@@ -38,6 +38,7 @@ WorkspaceTree {
                     },
                     status: Idle,
                     unread: true,
+                    children: [],
                     attention: AttentionRollup {
                         waiting_question: 0,
                         error: 0,

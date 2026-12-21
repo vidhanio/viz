@@ -135,9 +135,14 @@ fn crate_dependency_dag_matches_architecture() {
                 "viz-server",
                 "viz-tui",
                 "ratatui",
+                "crossterm",
                 "rune",
                 "rune-kit-core",
                 "rune-highlights",
+                "similar",
+                "serde-saphyr",
+                "usvg",
+                "resvg",
             ],
         ),
         (
@@ -155,10 +160,10 @@ fn crate_dependency_dag_matches_architecture() {
         ("viz-tui", &["viz-server"]),
     ];
     for (crate_name, forbidden) in forbidden_edges {
-        let actual = dependencies.internal(crate_name);
+        let actual = dependencies.normal.get(*crate_name);
         for bad in *forbidden {
             assert!(
-                !actual.contains(*bad),
+                !actual.is_some_and(|deps| deps.contains(*bad)),
                 "layering violation: {crate_name} must not depend on {bad}"
             );
         }

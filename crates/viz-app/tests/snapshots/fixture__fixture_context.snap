@@ -78,10 +78,9 @@ ThreadContext {
             cached_read_tokens: Some(
                 48000,
             ),
-            latest_cost_usd: Some(
+            cost_usd: Some(
                 0.42,
             ),
-            total_cost_usd: 0.42,
         },
     ),
     session: SessionContext {

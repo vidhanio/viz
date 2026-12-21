@@ -39,10 +39,7 @@ fn local_commands_are_exactly_the_five_canonical_slash_commands() {
             lookup(spec.slash).map(|found| found.command),
             Some(spec.command)
         );
-        assert_eq!(
-            lookup(&format!("/{}", spec.slash)).map(|found| found.command),
-            Some(spec.command)
-        );
+        assert!(lookup(&format!("/{}", spec.slash)).is_none());
     }
     assert!(lookup("stop").is_none());
     assert!(lookup("unknown").is_none());
@@ -63,6 +60,9 @@ fn parses_local_names_case_insensitively_with_trimmed_arguments() {
     assert!(parse("/thinking").is_some_and(|parsed| parsed.command == LocalCommand::Thinking));
     assert!(parse("plain text").is_none());
     assert!(parse("/unknown").is_none());
+    assert!(parse("//new").is_none());
+    assert!(parse("//attach src/lib.rs").is_none());
+    assert!(resolve("//new", &harness()).is_none());
 }
 
 #[test]

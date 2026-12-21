@@ -11,7 +11,10 @@ use std::{collections::BTreeSet, path::PathBuf};
 use proptest::prelude::*;
 use viz_app::{
     EnvId, EnvState, FleetState, ThreadKey, fixture,
-    protocol::{BotInfo, ThreadId, ThreadRef, ThreadStatus, ThreadSummary, WorkspaceSnapshot},
+    protocol::{
+        BotInfo, Hello, PROTOCOL_VERSION, ThreadId, ThreadRef, ThreadStatus, ThreadSummary,
+        WorkspaceSnapshot,
+    },
     tree::{AttentionRollup, TreeFilter, WorkspaceTree},
 };
 use viz_client::{ConnectionStatus, Endpoint, SocketPath, Workspace};
@@ -471,6 +474,202 @@ fn fixture_tree_contains_bots_pinned_repos_and_cross_env_child() {
     let studio = tree.env(&fixture.studio_env).expect("studio env");
     assert!(!studio.local);
     assert_eq!(studio.repos[0].repo, "/srv/studio/infra");
+}
+
+#[test]
+fn hello_environment_resolves_to_local_fleet_key_for_parent_and_cross_env_children() {
+    let mut local = make_env(
+        "local",
+        true,
+        vec![
+            ThreadSpec::new(1, "Parent", "/r/app").build(),
+            ThreadSpec::new(2, "Local child", "/r/app")
+                .parent("workstation", 1)
+                .build(),
+        ],
+        vec![],
+        vec![],
+    );
+    local.status = ConnectionStatus::Connected {
+        hello: Hello {
+            protocol_version: PROTOCOL_VERSION,
+            environment: "workstation".into(),
+            version: "0.1.0".into(),
+            server_instance_id: "local-instance".into(),
+        },
+    };
+    let studio = make_env(
+        "studio",
+        false,
+        vec![
+            ThreadSpec::new(3, "Remote child", "/srv/studio")
+                .parent("workstation", 1)
+                .build(),
+        ],
+        vec![],
+        vec![],
+    );
+    let tree = WorkspaceTree::from_fleet(&fleet(local, Some(studio)));
+    let parent = tree
+        .find_thread(&ThreadKey::new(EnvId::local(), thread_id(1)))
+        .expect("parent");
+    assert_eq!(parent.children.len(), 2);
+    let local_child = parent
+        .children
+        .iter()
+        .find(|child| child.key.id == thread_id(2))
+        .expect("local child");
+    assert!(local_child.cross_env.is_none());
+    let remote = parent
+        .children
+        .iter()
+        .find(|child| child.key.id == thread_id(3))
+        .expect("remote child");
+    assert_eq!(remote.cross_env, Some(env_id("studio")));
+    assert_eq!(remote.badge().as_deref(), Some("@studio"));
+    let studio_env = tree.env(&env_id("studio")).expect("studio env");
+    assert_eq!(
+        studio_env.repos.len(),
+        0,
+        "remote child nests under parent only"
+    );
+    assert!(
+        tree.find_thread(&ThreadKey::new(env_id("studio"), thread_id(3)))
+            .is_some()
+    );
+}
+
+#[test]
+fn bot_children_nest_and_roll_attention_up_to_bot_node() {
+    let local = make_env(
+        "local",
+        true,
+        vec![
+            ThreadSpec::new(7, "Maya", "/state/bots/maya")
+                .bot("maya")
+                .unread(true)
+                .build(),
+            ThreadSpec::new(8, "Bot child", "/r/app")
+                .parent("local", 7)
+                .status(ThreadStatus::Error)
+                .build(),
+            ThreadSpec::new(9, "Bot grandchild", "/r/app")
+                .parent("local", 8)
+                .status(ThreadStatus::Working)
+                .unread(true)
+                .build(),
+        ],
+        vec![],
+        vec![BotInfo {
+            handle: "maya".into(),
+            name: "Maya".into(),
+            home_thread: thread_id(7),
+            avatar: None,
+            discord_connected: true,
+        }],
+    );
+    let tree = WorkspaceTree::from_fleet(&fleet(local, None));
+    let env = &tree.envs[0];
+    assert_eq!(env.bots.len(), 1);
+    let bot = &env.bots[0];
+    assert_eq!(bot.children.len(), 1);
+    let child = &bot.children[0];
+    assert_eq!(child.key.id, thread_id(8));
+    assert_eq!(child.children.len(), 1);
+    assert_eq!(child.children[0].key.id, thread_id(9));
+    assert_eq!(
+        bot.attention,
+        AttentionRollup {
+            waiting_question: 0,
+            error: 1,
+            working: 1,
+            unread: 2,
+        }
+    );
+    assert_eq!(env.attention, bot.attention);
+    assert_eq!(env.repos.len(), 0);
+    assert!(
+        tree.find_thread(&ThreadKey::new(EnvId::local(), thread_id(9)))
+            .is_some()
+    );
+}
+
+#[test]
+fn archived_bot_home_hides_bot_node_and_promotes_children_cleanly() {
+    let local = make_env(
+        "local",
+        true,
+        vec![
+            ThreadSpec::new(10, "Old bot", "/state/bots/old")
+                .bot("old")
+                .archived(true)
+                .build(),
+            ThreadSpec::new(11, "Orphaned bot child", "/r/app")
+                .parent("local", 10)
+                .status(ThreadStatus::Working)
+                .build(),
+        ],
+        vec![],
+        vec![BotInfo {
+            handle: "old".into(),
+            name: "Old".into(),
+            home_thread: thread_id(10),
+            avatar: None,
+            discord_connected: false,
+        }],
+    );
+    let fleet = fleet(local, None);
+    let hidden = WorkspaceTree::from_fleet(&fleet);
+    assert_eq!(hidden.envs[0].bots.len(), 0);
+    let roots: Vec<ThreadKey> = hidden.envs[0]
+        .repos
+        .iter()
+        .flat_map(|repo| repo.threads.iter().map(|node| node.key.clone()))
+        .collect();
+    assert_eq!(roots, vec![ThreadKey::new(EnvId::local(), thread_id(11))]);
+    assert!(
+        hidden
+            .find_thread(&ThreadKey::new(EnvId::local(), thread_id(11)))
+            .is_some()
+    );
+    assert_eq!(hidden.envs[0].attention.working, 1);
+
+    let shown = WorkspaceTree::filtered(&fleet, &TreeFilter::with_archived(true));
+    assert_eq!(shown.envs[0].bots.len(), 1);
+    let bot = &shown.envs[0].bots[0];
+    assert_eq!(bot.children.len(), 1);
+    assert_eq!(bot.children[0].key.id, thread_id(11));
+    assert_eq!(bot.attention.working, 1);
+    assert_eq!(shown.envs[0].repos.len(), 0);
+}
+
+#[test]
+fn deep_parent_chain_builds_and_searches_without_recursion() {
+    let depth = 2_500_u64;
+    let specs: Vec<ThreadSummary> = (1..=depth)
+        .map(|number| {
+            let mut spec = ThreadSpec::new(number, "Deep", "/r/deep");
+            if number > 1 {
+                spec = spec.parent("local", number - 1);
+            }
+            if number == depth {
+                spec = spec.status(ThreadStatus::Working);
+            }
+            spec.build()
+        })
+        .collect();
+    let local = make_env("local", true, specs, vec![], vec![]);
+    let tree = WorkspaceTree::from_fleet(&fleet(local, None));
+    let leaf_key = ThreadKey::new(EnvId::local(), thread_id(depth));
+    assert!(tree.find_thread(&leaf_key).is_some());
+    let mut stack = vec![&tree.envs[0].repos[0].threads[0]];
+    let mut found = 0_usize;
+    while let Some(node) = stack.pop() {
+        found += 1;
+        stack.extend(node.children.iter());
+    }
+    assert_eq!(found, usize::try_from(depth).expect("depth fits usize"));
+    assert_eq!(tree.envs[0].attention.working, 1);
 }
 
 proptest! {

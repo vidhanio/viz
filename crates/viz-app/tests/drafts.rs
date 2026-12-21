@@ -1,5 +1,9 @@
 //! Per-thread draft isolation, revision-checked acknowledgements, retry
 //! identities, and JSON persistence.
+#![expect(
+    clippy::too_many_lines,
+    reason = "draft regression tests stay linear and readable"
+)]
 
 use viz_app::{
     EnvId, ThreadKey,
@@ -196,6 +200,7 @@ fn drafts_persist_atomically_as_json_and_round_trip() {
     let _attach = drafts.add_attachment(&local_key, attachment("spec.md"));
     let _studio_rev = drafts.set_text(&studio_key, "studio draft");
     let _new_rev = drafts.set_new_text(&EnvId::local(), "new thread draft");
+    let _new_attach = drafts.add_new_attachment(&EnvId::local(), attachment("new-note.txt"));
     drafts.save_to(&path).expect("save drafts");
     let bytes = std::fs::read(&path).expect("drafts file exists");
     let json: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
@@ -206,6 +211,7 @@ fn drafts_persist_atomically_as_json_and_round_trip() {
     assert_eq!(loaded.attachments(&local_key).len(), 1);
     assert_eq!(loaded.text(&studio_key), "studio draft");
     assert_eq!(loaded.new_text(&EnvId::local()), "new thread draft");
+    assert_eq!(loaded.new_attachments(&EnvId::local()).len(), 1);
     assert_eq!(loaded.revision(&local_key), drafts.revision(&local_key));
     assert_eq!(loaded.revision(&studio_key), drafts.revision(&studio_key));
 
@@ -256,4 +262,81 @@ fn failed_save_preserves_existing_draft_file() {
 fn draft_submission_turn_id_is_stable_and_prefix_valid() {
     let turn_id = TurnId::new();
     assert!(turn_id.as_str().starts_with("trn_"));
+}
+
+#[test]
+fn clear_removes_attachment_only_and_mixed_drafts_and_new_attachment_apis_match() {
+    let mut drafts = Drafts::new();
+    let thread = key("local", 1);
+    let attachment_only_revision = drafts.add_attachment(&thread, attachment("only.txt"));
+    assert!(drafts.is_dirty(&thread));
+    assert_eq!(drafts.attachments(&thread).len(), 1);
+    assert_eq!(drafts.revision(&thread), Some(attachment_only_revision));
+    assert!(drafts.clear(&thread));
+    assert!(!drafts.is_dirty(&thread));
+    assert_eq!(drafts.attachments(&thread).len(), 0);
+    assert_eq!(drafts.text(&thread), "");
+    assert_eq!(drafts.revision(&thread), None);
+
+    let next_revision = drafts.add_attachment(&thread, attachment("next.txt"));
+    assert!(next_revision > attachment_only_revision);
+    let _text_revision = drafts.set_text(&thread, "mixed draft");
+    let mixed_submission = drafts.begin_submission(&thread).expect("mixed submission");
+    assert_eq!(mixed_submission.text, "mixed draft");
+    assert_eq!(mixed_submission.attachments.len(), 1);
+    assert!(drafts.clear(&thread));
+    assert!(!drafts.is_dirty(&thread));
+    assert_eq!(drafts.attachments(&thread).len(), 0);
+    assert_eq!(drafts.text(&thread), "");
+    assert!(!drafts.ack_submission(&thread, mixed_submission.revision));
+    let _reset_revision = drafts.set_text(&thread, "after clear");
+    let after_clear = drafts.begin_submission(&thread).expect("after clear");
+    assert_ne!(after_clear.turn_id, mixed_submission.turn_id);
+    assert!(drafts.clear(&thread));
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("drafts.json");
+    drafts.save_to(&path).expect("save cleared drafts");
+    let loaded = Drafts::load_from(&path).expect("load cleared drafts");
+    assert!(!loaded.is_dirty(&thread));
+    assert!(loaded.is_empty());
+
+    let env = EnvId::local();
+    let new_text_revision = drafts.set_new_text(&env, "new thread text");
+    let new_attach_revision = drafts.add_new_attachment(&env, attachment("new.txt"));
+    assert!(new_attach_revision > new_text_revision);
+    assert_eq!(drafts.new_attachments(&env).len(), 1);
+    assert_eq!(drafts.new_revision(&env), Some(new_attach_revision));
+    let new_submission = drafts
+        .begin_new_submission(&env)
+        .expect("new submission with attachment");
+    assert_eq!(new_submission.text, "new thread text");
+    assert_eq!(new_submission.attachments.len(), 1);
+    assert!(drafts.clear_new(&env));
+    assert!(!drafts.is_new_dirty(&env));
+    assert_eq!(drafts.new_text(&env), "");
+    assert_eq!(drafts.new_attachments(&env).len(), 0);
+    assert_eq!(drafts.new_revision(&env), None);
+    assert!(!drafts.ack_new_submission(&env, new_submission.revision));
+
+    let _new_attachment_only = drafts.add_new_attachment(&env, attachment("only-new.txt"));
+    let attachment_only = drafts
+        .begin_new_submission(&env)
+        .expect("attachment-only new submission");
+    assert_eq!(attachment_only.text, "");
+    assert_eq!(attachment_only.attachments.len(), 1);
+    assert!(drafts.ack_new_submission(&env, attachment_only.revision));
+    assert!(!drafts.is_new_dirty(&env));
+
+    let _new_mixed_attachment = drafts.add_new_attachment(&env, attachment("mixed-new.txt"));
+    let _mixed_text_revision = drafts.set_new_text(&env, "mixed new");
+    assert_eq!(drafts.new_attachments(&env).len(), 1);
+    let removed_new = drafts
+        .remove_new_attachment(&env, 0)
+        .expect("new attachment removed");
+    assert!(removed_new > new_attach_revision);
+    assert_eq!(drafts.new_attachments(&env).len(), 0);
+    assert_eq!(drafts.new_text(&env), "mixed new");
+    let cleared_new = drafts.clear_new(&env);
+    assert!(cleared_new);
 }

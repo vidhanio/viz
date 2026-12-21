@@ -125,6 +125,12 @@ impl Highlighter {
         self.session.line_count()
     }
 
+    /// Text of `line` excluding its terminator, if in range.
+    #[must_use]
+    pub fn line_text(&mut self, line: usize) -> Option<&str> {
+        self.session.line_text(line)
+    }
+
     /// Highlighted spans for `line`, covering the line's bytes (excluding its
     /// terminator) with contiguous, ordered, non-overlapping ranges. Empty
     /// lines and out-of-range line indices produce an empty span list.

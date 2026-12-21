@@ -138,7 +138,9 @@ pub struct BotNode {
     pub status: ThreadStatus,
     /// Whether the bot's home thread has unread activity.
     pub unread: bool,
-    /// Attention rollup for the bot's home thread.
+    /// Subagent threads spawned by the bot's home thread.
+    pub children: Vec<ThreadNode>,
+    /// Attention rollup for the bot's home thread and all descendants.
     pub attention: AttentionRollup,
 }
 
@@ -239,14 +241,11 @@ impl WorkspaceTree {
             let Some(parent) = &thread.summary.parent else {
                 continue;
             };
-            let Ok(parent_env) = EnvId::parse(&parent.env) else {
+            let Some(parent_env) = fleet.resolve_env(&parent.env).cloned() else {
                 continue;
             };
             let parent_key = ThreadKey::new(parent_env, parent.thread_id.clone());
-            if parent_key == *key
-                || bot_homes.contains(&parent_key)
-                || !threads.contains_key(&parent_key)
-            {
+            if parent_key == *key || !threads.contains_key(&parent_key) {
                 continue;
             }
             parents.insert(key.clone(), parent_key);
@@ -271,14 +270,14 @@ impl WorkspaceTree {
             parents.retain(|child, parent| kept.contains(child) && kept.contains(parent));
         }
 
-        let mut children: BTreeMap<ThreadKey, Vec<ThreadKey>> = BTreeMap::new();
+        let mut children_by_parent: BTreeMap<ThreadKey, Vec<ThreadKey>> = BTreeMap::new();
         let mut roots: Vec<ThreadKey> = Vec::new();
         for key in threads.keys() {
             if let Some(parent) = parents
                 .get(key)
                 .filter(|parent| threads.contains_key(*parent))
             {
-                children
+                children_by_parent
                     .entry(parent.clone())
                     .or_default()
                     .push(key.clone());
@@ -287,18 +286,87 @@ impl WorkspaceTree {
             }
         }
 
+        let mut order: Vec<ThreadKey> = Vec::with_capacity(threads.len());
+        let mut visited: BTreeSet<ThreadKey> = BTreeSet::new();
+        let mut stack: Vec<ThreadKey> = roots.iter().rev().cloned().collect();
+        while let Some(key) = stack.pop() {
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            order.push(key.clone());
+            let Some(children) = children_by_parent.get(&key) else {
+                continue;
+            };
+            stack.extend(
+                children
+                    .iter()
+                    .rev()
+                    .filter(|child| !visited.contains(*child))
+                    .cloned(),
+            );
+        }
+        for key in threads.keys() {
+            if !visited.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        let mut built: BTreeMap<ThreadKey, ThreadNode> = BTreeMap::new();
+        for key in order.iter().rev() {
+            if bot_homes.contains(key) {
+                continue;
+            }
+            let Some(thread) = threads.get(key) else {
+                continue;
+            };
+            let mut nodes: Vec<ThreadNode> = children_by_parent
+                .get(key)
+                .map(|children| {
+                    children
+                        .iter()
+                        .filter_map(|child| built.remove(child))
+                        .collect()
+                })
+                .unwrap_or_default();
+            nodes.sort_by(thread_order);
+            let mut attention = AttentionRollup::from_thread(thread.status, thread.summary.unread);
+            for child in &nodes {
+                attention.merge(child.attention);
+            }
+            let cross_env = parents
+                .get(key)
+                .filter(|parent| parent.env != key.env)
+                .map(|_parent| key.env.clone());
+            built.insert(
+                key.clone(),
+                ThreadNode {
+                    key: key.clone(),
+                    summary: thread.summary.clone(),
+                    status: thread.status,
+                    cross_env,
+                    children: nodes,
+                    attention,
+                },
+            );
+        }
+
         let mut env_nodes = Vec::with_capacity(fleet.envs().len());
         for env in fleet.envs() {
             let snapshot = env.workspace.snapshot();
-            let bots = build_bots(env, snapshot, &threads, needle.as_deref());
+            let bots = build_bots(
+                env,
+                snapshot,
+                &threads,
+                needle.as_deref(),
+                filter.show_archived,
+                &children_by_parent,
+                &mut built,
+            );
             let mut repos_by_path: BTreeMap<String, Vec<ThreadNode>> = BTreeMap::new();
             for root in roots.iter().filter(|key| key.env == env.id) {
                 if bot_homes.contains(root) {
                     continue;
                 }
-                if let Some(node) =
-                    build_thread_node(root, None, &threads, &children, &mut BTreeSet::new())
-                {
+                if let Some(node) = built.remove(root) {
                     repos_by_path
                         .entry(node.summary.repo.clone())
                         .or_default()
@@ -375,21 +443,32 @@ impl WorkspaceTree {
     /// Finds a thread node anywhere in the tree.
     #[must_use]
     pub fn find_thread(&self, key: &ThreadKey) -> Option<&ThreadNode> {
-        fn search<'a>(nodes: &'a [ThreadNode], key: &ThreadKey) -> Option<&'a ThreadNode> {
-            for node in nodes {
+        fn search<'a>(
+            roots: impl IntoIterator<Item = &'a ThreadNode>,
+            key: &ThreadKey,
+        ) -> Option<&'a ThreadNode> {
+            let mut stack: Vec<&'a ThreadNode> = roots.into_iter().collect();
+            while let Some(node) = stack.pop() {
                 if &node.key == key {
                     return Some(node);
                 }
-                if let Some(found) = search(&node.children, key) {
-                    return Some(found);
-                }
+                stack.extend(node.children.iter());
             }
             None
         }
-        self.envs
-            .iter()
-            .flat_map(|env| &env.repos)
-            .find_map(|repo| search(&repo.threads, key))
+        for env in &self.envs {
+            for bot in &env.bots {
+                if let Some(found) = search(&bot.children, key) {
+                    return Some(found);
+                }
+            }
+            for repo in &env.repos {
+                if let Some(found) = search(&repo.threads, key) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// Combined attention rollup across every environment.
@@ -433,11 +512,22 @@ fn summary_matches(summary: &ThreadSummary, needle: &str) -> bool {
     .any(|field| field.to_lowercase().contains(needle))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bot projection consumes the tree pass's lookup maps and filter state"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "bot projection keeps catalog bots and synthesized homes in one readable pass"
+)]
 fn build_bots(
     env: &EnvState,
     snapshot: Option<&viz_protocol::WorkspaceSnapshot>,
     threads: &BTreeMap<ThreadKey, CollectedThread>,
     needle: Option<&str>,
+    show_archived: bool,
+    children_by_parent: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    built: &mut BTreeMap<ThreadKey, ThreadNode>,
 ) -> Vec<BotNode> {
     let mut by_handle: BTreeMap<String, BotNode> = BTreeMap::new();
     let mut covered_homes: BTreeSet<ThreadKey> = BTreeSet::new();
@@ -445,17 +535,26 @@ fn build_bots(
         for bot in &snapshot.bots {
             let home = ThreadKey::new(env.id.clone(), bot.home_thread.clone());
             covered_homes.insert(home.clone());
+            let archived = env
+                .workspace
+                .thread_summary(&bot.home_thread)
+                .is_some_and(|summary| summary.archived);
+            if archived && !show_archived {
+                continue;
+            }
             let collected = threads.get(&home);
             let status = collected.map_or(ThreadStatus::Idle, |thread| thread.status);
             let unread = collected.is_some_and(|thread| thread.summary.unread);
             if let Some(needle) = needle {
                 let matches = bot.handle.to_lowercase().contains(needle)
                     || bot.name.to_lowercase().contains(needle)
-                    || collected.is_some_and(|thread| summary_matches(&thread.summary, needle));
+                    || collected.is_some();
                 if !matches {
                     continue;
                 }
             }
+            let children = take_bot_children(&home, children_by_parent, built);
+            let attention = bot_attention(status, unread, &children);
             by_handle.insert(
                 bot.handle.clone(),
                 BotNode {
@@ -463,7 +562,8 @@ fn build_bots(
                     home,
                     status,
                     unread,
-                    attention: AttentionRollup::from_thread(status, unread),
+                    children,
+                    attention,
                 },
             );
         }
@@ -481,21 +581,52 @@ fn build_bots(
         {
             continue;
         }
-        by_handle.entry(handle.clone()).or_insert_with(|| BotNode {
-            info: BotInfo {
-                handle: handle.clone(),
-                name: handle.clone(),
-                home_thread: key.id.clone(),
-                avatar: None,
-                discord_connected: false,
-            },
-            home: key.clone(),
-            status: thread.status,
-            unread: thread.summary.unread,
-            attention: AttentionRollup::from_thread(thread.status, thread.summary.unread),
+        by_handle.entry(handle.clone()).or_insert_with(|| {
+            let children = take_bot_children(key, children_by_parent, built);
+            let attention = bot_attention(thread.status, thread.summary.unread, &children);
+            BotNode {
+                info: BotInfo {
+                    handle: handle.clone(),
+                    name: handle.clone(),
+                    home_thread: key.id.clone(),
+                    avatar: None,
+                    discord_connected: false,
+                },
+                home: key.clone(),
+                status: thread.status,
+                unread: thread.summary.unread,
+                children,
+                attention,
+            }
         });
     }
     by_handle.into_values().collect()
+}
+
+fn take_bot_children(
+    home: &ThreadKey,
+    children_by_parent: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    built: &mut BTreeMap<ThreadKey, ThreadNode>,
+) -> Vec<ThreadNode> {
+    let mut children: Vec<ThreadNode> = children_by_parent
+        .get(home)
+        .map(|children| {
+            children
+                .iter()
+                .filter_map(|child| built.remove(child))
+                .collect()
+        })
+        .unwrap_or_default();
+    children.sort_by(thread_order);
+    children
+}
+
+fn bot_attention(status: ThreadStatus, unread: bool, children: &[ThreadNode]) -> AttentionRollup {
+    let mut attention = AttentionRollup::from_thread(status, unread);
+    for child in children {
+        attention.merge(child.attention);
+    }
+    attention
 }
 
 fn repo_node(repo: String, pinned: bool, mut threads: Vec<ThreadNode>) -> RepoNode {
@@ -513,47 +644,6 @@ fn repo_node(repo: String, pinned: bool, mut threads: Vec<ThreadNode>) -> RepoNo
         threads,
         attention,
     }
-}
-
-fn build_thread_node(
-    key: &ThreadKey,
-    parent_env: Option<&EnvId>,
-    threads: &BTreeMap<ThreadKey, CollectedThread>,
-    children_by_parent: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
-    visiting: &mut BTreeSet<ThreadKey>,
-) -> Option<ThreadNode> {
-    let thread = threads.get(key)?;
-    if !visiting.insert(key.clone()) {
-        return None;
-    }
-    let mut nodes: Vec<ThreadNode> = children_by_parent
-        .get(key)
-        .map(|children| {
-            children
-                .iter()
-                .filter_map(|child| {
-                    build_thread_node(child, Some(&key.env), threads, children_by_parent, visiting)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    nodes.sort_by(thread_order);
-    visiting.remove(key);
-    let mut attention = AttentionRollup::from_thread(thread.status, thread.summary.unread);
-    for child in &nodes {
-        attention.merge(child.attention);
-    }
-    let cross_env = parent_env
-        .filter(|parent_env| *parent_env != &key.env)
-        .map(|_parent_env| key.env.clone());
-    Some(ThreadNode {
-        key: key.clone(),
-        summary: thread.summary.clone(),
-        status: thread.status,
-        cross_env,
-        children: nodes,
-        attention,
-    })
 }
 
 fn thread_order(left: &ThreadNode, right: &ThreadNode) -> Ordering {
