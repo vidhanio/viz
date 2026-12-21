@@ -1740,7 +1740,7 @@ async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
             title: None,
             archived: None,
             unread: None,
-            harness: Patch::Set("other".to_owned()),
+            harness: Patch::Clear,
             settings: None,
         }),
     )

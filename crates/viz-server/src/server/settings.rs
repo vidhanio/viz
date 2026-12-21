@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use viz_acp::HarnessConfig;
-use viz_config::{SocketPath, Tailnet};
+use viz_config::{EnvId, SocketPath, Tailnet};
 
 use super::ServeError;
 
@@ -68,6 +68,14 @@ impl ServerSettings {
         }
         Ok(())
     }
+
+    pub(super) fn take_environment(&mut self) -> Result<EnvId, ServeError> {
+        let name = self
+            .environment
+            .take()
+            .unwrap_or_else(|| EnvId::local().as_str().to_owned());
+        EnvId::parse(&name).map_err(|error| ServeError::Refused(error.to_string()))
+    }
 }
 
 /// Harness identifiers become a component of `$STATE/probe/<id>/`, so they
@@ -106,40 +114,35 @@ impl Default for ServerSettings {
     }
 }
 
-/// A validated environment identifier safe to use as one component of the
-/// state directory path. Only ASCII letters, digits, `-`, and `_` are allowed,
-/// rejecting absolute paths, `..`, and path separators.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct EnvironmentId(pub(super) String);
-
-impl EnvironmentId {
-    pub(super) fn parse(value: String) -> Result<Self, ServeError> {
-        let valid = !value.is_empty()
-            && value.len() <= 64
-            && value
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric())
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-        if valid {
-            Ok(Self(value))
-        } else {
-            Err(ServeError::Refused(format!(
-                "invalid environment ID {value:?}: expected an identifier"
-            )))
-        }
-    }
-
-    pub(super) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::validate_harness_id;
+    use super::{ServerSettings, validate_harness_id};
+
+    #[test]
+    fn environment_id_rejects_reserved_state_siblings() {
+        for reserved in ["worktrees", "bots", "probe", "client", "logs"] {
+            let mut settings = ServerSettings {
+                environment: Some(reserved.to_owned()),
+                ..ServerSettings::default()
+            };
+            let error = settings
+                .take_environment()
+                .expect_err("reserved environment name");
+            let message = error.to_string();
+            assert!(
+                message.contains(reserved) && message.contains("reserved"),
+                "{message}"
+            );
+        }
+        let mut settings = ServerSettings::default();
+        assert_eq!(
+            settings
+                .take_environment()
+                .expect("default environment")
+                .as_str(),
+            "local"
+        );
+    }
 
     #[test]
     fn harness_ids_cannot_escape_the_probe_directory() {

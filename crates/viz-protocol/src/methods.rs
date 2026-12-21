@@ -350,12 +350,6 @@ methods! {
         child: ThreadRef,
     } -> ChildSummary { Response::Child(child) => child };
 
-    /// Build a child summary from a thread local to this environment.
-    "agent.show_local" => AgentShowLocal {
-        /// Local child thread identifier.
-        thread_id: ThreadId,
-    } -> ChildSummary { Response::Child(child) => child };
-
     /// Send a follow-up prompt to an existing subagent.
     "agent.send" => AgentSend {
         /// Subagent thread reference.

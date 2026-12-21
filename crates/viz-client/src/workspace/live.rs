@@ -7,10 +7,10 @@ use viz_protocol::{HarnessPresence, ThreadId, ThreadStatus};
 use super::Workspace;
 
 const fn is_transient_status(status: ThreadStatus) -> bool {
-    matches!(
-        status,
-        ThreadStatus::Working | ThreadStatus::Steering | ThreadStatus::WaitingQuestion
-    )
+    match status {
+        ThreadStatus::Working | ThreadStatus::Steering | ThreadStatus::WaitingQuestion => true,
+        ThreadStatus::Idle | ThreadStatus::Error => false,
+    }
 }
 
 impl Workspace {

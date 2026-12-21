@@ -141,7 +141,6 @@ impl Rpc {
             Request::AgentSpawn(params) => self.agent_spawn(params).await,
             Request::AgentList(params) => self.agent_list(params).await,
             Request::AgentShow(params) => self.agent_show(params).await,
-            Request::AgentShowLocal(params) => self.agent_show_local(params).await,
             Request::AgentSend(params) => self.agent_send(params).await,
             Request::AgentWait(params) => self.agent_wait(params).await,
             Request::AgentAnswer(params) => self.agent_answer(params).await,

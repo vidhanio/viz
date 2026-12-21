@@ -145,10 +145,7 @@ impl ThreadContext {
                     continue;
                 }
                 let child_key = ThreadKey::new(child_env.id.clone(), child.id.clone());
-                let status = child_env
-                    .workspace
-                    .thread(&child.id)
-                    .map_or(child.status, |view| view.detail().summary.status);
+                let status = fleet.status(&child_key).unwrap_or(child.status);
                 let env_badge = (child_env.id != key.env).then(|| format!("@{}", child_env.id));
                 subagents.insert(
                     child_key.clone(),
@@ -248,7 +245,7 @@ impl ThreadContext {
 
         Some(Self {
             key: key.clone(),
-            status: live_summary.status,
+            status: fleet.status(key).unwrap_or(summary.status),
             plan,
             subagents: subagents.into_values().collect(),
             usage,

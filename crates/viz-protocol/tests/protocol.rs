@@ -570,12 +570,6 @@ fn all_requests_responses_and_events_roundtrip() {
             "agent.show",
         ),
         (
-            Request::AgentShowLocal(methods::AgentShowLocal {
-                thread_id: thread_id.clone(),
-            }),
-            "agent.show_local",
-        ),
-        (
             Request::AgentSend(methods::AgentSend {
                 child: child_ref.clone(),
                 text: "Follow up".into(),
@@ -1112,7 +1106,7 @@ proptest! {
                 thread_id: ThreadId::from_uuid(Uuid::from_u128(thread_bits)),
                 change: ThreadEvent::StreamDelta {
                     entry_id: EntryId::from_uuid(Uuid::from_u128(entry_bits)),
-                    kind: DeltaKind::ToolOutput,
+                    kind: DeltaKind::Thought,
                     chunk,
                 },
             },

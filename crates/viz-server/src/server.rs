@@ -13,7 +13,7 @@ use std::{
 };
 
 use connection::serve_connection;
-use settings::{EnvironmentId, ServerSettings};
+use settings::ServerSettings;
 use tokio::{
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
@@ -90,12 +90,7 @@ impl Server {
             .explicit_path()
             .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
         let pinned_repos = file.pinned_repos()?;
-        let environment = EnvironmentId::parse(
-            settings
-                .environment
-                .take()
-                .unwrap_or_else(|| "local".to_owned()),
-        )?;
+        let environment = settings.take_environment()?;
         let socket = settings.socket.map_or_else(default_socket, Ok)?;
         let state = StateRoot::new(settings.state_dir)?;
         let state_dir = state.environment(environment.as_str());
@@ -193,7 +188,7 @@ impl Server {
             let agents = Agents::new(
                 store.clone(),
                 threads.clone(),
-                &environment.0,
+                environment.as_str(),
                 config,
                 cancel.clone(),
                 tasks.clone(),
@@ -207,7 +202,7 @@ impl Server {
             );
             let rpc = Arc::new(Rpc::new(
                 store,
-                environment.0,
+                environment.as_str().to_owned(),
                 uuid::Uuid::now_v7().to_string(),
                 pinned_repos,
                 threads.clone(),

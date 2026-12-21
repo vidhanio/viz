@@ -238,10 +238,7 @@ impl Tabs {
         let env = fleet.env(&key.env);
         let summary = env.and_then(|env| env.workspace.thread_summary(&key.id));
         let loaded = env.and_then(|env| env.workspace.thread(&key.id));
-        let status = loaded.map_or_else(
-            || summary.map_or(ThreadStatus::Idle, |summary| summary.status),
-            |view| view.detail().summary.status,
-        );
+        let status = fleet.status(key).unwrap_or(ThreadStatus::Idle);
         let title = summary.map_or_else(
             || short_thread_id(&key.id),
             |summary| {

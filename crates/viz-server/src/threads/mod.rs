@@ -523,26 +523,6 @@ impl Threads {
 
     pub async fn update(&self, id: ThreadId, patch: ThreadPatch) -> ThreadResult<StoredThread> {
         let detail = self.detail(id.clone()).await?;
-        if !matches!(patch.harness, Patch::Unchanged) {
-            let changes = match &patch.harness {
-                Patch::Unchanged => false,
-                Patch::Clear => detail.summary.harness.is_some(),
-                Patch::Set(value) => detail.summary.harness.as_deref() != Some(value.as_str()),
-            };
-            if changes
-                && (detail.running_turn.is_some()
-                    || matches!(
-                        detail.summary.status,
-                        ThreadStatus::Working
-                            | ThreadStatus::Steering
-                            | ThreadStatus::WaitingQuestion
-                    ))
-            {
-                return Err(ThreadsError::Conflict(
-                    "cannot switch harness while the thread is active".to_owned(),
-                ));
-            }
-        }
         let admission = if !matches!(patch.harness, Patch::Unchanged) || patch.settings.is_some() {
             let harness = patch.harness.clone().apply(detail.summary.harness);
             let settings = patch.settings.clone().unwrap_or(detail.summary.settings);

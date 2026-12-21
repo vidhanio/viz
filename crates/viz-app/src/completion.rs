@@ -8,8 +8,8 @@ use nucleo_matcher::{
 };
 pub use viz_client::short_thread_id;
 use viz_protocol::{
-    BotInfo, FileEntry, FileEntryKind, HarnessInfo, OptionCategory, OptionChoice, OptionKind,
-    ThreadId, ThreadStatus, ThreadSummary,
+    BotInfo, FileEntry, FileEntryKind, HarnessInfo, OptionChoice, OptionKind, ThreadId,
+    ThreadStatus, ThreadSummary,
 };
 
 /// Kind-specific data for one `@` completion candidate.
@@ -379,7 +379,7 @@ fn collect_models(
 ) {
     for harness in harnesses {
         for option in &harness.options {
-            if option.category != Some(OptionCategory::Model) {
+            if !option.is_model() {
                 continue;
             }
             let OptionKind::Select { choices, .. } = &option.kind else {

@@ -236,6 +236,9 @@ impl ConnectionOwner {
                         | Request::ThreadDelete(_)
                         | Request::AgentSpawn(_)
                 ) {
+                    // Mutating RPCs outlive a dropped connection: spawning and
+                    // deleting must not be aborted mid-flight, and server
+                    // shutdown drains them through the shared tracker.
                     let responder = self.responder.clone();
                     self.mutations.spawn(async move {
                         rpc.handle(IncomingRequest { id, request }, &responder)

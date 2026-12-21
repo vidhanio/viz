@@ -9,7 +9,6 @@ use viz_protocol::{DeltaKind, EntryId};
 pub struct OverlayEntry {
     text: String,
     thought: String,
-    tool_output: String,
 }
 
 impl OverlayEntry {
@@ -19,7 +18,6 @@ impl OverlayEntry {
         match kind {
             DeltaKind::Text => &self.text,
             DeltaKind::Thought => &self.thought,
-            DeltaKind::ToolOutput => &self.tool_output,
         }
     }
 
@@ -27,7 +25,6 @@ impl OverlayEntry {
         match kind {
             DeltaKind::Text => self.text.push_str(chunk),
             DeltaKind::Thought => self.thought.push_str(chunk),
-            DeltaKind::ToolOutput => self.tool_output.push_str(chunk),
         }
     }
 }

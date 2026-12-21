@@ -227,8 +227,6 @@ pub enum DeltaKind {
     Text,
     /// Assistant reasoning delta.
     Thought,
-    /// Streaming tool output delta.
-    ToolOutput,
 }
 
 /// In-flight streamed text for one entry that is not yet committed.

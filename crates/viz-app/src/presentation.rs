@@ -5,10 +5,8 @@
 use std::ops::Range;
 
 use similar::{ChangeTag, TextDiff};
-use viz_client::{ThreadView, short_thread_id};
-use viz_protocol::{
-    DeltaKind, EntryId, ThreadRef, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnOutcome,
-};
+use viz_client::short_thread_id;
+use viz_protocol::{ThreadRef, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnOutcome};
 
 /// Maximum lines of tool output shown in a transcript preview.
 pub const TOOL_OUTPUT_PREVIEW_LINES: usize = 16;
@@ -74,7 +72,7 @@ pub struct DiffPreview {
     pub omitted: usize,
 }
 
-/// Bounded tool-output preview, including streamed output.
+/// Bounded tool-output preview.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolOutputPreview {
     /// First lines of output.
@@ -342,17 +340,10 @@ pub fn diff_preview(diff: &ToolDiff, call_path: Option<&str>, max_lines: usize) 
     }
 }
 
-/// Merges tool output with its streaming overlay, bounded for preview.
+/// Builds a bounded preview of a tool call's output.
 #[must_use]
-pub fn tool_output_preview(
-    view: &ThreadView,
-    entry_id: &EntryId,
-    call: &ToolCall,
-) -> ToolOutputPreview {
-    let mut output = call.output.clone().unwrap_or_default();
-    if let Some(overlay) = view.overlay().get(entry_id) {
-        output.push_str(overlay.text(DeltaKind::ToolOutput));
-    }
+pub fn tool_output_preview(call: &ToolCall) -> ToolOutputPreview {
+    let output = call.output.clone().unwrap_or_default();
     if output.is_empty() {
         return ToolOutputPreview::default();
     }

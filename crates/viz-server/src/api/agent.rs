@@ -44,17 +44,6 @@ impl Rpc {
         self.agents.show(params.child).await.map(Response::Child)
     }
 
-    pub(super) async fn agent_show_local(
-        &self,
-        params: methods::AgentShowLocal,
-    ) -> Result<Response, RpcError> {
-        Ok(Response::Child(
-            self.threads
-                .child_summary(params.thread_id, &self.environment)
-                .await?,
-        ))
-    }
-
     pub(super) async fn agent_send(
         &self,
         params: methods::AgentSend,

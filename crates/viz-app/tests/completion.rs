@@ -163,6 +163,27 @@ fn threads_bots_and_models_rank_and_filter() {
 }
 
 #[test]
+fn fallback_id_model_option_appears_in_mention_completion() {
+    let mut harness = sample_harness();
+    harness.options[0].category = None;
+    let sources = MentionSources {
+        files: &[],
+        threads: &[],
+        bots: &[],
+        harnesses: std::slice::from_ref(&harness),
+    };
+    let items = rank_mentions("opus", &sources, 10);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].kind,
+        MentionKind::Model {
+            harness: "echo".into(),
+            value: "claude-opus-4".into(),
+        }
+    );
+}
+
+#[test]
 fn unified_ranking_merges_every_source_and_limit() {
     let thread = sample_thread(ThreadId::new(), "Thread one");
     let bot = sample_bot("keeper", "Keeper", ThreadId::new());

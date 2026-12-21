@@ -5,7 +5,7 @@
 //! admission; remote bot-home children are followed by in-memory
 //! `thread.wait_turn` tasks, lost on daemon restart.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc, time::Duration};
 
 use sha2::{Digest as _, Sha256};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -469,11 +469,22 @@ impl Agents {
     }
 
     async fn peer_summary(&self, env: &str, thread_id: ThreadId) -> Result<ChildSummary> {
-        self.peer_call(
-            env,
-            methods::AgentShowLocal { thread_id },
-            Some(PEER_OPERATION_TIMEOUT),
-        )
+        let endpoint = self.endpoint(env)?;
+        self.with_deadline(env, Some(PEER_OPERATION_TIMEOUT), async {
+            let client = Client::connect(endpoint)
+                .await
+                .map_err(|error| peer_error(env, &error))?;
+            let request = methods::AgentShow {
+                child: ThreadRef {
+                    env: client.hello().environment.clone(),
+                    thread_id,
+                },
+            };
+            client
+                .call(request)
+                .await
+                .map_err(|error| peer_error(env, &error))
+        })
         .await
     }
 
@@ -527,23 +538,35 @@ impl Agents {
         params: M,
         deadline: Option<Duration>,
     ) -> Result<M::Output> {
-        let endpoint = self
-            .endpoints
+        let endpoint = self.endpoint(env)?;
+        self.with_deadline(env, deadline, async {
+            let client = Client::connect(endpoint)
+                .await
+                .map_err(|error| peer_error(env, &error))?;
+            client
+                .call(params)
+                .await
+                .map_err(|error| peer_error(env, &error))
+        })
+        .await
+    }
+
+    fn endpoint(&self, env: &str) -> Result<&Endpoint> {
+        self.endpoints
             .get(env)
-            .ok_or_else(|| RpcError::invalid_input(format!("unknown environment {env}")))?;
+            .ok_or_else(|| RpcError::invalid_input(format!("unknown environment {env}")))
+    }
+
+    async fn with_deadline<T>(
+        &self,
+        env: &str,
+        deadline: Option<Duration>,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let call = async {
-            let rpc = async {
-                let client = Client::connect(endpoint)
-                    .await
-                    .map_err(|error| peer_error(env, &error))?;
-                client
-                    .call(params)
-                    .await
-                    .map_err(|error| peer_error(env, &error))
-            };
             tokio::select! {
                 () = self.cancel.cancelled() => Err(RpcError::unavailable("server is shutting down")),
-                response = rpc => response,
+                response = call => response,
             }
         };
         match deadline {

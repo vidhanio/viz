@@ -350,38 +350,19 @@ fn entryless_failed_interrupted_and_cancelled_turns_render_prompt_and_outcome() 
 }
 
 #[test]
-fn live_stream_overlay_merges_into_committed_entries_and_tool_output() {
+fn live_stream_overlay_merges_into_committed_entries() {
     let thread_id = parsed_thread(1);
     let text_entry = parsed_entry(10);
-    let tool_entry = parsed_entry(11);
     let running = parsed_turn(1);
-    let entries = vec![
-        entry(
-            1,
-            text_entry.clone(),
-            &thread_id,
-            Some(running.clone()),
-            EntryData::Text {
-                text: "base ".into(),
-            },
-        ),
-        entry(
-            2,
-            tool_entry.clone(),
-            &thread_id,
-            Some(running.clone()),
-            EntryData::Tool(ToolCall {
-                title: "Bash".into(),
-                kind: ToolKind::Bash,
-                status: ToolStatus::Running,
-                command: Some("make".into()),
-                path: None,
-                output: Some("first\n".into()),
-                diff: None,
-                truncated: false,
-            }),
-        ),
-    ];
+    let entries = vec![entry(
+        1,
+        text_entry.clone(),
+        &thread_id,
+        Some(running.clone()),
+        EntryData::Text {
+            text: "base ".into(),
+        },
+    )];
     let turns = vec![turn(
         running,
         &thread_id,
@@ -391,9 +372,9 @@ fn live_stream_overlay_merges_into_committed_entries_and_tool_output() {
         None,
     )];
     let text_view = view(
-        summary(thread_id.clone()),
-        entries.clone(),
-        turns.clone(),
+        summary(thread_id),
+        entries,
+        turns,
         Some(StreamOverlay {
             entry_id: text_entry,
             kind: viz_app::protocol::DeltaKind::Text,
@@ -410,26 +391,6 @@ fn live_stream_overlay_merges_into_committed_entries_and_tool_output() {
         .expect("text item");
     assert_eq!(text.text, "base streamed");
     assert!(text.streaming);
-
-    let tool_view = view(
-        summary(thread_id),
-        entries,
-        turns,
-        Some(StreamOverlay {
-            entry_id: tool_entry,
-            kind: viz_app::protocol::DeltaKind::ToolOutput,
-            text: "second".into(),
-        }),
-    );
-    let model = TimelineModel::from_view(&tool_view);
-    let tool = model
-        .iter_items()
-        .find_map(|item| match item {
-            TimelineItem::Tool(tool) => Some(tool),
-            _ => None,
-        })
-        .expect("tool item");
-    assert_eq!(tool.output.lines, vec!["first", "second"]);
 }
 
 #[test]

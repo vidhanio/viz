@@ -6,7 +6,7 @@ use std::{
 };
 
 use viz_client::{ConnectionStatus, EnvId, EnvState, FleetState, ThreadKey, short_thread_id};
-use viz_protocol::{BotInfo, ThreadId, ThreadStatus, ThreadSummary};
+use viz_protocol::{BotInfo, ThreadStatus, ThreadSummary};
 
 /// Rolled-up attention counts across a subtree, repository, bot, or
 /// environment.
@@ -228,7 +228,7 @@ impl WorkspaceTree {
                 if !filter.show_archived && summary.archived {
                     continue;
                 }
-                let status = live_status(env, &summary.id, summary.status);
+                let status = fleet.status(&key).unwrap_or(summary.status);
                 threads.insert(
                     key,
                     CollectedThread {
@@ -497,12 +497,6 @@ impl WorkspaceTree {
 struct CollectedThread {
     summary: ThreadSummary,
     status: ThreadStatus,
-}
-
-fn live_status(env: &EnvState, id: &ThreadId, fallback: ThreadStatus) -> ThreadStatus {
-    env.workspace
-        .thread(id)
-        .map_or(fallback, |view| view.detail().summary.status)
 }
 
 fn summary_matches(summary: &ThreadSummary, needle: &str) -> bool {

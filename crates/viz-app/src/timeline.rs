@@ -408,7 +408,7 @@ fn item_from_entry(view: &ThreadView, entry: &Entry) -> TimelineItem {
                 streaming,
             })
         }
-        EntryData::Tool(call) => TimelineItem::Tool(tool_view(view, &entry_id, call)),
+        EntryData::Tool(call) => TimelineItem::Tool(tool_view(&entry_id, call)),
         EntryData::Error { message } => TimelineItem::Error(ErrorItem {
             entry_id,
             message: message.clone(),
@@ -433,8 +433,8 @@ fn item_from_entry(view: &ThreadView, entry: &Entry) -> TimelineItem {
     }
 }
 
-fn tool_view(view: &ThreadView, entry_id: &EntryId, call: &ToolCall) -> ToolView {
-    let output = tool_output_preview(view, entry_id, call);
+fn tool_view(entry_id: &EntryId, call: &ToolCall) -> ToolView {
+    let output = tool_output_preview(call);
     let diff = call
         .diff
         .as_ref()

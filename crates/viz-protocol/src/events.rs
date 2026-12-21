@@ -55,7 +55,7 @@ pub enum ThreadEvent {
         /// Inserted or updated entry.
         entry: Entry,
     },
-    /// A turn summary was created or changed (enqueue, start, or finish).
+    /// A turn summary was created or changed (start or finish).
     TurnUpserted {
         /// Current turn summary.
         turn: TurnSummary,

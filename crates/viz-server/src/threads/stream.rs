@@ -21,9 +21,6 @@ pub(super) struct Block {
 
 impl Actor {
     pub(super) async fn on_delta(&mut self, entry: EntryId, kind: DeltaKind, chunk: String) {
-        if kind == DeltaKind::ToolOutput {
-            return;
-        }
         let same = self
             .active_turn()
             .and_then(|turn| turn.block.as_ref())
@@ -91,7 +88,6 @@ impl Actor {
                 EntryData::Text { text: block.text }
             }
             DeltaKind::Thought => EntryData::Thought { text: block.text },
-            DeltaKind::ToolOutput => return Ok(()),
         };
         let entry = self.persist_entry(block.entry, data).await?;
         self.emit(ThreadEvent::EntryUpserted { entry });

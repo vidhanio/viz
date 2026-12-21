@@ -29,7 +29,7 @@ impl SubscriptionProvider {
     ];
 
     /// Stable provider identifier matching
-    /// `viz_client::brand::Brand::for_provider`.
+    /// `viz_app::brand::Brand::for_provider`.
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {

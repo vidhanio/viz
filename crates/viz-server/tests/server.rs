@@ -473,7 +473,7 @@ async fn thread_update_move_steer_stop_and_delete() {
             title: None,
             archived: None,
             unread: None,
-            harness: Patch::Set("other".to_owned()),
+            harness: Patch::Clear,
             settings: None,
         }),
         ErrorCode::Conflict,
@@ -1042,9 +1042,22 @@ async fn tailnet_bind_failure_cleans_up_socket() {
 }
 
 #[tokio::test]
-async fn rejects_invalid_environment_identifiers() {
+async fn rejects_invalid_and_reserved_environment_identifiers() {
     let sandbox = Sandbox::new();
-    for invalid in ["", "../escape", "/tmp/abs", "a/b", "a\\b", "..", "bad name"] {
+    for invalid in [
+        "",
+        "../escape",
+        "/tmp/abs",
+        "a/b",
+        "a\\b",
+        "..",
+        "bad name",
+        "worktrees",
+        "bots",
+        "probe",
+        "client",
+        "logs",
+    ] {
         let config = sandbox.root().join("invalid.toml");
         let text = format!(
             "[server]\nenvironment = {invalid:?}\nsocket = {:?}\nstate_dir = {:?}\n",
@@ -1055,7 +1068,7 @@ async fn rejects_invalid_environment_identifiers() {
         let error = Server::start(Some(&config))
             .await
             .expect_err("invalid environment must fail");
-        assert_refused(&error, "invalid environment");
+        assert_refused(&error, "environment name");
         assert!(!sandbox.state.exists());
     }
 }

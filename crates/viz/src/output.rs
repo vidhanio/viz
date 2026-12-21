@@ -7,9 +7,9 @@ use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
     ChildSummary, Entry, EntryData, EntryPage, HarnessInfo, HarnessOption, HarnessProbeState,
-    Knowledge, OptionCategory, OptionChoice, OptionKind, PlanStatus, Question, SearchHit,
-    SendOutcome, SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnId, TurnOutcome,
-    TurnSummary, UsageStatus, WaitOutcome,
+    Knowledge, OptionChoice, OptionKind, PlanStatus, Question, SearchHit, SendOutcome,
+    SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnId, TurnOutcome, TurnSummary,
+    UsageStatus, WaitOutcome,
 };
 
 use crate::error::Result;
@@ -325,36 +325,6 @@ fn probe_state_label(state: &HarnessProbeState) -> String {
     }
 }
 
-fn is_model_option(option: &HarnessOption) -> bool {
-    matches!(option.category, Some(OptionCategory::Model))
-        || (option.category.is_none() && option.id == "model")
-}
-
-fn model_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    options
-        .iter()
-        .find(|option| matches!(option.category, Some(OptionCategory::Model)))
-        .or_else(|| {
-            options
-                .iter()
-                .find(|option| option.category.is_none() && option.id == "model")
-        })
-}
-
-fn is_thinking_option(option: &HarnessOption) -> bool {
-    matches!(option.category, Some(OptionCategory::ThoughtLevel))
-        || (option.category.is_none()
-            && matches!(
-                option.id.as_str(),
-                "thought_level" | "reasoning_effort" | "effort" | "thinking"
-            ))
-}
-
-fn is_mode_option(option: &HarnessOption) -> bool {
-    matches!(option.category, Some(OptionCategory::Mode))
-        || (option.category.is_none() && option.id == "mode")
-}
-
 fn choice_label(choice: &OptionChoice) -> String {
     if choice.name.is_empty() || choice.name == choice.value {
         choice.value.clone()
@@ -364,7 +334,7 @@ fn choice_label(choice: &OptionChoice) -> String {
 }
 
 fn write_harness_models(out: &mut dyn io::Write, harness: &HarnessInfo) -> io::Result<()> {
-    let model_option = model_option(&harness.options);
+    let model_option = HarnessOption::find_model_option(&harness.options);
     let mut models: Vec<(String, String)> = Vec::new();
     if let Some(option) = model_option
         && let OptionKind::Select { choices, .. } = &option.kind
@@ -416,9 +386,7 @@ fn write_harness_options(out: &mut dyn io::Write, harness: &HarnessInfo) -> io::
     let options: Vec<&HarnessOption> = harness
         .options
         .iter()
-        .filter(|option| {
-            !is_model_option(option) && !is_thinking_option(option) && !is_mode_option(option)
-        })
+        .filter(|option| !option.is_reserved())
         .collect();
     if options.is_empty() {
         return Ok(());
