@@ -2,8 +2,10 @@
 //! sandboxes.
 
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     fs::{self, File},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -13,8 +15,8 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 
 use crate::{
-    process::send_signal,
-    sandbox::{SandboxDir, configure_command, prepare_layout},
+    process::{ProcessIdentity, group_alive, send_group_signal},
+    sandbox::{SandboxDir, configure_command_with_env, prepare_layout},
 };
 
 const STARTUP: Duration = Duration::from_secs(15);
@@ -31,6 +33,7 @@ pub struct DaemonProcess {
     config: PathBuf,
     socket: PathBuf,
     log: PathBuf,
+    extra_env: BTreeMap<String, OsString>,
     child: Option<Child>,
 }
 
@@ -41,6 +44,20 @@ impl DaemonProcess {
     /// Returns an error if the sandbox layout or log cannot be created, the
     /// daemon exits early, or it does not bind its socket before timeout.
     pub fn spawn(viz_binary: &Path, sandbox: &SandboxDir) -> Result<Self> {
+        Self::spawn_with_env(viz_binary, sandbox, &BTreeMap::new())
+    }
+
+    /// Spawns `viz_binary server` with selected forwarded environment
+    /// variables in addition to the isolated sandbox environment.
+    ///
+    /// # Errors
+    /// Returns an error if the sandbox layout or log cannot be created, the
+    /// daemon exits early, or it does not bind its socket before timeout.
+    pub fn spawn_with_env(
+        viz_binary: &Path,
+        sandbox: &SandboxDir,
+        extra_env: &BTreeMap<String, OsString>,
+    ) -> Result<Self> {
         sandbox.prepare_layout()?;
         let mut daemon = Self {
             binary: viz_binary.to_path_buf(),
@@ -48,6 +65,7 @@ impl DaemonProcess {
             config: sandbox.config_path(),
             socket: sandbox.default_socket()?,
             log: sandbox.log_path(),
+            extra_env: extra_env.clone(),
             child: None,
         };
         daemon.start()?;
@@ -84,7 +102,9 @@ impl DaemonProcess {
     /// Returns an error if the daemon was not running or cannot be reaped.
     pub fn crash(&mut self) -> Result<()> {
         let mut daemon = self.child.take().context("daemon was not running")?;
-        daemon.kill().context("kill daemon with SIGKILL")?;
+        if send_group_signal(daemon.id(), libc::SIGKILL).is_err() {
+            let _ignored = daemon.kill();
+        }
         daemon.wait().context("reap crashed daemon")?;
         Ok(())
     }
@@ -107,35 +127,48 @@ impl DaemonProcess {
         let Some(mut daemon) = self.child.take() else {
             return;
         };
-        if let Ok(pid) = i32::try_from(daemon.id()) {
-            let _ignored = send_signal(pid, libc::SIGTERM);
-        }
+        let pgid = daemon.id();
+        let _ignored = send_group_signal(pgid, libc::SIGTERM);
         let deadline = Instant::now() + SHUTDOWN;
+        let mut reaped = false;
         loop {
-            match daemon.try_wait() {
-                Ok(Some(_status)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(25));
+            if !reaped {
+                match daemon.try_wait() {
+                    Ok(Some(_status)) => reaped = true,
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
-                _ => break,
             }
+            if reaped && !group_alive(pgid) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        let _ignored = daemon.kill();
-        let _ignored = daemon.wait();
+        if send_group_signal(pgid, libc::SIGKILL).is_err() && !reaped {
+            let _ignored = daemon.kill();
+        }
+        if !reaped {
+            let _ignored = daemon.wait();
+        }
     }
 
-    /// Detaches the running daemon from this handle, returning its PID.
+    /// Detaches the running daemon from this handle, returning its verified
+    /// process identity.
     ///
     /// The process keeps running after the caller exits; stop it later with
     /// [`crate::stop_process`].
     ///
     /// # Errors
-    /// Returns an error if the daemon was not running.
-    pub fn detach(mut self) -> Result<u32> {
+    /// Returns an error if the daemon was not running or its start time
+    /// cannot be captured.
+    pub fn detach(mut self) -> Result<ProcessIdentity> {
         let daemon = self.child.take().context("daemon was not running")?;
-        let pid = daemon.id();
+        let identity = ProcessIdentity::capture(daemon.id())?;
         drop(daemon);
-        Ok(pid)
+        Ok(identity)
     }
 
     fn start(&mut self) -> Result<()> {
@@ -150,6 +183,7 @@ impl DaemonProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().context("clone daemon log")?))
             .stderr(Stdio::from(log));
+        command.process_group(0);
         let child = command
             .spawn()
             .with_context(|| format!("spawn {} server", self.binary.display()))?;
@@ -159,7 +193,7 @@ impl DaemonProcess {
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.binary);
-        configure_command(&self.root, &mut command, &self.binary);
+        configure_command_with_env(&self.root, &mut command, &self.binary, &self.extra_env);
         command
     }
 

@@ -24,6 +24,11 @@ pub const MAX_UNIX_SOCKET_PATH: usize = if cfg!(any(
 /// Environment variable that opts debug builds into the live channel.
 pub const LIVE_ENV: &str = "VIZ_LIVE";
 
+/// Environment variable set to `"1"` to opt a debug build into inherited
+/// `VIZ_CONFIG`/`VIZ_THREAD` overrides (used by `viz-dev shell` and
+/// server-spawned harnesses).
+pub const DEV_SANDBOX_ENV: &str = "VIZ_DEV_SANDBOX";
+
 /// The default location channel for config, state, and runtime paths.
 ///
 /// Debug builds isolate by default under `$XDG_STATE_HOME/viz-dev/dev` so a
@@ -82,6 +87,17 @@ impl Channel {
         }
     }
 
+    /// Whether this build and environment honor inherited `VIZ_CONFIG` and
+    /// `VIZ_THREAD` variables.
+    ///
+    /// Debug builds ignore both unless `VIZ_LIVE=1` or `VIZ_DEV_SANDBOX=1`
+    /// explicitly opts in; release builds always honor them. Explicit
+    /// `--config` paths are unaffected.
+    #[must_use]
+    pub fn honors_inherited_env() -> bool {
+        !cfg!(debug_assertions) || live_requested() || dev_sandbox_requested()
+    }
+
     /// Resolves this channel's config directory.
     ///
     /// # Errors
@@ -125,10 +141,11 @@ impl Channel {
     /// or [`Error::InvalidSocket`] if the resolved path exceeds platform
     /// socket limits.
     pub fn default_socket(self) -> Result<SocketPath> {
-        let runtime = login_runtime_dir();
-        let path = match self {
-            Self::Live => live_socket_path(runtime.as_deref(), &self.state_dir()?),
-            Self::Dev => dev_socket_path(runtime.as_deref(), &dev_root()?),
+        let path = match (self, login_runtime_dir()) {
+            (Self::Live, Some(runtime)) => live_runtime_socket(&runtime),
+            (Self::Live, None) => live_state_socket(&self.state_dir()?),
+            (Self::Dev, Some(runtime)) => dev_runtime_socket(&runtime),
+            (Self::Dev, None) => dev_state_socket(&dev_root()?),
         };
         SocketPath::new(path)
     }
@@ -280,22 +297,32 @@ fn dev_root() -> Result<PathBuf> {
     Ok(xdg("XDG_STATE_HOME", ".local/state")?.join("viz-dev"))
 }
 
-fn live_socket_path(runtime: Option<&Path>, state_dir: &Path) -> PathBuf {
-    runtime.map_or_else(
-        || state_dir.join("rpc.sock"),
-        |dir| dir.join("viz").join("rpc.sock"),
-    )
+fn live_runtime_socket(runtime: &Path) -> PathBuf {
+    runtime.join("viz").join("rpc.sock")
 }
 
-fn dev_socket_path(runtime: Option<&Path>, dev_root: &Path) -> PathBuf {
-    runtime.map_or_else(
-        || dev_root.join("dev").join("rpc.sock"),
-        |dir| dir.join("viz-dev").join("dev.sock"),
-    )
+fn live_state_socket(state_dir: &Path) -> PathBuf {
+    state_dir.join("rpc.sock")
+}
+
+fn dev_runtime_socket(runtime: &Path) -> PathBuf {
+    runtime.join("viz-dev").join("dev.sock")
+}
+
+fn dev_state_socket(dev_root: &Path) -> PathBuf {
+    dev_root.join("dev").join("rpc.sock")
+}
+
+fn env_is_one(key: &str) -> bool {
+    env::var_os(key).is_some_and(|value| value == "1")
 }
 
 fn live_requested() -> bool {
-    env::var_os(LIVE_ENV).is_some_and(|value| value == "1")
+    env_is_one(LIVE_ENV)
+}
+
+fn dev_sandbox_requested() -> bool {
+    env_is_one(DEV_SANDBOX_ENV)
 }
 
 /// Resolves the default local Unix domain socket path shared by server,
@@ -408,7 +435,10 @@ fn xdg(key: &'static str, fallback: &str) -> Result<PathBuf> {
 mod tests {
     use std::path::Path;
 
-    use super::{BuildProfile, Channel, LiveRequested, dev_socket_path, live_socket_path};
+    use super::{
+        BuildProfile, Channel, LiveRequested, dev_runtime_socket, dev_state_socket,
+        live_runtime_socket, live_state_socket,
+    };
 
     #[test]
     fn debug_builds_select_dev_unless_live_is_requested() {
@@ -435,19 +465,16 @@ mod tests {
         let dev_root = Path::new("/state/viz-dev");
         let state = Path::new("/state/viz");
         assert_eq!(
-            dev_socket_path(None, dev_root),
+            dev_state_socket(dev_root),
             Path::new("/state/viz-dev/dev/rpc.sock")
         );
         assert_eq!(
-            dev_socket_path(Some(Path::new("/run/user/1000")), dev_root),
+            dev_runtime_socket(Path::new("/run/user/1000")),
             Path::new("/run/user/1000/viz-dev/dev.sock")
         );
+        assert_eq!(live_state_socket(state), Path::new("/state/viz/rpc.sock"));
         assert_eq!(
-            live_socket_path(None, state),
-            Path::new("/state/viz/rpc.sock")
-        );
-        assert_eq!(
-            live_socket_path(Some(Path::new("/run/user/1000")), state),
+            live_runtime_socket(Path::new("/run/user/1000")),
             Path::new("/run/user/1000/viz/rpc.sock")
         );
     }

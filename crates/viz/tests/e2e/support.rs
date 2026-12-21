@@ -250,6 +250,35 @@ impl Sandbox {
             .with_context(|| format!("run viz {args:?}"))
     }
 
+    pub fn command_output_with_env(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<std::process::Output> {
+        let mut command = self.command(false, args);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
+            .output()
+            .with_context(|| format!("run viz {args:?} with env"))
+    }
+
+    pub fn command_output_without_config(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<std::process::Output> {
+        let mut command = self.base_command();
+        command.args(args);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
+            .output()
+            .with_context(|| format!("run viz {args:?} without --config"))
+    }
+
     pub fn spawn_command(&self, args: &[&str]) -> Result<Child> {
         let mut command = self.command(false, args);
         command

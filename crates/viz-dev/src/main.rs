@@ -1,20 +1,23 @@
 //! Dev-only lifecycle CLI for isolated viz sandboxes (`just dev`).
 
+mod real;
 mod sandbox;
 
 use std::{
     ffi::OsString,
     fs, io,
     path::Path,
-    process::{Command, ExitCode, ExitStatus},
+    process::{Child, Command, ExitCode, ExitStatus},
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use viz_config::DEV_SANDBOX_ENV;
+use viz_testkit::{ProcessIdentity, SignalGuard, TerminationSignal, path_with_viz, signal_process};
 
-use crate::sandbox::{
-    EphemeralSession, Peer, Sandbox, SandboxName, UpOutcome, read_pid, viz_binary,
-};
+use crate::sandbox::{EphemeralSession, Peer, Sandbox, SandboxName, UpOutcome, viz_binary};
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Manage isolated viz development sandboxes")]
@@ -118,23 +121,29 @@ fn run_up(args: &UpArgs) -> Result<ExitCode> {
 }
 
 fn run_tui(args: &SessionArgs) -> Result<ExitCode> {
+    let guard = SignalGuard::install()?;
     let session = acquire_session(args.name.as_deref(), args.peers, args.real, "ephemeral")?;
     let config = session.config_path();
     let mut command = Command::new(viz_binary()?);
     command.arg("--config").arg(config).arg("tui");
     command.env_remove("VIZ_THREAD");
-    let status = command.status().context("run viz tui")?;
+    let mut child = command.spawn().context("run viz tui")?;
+    let status = wait_child(&mut child, &guard, true)?;
     Ok(exit_code(status))
 }
 
 fn run_shell(args: &SessionArgs) -> Result<ExitCode> {
+    let guard = SignalGuard::install()?;
     let session = acquire_session(args.name.as_deref(), args.peers, args.real, "ephemeral")?;
+    let binary = viz_binary()?;
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| OsString::from("/bin/sh"));
     let mut command = Command::new(shell);
     command.env("VIZ_CONFIG", session.config_path());
-    command.env("VIZ_DEV_SANDBOX", session.label());
+    command.env(DEV_SANDBOX_ENV, "1");
+    command.env("PATH", path_with_viz(&binary));
     command.env_remove("VIZ_THREAD");
-    let status = command.status().context("run shell")?;
+    let mut child = command.spawn().context("run shell")?;
+    let status = wait_child(&mut child, &guard, true)?;
     Ok(exit_code(status))
 }
 
@@ -166,9 +175,10 @@ fn run_status(raw_name: &str) -> Result<ExitCode> {
     println!("path:    {}", sandbox.dir().path().display());
     println!("config:  {}", sandbox.config_path().display());
     println!("socket:  {}", sandbox.socket_path()?.display());
-    match sandbox.main_pid()? {
-        Some(pid) => println!(
-            "main:    pid {pid} ({})",
+    match sandbox.main_identity()? {
+        Some(identity) => println!(
+            "main:    pid {} ({})",
+            identity.pid(),
             if running { "running" } else { "stale" }
         ),
         None => println!("main:    stopped"),
@@ -180,11 +190,12 @@ fn run_status(raw_name: &str) -> Result<ExitCode> {
 }
 
 fn print_peer_status(peer: &Peer) -> Result<()> {
-    match read_pid(&peer.pid_path())? {
-        Some(pid) => println!(
-            "{}: pid {pid} ({})",
+    match ProcessIdentity::read(&peer.pid_path())? {
+        Some(identity) => println!(
+            "{}: pid {} ({})",
             peer.name(),
-            if viz_testkit::process_alive(pid) {
+            identity.pid(),
+            if identity.matches_config(&peer.config_path()) {
                 "running"
             } else {
                 "stale"
@@ -266,13 +277,6 @@ impl Session {
             Self::Ephemeral(session) => session.config_path(),
         }
     }
-
-    fn label(&self) -> &str {
-        match self {
-            Self::Existing(sandbox) => sandbox.name().as_str(),
-            Self::Ephemeral(session) => session.label(),
-        }
-    }
 }
 
 fn acquire_session(
@@ -325,4 +329,36 @@ fn exit_code(status: ExitStatus) -> ExitCode {
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .map_or_else(|| ExitCode::from(1), ExitCode::from)
+}
+
+fn wait_child(
+    child: &mut Child,
+    guard: &SignalGuard,
+    forward_interrupt: bool,
+) -> Result<ExitStatus> {
+    let mut forwarded = false;
+    let mut kill_deadline = None;
+    loop {
+        if let Some(status) = child.try_wait().context("poll child process")? {
+            return Ok(status);
+        }
+        if let Some(signal) = guard.take() {
+            let forward = match signal {
+                TerminationSignal::Interrupt => forward_interrupt,
+                TerminationSignal::Terminate => true,
+            };
+            if forward && !forwarded {
+                let _ignored = signal_process(child.id(), signal);
+                forwarded = true;
+                if signal == TerminationSignal::Terminate {
+                    kill_deadline = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+        }
+        if kill_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            let _ignored = child.kill();
+            kill_deadline = None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }

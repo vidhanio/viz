@@ -15,7 +15,7 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
 };
-use viz_config::{ExposeSecret as _, Secret};
+use viz_config::{DEV_SANDBOX_ENV, ExposeSecret as _, Secret};
 use viz_protocol::ThreadSettings;
 
 use crate::Error;
@@ -137,6 +137,7 @@ impl Process {
             command.env(name, value.expose_secret());
         }
         command.envs(env);
+        command.env(DEV_SANDBOX_ENV, "1");
         let spawn_error = |source| Error::Spawn {
             command: harness.command.clone(),
             source,

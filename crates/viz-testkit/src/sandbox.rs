@@ -1,6 +1,7 @@
 //! Private sandbox directories with standard isolated paths.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::{self, DirBuilder, Permissions},
     io,
@@ -167,6 +168,17 @@ impl SandboxDir {
         configure_command(&self.root, command, viz_binary);
     }
 
+    /// Configures `command` with the sandbox's isolated environment plus
+    /// selected forwarded variables (`--real` harness secrets).
+    pub fn configure_command_with_env(
+        &self,
+        command: &mut Command,
+        viz_binary: &Path,
+        extra_env: &BTreeMap<String, OsString>,
+    ) {
+        configure_command_with_env(&self.root, command, viz_binary, extra_env);
+    }
+
     /// Removes the sandbox directory and its contents.
     ///
     /// # Errors
@@ -224,6 +236,15 @@ pub fn prepare_layout(root: &Path) -> Result<()> {
 }
 
 pub fn configure_command(root: &Path, command: &mut Command, viz_binary: &Path) {
+    configure_command_with_env(root, command, viz_binary, &BTreeMap::new());
+}
+
+pub fn configure_command_with_env(
+    root: &Path,
+    command: &mut Command,
+    viz_binary: &Path,
+    extra_env: &BTreeMap<String, OsString>,
+) {
     command.current_dir(root.join("work"));
     command.env_clear();
     command.env("HOME", root.join("home"));
@@ -235,9 +256,33 @@ pub fn configure_command(root: &Path, command: &mut Command, viz_binary: &Path) 
     for (name, value) in coverage_env() {
         command.env(name, value);
     }
+    for (name, value) in extra_env {
+        if !is_reserved_env(name) {
+            command.env(name, value);
+        }
+    }
 }
 
-fn path_with_viz(viz_binary: &Path) -> OsString {
+/// Whether `name` is reserved by the sandbox environment and must never be
+/// overridden by forwarded `--real` harness variables.
+#[must_use]
+pub fn is_reserved_env(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME"
+            | "PATH"
+            | "LLVM_PROFILE_FILE"
+            | "VIZ_CONFIG"
+            | "VIZ_THREAD"
+            | "VIZ_DEV_SANDBOX"
+            | "VIZ_LIVE"
+    ) || name.starts_with("XDG_")
+        || name.starts_with("CARGO_LLVM_COV")
+}
+
+/// Prepends the `viz` binary's directory to the inherited `$PATH`.
+#[must_use]
+pub fn path_with_viz(viz_binary: &Path) -> OsString {
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let dirs = viz_binary
         .parent()

@@ -5,7 +5,7 @@ use std::{
 };
 
 use viz_client::ClientConfig;
-use viz_config::{Component, Environment, THREAD_ENV};
+use viz_config::{Channel, Component, Environment, THREAD_ENV};
 use viz_protocol::{
     Hello, PROTOCOL_VERSION, Request, Response, ThreadId, ThreadRef, WorkspaceSnapshot,
 };
@@ -76,7 +76,13 @@ impl Context {
     }
 
     /// The thread whose harness runs this command, from `$VIZ_THREAD`.
+    ///
+    /// Debug builds ignore inherited thread variables unless `VIZ_LIVE=1` or
+    /// `VIZ_DEV_SANDBOX=1` opts in.
     fn harness_thread() -> Result<Option<ThreadId>> {
+        if !Channel::honors_inherited_env() {
+            return Ok(None);
+        }
         let Some(value) = std::env::var_os(THREAD_ENV) else {
             return Ok(None);
         };

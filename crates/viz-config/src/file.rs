@@ -3,12 +3,13 @@
 //! Every component reads the same file and deserializes only its own top-level
 //! table: `[server]`, `[bots]`, or the shared `[client]` table. The file
 //! location is, in order: an
-//! explicit `--config` path, [`CONFIG_ENV`] (`$VIZ_CONFIG`), then the default
+//! explicit `--config` path, [`CONFIG_ENV`] (`$VIZ_CONFIG`, honored in debug
+//! builds only when `VIZ_LIVE=1` or `VIZ_DEV_SANDBOX=1`), then the default
 //! channel config path: `$XDG_CONFIG_HOME/viz/config.toml` in release builds,
 //! or `$XDG_STATE_HOME/viz-dev/dev/config.toml` in debug builds unless
 //! `VIZ_LIVE=1` (see [`crate::Channel`]). A missing default file or missing
-//! table yields defaults; an explicit `--config` or `$VIZ_CONFIG` path that
-//! does not exist returns an error.
+//! table yields defaults; an explicit `--config` or honored `$VIZ_CONFIG`
+//! path that does not exist returns an error.
 
 use std::{
     fs,
@@ -49,7 +50,7 @@ enum ConfigPath {
 }
 
 impl ConfigPath {
-    /// Resolves the file without opening it: explicit path, then
+    /// Resolves the file without opening it: explicit path, then honored
     /// [`CONFIG_ENV`], then the default under the config directory.
     ///
     /// # Errors
@@ -58,10 +59,12 @@ impl ConfigPath {
         if let Some(path) = explicit {
             return Ok(Self::Explicit(path.to_path_buf()));
         }
-        match var(CONFIG_ENV) {
-            Some(path) => Ok(Self::Explicit(path)),
-            None => Ok(Self::Default(Channel::current().config_path()?)),
+        if Channel::honors_inherited_env()
+            && let Some(path) = var(CONFIG_ENV)
+        {
+            return Ok(Self::Explicit(path));
         }
+        Ok(Self::Default(Channel::current().config_path()?))
     }
 
     fn as_path(&self) -> &Path {

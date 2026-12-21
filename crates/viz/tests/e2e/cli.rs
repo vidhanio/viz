@@ -601,6 +601,107 @@ fn git(work: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers config env, thread env, explicit config, and both opt-in paths"
+)]
+fn debug_build_ignores_inherited_viz_config_and_thread_without_opt_in() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+    let config = sandbox.config_path().to_str().context("config UTF-8")?;
+
+    let inherited = sandbox.command_output_without_config(
+        &["--json", "thread", "list"],
+        &[("VIZ_CONFIG", config), ("VIZ_THREAD", &thread)],
+    )?;
+    if cfg!(debug_assertions) {
+        ensure!(
+            !inherited.status.success(),
+            "debug build must ignore inherited VIZ_CONFIG; stdout: {} stderr: {}",
+            String::from_utf8_lossy(&inherited.stdout),
+            String::from_utf8_lossy(&inherited.stderr)
+        );
+    } else {
+        ensure!(
+            inherited.status.success(),
+            "release build honors inherited VIZ_CONFIG; stderr: {}",
+            String::from_utf8_lossy(&inherited.stderr)
+        );
+    }
+
+    let opted_in = sandbox.command_output_without_config(
+        &["--json", "thread", "list"],
+        &[("VIZ_CONFIG", config), ("VIZ_DEV_SANDBOX", "1")],
+    )?;
+    ensure!(
+        opted_in.status.success(),
+        "VIZ_DEV_SANDBOX=1 must honor inherited VIZ_CONFIG; stderr: {}",
+        String::from_utf8_lossy(&opted_in.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&opted_in.stdout)?;
+    ensure!(
+        listed
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == json!(thread))),
+        "opted-in list missing thread: {listed}"
+    );
+
+    let explicit = sandbox.command_output_with_env(
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--title",
+            "Ignored parent",
+            "task",
+        ],
+        &[("VIZ_THREAD", &thread)],
+    )?;
+    if cfg!(debug_assertions) {
+        ensure!(
+            !explicit.status.success(),
+            "debug build must ignore inherited VIZ_THREAD without opt-in"
+        );
+        let stderr = String::from_utf8_lossy(&explicit.stderr);
+        ensure!(
+            stderr.contains("no thread given"),
+            "unexpected stderr: {stderr}"
+        );
+    } else {
+        ensure!(
+            explicit.status.success(),
+            "release build honors inherited VIZ_THREAD; stderr: {}",
+            String::from_utf8_lossy(&explicit.stderr)
+        );
+    }
+
+    let explicit_opt_in = sandbox.command_output_with_env(
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--title",
+            "Opt-in parent",
+            "task",
+        ],
+        &[("VIZ_THREAD", &thread), ("VIZ_DEV_SANDBOX", "1")],
+    )?;
+    ensure!(
+        explicit_opt_in.status.success(),
+        "VIZ_DEV_SANDBOX=1 must honor inherited VIZ_THREAD; stderr: {}",
+        String::from_utf8_lossy(&explicit_opt_in.stderr)
+    );
+    let spawned: Value = serde_json::from_slice(&explicit_opt_in.stdout)?;
+    ensure_eq(
+        &spawned["parent"]["thread_id"],
+        &json!(thread),
+        "spawned parent",
+    )?;
+    Ok(())
+}
+
 fn ensure_eq<T: PartialEq + std::fmt::Debug>(left: &T, right: &T, what: &str) -> Result<()> {
     ensure!(left == right, "{what}: expected {right:?}, got {left:?}");
     Ok(())

@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fmt,
     fs::{self, DirBuilder, Permissions},
     io,
@@ -14,11 +15,13 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use viz_config::Channel;
+use viz_config::MAX_UNIX_SOCKET_PATH;
 use viz_testkit::{
-    DaemonProcess, HarnessConfig, SandboxConfig, SandboxDir, current_uid, echo_harness,
-    process_alive, stop_process,
+    DaemonProcess, HarnessConfig, ProcessIdentity, SandboxConfig, SandboxDir, current_uid,
+    echo_harness, stop_process,
 };
+
+use crate::real::load_real_harnesses;
 
 const PEER_LIMIT: usize = 32;
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -108,6 +111,12 @@ impl Peer {
     pub fn log_path(&self) -> PathBuf {
         self.dir.log_path()
     }
+
+    /// Peer `config.toml`.
+    #[must_use]
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.config_path()
+    }
 }
 
 /// A sandbox directory and its configuration.
@@ -119,12 +128,32 @@ pub struct Sandbox {
 
 impl Sandbox {
     /// Resolves the on-disk path for a named sandbox.
+    ///
+    /// Long names (or long runtime directories) that would push a peer socket
+    /// over [`MAX_UNIX_SOCKET_PATH`] fall back to a stable short-hash path.
     #[must_use]
     pub fn named_path(name: &SandboxName) -> PathBuf {
-        absolute_env_path("XDG_RUNTIME_DIR").map_or_else(
+        let hash = short_hash(name.as_str());
+        let runtime_base =
+            absolute_env_path("XDG_RUNTIME_DIR").map(|runtime| runtime.join("viz-dev"));
+        let normal = runtime_base.as_ref().map_or_else(
             || PathBuf::from("/tmp").join(format!("viz-dev-{}-{}", current_uid(), name.as_str())),
-            |runtime| runtime.join("viz-dev").join(name.as_str()),
-        )
+            |base| base.join(name.as_str()),
+        );
+        if root_fits(&normal) {
+            return normal;
+        }
+        if let Some(base) = &runtime_base {
+            let short = base.join(format!("s-{hash}"));
+            if root_fits(&short) {
+                return short;
+            }
+        }
+        let tmp_short = PathBuf::from("/tmp").join(format!("viz-dev-{}-{hash}", current_uid()));
+        if root_fits(&tmp_short) {
+            return tmp_short;
+        }
+        PathBuf::from("/tmp").join(format!("v-{hash}"))
     }
 
     /// Whether a named sandbox directory exists.
@@ -168,12 +197,22 @@ impl Sandbox {
     /// Returns an error if the directory cannot be created or its socket path
     /// exceeds the platform limit.
     pub fn ephemeral(name: SandboxName) -> Result<Self> {
+        let hash = short_hash(name.as_str());
+        let normal_prefix = format!("ephemeral-{}-", name.as_str());
+        let short_prefix = format!("e-{hash}-");
         let dir = if let Some(runtime) = absolute_env_path("XDG_RUNTIME_DIR") {
             let base = runtime.join("viz-dev");
-            ensure_private_dir(&base)?;
-            SandboxDir::ephemeral_in(&base, &format!("ephemeral-{}-", name.as_str()))?
+            if ephemeral_socket_fits(&base, &normal_prefix) {
+                ensure_private_dir(&base)?;
+                SandboxDir::ephemeral_in(&base, &normal_prefix)?
+            } else if ephemeral_socket_fits(&base, &short_prefix) {
+                ensure_private_dir(&base)?;
+                SandboxDir::ephemeral_in(&base, &short_prefix)?
+            } else {
+                ephemeral_in_tmp(&hash)?
+            }
         } else {
-            SandboxDir::ephemeral_in(Path::new("/tmp"), &format!("viz-dev-{}-", current_uid()))?
+            ephemeral_in_tmp(&hash)?
         };
         Ok(Self { name, dir })
     }
@@ -216,23 +255,24 @@ impl Sandbox {
         self.dir.path().join("server.pid")
     }
 
-    /// Reads the recorded main daemon PID, if any.
+    /// Reads the recorded main daemon identity, if any.
     ///
     /// # Errors
-    /// Returns an error if the PID file is unreadable or malformed.
-    pub fn main_pid(&self) -> Result<Option<u32>> {
-        read_pid(&self.pid_path())
+    /// Returns an error if the metadata file is unreadable or malformed.
+    pub fn main_identity(&self) -> Result<Option<ProcessIdentity>> {
+        ProcessIdentity::read(&self.pid_path())
     }
 
-    /// Whether the main daemon is alive and accepting socket connections.
+    /// Whether the main daemon is owned by this sandbox and accepting socket
+    /// connections.
     ///
     /// # Errors
-    /// Returns an error if the PID or socket path cannot be resolved.
+    /// Returns an error if the metadata or socket path cannot be resolved.
     pub fn is_running(&self) -> Result<bool> {
-        let Some(pid) = self.main_pid()? else {
+        let Some(identity) = self.main_identity()? else {
             return Ok(false);
         };
-        if !process_alive(pid) {
+        if !identity.matches_config(&self.config_path()) {
             return Ok(false);
         }
         Ok(UnixStream::connect(self.socket_path()?).is_ok())
@@ -281,18 +321,23 @@ impl Sandbox {
         }
         self.stop_all()?;
         let started = self.start_daemons(peers, real)?;
-        let main_pid = started
+        let identities = started
             .daemons
-            .last()
-            .and_then(DaemonProcess::pid)
-            .context("main daemon pid")?;
-        for (peer, daemon) in started.peers.iter().zip(started.daemons.iter()) {
-            let pid = daemon.pid().context("peer daemon pid")?;
-            write_pid(&peer.pid_path(), pid)?;
+            .iter()
+            .map(|daemon| {
+                let pid = daemon.pid().context("daemon pid")?;
+                ProcessIdentity::capture(pid)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (peer, identity) in started.peers.iter().zip(identities.iter()) {
+            identity.write(&peer.pid_path())?;
         }
-        write_pid(&self.pid_path(), main_pid)?;
+        identities
+            .last()
+            .context("main daemon identity")?
+            .write(&self.pid_path())?;
         for daemon in started.daemons {
-            let _pid = daemon.detach()?;
+            let _identity = daemon.detach()?;
         }
         Ok(UpOutcome::Started)
     }
@@ -315,25 +360,27 @@ impl Sandbox {
     /// cleaned up.
     pub fn stop_all(&self) -> Result<()> {
         let mut targets = Vec::new();
-        if let Some(pid) = self.main_pid()? {
+        if let Some(identity) = self.main_identity()? {
             targets.push(StopTarget {
-                pid,
+                identity,
                 pid_path: self.pid_path(),
                 socket_path: self.socket_path().ok(),
+                config_path: self.config_path(),
             });
         }
         for peer in self.existing_peers()? {
-            if let Some(pid) = read_pid(&peer.pid_path())? {
+            if let Some(identity) = ProcessIdentity::read(&peer.pid_path())? {
                 targets.push(StopTarget {
-                    pid,
+                    identity,
                     pid_path: peer.pid_path(),
                     socket_path: peer.dir().default_socket().ok(),
+                    config_path: peer.config_path(),
                 });
             }
         }
         let mut first_error = None;
         for target in targets {
-            match stop_process(target.pid, STOP_GRACE) {
+            match stop_process(target.identity, &target.config_path, STOP_GRACE) {
                 Ok(()) => {
                     remove_if_exists(&target.pid_path)?;
                     if let Some(socket_path) = target.socket_path {
@@ -378,27 +425,30 @@ impl Sandbox {
     }
 
     fn start_daemons(&self, peers: usize, real: bool) -> Result<StartedDaemons> {
-        let peer_dirs = self.write_configs(peers, real)?;
+        let prepared = self.write_configs(peers, real)?;
         let binary = viz_binary()?;
         let mut daemons = Vec::new();
-        for peer in &peer_dirs {
-            daemons.push(DaemonProcess::spawn(&binary, peer.dir())?);
+        for peer in &prepared.peers {
+            daemons.push(DaemonProcess::spawn_with_env(
+                &binary,
+                peer.dir(),
+                &prepared.forwarded_env,
+            )?);
         }
-        daemons.push(DaemonProcess::spawn(&binary, &self.dir)?);
+        daemons.push(DaemonProcess::spawn_with_env(
+            &binary,
+            &self.dir,
+            &prepared.forwarded_env,
+        )?);
         Ok(StartedDaemons {
-            peers: peer_dirs,
+            peers: prepared.peers,
             daemons,
         })
     }
 
-    fn write_configs(&self, peers: usize, real: bool) -> Result<Vec<Peer>> {
-        let real_harnesses = if real {
-            load_real_harnesses()?
-        } else {
-            BTreeMap::new()
-        };
+    fn write_configs(&self, peers: usize, real: bool) -> Result<PreparedConfigs> {
+        let real_harnesses = load_real_harnesses(real)?;
         let desired: Vec<String> = (1..peers).map(|index| format!("peer{index}")).collect();
-        self.cleanup_extra_peers(&desired)?;
         let mut peer_dirs = Vec::new();
         for name in &desired {
             let dir = SandboxDir::named(self.peers_dir().join(name))?;
@@ -410,38 +460,16 @@ impl Sandbox {
         let mut endpoints = Vec::new();
         for peer in &peer_dirs {
             let socket = peer.dir().default_socket()?;
-            let config = build_config(peer.dir(), peer.name(), &real_harnesses, &[])?;
+            let config = build_config(peer.dir(), peer.name(), &real_harnesses.configs, &[])?;
             config.write(&peer.dir().config_path())?;
             endpoints.push((peer.name().to_owned(), socket));
         }
-        let main_config = build_config(&self.dir, "dev", &real_harnesses, &endpoints)?;
+        let main_config = build_config(&self.dir, "dev", &real_harnesses.configs, &endpoints)?;
         main_config.write(&self.config_path())?;
-        Ok(peer_dirs)
-    }
-
-    fn cleanup_extra_peers(&self, desired: &[String]) -> Result<()> {
-        let peers_dir = self.peers_dir();
-        let entries = match fs::read_dir(&peers_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("read peers directory {}", peers_dir.display()));
-            }
-        };
-        for entry in entries {
-            let entry = entry.with_context(|| format!("read {}", peers_dir.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if desired.iter().any(|wanted| wanted == &name) {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                fs::remove_dir_all(&path)
-                    .with_context(|| format!("remove stale peer {}", path.display()))?;
-            }
-        }
-        Ok(())
+        Ok(PreparedConfigs {
+            peers: peer_dirs,
+            forwarded_env: real_harnesses.forwarded_env,
+        })
     }
 }
 
@@ -463,12 +491,6 @@ impl EphemeralSession {
     #[must_use]
     pub fn config_path(&self) -> PathBuf {
         self.sandbox.config_path()
-    }
-
-    /// Sandbox label for `$VIZ_DEV_SANDBOX`.
-    #[must_use]
-    pub fn label(&self) -> &str {
-        self.sandbox.name().as_str()
     }
 }
 
@@ -503,27 +525,9 @@ pub fn viz_binary() -> Result<PathBuf> {
     Ok(sibling)
 }
 
-/// Reads a PID file, returning `None` when it does not exist.
-///
-/// # Errors
-/// Returns an error if the file is unreadable or malformed.
-pub fn read_pid(path: &Path) -> Result<Option<u32>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read PID file {}", path.display()));
-        }
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let pid: u32 = trimmed
-        .parse()
-        .with_context(|| format!("parse PID file {}", path.display()))?;
-    ensure!(pid > 0, "PID file {} contains zero", path.display());
-    Ok(Some(pid))
+struct PreparedConfigs {
+    peers: Vec<Peer>,
+    forwarded_env: BTreeMap<String, OsString>,
 }
 
 struct StartedDaemons {
@@ -532,9 +536,10 @@ struct StartedDaemons {
 }
 
 struct StopTarget {
-    pid: u32,
+    identity: ProcessIdentity,
     pid_path: PathBuf,
     socket_path: Option<PathBuf>,
+    config_path: PathBuf,
 }
 
 fn validate_peers(peers: usize) -> Result<()> {
@@ -562,93 +567,6 @@ fn build_config(
         builder = builder.peer(name.clone(), endpoint);
     }
     Ok(builder.build())
-}
-
-fn load_real_harnesses() -> Result<BTreeMap<String, HarnessConfig>> {
-    let path = Channel::Live.config_path()?;
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read live config {}", path.display()));
-        }
-    };
-    let document: toml::Table =
-        toml::from_str(&text).with_context(|| format!("parse live config {}", path.display()))?;
-    let Some(harnesses) = document
-        .get("server")
-        .and_then(toml::Value::as_table)
-        .and_then(|server| server.get("harnesses"))
-    else {
-        return Ok(BTreeMap::new());
-    };
-    let harnesses = harnesses
-        .as_table()
-        .with_context(|| format!("[server.harnesses] in {} must be a table", path.display()))?;
-    let mut result = BTreeMap::new();
-    for (id, value) in harnesses {
-        let config = parse_harness(id, value)
-            .with_context(|| format!("invalid harness {id} in {}", path.display()))?;
-        result.insert(id.clone(), config);
-    }
-    Ok(result)
-}
-
-fn parse_harness(id: &str, value: &toml::Value) -> Result<HarnessConfig> {
-    let table = value
-        .as_table()
-        .with_context(|| format!("harness {id} must be a table"))?;
-    for key in table.keys() {
-        ensure!(
-            matches!(
-                key.as_str(),
-                "name" | "command" | "args" | "env" | "settings"
-            ),
-            "unknown harness field {key:?}"
-        );
-    }
-    let command = table
-        .get("command")
-        .and_then(toml::Value::as_str)
-        .with_context(|| format!("harness {id} needs a string command"))?;
-    let name = match table.get("name") {
-        Some(value) => Some(
-            value
-                .as_str()
-                .with_context(|| format!("harness {id} name must be a string"))?
-                .to_owned(),
-        ),
-        None => None,
-    };
-    let args = match table.get("args") {
-        Some(value) => value
-            .as_array()
-            .with_context(|| format!("harness {id} args must be an array"))?
-            .iter()
-            .map(|arg| {
-                arg.as_str()
-                    .map(str::to_owned)
-                    .with_context(|| format!("harness {id} args must be strings"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        None => Vec::new(),
-    };
-    let env = match table.get("env") {
-        Some(value) => value
-            .as_table()
-            .with_context(|| format!("harness {id} env must be a table"))?
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
-        None => BTreeMap::new(),
-    };
-    Ok(HarnessConfig {
-        name,
-        command: command.to_owned(),
-        args,
-        env,
-        settings: table.get("settings").cloned(),
-    })
 }
 
 fn absolute_env_path(key: &str) -> Option<PathBuf> {
@@ -680,11 +598,6 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("make directory private {}", path.display()))
 }
 
-fn write_pid(path: &Path, pid: u32) -> Result<()> {
-    fs::write(path, format!("{pid}\n"))
-        .with_context(|| format!("write PID file {}", path.display()))
-}
-
 fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -703,4 +616,34 @@ fn peer_index(name: &str) -> usize {
     name.strip_prefix("peer")
         .and_then(|suffix| suffix.parse().ok())
         .unwrap_or(usize::MAX)
+}
+
+fn short_hash(value: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn root_fits(root: &Path) -> bool {
+    let socket = root
+        .join("peers")
+        .join(format!("peer{}", PEER_LIMIT - 1))
+        .join("rpc.sock");
+    socket.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH
+}
+
+fn ephemeral_socket_fits(parent: &Path, prefix: &str) -> bool {
+    let socket = parent.join(format!("{prefix}xxxxxxxx")).join("rpc.sock");
+    socket.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH
+}
+
+fn ephemeral_in_tmp(hash: &str) -> Result<SandboxDir> {
+    let normal = format!("viz-dev-{}-{hash}-", current_uid());
+    if ephemeral_socket_fits(Path::new("/tmp"), &normal) {
+        return SandboxDir::ephemeral_in(Path::new("/tmp"), &normal);
+    }
+    SandboxDir::ephemeral_in(Path::new("/tmp"), &format!("v-{hash}-"))
 }

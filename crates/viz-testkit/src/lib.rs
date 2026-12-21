@@ -14,6 +14,9 @@ pub use crate::{
     },
     daemon::DaemonProcess,
     fixture::{coverage_env, echo_acp_path, echo_harness},
-    process::{current_uid, process_alive, stop_process},
-    sandbox::SandboxDir,
+    process::{
+        ProcessIdentity, SignalGuard, TerminationSignal, current_uid, group_alive, process_alive,
+        process_start_time, signal_process, stop_process,
+    },
+    sandbox::{SandboxDir, is_reserved_env, path_with_viz},
 };

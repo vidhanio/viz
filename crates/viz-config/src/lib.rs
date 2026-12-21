@@ -15,8 +15,8 @@ pub use crate::{
     error::{Error, Result},
     file::{CONFIG_ENV, Component, ConfigFile, THREAD_ENV, config_path, pinned_repos},
     paths::{
-        Channel, ConfigRoot, LIVE_ENV, MAX_UNIX_SOCKET_PATH, SocketPath, StateRoot, default_socket,
-        runtime_dir,
+        Channel, ConfigRoot, DEV_SANDBOX_ENV, LIVE_ENV, MAX_UNIX_SOCKET_PATH, SocketPath,
+        StateRoot, default_socket, runtime_dir,
     },
     secret::{MAX_SECRET_BYTES, ResolveSecretError, Secret},
 };
