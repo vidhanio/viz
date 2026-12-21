@@ -1,5 +1,8 @@
 //! Turns ACP traffic into [`HarnessEvent`]s in the order the harness sent it.
 mod questions;
+#[cfg(test)]
+#[path = "adapter/tests.rs"]
+mod tests;
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
@@ -115,6 +118,13 @@ pub enum Stage {
     Ready(Origin),
 }
 #[derive(Debug)]
+enum TurnState {
+    Idle,
+    Active {
+        questions: Option<CancellationToken>,
+    },
+}
+#[derive(Debug)]
 pub enum Inbound {
     Update(SessionUpdate),
     AttachCancel {
@@ -165,8 +175,7 @@ pub struct Adapter {
     compactions: HashMap<CompactionId, Compacting>,
     usage: Usage,
     baseline: Option<Tokens>,
-    turn_cancel: Option<CancellationToken>,
-    question_cancel: Option<CancellationToken>,
+    turn: TurnState,
     open_questions: Vec<RequestId>,
     done: bool,
 }
@@ -190,8 +199,7 @@ impl Adapter {
             compactions: HashMap::new(),
             usage: Usage::default(),
             baseline: None,
-            turn_cancel: None,
-            question_cancel: None,
+            turn: TurnState::Idle,
             open_questions: Vec::new(),
             done: false,
         };
@@ -277,9 +285,7 @@ impl Adapter {
             return;
         }
         self.stop.cancel();
-        if let Some(turn) = self.turn_cancel.take() {
-            turn.cancel();
-        }
+        self.end_turn_state();
         self.open_questions.clear();
         self.open_tools.clear();
         self.cancel = CancelState::Idle;
@@ -312,8 +318,9 @@ impl Adapter {
             Inbound::Permission(request, responder) => self.permission(request, responder),
             Inbound::Elicitation(request, responder) => self.elicitation(request, responder),
             Inbound::TurnStarted => {
-                self.turn_cancel = Some(CancellationToken::new());
-                self.question_cancel = Some(CancellationToken::new());
+                self.turn = TurnState::Active {
+                    questions: Some(CancellationToken::new()),
+                };
                 self.open_tools.clear();
                 self.cancel = CancelState::Idle;
             }
@@ -343,7 +350,9 @@ impl Adapter {
     }
 
     fn withdraw_questions(&mut self) {
-        if let Some(questions) = self.question_cancel.take() {
+        if let TurnState::Active { questions } = &mut self.turn
+            && let Some(questions) = questions.take()
+        {
             questions.cancel();
         }
         for id in std::mem::take(&mut self.open_questions) {
@@ -354,8 +363,16 @@ impl Adapter {
         }
     }
 
+    fn end_turn_state(&mut self) {
+        if let TurnState::Active { questions } = std::mem::replace(&mut self.turn, TurnState::Idle)
+            && let Some(questions) = questions
+        {
+            questions.cancel();
+        }
+    }
+
     fn cancel(&mut self, mode: CancelMode) {
-        if self.turn_cancel.is_none() || self.done {
+        if !matches!(self.turn, TurnState::Active { .. }) || self.done {
             return;
         }
         match mode {
@@ -683,6 +700,7 @@ impl Adapter {
 
     fn end_turn(&mut self, end: TurnEnd, tokens: Option<Tokens>) {
         self.withdraw_questions();
+        self.end_turn_state();
         if self.done {
             return;
         }
@@ -699,8 +717,6 @@ impl Adapter {
             self.fail(OVERLOAD.to_owned());
             return;
         }
-        self.turn_cancel = None;
-        self.question_cancel = None;
         self.gate.finish();
         if self
             .events

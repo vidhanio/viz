@@ -247,7 +247,7 @@ impl Probe {
             .await
             .map_err(|_error| Diagnostic::Fixed("CLI failed"))?
             .map_err(|_error| Diagnostic::Fixed("CLI failed"))?;
-        group.0 = None;
+        group.disarm();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let parsed = parse::antigravity(&stdout);
         if matches!(parsed, Ok(ProbedUsage::Unsupported { .. })) {
@@ -410,6 +410,14 @@ fn spawn_probe(
 }
 
 struct ProcessGroup(Option<rustix::process::Pid>);
+
+impl ProcessGroup {
+    /// Disarm after the child is reaped so its recycled PID/group cannot be
+    /// signalled.
+    const fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {

@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::NoticeLevel;
 
-use super::{Adapter, HarnessEvent, Inbound, Stage};
+use super::{Adapter, HarnessEvent, Inbound, Stage, TurnState};
 use crate::{PendingQuestion, question::Form, turn::WeakInbox};
 
 impl Adapter {
@@ -34,13 +34,15 @@ impl Adapter {
     /// Whether a turn is still active for tool tracking, even after its
     /// questions were withdrawn for a tool-safe cancellation.
     pub(super) const fn turn_active(&self) -> bool {
-        self.turn_cancel.is_some() && !self.done
+        matches!(self.turn, TurnState::Active { .. }) && !self.done
     }
 
     /// A cancellation token for the active turn's question eligibility.
     fn active_question(&self) -> Option<CancellationToken> {
-        self.turn_cancel.as_ref()?;
-        self.question_cancel
+        let TurnState::Active { questions } = &self.turn else {
+            return None;
+        };
+        questions
             .as_ref()
             .filter(|token| !token.is_cancelled())
             .cloned()
@@ -56,7 +58,7 @@ impl Adapter {
         let Some(questions) = self.active_question() else {
             let reason = if !matches!(self.stage, Stage::Ready(_)) {
                 "before the session was open"
-            } else if self.turn_cancel.is_none() {
+            } else if !matches!(self.turn, TurnState::Active { .. }) {
                 "outside a running turn"
             } else {
                 "after the turn was cancelled"

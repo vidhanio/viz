@@ -259,27 +259,6 @@ impl HarnessOption {
     }
 }
 
-/// Finds a model option, preferring explicit categories and then uncategorized
-/// model identifiers.
-#[must_use]
-pub fn find_model_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    HarnessOption::find_model_option(options)
-}
-
-/// Finds a thinking option, preferring explicit categories and then
-/// uncategorized thinking identifiers.
-#[must_use]
-pub fn find_thinking_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    HarnessOption::find_thinking_option(options)
-}
-
-/// Finds a mode option, preferring explicit categories and then uncategorized
-/// mode identifiers.
-#[must_use]
-pub fn find_mode_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    HarnessOption::find_mode_option(options)
-}
-
 /// Semantic category for a [`HarnessOption`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -277,7 +277,6 @@ struct Actor {
     slash_commands: Vec<SlashCommand>,
     cancel: CancellationToken,
     bus: ThreadBus,
-    exited: bool,
     exit_reason: Option<String>,
 }
 

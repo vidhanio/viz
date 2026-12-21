@@ -191,7 +191,6 @@ impl Registry {
             slash_commands: Vec::new(),
             cancel: self.cancel.clone(),
             bus: self.bus.clone(),
-            exited: false,
             exit_reason: None,
         };
         self.tasks.clone().spawn(actor.run());

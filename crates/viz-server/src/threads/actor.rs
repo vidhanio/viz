@@ -113,7 +113,7 @@ impl Actor {
                 self.sync_idle_registration();
             }
             self.publish_summary().await;
-            if self.exited {
+            if self.exit_reason.is_some() {
                 break;
             }
         }

@@ -356,7 +356,6 @@ impl Actor {
             message: message.clone(),
         });
         self.exit_reason = Some(message);
-        self.exited = true;
     }
 
     pub(super) async fn update(

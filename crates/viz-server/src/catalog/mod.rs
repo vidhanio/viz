@@ -243,15 +243,19 @@ impl HarnessEntry {
     /// the model's current thinking knowledge.
     pub(super) fn valid_default_thinking(&self, model: &str) -> Option<&str> {
         let value = self.model_default_thinking.get(model)?;
-        match self.info.model_thinking.get(model) {
-            Some(Knowledge::Known(choices))
-                if !choices.iter().any(|choice| choice.value == *value) =>
-            {
-                None
-            }
-            Some(Knowledge::Unsupported) => None,
-            Some(Knowledge::Known(_) | Knowledge::Unknown) | None => Some(value),
-        }
+        thinking_knowledge_allows(self.info.model_thinking.get(model), value)
+            .then_some(value.as_str())
+    }
+}
+
+fn thinking_knowledge_allows(
+    knowledge: Option<&Knowledge<Vec<OptionChoice>>>,
+    value: &str,
+) -> bool {
+    match knowledge {
+        Some(Knowledge::Known(choices)) => choices.iter().any(|choice| choice.value == value),
+        Some(Knowledge::Unsupported) => false,
+        Some(Knowledge::Unknown) | None => true,
     }
 }
 
@@ -259,11 +263,7 @@ fn prune_model_default_thinking(entry: &mut HarnessEntry) {
     let model_thinking = &entry.info.model_thinking;
     entry
         .model_default_thinking
-        .retain(|model, value| match model_thinking.get(model) {
-            Some(Knowledge::Known(choices)) => choices.iter().any(|choice| &choice.value == value),
-            Some(Knowledge::Unsupported) => false,
-            Some(Knowledge::Unknown) | None => true,
-        });
+        .retain(|model, value| thinking_knowledge_allows(model_thinking.get(model), value));
 }
 
 async fn wait_probe(rx: &mut watch::Receiver<bool>) {

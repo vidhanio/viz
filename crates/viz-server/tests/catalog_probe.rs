@@ -728,31 +728,23 @@ async fn loud_live_reconcile_failure_fails_turn_and_marks_catalog_stale() {
         "catalog discovery restores echo; the live session tries deep and is rejected"
     );
 
-    let snapshot = workspace_snapshot(&client).await;
-    let echo = find_harness(&snapshot.harnesses, "echo");
-    assert!(
-        matches!(&echo.probe_state, HarnessProbeState::Stale { message }
-            if message.contains("rejected") && message.contains("deep")),
-        "{:?}",
-        echo.probe_state
-    );
-    assert!(!echo.options.is_empty(), "stale retains observed options");
-    assert!(matches!(
-        echo.model_thinking.get("deep"),
-        Some(Knowledge::Known(_))
-    ));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let stale = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(!remaining.is_zero(), "no stale harness catalog event");
         let changed = next_harnesses_changed(&mut events, remaining).await;
-        if matches!(
-            find_harness(&changed, "echo").probe_state,
-            HarnessProbeState::Stale { .. }
-        ) {
-            break;
+        let echo = find_harness(&changed, "echo").clone();
+        if matches!(&echo.probe_state, HarnessProbeState::Stale { message }
+            if message.contains("rejected") && message.contains("deep"))
+        {
+            break echo;
         }
-    }
+    };
+    assert!(!stale.options.is_empty(), "stale retains observed options");
+    assert!(matches!(
+        stale.model_thinking.get("deep"),
+        Some(Knowledge::Known(_))
+    ));
     server.shutdown().await;
 }
 
