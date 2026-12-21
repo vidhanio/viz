@@ -16,6 +16,7 @@ disallowed-methods = [
   { path = "sqlx::Connection::begin_with", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
   { path = "sqlx::Connection::transaction", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
   { path = "sqlx::Acquire::begin", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
+  { path = "sqlx::Transaction::begin", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
   { path = "sqlx::query", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
   { path = "sqlx::query_as", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
   { path = "sqlx::query_scalar", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },

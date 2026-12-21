@@ -14,11 +14,9 @@ db-prepare:
     backup="$tmp/sqlx-backup"
     cleanup() {
       status=$?
-      if [ "$status" -ne 0 ]; then
+      if [ "$status" -ne 0 ] && [ -d "$backup" ]; then
         rm -rf .sqlx
-        if [ -d "$backup" ]; then
-          mv "$backup" .sqlx
-        fi
+        mv "$backup" .sqlx
       fi
       rm -rf "$tmp"
       exit "$status"
