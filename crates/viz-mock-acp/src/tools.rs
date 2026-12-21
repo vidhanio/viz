@@ -11,15 +11,31 @@ use agent_client_protocol_schema::v1::{
 };
 use serde_json::{Value, json};
 
-use crate::rpc::Connection;
+use crate::rpc::{Connection, PollOutcome};
 
 /// Blocks like a long command that ignores cancellation: writes
 /// `<path>.started`, then waits until the test creates `path`.
-pub fn hold(path: &str) {
+///
+/// Cancellation notifications are deliberately ignored while holding, while
+/// stdin EOF ends the wait instead of hanging forever.
+///
+/// # Errors
+///
+/// Returns an internal error when stdin closes or polling fails.
+pub fn hold(conn: &mut Connection, path: &str) -> Result<(), Error> {
     drop(fs::write(format!("{path}.started"), ""));
     while !std::path::Path::new(path).exists() {
-        thread::sleep(Duration::from_millis(10));
+        match conn.poll_message(Duration::from_millis(10))? {
+            PollOutcome::Eof => {
+                return Err(Error::new(
+                    -32603,
+                    format!("stdin closed while waiting for gate {path}"),
+                ));
+            }
+            PollOutcome::Message | PollOutcome::Timeout => {}
+        }
     }
+    Ok(())
 }
 
 fn text_content(text: impl Into<String>) -> ToolCallContent {
@@ -434,7 +450,7 @@ pub fn report_big_tool(
             .raw_input(json!({"query": "Q".repeat(1024 * 1024)}))
             .content(vec![text_content("C".repeat(1024 * 1024))]),
     )?;
-    hold(release);
+    hold(conn, release)?;
     send_tool_update(
         conn,
         session,
@@ -459,14 +475,14 @@ pub fn report_big_diff(
                 Diff::new("big.txt", "B".repeat(1024 * 1024)).old_text("A".repeat(1024 * 1024)),
             )]),
     )?;
-    hold(release);
+    hold(conn, release)?;
     send_tool_update(
         conn,
         session,
         "big-diff",
         ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
     )?;
-    hold(&format!("{release}.raw"));
+    hold(conn, &format!("{release}.raw"))?;
     send_tool_update(
         conn,
         session,
@@ -482,6 +498,16 @@ pub fn report_entries(
     count: usize,
     size: usize,
 ) -> Result<(), Error> {
+    const MAX_ENTRIES: usize = 512;
+    const MAX_ENTRY_BYTES: usize = 64 * 1024;
+    if count > MAX_ENTRIES || size > MAX_ENTRY_BYTES {
+        return Err(Error::new(
+            -32602,
+            format!(
+                "entries payload exceeds fixture bounds ({MAX_ENTRIES} entries, {MAX_ENTRY_BYTES} bytes each)"
+            ),
+        ));
+    }
     for step in 0..count {
         send_tool_call(
             conn,
@@ -504,6 +530,13 @@ pub fn flood(
     count: usize,
     done: &str,
 ) -> Result<(), Error> {
+    const MAX_FLOOD_COUNT: usize = 256;
+    if count > MAX_FLOOD_COUNT {
+        return Err(Error::new(
+            -32602,
+            format!("flood count exceeds fixture bound ({MAX_FLOOD_COUNT})"),
+        ));
+    }
     for step in 0..count {
         conn.send_update(
             session,

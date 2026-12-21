@@ -1419,10 +1419,11 @@ async fn a_crashed_harness_with_a_surviving_descendant_still_ends_and_kills_it()
 async fn a_harness_that_fails_to_start_reports_its_stderr() {
     let harness = HarnessConfig {
         name: None,
-        command: "python3".to_owned(),
+        command: "sh".to_owned(),
         args: vec![
             "-c".to_owned(),
-            "import sys; sys.stderr.buffer.write(b'x' * 10000 + b'\\nno credentials\\n\\xff\\n'); sys.exit(2)".to_owned(),
+            r"printf '%010000d' 0 | tr '0' 'x' >&2; printf '\nno credentials\n\377\n' >&2; exit 2"
+                .to_owned(),
         ],
         env: BTreeMap::new(),
         settings: ThreadSettings::default(),

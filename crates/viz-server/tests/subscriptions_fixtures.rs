@@ -225,6 +225,10 @@ fn write_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 #[tokio::test]
 async fn claude_fixture_parses_windows_and_tolerates_malformed_optional_fields() {
     let full = r#"{
@@ -378,66 +382,66 @@ async fn opencode_fixture_uses_auth_file_and_tolerates_malformed_optional_window
 }
 
 fn codex_script(mode_file: &Path, log_file: &Path) -> String {
-    format!(
-        r#"#!/usr/bin/env python3
-import json, os, pathlib, sys
-mode = pathlib.Path({mode:?}).read_text().strip()
-log = pathlib.Path({log:?})
-home = pathlib.Path(os.environ["HOME"])
-if not (home / ".codex" / "fixture-credentials").is_file():
-    sys.stderr.write("fixture credentials missing\n")
-    sys.exit(2)
-for raw in sys.stdin:
-    try:
-        msg = json.loads(raw)
-    except Exception:
-        break
-    with log.open("a") as output:
-        output.write(json.dumps(msg) + "\n")
-    if "id" not in msg:
-        continue
-    mid = msg["id"]
-    method = msg.get("method")
-    if method == "initialize":
-        result = {{}}
-    elif method == "account/read":
-        if mode == "missing":
-            result = {{}}
-        elif mode == "null":
-            result = {{"account": None}}
-        elif mode == "api_key":
-            result = {{"account": {{"type": "apiKey"}}}}
-        else:
-            result = {{"account": {{"type": "chatgpt"}}}}
-    elif method == "account/rateLimits/read":
-        if mode == "malformed_primary":
-            result = {{"rateLimitsByLimitId": {{"codex": {{
-                "planType": "plus",
-                "primary": "bad",
-                "secondary": {{"usedPercent": 40.0, "windowDurationMins": 10080, "resetsAt": 1800604800}}
-            }}}}}}
-        elif mode == "go":
-            result = {{"rateLimits": {{
-                "planType": "go",
-                "primary": {{"usedPercent": 10.0}},
-                "secondary": {{"usedPercent": 20.0, "windowDurationMins": 43200}}
-            }}}}
-        else:
-            result = {{"rateLimitsByLimitId": {{
-                "codex": {{
-                    "planType": "plus",
-                    "primary": {{"usedPercent": 34.0, "windowDurationMins": 300, "resetsAt": 1800000000}},
-                    "secondary": {{"usedPercent": 56.5, "windowDurationMins": 10080, "resetsAt": 1800604800}},
-                    "individualLimit": {{"remainingPercent": 80.0, "resetsAt": 1801209600}}
-                }},
-                "other-model": {{"primary": {{"usedPercent": 99.0, "windowDurationMins": 300}}}}
-            }}}}
-    else:
-        continue
-    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
-"#,
-        mode = mode_file.to_str().expect("mode path"),
-        log = log_file.to_str().expect("log path"),
+    let body = r#"#!/bin/sh
+MODE=__MODE__
+LOG=__LOG__
+mode=$(tr -d '[:space:]' < "$MODE" 2>/dev/null || true)
+if [ ! -f "$HOME/.codex/fixture-credentials" ]; then
+    printf 'fixture credentials missing\n' >&2
+    exit 2
+fi
+while IFS= read -r raw || [ -n "$raw" ]; do
+    [ -n "$raw" ] || continue
+    printf '%s\n' "$raw" >> "$LOG"
+    id=$(printf '%s\n' "$raw" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}[:space:]]*\).*/\1/p' | head -n 1)
+    method=$(printf '%s\n' "$raw" | sed -n 's/.*"method"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    [ -n "$id" ] || continue
+    [ -n "$method" ] || continue
+    case "$method" in
+        initialize)
+            cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":{}}
+EOF
+            ;;
+        account/read)
+            if [ "$mode" = missing ]; then
+                result='{}'
+            elif [ "$mode" = null ]; then
+                result='{"account":null}'
+            elif [ "$mode" = api_key ]; then
+                result='{"account":{"type":"apiKey"}}'
+            else
+                result='{"account":{"type":"chatgpt"}}'
+            fi
+            cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":$result}
+EOF
+            ;;
+        account/rateLimits/read)
+            if [ "$mode" = malformed_primary ]; then
+                cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":{"rateLimitsByLimitId":{"codex":{"planType":"plus","primary":"bad","secondary":{"usedPercent":40.0,"windowDurationMins":10080,"resetsAt":1800604800}}}}}
+EOF
+            elif [ "$mode" = go ]; then
+                cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":{"rateLimits":{"planType":"go","primary":{"usedPercent":10.0},"secondary":{"usedPercent":20.0,"windowDurationMins":43200}}}}
+EOF
+            else
+                cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":{"rateLimitsByLimitId":{"codex":{"planType":"plus","primary":{"usedPercent":34.0,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":56.5,"windowDurationMins":10080,"resetsAt":1800604800},"individualLimit":{"remainingPercent":80.0,"resetsAt":1801209600}},"other-model":{"primary":{"usedPercent":99.0,"windowDurationMins":300}}}}}
+EOF
+            fi
+            ;;
+    esac
+done
+"#;
+    body.replace(
+        "__MODE__",
+        &shell_quote(mode_file.to_str().expect("mode path")),
+    )
+    .replace(
+        "__LOG__",
+        &shell_quote(log_file.to_str().expect("log path")),
     )
 }
 
@@ -546,32 +550,40 @@ async fn codex_fixture_parses_limits_records_account_read_params_and_skips_nonex
 }
 
 fn agy_script(mode_file: &Path) -> String {
-    let body = r#"#!/usr/bin/env python3
-import json, os, pathlib, sys
-mode = pathlib.Path(__MODE__).read_text().strip()
-home = pathlib.Path(os.environ["HOME"])
-if not (home / ".agy" / "fixture-credentials").is_file():
-    sys.stderr.write("fixture credentials missing\n")
-    sys.exit(2)
-if mode == "success":
-    print(json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [{"name": "Gemini", "buckets": [
-        {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-16T12:00:00Z"},
-        {"window": "weekly", "remaining_fraction": 0.4, "reset_time": 1800000000},
-        {"window": "custom", "remaining_fraction": 1.5, "reset_time": None}
-    ]}]}}}))
-elif mode == "signed_out":
-    print(json.dumps({"status": "UNAUTHENTICATED Bearer __SENTINEL__"}))
-    sys.exit(1)
-elif mode == "failed_authenticated":
-    print(json.dumps({"status": "FAILED authenticated Bearer __SENTINEL__"}))
-    sys.exit(1)
-elif mode == "text_signed_out":
-    print("not signed in __SENTINEL__", file=sys.stderr)
-    sys.exit(1)
+    let body = r#"#!/bin/sh
+MODE=__MODE__
+mode=$(tr -d '[:space:]' < "$MODE" 2>/dev/null || true)
+if [ ! -f "$HOME/.agy/fixture-credentials" ]; then
+    printf 'fixture credentials missing\n' >&2
+    exit 2
+fi
+case "$mode" in
+    success)
+        cat <<'EOF'
+{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-16T12:00:00Z"},{"window":"weekly","remaining_fraction":0.4,"reset_time":1800000000},{"window":"custom","remaining_fraction":1.5,"reset_time":null}]}]}}}
+EOF
+        ;;
+    signed_out)
+        cat <<EOF
+{"status":"UNAUTHENTICATED Bearer __SENTINEL__"}
+EOF
+        exit 1
+        ;;
+    failed_authenticated)
+        cat <<EOF
+{"status":"FAILED authenticated Bearer __SENTINEL__"}
+EOF
+        exit 1
+        ;;
+    text_signed_out)
+        printf 'not signed in __SENTINEL__\n' >&2
+        exit 1
+        ;;
+esac
 "#;
     body.replace(
         "__MODE__",
-        &format!("{:?}", mode_file.to_str().expect("mode path")),
+        &shell_quote(mode_file.to_str().expect("mode path")),
     )
     .replace("__SENTINEL__", SENTINEL)
 }

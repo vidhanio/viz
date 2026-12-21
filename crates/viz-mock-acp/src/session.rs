@@ -27,7 +27,7 @@ use serde_json::Value;
 use crate::{
     config::{MockConfig, ResumeMode},
     forms,
-    rpc::{Connection, MessageBody},
+    rpc::Connection,
     scenarios::{self, PromptOutcome},
 };
 
@@ -99,13 +99,10 @@ impl Server {
     #[must_use]
     pub fn run(&mut self, conn: &mut Connection) -> i32 {
         loop {
-            let envelope = match conn.read_message() {
-                Ok(Some(envelope)) => envelope,
+            let request = match conn.next_request() {
+                Ok(Some(request)) => request,
                 Ok(None) => return 0,
                 Err(_) => return 1,
-            };
-            let MessageBody::Request(request) = envelope.into_body() else {
-                continue;
             };
             let id = request.id;
             let method = request.method.to_string();
@@ -274,14 +271,13 @@ impl Server {
         request: NewSessionRequest,
     ) -> Result<Handled, Error> {
         if self.config.ask_on_open {
-            let (action, _) = forms::question_outcome(
+            let outcome = forms::question_outcome(
                 conn,
                 &SessionId::new("pending"),
                 "open-question",
-                false,
-                None,
+                forms::Withdraw::None,
             )?;
-            self.open_question = Some(action);
+            self.open_question = Some(outcome.value);
         }
         self.next_session += 1;
         let session_id =
@@ -311,7 +307,8 @@ impl Server {
             return Err(Error::new(-32601, "unsupported ACP method: session/load"));
         }
         if self.config.ask_on_load {
-            let _ = forms::question_outcome(conn, &session_id, "load-question", false, None)?;
+            let _ =
+                forms::question_outcome(conn, &session_id, "load-question", forms::Withdraw::None)?;
         }
         conn.send_update(
             &session_id,
@@ -466,13 +463,13 @@ fn log_prompt(path: &Path, session_id: &SessionId, prompt: &str) -> Result<(), E
         .append(true)
         .open(path)
         .map_err(|error| Error::new(-32603, format!("open prompt log: {error}")))?;
-    let line = serde_json::to_string(&PromptLog {
+    let mut line = serde_json::to_string(&PromptLog {
         session: session_id,
         prompt,
     })
     .map_err(|error| Error::new(-32603, format!("encode prompt log: {error}")))?;
+    line.push('\n');
     file.write_all(line.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
         .map_err(|error| Error::new(-32603, format!("write prompt log: {error}")))
 }
 

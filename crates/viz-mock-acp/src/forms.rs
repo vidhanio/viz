@@ -1,17 +1,81 @@
 //! Typed ACP elicitation forms and permission requests.
 
-use std::{path::Path, thread, time::Duration};
+use std::{path::Path, time::Duration};
 
 use agent_client_protocol_schema::v1::{
-    CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
-    ElicitationContentValue, ElicitationFormMode, ElicitationMode, ElicitationSchema,
-    ElicitationSessionScope, Error, MultiSelectPropertySchema, NumberPropertySchema,
-    PermissionOption, PermissionOptionKind, RequestId, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, StringPropertySchema,
-    ToolCallUpdate,
+    CancelRequestNotification, CreateElicitationRequest, CreateElicitationResponse,
+    ElicitationAction, ElicitationContentValue, ElicitationFormMode, ElicitationMode,
+    ElicitationSchema, ElicitationSessionScope, Error, MultiSelectPropertySchema,
+    NumberPropertySchema, PROTOCOL_LEVEL_METHOD_NAMES, PermissionOption, PermissionOptionKind,
+    RequestId, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SessionId, StringPropertySchema, ToolCallUpdate,
 };
 
-use crate::rpc::{Awaited, CancelRequestParams, Connection};
+use crate::rpc::{Awaited, Connection, PollOutcome};
+
+/// Result of a harness-initiated interaction, with cancellation observed while
+/// waiting for the client's response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub value: String,
+    pub cancelled: bool,
+}
+
+impl Outcome {
+    /// A cancellation outcome with no value.
+    #[must_use]
+    pub const fn cancelled() -> Self {
+        Self {
+            value: String::new(),
+            cancelled: true,
+        }
+    }
+
+    fn value(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            cancelled: false,
+        }
+    }
+}
+
+/// When to send `$/cancel_request` for an elicitation form request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdraw<'a> {
+    /// Never withdraw the request.
+    None,
+    /// Withdraw immediately after sending it.
+    Immediate,
+    /// Withdraw once `gate` exists.
+    AfterGate(&'a str),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FieldKind {
+    String,
+    Number,
+    StringArray,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared validator covers boolean form fields even though no active form uses one"
+        )
+    )]
+    Boolean,
+}
+
+impl FieldKind {
+    fn parse(self, field: &str, value: &ElicitationContentValue) -> Result<String, String> {
+        match (self, value) {
+            (Self::String, ElicitationContentValue::String(text)) => Ok(text.clone()),
+            (Self::Number, ElicitationContentValue::Number(number)) => Ok(format!("{number}")),
+            (Self::StringArray, ElicitationContentValue::StringArray(items)) => Ok(items.join(",")),
+            (Self::Boolean, ElicitationContentValue::Boolean(flag)) => Ok(flag.to_string()),
+            _ => Err(format!("form field {field} does not match its schema type")),
+        }
+    }
+}
 
 fn form_request(
     session_id: &SessionId,
@@ -31,12 +95,9 @@ fn send_form(
     schema: ElicitationSchema,
 ) -> Result<Awaited<CreateElicitationResponse>, Error> {
     let request = form_request(session_id, message, schema);
-    conn.send_request(
-        RequestId::Str(id.to_owned()),
-        "elicitation/create",
-        &request,
-    )?;
-    conn.wait_response(&RequestId::Str(id.to_owned()))
+    let request_id = RequestId::Str(id.to_owned());
+    conn.send_request(request_id.clone(), "elicitation/create", &request)?;
+    conn.wait_response(&request_id, session_id)
 }
 
 pub fn action_text(response: Option<&CreateElicitationResponse>) -> String {
@@ -52,30 +113,47 @@ pub fn action_text(response: Option<&CreateElicitationResponse>) -> String {
     }
 }
 
-fn content_value_text(value: &ElicitationContentValue) -> String {
-    match value {
-        ElicitationContentValue::String(text) => text.clone(),
-        ElicitationContentValue::Integer(number) => number.to_string(),
-        ElicitationContentValue::Number(number) => format!("{number}"),
-        ElicitationContentValue::Boolean(value) => value.to_string(),
-        ElicitationContentValue::StringArray(items) => items.join(","),
-        _ => String::new(),
-    }
-}
-
-fn content_field(response: Option<&CreateElicitationResponse>, field: &str) -> String {
+fn content_field(
+    response: Option<&CreateElicitationResponse>,
+    field: &str,
+    kind: FieldKind,
+) -> Result<String, Error> {
     let Some(response) = response else {
-        return "error".to_owned();
+        return Err(Error::new(-32603, "missing elicitation response"));
     };
     let ElicitationAction::Accept(accept) = &response.action else {
-        return "error".to_owned();
+        return Err(Error::new(-32603, "elicitation form was not accepted"));
     };
     let Some(content) = accept.content.as_ref() else {
-        return "error".to_owned();
+        return Err(Error::new(-32603, "accepted elicitation has no content"));
     };
-    content
-        .get(field)
-        .map_or_else(|| "error".to_owned(), content_value_text)
+    let Some(value) = content.get(field) else {
+        return Err(Error::new(
+            -32603,
+            format!("form response is missing field {field}"),
+        ));
+    };
+    kind.parse(field, value)
+        .map_err(|message| Error::new(-32603, message))
+}
+
+fn send_cancel_request(conn: &mut Connection, request_id: &RequestId) -> Result<(), Error> {
+    conn.send_notification(
+        PROTOCOL_LEVEL_METHOD_NAMES.cancel_request,
+        &CancelRequestNotification::new(request_id.clone()),
+    )
+}
+
+fn wait_for_gate(conn: &mut Connection, gate: &str) -> Result<bool, Error> {
+    loop {
+        if Path::new(gate).exists() {
+            return Ok(true);
+        }
+        match conn.poll_message(Duration::from_millis(10))? {
+            PollOutcome::Eof => return Ok(false),
+            PollOutcome::Message | PollOutcome::Timeout => {}
+        }
+    }
 }
 
 /// Sends an empty "Go ahead?" form and returns its action plus whether a
@@ -84,53 +162,54 @@ pub fn question_outcome(
     conn: &mut Connection,
     session_id: &SessionId,
     id: &str,
-    withdraw: bool,
-    withdraw_gate: Option<&str>,
-) -> Result<(String, bool), Error> {
+    withdraw: Withdraw<'_>,
+) -> Result<Outcome, Error> {
     let request = form_request(session_id, "Go ahead?", ElicitationSchema::new());
-    conn.send_request(
-        RequestId::Str(id.to_owned()),
-        "elicitation/create",
-        &request,
-    )?;
-    let withdraw = withdraw_gate.map_or(withdraw, |gate| {
-        while !Path::new(gate).exists() {
-            thread::sleep(Duration::from_millis(10));
+    let request_id = RequestId::Str(id.to_owned());
+    conn.send_request(request_id.clone(), "elicitation/create", &request)?;
+    match withdraw {
+        Withdraw::None => {}
+        Withdraw::Immediate => send_cancel_request(conn, &request_id)?,
+        Withdraw::AfterGate(gate) => {
+            if !wait_for_gate(conn, gate)? {
+                return Err(Error::new(
+                    -32603,
+                    "stdin closed while waiting for withdraw gate",
+                ));
+            }
+            send_cancel_request(conn, &request_id)?;
         }
-        true
-    });
-    if withdraw {
-        conn.send_notification(
-            "$/cancel_request",
-            &CancelRequestParams {
-                request_id: RequestId::Str(id.to_owned()),
-            },
-        )?;
     }
-    let waited = conn.wait_response::<CreateElicitationResponse>(&RequestId::Str(id.to_owned()))?;
-    Ok((action_text(waited.value.as_ref()), waited.cancelled))
+    let waited = conn.wait_response::<CreateElicitationResponse>(&request_id, session_id)?;
+    Ok(Outcome {
+        value: action_text(waited.value.as_ref()),
+        cancelled: waited.cancelled,
+    })
 }
 
 /// Asks for a color and reports the answer.
-pub fn ask(conn: &mut Connection, session_id: &SessionId) -> Result<String, Error> {
+pub fn ask(conn: &mut Connection, session_id: &SessionId) -> Result<Outcome, Error> {
     let schema = ElicitationSchema::new().property(
         "color",
         StringPropertySchema::new().title("Color"),
         true,
     );
     let waited = send_form(conn, "fixture-question", session_id, "Which color?", schema)?;
+    if waited.cancelled {
+        return Ok(Outcome::cancelled());
+    }
     let action = action_text(waited.value.as_ref());
     if action != "accept" {
-        return Ok(format!("declined {action}"));
+        return Ok(Outcome::value(format!("declined {action}")));
     }
-    Ok(format!(
+    Ok(Outcome::value(format!(
         "color {}",
-        content_field(waited.value.as_ref(), "color")
-    ))
+        content_field(waited.value.as_ref(), "color", FieldKind::String)?
+    )))
 }
 
 /// Asks for typed values and reports the answer.
-pub fn ask_typed(conn: &mut Connection, session_id: &SessionId) -> Result<String, Error> {
+pub fn ask_typed(conn: &mut Connection, session_id: &SessionId) -> Result<Outcome, Error> {
     let tags =
         MultiSelectPropertySchema::new(vec!["alpha".to_owned(), "beta".to_owned()]).title("Tags");
     let schema = ElicitationSchema::new()
@@ -138,20 +217,23 @@ pub fn ask_typed(conn: &mut Connection, session_id: &SessionId) -> Result<String
         .property("tags", tags, true)
         .property("note", StringPropertySchema::new().title("Note"), true);
     let waited = send_form(conn, "fixture-typed", session_id, "Typed values?", schema)?;
+    if waited.cancelled {
+        return Ok(Outcome::cancelled());
+    }
     let action = action_text(waited.value.as_ref());
     if action != "accept" {
-        return Ok(format!("typed declined {action}"));
+        return Ok(Outcome::value(format!("typed declined {action}")));
     }
-    Ok(format!(
+    Ok(Outcome::value(format!(
         "typed ratio={} tags={} note={}",
-        content_field(waited.value.as_ref(), "ratio"),
-        content_field(waited.value.as_ref(), "tags"),
-        content_field(waited.value.as_ref(), "note"),
-    ))
+        content_field(waited.value.as_ref(), "ratio", FieldKind::Number)?,
+        content_field(waited.value.as_ref(), "tags", FieldKind::StringArray)?,
+        content_field(waited.value.as_ref(), "note", FieldKind::String)?,
+    )))
 }
 
 /// Asks an empty form and reports whether it was accepted.
-pub fn ask_empty(conn: &mut Connection, session_id: &SessionId) -> Result<String, Error> {
+pub fn ask_empty(conn: &mut Connection, session_id: &SessionId) -> Result<Outcome, Error> {
     let waited = send_form(
         conn,
         "fixture-empty",
@@ -159,11 +241,17 @@ pub fn ask_empty(conn: &mut Connection, session_id: &SessionId) -> Result<String
         "Anything else?",
         ElicitationSchema::new(),
     )?;
-    Ok(format!("empty {}", action_text(waited.value.as_ref())))
+    if waited.cancelled {
+        return Ok(Outcome::cancelled());
+    }
+    Ok(Outcome::value(format!(
+        "empty {}",
+        action_text(waited.value.as_ref())
+    )))
 }
 
 /// Asks a form with enough explanatory text to scroll above its first field.
-pub fn form_scroll(conn: &mut Connection, session_id: &SessionId) -> Result<String, Error> {
+pub fn form_scroll(conn: &mut Connection, session_id: &SessionId) -> Result<Outcome, Error> {
     let message = (0..24)
         .map(|index| format!("intro line {index}"))
         .collect::<Vec<_>>()
@@ -174,10 +262,13 @@ pub fn form_scroll(conn: &mut Connection, session_id: &SessionId) -> Result<Stri
         true,
     );
     let waited = send_form(conn, "fixture-form-scroll", session_id, &message, schema)?;
-    Ok(format!(
+    if waited.cancelled {
+        return Ok(Outcome::cancelled());
+    }
+    Ok(Outcome::value(format!(
         "form-scroll {}",
         action_text(waited.value.as_ref())
-    ))
+    )))
 }
 
 /// Sends a fire-and-forget form question, as a harness answering before the
@@ -196,15 +287,12 @@ pub fn permission_outcome(
     id: &str,
     options: Vec<PermissionOption>,
     tool_call: ToolCallUpdate,
-) -> Result<(String, bool), Error> {
+) -> Result<Outcome, Error> {
     let request = RequestPermissionRequest::new(session_id.clone(), tool_call, options);
-    conn.send_request(
-        RequestId::Str(id.to_owned()),
-        "session/request_permission",
-        &request,
-    )?;
-    let waited = conn.wait_response::<RequestPermissionResponse>(&RequestId::Str(id.to_owned()))?;
-    let outcome = waited.value.as_ref().map_or_else(
+    let request_id = RequestId::Str(id.to_owned());
+    conn.send_request(request_id.clone(), "session/request_permission", &request)?;
+    let waited = conn.wait_response::<RequestPermissionResponse>(&request_id, session_id)?;
+    let value = waited.value.as_ref().map_or_else(
         || "error".to_owned(),
         |response| match &response.outcome {
             RequestPermissionOutcome::Cancelled => "cancelled".to_owned(),
@@ -212,7 +300,10 @@ pub fn permission_outcome(
             _ => "error".to_owned(),
         },
     );
-    Ok((outcome, waited.cancelled))
+    Ok(Outcome {
+        value,
+        cancelled: waited.cancelled,
+    })
 }
 
 /// Builds the standard allow-once/reject-once permission choices.
@@ -221,4 +312,82 @@ pub fn allow_once_options() -> Vec<PermissionOption> {
         PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
         PermissionOption::new("reject", "Reject once", PermissionOptionKind::RejectOnce),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use agent_client_protocol_schema::v1::ElicitationAcceptAction;
+
+    use super::*;
+
+    fn accepted(fields: &[(&str, ElicitationContentValue)]) -> CreateElicitationResponse {
+        let content = fields
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect::<BTreeMap<_, _>>();
+        CreateElicitationResponse::new(ElicitationAction::Accept(
+            ElicitationAcceptAction::new().content(content),
+        ))
+    }
+
+    #[test]
+    fn exact_content_variants_are_required_and_malformed_types_rejected() {
+        let response = accepted(&[
+            ("ratio", ElicitationContentValue::Number(1.5)),
+            (
+                "tags",
+                ElicitationContentValue::StringArray(vec!["alpha".to_owned(), "beta".to_owned()]),
+            ),
+            ("note", ElicitationContentValue::String("ok".to_owned())),
+            ("flag", ElicitationContentValue::Boolean(true)),
+        ]);
+        assert_eq!(
+            content_field(Some(&response), "ratio", FieldKind::Number).expect("ratio is a number"),
+            "1.5"
+        );
+        assert_eq!(
+            content_field(Some(&response), "tags", FieldKind::StringArray)
+                .expect("tags is a string array"),
+            "alpha,beta"
+        );
+        assert_eq!(
+            content_field(Some(&response), "note", FieldKind::String).expect("note is a string"),
+            "ok"
+        );
+        assert_eq!(
+            content_field(Some(&response), "flag", FieldKind::Boolean).expect("flag is a boolean"),
+            "true"
+        );
+
+        let wrong_ratio = accepted(&[("ratio", ElicitationContentValue::String("1.5".into()))]);
+        assert!(
+            content_field(Some(&wrong_ratio), "ratio", FieldKind::Number).is_err(),
+            "a string ratio must be rejected"
+        );
+        let wrong_tags =
+            accepted(&[("tags", ElicitationContentValue::String("alpha,beta".into()))]);
+        assert!(
+            content_field(Some(&wrong_tags), "tags", FieldKind::StringArray).is_err(),
+            "a string tags value must be rejected"
+        );
+        let wrong_note = accepted(&[(
+            "note",
+            ElicitationContentValue::StringArray(vec!["ok".into()]),
+        )]);
+        assert!(
+            content_field(Some(&wrong_note), "note", FieldKind::String).is_err(),
+            "an array note must be rejected"
+        );
+        let wrong_flag = accepted(&[("flag", ElicitationContentValue::String("true".into()))]);
+        assert!(
+            content_field(Some(&wrong_flag), "flag", FieldKind::Boolean).is_err(),
+            "a string boolean must be rejected"
+        );
+        assert!(
+            content_field(Some(&response), "missing", FieldKind::String).is_err(),
+            "a missing field must be rejected"
+        );
+    }
 }

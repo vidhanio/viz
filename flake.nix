@@ -130,7 +130,6 @@
               pkgs.just
               pkgs.mold
               pkgs.pkg-config
-              pkgs.python3
               pkgs.sqlx-cli
               config.treefmt.build.wrapper
             ];

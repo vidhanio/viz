@@ -1,6 +1,6 @@
 //! Environment and CLI configuration for the mock ACP harness.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{env, ffi::OsString, path::PathBuf};
 
 const LOG_ENV: &str = "VIZ_MOCK_ACP_PROMPT_LOG";
 const RESUME_ENV: &str = "VIZ_MOCK_ACP_RESUME";
@@ -67,29 +67,26 @@ impl MockConfig {
     /// Reads configuration from the process environment and CLI arguments.
     #[must_use]
     pub fn from_env_and_args() -> Self {
-        let args = std::env::args().skip(1).collect::<Vec<_>>();
-        let env = std::env::vars().collect::<BTreeMap<_, _>>();
-        Self::from_parts(&args, &env)
+        let args = env::args_os().skip(1).collect::<Vec<_>>();
+        Self::from_lookup(&args, |name| env::var_os(name))
     }
 
-    /// Parses configuration from explicit arguments and environment variables.
-    #[must_use]
-    pub fn from_parts(args: &[String], env: &BTreeMap<String, String>) -> Self {
-        let flag = |name: &str| env.get(name).is_some_and(|value| value == "1");
+    fn from_lookup(args: &[OsString], lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let text = |name: &str| lookup(name).and_then(|value| value.into_string().ok());
+        let flag = |name: &str| lookup(name).is_some_and(|value| value.to_str() == Some("1"));
         Self {
-            log_path: env
-                .get(LOG_ENV)
+            log_path: lookup(LOG_ENV)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
-            resume: env
-                .get(RESUME_ENV)
-                .and_then(|value| ResumeMode::parse(value)),
+            resume: text(RESUME_ENV).and_then(|value| ResumeMode::parse(&value)),
             legacy_modes: flag(LEGACY_MODES_ENV),
             load_no_options: flag(LOAD_NO_OPTIONS_ENV),
             load_live_options: flag(LOAD_LIVE_OPTIONS_ENV),
             ask_on_open: flag(ASK_ON_OPEN_ENV),
             ask_on_load: flag(ASK_ON_LOAD_ENV),
-            no_system_prompt: args.iter().any(|arg| arg == "--no-system-prompt"),
+            no_system_prompt: args
+                .iter()
+                .any(|arg| arg.to_str() == Some("--no-system-prompt")),
         }
     }
 }
@@ -98,25 +95,23 @@ impl MockConfig {
 mod tests {
     use super::*;
 
-    fn env(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
-        entries
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect()
+    fn parse(args: &[&str], env: &[(&str, &str)]) -> MockConfig {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        MockConfig::from_lookup(&args, |name| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        })
     }
 
     #[test]
     fn defaults_are_empty() {
-        assert_eq!(
-            MockConfig::from_parts(&[], &BTreeMap::new()),
-            MockConfig::default()
-        );
+        assert_eq!(parse(&[], &[]), MockConfig::default());
     }
 
     #[test]
     fn parses_resume_modes() {
-        let parse =
-            |value| MockConfig::from_parts(&[], &env(&[("VIZ_MOCK_ACP_RESUME", value)])).resume;
+        let parse = |value| parse(&[], &[("VIZ_MOCK_ACP_RESUME", value)]).resume;
         assert_eq!(parse("load"), Some(ResumeMode::Load));
         assert_eq!(parse("resume"), Some(ResumeMode::Resume));
         assert_eq!(parse("broken-resume"), Some(ResumeMode::BrokenResume));
@@ -134,16 +129,16 @@ mod tests {
 
     #[test]
     fn parses_flags_and_cli_argument() {
-        let config = MockConfig::from_parts(
-            &["--no-system-prompt".to_owned()],
-            &env(&[
+        let config = parse(
+            &["--no-system-prompt"],
+            &[
                 ("VIZ_MOCK_ACP_LEGACY_MODES", "1"),
                 ("VIZ_MOCK_ACP_LOAD_NO_OPTIONS", "1"),
                 ("VIZ_MOCK_ACP_LOAD_LIVE_OPTIONS", "1"),
                 ("VIZ_MOCK_ACP_ASK_ON_OPEN", "1"),
                 ("VIZ_MOCK_ACP_ASK_ON_LOAD", "1"),
                 ("VIZ_MOCK_ACP_PROMPT_LOG", "/tmp/prompts.jsonl"),
-            ]),
+            ],
         );
         assert_eq!(
             config,
@@ -162,16 +157,27 @@ mod tests {
 
     #[test]
     fn empty_log_path_and_non_one_flags_are_off() {
-        let config = MockConfig::from_parts(
+        let config = parse(
             &[],
-            &env(&[
+            &[
                 ("VIZ_MOCK_ACP_PROMPT_LOG", ""),
                 ("VIZ_MOCK_ACP_LEGACY_MODES", "true"),
                 ("VIZ_MOCK_ACP_ASK_ON_OPEN", "0"),
-            ]),
+            ],
         );
         assert!(!config.legacy_modes);
         assert!(!config.ask_on_open);
         assert_eq!(config.log_path, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_args_and_env_are_ignored_without_panicking() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let bad = OsString::from_vec(vec![b'x', 0xff]);
+        let args = [bad.clone()];
+        let config = MockConfig::from_lookup(&args, |name| (name != LOG_ENV).then(|| bad.clone()));
+        assert_eq!(config, MockConfig::default());
     }
 }

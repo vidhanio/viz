@@ -1,8 +1,10 @@
 //! Schema-typed JSON-RPC 2.0 transport over stdio.
 
 use std::{
+    collections::VecDeque,
     io::{self, BufRead as _, BufReader, Write as _},
     sync::Arc,
+    time::Duration,
 };
 
 use agent_client_protocol_schema::{
@@ -12,6 +14,7 @@ use agent_client_protocol_schema::{
         SessionUpdate,
     },
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -45,11 +48,15 @@ impl Envelope {
     }
 }
 
-/// Typed parameters for the ACP `$/cancel_request` extension notification.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CancelRequestParams {
-    pub request_id: RequestId,
+/// Result of polling stdin while waiting for a filesystem gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollOutcome {
+    /// One inbound message was read and queued.
+    Message,
+    /// The poll timed out without input.
+    Timeout,
+    /// Stdin reached EOF.
+    Eof,
 }
 
 /// Result of waiting for a response that may race with cancellation.
@@ -59,11 +66,14 @@ pub struct Awaited<T> {
     pub cancelled: bool,
 }
 
-/// Stdio JSON-RPC connection.
+/// Stdio JSON-RPC connection with buffered requests for the main loop.
 #[derive(Debug)]
 pub struct Connection {
     reader: BufReader<io::Stdin>,
     writer: io::Stdout,
+    deferred: VecDeque<MessageBody>,
+    queued_requests: VecDeque<Request<Value>>,
+    eof: bool,
 }
 
 impl Connection {
@@ -73,15 +83,16 @@ impl Connection {
         Self {
             reader: BufReader::new(io::stdin()),
             writer: io::stdout(),
+            deferred: VecDeque::new(),
+            queued_requests: VecDeque::new(),
+            eof: false,
         }
     }
 
-    /// Reads the next JSON-RPC message, or `None` on clean EOF.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error when stdin fails or carries invalid JSON.
-    pub fn read_message(&mut self) -> Result<Option<Envelope>, Error> {
+    fn read_line_message(&mut self) -> Result<Option<MessageBody>, Error> {
+        if self.eof {
+            return Ok(None);
+        }
         let mut line = String::new();
         loop {
             let read = self
@@ -89,6 +100,7 @@ impl Connection {
                 .read_line(&mut line)
                 .map_err(|error| Error::new(-32603, format!("read stdin: {error}")))?;
             if read == 0 {
+                self.eof = true;
                 return Ok(None);
             }
             let trimmed = line.trim();
@@ -96,10 +108,100 @@ impl Connection {
                 line.clear();
                 continue;
             }
-            let envelope = serde_json::from_str(trimmed)
+            let envelope: Envelope = serde_json::from_str(trimmed)
                 .map_err(|error| Error::new(-32700, format!("parse message: {error}")))?;
-            return Ok(Some(envelope));
+            return Ok(Some(envelope.into_body()));
         }
+    }
+
+    fn store_message(&mut self, body: MessageBody) {
+        match body {
+            MessageBody::Request(request) => self.queued_requests.push_back(request),
+            MessageBody::Response(response) => {
+                self.deferred.push_back(MessageBody::Response(response));
+            }
+            MessageBody::Notification(notification) => {
+                self.deferred
+                    .push_back(MessageBody::Notification(notification));
+            }
+        }
+    }
+
+    pub fn next_waiter_message(&mut self) -> Result<Option<MessageBody>, Error> {
+        loop {
+            if let Some(body) = self.deferred.pop_front() {
+                return Ok(Some(body));
+            }
+            let Some(body) = self.read_line_message()? else {
+                return Ok(None);
+            };
+            match body {
+                MessageBody::Request(request) => self.queued_requests.push_back(request),
+                MessageBody::Response(response) => {
+                    return Ok(Some(MessageBody::Response(response)));
+                }
+                MessageBody::Notification(notification) => {
+                    return Ok(Some(MessageBody::Notification(notification)));
+                }
+            }
+        }
+    }
+
+    /// Returns the next request for the main loop, draining buffered requests
+    /// before reading stdin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when stdin fails or carries invalid JSON.
+    pub fn next_request(&mut self) -> Result<Option<Request<Value>>, Error> {
+        loop {
+            if let Some(request) = self.queued_requests.pop_front() {
+                return Ok(Some(request));
+            }
+            if self.deferred.pop_front().is_some() {
+                continue;
+            }
+            let Some(body) = self.read_line_message()? else {
+                return Ok(None);
+            };
+            match body {
+                MessageBody::Request(request) => return Ok(Some(request)),
+                MessageBody::Response(_) | MessageBody::Notification(_) => {}
+            }
+        }
+    }
+
+    /// Polls stdin for up to `timeout`, queueing any inbound message and
+    /// reporting EOF without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when stdin fails or carries invalid JSON.
+    pub fn poll_message(&mut self, timeout: Duration) -> Result<PollOutcome, Error> {
+        if self.eof {
+            return Ok(PollOutcome::Eof);
+        }
+        if self.reader.buffer().is_empty() {
+            let stdin = io::stdin();
+            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+            let tv_nsec = i64::try_from(timeout.as_nanos().min(999_999_999)).unwrap_or(999_999_999);
+            let timespec = Timespec { tv_sec: 0, tv_nsec };
+            loop {
+                match poll(&mut fds, Some(&timespec)) {
+                    Ok(0) => return Ok(PollOutcome::Timeout),
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => {
+                        return Err(Error::new(-32603, format!("poll stdin: {error}")));
+                    }
+                }
+            }
+        }
+        let Some(body) = self.read_line_message()? else {
+            return Ok(PollOutcome::Eof);
+        };
+        self.store_message(body);
+        Ok(PollOutcome::Message)
     }
 
     fn send(&mut self, body: MessageBody) -> Result<(), Error> {
@@ -107,11 +209,11 @@ impl Connection {
             jsonrpc: JsonRpcVersion::V2,
             body,
         };
-        let line = serde_json::to_string(&envelope)
+        let mut line = serde_json::to_string(&envelope)
             .map_err(|error| Error::new(-32603, format!("encode message: {error}")))?;
+        line.push('\n');
         self.writer
             .write_all(line.as_bytes())
-            .and_then(|()| self.writer.write_all(b"\n"))
             .and_then(|()| self.writer.flush())
             .map_err(|error| Error::new(-32603, format!("write stdout: {error}")))
     }
@@ -197,7 +299,10 @@ impl Connection {
     }
 
     /// Waits for the response to request `expected`, recording cancellation
-    /// notifications that arrive in the meantime.
+    /// notifications for `session` that arrive in the meantime.
+    ///
+    /// Unrelated requests are queued for the main loop instead of being
+    /// discarded.
     ///
     /// # Errors
     ///
@@ -206,18 +311,19 @@ impl Connection {
     pub fn wait_response<T: DeserializeOwned>(
         &mut self,
         expected: &RequestId,
+        session: &SessionId,
     ) -> Result<Awaited<T>, Error> {
         let mut cancelled = false;
         loop {
-            let Some(envelope) = self.read_message()? else {
+            let Some(body) = self.next_waiter_message()? else {
                 return Ok(Awaited {
                     value: None,
                     cancelled,
                 });
             };
-            match envelope.into_body() {
+            match body {
                 MessageBody::Notification(notification) => {
-                    if is_cancel(&notification) {
+                    if is_cancel_for(&notification, session) {
                         cancelled = true;
                     }
                 }
@@ -240,20 +346,21 @@ impl Connection {
         }
     }
 
-    /// Waits until the client sends a `session/cancel` notification.
+    /// Waits until the client sends a `session/cancel` notification for
+    /// `session`.
     ///
     /// Returns `true` once cancellation arrives, or `false` on EOF.
     ///
     /// # Errors
     ///
     /// Returns an internal error when reading stdin fails.
-    pub fn wait_cancel(&mut self) -> Result<bool, Error> {
+    pub fn wait_cancel(&mut self, session: &SessionId) -> Result<bool, Error> {
         loop {
-            let Some(envelope) = self.read_message()? else {
+            let Some(body) = self.next_waiter_message()? else {
                 return Ok(false);
             };
-            if let MessageBody::Notification(notification) = envelope.into_body()
-                && is_cancel(&notification)
+            if let MessageBody::Notification(notification) = body
+                && is_cancel_for(&notification, session)
             {
                 return Ok(true);
             }
@@ -261,12 +368,16 @@ impl Connection {
     }
 }
 
-fn is_cancel(notification: &Notification<Value>) -> bool {
-    let params = notification.params.clone().unwrap_or(Value::Null);
-    matches!(
-        ClientNotification::from_method_and_params(&notification.method, &params),
-        Ok(ClientNotification::CancelNotification(_))
-    )
+/// Returns whether `notification` cancels operations for `session`.
+#[must_use]
+pub fn is_cancel_for(notification: &Notification<Value>, session: &SessionId) -> bool {
+    let Some(params) = notification.params.clone() else {
+        return false;
+    };
+    match ClientNotification::from_method_and_params(&notification.method, &params) {
+        Ok(ClientNotification::CancelNotification(cancel)) => &cancel.session_id == session,
+        _ => false,
+    }
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, Error> {
@@ -331,7 +442,17 @@ mod tests {
         let MessageBody::Notification(notification) = decoded.into_body() else {
             panic!("expected a notification");
         };
-        assert!(is_cancel(&notification));
+        assert!(is_cancel_for(&notification, &SessionId::new("s")));
+    }
+
+    #[test]
+    fn cancellation_matches_only_its_session() {
+        let notification = Notification {
+            method: Arc::from("session/cancel"),
+            params: Some(json!({"sessionId": "active"})),
+        };
+        assert!(is_cancel_for(&notification, &SessionId::new("active")));
+        assert!(!is_cancel_for(&notification, &SessionId::new("other")));
     }
 
     #[test]

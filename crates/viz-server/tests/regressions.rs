@@ -1120,81 +1120,105 @@ async fn refresh_event(
 }
 
 const CODEX_SEL: &str = r#"
-import json, os, pathlib, sys
-mode = pathlib.Path(__MODE__).read_text().strip()
-home = pathlib.Path(os.environ["HOME"])
-if not (home / ".codex" / "fixture-credentials").is_file():
-    sys.stderr.write("fixture credentials missing\n")
-    sys.exit(2)
-for raw in sys.stdin:
-    try:
-        msg = json.loads(raw)
-    except Exception:
-        break
-    if "id" not in msg:
-        continue
-    mid = msg["id"]
-    method = msg.get("method")
-    if method == "initialize":
-        out = {"jsonrpc": "2.0", "id": mid, "result": {}}
-    elif method == "account/read":
-        if mode == "missing":
-            out = {"jsonrpc": "2.0", "id": mid, "result": {}}
-        elif mode == "null":
-            out = {"jsonrpc": "2.0", "id": mid, "result": {"account": None}}
-        elif mode == "api_key":
-            out = {"jsonrpc": "2.0", "id": mid, "result": {"account": {"type": "apiKey"}}}
-        else:
-            out = {"jsonrpc": "2.0", "id": mid, "result": {"account": {"type": "chatgpt"}}}
-    elif method == "account/rateLimits/read":
-        if mode == "rpc_error":
-            out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Bearer __SENTINEL__"}}
-        elif mode == "bad_limits":
-            out = {"jsonrpc": "2.0", "id": mid, "result": {"rateLimits": {}}}
-        else:
-            out = {"jsonrpc": "2.0", "id": mid, "result": {"rateLimits": {
-                "planType": "plus",
-                "primary": {"usedPercent": 25.0, "windowDurationMins": 300, "resetsAt": 1234567890}
-            }}}
-    else:
-        continue
-    print(json.dumps(out), flush=True)
+MODE=__MODE__
+mode=$(tr -d '[:space:]' < "$MODE" 2>/dev/null || true)
+if [ ! -f "$HOME/.codex/fixture-credentials" ]; then
+    printf 'fixture credentials missing\n' >&2
+    exit 2
+fi
+while IFS= read -r raw || [ -n "$raw" ]; do
+    id=$(printf '%s\n' "$raw" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}[:space:]]*\).*/\1/p' | head -n 1)
+    method=$(printf '%s\n' "$raw" | sed -n 's/.*"method"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    [ -n "$id" ] || continue
+    [ -n "$method" ] || continue
+    case "$method" in
+        initialize)
+            cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":{}}
+EOF
+            ;;
+        account/read)
+            if [ "$mode" = missing ]; then
+                result='{}'
+            elif [ "$mode" = null ]; then
+                result='{"account":null}'
+            elif [ "$mode" = api_key ]; then
+                result='{"account":{"type":"apiKey"}}'
+            else
+                result='{"account":{"type":"chatgpt"}}'
+            fi
+            cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":$result}
+EOF
+            ;;
+        account/rateLimits/read)
+            if [ "$mode" = rpc_error ]; then
+                cat <<EOF
+{"jsonrpc":"2.0","id":$id,"error":{"code":-32603,"message":"Bearer __SENTINEL__"}}
+EOF
+            elif [ "$mode" = bad_limits ]; then
+                cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":{"rateLimits":{}}}
+EOF
+            else
+                cat <<EOF
+{"jsonrpc":"2.0","id":$id,"result":{"rateLimits":{"planType":"plus","primary":{"usedPercent":25.0,"windowDurationMins":300,"resetsAt":1234567890}}}}
+EOF
+            fi
+            ;;
+    esac
+done
 "#;
 
 const AGY_SEL: &str = r#"
-import json, os, pathlib, sys
-mode = pathlib.Path(__MODE__).read_text().strip()
-home = pathlib.Path(os.environ["HOME"])
-if not (home / ".agy" / "fixture-credentials").is_file():
-    sys.stderr.write("fixture credentials missing\n")
-    sys.exit(2)
-if mode == "success":
-    print(json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [{
-        "name": "Gemini", "buckets": [{"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-16T12:00:00Z"}]
-    }]}}}))
-elif mode == "malformed":
-    print('{"status":"SUCCESS"}')
-elif mode == "signed_out":
-    print(json.dumps({"status": "UNAUTHENTICATED Bearer __SENTINEL__"}))
-    sys.exit(1)
-elif mode == "text_signed_out":
-    print("not signed in __SENTINEL__", file=sys.stderr)
-    sys.exit(1)
-elif mode == "failed_authenticated":
-    print("FAILED authenticated Bearer __SENTINEL__", file=sys.stderr)
-    sys.exit(1)
-elif mode == "failed_json":
-    print(json.dumps({"status": "FAILED authenticated Bearer __SENTINEL__"}))
+MODE=__MODE__
+mode=$(tr -d '[:space:]' < "$MODE" 2>/dev/null || true)
+if [ ! -f "$HOME/.agy/fixture-credentials" ]; then
+    printf 'fixture credentials missing\n' >&2
+    exit 2
+fi
+case "$mode" in
+    success)
+        cat <<'EOF'
+{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-16T12:00:00Z"}]}]}}}
+EOF
+        ;;
+    malformed)
+        cat <<'EOF'
+{"status":"SUCCESS"}
+EOF
+        ;;
+    signed_out)
+        cat <<EOF
+{"status":"UNAUTHENTICATED Bearer __SENTINEL__"}
+EOF
+        exit 1
+        ;;
+    text_signed_out)
+        printf 'not signed in __SENTINEL__\n' >&2
+        exit 1
+        ;;
+    failed_authenticated)
+        printf 'FAILED authenticated Bearer __SENTINEL__\n' >&2
+        exit 1
+        ;;
+    failed_json)
+        cat <<EOF
+{"status":"FAILED authenticated Bearer __SENTINEL__"}
+EOF
+        ;;
+esac
 "#;
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
 
 fn script(path: &Path, body: &str, mode: &Path) {
     let body = format!(
-        "#!/usr/bin/env python3\n{}",
-        body.replace(
-            "__MODE__",
-            &format!("{:?}", mode.to_str().expect("mode UTF-8"))
-        )
-        .replace("__SENTINEL__", SENTINEL)
+        "#!/bin/sh\n{}",
+        body.replace("__MODE__", &shell_quote(mode.to_str().expect("mode UTF-8")))
+            .replace("__SENTINEL__", SENTINEL)
     );
     fs::write(path, body).expect("write script");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");

@@ -8,16 +8,16 @@ use std::{
 };
 
 use agent_client_protocol_schema::v1::{
-    ClientNotification, ContentBlock, EmbeddedResourceResource, Error, PermissionOption,
-    PermissionOptionKind, SessionId, SessionUpdate, StopReason, ToolCall, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
+    ContentBlock, EmbeddedResourceResource, Error, PermissionOption, PermissionOptionKind,
+    SessionId, SessionUpdate, StopReason, ToolCall, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    Usage, UsageUpdate,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
     forms,
-    rpc::{Connection, MessageBody},
+    rpc::{Connection, MessageBody, is_cancel_for},
     session::{AfterResponse, Server},
     tools,
     triggers::Scenario,
@@ -88,37 +88,47 @@ pub fn run(
     }
     let scenario = Scenario::classify(prompt);
     match scenario {
-        Scenario::Echo => echo(server, conn, session, context_seed, prompt),
+        Scenario::Echo => echo(conn, session, context_seed, prompt),
         Scenario::NoReply => {
             tools::send_prose(conn, session, "NO_REPLY")?;
             Ok(PromptOutcome::completed())
         }
         Scenario::Sh(command) => {
             let output = shell(cwd(server, session)?, command)?;
-            echo(server, conn, session, context_seed, &output)
+            echo(conn, session, context_seed, &output)
         }
         Scenario::Remember(note) => {
             let path = cwd(server, session)?.join("MEMORY.md");
             append_file(&path, &format!("{note}\n"))?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::Ask => {
-            let reply = forms::ask(conn, session)?;
-            echo(server, conn, session, context_seed, &reply)
+            let outcome = forms::ask(conn, session)?;
+            if outcome.cancelled {
+                return Ok(PromptOutcome::cancelled());
+            }
+            echo(conn, session, context_seed, &outcome.value)
         }
         Scenario::AskTyped => {
-            let reply = forms::ask_typed(conn, session)?;
-            echo(server, conn, session, context_seed, &reply)
+            let outcome = forms::ask_typed(conn, session)?;
+            if outcome.cancelled {
+                return Ok(PromptOutcome::cancelled());
+            }
+            echo(conn, session, context_seed, &outcome.value)
         }
         Scenario::AskEmpty => {
-            let reply = forms::ask_empty(conn, session)?;
-            echo(server, conn, session, context_seed, &reply)
+            let outcome = forms::ask_empty(conn, session)?;
+            if outcome.cancelled {
+                return Ok(PromptOutcome::cancelled());
+            }
+            echo(conn, session, context_seed, &outcome.value)
         }
         Scenario::AskWhileCancelling => {
             tools::send_prose(conn, session, "waiting")?;
-            let _ = conn.wait_cancel()?;
-            let (action, _) = forms::question_outcome(conn, session, "late-question", false, None)?;
-            tools::send_prose(conn, session, &format!("late={action}"))?;
+            let _ = conn.wait_cancel(session)?;
+            let outcome =
+                forms::question_outcome(conn, session, "late-question", forms::Withdraw::None)?;
+            tools::send_prose(conn, session, &format!("late={}", outcome.value))?;
             Ok(PromptOutcome::cancelled())
         }
         Scenario::AskThenEnd => {
@@ -127,48 +137,62 @@ pub fn run(
             Ok(PromptOutcome::completed())
         }
         Scenario::AskWithdraw => {
-            let (action, _) =
-                forms::question_outcome(conn, session, "fixture-withdrawn", true, None)?;
-            echo(
-                server,
+            let outcome = forms::question_outcome(
                 conn,
                 session,
-                context_seed,
-                &format!("withdrawn outcome={action}"),
-            )
-        }
-        Scenario::FormScroll => {
-            let reply = forms::form_scroll(conn, session)?;
-            echo(server, conn, session, context_seed, &reply)
-        }
-        Scenario::Question => {
-            let (action, cancelled) =
-                forms::question_outcome(conn, session, "fixture-question", false, None)?;
-            if cancelled {
+                "fixture-withdrawn",
+                forms::Withdraw::Immediate,
+            )?;
+            if outcome.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("outcome={action}"),
+                &format!("withdrawn outcome={}", outcome.value),
+            )
+        }
+        Scenario::FormScroll => {
+            let outcome = forms::form_scroll(conn, session)?;
+            if outcome.cancelled {
+                return Ok(PromptOutcome::cancelled());
+            }
+            echo(conn, session, context_seed, &outcome.value)
+        }
+        Scenario::Question => {
+            let outcome =
+                forms::question_outcome(conn, session, "fixture-question", forms::Withdraw::None)?;
+            if outcome.cancelled {
+                return Ok(PromptOutcome::cancelled());
+            }
+            echo(
+                conn,
+                session,
+                context_seed,
+                &format!("outcome={}", outcome.value),
             )
         }
         Scenario::ExpireQuestion(gate) => {
-            let (action, _) =
-                forms::question_outcome(conn, session, "fixture-expiring", false, Some(gate))?;
+            let outcome = forms::question_outcome(
+                conn,
+                session,
+                "fixture-expiring",
+                forms::Withdraw::AfterGate(gate),
+            )?;
+            if outcome.cancelled {
+                return Ok(PromptOutcome::cancelled());
+            }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("expired outcome={action}"),
+                &format!("expired outcome={}", outcome.value),
             )
         }
         Scenario::WaitCancel => {
             tools::send_prose(conn, session, "waiting")?;
-            let _ = conn.wait_cancel()?;
+            let _ = conn.wait_cancel(session)?;
             Ok(PromptOutcome::cancelled())
         }
         Scenario::Mixed => {
@@ -177,19 +201,19 @@ pub fn run(
         }
         Scenario::Tool => {
             tools::report_simple_tools(conn, session)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::ToolKinds => {
             tools::report_tool_kinds(conn, session)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::NativeDiff => {
             tools::report_native_diff(conn, session)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::SearchUpdate => {
             tools::report_search_update(conn, session)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::ApproveReadEdit => {
             let mut outcomes = Vec::new();
@@ -201,22 +225,22 @@ pub fn run(
                         .title(format!("Fixture {kind_name}"))
                         .kind(kind),
                 );
-                let (outcome, cancelled) = forms::permission_outcome(
+                let outcome = forms::permission_outcome(
                     conn,
                     session,
                     &id,
                     forms::allow_once_options(),
                     tool_call,
                 )?;
-                if cancelled {
+                if outcome.cancelled {
                     return Ok(PromptOutcome::cancelled());
                 }
-                outcomes.push(format!("{kind_name}={outcome}"));
+                outcomes.push(format!("{kind_name}={}", outcome.value));
             }
-            echo(server, conn, session, context_seed, &outcomes.join(" "))
+            echo(conn, session, context_seed, &outcomes.join(" "))
         }
         Scenario::ApprovePersistent => {
-            let (outcome, cancelled) = permission_with_options(
+            let outcome = permission_with_options(
                 conn,
                 session,
                 "fixture-persistent",
@@ -231,19 +255,18 @@ pub fn run(
                 "Fixture action",
                 None,
             )?;
-            if cancelled {
+            if outcome.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("outcome={outcome}"),
+                &format!("outcome={}", outcome.value),
             )
         }
         Scenario::ApproveBoth => {
-            let (outcome, cancelled) = permission_with_options(
+            let outcome = permission_with_options(
                 conn,
                 session,
                 "fixture-both",
@@ -258,19 +281,18 @@ pub fn run(
                 "Fixture action",
                 None,
             )?;
-            if cancelled {
+            if outcome.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("outcome={outcome}"),
+                &format!("outcome={}", outcome.value),
             )
         }
         Scenario::ApproveAlwaysOnly => {
-            let (outcome, cancelled) = permission_with_options(
+            let outcome = permission_with_options(
                 conn,
                 session,
                 "fixture-always-only",
@@ -282,19 +304,18 @@ pub fn run(
                 "Fixture action",
                 None,
             )?;
-            if cancelled {
+            if outcome.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("outcome={outcome}"),
+                &format!("outcome={}", outcome.value),
             )
         }
         Scenario::ApproveRejectOnly => {
-            let (outcome, cancelled) = permission_with_options(
+            let outcome = permission_with_options(
                 conn,
                 session,
                 "fixture-reject-only",
@@ -313,15 +334,14 @@ pub fn run(
                 "Fixture action",
                 None,
             )?;
-            if cancelled {
+            if outcome.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("outcome={outcome}"),
+                &format!("outcome={}", outcome.value),
             )
         }
         Scenario::ApproveLinked => {
@@ -329,7 +349,7 @@ pub fn run(
                 .kind(ToolKind::Execute)
                 .status(agent_client_protocol_schema::v1::ToolCallStatus::Pending);
             conn.send_update(session, SessionUpdate::ToolCall(first_tool))?;
-            let (first, cancelled) = permission_with_options(
+            let first = permission_with_options(
                 conn,
                 session,
                 "fixture-linked",
@@ -337,7 +357,7 @@ pub fn run(
                 "Linked action",
                 Some(json!({"command": "echo from permission"})),
             )?;
-            if cancelled {
+            if first.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             let second_tool = ToolCall::new("fixture-replaced", "Linked action")
@@ -345,7 +365,7 @@ pub fn run(
                 .status(agent_client_protocol_schema::v1::ToolCallStatus::Pending)
                 .raw_input(json!({"command": "echo old"}));
             conn.send_update(session, SessionUpdate::ToolCall(second_tool))?;
-            let (second, cancelled) = permission_with_options(
+            let second = permission_with_options(
                 conn,
                 session,
                 "fixture-replaced",
@@ -353,19 +373,18 @@ pub fn run(
                 "Linked action",
                 Some(json!({"command": "echo new"})),
             )?;
-            if cancelled {
+            if second.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("outcome={first},{second}"),
+                &format!("outcome={},{}", first.value, second.value),
             )
         }
         Scenario::ApproveUnseen => {
-            let (outcome, cancelled) = permission_with_options(
+            let outcome = permission_with_options(
                 conn,
                 session,
                 "fixture-unseen",
@@ -373,41 +392,31 @@ pub fn run(
                 "Run unseen",
                 Some(json!({"command": "echo unseen"})),
             )?;
-            if cancelled {
+            if outcome.cancelled {
                 return Ok(PromptOutcome::cancelled());
             }
             echo(
-                server,
                 conn,
                 session,
                 context_seed,
-                &format!("outcome={outcome}"),
+                &format!("outcome={}", outcome.value),
             )
         }
-        Scenario::Settings => echo(
-            server,
-            conn,
-            session,
-            context_seed,
-            &server.settings_reply(),
-        ),
-        Scenario::Configured => echo(
-            server,
-            conn,
-            session,
-            context_seed,
-            &server.configured_reply(),
-        ),
+        Scenario::Settings => echo(conn, session, context_seed, &server.settings_reply()),
+        Scenario::Configured => echo(conn, session, context_seed, &server.configured_reply()),
         Scenario::Compact => {
             tools::report_compaction(conn, session)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::Tokens {
             input,
             output,
             cached_read,
         } => Ok(PromptOutcome {
-            usage: Some(Usage::new(input + output, input, output).cached_read_tokens(cached_read)),
+            usage: Some(
+                Usage::new(input.saturating_add(output), input, output)
+                    .cached_read_tokens(cached_read),
+            ),
             ..PromptOutcome::completed()
         }),
         Scenario::Usage { used, size } => {
@@ -415,7 +424,7 @@ pub fn run(
                 session,
                 SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
             )?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::Flood { count, done } => {
             tools::flood(conn, session, count, done)?;
@@ -424,24 +433,24 @@ pub fn run(
         Scenario::SpawnChild => {
             let child = spawn_sleep_child()?;
             let reply = format!("pids {} {child}", std::process::id());
-            echo(server, conn, session, context_seed, &reply)
+            echo(conn, session, context_seed, &reply)
         }
         Scenario::SessionId => {
             let reply = format!("session={session}");
-            echo(server, conn, session, context_seed, &reply)
+            echo(conn, session, context_seed, &reply)
         }
         Scenario::Notice => {
             tools::emit_notice(conn, session)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::NoticeHold(gate) => {
-            tools::hold(gate);
+            tools::hold(conn, gate)?;
             tools::emit_notice(conn, session)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::Commands => {
             tools::send_commands(conn, session)?;
-            echo(server, conn, session, context_seed, "commands listed")
+            echo(conn, session, context_seed, "commands listed")
         }
         Scenario::Markdown => {
             tools::send_prose(
@@ -453,7 +462,7 @@ pub fn run(
         }
         Scenario::ImageBad => {
             tools::report_bad_image(conn, session)?;
-            echo(server, conn, session, context_seed, "image emitted")
+            echo(conn, session, context_seed, "image emitted")
         }
         Scenario::Refuse => {
             tools::send_prose(conn, session, "I can't help with that.")?;
@@ -467,31 +476,31 @@ pub fn run(
         }
         Scenario::SystemPrompt => {
             let reply = server.system_reply();
-            echo(server, conn, session, context_seed, &reply)
+            echo(conn, session, context_seed, &reply)
         }
         Scenario::RestoredBy => {
             let reply = format!("restored={}", server.restored_by().unwrap_or("None"));
-            echo(server, conn, session, context_seed, &reply)
+            echo(conn, session, context_seed, &reply)
         }
         Scenario::OpenQuestion => {
             let reply = format!("open-question={}", server.open_question().unwrap_or("None"));
-            echo(server, conn, session, context_seed, &reply)
+            echo(conn, session, context_seed, &reply)
         }
         Scenario::InspectPrompt => {
             let reply = inspect_prompt(server, session, Some(blocks))?;
-            echo(server, conn, session, context_seed, &reply)
+            echo(conn, session, context_seed, &reply)
         }
         Scenario::Stall(gate) => {
             let child = spawn_sleep_child()?;
             let reply = format!("pids {} {child}", std::process::id());
-            let outcome = echo(server, conn, session, context_seed, &reply)?;
+            let outcome = echo(conn, session, context_seed, &reply)?;
             Ok(outcome.with_after(AfterResponse::Stall {
                 marker: gate.to_owned(),
             }))
         }
         Scenario::BigTool(release) => {
             tools::report_big_tool(conn, session, release)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::BigDiff(release) => {
             tools::report_big_diff(conn, session, release)?;
@@ -499,34 +508,38 @@ pub fn run(
         }
         Scenario::Entries { count, size } => {
             tools::report_entries(conn, session, count, size)?;
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::Churn { count, size } => {
+            const MAX_CHURN_COUNT: usize = 1024;
+            const MAX_CHURN_BYTES: usize = 48 * 1024 * 1024;
+            if count > MAX_CHURN_COUNT || size.saturating_mul(count) > MAX_CHURN_BYTES {
+                return Err(Error::new(-32602, "churn payload exceeds fixture bounds"));
+            }
             for step in 0..count {
                 tools::send_prose(conn, session, &format!("{step}:{}", "x".repeat(size)))?;
             }
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::PartialProse(gate) => {
             for (step, piece) in [(0, "before "), (1, "the crash")] {
                 tools::send_prose(conn, session, piece)?;
-                tools::hold(&format!("{gate}-{step}"));
+                tools::hold(conn, &format!("{gate}-{step}"))?;
             }
-            echo(server, conn, session, context_seed, prompt)
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::Stubborn(path) => {
-            stubborn_response(conn, path)?;
+            stubborn_response(conn, session, path)?;
             Ok(PromptOutcome::cancelled())
         }
         Scenario::Hold(gate) => {
-            tools::hold(gate);
-            echo(server, conn, session, context_seed, prompt)
+            tools::hold(conn, gate)?;
+            echo(conn, session, context_seed, prompt)
         }
     }
 }
 
 fn echo(
-    _server: &Server,
     conn: &mut Connection,
     session: &SessionId,
     context_seed: &str,
@@ -574,25 +587,21 @@ fn spawn_sleep_child() -> Result<u32, Error> {
     Ok(child.id())
 }
 
-fn stubborn_response(conn: &mut Connection, path: &str) -> Result<(), Error> {
+fn stubborn_response(conn: &mut Connection, session: &SessionId, path: &str) -> Result<(), Error> {
     drop(fs::write(format!("{path}.started"), ""));
     let mut cancels = 0_u64;
     loop {
-        let Some(envelope) = conn.read_message()? else {
+        let Some(body) = conn.next_waiter_message()? else {
             std::process::exit(0);
         };
-        if let MessageBody::Notification(notification) = envelope.into_body() {
-            let params = notification.params.clone().unwrap_or(Value::Null);
-            if matches!(
-                ClientNotification::from_method_and_params(&notification.method, &params),
-                Ok(ClientNotification::CancelNotification(_))
-            ) {
-                cancels += 1;
-                append_file(
-                    Path::new(&format!("{path}.cancels")),
-                    &format!("{cancels}\n"),
-                )?;
-            }
+        if let MessageBody::Notification(notification) = body
+            && is_cancel_for(&notification, session)
+        {
+            cancels += 1;
+            append_file(
+                Path::new(&format!("{path}.cancels")),
+                &format!("{cancels}\n"),
+            )?;
         }
     }
 }
@@ -608,7 +617,7 @@ fn permission_with_options(
     options: Vec<PermissionOption>,
     title: &str,
     raw_input: Option<Value>,
-) -> Result<(String, bool), Error> {
+) -> Result<forms::Outcome, Error> {
     let mut fields = ToolCallUpdateFields::new().title(title);
     if raw_input.is_some() {
         fields = fields.kind(ToolKind::Execute);

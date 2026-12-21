@@ -1,5 +1,5 @@
 [test-groups]
-# Daemon-spawning black-box E2E tests spawn real `viz server` and Python ACP
+# Daemon-spawning black-box E2E tests spawn real `viz server` and `viz-mock-acp`
 # processes; cap concurrency so CPU contention does not trigger timeout flakes.
 e2e = { max-threads = 6 }
 

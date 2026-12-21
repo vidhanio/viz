@@ -17,13 +17,15 @@ const BINARY_NAME: &str = "viz-mock-acp";
 pub fn mock_acp_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("VIZ_MOCK_ACP_BIN").filter(|value| !value.is_empty()) {
         let path = PathBuf::from(path);
+        let canonical = path.canonicalize();
         assert!(
-            path.is_file(),
-            "VIZ_MOCK_ACP_BIN points to missing file {}; run \
+            canonical.as_ref().is_ok_and(|resolved| resolved.is_file()),
+            "VIZ_MOCK_ACP_BIN points to missing file {} ({:?}); run \
              `cargo build --package viz-mock-acp --bin viz-mock-acp` or fix VIZ_MOCK_ACP_BIN",
-            path.display()
+            path.display(),
+            canonical.as_ref().err(),
         );
-        return path;
+        return canonical.expect("checked above");
     }
     let executable = std::env::current_exe().expect("locate current executable");
     let executable = executable.canonicalize().unwrap_or(executable);

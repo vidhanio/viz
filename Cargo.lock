@@ -4221,8 +4221,10 @@ name = "viz-mock-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
