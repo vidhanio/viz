@@ -13,21 +13,16 @@ use std::{
     time::Duration,
 };
 
-use tempfile::TempDir;
 use viz_protocol::{
     AttachmentInput, Entry, EntryCursor, EntryData, Request, Response, RpcError, ThreadDetail,
     ThreadId, TurnId, WaitOutcome,
 };
 use viz_rpc::Client;
 use viz_server::Server;
-
-pub const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../viz/tests/fixtures/echo_acp.py"
-);
+use viz_testkit::{SandboxConfig, SandboxDir};
 
 pub struct Daemon {
-    pub dir: TempDir,
+    pub dir: SandboxDir,
     pub root: PathBuf,
     pub config: PathBuf,
     pub socket: PathBuf,
@@ -35,21 +30,8 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Coverage instrumentation environment inherited by spawned harnesses;
-    /// empty outside coverage runs.
-    pub fn coverage_env() -> Vec<(String, String)> {
-        std::env::vars_os()
-            .filter_map(|(name, value)| {
-                let name = name.into_string().ok()?;
-                let value = value.into_string().ok()?;
-                (name == "LLVM_PROFILE_FILE" || name.starts_with("CARGO_LLVM_COV"))
-                    .then_some((name, value))
-            })
-            .collect()
-    }
-
     pub fn new(extra: &str) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = SandboxDir::ephemeral().expect("temp dir");
         let root = dir.path().to_path_buf();
         let socket = root.join("run/rpc.sock");
         let state = root.join("state");
@@ -66,12 +48,14 @@ impl Daemon {
     }
 
     pub fn write_config(&self, extra: &str) {
-        let text = format!(
-            "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n{extra}\n",
-            self.socket.to_str().expect("socket UTF-8"),
-            self.state.to_str().expect("state UTF-8"),
-        );
-        fs::write(&self.config, text).expect("write config");
+        SandboxConfig::builder("test", &self.dir)
+            .socket(&self.socket)
+            .state_dir(&self.state)
+            .cwd(self.root.join("work"))
+            .extra_toml(extra)
+            .build()
+            .write(&self.config)
+            .expect("write config");
     }
 
     pub async fn start(&self) -> (Server, Client) {
@@ -94,18 +78,11 @@ impl Daemon {
 }
 
 pub fn echo_harness(env: &str) -> String {
-    let mut args = Daemon::coverage_env()
-        .into_iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>();
-    args.push("python3".to_owned());
-    args.push(FIXTURE.to_owned());
-    let args = args
-        .iter()
-        .map(|arg| serde_json::to_string(arg).expect("harness arg string"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[server.harnesses.echo]\ncommand = \"env\"\nargs = [{args}]\n{env}")
+    let mut text = viz_testkit::echo_harness("echo", "Echo fixture", &[])
+        .to_toml()
+        .expect("serialize echo harness");
+    text.push_str(env);
+    text
 }
 
 pub fn secret_file(path: &Path, value: &str) -> PathBuf {

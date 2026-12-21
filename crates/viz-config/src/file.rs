@@ -3,10 +3,12 @@
 //! Every component reads the same file and deserializes only its own top-level
 //! table: `[server]`, `[bots]`, or the shared `[client]` table. The file
 //! location is, in order: an
-//! explicit `--config` path, [`CONFIG_ENV`] (`$VIZ_CONFIG`), then
-//! `$XDG_CONFIG_HOME/viz/config.toml` (default `~/.config/viz/config.toml`).
-//! A missing default file or missing table yields defaults; an explicit
-//! `--config` or `$VIZ_CONFIG` path that does not exist returns an error.
+//! explicit `--config` path, [`CONFIG_ENV`] (`$VIZ_CONFIG`), then the default
+//! channel config path: `$XDG_CONFIG_HOME/viz/config.toml` in release builds,
+//! or `$XDG_STATE_HOME/viz-dev/dev/config.toml` in debug builds unless
+//! `VIZ_LIVE=1` (see [`crate::Channel`]). A missing default file or missing
+//! table yields defaults; an explicit `--config` or `$VIZ_CONFIG` path that
+//! does not exist returns an error.
 
 use std::{
     fs,
@@ -16,10 +18,7 @@ use std::{
 
 use serde::de::DeserializeOwned;
 
-use crate::{
-    Error, Result,
-    paths::{config_dir, var},
-};
+use crate::{Channel, Error, Result, paths::var};
 
 /// The environment variable that overrides the config file path.
 pub const CONFIG_ENV: &str = "VIZ_CONFIG";
@@ -61,7 +60,7 @@ impl ConfigPath {
         }
         match var(CONFIG_ENV) {
             Some(path) => Ok(Self::Explicit(path)),
-            None => Ok(Self::Default(config_dir()?.join("config.toml"))),
+            None => Ok(Self::Default(Channel::current().config_path()?)),
         }
     }
 

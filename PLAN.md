@@ -212,8 +212,8 @@ CREATE TABLE children (
   - Split Nix outputs: `packages.viz` (headless server + CLI + TUI, zero GUI closure) and `packages.viz-desktop` (GUI binary + `.desktop` entry + icon + rpath).
 
 ### 2.5 Dev Ergonomics & Testing
-- **Safe-by-construction debug isolation:** Under `#[cfg(debug_assertions)]`, `viz-config` defaults to an isolated `dev` channel (`$XDG_STATE_HOME/viz-dev/dev/` + `$XDG_RUNTIME_DIR/viz-dev/dev.sock`) and ignores inherited `VIZ_CONFIG`/`VIZ_THREAD` — `cargo run` can never reach `~/.local/state/viz`.
-- **`viz-testkit` + `viz-dev` (`just dev`):** Replaces `scripts/sandbox` and all 4 duplicated test sandboxes. `just dev [tui|desktop|shell|server|cli|logs|reset|down]` supports `--peers N`, `--real` (overlays configured real harnesses onto isolated state), `--keep <name>`, and RAII process-group cleanup.
+- **Safe-by-construction debug isolation:** Under `#[cfg(debug_assertions)]`, when no explicit `--config`/`$VIZ_CONFIG` is given and `VIZ_LIVE != "1"`, `viz-config` defaults to an isolated `dev` channel (`$XDG_STATE_HOME/viz-dev/dev/` + `$XDG_RUNTIME_DIR/viz-dev/dev.sock`) — `cargo run` can never reach `~/.local/state/viz`; explicit config paths still resolve exactly as before.
+- **`viz-testkit` + `viz-dev` (`just dev`):** Replaces ad-hoc sandboxes and duplicated test helpers. `just dev [tui|desktop|shell|server|cli|logs|reset|down]` supports `--peers N`, `--real` (overlays configured real harnesses onto isolated state), `--keep <name>`, and RAII process-group cleanup.
 - **SQLx offline cache & coverage:** Commit `.sqlx/` (`SQLX_OFFLINE=true`) so `nix develop` / `just` stop recreating SQLite on every run; fix `just cov` (`LLVM_PROFILE_FILE` passthrough + `SIGTERM` daemon stop).
 - **Testing pyramid (no Tear; keep `echo_acp.py`):**
   1. Synchronous colocated unit tests (`#[cfg(test)]` / `tests.rs`) for pure internal logic (no `#[tokio::test]`, no I/O, no mocks).

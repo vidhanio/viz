@@ -21,7 +21,7 @@
 # [environments.studio]
 # endpoint = "tailnet://studio" # MagicDNS or IP, default TCP port 7650
 # [environments.sandbox]
-# endpoint = "unix:/tmp/viz-dev/rpc.sock"
+# endpoint = "unix:/tmp/viz-dev-default/rpc.sock"
 
 [client.theme]
 # The desktop app and the terminal client paint with one base16 scheme per

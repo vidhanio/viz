@@ -5,7 +5,7 @@ use std::{
     io::{self, Read as _, Write as _},
     os::{
         fd::{AsRawFd as _, FromRawFd as _},
-        unix::{net::UnixStream, process::CommandExt as _},
+        unix::process::CommandExt as _,
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -15,18 +15,14 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
-use tempfile::TempDir;
-
-const STARTUP: Duration = Duration::from_secs(15);
-const SHUTDOWN: Duration = Duration::from_secs(5);
+use viz_testkit::{DaemonProcess, SandboxConfig, SandboxDir, echo_harness};
 
 pub struct Sandbox {
-    dir: TempDir,
+    dir: SandboxDir,
     config: PathBuf,
     socket: PathBuf,
     work: PathBuf,
-    log: PathBuf,
-    daemon: Option<Child>,
+    daemon: Option<DaemonProcess>,
 }
 
 impl Sandbox {
@@ -53,31 +49,19 @@ impl Sandbox {
     }
 
     fn new(environment: &str) -> Result<Self> {
-        let dir = tempfile::tempdir().context("create temp directory")?;
-        let root = dir.path();
-        let socket = root.join("rpc.sock");
-        let state = root.join("state");
-        let work = root.join("work");
-        fs::create_dir(&work).context("create work directory")?;
-        for subdir in ["home", "xdg-config", "xdg-state", "xdg-runtime"] {
-            fs::create_dir(root.join(subdir)).context("create sandbox directory")?;
-        }
-        let config = root.join("config.toml");
-        let text = format!(
-            "[server]\nenvironment = {}\nsocket = {}\nstate_dir = {}\n\n{}",
-            serde_json::to_string(environment)?,
-            toml_string(&socket)?,
-            toml_string(&state)?,
-            Self::fixture_harness("echo", "Echo fixture", &[])?,
-        );
-        fs::write(&config, text).context("write sandbox config")?;
-        let log = root.join("server.log");
+        let dir = SandboxDir::ephemeral().context("create temp directory")?;
+        let config = dir.config_path();
+        let socket = dir.default_socket()?;
+        let work = dir.work_dir();
+        SandboxConfig::builder(environment, &dir)
+            .harness(echo_harness("echo", "Echo fixture", &[]))
+            .build()
+            .write(&config)?;
         Ok(Self {
             dir,
             config,
             socket,
             work,
-            log,
             daemon: None,
         })
     }
@@ -85,147 +69,33 @@ impl Sandbox {
     /// A `[server.harnesses.<id>]` table running the echo fixture with
     /// `fixture_args`, for configs that declare more than the default `echo`.
     pub fn fixture_harness(id: &str, name: &str, fixture_args: &[&str]) -> Result<String> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
-        let mut args = Self::coverage_env()
-            .into_iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>();
-        args.push("python3".to_owned());
-        args.push(
-            fixture
-                .to_str()
-                .context("fixture path is not UTF-8")?
-                .to_owned(),
-        );
-        args.extend(fixture_args.iter().map(|arg| (*arg).to_owned()));
-        let args = args
-            .iter()
-            .map(serde_json::to_string)
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .join(", ");
-        Ok(format!(
-            "[server.harnesses.{id}]\nname = {}\ncommand = \"env\"\nargs = [{args}]\n",
-            serde_json::to_string(name)?
-        ))
+        echo_harness(id, name, fixture_args).to_toml()
     }
 
     fn spawn_daemon(&mut self) -> Result<()> {
-        let log = fs::File::create(&self.log).context("create daemon log")?;
-        let mut command = self.base_command();
-        command.arg("--config").arg(&self.config).arg("server");
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log));
-        self.daemon = Some(command.spawn().context("spawn viz server")?);
-        self.wait_ready()
-    }
-
-    pub fn crash(&mut self) -> Result<()> {
-        let mut daemon = self.daemon.take().context("daemon was not running")?;
-        daemon.kill().context("kill daemon")?;
-        daemon.wait().context("reap daemon")?;
+        let binary = Path::new(env!("CARGO_BIN_EXE_viz"));
+        self.daemon = Some(DaemonProcess::spawn(binary, &self.dir)?);
         Ok(())
     }
 
-    /// `$PATH` led by the `viz` under test, so harnesses (which inherit the
-    /// daemon's `$PATH`) run it as an agent runs an installed `viz`.
-    fn path_with_viz() -> std::ffi::OsString {
-        let viz = Path::new(env!("CARGO_BIN_EXE_viz"));
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = viz
-            .parent()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .chain(std::env::split_paths(&inherited));
-        std::env::join_paths(dirs).unwrap_or(inherited)
-    }
-
-    /// Coverage instrumentation environment inherited by child processes;
-    /// empty outside coverage runs.
-    fn coverage_env() -> Vec<(String, String)> {
-        std::env::vars_os()
-            .filter_map(|(name, value)| {
-                let name = name.into_string().ok()?;
-                let value = value.into_string().ok()?;
-                (name == "LLVM_PROFILE_FILE" || name.starts_with("CARGO_LLVM_COV"))
-                    .then_some((name, value))
-            })
-            .collect()
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "SIGTERM requests a graceful daemon exit so coverage profiles flush"
-    )]
-    fn stop_daemon(&mut self) {
-        let Some(mut daemon) = self.daemon.take() else {
-            return;
-        };
-        if let Ok(pid) = i32::try_from(daemon.id()) {
-            // SAFETY: `pid` belongs to the live child still owned by this
-            // sandbox.
-            let _ignored = unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
-        let deadline = Instant::now() + SHUTDOWN;
-        loop {
-            match daemon.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                _ => break,
-            }
-        }
-        let _ignored = daemon.kill();
-        let _ignored = daemon.wait();
+    pub fn crash(&mut self) -> Result<()> {
+        self.daemon
+            .as_mut()
+            .context("daemon was not running")?
+            .crash()
     }
 
     pub fn restart(&mut self) -> Result<()> {
-        self.spawn_daemon()
-    }
-
-    fn wait_ready(&mut self) -> Result<()> {
-        let deadline = Instant::now() + STARTUP;
-        loop {
-            if UnixStream::connect(&self.socket).is_ok() {
-                return Ok(());
-            }
-            let daemon = self.daemon.as_mut().context("daemon was not spawned")?;
-            if let Some(status) = daemon.try_wait().context("check daemon")? {
-                bail!(
-                    "viz server exited early with {status}; log:\n{}",
-                    self.log_text()
-                );
-            }
-            if Instant::now() >= deadline {
-                bail!(
-                    "viz server did not bind {}; log:\n{}",
-                    self.socket.display(),
-                    self.log_text()
-                );
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    fn log_text(&self) -> String {
-        fs::read_to_string(&self.log).unwrap_or_default()
+        self.daemon
+            .as_mut()
+            .context("daemon was not spawned")?
+            .restart()
     }
 
     fn base_command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_viz"));
-        command.current_dir(&self.work);
-        command.env_clear();
-        let root = self.dir.path();
-        command.env("HOME", root.join("home"));
-        command.env("XDG_CONFIG_HOME", root.join("xdg-config"));
-        command.env("XDG_STATE_HOME", root.join("xdg-state"));
-        command.env("XDG_RUNTIME_DIR", root.join("xdg-runtime"));
-        command.env("PATH", Self::path_with_viz());
-        for (name, value) in Self::coverage_env() {
-            command.env(name, value);
-        }
+        let binary = Path::new(env!("CARGO_BIN_EXE_viz"));
+        let mut command = Command::new(binary);
+        self.dir.configure_command(&mut command, binary);
         command
     }
 
@@ -243,8 +113,8 @@ impl Sandbox {
 
     pub fn draft_path(&self, thread: &str) -> PathBuf {
         self.dir
-            .path()
-            .join("state/client/drafts")
+            .state_dir()
+            .join("client/drafts")
             .join(format!("{thread}.md"))
     }
 
@@ -426,13 +296,10 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        self.stop_daemon();
+        if let Some(mut daemon) = self.daemon.take() {
+            daemon.stop();
+        }
     }
-}
-
-fn toml_string(value: &Path) -> Result<String> {
-    let text = value.to_str().context("sandbox path is not UTF-8")?;
-    Ok(serde_json::to_string(text)?)
 }
 
 /// Real terminal client driven through a pseudo-terminal.

@@ -100,6 +100,11 @@ cov-smoke *flags:
     mkdir -p target/llvm-cov
     cargo llvm-cov nextest --workspace --ignore-filename-regex '/nix/store/' -E 'package(viz) & binary(e2e)' {{ flags }}
 
+# Manage isolated dev sandboxes, e.g. `just dev up --name smoke`
+dev *args:
+    cargo build --quiet --package viz --bin viz
+    cargo run --quiet --package viz-dev --bin viz-dev -- {{ args }}
+
 # Build the Nix package (`nix build .#viz`)
 build *flags:
     nix build .#viz {{ flags }}

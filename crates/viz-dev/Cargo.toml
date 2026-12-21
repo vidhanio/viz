@@ -1,0 +1,18 @@
+[package]
+name = "viz-dev"
+description = "Dev-only lifecycle CLI for isolated viz sandboxes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+toml.workspace = true
+viz-config.workspace = true
+viz-testkit.workspace = true
+
+[lints]
+workspace = true

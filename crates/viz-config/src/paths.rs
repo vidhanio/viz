@@ -21,6 +21,127 @@ pub const MAX_UNIX_SOCKET_PATH: usize = if cfg!(any(
     107
 };
 
+/// Environment variable that opts debug builds into the live channel.
+pub const LIVE_ENV: &str = "VIZ_LIVE";
+
+/// The default location channel for config, state, and runtime paths.
+///
+/// Debug builds isolate by default under `$XDG_STATE_HOME/viz-dev/dev` so a
+/// `cargo run` binary can never reach the live daemon or `~/.local/state/viz`.
+/// Set `VIZ_LIVE=1` to opt a debug build back into the live channel; release
+/// builds always use [`Channel::Live`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// Installed per-user locations (`$XDG_CONFIG_HOME/viz`, ...).
+    Live,
+    /// Isolated development locations under `$XDG_STATE_HOME/viz-dev/dev`.
+    Dev,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildProfile {
+    Debug,
+    Release,
+}
+
+impl BuildProfile {
+    const fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Debug
+        } else {
+            Self::Release
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveRequested {
+    Yes,
+    No,
+}
+
+impl Channel {
+    /// The channel selected by this build and process environment.
+    #[must_use]
+    pub fn current() -> Self {
+        let live = if live_requested() {
+            LiveRequested::Yes
+        } else {
+            LiveRequested::No
+        };
+        Self::select(BuildProfile::current(), live)
+    }
+
+    const fn select(profile: BuildProfile, live: LiveRequested) -> Self {
+        match (profile, live) {
+            (BuildProfile::Debug, LiveRequested::No) => Self::Dev,
+            (
+                BuildProfile::Debug | BuildProfile::Release,
+                LiveRequested::Yes | LiveRequested::No,
+            ) => Self::Live,
+        }
+    }
+
+    /// Resolves this channel's config directory.
+    ///
+    /// # Errors
+    /// Returns [`Error::NoHome`] if the XDG fallback cannot be located.
+    pub fn config_dir(self) -> Result<PathBuf> {
+        match self {
+            Self::Live => Ok(xdg("XDG_CONFIG_HOME", ".config")?.join("viz")),
+            Self::Dev => Ok(dev_root()?.join("dev")),
+        }
+    }
+
+    /// Resolves this channel's default state directory.
+    ///
+    /// # Errors
+    /// Returns [`Error::NoHome`] if the XDG fallback cannot be located.
+    pub fn state_dir(self) -> Result<PathBuf> {
+        match self {
+            Self::Live => state_dir(),
+            Self::Dev => Ok(dev_root()?.join("dev").join("state")),
+        }
+    }
+
+    /// Resolves this channel's runtime directory, falling back to the
+    /// channel's state/config location when no login runtime directory exists.
+    #[must_use]
+    pub fn runtime_dir(self) -> Option<PathBuf> {
+        match self {
+            Self::Live => login_runtime_dir()
+                .map(|dir| dir.join("viz"))
+                .or_else(|| self.state_dir().ok()),
+            Self::Dev => login_runtime_dir()
+                .map(|dir| dir.join("viz-dev"))
+                .or_else(|| dev_root().ok().map(|dir| dir.join("dev"))),
+        }
+    }
+
+    /// Resolves this channel's default local Unix socket path.
+    ///
+    /// # Errors
+    /// Returns [`Error::NoHome`] if the fallback directory cannot be located,
+    /// or [`Error::InvalidSocket`] if the resolved path exceeds platform
+    /// socket limits.
+    pub fn default_socket(self) -> Result<SocketPath> {
+        let runtime = login_runtime_dir();
+        let path = match self {
+            Self::Live => live_socket_path(runtime.as_deref(), &self.state_dir()?),
+            Self::Dev => dev_socket_path(runtime.as_deref(), &dev_root()?),
+        };
+        SocketPath::new(path)
+    }
+
+    /// Resolves this channel's default config file path.
+    ///
+    /// # Errors
+    /// Returns [`Error::NoHome`] if the config directory cannot be located.
+    pub fn config_path(self) -> Result<PathBuf> {
+        Ok(self.config_dir()?.join("config.toml"))
+    }
+}
+
 /// Immutable files beside the selected config file. Keep paths private so
 /// callers only receive contents, even when Home Manager installs symlinks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +154,12 @@ impl ConfigRoot {
         let mut path = crate::config_path(explicit)?;
         path.pop();
         Ok(Self(path))
+    }
+
+    /// The resolved config directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 
     /// # Errors
@@ -76,7 +203,15 @@ impl StateRoot {
     /// # Errors
     /// Returns errors resolving the XDG fallback.
     pub fn new(directory: Option<PathBuf>) -> Result<Self> {
-        directory.map_or_else(state_dir, Ok).map(Self)
+        directory
+            .map_or_else(|| Channel::current().state_dir(), Ok)
+            .map(Self)
+    }
+
+    /// The resolved state directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 
     /// # Errors
@@ -110,11 +245,10 @@ impl StateRoot {
 
 /// Locates viz's per-user runtime directory (`$XDG_RUNTIME_DIR/viz`, or
 /// `/run/user/<uid>/viz` on Linux), falling back to the state directory.
+/// Debug builds use the isolated `viz-dev` channel unless `VIZ_LIVE=1`.
 #[must_use]
 pub fn runtime_dir() -> Option<PathBuf> {
-    login_runtime_dir()
-        .map(|dir| dir.join("viz"))
-        .or_else(|| state_dir().ok())
+    Channel::current().runtime_dir()
 }
 
 fn login_runtime_dir() -> Option<PathBuf> {
@@ -142,11 +276,34 @@ fn state_dir() -> Result<PathBuf> {
     }
 }
 
+fn dev_root() -> Result<PathBuf> {
+    Ok(xdg("XDG_STATE_HOME", ".local/state")?.join("viz-dev"))
+}
+
+fn live_socket_path(runtime: Option<&Path>, state_dir: &Path) -> PathBuf {
+    runtime.map_or_else(
+        || state_dir.join("rpc.sock"),
+        |dir| dir.join("viz").join("rpc.sock"),
+    )
+}
+
+fn dev_socket_path(runtime: Option<&Path>, dev_root: &Path) -> PathBuf {
+    runtime.map_or_else(
+        || dev_root.join("dev").join("rpc.sock"),
+        |dir| dir.join("viz-dev").join("dev.sock"),
+    )
+}
+
+fn live_requested() -> bool {
+    env::var_os(LIVE_ENV).is_some_and(|value| value == "1")
+}
+
 /// Resolves the default local Unix domain socket path shared by server,
 /// desktop, and CLI:
 ///
 /// Uses the login runtime directory when available and falls back to the state
-/// directory.
+/// directory. Debug builds use the isolated `viz-dev` channel unless
+/// `VIZ_LIVE=1`.
 ///
 /// # Errors
 ///
@@ -154,11 +311,7 @@ fn state_dir() -> Result<PathBuf> {
 /// or [`Error::InvalidSocket`] if the resolved path exceeds platform socket
 /// path limits.
 pub fn default_socket() -> Result<SocketPath> {
-    let path = login_runtime_dir().map_or_else(
-        || state_dir().map(|dir| dir.join("rpc.sock")),
-        |dir| Ok(dir.join("viz").join("rpc.sock")),
-    )?;
-    SocketPath::new(path)
+    Channel::current().default_socket()
 }
 
 /// A path a Unix socket can be bound at: absolute, naming a file in a
@@ -234,10 +387,6 @@ impl AsRef<Path> for SocketPath {
     }
 }
 
-pub fn config_dir() -> Result<PathBuf> {
-    Ok(xdg("XDG_CONFIG_HOME", ".config")?.join("viz"))
-}
-
 pub fn var(key: &str) -> Option<PathBuf> {
     env::var_os(key)
         .filter(|value| !value.is_empty())
@@ -253,4 +402,53 @@ fn xdg(key: &'static str, fallback: &str) -> Result<PathBuf> {
                 .map(|home| home.join(fallback))
         })
         .ok_or(Error::NoHome { var: key })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{BuildProfile, Channel, LiveRequested, dev_socket_path, live_socket_path};
+
+    #[test]
+    fn debug_builds_select_dev_unless_live_is_requested() {
+        assert_eq!(
+            Channel::select(BuildProfile::Debug, LiveRequested::No),
+            Channel::Dev
+        );
+        assert_eq!(
+            Channel::select(BuildProfile::Debug, LiveRequested::Yes),
+            Channel::Live
+        );
+        assert_eq!(
+            Channel::select(BuildProfile::Release, LiveRequested::No),
+            Channel::Live
+        );
+        assert_eq!(
+            Channel::select(BuildProfile::Release, LiveRequested::Yes),
+            Channel::Live
+        );
+    }
+
+    #[test]
+    fn channel_sockets_use_runtime_dir_or_channel_fallback() {
+        let dev_root = Path::new("/state/viz-dev");
+        let state = Path::new("/state/viz");
+        assert_eq!(
+            dev_socket_path(None, dev_root),
+            Path::new("/state/viz-dev/dev/rpc.sock")
+        );
+        assert_eq!(
+            dev_socket_path(Some(Path::new("/run/user/1000")), dev_root),
+            Path::new("/run/user/1000/viz-dev/dev.sock")
+        );
+        assert_eq!(
+            live_socket_path(None, state),
+            Path::new("/state/viz/rpc.sock")
+        );
+        assert_eq!(
+            live_socket_path(Some(Path::new("/run/user/1000")), state),
+            Path::new("/run/user/1000/viz/rpc.sock")
+        );
+    }
 }

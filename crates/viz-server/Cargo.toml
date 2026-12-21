@@ -55,6 +55,7 @@ viz-rpc.workspace = true
 [dev-dependencies]
 rustix = { workspace = true, features = ["net"] }
 tempfile.workspace = true
+viz-testkit.workspace = true
 tokio = { workspace = true, features = [
   "macros",
   "rt-multi-thread",

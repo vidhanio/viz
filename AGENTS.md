@@ -51,4 +51,4 @@ just verify -p <crate>     # focused verification for one or more crates
 just cov                   # LLVM coverage via cargo-llvm-cov
 ```
 
-Run `just build` (`nix build .#viz`, after `git add`ing new files) before the final commit of a wave. Always use `just dev` (or `scripts/sandbox` before W1 completes) for manual daemon testing — never touch `~/.local/state/viz` or the live daemon.
+Run `just build` (`nix build .#viz`, after `git add`ing new files) before the final commit of a wave. Always use `just dev` for manual daemon testing — never touch `~/.local/state/viz` or the live daemon.

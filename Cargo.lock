@@ -4136,6 +4136,7 @@ dependencies = [
  "viz-protocol",
  "viz-rpc",
  "viz-server",
+ "viz-testkit",
  "viz-tui",
 ]
 
@@ -4190,6 +4191,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "viz-dev"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "toml 1.2.3+spec-1.1.0",
+ "viz-config",
+ "viz-testkit",
 ]
 
 [[package]]
@@ -4266,6 +4278,19 @@ dependencies = [
  "viz-git",
  "viz-protocol",
  "viz-rpc",
+ "viz-testkit",
+]
+
+[[package]]
+name = "viz-testkit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+ "viz-config",
 ]
 
 [[package]]
