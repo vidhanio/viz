@@ -1,0 +1,44 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: text
+---
+  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
+                             │  │     let note = "idle";                                                                       │
+ ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
+ BOTS                        │  │     match state {                                                                            │
+  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
+ REPOSITORIES                │  │         _ => Action::Step,                                                                   │
+ ⌄ viz ?1 ●2               ╭ Choose model ────────────────────────────────────────────────────────────╮                        │
+  ? Refactor session resolv│                                                                          │                        │
+   ├● @studio Peer review r│   ⌕  ▏                                                       6 matches   │────────────────────────╯
+   └· Extract parser state │                                                                          │
+     └· Write parser tests │  ─ MODELS ──                                                             │
+  ● Fix flaky steering test│  ›  Default                     clear override · default claude-opus-4   │
+ ⌄ rune                    │     Claude Opus 4             ✓ current · claude-opus-4 · Deep reason…   │
+ ⌄ notes •1                │     Claude Sonnet 4           claude-sonnet-4 · Fast everyday coding …   │
+  • Document context panel │  ─ HARNESS ──                                                            │
+ ⌄ @studio                 │     Switch harness…                         choose a different harness   │                   ✓ done
+ REPOSITORIES              │     Thinking level…                          choose the thinking level   │
+ ⌄ infra                   │     Custom options…                 configure harness-specific options   │
+  · Studio deployment      │                                                                          │
+                           │                                                                          │
+                           │                                                                          │              ✓ completed
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │  ↑ ↓ navigate    Enter select    Esc close                               │
+                           │                                                                          │
+                           ╰──────────────────────────────────────────────────────────────────────────╯
+                             │
+                             │  I'm wiring the actor into the resolver and checking the event loop.▌
+                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │  Steer the running turn…                                                                     │
+                             │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
+                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+ @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

@@ -47,6 +47,28 @@ impl MentionItem {
         };
         format!("{}{trailing}", self.insert)
     }
+
+    /// Short kind badge for popup rows.
+    #[must_use]
+    pub const fn badge(&self) -> &'static str {
+        self.kind.badge()
+    }
+}
+
+impl MentionKind {
+    /// Short kind badge for popup rows.
+    #[must_use]
+    pub const fn badge(&self) -> &'static str {
+        match self {
+            Self::File { kind, .. } => match kind {
+                FileEntryKind::Directory => "dir",
+                FileEntryKind::File | FileEntryKind::Symlink => "file",
+            },
+            Self::Thread { .. } => "thread",
+            Self::Bot { .. } => "bot",
+            Self::Model { .. } => "model",
+        }
+    }
 }
 
 /// Sources ranked together for one `@` completion pass.
@@ -83,6 +105,33 @@ pub fn mention_token(text: &str, caret: usize) -> Option<MentionToken<'_>> {
         range: start..end,
         query: chars.as_str(),
     })
+}
+
+/// Replaces `token.range` in `text` with `item.completion_insert()`.
+///
+/// Returns the updated text plus the UTF-8 caret immediately after the
+/// inserted completion; text outside the token range is preserved verbatim.
+#[must_use]
+pub fn accept_mention(
+    text: &str,
+    token: &MentionToken<'_>,
+    item: &MentionItem,
+) -> Option<(String, usize)> {
+    let range = token.range.clone();
+    if range.start > range.end
+        || range.end > text.len()
+        || !text.is_char_boundary(range.start)
+        || !text.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let insert = item.completion_insert();
+    let mut updated = String::with_capacity(text.len() - (range.end - range.start) + insert.len());
+    updated.push_str(text.get(..range.start)?);
+    updated.push_str(&insert);
+    let caret = updated.len();
+    updated.push_str(text.get(range.end..)?);
+    Some((updated, caret))
 }
 
 /// Ranked unified `@` mentions for `query` from a client's current fleet

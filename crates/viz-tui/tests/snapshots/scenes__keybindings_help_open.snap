@@ -12,7 +12,7 @@ expression: "scene(130, 40, Some(Msg::Input(Event::Key(KeyCode::F(1).into()))))"
  REPOSITORIES                │  │         _ => Action::Step,                                                                   │
  ⌄ viz ?1 ●2               ╭ Keybindings ─────────────────────────────────────────────────────────────╮                        │
   ? Refactor session resolv│                                                                          │                        │
-   ├● @studio Peer review r│   ⌕  ▏                                                      26 matches   │────────────────────────╯
+   ├● @studio Peer review r│   ⌕  ▏                                                      31 matches   │────────────────────────╯
    └· Extract parser state │                                                                          │
      └· Write parser tests │  ─ HELP ──                                                               │
   ● Fix flaky steering test│  ›  Keybindings                                                     F1   │
@@ -21,16 +21,16 @@ expression: "scene(130, 40, Some(Msg::Input(Event::Key(KeyCode::F(1).into()))))"
   • Document context panel │  ─ PANEL ──                                                              │
  ⌄ @studio                 │     Toggle sidebar                                              Ctrl+B   │                   ✓ done
  REPOSITORIES              │     Toggle context panel                                        Ctrl+]   │
- ⌄ infra                   │  ─ TAB ──                                                                │
-  · Studio deployment      │     Close tab                                                   Ctrl+W   │
+ ⌄ infra                   │  ─ PICKER ──                                                             │
+  · Studio deployment      │     Choose model                                                 Alt+M   │
+                           │     Choose thinking level                                        Alt+T   │
+                           │     Choose harness                                               Alt+H   │              ✓ completed
+                           │     Custom options                                               Alt+O   │
+                           │     Refresh catalog                                              Alt+R   │
+                           │  ─ TAB ──                                                                │
+                           │     Close tab                                                   Ctrl+W   │
                            │     Next tab                                                  Ctrl+Tab   │
-                           │  ─ THREAD ──                                                             │              ✓ completed
-                           │     Load older entries                                          Ctrl+L   │
-                           │     Toggle details                                              Ctrl+E   │
-                           │     Stop response                                                  Esc   │
-                           │  ─ WORKSPACE ──                                                          │
-                           │     New thread                                                  Ctrl+N   │
-                           │     Edit in editor                                              Ctrl+G   │
+                           │                                                                          │
                            │  ↑ ↓ navigate    Enter/Esc close                                         │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯

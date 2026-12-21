@@ -34,12 +34,21 @@ impl App {
             (Some(Dialog::Help(select)), Some(Hit::Pick(index))) => {
                 let _selected = select.select_match(index);
             }
+            (Some(Dialog::Catalog(select)), Some(Hit::Pick(index))) => {
+                if select.select_match(index) {
+                    return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
+                }
+            }
             (Some(Dialog::Form(form)), Some(Hit::Field(index)))
                 if !form.submitting && self.geometry.form_safe != Some(false) =>
             {
                 form.index = index.min(form.fields().len().saturating_sub(1));
             }
             (None, Some(Hit::Filter)) => self.focus = Focus::Sidebar,
+            (None, Some(Hit::Detach(index))) => {
+                let target = self.current_target();
+                return vec![Effect::DetachAttachment { target, index }];
+            }
             (None, Some(Hit::Side(index))) => {
                 self.focus = Focus::Sidebar;
                 self.sidebar.index = index;
@@ -87,7 +96,8 @@ impl App {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "only actions bound in ACTIONS can be dispatched"
+        clippy::too_many_lines,
+        reason = "the action dispatcher routes every shared action and ignores unbound legacy actions"
     )]
     pub(super) fn action(&mut self, action: Action, fleet: &FleetState) -> Vec<Effect> {
         let active = self.active().cloned();
@@ -106,6 +116,37 @@ impl App {
                 .dialogs
                 .push(Dialog::picker("Command palette", Some(fleet))),
             Action::OpenKeybindings => self.dialogs.push(Dialog::help()),
+            Action::OpenModelPicker => {
+                self.popup = None;
+                let target = self.current_target();
+                return self.open_model_picker(&target, fleet);
+            }
+            Action::OpenThinkingPicker => {
+                self.popup = None;
+                let target = self.current_target();
+                return self.open_thinking_picker(&target, fleet);
+            }
+            Action::OpenHarnessPicker => {
+                self.popup = None;
+                let target = self.current_target();
+                return self.open_harness_picker(&target, fleet);
+            }
+            Action::OpenOptionsPicker => {
+                self.popup = None;
+                let target = self.current_target();
+                return self.open_options_picker(&target, fleet);
+            }
+            Action::RefreshCatalog => {
+                let env = self.current_target().env().clone();
+                self.notice = format!("refreshing harness catalog · @{env}");
+                return vec![Effect::RefreshHarnesses { env }];
+            }
+            Action::AttachFile => {
+                self.focus = Focus::Composer;
+                self.set_composer("/attach ", "/attach ".len());
+                return self.composer_changed(fleet);
+            }
+            Action::DetachFile => return self.detach_from_action(),
             Action::Quit => return vec![Effect::Quit],
             Action::EditInEditor => {
                 return vec![Effect::Editor(self.composer.lines().join("\n"))];

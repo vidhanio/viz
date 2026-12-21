@@ -26,6 +26,8 @@ resvg = { version = "0.50", default-features = false }
 shlex.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste", "event-stream"] }
 futures-util.workspace = true
+infer.workspace = true
+mime_guess.workspace = true
 ratatui = { workspace = true, features = [
   "std",
   "crossterm_0_29",

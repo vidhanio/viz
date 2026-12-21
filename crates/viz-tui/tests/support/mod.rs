@@ -186,6 +186,28 @@ impl TestDaemon {
             .expect("thread get")
     }
 
+    pub async fn update_settings(&self, id: &ThreadId, settings: ThreadSettings) -> ThreadDetail {
+        self.client
+            .call(methods::ThreadUpdate {
+                id: id.clone(),
+                title: None,
+                archived: None,
+                unread: None,
+                harness: viz_app::protocol::Patch::Unchanged,
+                settings: Some(settings),
+            })
+            .await
+            .expect("thread update")
+    }
+
+    pub async fn harnesses(&self) -> Vec<viz_app::protocol::HarnessInfo> {
+        self.client
+            .call(methods::WorkspaceSnapshot)
+            .await
+            .expect("workspace snapshot")
+            .harnesses
+    }
+
     pub async fn wait_thread<F>(&self, id: &ThreadId, label: &str, condition: F) -> ThreadDetail
     where
         F: Fn(&ThreadDetail) -> bool + Send + Sync,

@@ -4,41 +4,41 @@ expression: after
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  │ fn step(state: State) -> Action {                                                            │  │ CONTEXT
-  │     let note = "idle";                                                                       │  │
-  │     // choose next transition                                                                │  │ PLAN  1/3
-  │     match state {                                                                            │  │ ✓ [H] Inspect the resolver
-  │         State::Idle => Action::Wait,                                                         │  │ ● [H] Extract the pure
-  │         _ => Action::Step,                                                                   │  │       state machine
-  │     }                                                                                        │  │ ○ [M] Add regression tests
-  │ }                                                                                            │  │
-  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  │ SUBAGENTS
-                                                                                                    │ ✓ Extract parser state
-  │ Keep the transition table pure.                                                                 │   machine
-                                                                                                    │ ● Peer review resolver
-  ☑ extract parser                                                                                  │   @studio
-  ☐ wire executor                                                                                   │
-                                                                                                    │ CONTEXT & COST
-  ▎ ▸ ❯ Bash  Run tests                                                                     ✓ done  │ ██████████░░░░░░░░░░░  48%
-  ▎ $ cargo test -p viz-server --lib                                                                │ 96.0k / 200.0k tokens
-  ▎ running 14 tests                                                                                │ in 12.0k  ·  out 2.4k
-  ▎ test result: ok. 14 passed; 0 failed                                                            │ cached 48.0k
-                                                                                                    │ Cost  $0.4200
-  ▎ ↳ Extract parser state machine  @thr_01900000                                      ✓ completed  │
-  ▎ Parser state machine extracted with tests passing.                                              │ SESSION
-                                                                                                    │ Status     WaitingQuestion
-  ▌ Run the migration check  ·  failed                                                              │ Harness    ✳  Claude Code
-                                                                                                    │ Presence   ● Ready
-  ! harness exited with status 1                                                                    │ Probe      ✓ Ready
-                                                                                                    │ Model      claude-opus-4
-  ▌ Continue with resolver wiring                                                                   │ Thinking   high
-                                                                                                    │ Options    mode=code
-  ▸ · Next I will wire the actor to the extracted state machine.                                    │ Cwd        /home/viz/work/
-                                                                                                    │            viz
-  I'm wiring the actor into the resolver and checking the event loop.▌                              │ Worktree   /home/viz/
-  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮  │            .local/state/
-  │  Steer the running turn…                                                                     │  │            viz/worktrees/
-  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │  │            viz/refactor-
-  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  │            session-
-                                                                                                    │            resolver
+  │ fn step(state: State) -> Action {                                                            │  │ CONTEXT                  ┃
+  │     let note = "idle";                                                                       │  │                          ┃
+  │     // choose next transition                                                                │  │ PLAN  1/3                ┃
+  │     match state {                                                                            │  │ ✓ [H] Inspect the        ┃
+  │         State::Idle => Action::Wait,                                                         │  │       resolver           ┃
+  │         _ => Action::Step,                                                                   │  │ ● [H] Extract the pure   ┃
+  │     }                                                                                        │  │       state machine      ┃
+  │ }                                                                                            │  │ ○ [M] Add regression     ┃
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  │       tests              ┃
+                                                                                                    │                          ┃
+  │ Keep the transition table pure.                                                                 │ SUBAGENTS                ┃
+                                                                                                    │ ✓ Extract parser state   ┃
+  ☑ extract parser                                                                                  │   machine                ┃
+  ☐ wire executor                                                                                   │ ● Peer review resolver   ┃
+                                                                                                    │   @studio                ┃
+  ▎ ▸ ❯ Bash  Run tests                                                                     ✓ done  │                          ┃
+  ▎ $ cargo test -p viz-server --lib                                                                │ CONTEXT & COST           ┃
+  ▎ running 14 tests                                                                                │ ██████████░░░░░░░░░░  48%┃
+  ▎ test result: ok. 14 passed; 0 failed                                                            │ 96.0k / 200.0k tokens    ┃
+                                                                                                    │ in 12.0k  ·  out 2.4k    ┃
+  ▎ ↳ Extract parser state machine  @thr_01900000                                      ✓ completed  │ cached 48.0k             ┃
+  ▎ Parser state machine extracted with tests passing.                                              │ Cost  $0.4200            ┃
+                                                                                                    │                          ┃
+  ▌ Run the migration check  ·  failed                                                              │ SESSION                  ┃
+                                                                                                    │ Status     WaitingQuestio┃
+  ! harness exited with status 1                                                                    │            n             ┃
+                                                                                                    │ Harness    ✳  Claude Code┃
+  ▌ Continue with resolver wiring                                                                   │ Presence   ● Ready       ┃
+                                                                                                    │ Probe      ✓ Ready       ┃
+  ▸ · Next I will wire the actor to the extracted state machine.                                    │ Model      claude-opus-4 ┃
+                                                                                                    │ Thinking   high          ┃
+  I'm wiring the actor into the resolver and checking the event loop.▌                              │ Options    mode=code     ┃
+  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮  │ Ctrl+P  /model  /thinking┃
+  │  Steer the running turn…                                                                     │  │ Cwd        /home/viz/    │
+  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │  │            work/viz      │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  │ Worktree   /home/viz/    │
+                                                                                                    │            .local/state/ │
  @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

@@ -4,7 +4,7 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{SendOutcome, Timer, methods},
+    protocol::{AttachmentInput, FileEntry, SendOutcome, Timer, methods},
 };
 
 use super::{
@@ -14,6 +14,7 @@ use super::{
 use crate::{
     Effect, LaunchOrigin, Msg,
     images::{AttachmentAsset, AttachmentKey},
+    pickers::DraftTarget,
 };
 
 pub(super) enum Done {
@@ -48,6 +49,25 @@ pub(super) enum Done {
         env: EnvId,
         bot: String,
         result: Result<Vec<Timer>, String>,
+    },
+    MentionFiles {
+        request_id: u64,
+        env: EnvId,
+        root: String,
+        query: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    ThreadUpdated {
+        key: ThreadKey,
+        result: Result<(), String>,
+    },
+    HarnessesRefreshed {
+        env: EnvId,
+        result: Result<(), String>,
+    },
+    Attached {
+        target: DraftTarget,
+        result: Result<AttachmentInput, String>,
     },
 }
 
@@ -87,6 +107,23 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 }
                 Effect::Stop(key) => self.stop(key),
                 Effect::Older(key) => self.older(key),
+                Effect::BrowseFiles {
+                    env,
+                    root,
+                    query,
+                    request_id,
+                } => self.browse_files(env, root, query, request_id),
+                Effect::AttachFile { target, path } => self.attach_file(target, &path),
+                Effect::DetachAttachment { target, index } => {
+                    self.detach_attachment(&target, index);
+                }
+                Effect::UpdateThread {
+                    key,
+                    harness,
+                    settings,
+                } => self.update_thread(key, harness, settings),
+                Effect::RefreshHarnesses { env } => self.refresh_harnesses(env),
+                Effect::LaunchNew { env, prompt } => self.launch_new(env, prompt)?,
             }
         }
         Ok(false)
@@ -171,6 +208,24 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             }
             Done::BotTimersLoaded { env, bot, result } => {
                 let _quit = self.dispatch(Msg::BotTimersLoaded { env, bot, result })?;
+            }
+            Done::MentionFiles {
+                request_id,
+                env,
+                root,
+                query,
+                result,
+            } => {
+                self.complete_mention_files(request_id, env, root, query, result);
+            }
+            Done::ThreadUpdated { key, result } => {
+                let _quit = self.dispatch(Msg::ThreadUpdated { key, result })?;
+            }
+            Done::HarnessesRefreshed { env, result } => {
+                let _quit = self.dispatch(Msg::HarnessesRefreshed { env, result })?;
+            }
+            Done::Attached { target, result } => {
+                self.complete_attached(&target, result);
             }
         }
         Ok(())
@@ -260,7 +315,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     fn launch_empty(&mut self, env: EnvId) -> Result<()> {
         let state = self.fleet.state();
-        let (cwd, harness) = launch_target(&self.app, &state)?;
+        let (cwd, active_harness) = launch_target(&self.app, &state)?;
+        let (harness, settings) = self.app.launch_settings(&env, active_harness);
         let fleet = self.fleet.clone();
         self.jobs.spawn(async move {
             let request = methods::ThreadLaunch {
@@ -271,7 +327,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 title: None,
                 worktree_branch: None,
                 harness,
-                settings: viz_app::protocol::ThreadSettings::default(),
+                settings,
                 prompt: None,
                 attachments: Vec::new(),
             };
@@ -305,7 +361,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         let prompt = submission.text;
         let attachments = submission.attachments;
         let state = self.fleet.state();
-        let (cwd, harness) = launch_target(&self.app, &state)?;
+        let (cwd, active_harness) = launch_target(&self.app, &state)?;
+        let (harness, settings) = self.app.launch_settings(&env, active_harness);
         let fleet = self.fleet.clone();
         let wait = origin == LaunchOrigin::Startup;
         self.jobs.spawn(async move {
@@ -325,7 +382,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 title: None,
                 worktree_branch: None,
                 harness,
-                settings: viz_app::protocol::ThreadSettings::default(),
+                settings,
                 prompt: Some(prompt),
                 attachments,
             };
@@ -339,6 +396,39 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 origin,
                 key,
                 revision: Some(revision),
+            }
+        });
+        Ok(())
+    }
+
+    fn launch_new(&mut self, env: EnvId, prompt: String) -> Result<()> {
+        let state = self.fleet.state();
+        let (cwd, active_harness) = launch_target(&self.app, &state)?;
+        let (harness, settings) = self.app.launch_settings(&env, active_harness);
+        let fleet = self.fleet.clone();
+        self.jobs.spawn(async move {
+            let request = methods::ThreadLaunch {
+                cwd,
+                parent: None,
+                thread_id: None,
+                turn_id: None,
+                title: None,
+                worktree_branch: None,
+                harness,
+                settings,
+                prompt: Some(prompt),
+                attachments: Vec::new(),
+            };
+            let key = fleet
+                .call(&env, request)
+                .await
+                .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
+                .map_err(|error| error.to_string());
+            Done::Launched {
+                env,
+                origin: LaunchOrigin::NewThread,
+                key,
+                revision: None,
             }
         });
         Ok(())

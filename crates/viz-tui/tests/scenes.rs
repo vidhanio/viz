@@ -5,14 +5,15 @@
     reason = "snapshot tests assert against known fixture colors and states"
 )]
 
+use base64::Engine as _;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 use viz_app::{
     Drafts, Fixture, ThreadKey,
-    protocol::ThreadId,
+    protocol::{AttachmentInput, FileEntry, FileEntryKind, ThreadId},
     theme::{Appearance, LEGIBLE, Rgba, Roles, Scheme},
 };
-use viz_tui::{App, Images, Msg};
+use viz_tui::{App, Effect, Images, Msg};
 
 fn fixture_app(fixture: &Fixture, appearance: Appearance) -> App {
     let mut app = App::new(fixture.local_env.clone(), &Scheme::default_for(appearance));
@@ -28,6 +29,23 @@ fn fixture_app(fixture: &Fixture, appearance: Appearance) -> App {
 
 fn render_buffer(app: &App, fixture: &Fixture, width: u16, height: u16) -> Buffer {
     render_buffer_with(app, fixture, width, height, &Images::headless())
+}
+
+fn render_with_drafts(
+    app: &App,
+    fixture: &Fixture,
+    drafts: &Drafts,
+    width: u16,
+    height: u16,
+) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal
+        .draw(|frame| {
+            let _geometry = app.view_with(frame, &fixture.fleet, drafts, &Images::headless());
+        })
+        .expect("render");
+    let buffer = terminal.backend().buffer().clone();
+    buffer_text(&buffer, width)
 }
 
 fn render_buffer_with(
@@ -223,6 +241,99 @@ fn keybindings_help_open() {
         40,
         Some(Msg::Input(Event::Key(KeyCode::F(1).into())))
     ));
+}
+
+#[test]
+fn slash_command_popup_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(Msg::Input(Event::Paste("/".into())), &fixture.fleet);
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 130, 40);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn mention_popup_and_attachment_chip() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let mut drafts = Drafts::new();
+    let _revision = drafts.add_attachment(
+        &fixture.active_key,
+        AttachmentInput {
+            name: "screenshot.png".into(),
+            mime: "image/png".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(vec![0_u8; 12 * 1024]),
+        },
+    );
+    let effects = app.reduce(Msg::Input(Event::Paste("@".into())), &fixture.fleet);
+    let (env, root, query, request_id) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::BrowseFiles {
+                env,
+                root,
+                query,
+                request_id,
+            } => Some((env.clone(), root.clone(), query.clone(), *request_id)),
+            _ => None,
+        })
+        .expect("mention browse effect");
+    let _ignored = app.reduce(
+        Msg::MentionFilesLoaded {
+            request_id,
+            env,
+            root,
+            query,
+            result: Ok(vec![
+                FileEntry {
+                    name: "main.rs".into(),
+                    path: "src/main.rs".into(),
+                    kind: FileEntryKind::File,
+                    size: 2048,
+                },
+                FileEntry {
+                    name: "src".into(),
+                    path: "src".into(),
+                    kind: FileEntryKind::Directory,
+                    size: 0,
+                },
+            ]),
+        },
+        &fixture.fleet,
+    );
+    let text = render_with_drafts(&app, &fixture, &drafts, 132, 56);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn catalog_model_picker_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(Msg::Input(Event::Paste("/model".into())), &fixture.fleet);
+    let _ignored = app.reduce(
+        Msg::Input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))),
+        &fixture.fleet,
+    );
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 130, 40);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn catalog_harness_picker_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(
+        Msg::Input(Event::Key(KeyEvent::new(
+            KeyCode::Char('h'),
+            KeyModifiers::ALT,
+        ))),
+        &fixture.fleet,
+    );
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 130, 40);
+    insta::assert_snapshot!(text);
 }
 
 #[test]

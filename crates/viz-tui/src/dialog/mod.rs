@@ -1,10 +1,12 @@
 mod form;
 mod select;
+mod text;
 pub use form::Form;
 pub use select::{Item, SelectDialog};
+pub use text::TextDialog;
 use viz_app::{FleetState, ThreadKey};
 
-use crate::keymap::ACTIONS;
+use crate::{keymap::ACTIONS, pickers::PickerAction};
 
 #[derive(Debug, Clone)]
 pub enum Choice {
@@ -16,6 +18,8 @@ pub enum Choice {
 pub enum Dialog {
     Picker(SelectDialog<Choice>),
     Help(SelectDialog<()>),
+    Catalog(SelectDialog<PickerAction>),
+    Text(TextDialog),
     Form(Form),
 }
 

@@ -270,6 +270,18 @@ pub fn slash_suggestions(prefix: &str, harness: &[SlashCommand]) -> Vec<SlashSug
     suggestions
 }
 
+/// Slash-command popup suggestions for composer `text`, or `None` when the
+/// text is not a bare, single-line slash prefix (no leading slash or any
+/// whitespace after it).
+#[must_use]
+pub fn suggest_commands(text: &str, harness: &[SlashCommand]) -> Option<Vec<SlashSuggestion>> {
+    let prefix = text.strip_prefix('/')?;
+    if prefix.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(slash_suggestions(prefix, harness))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

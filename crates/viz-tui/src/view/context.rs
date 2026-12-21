@@ -471,6 +471,7 @@ fn build_session(builder: &mut PanelBuilder<'_>, fleet: &FleetState, context: &T
         vec![Span::styled(options, Style::new().fg(ink.text))],
         None,
     );
+    builder.plain_row("Ctrl+P  /model  /thinking", Style::new().fg(ink.muted));
     let cwd = fleet
         .thread(&context.key)
         .map(|view| view.detail().summary.cwd.clone())

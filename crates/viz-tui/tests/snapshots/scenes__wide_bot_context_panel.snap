@@ -23,6 +23,7 @@ expression: "buffer_text(&buffer, 180)"
  REPOSITORIES                      │                                                                                                            │ Model      default
  ⌄ infra                           │                                                                                                            │ Thinking   auto
   · Studio deployment              │                                                                                                            │ Options    —
+                                   │                                                                                                            │ Ctrl+P  /model  /thinking
                                    │                                                                                                            │ Cwd        /home/viz/.local/
                                    │                                                                                                            │            state/viz/bots/maya
                                    │                                                                                                            │
@@ -34,7 +35,6 @@ expression: "buffer_text(&buffer, 180)"
                                    │                                                                                                            │ Next timer Check the deployment
                                    │                                                                                                            │            one-shot · 2023-11-14
                                    │                                                                                                            │            23:13 UTC
-                                   │                                                                                                            │
                                    │                                                                                                            │
                                    │                                                                                                            │
                                    │                                                                                                            │

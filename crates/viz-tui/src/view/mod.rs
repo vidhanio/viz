@@ -1,8 +1,10 @@
+mod composer;
 mod context;
 mod diff;
 mod markdown;
 mod overlay;
 mod plan;
+mod popup;
 mod text;
 mod timeline;
 
@@ -13,7 +15,7 @@ use ratatui::{
         Layout, Margin, Rect,
     },
     style::{Style, Stylize as _},
-    text::{Line, Span, Text},
+    text::Line,
     widgets::{Block, Borders, Clear},
 };
 use viz_app::{Drafts, FleetState, ThreadContext};
@@ -166,11 +168,11 @@ pub fn pair(frame: &mut Frame<'_>, area: Rect, left: Line<'_>, right: Line<'_>) 
     frame.render_widget(right.right_aligned(), area);
 }
 
-fn keycap(label: &'static str, ink: &Ink) -> Span<'static> {
-    Span::styled(label, Style::new().bg(ink.chip_fill).fg(ink.text_secondary))
-}
-
 /// Draws the full fleet shell and records pointer geometry.
+#[expect(
+    clippy::too_many_lines,
+    reason = "render wires header, panels, timeline, composer, popup, context, status, and overlays"
+)]
 pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
     let app = render.app;
     let fleet = render.fleet;
@@ -201,10 +203,18 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
     frame.render_widget(Block::new().borders(Borders::TOP).fg(ink.hairline), rule);
     let panels = Panels::new(body, app.context, app.sidebar_dock, app.focus);
     let lane = inset(panels.chat, 2);
-    let (timeline, composer, gap) = app.chat_areas(lane);
+    let has_attachments = composer::has_pending_attachments(app, drafts);
+    let (timeline, composer, gap) = app.chat_areas(lane, has_attachments);
     app.timeline(frame, timeline, fleet, app.active(), images, &mut geometry);
-    app.composer_card(frame, composer, fleet, context.as_ref());
     geometry.hits.push((composer, Hit::Composer));
+    app.composer_card(
+        frame,
+        composer,
+        fleet,
+        drafts,
+        context.as_ref(),
+        &mut geometry.hits,
+    );
     frame.render_widget(Line::from(app.notice.as_str()).fg(ink.warning), gap);
     if geometry.area.width < 110 && app.focus != Focus::Composer {
         app.dim(frame);
@@ -228,6 +238,11 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
         geometry.context_rect = panels.right;
     }
     app.status(frame, status, fleet);
+    if app.dialogs.top().is_none()
+        && let Some(popup) = app.popup.as_ref()
+    {
+        popup::render_popup(frame, popup, composer, ink);
+    }
     app.overlay(frame, &mut geometry);
     geometry
 }
@@ -255,35 +270,6 @@ impl App {
                 images,
             },
         )
-    }
-
-    fn chat_areas(&self, lane: Rect) -> (Rect, Rect, Rect) {
-        let composer_width = lane.width.saturating_sub(4).max(1);
-        let mut measured = self.composer.clone();
-        let input_rows = measured.measure(composer_width).preferred_rows.clamp(1, 6);
-        let desired = input_rows.saturating_add(3);
-        let max_composer = lane.height.saturating_sub(1).min(desired);
-        let composer_height = desired.min(max_composer).min(lane.height);
-        let timeline_height = lane
-            .height
-            .saturating_sub(composer_height)
-            .saturating_sub(1);
-        let timeline = Rect::new(lane.x, lane.y, lane.width, timeline_height);
-        let composer = Rect::new(
-            lane.x,
-            lane.y + timeline_height,
-            lane.width,
-            composer_height,
-        );
-        let gap = Rect::new(
-            lane.x,
-            lane.y + timeline_height + composer_height,
-            lane.width,
-            lane.height
-                .saturating_sub(timeline_height + composer_height)
-                .min(1),
-        );
-        (timeline, composer, gap)
     }
 
     fn status(&self, frame: &mut Frame<'_>, status: Rect, fleet: &FleetState) {
@@ -477,97 +463,6 @@ impl App {
             label(frame, slot, Line::styled(item.text.as_str(), style));
             hits.push((slot, Hit::Side(index)));
         }
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "composer paints its input, placeholder, session meta, and keycaps together"
-    )]
-    fn composer_card(
-        &self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        fleet: &FleetState,
-        context: Option<&ThreadContext>,
-    ) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let ink = &self.roles;
-        let busy = self.busy(fleet);
-        let steering = self.active_steering(fleet);
-        let border = if busy { ink.steer } else { ink.border_control };
-        let title = if steering {
-            " ◆ Steering "
-        } else if busy {
-            " Steer "
-        } else {
-            " Prompt "
-        };
-        let block = Block::bordered()
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .title(title)
-            .border_style(border)
-            .bg(ink.surface);
-        let inner = inset(block.inner(area), 1);
-        let [input, meta] = Layout::vertical([Min(0), Length(1)]).areas(inner);
-        frame.render_widget(block, area);
-        if input.height > 0 && input.width > 0 {
-            let mut styled = self.composer.clone();
-            styled.set_style(Style::new().fg(ink.text).bg(ink.surface));
-            styled.set_cursor_line_style(Style::new().bg(ink.surface));
-            let focused = self.focus == Focus::Composer && self.dialogs.top().is_none();
-            styled.set_cursor_style(if focused {
-                Style::new()
-                    .fg(if busy { ink.on_steer } else { ink.on_accent })
-                    .bg(if busy { ink.steer } else { ink.accent })
-            } else {
-                Style::new().fg(ink.text).bg(ink.surface)
-            });
-            let placeholder = if self.active().is_none() {
-                "Start a thread — type a prompt and press Enter"
-            } else if busy {
-                "Steer the running turn…"
-            } else {
-                "Type a message…"
-            };
-            styled.set_styled_placeholder(Text::from(Line::from(Span::styled(
-                placeholder.to_owned(),
-                Style::new().fg(ink.faint).bg(ink.surface),
-            ))));
-            frame.render_widget(&styled, input);
-        }
-        let mut parts = Vec::new();
-        if let Some(context) = context {
-            let session = &context.session;
-            parts.push(
-                format!(
-                    "{} · {} · {}  ",
-                    session.harness.as_deref().unwrap_or("default"),
-                    session.settings.model.as_deref().unwrap_or("default"),
-                    session.settings.thinking.as_deref().unwrap_or("auto")
-                )
-                .fg(ink.text_secondary),
-            );
-            parts.push(
-                format!(" {:?} ", session.presence)
-                    .fg(ink.info)
-                    .bg(ink.chip_fill),
-            );
-        }
-        let action_ink = if busy { ink.steer } else { ink.accent_text };
-        pair(
-            frame,
-            meta,
-            Line::from(parts),
-            Line::from(vec![
-                keycap(" Enter ", ink),
-                if busy { " steer  " } else { " send  " }.fg(action_ink),
-                keycap(" Ctrl+P ", ink),
-                "  ".into(),
-                keycap(" F1 ", ink),
-            ]),
-        );
     }
 }
 

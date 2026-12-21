@@ -2,6 +2,8 @@
 //! and async job orchestration around the pure TEA [`App`].
 
 mod attachments;
+mod attachments_io;
+mod commands;
 mod jobs;
 mod startup;
 mod timers;
@@ -47,6 +49,8 @@ struct Runtime<B: Backend<Error = io::Error>> {
     attachment_active: usize,
     attachment_next_token: u64,
     attachment_active_thread: Option<ThreadKey>,
+    mention_inflight: Option<u64>,
+    mention_pending: Option<commands::BrowseRequest>,
 }
 
 impl<B: Backend<Error = io::Error>> Drop for Runtime<B> {
@@ -83,6 +87,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         let existing = self.drafts.new_text(&env).to_owned();
         let Some(prompt) = prompt else {
             let _quit = self.dispatch(Msg::Restore(existing))?;
+            self.sync_attachments_to_app();
             return Ok(());
         };
         let fresh = !self.drafts.is_new_dirty(&env);
@@ -99,6 +104,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             existing
         };
         let _quit = self.dispatch(Msg::Restore(merged))?;
+        self.sync_attachments_to_app();
         if fresh {
             let _quit = self.dispatch(Msg::StartupLaunch)?;
         }
@@ -179,5 +185,6 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         if let Err(error) = self.apply_effects(effects) {
             self.app.notice = error.to_string();
         }
+        self.sync_attachments_to_app();
     }
 }

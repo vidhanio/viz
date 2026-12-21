@@ -1,0 +1,60 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: text
+---
+  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ Filter   Ctrl+B           │  ▎ + let generation = self.generation;
+                             │  ▎ Applied 1 hunk
+ ⌄ @local ?1 ●2 •2           │
+ BOTS                        │  Resolver notes
+  • Maya                     │
+ REPOSITORIES                │  The resolver delegates to a pure StateMachine and keeps docs (https://example.com/resolver) close.
+ ⌄ viz ?1 ●2                 │
+  ? Refactor session resolver│  ┌──────────┬────────┬───────┐
+   ├● @studio Peer review re…│  │ Module   │ State  │ Tests │
+   └· Extract parser state m…│  ├──────────┼────────┼───────┤
+     └· Write parser tests   │  │ parser   │ ready  │    12 │
+  ● Fix flaky steering test  │  │ executor │ active │     4 │
+ ⌄ rune                      │  └──────────┴────────┴───────┘
+ ⌄ notes •1                  │
+  • Document context panel   │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
+ ⌄ @studio                   │  │ fn step(state: State) -> Action {                                                              │
+ REPOSITORIES                │  │     let note = "idle";                                                                         │
+ ⌄ infra                     │  │     // choose next transition                                                                  │
+  · Studio deployment        │  │     match state {                                                                              │
+                             │  │         State::Idle => Action::Wait,                                                           │
+                             │  │         _ => Action::Step,                                                                     │
+                             │  │     }                                                                                          │
+                             │  │ }                                                                                              │
+                             │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+                             │  │ Keep the transition table pure.
+                             │
+                             │  ☑ extract parser
+                             │  ☐ wire executor
+                             │
+                             │  ▎ ▸ ❯ Bash  Run tests                                                                       ✓ done
+                             │  ▎ $ cargo test -p viz-server --lib
+                             │  ▎ running 14 tests
+                             │  ▎ test result: ok. 14 passed; 0 failed
+                             │
+                             │  ╭ Mentions · ↑↓ move · Tab/Enter insert · Esc close ─────────────────────────────────────────────╮
+                             │  │ ›  file  main.rs                                                                           src │
+                             │  │    dir  src                                                                                    │
+                             │  │    thread  Fix flaky steering test                                                thr_01900000 │
+                             │  │    thread  Document context panel                                                 thr_01900000 │
+                             │  │    thread  Extract parser state machine                                           thr_01900000 │
+                             │  │    thread  Refactor session resolver                                              thr_01900000 │
+                             │  │    thread  Write parser tests                                                     thr_01900000 │
+                             │  │    bot  Maya                                                                             @maya │
+                             │  │    model  Claude Opus 4                                            Claude Code · claude-opus-4 │
+                             │  │    model  Claude Sonnet 4                                        Claude Code · claude-sonnet-4 │
+                             │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │ @                                                                                              │
+                             │  │ [📎  screenshot.png · 12 KB]                                                                    │
+                             │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
+                             │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+ @local  viz / refactor-session-resolver  │  Composer                                 Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

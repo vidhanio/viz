@@ -1,10 +1,13 @@
 //! Fleet terminal frontend.
 mod app;
+mod attach;
 mod dialog;
 mod effect;
 mod images;
 mod keymap;
 mod msg;
+mod pickers;
+mod popup;
 mod probe;
 mod runtime;
 mod sidebar;

@@ -1,7 +1,8 @@
 use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use viz_app::actions::Action::{
     self, CloseTab, EditInEditor, LoadOlder, NewThread, NextTab, OpenCommandPalette,
-    OpenKeybindings, Quit, StopTurn, SubmitPrompt, ToggleContextPanel, ToggleExpanded,
+    OpenHarnessPicker, OpenKeybindings, OpenModelPicker, OpenOptionsPicker, OpenThinkingPicker,
+    Quit, RefreshCatalog, StopTurn, SubmitPrompt, ToggleContextPanel, ToggleExpanded,
     ToggleSidebar,
 };
 
@@ -70,6 +71,26 @@ pub static ACTIONS: &[Binding] = &[
     Binding::new(Code::PageUp, Mods::NONE, "PgUp", PageUp),
     Binding::new(Code::PageDown, Mods::NONE, "PgDn", PageDown),
     ctrl('q', "Ctrl+Q", Quit),
+    Binding::new(Code::Char('m'), Mods::ALT, "Alt+M", Shared(OpenModelPicker)),
+    Binding::new(
+        Code::Char('t'),
+        Mods::ALT,
+        "Alt+T",
+        Shared(OpenThinkingPicker),
+    ),
+    Binding::new(
+        Code::Char('h'),
+        Mods::ALT,
+        "Alt+H",
+        Shared(OpenHarnessPicker),
+    ),
+    Binding::new(
+        Code::Char('o'),
+        Mods::ALT,
+        "Alt+O",
+        Shared(OpenOptionsPicker),
+    ),
+    Binding::new(Code::Char('r'), Mods::ALT, "Alt+R", Shared(RefreshCatalog)),
     Binding::new(Code::Char('1'), Mods::ALT, "Alt+1", Tab(0)),
     Binding::new(Code::Char('2'), Mods::ALT, "Alt+2", Tab(1)),
     Binding::new(Code::Char('3'), Mods::ALT, "Alt+3", Tab(2)),

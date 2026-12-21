@@ -21,7 +21,7 @@ use viz_config::StateRoot;
 
 use super::Runtime;
 use crate::{
-    App,
+    App, Msg,
     images::Images,
     probe::{ProbePlan, detect_probe},
     terminal::TerminalGuard,
@@ -216,7 +216,13 @@ where
         attachment_active: 0,
         attachment_next_token: 0,
         attachment_active_thread: None,
+        mention_inflight: None,
+        mention_pending: None,
     };
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let _quit = runtime.dispatch(Msg::WorkspaceCwd(cwd))?;
     runtime.startup(initial_env, thread, prompt)?;
     runtime.listen(events).await
 }

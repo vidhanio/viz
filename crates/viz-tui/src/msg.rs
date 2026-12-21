@@ -1,16 +1,12 @@
 use crossterm::event::Event;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{SendOutcome, Timer},
+    protocol::{FileEntry, SendOutcome, Timer},
 };
 
-use crate::{Geometry, effect::LaunchOrigin};
+use crate::{Geometry, attach::AttachmentMeta, effect::LaunchOrigin};
 
 /// Messages reduced by [`crate::App::reduce`].
-#[expect(
-    clippy::large_enum_variant,
-    reason = "SendOutcome mirrors the wire payload"
-)]
 #[derive(Debug)]
 pub enum Msg {
     Input(Event),
@@ -47,5 +43,27 @@ pub enum Msg {
         env: EnvId,
         origin: LaunchOrigin,
         result: Result<ThreadKey, String>,
+    },
+    /// Process working directory used for new-thread `@` browse roots.
+    WorkspaceCwd(String),
+    /// Synced lightweight metadata for the current draft's attachments.
+    DraftAttachments(Vec<AttachmentMeta>),
+    /// Typed completion for one `@` file browse request.
+    MentionFilesLoaded {
+        request_id: u64,
+        env: EnvId,
+        root: String,
+        query: String,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    /// Typed completion for one `thread.update` settings RPC.
+    ThreadUpdated {
+        key: ThreadKey,
+        result: Result<(), String>,
+    },
+    /// Typed completion for one harness catalog refresh.
+    HarnessesRefreshed {
+        env: EnvId,
+        result: Result<(), String>,
     },
 }

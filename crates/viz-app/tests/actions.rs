@@ -9,6 +9,10 @@ use viz_app::{
 };
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one assertion table verifies every action spec and category"
+)]
 fn every_action_has_one_spec_and_all_categories_are_covered() {
     let all = [
         Action::NewThread,
@@ -39,6 +43,8 @@ fn every_action_has_one_spec_and_all_categories_are_covered() {
         Action::OpenModelPicker,
         Action::OpenThinkingPicker,
         Action::OpenHarnessPicker,
+        Action::OpenOptionsPicker,
+        Action::RefreshCatalog,
         Action::OpenWorktreePicker,
         Action::OpenUsage,
         Action::SearchThreads,

@@ -1,0 +1,44 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: text
+---
+  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
+                             │  │     let note = "idle";                                                                       │
+ ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
+ BOTS                        │  │     match state {                                                                            │
+  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
+ REPOSITORIES                │  │         _ => Action::Step,                                                                   │
+ ⌄ viz ?1 ●2               ╭ Choose harness ──────────────────────────────────────────────────────────╮                        │
+  ? Refactor session resolv│                                                                          │                        │
+   ├● @studio Peer review r│   ⌕  ▏                                                       5 matches   │────────────────────────╯
+   └· Extract parser state │                                                                          │
+     └· Write parser tests │  ─ HARNESSES ──                                                          │
+  ● Fix flaky steering test│  ›  Claude Code (claude)                           ✓ current · ✓ Ready   │
+ ⌄ rune                    │     Codex (codex)                                              Probing   │
+ ⌄ notes •1                │     OpenCode (opencode)                       ! Stale: probe timed out   │
+  • Document context panel │     DeepSeek Harness (dsh)         ✗ Unavailable: binary not installed   │
+ ⌄ @studio                 │  ─ CATALOG ──                                                            │                   ✓ done
+ REPOSITORIES              │     Refresh catalog                      re-probe configured harnesses   │
+ ⌄ infra                   │                                                                          │
+  · Studio deployment      │                                                                          │
+                           │                                                                          │
+                           │                                                                          │              ✓ completed
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │                                                                          │
+                           │  ↑ ↓ navigate    Enter select    Esc close                               │
+                           │                                                                          │
+                           ╰──────────────────────────────────────────────────────────────────────────╯
+                             │
+                             │  I'm wiring the actor into the resolver and checking the event loop.▌
+                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │  Steer the running turn…                                                                     │
+                             │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
+                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+ @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

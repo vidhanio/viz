@@ -1,0 +1,442 @@
+//! Real-daemon TUI workflows for slash commands, attachments, `@` mentions,
+//! catalog pickers, and new-thread pending settings.
+#![expect(
+    clippy::panic,
+    clippy::too_many_lines,
+    reason = "integration scenarios drive the real TUI runtime and daemon end to end"
+)]
+
+mod support;
+
+use std::{fs, path::Path, time::Duration};
+
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyModifiers};
+use support::{
+    PATIENCE, Proxy, ProxySpec, TestDaemon, TuiHarness, load_drafts, write_client_config,
+};
+use tempfile::tempdir;
+use tokio::time::{sleep, timeout};
+use viz_app::{
+    Drafts, EnvId, ThreadKey,
+    protocol::{
+        EntryData, Knowledge, MAX_ATTACHMENT_BYTES, OptionValue, Request, ThreadSettings,
+        ThreadStatus, methods,
+    },
+};
+
+async fn wait_drafts<F>(client_config: &Path, label: &str, mut predicate: F)
+where
+    F: FnMut(&Drafts) -> bool,
+{
+    timeout(PATIENCE, async {
+        loop {
+            let drafts = load_drafts(client_config);
+            if predicate(&drafts) {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for drafts state: {label}"));
+}
+
+async fn wait_prompt_attachment(
+    daemon: &TestDaemon,
+    thread: &viz_app::protocol::ThreadId,
+    name: &str,
+) {
+    timeout(PATIENCE, async {
+        loop {
+            let found = daemon.entries(thread).await.into_iter().any(|entry| {
+                matches!(
+                    entry.data,
+                    EntryData::Prompt { ref attachments, .. }
+                        if attachments.iter().any(|attachment| attachment.name == name)
+                )
+            });
+            if found {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for prompt attachment");
+}
+
+async fn wait_catalog_thinking(daemon: &TestDaemon, harness_id: &str, model: &str) {
+    timeout(PATIENCE, async {
+        loop {
+            let harnesses = daemon.harnesses().await;
+            let known = harnesses.iter().any(|harness| {
+                harness.id == harness_id
+                    && matches!(harness.model_thinking.get(model), Some(Knowledge::Known(_)))
+            });
+            if known {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for thinking catalog discovery");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon.launch(&daemon.work.clone(), "Attach", None).await;
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let file = daemon.work.join("notes.txt");
+    fs::write(&file, "hello attach")?;
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+
+    app.paste(&format!("/attach {}", file.display()));
+    app.wait_frame(|frame| frame.text.contains("/attach")).await;
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("notes.txt") && frame.text.contains("12 B"))
+        .await;
+    wait_drafts(&client_config, "attached", |drafts| {
+        drafts.attachments(&key).len() == 1
+    })
+    .await;
+
+    app.key(KeyCode::Enter);
+    wait_prompt_attachment(&daemon, &thread, "notes.txt").await;
+    wait_drafts(&client_config, "cleared on ack", |drafts| {
+        drafts.attachments(&key).is_empty() && drafts.text(&key).is_empty()
+    })
+    .await;
+
+    let missing = daemon.work.join("missing.bin");
+    app.paste(&format!("/attach {}", missing.display()));
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("attach:") && frame.text.contains("not found"))
+        .await;
+    let drafts = load_drafts(&client_config);
+    assert_eq!(drafts.attachments(&key).len(), 0);
+
+    app.paste(&format!("/attach {}", daemon.work.display()));
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("is a directory"))
+        .await;
+    assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+
+    let oversized = daemon.work.join("oversized.bin");
+    let file = fs::File::create(&oversized)?;
+    file.set_len(MAX_ATTACHMENT_BYTES + 1)?;
+    app.paste(&format!("/attach {}", oversized.display()));
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame.text.contains("attach:")
+            && frame.text.contains("exceeds the")
+            && frame.text.contains("attachment limit")
+    })
+    .await;
+    assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+    assert!(daemon.prompt_texts(&thread).await.len() <= 1);
+
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mention_popup_browses_real_files_and_inserts_selected_path() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    fs::write(daemon.work.join("hello.rs"), "fn main() {}\n")?;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Mention target", None)
+        .await;
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(&daemon.socket, root.path(), ProxySpec::default());
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+    app.type_text("@hello");
+    app.wait_frame(|frame| frame.text.contains("Mentions") && frame.text.contains("hello.rs"))
+        .await;
+    let canonical_work = daemon.work.canonicalize()?;
+    assert!(proxy.requests().iter().any(|request| matches!(
+        request,
+        Request::FileBrowse(methods::FileBrowse { root, .. })
+            if Path::new(root) == canonical_work.as_path()
+                || Path::new(root) == daemon.work.as_path()
+    )));
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("@hello.rs"))
+        .await;
+    wait_drafts(&client_config, "mention saved", |drafts| {
+        drafts.text(&key) == "@hello.rs "
+    })
+    .await;
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pickers_update_thread_persist_options_refresh_catalog_and_surface_errors() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Pickers", Some("seed"))
+        .await;
+    daemon.wait_entry_text(&thread, "echo: seed").await;
+    daemon
+        .wait_thread(&thread, "seed idle", |detail| {
+            detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
+        })
+        .await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            update_failures: 1,
+            ..ProxySpec::default()
+        },
+    );
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(
+        client_config,
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+
+    app.paste("/model");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Choose model") && frame.text.contains("Deep"))
+        .await;
+    app.type_text("Deep");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("injected update rejection"))
+        .await;
+    let unchanged = daemon.thread(&thread).await;
+    assert_eq!(unchanged.summary.settings.model, None);
+
+    app.paste("/model");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Choose model"))
+        .await;
+    app.type_text("Deep");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("settings updated"))
+        .await;
+    daemon
+        .wait_thread(&thread, "model deep", |detail| {
+            detail.summary.settings.model.as_deref() == Some("deep")
+        })
+        .await;
+
+    app.paste("settings");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame
+            .text
+            .contains("echo: mode=full-access model=deep thinking=high")
+    })
+    .await;
+    daemon
+        .wait_thread(&thread, "deep turn idle", |detail| {
+            detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
+        })
+        .await;
+    wait_catalog_thinking(&daemon, "echo", "deep").await;
+    sleep(Duration::from_millis(120)).await;
+
+    app.paste("/thinking");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Thinking level") && frame.text.contains("Low"))
+        .await;
+    app.type_text("Low");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("settings updated"))
+        .await;
+    daemon
+        .wait_thread(&thread, "thinking low", |detail| {
+            detail.summary.settings.thinking.as_deref() == Some("low")
+        })
+        .await;
+
+    app.key_mod(KeyCode::Char('o'), KeyModifiers::ALT);
+    app.wait_frame(|frame| {
+        frame.text.contains("Custom options")
+            && frame.text.contains("Speed")
+            && frame.text.contains("Verbose")
+    })
+    .await;
+    app.type_text("Speed");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Option value") && frame.text.contains("Fast"))
+        .await;
+    app.type_text("Fast");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("settings updated"))
+        .await;
+    app.key(KeyCode::Esc);
+    wait_thread_options(&daemon, &thread, |options| {
+        options.get("speed") == Some(&OptionValue::Select("fast".into()))
+    })
+    .await;
+    sleep(Duration::from_millis(120)).await;
+
+    app.key_mod(KeyCode::Char('o'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("Custom options"))
+        .await;
+    app.type_text("Verbose");
+    app.key(KeyCode::Enter);
+    app.key(KeyCode::Esc);
+    wait_thread_options(&daemon, &thread, |options| {
+        options.get("verbose") == Some(&OptionValue::Boolean(true))
+            && options.get("speed") == Some(&OptionValue::Select("fast".into()))
+    })
+    .await;
+
+    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    app.wait_frame(|frame| frame.text.contains("Command palette"))
+        .await;
+    app.type_text("Refresh catalog");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("catalog refreshed"))
+        .await;
+    assert!(
+        proxy
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::HarnessesRefresh(_)))
+    );
+
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+async fn wait_thread_options<F>(
+    daemon: &TestDaemon,
+    thread: &viz_app::protocol::ThreadId,
+    predicate: F,
+) where
+    F: Fn(&std::collections::BTreeMap<String, OptionValue>) -> bool + Send + Sync,
+{
+    timeout(PATIENCE, async {
+        loop {
+            let detail = daemon.thread(thread).await;
+            if predicate(&detail.summary.settings.options) {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for thread options");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_thread_composer_applies_pending_settings_on_launch() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let warm = daemon
+        .launch(&daemon.work.clone(), "Warm", Some("warm"))
+        .await;
+    daemon.wait_entry_text(&warm, "echo: warm").await;
+    daemon
+        .wait_thread(&warm, "warm idle", |detail| {
+            detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
+        })
+        .await;
+    daemon
+        .update_settings(
+            &warm,
+            ThreadSettings {
+                model: Some("deep".into()),
+                thinking: Some("low".into()),
+                ..ThreadSettings::default()
+            },
+        )
+        .await;
+    wait_catalog_thinking(&daemon, "echo", "deep").await;
+
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let mut app = TuiHarness::start(client_config, EnvId::local(), None, None, 140, 42);
+    app.wait_frame(|frame| {
+        frame.text.contains("Start a thread")
+            && frame.text.contains("new thread · echo · echo · auto")
+    })
+    .await;
+
+    app.paste("/model");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Choose model"))
+        .await;
+    app.type_text("Deep");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("new thread · echo · deep"))
+        .await;
+
+    app.paste("/thinking");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Thinking level") && frame.text.contains("Low"))
+        .await;
+    app.type_text("Low");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("new thread · echo · deep · low"))
+        .await;
+
+    app.paste("launch with pending settings");
+    app.key(KeyCode::Enter);
+    let keys = daemon.wait_thread_count(2).await;
+    let new_key = keys
+        .into_iter()
+        .find(|key| key.id != warm)
+        .expect("new thread key");
+    daemon
+        .wait_thread(&new_key.id, "configured new thread", |detail| {
+            detail.summary.settings.model.as_deref() == Some("deep")
+                && detail.summary.settings.thinking.as_deref() == Some("low")
+        })
+        .await;
+    app.wait_frame(|frame| frame.text.contains("echo: launch with pending settings"))
+        .await;
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

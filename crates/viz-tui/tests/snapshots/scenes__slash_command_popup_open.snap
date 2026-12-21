@@ -1,0 +1,44 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: text
+---
+  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
+                             │  │     let note = "idle";                                                                       │
+ ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
+ BOTS                        │  │     match state {                                                                            │
+  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
+ REPOSITORIES                │  │         _ => Action::Step,                                                                   │
+ ⌄ viz ?1 ●2                 │  │     }                                                                                        │
+  ? Refactor session resolver│  │ }                                                                                            │
+   ├● @studio Peer review re…│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+   └· Extract parser state m…│
+     └· Write parser tests   │  │ Keep the transition table pure.
+  ● Fix flaky steering test  │
+ ⌄ rune                      │  ☑ extract parser
+ ⌄ notes •1                  │  ☐ wire executor
+  • Document context panel   │
+ ⌄ @studio                   │  ▎ ▸ ❯ Bash  Run tests                                                                     ✓ done
+ REPOSITORIES                │  ▎ $ cargo test -p viz-server --lib
+ ⌄ infra                     │  ▎ running 14 tests
+  · Studio deployment        │  ▎ test result: ok. 14 passed; 0 failed
+                             │
+                             │  ▎ ↳ Extract parser state machine  @thr_01900000                                      ✓ completed
+                             │  ▎ Parser state machine extracted with tests passing.
+                             │
+                             │  ╭ Commands · ↑↓ move · Tab/Enter insert · Esc close ───────────────────────────────────────────╮
+                             │  │ › /new                                                         [prompt] · Start a new thread │
+                             │  │   /model                                                        Choose the harness and model │
+                             │  │   /thinking                                                        Choose the thinking level │
+                             │  │   /attach                                    <path> · Attach a local file to the next prompt │
+                             │  │   /detach                                                        Remove a pending attachment │
+                             │  │   /compact                                                      Compact conversation context │
+                             │  │   /plan                                                              Draft an execution plan │
+                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │ /                                                                                            │
+                             │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
+                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+ @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use viz_app::{
     commands::{
         LOCAL_COMMANDS, LocalCommand, ResolvedCommand, find_harness, lookup, parse, parse_harness,
-        resolve, shadows, slash_suggestions,
+        resolve, shadows, slash_suggestions, suggest_commands,
     },
     protocol::SlashCommand,
 };
@@ -172,4 +172,38 @@ fn local_suggestion_details_include_arguments_and_descriptions() {
             assert!(detail.contains(args));
         }
     }
+}
+
+#[test]
+fn suggest_commands_parses_only_a_bare_single_line_slash_prefix() {
+    let harness = harness();
+    let all = suggest_commands("/", &harness).expect("bare slash");
+    assert_eq!(
+        all.iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "/new",
+            "/model",
+            "/thinking",
+            "/attach",
+            "/detach",
+            "/compact",
+            "/plan"
+        ]
+    );
+    let filtered = suggest_commands("/th", &harness).expect("prefix");
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/thinking"]
+    );
+    assert!(suggest_commands("/model", &harness).is_some());
+    assert!(suggest_commands("/model ", &harness).is_none());
+    assert!(suggest_commands("/model arg", &harness).is_none());
+    assert!(suggest_commands("/new\narg", &harness).is_none());
+    assert!(suggest_commands("plain", &harness).is_none());
+    assert!(suggest_commands("", &harness).is_none());
 }

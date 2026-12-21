@@ -31,12 +31,12 @@ expression: "scene(180, 48, None)"
                                    │  ▎ $ cargo test -p viz-server --lib                                                                        │ Model      claude-opus-4
                                    │  ▎ running 14 tests                                                                                        │ Thinking   high
                                    │  ▎ test result: ok. 14 passed; 0 failed                                                                    │ Options    mode=code
-                                   │                                                                                                            │ Cwd        /home/viz/work/viz
-                                   │  ▎ ↳ Extract parser state machine  @thr_01900000                                              ✓ completed  │ Worktree   /home/viz/.local/
-                                   │  ▎ Parser state machine extracted with tests passing.                                                      │            state/viz/worktrees/
-                                   │                                                                                                            │            viz/refactor-session-
-                                   │  ▌ Run the migration check  ·  failed                                                                      │            resolver
-                                   │                                                                                                            │
+                                   │                                                                                                            │ Ctrl+P  /model  /thinking
+                                   │  ▎ ↳ Extract parser state machine  @thr_01900000                                              ✓ completed  │ Cwd        /home/viz/work/viz
+                                   │  ▎ Parser state machine extracted with tests passing.                                                      │ Worktree   /home/viz/.local/
+                                   │                                                                                                            │            state/viz/worktrees/
+                                   │  ▌ Run the migration check  ·  failed                                                                      │            viz/refactor-session-
+                                   │                                                                                                            │            resolver
                                    │  ! harness exited with status 1                                                                            │
                                    │                                                                                                            │
                                    │  ▌ Continue with resolver wiring                                                                           │

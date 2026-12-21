@@ -10,8 +10,8 @@ use support::{
 use tokio::sync::mpsc;
 use viz_app::{
     completion::{
-        MentionItem, MentionKind, MentionSources, complete_mention, mention_token, rank_mentions,
-        short_thread_id,
+        MentionItem, MentionKind, MentionSources, accept_mention, complete_mention, mention_token,
+        rank_mentions, short_thread_id,
     },
     protocol::{FileEntry, FileEntryKind, Request, ThreadId, ThreadSummary, methods},
 };
@@ -362,4 +362,81 @@ fn completion_insert_adds_a_trailing_space_except_for_directories() {
         score: 1,
     };
     assert_eq!(thread.completion_insert(), "@thr_x ");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario verifies unicode token replacement and every badge kind"
+)]
+fn accept_mention_replaces_only_the_token_range_at_unicode_carets() {
+    let dir = MentionItem {
+        kind: MentionKind::File {
+            path: "src".into(),
+            kind: FileEntryKind::Directory,
+        },
+        label: "src".into(),
+        detail: None,
+        insert: "@src/".into(),
+        score: 1,
+    };
+    let file = MentionItem {
+        kind: MentionKind::File {
+            path: "src/main.rs".into(),
+            kind: FileEntryKind::File,
+        },
+        label: "main.rs".into(),
+        detail: Some("src".into()),
+        insert: "@src/main.rs".into(),
+        score: 1,
+    };
+    let text = "é @src/ please";
+    let token = mention_token(text, 8).expect("token");
+    let (updated, caret) = accept_mention(text, &token, &dir).expect("accept dir");
+    assert_eq!(updated, "é @src/ please");
+    assert_eq!(caret, "é @src/".len());
+    assert_eq!(&updated[..caret], "é @src/");
+    assert_eq!(&updated[caret..], " please");
+
+    let text = "检查 @sr ok";
+    let token = mention_token(text, "检查 @sr".len()).expect("token");
+    assert_eq!(token.query, "sr");
+    let (updated, caret) = accept_mention(text, &token, &file).expect("accept file");
+    assert_eq!(updated, "检查 @src/main.rs  ok");
+    assert_eq!(caret, "检查 @src/main.rs ".len());
+    assert_eq!(&updated[caret..], " ok");
+
+    assert_eq!(file.badge(), "file");
+    assert_eq!(dir.badge(), "dir");
+    let bot = MentionItem {
+        kind: MentionKind::Bot {
+            handle: "keeper".into(),
+        },
+        label: "Keeper".into(),
+        detail: None,
+        insert: "@keeper".into(),
+        score: 1,
+    };
+    assert_eq!(bot.badge(), "bot");
+    let thread = MentionItem {
+        kind: MentionKind::Thread {
+            id: ThreadId::new(),
+        },
+        label: "Thread".into(),
+        detail: None,
+        insert: "@thr_x".into(),
+        score: 1,
+    };
+    assert_eq!(thread.badge(), "thread");
+    let model = MentionItem {
+        kind: MentionKind::Model {
+            harness: "echo".into(),
+            value: "opus".into(),
+        },
+        label: "Opus".into(),
+        detail: None,
+        insert: "@opus".into(),
+        score: 1,
+    };
+    assert_eq!(model.badge(), "model");
 }

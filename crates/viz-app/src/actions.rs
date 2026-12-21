@@ -63,6 +63,10 @@ pub enum Action {
     OpenThinkingPicker,
     /// Open the harness picker.
     OpenHarnessPicker,
+    /// Open the custom harness options picker.
+    OpenOptionsPicker,
+    /// Re-probe the configured harness catalog.
+    RefreshCatalog,
     /// Open the worktree picker.
     OpenWorktreePicker,
     /// Open subscription usage limits.
@@ -194,7 +198,7 @@ const fn needs_unarchived(context: &ActionContext) -> bool {
     context.has_thread && !context.thread_archived
 }
 const fn needs_attachments(context: &ActionContext) -> bool {
-    context.has_thread && context.has_attachments
+    context.has_attachments
 }
 const fn needs_tabs(context: &ActionContext) -> bool {
     context.has_tabs
@@ -436,7 +440,7 @@ pub const ACTIONS: &[ActionSpec] = &[
         ActionCategory::Picker,
         "Choose the harness and model",
         Some("/model"),
-        needs_thread,
+        always,
     ),
     spec(
         Action::OpenThinkingPicker,
@@ -444,7 +448,7 @@ pub const ACTIONS: &[ActionSpec] = &[
         ActionCategory::Picker,
         "Choose the thinking level",
         Some("/thinking"),
-        needs_thread,
+        always,
     ),
     spec(
         Action::OpenHarnessPicker,
@@ -452,7 +456,23 @@ pub const ACTIONS: &[ActionSpec] = &[
         ActionCategory::Picker,
         "Choose the harness for this thread",
         None,
-        needs_thread,
+        always,
+    ),
+    spec(
+        Action::OpenOptionsPicker,
+        "Custom options",
+        ActionCategory::Picker,
+        "Configure harness-specific options",
+        None,
+        always,
+    ),
+    spec(
+        Action::RefreshCatalog,
+        "Refresh catalog",
+        ActionCategory::Picker,
+        "Re-probe configured harnesses",
+        None,
+        always,
     ),
     spec(
         Action::OpenWorktreePicker,
@@ -484,7 +504,7 @@ pub const ACTIONS: &[ActionSpec] = &[
         ActionCategory::Picker,
         "Attach a local file to the next prompt",
         Some("/attach"),
-        needs_thread,
+        always,
     ),
     spec(
         Action::DetachFile,

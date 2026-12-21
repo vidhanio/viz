@@ -242,14 +242,31 @@ fn option_choice(value: &str, name: &str) -> OptionChoice {
     }
 }
 
+fn described_choice(value: &str, name: &str, description: &str) -> OptionChoice {
+    OptionChoice {
+        value: value.into(),
+        name: name.into(),
+        description: Some(description.into()),
+        group: None,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the fixture harness catalog is one readable literal"
 )]
 pub(super) fn harnesses() -> Vec<HarnessInfo> {
     let claude_models = vec![
-        option_choice("claude-opus-4", "Claude Opus 4"),
-        option_choice("claude-sonnet-4", "Claude Sonnet 4"),
+        described_choice(
+            "claude-opus-4",
+            "Claude Opus 4",
+            "Deep reasoning for complex refactors",
+        ),
+        described_choice(
+            "claude-sonnet-4",
+            "Claude Sonnet 4",
+            "Fast everyday coding model",
+        ),
     ];
     let thinking_choices = vec![
         option_choice("high", "High"),
@@ -319,7 +336,11 @@ pub(super) fn harnesses() -> Vec<HarnessInfo> {
                 category: Some(OptionCategory::Model),
                 kind: OptionKind::Select {
                     value: "gpt-6.3-astra".into(),
-                    choices: vec![option_choice("gpt-6.3-astra", "GPT-6.3 Astra")],
+                    choices: vec![described_choice(
+                        "gpt-6.3-astra",
+                        "GPT-6.3 Astra",
+                        "Balanced flagship model",
+                    )],
                 },
             }],
             commands: vec![SlashCommand {
