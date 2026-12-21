@@ -128,7 +128,7 @@ fn run_tui(args: &SessionArgs) -> Result<ExitCode> {
     command.arg("--config").arg(config).arg("tui");
     command.env_remove("VIZ_THREAD");
     let mut child = command.spawn().context("run viz tui")?;
-    let status = wait_child(&mut child, &guard, true)?;
+    let status = wait_child(&mut child, &guard)?;
     Ok(exit_code(status))
 }
 
@@ -143,7 +143,7 @@ fn run_shell(args: &SessionArgs) -> Result<ExitCode> {
     command.env("PATH", path_with_viz(&binary));
     command.env_remove("VIZ_THREAD");
     let mut child = command.spawn().context("run shell")?;
-    let status = wait_child(&mut child, &guard, true)?;
+    let status = wait_child(&mut child, &guard)?;
     Ok(exit_code(status))
 }
 
@@ -331,29 +331,31 @@ fn exit_code(status: ExitStatus) -> ExitCode {
         .map_or_else(|| ExitCode::from(1), ExitCode::from)
 }
 
-fn wait_child(
-    child: &mut Child,
-    guard: &SignalGuard,
-    forward_interrupt: bool,
-) -> Result<ExitStatus> {
-    let mut forwarded = false;
+fn wait_child(child: &mut Child, guard: &SignalGuard) -> Result<ExitStatus> {
+    let mut interrupts = 0_u32;
+    let mut terminate_sent = false;
     let mut kill_deadline = None;
     loop {
         if let Some(status) = child.try_wait().context("poll child process")? {
             return Ok(status);
         }
-        if let Some(signal) = guard.take() {
-            let forward = match signal {
-                TerminationSignal::Interrupt => forward_interrupt,
-                TerminationSignal::Terminate => true,
-            };
-            if forward && !forwarded {
-                let _ignored = signal_process(child.id(), signal);
-                forwarded = true;
-                if signal == TerminationSignal::Terminate {
-                    kill_deadline = Some(Instant::now() + Duration::from_secs(5));
-                }
+        let received_interrupts = guard.take_interrupts();
+        let received_terminate = guard.take_terminate();
+        if received_interrupts > 0 {
+            let first = interrupts == 0;
+            interrupts = interrupts.saturating_add(received_interrupts);
+            if first && interrupts == 1 {
+                let _ignored = signal_process(child.id(), TerminationSignal::Interrupt);
+            } else if !terminate_sent {
+                let _ignored = signal_process(child.id(), TerminationSignal::Terminate);
+                terminate_sent = true;
+                kill_deadline = Some(Instant::now() + Duration::from_secs(3));
             }
+        }
+        if received_terminate && !terminate_sent {
+            let _ignored = signal_process(child.id(), TerminationSignal::Terminate);
+            terminate_sent = true;
+            kill_deadline = Some(Instant::now() + Duration::from_secs(3));
         }
         if kill_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ignored = child.kill();

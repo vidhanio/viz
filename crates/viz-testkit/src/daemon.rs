@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+use viz_config::DEV_SANDBOX_ENV;
 
 use crate::{
     process::{ProcessIdentity, group_alive, send_group_signal},
@@ -194,6 +195,7 @@ impl DaemonProcess {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.binary);
         configure_command_with_env(&self.root, &mut command, &self.binary, &self.extra_env);
+        command.env(DEV_SANDBOX_ENV, "1");
         command
     }
 

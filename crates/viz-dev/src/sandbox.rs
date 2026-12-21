@@ -636,8 +636,7 @@ fn root_fits(root: &Path) -> bool {
 }
 
 fn ephemeral_socket_fits(parent: &Path, prefix: &str) -> bool {
-    let socket = parent.join(format!("{prefix}xxxxxxxx")).join("rpc.sock");
-    socket.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH
+    root_fits(&parent.join(format!("{prefix}xxxxxxxx")))
 }
 
 fn ephemeral_in_tmp(hash: &str) -> Result<SandboxDir> {

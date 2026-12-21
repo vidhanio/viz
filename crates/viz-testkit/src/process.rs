@@ -3,7 +3,7 @@
 use std::{
     fmt, fs, io,
     path::Path,
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -263,17 +263,25 @@ pub fn stop_process(identity: ProcessIdentity, config_path: &Path, grace: Durati
             if identity.matches_config(config_path) {
                 bail!("process group {} did not exit after SIGKILL", identity.pid);
             }
-            return Ok(());
+            break;
         }
         thread::sleep(Duration::from_millis(25));
     }
+    // Best-effort group kill so descendants in the daemon's process group do
+    // not linger after the leader exits; ESRCH means the group is already gone.
+    let _ignored = send_group_signal(identity.pid, libc::SIGKILL);
     Ok(())
 }
 
-static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+static TERMINATE_SEEN: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn record_signal(signal: libc::c_int) {
-    RECEIVED_SIGNAL.store(signal, Ordering::SeqCst);
+extern "C" fn record_interrupt(_signal: libc::c_int) {
+    let _ignored = INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "C" fn record_terminate(_signal: libc::c_int) {
+    TERMINATE_SEEN.store(true, Ordering::SeqCst);
 }
 
 /// RAII guard that catches `SIGINT` and `SIGTERM` so ephemeral sessions can
@@ -299,17 +307,19 @@ impl SignalGuard {
         reason = "libc::signal installs async-signal-safe cleanup handlers"
     )]
     pub fn install() -> Result<Self> {
-        RECEIVED_SIGNAL.store(0, Ordering::SeqCst);
-        let handler = record_signal as *const () as libc::sighandler_t;
-        // SAFETY: handler only stores an atomic and libc::signal is the
+        INTERRUPTS.store(0, Ordering::SeqCst);
+        TERMINATE_SEEN.store(false, Ordering::SeqCst);
+        let interrupt_handler = record_interrupt as *const () as libc::sighandler_t;
+        let terminate_handler = record_terminate as *const () as libc::sighandler_t;
+        // SAFETY: handlers only update atomics and libc::signal is the
         // standard installation call.
-        let old_interrupt = unsafe { libc::signal(libc::SIGINT, handler) };
+        let old_interrupt = unsafe { libc::signal(libc::SIGINT, interrupt_handler) };
         if old_interrupt == libc::SIG_ERR {
             return Err(io::Error::last_os_error()).context("install SIGINT handler");
         }
-        // SAFETY: handler only stores an atomic and libc::signal is the
+        // SAFETY: handler only updates an atomic and libc::signal is the
         // standard installation call.
-        let old_terminate = unsafe { libc::signal(libc::SIGTERM, handler) };
+        let old_terminate = unsafe { libc::signal(libc::SIGTERM, terminate_handler) };
         if old_terminate == libc::SIG_ERR {
             // SAFETY: restore the previously saved SIGINT handler.
             let _ignored = unsafe { libc::signal(libc::SIGINT, old_interrupt) };
@@ -321,14 +331,16 @@ impl SignalGuard {
         })
     }
 
-    /// Returns and clears the last received termination signal.
+    /// Returns and clears the number of `SIGINT` signals received.
     #[must_use]
-    pub fn take(&self) -> Option<TerminationSignal> {
-        match RECEIVED_SIGNAL.swap(0, Ordering::SeqCst) {
-            signal if signal == libc::SIGINT => Some(TerminationSignal::Interrupt),
-            signal if signal == libc::SIGTERM => Some(TerminationSignal::Terminate),
-            _ => None,
-        }
+    pub fn take_interrupts(&self) -> u32 {
+        INTERRUPTS.swap(0, Ordering::SeqCst)
+    }
+
+    /// Returns and clears whether `SIGTERM` was received.
+    #[must_use]
+    pub fn take_terminate(&self) -> bool {
+        TERMINATE_SEEN.swap(false, Ordering::SeqCst)
     }
 }
 

@@ -137,7 +137,9 @@ impl Process {
             command.env(name, value.expose_secret());
         }
         command.envs(env);
-        command.env(DEV_SANDBOX_ENV, "1");
+        if std::env::var_os(DEV_SANDBOX_ENV).is_some_and(|value| value == "1") {
+            command.env(DEV_SANDBOX_ENV, "1");
+        }
         let spawn_error = |source| Error::Spawn {
             command: harness.command.clone(),
             source,
