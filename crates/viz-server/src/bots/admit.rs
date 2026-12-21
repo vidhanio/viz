@@ -152,6 +152,7 @@ impl Bots {
         self.homes
             .insert(thread_id.clone(), handle.clone(), home, instructions);
         threads.publish(Event::ThreadSummaryUpserted(created.summary));
+        threads.publish(Event::WorkspaceInvalidated);
         if let Some(discord) = &bot.discord {
             discord.start(
                 discord::Target {
@@ -208,6 +209,15 @@ fn collect_schedule_timers(
         timers.push(timer);
     }
     Ok(timers)
+}
+
+pub(super) fn validate_schedules(declarations: &super::config::Declarations) -> Result<(), Error> {
+    let mut desired = BTreeSet::new();
+    let now = now_ms();
+    for (handle, declaration) in declarations.iter() {
+        let _timers = collect_schedule_timers(handle, &declaration.schedule, now, &mut desired)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn sync_schedules(

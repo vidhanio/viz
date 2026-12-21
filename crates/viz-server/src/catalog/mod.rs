@@ -233,8 +233,8 @@ impl std::error::Error for SettingsError {}
 struct HarnessEntry {
     info: HarnessInfo,
     default_model: Option<String>,
-    /// Advertised default thinking value per model, captured from startup,
-    /// targeted discovery, and live session options.
+    /// Advertised default thinking value per model, captured only by clean
+    /// startup and targeted probes; live sessions never set defaults.
     model_default_thinking: BTreeMap<String, String>,
     has_ready: bool,
     /// Monotonic version bumped by refresh results and invalidations so stale

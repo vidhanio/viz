@@ -13,7 +13,7 @@ use super::{
     HarnessCatalog, HarnessEntry, RefreshDone, RefreshResult, ResolvedSettings, SettingsError,
     Slot, ThinkingReceiver, ThinkingSender, merge_model_defaults, merge_model_thinking,
     offered_models,
-    resolve::{Resolution, invalid, resolve_entry},
+    resolve::{DiscoveryKind, Resolution, invalid, resolve_entry},
 };
 
 const PROBE_CONCURRENCY: usize = 2;
@@ -352,10 +352,10 @@ impl HarnessCatalog {
             Resolution::NeedsDiscovery {
                 harness_id,
                 model,
-                needs_default_thinking,
+                discovery,
             } => {
                 let _knowledge = self
-                    .discover_thinking(&harness_id, &model, deadline, needs_default_thinking)
+                    .discover_thinking(&harness_id, &model, deadline, discovery)
                     .await?;
                 let current = self.wait_ready(&harness_id, slot, deadline).await?;
                 match resolve_entry(&harness_id, &defaults, &current, desired)? {
@@ -448,7 +448,7 @@ impl HarnessCatalog {
         harness_id: &str,
         model: &str,
         deadline: Instant,
-        needs_default_thinking: bool,
+        discovery: DiscoveryKind,
     ) -> Result<Knowledge<Vec<OptionChoice>>, SettingsError> {
         let key = (harness_id.to_owned(), model.to_owned());
         let rx = {
@@ -462,7 +462,7 @@ impl HarnessCatalog {
                 let has_default = entry.model_default_thinking.contains_key(model);
                 if let Some(knowledge) = entry.info.model_thinking.get(model)
                     && !matches!(knowledge, Knowledge::Unknown)
-                    && (!needs_default_thinking || has_default)
+                    && (discovery == DiscoveryKind::ThinkingChoices || has_default)
                 {
                     return Ok(knowledge.clone());
                 }

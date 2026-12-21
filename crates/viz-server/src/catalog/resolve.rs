@@ -12,6 +12,15 @@ use super::{
     model_option,
 };
 
+/// What a targeted discovery probe must learn for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryKind {
+    /// Thinking choices for the model are unknown.
+    ThinkingChoices,
+    /// The model's advertised default thinking value is unknown or stale.
+    DefaultThinking,
+}
+
 /// Result of validating settings against one ready catalog entry.
 #[derive(Debug)]
 pub enum Resolution {
@@ -19,7 +28,7 @@ pub enum Resolution {
     NeedsDiscovery {
         harness_id: String,
         model: String,
-        needs_default_thinking: bool,
+        discovery: DiscoveryKind,
     },
 }
 
@@ -67,7 +76,7 @@ pub fn resolve_entry(
             return Ok(Resolution::NeedsDiscovery {
                 harness_id: harness_id.to_owned(),
                 model: model.to_owned(),
-                needs_default_thinking: true,
+                discovery: DiscoveryKind::DefaultThinking,
             });
         }
     }
@@ -83,7 +92,7 @@ pub fn resolve_entry(
             return Ok(Resolution::NeedsDiscovery {
                 harness_id: harness_id.to_owned(),
                 model,
-                needs_default_thinking: false,
+                discovery: DiscoveryKind::ThinkingChoices,
             });
         }
     }

@@ -318,9 +318,9 @@ fn unknown_thinking_requests_targeted_discovery() {
         Resolution::NeedsDiscovery {
             harness_id,
             model,
-            needs_default_thinking,
+            discovery,
         } => {
-            assert!(!needs_default_thinking);
+            assert_eq!(discovery, DiscoveryKind::ThinkingChoices);
             assert_eq!(harness_id, "echo");
             assert_eq!(model, "deep");
         }

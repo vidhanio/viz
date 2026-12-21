@@ -865,10 +865,13 @@ async fn slow_probing_bot_home_respects_boot_grace_budget() {
 #[tokio::test]
 async fn valid_deferred_bot_finishes_targeted_discovery_after_boot_grace() {
     let fixture = Fixture::new();
+    let config_gate = fixture.root.join("config-gate");
+    let config_gate_value = fixture.secret("config-gate-path", &config_gate.to_string_lossy());
     let echo = mock_acp_harness("echo", "Echo fixture", &[]);
+    let env = Fixture::env_block("echo", &[("VIZ_MOCK_ACP_CONFIG_GATE", &config_gate_value)]);
     fixture.configure(
         &[echo],
-        "",
+        &env,
         Timing {
             boot_grace_ms: 300,
             harness_wait_ms: 2_000,
@@ -890,40 +893,98 @@ async fn valid_deferred_bot_finishes_targeted_discovery_after_boot_grace() {
         "startup must return near the boot grace instead of awaiting discovery: {elapsed:?}"
     );
     let client = fixture.connect().await;
+    let mut events = client.subscribe_events().expect("events");
+    let config_started = PathBuf::from(format!("{}.started", config_gate.display()));
+    wait_for_file(&config_started, Duration::from_secs(5)).await;
+    fs::write(&config_gate, "").expect("release targeted probe");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let snapshot = workspace_snapshot(&client).await;
-        if let Some(bot) = snapshot.bots.iter().find(|bot| bot.handle == "ghost") {
-            let thread = snapshot
-                .threads
-                .iter()
-                .find(|thread| thread.id == bot.home_thread)
-                .expect("deferred bot home thread");
-            assert_eq!(thread.bot.as_deref(), Some("ghost"));
-            assert_eq!(thread.settings.model.as_deref(), Some("deep"));
-            assert_eq!(thread.settings.thinking.as_deref(), Some("low"));
-            assert!(
-                matches!(
-                    find_harness(&snapshot.harnesses, "echo")
-                        .model_thinking
-                        .get("deep"),
-                    Some(Knowledge::Known(_))
-                ),
-                "targeted discovery finished for the deferred bot"
-            );
-            break;
+    let mut invalidated = false;
+    while !invalidated {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("workspace invalidation event before timeout")
+            .expect("event stream open");
+        if matches!(event, viz_protocol::Event::WorkspaceInvalidated) {
+            invalidated = true;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "valid deferred bot never created its home thread"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let snapshot = workspace_snapshot(&client).await;
+    let bot = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "ghost")
+        .expect("deferred bot in connected client's catalog");
+    let thread = snapshot
+        .threads
+        .iter()
+        .find(|thread| thread.id == bot.home_thread)
+        .expect("deferred bot home thread");
+    assert_eq!(thread.bot.as_deref(), Some("ghost"));
+    assert_eq!(thread.settings.model.as_deref(), Some("deep"));
+    assert_eq!(thread.settings.thinking.as_deref(), Some("low"));
+    assert!(
+        matches!(
+            find_harness(&snapshot.harnesses, "echo")
+                .model_thinking
+                .get("deep"),
+            Some(Knowledge::Known(_))
+        ),
+        "targeted discovery finished for the deferred bot"
+    );
     assert!(
         fixture.state.join("bots/ghost").is_dir(),
         "deferred bot home directory was created"
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_bot_schedules_fail_startup_before_deferred_admission() {
+    let malformed = [
+        "[[bots.ghost.schedule]]\nname = \"bad\"\ncron = \"not cron\"\nprompt = \"x\"\n",
+        "[[bots.ghost.schedule]]\nname = \"dup\"\ncron = \"* * * * *\"\nprompt = \"x\"\n\
+         [[bots.ghost.schedule]]\nname = \"dup\"\ncron = \"* * * * *\"\nprompt = \"y\"\n",
+    ];
+    for extra in malformed {
+        let fixture = Fixture::new();
+        let open_gate = fixture.root.join("open-gate");
+        let open_gate_value = fixture.secret("open-gate-path", &open_gate.to_string_lossy());
+        let echo = mock_acp_harness("echo", "Slow fixture", &[]);
+        let env = Fixture::env_block(
+            "echo",
+            &[("VIZ_MOCK_ACP_NEW_SESSION_GATE", &open_gate_value)],
+        );
+        fixture.configure(
+            &[echo],
+            &env,
+            Timing {
+                boot_grace_ms: 100,
+                harness_wait_ms: 5_000,
+                probe_settle_ms: 20,
+            },
+        );
+        let mut config = fs::read_to_string(&fixture.config).expect("read config");
+        config.push_str("[bots.ghost]\nharness = \"echo\"\n");
+        config.push_str(extra);
+        fs::write(&fixture.config, config).expect("write config");
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            viz_server::Server::start(Some(&fixture.config)),
+        )
+        .await
+        .expect("startup rejects malformed schedules before timeout")
+        .expect_err("malformed schedule must fail startup");
+        assert!(
+            error.to_string().contains("schedule"),
+            "unexpected startup error: {error}"
+        );
+        assert!(
+            !fixture.state.join("bots/ghost").exists(),
+            "no bot home is created when declared schedules are invalid"
+        );
+        fs::write(&open_gate, "").expect("release startup probe");
+    }
 }
 
 #[tokio::test]

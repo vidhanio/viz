@@ -19,7 +19,7 @@ use viz_config::{ConfigRoot, StateRoot};
 use viz_protocol::{BotInfo, ThreadId, Timer, TurnId, TurnOutcome};
 
 use self::{
-    admit::{PendingBot, spawn_worker, sync_schedules},
+    admit::{PendingBot, spawn_worker, sync_schedules, validate_schedules},
     config::{Declaration, Declarations, Instructions},
     home::BotHome,
 };
@@ -115,6 +115,7 @@ impl Bots {
         startup_deadline: Instant,
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
+        validate_schedules(&declarations)?;
         let root = ConfigRoot::resolve(explicit)?;
         let homes = BotHomes::new(root.clone());
         let existing = store.list_threads().await?;
