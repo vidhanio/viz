@@ -39,6 +39,7 @@ impl<'a> Setting<'a> {
     /// Option IDs harnesses use for a setting without tagging its ACP
     /// category.
     const MODEL_IDS: &'static [&'static str] = &["model"];
+    const MODE_IDS: &'static [&'static str] = &["mode"];
     const THINKING_IDS: &'static [&'static str] =
         &["thought_level", "reasoning_effort", "effort", "thinking"];
 
@@ -73,7 +74,14 @@ impl<'a> Setting<'a> {
                 SessionConfigOptionCategory::ThoughtLevel,
                 Self::THINKING_IDS,
             ),
-            Self::Option(id, _) => return options.iter().find(|option| *option.id.0 == *id),
+            Self::Option(id, _) => {
+                if is_mode_id(id) {
+                    return None;
+                }
+                return options
+                    .iter()
+                    .find(|option| *option.id.0 == *id && !is_mode_option(option));
+            }
         };
         options
             .iter()
@@ -109,6 +117,15 @@ impl<'a> Setting<'a> {
     }
 }
 
+fn is_mode_id(id: &str) -> bool {
+    Setting::MODE_IDS.contains(&id)
+}
+
+fn is_mode_option(option: &SessionConfigOption) -> bool {
+    option.category.as_ref() == Some(&SessionConfigOptionCategory::Mode)
+        || is_mode_id(option.id.0.as_ref())
+}
+
 /// The request that selects the harness's native full-access mode when one
 /// is advertised as a `mode` config option or a legacy ACP session mode.
 pub fn full_access_selection(
@@ -116,29 +133,29 @@ pub fn full_access_selection(
     options: &[SessionConfigOption],
     modes: Option<&SessionModeState>,
 ) -> Option<Selection> {
-    if let Some(option) = options
-        .iter()
-        .find(|option| option.category.as_ref() == Some(&SessionConfigOptionCategory::Mode))
-        .or_else(|| {
-            options
-                .iter()
-                .find(|option| option.category.is_none() && option.id.0.as_ref() == "mode")
-        })
-        && let SessionConfigKind::Select(select) = &option.kind
-    {
+    let mut already_selected = false;
+    for option in options.iter().filter(|option| is_mode_option(option)) {
+        let SessionConfigKind::Select(select) = &option.kind else {
+            continue;
+        };
         let choices = choices(&select.options);
-        if let Some(target) = FULL_ACCESS_MODE_IDS
+        let Some(target) = FULL_ACCESS_MODE_IDS
             .iter()
             .find_map(|id| choices.iter().find(|choice| *choice.value.0 == **id))
-        {
-            return (select.current_value != target.value).then(|| {
-                Selection::Option(SetSessionConfigOptionRequest::new(
-                    session.clone(),
-                    option.id.clone(),
-                    SessionConfigOptionValue::value_id(target.value.clone()),
-                ))
-            });
+        else {
+            continue;
+        };
+        if select.current_value != target.value {
+            return Some(Selection::Option(SetSessionConfigOptionRequest::new(
+                session.clone(),
+                option.id.clone(),
+                SessionConfigOptionValue::value_id(target.value.clone()),
+            )));
         }
+        already_selected = true;
+    }
+    if already_selected {
+        return None;
     }
     let modes = modes?;
     let target = FULL_ACCESS_MODE_IDS

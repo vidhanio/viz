@@ -5,7 +5,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 use viz_config::{ConfigRoot, StateRoot};
-use viz_git::{Commit, Repository};
+use viz_git::Repository;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BotHome {
@@ -63,12 +63,12 @@ impl BotHome {
         &self,
         message: &str,
         cancel: &CancellationToken,
-    ) -> Result<Option<Commit>, viz_git::Error> {
+    ) -> Result<bool, viz_git::Error> {
         if cancel.is_cancelled() {
             return Err(viz_git::Error::Cancelled);
         }
         if !tokio::fs::try_exists(self.path.join(".git")).await? {
-            return Ok(None);
+            return Ok(false);
         }
         Repository::open(&self.path)
             .await?

@@ -15,13 +15,12 @@ pub struct Repository {
     checkout: Option<PathBuf>,
     git_dir: PathBuf,
     common_dir: PathBuf,
-    branch: Option<String>,
 }
 
 impl Repository {
     /// Opens the Git repository containing `path`.
     ///
-    /// Resolves the checkout root, Git directories, and current branch.
+    /// Resolves the checkout root and Git directories.
     ///
     /// # Errors
     /// Returns [`Error::NotRepository`] outside a repository and an error when
@@ -56,12 +55,10 @@ impl Repository {
             let top = run(git).await?;
             Some(canonical(trim_newline(&top)).await?)
         };
-        let branch = read_branch(checkout.as_deref().unwrap_or(&git_dir)).await?;
         Ok(Self {
             checkout,
             git_dir,
             common_dir,
-            branch,
         })
     }
 
@@ -132,12 +129,6 @@ impl Repository {
         self.git_dir != self.common_dir
     }
 
-    /// The branch checked out when the repository was opened, if attached.
-    #[must_use]
-    pub fn branch(&self) -> Option<&str> {
-        self.branch.as_deref()
-    }
-
     pub(crate) fn open_path(&self) -> &Path {
         self.checkout.as_deref().unwrap_or(&self.git_dir)
     }
@@ -149,12 +140,4 @@ impl Repository {
 
 async fn canonical(path: &[u8]) -> Result<PathBuf, Error> {
     Ok(tokio::fs::canonicalize(bytes_path(path)).await?)
-}
-
-async fn read_branch(dir: &Path) -> Result<Option<String>, Error> {
-    let mut git = command(dir);
-    git.args(["branch", "--show-current"]);
-    let output = run(git).await?;
-    let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
-    Ok((!name.is_empty()).then_some(name))
 }

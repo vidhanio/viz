@@ -83,15 +83,12 @@ impl Permission {
         Self { options }
     }
 
-    /// Allows once (else always); cancels when the harness offers neither.
+    /// Allows once when offered; cancels otherwise so approvals never persist
+    /// into the harness's config.
     pub fn response(&self) -> RequestPermissionResponse {
-        let preferred: [PermissionOptionKind; 2] = [
-            PermissionOptionKind::AllowOnce,
-            PermissionOptionKind::AllowAlways,
-        ];
-        preferred
+        self.options
             .iter()
-            .find_map(|kind| self.options.iter().find(|option| option.kind == *kind))
+            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
             .map_or_else(
                 || RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
                 |option| {

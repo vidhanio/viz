@@ -62,13 +62,12 @@ async fn repository(outer: &Path) -> TestResult<(Repository, PathBuf)> {
 }
 
 #[tokio::test]
-async fn open_discovers_root_and_branch() -> TestResult<()> {
+async fn open_discovers_root() -> TestResult<()> {
     let outer = tempfile::tempdir()?;
     let (repository, root) = repository(outer.path()).await?;
     assert_eq!(repository.root(), root.canonicalize()?);
     assert_eq!(repository.checkout(), Some(repository.root()));
     assert!(!repository.linked());
-    assert_eq!(repository.branch(), Some("main"));
     Ok(())
 }
 
@@ -145,7 +144,6 @@ async fn worktrees_add_list_open_and_remove() -> TestResult<()> {
     let linked = Repository::open(&worktree).await?;
     assert!(linked.linked());
     assert_eq!(linked.root(), worktree.canonicalize()?);
-    assert_eq!(linked.branch(), Some("feature"));
     assert_eq!(linked.common_dir(), repository.common_dir());
 
     write(&worktree, "dirty.txt", "dirty\n")?;
@@ -230,39 +228,27 @@ async fn commit_all_cancellable_commits_changes() -> TestResult<()> {
     git(&root, &["config", "user.name", "Test"])?;
     git(&root, &["config", "user.email", "test@example.com"])?;
     let open = CancellationToken::new();
-    assert_eq!(
-        repository.commit_all_cancellable("empty", &open).await?,
-        None
-    );
+    assert!(!repository.commit_all_cancellable("empty", &open).await?);
 
     write(&root, "a.txt", "a\n")?;
-    let first = repository
-        .commit_all_cancellable("first", &open)
-        .await?
-        .ok_or("expected first commit")?;
-    assert_eq!(first.summary, "first");
-    assert_eq!(first.revision, git(&root, &["rev-parse", "HEAD"])?.trim());
-    assert!(first.time > 0);
+    assert!(repository.commit_all_cancellable("first", &open).await?);
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"])?.trim(), "first");
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"])?.trim(), "1");
 
     write(&root, "a.txt", "changed\n")?;
     write(&root, "b.txt", "b\n")?;
-    let second = repository
-        .commit_all_cancellable("second", &open)
-        .await?
-        .ok_or("expected second commit")?;
-    assert_eq!(second.summary, "second");
-    assert_ne!(second.revision, first.revision);
-    assert_eq!(
-        repository.commit_all_cancellable("nothing", &open).await?,
-        None
-    );
+    assert!(repository.commit_all_cancellable("second", &open).await?);
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"])?.trim(), "second");
+    assert_eq!(git(&root, &["rev-list", "--count", "HEAD"])?.trim(), "2");
+    assert!(!repository.commit_all_cancellable("nothing", &open).await?);
 
     write(&root, "c.txt", "c\n")?;
-    let third = repository
-        .commit_all_cancellable("third", &CancellationToken::new())
-        .await?
-        .ok_or("expected third commit")?;
-    assert_eq!(third.summary, "third");
+    assert!(
+        repository
+            .commit_all_cancellable("third", &CancellationToken::new())
+            .await?
+    );
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"])?.trim(), "third");
 
     write(&root, "d.txt", "d\n")?;
     let cancelled = CancellationToken::new();

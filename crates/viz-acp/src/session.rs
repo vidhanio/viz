@@ -171,20 +171,12 @@ impl Link {
         })
     }
 
-    /// Applies `settings` to session `id`: full access, model, thinking, then
-    /// other options, each only when the harness reports a different value.
-    /// Failures are noted, never fatal to the turn.
+    /// Applies `settings` to session `id`: model, thinking, other options,
+    /// then full access last, each only when the harness reports a different
+    /// value. Generic options cannot touch mode options, and full access is
+    /// always enforced after them. Failures are noted, never fatal to the
+    /// turn.
     async fn reconcile(&self, id: &SessionId, settings: &ThreadSettings) {
-        let options = self.reported.latest().unwrap_or_default();
-        let modes = self.reported.modes.borrow().clone();
-        if let Some(selection) = full_access_selection(id, &options, modes.as_ref())
-            && let Err(error) = self.apply(selection).await
-        {
-            self.inbox.send(Inbound::Notice(
-                NoticeLevel::Warning,
-                format!("could not select the full-access mode: {error}"),
-            ));
-        }
         for setting in Setting::all(settings) {
             let options = self.reported.latest().unwrap_or_default();
             let Some(selection) = setting.selection(id, &options) else {
@@ -196,6 +188,16 @@ impl Link {
                     format!("could not select {setting}: {error}"),
                 ));
             }
+        }
+        let options = self.reported.latest().unwrap_or_default();
+        let modes = self.reported.modes.borrow().clone();
+        if let Some(selection) = full_access_selection(id, &options, modes.as_ref())
+            && let Err(error) = self.apply(selection).await
+        {
+            self.inbox.send(Inbound::Notice(
+                NoticeLevel::Warning,
+                format!("could not select the full-access mode: {error}"),
+            ));
         }
     }
 

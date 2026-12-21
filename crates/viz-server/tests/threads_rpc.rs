@@ -492,10 +492,7 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
     .await
     .expect("subsequent home commit finishes")
     .expect("subsequent home commit succeeds");
-    assert!(
-        committed.is_some(),
-        "subsequent home commit created a commit"
-    );
+    assert!(committed, "subsequent home commit created a commit");
 }
 
 #[tokio::test]

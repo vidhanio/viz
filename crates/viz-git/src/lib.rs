@@ -24,7 +24,6 @@ mod history;
 mod repository;
 
 pub use branches::{Branch, Worktree};
-pub use history::Commit;
 pub use repository::Repository;
 
 const MAX_ERROR_CHARS: usize = 4 * 1024;

@@ -133,12 +133,22 @@ impl Repository {
 
     /// Removes a clean linked worktree without deleting its branch.
     ///
+    /// Untracked files always block removal, even when the user's Git config
+    /// hides them from `status`.
+    ///
     /// # Errors
     /// Returns an error when the worktree has local changes or Git cannot
     /// remove it.
     pub async fn remove_worktree(&self, path: &Path) -> Result<(), Error> {
         let mut git = command(self.open_path());
-        git.args(["worktree", "remove", "--"]).arg(path);
+        git.args([
+            "-c",
+            "status.showUntrackedFiles=all",
+            "worktree",
+            "remove",
+            "--",
+        ])
+        .arg(path);
         run(git).await?;
         Ok(())
     }

@@ -669,6 +669,33 @@ async fn permissions_always_allow_once_without_asking() {
 }
 
 #[tokio::test]
+async fn permissions_require_allow_once_and_cancel_otherwise() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+
+    let events = harnessed.turn("approve-both").await;
+    assert_eq!(text(&events), "echo: outcome=once");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::Question(_))),
+        "nobody is asked: {events:#?}"
+    );
+
+    let events = harnessed.turn("approve-always-only").await;
+    assert_eq!(
+        text(&events),
+        "echo: outcome=cancelled",
+        "allow-always alone must not persist approval"
+    );
+    let events = harnessed.turn("approve-reject-only").await;
+    assert_eq!(
+        text(&events),
+        "echo: outcome=cancelled",
+        "reject-only offers no allow-once option"
+    );
+}
+
+#[tokio::test]
 async fn auto_answered_permissions_still_report_their_tool_entries() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
 
@@ -1173,6 +1200,28 @@ async fn settings_are_reconciled_before_each_prompt() {
     assert!(
         text(&events).ends_with("model=echo thinking=-"),
         "a rejected setting still runs the turn: {events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn generic_mode_option_cannot_override_full_access() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let thread = ThreadSettings {
+        options: BTreeMap::from([(
+            "mode".to_owned(),
+            OptionValue::Select("read-only".to_owned()),
+        )]),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("settings", thread).await;
+    assert_eq!(
+        text(&events),
+        "echo: mode=full-access model=echo thinking=-"
+    );
+    assert_eq!(
+        selected(last_options(&events), "mode"),
+        Some("full-access"),
+        "generic mode option must not override full access"
     );
 }
 

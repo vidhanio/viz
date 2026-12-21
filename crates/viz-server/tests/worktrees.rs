@@ -370,6 +370,52 @@ async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
 }
 
 #[tokio::test]
+async fn deletion_keeps_untracked_worktree_when_status_hides_untracked() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+    let (server, client) = sandbox.start().await;
+
+    let hidden = thread(rpc_ok(&client, launch_worktree(&repo, "hidden", "Hidden")).await);
+    let hidden_path = PathBuf::from(hidden.summary.cwd.clone());
+    fs::write(hidden_path.join("untracked.txt"), "keep me\n").expect("write untracked file");
+    assert_eq!(
+        git(&hidden_path, &["status", "--porcelain"]).trim(),
+        "",
+        "fixture Git config must hide untracked files from status"
+    );
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete {
+                id: hidden.summary.id.clone(),
+            },
+        )
+        .await,
+    );
+    assert!(
+        matches!(&outcome, ThreadDeleted::Kept { path, reason }
+            if path == &hidden_path.to_string_lossy() && reason.contains("local changes")),
+        "expected kept worktree, got {outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(hidden_path.join("untracked.txt")).expect("read untracked file"),
+        "keep me\n"
+    );
+    assert!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .contains(hidden_path.to_string_lossy().as_ref())
+    );
+    assert!(
+        git(&repo, &["branch", "--list", "hidden"])
+            .trim()
+            .contains("hidden")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "one restart sweep covers empty, nonempty, referenced, Git-known, and broken checkouts"

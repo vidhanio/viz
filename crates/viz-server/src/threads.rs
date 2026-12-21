@@ -55,7 +55,7 @@ with viz: `viz --help` lists commands, `viz agent --help` spawns and manages sub
 (child threads you can wait on and answer), `viz remind --help` schedules bot reminders, \
 and `viz search <query>` searches every thread's transcript.";
 
-/// Configured harnesses and their default permission policies.
+/// Configured harnesses and the default harness selection.
 #[derive(Debug, Clone, Default)]
 pub struct Harnesses {
     pub configs: BTreeMap<String, HarnessConfig>,

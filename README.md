@@ -4,7 +4,7 @@ viz runs persistent ACP threads on one or more configured environments. Threads 
 
 - Server: Rust, Tokio, and SQLite via SQLx. Server and Rust clients share their Serde wire types.
 - Clients: Rust terminal client on [Ratatui](https://ratatui.rs) and crossterm, plus the `viz` CLI. The desktop app is not part of this release.
-- One binary, `viz`: `viz server`, `viz tui` (the default), and one-shot commands.
+- One binary, `viz`: `viz server`, `viz tui`, and one-shot commands.
 
 Status: early.
 
@@ -81,16 +81,16 @@ With Home Manager, import `inputs.viz.homeModules.default`. Set `programs.viz.en
 
 ## Terminal client
 
-`viz` (or `viz tui`) in a terminal opens a coding-agent TUI on one thread at a time. New threads run in the registered project containing the current directory; on a local server, an unregistered directory (or its enclosing Git checkout) is registered on the first prompt. The thread keeps running on the server when you leave.
+`viz tui` in a terminal opens a coding-agent TUI on one thread at a time. New threads run in the registered project containing the current directory; on a local server, an unregistered directory (or its enclosing Git checkout) is registered on the first prompt. The thread keeps running on the server when you leave.
 
 ```sh
-viz                         # new thread here
+viz tui                     # new thread here
 viz tui "fix the build"     # new thread with a first prompt
 viz tui --thread thr_…      # open a thread
 viz thread send thr_… "summarize"
 ```
 
-Type `/` for commands, `@` to reference files, and `$` to reference the harness's skills. Commands cover threads (`/new`, `/resume`, `/search`, `/continue`, `/settle`, `/archive`, `/delete`), subagents (`/agents`, `/parent`, `/cancel`), where and how a thread runs (`/harness`, `/model`, `/thinking`, `/settings`, `/worktree`), and the session (`/name`, `/session`, `/copy`, `/hotkeys`, `/quit`); the harness's own commands follow. A thread keeps the harness it launched with, so `/harness` applies to new threads; `/worktree` moves an idle thread, and `viz tui -w` starts new threads in a new worktree. While a turn runs, Enter queues a follow-up message for the next turn. Ctrl+G edits the prompt in `$VISUAL` or `$EDITOR`, and prompt history persists in `$XDG_STATE_HOME/viz/tui-history.jsonl`. Opening a thread loads its whole history. Unsent text is saved as the thread's server draft. Where the terminal reports its background and renders true color, prompts and tool calls sit on panels tinted from it (green when a tool succeeds, red when it fails). Output goes to the terminal's own scrollback, with trimmed entries fetched over the content channel when small enough so tool output shows its real ending.
+Type `/` for commands, `@` to reference files, and `$` to reference the harness's skills. Commands cover threads (`/new`, `/resume`, `/search`, `/continue`, `/settle`, `/archive`, `/delete`), subagents (`/agents`, `/parent`, `/cancel`), where and how a thread runs (`/harness`, `/model`, `/thinking`, `/settings`, `/worktree`), and the session (`/name`, `/session`, `/copy`, `/hotkeys`, `/quit`); the harness's own commands follow. A thread keeps the harness it launched with, so `/harness` applies to new threads; `/worktree` moves an idle thread. While a turn runs, Enter queues a follow-up message for the next turn. Ctrl+G edits the prompt in `$VISUAL` or `$EDITOR`, and prompt history persists in `$XDG_STATE_HOME/viz/tui-history.jsonl`. Opening a thread loads its whole history. Unsent text is saved as the thread's server draft. Where the terminal reports its background and renders true color, prompts and tool calls sit on panels tinted from it (green when a tool succeeds, red when it fails). Output goes to the terminal's own scrollback, with trimmed entries fetched over the content channel when small enough so tool output shows its real ending.
 
 The TUI reports its state — and active subagents as child records — with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (working, blocked on a question, done, error) and OSC 9;4 progress. It also sets the title (OSC 2) and working directory (OSC 7, local servers only), marks prompts for jumping (OSC 133), copies with OSC 52, and sends OSC 9 notifications while unfocused. It uses the kitty keyboard protocol, bracketed paste, focus reports, and synchronized output where the terminal supports them.
 

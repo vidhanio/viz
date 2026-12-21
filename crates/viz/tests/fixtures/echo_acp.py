@@ -597,6 +597,29 @@ def dispatch(method, params):
             if cancelled:
                 return {"stopReason": "cancelled"}
             prompt = f"outcome={outcome}"
+        if prompt == "approve-both":
+            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-both", [
+                {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+            ])
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
+        if prompt == "approve-always-only":
+            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-always-only", [
+                {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+            ])
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
+        if prompt == "approve-reject-only":
+            outcome, cancelled = permission_outcome(params["sessionId"], "fixture-reject-only", [
+                {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"},
+            ])
+            if cancelled:
+                return {"stopReason": "cancelled"}
+            prompt = f"outcome={outcome}"
         if prompt == "question":
             outcome, cancelled = question_outcome(params["sessionId"], "fixture-question")
             if cancelled:

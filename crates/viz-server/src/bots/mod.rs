@@ -197,8 +197,8 @@ impl Bots {
         bot.home
             .commit(&format!("Home turn {}", turn.id), cancel)
             .await
-            .map(|_commit| ())
-            .map_err(|error| Error::bot(handle, format!("committing home: {error}")))
+            .map_err(|error| Error::bot(handle, format!("committing home: {error}")))?;
+        Ok(())
     }
 
     /// Queues a completed Discord reply when one is deliverable.
