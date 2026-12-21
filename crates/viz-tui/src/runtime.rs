@@ -29,7 +29,7 @@ use viz_client::{
     Endpoint, MentionItem, Notice, ThreadView, WorkspaceClient,
     protocol::{
         AttachmentInput, EntryData, EntryId, NoticeLevel, Question, QuestionAnswer, RequestId,
-        ThreadId, ThreadStatus, methods,
+        SendOutcome as ProtocolSendOutcome, ThreadId, ThreadStatus, methods,
     },
 };
 use viz_config::{Component, StateRoot};
@@ -796,7 +796,7 @@ impl Runtime {
         let (client, drafts) = (self.client.clone(), self.draft.shared());
         self.spawn(async move {
             let outcome = match client.send_draft(&drafts, submission).await {
-                Ok(sent) => SendOutcome::accepted(sent.clear_error, &sent.outcome),
+                Ok(sent) => SendOutcome::accepted(sent.clear_error, sent.outcome),
                 Err(error) => SendOutcome::Failed(error.to_string()),
             };
             TaskResult::Sent(thread_id, text, outcome)
@@ -1023,7 +1023,7 @@ impl Runtime {
                 match outcome {
                     SendOutcome::Accepted {
                         clear_error,
-                        steering,
+                        outcome,
                     } => {
                         if self.draft.active() == Some(&thread_id)
                             && self.ui.selected_thread() == Some(&thread_id)
@@ -1035,7 +1035,7 @@ impl Runtime {
                             .accepted(&thread_id, &text, clear_error.is_some());
                         if let Some(warning) = clear_error {
                             self.notice(warning);
-                        } else if steering {
+                        } else if matches!(outcome.as_ref(), ProtocolSendOutcome::Steering { .. }) {
                             self.notice("steering current turn");
                         }
                     }

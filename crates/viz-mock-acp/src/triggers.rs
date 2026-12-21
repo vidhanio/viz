@@ -74,6 +74,13 @@ pub enum Scenario<'a> {
     PartialProse(&'a str),
     Stubborn(&'a str),
     Hold(&'a str),
+    SteerTools(&'a str),
+    SteerConsecutive(&'a str),
+    SteerFormTool(&'a str),
+    SteerCrash(&'a str),
+    WaitCancelCount(&'a str),
+    PlanInterleave,
+    EmptyPlan,
 }
 
 impl<'a> Scenario<'a> {
@@ -125,6 +132,8 @@ impl<'a> Scenario<'a> {
             "commands" => return Self::Commands,
             "markdown" => return Self::Markdown,
             "plan" => return Self::Plan,
+            "plan-interleave" => return Self::PlanInterleave,
+            "empty-plan" => return Self::EmptyPlan,
             "image-bad" => return Self::ImageBad,
             "refuse" => return Self::Refuse,
             "crash" => return Self::Crash,
@@ -188,6 +197,21 @@ impl<'a> Scenario<'a> {
         }
         if let Some(rest) = prompt.strip_prefix("steer-tool ") {
             return Self::SteerTool(rest.trim());
+        }
+        if let Some(rest) = prompt.strip_prefix("steer-tools ") {
+            return Self::SteerTools(rest.trim());
+        }
+        if let Some(rest) = prompt.strip_prefix("steer-consecutive ") {
+            return Self::SteerConsecutive(rest.trim());
+        }
+        if let Some(rest) = prompt.strip_prefix("steer-form-tool ") {
+            return Self::SteerFormTool(rest.trim());
+        }
+        if let Some(rest) = prompt.strip_prefix("steer-crash ") {
+            return Self::SteerCrash(rest.trim());
+        }
+        if let Some(rest) = prompt.strip_prefix("wait-cancel-count ") {
+            return Self::WaitCancelCount(rest.trim());
         }
         Self::Echo
     }

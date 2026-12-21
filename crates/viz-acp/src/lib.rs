@@ -15,5 +15,5 @@ pub use crate::{
     harness::{HarnessConfig, INHERITED_ENV},
     question::{InvalidAnswer, PendingQuestion},
     session::{Attachment, PromptInput, Session, SessionSetup},
-    turn::TurnEnd,
+    turn::{CancelMode, TurnEnd},
 };

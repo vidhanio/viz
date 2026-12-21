@@ -38,15 +38,19 @@ pub fn hold(conn: &mut Connection, path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn text_content(text: impl Into<String>) -> ToolCallContent {
+pub fn text_content(text: impl Into<String>) -> ToolCallContent {
     ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(text))))
 }
 
-fn send_tool_call(conn: &mut Connection, session: &SessionId, call: ToolCall) -> Result<(), Error> {
+pub fn send_tool_call(
+    conn: &mut Connection,
+    session: &SessionId,
+    call: ToolCall,
+) -> Result<(), Error> {
     conn.send_update(session, SessionUpdate::ToolCall(call))
 }
 
-fn send_tool_update(
+pub fn send_tool_update(
     conn: &mut Connection,
     session: &SessionId,
     id: &str,
@@ -611,53 +615,6 @@ pub fn report_compaction(conn: &mut Connection, session: &SessionId) -> Result<(
                 .summary(vec![ContentBlock::Text(TextContent::new("kept the gist"))]),
         ),
     )
-}
-
-/// Opens a running tool call, waits for `gate` while asserting no cancel
-/// arrived early, completes the call, then waits for the post-tool cancel.
-pub fn report_steer_tool(
-    conn: &mut Connection,
-    session: &SessionId,
-    gate: &str,
-) -> Result<(), Error> {
-    send_tool_call(
-        conn,
-        session,
-        ToolCall::new("steer-tool", "Steer tool")
-            .kind(ToolKind::Execute)
-            .status(ToolCallStatus::InProgress),
-    )?;
-    fs::write(format!("{gate}.tool_open"), "")
-        .map_err(|error| Error::new(-32603, format!("write steer tool open gate: {error}")))?;
-    while !Path::new(gate).exists() {
-        match conn.poll_message(Duration::from_millis(10), session)? {
-            PollOutcome::Cancelled => {
-                fs::write(format!("{gate}.early_cancel"), "").map_err(|error| {
-                    Error::new(-32603, format!("write early cancel marker: {error}"))
-                })?;
-                send_prose(conn, session, "early cancel")?;
-                return Ok(());
-            }
-            PollOutcome::Eof => {
-                return Err(Error::new(
-                    -32603,
-                    format!("stdin closed while waiting for steer tool gate {gate}"),
-                ));
-            }
-            PollOutcome::Message | PollOutcome::Timeout => {}
-        }
-    }
-    send_tool_update(
-        conn,
-        session,
-        "steer-tool",
-        ToolCallUpdateFields::new()
-            .status(ToolCallStatus::Completed)
-            .content(vec![text_content("done")]),
-    )?;
-    let _cancelled = conn.wait_cancel(session)?;
-    send_prose(conn, session, "steer cancelled after tool")?;
-    Ok(())
 }
 
 /// Emits two plan updates so the server reuses one plan entry within a turn.

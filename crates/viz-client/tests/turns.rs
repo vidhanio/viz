@@ -92,3 +92,65 @@ fn groups_entries_by_turn_and_attaches_summaries() {
     assert_eq!(groups[0].summary.map(|summary| summary.seq), Some(1));
     assert_eq!(groups[2].summary.map(|summary| summary.seq), Some(2));
 }
+
+#[test]
+fn entryless_terminal_turns_get_their_own_group_in_sequence_order() {
+    let thread_id = ThreadId::new();
+    let first_turn = TurnId::new();
+    let failed_turn = TurnId::new();
+    let last_turn = TurnId::new();
+    let first = sample_turn(
+        &thread_id,
+        first_turn.clone(),
+        1,
+        viz_client::protocol::TurnStatus::Completed,
+        "one",
+    );
+    let failed = sample_turn(
+        &thread_id,
+        failed_turn.clone(),
+        2,
+        viz_client::protocol::TurnStatus::Failed,
+        "failed without entries",
+    );
+    let last = sample_turn(
+        &thread_id,
+        last_turn.clone(),
+        3,
+        viz_client::protocol::TurnStatus::Completed,
+        "three",
+    );
+    let entries = vec![
+        sample_entry(
+            1,
+            EntryId::new(),
+            thread_id.clone(),
+            Some(first_turn.clone()),
+            EntryData::Text {
+                text: "answer one".into(),
+            },
+        ),
+        sample_entry(
+            2,
+            EntryId::new(),
+            thread_id,
+            Some(last_turn.clone()),
+            EntryData::Text {
+                text: "answer three".into(),
+            },
+        ),
+    ];
+    let turns = [last, first, failed];
+    let groups = group_turns(&entries, &turns);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].turn_id, Some(&first_turn));
+    assert_eq!(groups[0].entries.len(), 1);
+    assert_eq!(groups[1].turn_id, Some(&failed_turn));
+    assert_eq!(
+        groups[1].summary.map(|summary| &summary.id),
+        Some(&failed_turn)
+    );
+    assert_eq!(groups[1].entries.len(), 0);
+    assert_eq!(groups[2].turn_id, Some(&last_turn));
+    assert_eq!(groups[2].entries.len(), 1);
+}

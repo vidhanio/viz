@@ -20,9 +20,9 @@ use common::{
     thread_detail, wait_for_file, wait_turn,
 };
 use viz_protocol::{
-    AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, Request, Response, SendOutcome,
-    ThreadEvent, ThreadId, ThreadLiveState, ThreadStatus, ToolStatus, TurnId, TurnOutcome,
-    WaitOutcome, methods,
+    AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, Event, Request, Response,
+    SendOutcome, ThreadEvent, ThreadId, ThreadLiveState, ThreadStatus, ToolStatus, TurnId,
+    TurnOutcome, WaitOutcome, methods,
 };
 use viz_rpc::Client;
 
@@ -92,6 +92,81 @@ async fn wait_for_stream_chunk(
     }
 }
 
+async fn subscribe_thread(
+    client: &Client,
+    thread: &ThreadId,
+) -> tokio::sync::broadcast::Receiver<Event> {
+    let events = client.subscribe_events().expect("events");
+    rpc_ok(
+        client,
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread.clone() }),
+    )
+    .await;
+    events
+}
+
+async fn wait_for_tool_event(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    thread: &ThreadId,
+    title: &str,
+    status: ToolStatus,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("tool event before timeout")
+            .expect("event stream open");
+        if let Event::Thread {
+            thread_id,
+            change: ThreadEvent::EntryUpserted { entry },
+            ..
+        } = event
+            && &thread_id == thread
+            && let EntryData::Tool(call) = &entry.data
+            && call.title == title
+            && call.status == status
+        {
+            return;
+        }
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+async fn entries(client: &Client, thread: &ThreadId) -> Vec<Entry> {
+    let Response::Entries(page) = client
+        .call_raw(Request::ThreadEntries(methods::ThreadEntries {
+            id: thread.clone(),
+            cursor: EntryCursor::Latest,
+            limit: Some(100),
+        }))
+        .await
+        .expect("entries")
+    else {
+        panic!("expected entries");
+    };
+    page.entries
+}
+
+async fn attachment_get_error(
+    client: &Client,
+    thread: &ThreadId,
+    bytes: &[u8],
+) -> viz_protocol::RpcError {
+    rpc_err(
+        client,
+        Request::AttachmentGet(methods::AttachmentGet {
+            thread_id: thread.clone(),
+            digest: digest(bytes),
+        }),
+    )
+    .await
+}
+
 async fn tool_status(client: &Client, thread: &ThreadId, title: &str) -> Option<ToolStatus> {
     let Response::Entries(page) = client
         .call_raw(Request::ThreadEntries(methods::ThreadEntries {
@@ -123,12 +198,7 @@ async fn tool_safe_steering_waits_for_open_tool_and_reuses_live_session() {
         completed_answer_from(wait_turn(&client, &thread, &initial.id, 20_000).await);
     let session = session_id(&initial_answer);
 
-    let mut events = client.subscribe_events().expect("events");
-    let _baseline = rpc_ok(
-        &client,
-        Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread.clone() }),
-    )
-    .await;
+    let mut events = subscribe_thread(&client, &thread).await;
 
     let gate = daemon.root.join("steer-gate");
     let gate_text = gate.display().to_string();
@@ -140,11 +210,7 @@ async fn tool_safe_steering_waits_for_open_tool_and_reuses_live_session() {
     )
     .await;
     assert_eq!(first.status, viz_protocol::TurnStatus::Running);
-    wait_for_file(
-        &PathBuf::from(format!("{gate_text}.tool_open")),
-        Duration::from_secs(10),
-    )
-    .await;
+    wait_for_tool_event(&mut events, &thread, "Steer tool", ToolStatus::Running).await;
 
     let steering = call(
         &client,
@@ -160,7 +226,6 @@ async fn tool_safe_steering_waits_for_open_tool_and_reuses_live_session() {
         panic!("expected steering outcome, got {steering:?}");
     };
     wait_for_live_state(&mut events, &thread, ThreadLiveState::Steering).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !PathBuf::from(format!("{gate_text}.early_cancel")).exists(),
         "steer must not cancel while the tool call is open"
@@ -206,6 +271,15 @@ async fn tool_safe_steering_waits_for_open_tool_and_reuses_live_session() {
     let detail = thread_detail(&client, &thread).await;
     assert_eq!(detail.summary.status, ThreadStatus::Idle);
     assert!(detail.running_turn.is_none());
+    assert!(
+        !PathBuf::from(format!("{gate_text}.early_cancel")).exists(),
+        "no early cancel was delivered"
+    );
+    assert_eq!(
+        fs::read_to_string(format!("{gate_text}.cancels")).expect("cancel count"),
+        "1\n",
+        "exactly one session/cancel was sent"
+    );
     server.shutdown().await;
 }
 
@@ -228,7 +302,15 @@ async fn immediate_steering_cancels_once_when_no_tool_is_open() {
         Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread.clone() }),
     )
     .await;
-    let first = send_turn(&client, &thread, "wait-cancel", Vec::new()).await;
+    let cancel_gate = daemon.root.join("cancel-count");
+    let cancel_text = cancel_gate.display().to_string();
+    let first = send_turn(
+        &client,
+        &thread,
+        &format!("wait-cancel-count {cancel_text}"),
+        Vec::new(),
+    )
+    .await;
     wait_for_stream_chunk(&mut events, &thread, "waiting").await;
     let steering = call(
         &client,
@@ -256,6 +338,11 @@ async fn immediate_steering_cancels_once_when_no_tool_is_open() {
     );
     let steered = completed_answer_from(wait_turn(&client, &thread, &steer_id, 20_000).await);
     assert_eq!(session_id(&steered), session);
+    assert_eq!(
+        fs::read_to_string(format!("{cancel_text}.cancels")).expect("cancel count"),
+        "1\n",
+        "immediate steering sends exactly one session/cancel"
+    );
     server.shutdown().await;
 }
 
@@ -268,6 +355,7 @@ async fn steer_id_is_idempotent_second_steer_conflicts_and_stop_drops_orphans() 
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
     let thread = launch(&client, &work).await;
+    let mut events = subscribe_thread(&client, &thread).await;
     let gate = daemon.root.join("steer-conflict-regate");
     let gate_text = gate.display().to_string();
     let first = send_turn(
@@ -277,11 +365,7 @@ async fn steer_id_is_idempotent_second_steer_conflicts_and_stop_drops_orphans() 
         Vec::new(),
     )
     .await;
-    wait_for_file(
-        &PathBuf::from(format!("{gate_text}.tool_open")),
-        Duration::from_secs(10),
-    )
-    .await;
+    wait_for_tool_event(&mut events, &thread, "Steer tool", ToolStatus::Running).await;
 
     let steer_id = TurnId::new();
     let input = attachment("pending.txt", b"pending-bytes");
@@ -331,16 +415,12 @@ async fn steer_id_is_idempotent_second_steer_conflicts_and_stop_drops_orphans() 
         "{conflict}"
     );
 
-    let wait_pending = wait_turn(&client, &thread, &steer_id, 10_000);
-    let stop = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        rpc_ok(
-            &client,
-            Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
-        )
-        .await;
-    };
-    let (pending_outcome, ()) = tokio::join!(wait_pending, stop);
+    rpc_ok(
+        &client,
+        Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
+    )
+    .await;
+    let pending_outcome = wait_turn(&client, &thread, &steer_id, 20_000).await;
     assert!(
         matches!(
             pending_outcome,
@@ -401,6 +481,7 @@ async fn explicit_stop_hard_cancels_open_tool_and_discards_pending_steer() {
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
     let thread = launch(&client, &work).await;
+    let mut events = subscribe_thread(&client, &thread).await;
     let gate = daemon.root.join("steer-stop-gate");
     let gate_text = gate.display().to_string();
     let first = send_turn(
@@ -410,11 +491,7 @@ async fn explicit_stop_hard_cancels_open_tool_and_discards_pending_steer() {
         Vec::new(),
     )
     .await;
-    wait_for_file(
-        &PathBuf::from(format!("{gate_text}.tool_open")),
-        Duration::from_secs(10),
-    )
-    .await;
+    wait_for_tool_event(&mut events, &thread, "Steer tool", ToolStatus::Running).await;
     let steer_id = TurnId::new();
     let steering = call(
         &client,
@@ -434,17 +511,13 @@ async fn explicit_stop_hard_cancels_open_tool_and_discards_pending_steer() {
     );
 
     let started = Instant::now();
-    let wait_pending = wait_turn(&client, &thread, &steer_id, 10_000);
-    let stop = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        rpc_ok(
-            &client,
-            Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
-        )
-        .await;
-    };
-    let (pending, ()) = tokio::join!(wait_pending, stop);
-    let active = wait_turn(&client, &thread, &first.id, 10_000).await;
+    rpc_ok(
+        &client,
+        Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
+    )
+    .await;
+    let pending = wait_turn(&client, &thread, &steer_id, 20_000).await;
+    let active = wait_turn(&client, &thread, &first.id, 20_000).await;
     assert!(
         matches!(
             pending,
@@ -479,5 +552,405 @@ async fn explicit_stop_hard_cancels_open_tool_and_discards_pending_steer() {
         Some(ToolStatus::Completed),
         "open tool must not complete after explicit stop"
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn stubborn_cancel_deadline_discards_pending_steer_and_kills_harness() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let initial = send_turn(&client, &thread, "session-id", Vec::new()).await;
+    let initial_answer =
+        completed_answer_from(wait_turn(&client, &thread, &initial.id, 20_000).await);
+    let session = session_id(&initial_answer);
+
+    let gate = daemon.root.join("stubborn");
+    let gate_text = gate.display().to_string();
+    let first = send_turn(
+        &client,
+        &thread,
+        &format!("stubborn {gate_text}"),
+        Vec::new(),
+    )
+    .await;
+    wait_for_file(
+        &PathBuf::from(format!("{gate_text}.started")),
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let steer_id = TurnId::new();
+    let pending_bytes = b"stubborn-pending";
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "pending after stubborn".to_owned(),
+            attachments: vec![attachment("stubborn-pending.txt", pending_bytes)],
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+    let pending_outcome = wait_turn(&client, &thread, &steer_id, 20_000).await;
+    assert!(
+        matches!(
+            pending_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "pending steer must be discarded when the cancel deadline expires: {pending_outcome:?}"
+    );
+    let active_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
+    assert!(
+        matches!(
+            active_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "stubborn turn is cancelled at the bounded deadline: {active_outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(format!("{gate_text}.cancels")).expect("stubborn cancel count"),
+        "1\n"
+    );
+    assert_eq!(
+        attachment_get_error(&client, &thread, pending_bytes)
+            .await
+            .code,
+        ErrorCode::NotFound
+    );
+    assert!(
+        entries(&client, &thread)
+            .await
+            .iter()
+            .all(|entry| !matches!(
+                &entry.data,
+                EntryData::Prompt { text, .. } if text == "pending after stubborn"
+            )),
+        "pending steer never persisted a prompt"
+    );
+    let detail = thread_detail(&client, &thread).await;
+    assert_eq!(detail.summary.status, ThreadStatus::Idle);
+    assert!(detail.running_turn.is_none());
+
+    let next = send_turn(&client, &thread, "session-id", Vec::new()).await;
+    let next_answer = completed_answer_from(wait_turn(&client, &thread, &next.id, 20_000).await);
+    assert_ne!(
+        session_id(&next_answer),
+        session,
+        "deadline kills the stubborn harness so the next turn opens a fresh session"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_crash_during_opening_discards_pending_steer() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let gate = daemon.root.join("open-crash");
+    let gate_text = gate.display().to_string();
+    let secret = common::secret_file(&daemon.root.join("open-crash.secret"), &gate_text);
+    let env = format!(
+        "[server.harnesses.echo.env]\n{}",
+        common::harness_env(&[("VIZ_MOCK_ACP_CRASH_ON_OPEN", &secret)])
+    );
+    daemon.write_config(&format!("{}{env}", echo_harness("")));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+
+    let first = send_turn(&client, &thread, "opening prompt", Vec::new()).await;
+    wait_for_file(
+        &PathBuf::from(format!("{gate_text}.started")),
+        Duration::from_secs(10),
+    )
+    .await;
+    let steer_id = TurnId::new();
+    let pending_bytes = b"opening-pending";
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "pending opening steer".to_owned(),
+            attachments: vec![attachment("opening-pending.txt", pending_bytes)],
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+    let pending_outcome = wait_turn(&client, &thread, &steer_id, 20_000);
+    fs::write(&gate, "crash").expect("release opening crash");
+    let pending_outcome = pending_outcome.await;
+    assert!(
+        matches!(
+            pending_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "pending steer during opening is discarded when opening fails: {pending_outcome:?}"
+    );
+    let active_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
+    assert!(
+        matches!(
+            active_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Failed,
+                ..
+            }
+        ),
+        "opening turn fails when the harness dies: {active_outcome:?}"
+    );
+    assert_eq!(
+        attachment_get_error(&client, &thread, pending_bytes)
+            .await
+            .code,
+        ErrorCode::NotFound
+    );
+    assert!(
+        entries(&client, &thread)
+            .await
+            .iter()
+            .all(|entry| !matches!(
+                &entry.data,
+                EntryData::Prompt { text, .. } if text == "pending opening steer"
+            )),
+        "pending steer during opening never persisted a prompt"
+    );
+    let next = send_turn(&client, &thread, "next after crash", Vec::new()).await;
+    assert_eq!(next.status, viz_protocol::TurnStatus::Running);
+    let next_outcome = wait_turn(&client, &thread, &next.id, 20_000).await;
+    assert!(
+        matches!(
+            next_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Failed,
+                ..
+            }
+        ),
+        "thread is not halted; it attempts a fresh opening after the failure: {next_outcome:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn harness_crash_during_tool_steer_discards_pending_steer() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = subscribe_thread(&client, &thread).await;
+    let gate = daemon.root.join("steer-crash");
+    let gate_text = gate.display().to_string();
+    let first = send_turn(
+        &client,
+        &thread,
+        &format!("steer-crash {gate_text}"),
+        Vec::new(),
+    )
+    .await;
+    wait_for_tool_event(&mut events, &thread, "Crash tool", ToolStatus::Running).await;
+    let steer_id = TurnId::new();
+    let pending_bytes = b"crash-pending";
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "pending crash steer".to_owned(),
+            attachments: vec![attachment("crash-pending.txt", pending_bytes)],
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+    wait_for_live_state(&mut events, &thread, ThreadLiveState::Steering).await;
+    assert!(
+        !PathBuf::from(format!("{gate_text}.early_cancel")).exists(),
+        "steering does not cancel the open tool before the crash"
+    );
+    let pending_outcome = wait_turn(&client, &thread, &steer_id, 20_000);
+    fs::write(&gate, "crash").expect("crash harness");
+    let pending_outcome = pending_outcome.await;
+    assert!(
+        matches!(
+            pending_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "pending steer is discarded on harness crash: {pending_outcome:?}"
+    );
+    let active_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
+    assert!(
+        matches!(
+            active_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Failed,
+                ..
+            }
+        ),
+        "active turn fails when the harness crashes: {active_outcome:?}"
+    );
+    assert_eq!(
+        attachment_get_error(&client, &thread, pending_bytes)
+            .await
+            .code,
+        ErrorCode::NotFound
+    );
+    assert!(
+        entries(&client, &thread)
+            .await
+            .iter()
+            .all(|entry| !matches!(
+                &entry.data,
+                EntryData::Prompt { text, .. } if text == "pending crash steer"
+            )),
+        "pending steer never persisted a prompt"
+    );
+    let next = send_turn(&client, &thread, "after crash", Vec::new()).await;
+    let answer = completed_answer_from(wait_turn(&client, &thread, &next.id, 20_000).await);
+    assert!(answer.ends_with("after crash"), "{answer}");
+    assert!(!answer.contains("pending crash steer"), "{answer}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_thread_pending_turn_id_conflicts_and_late_store_conflict_does_not_halt() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread_a = launch(&client, &work).await;
+    let thread_b = launch(&client, &work).await;
+    let mut events = subscribe_thread(&client, &thread_a).await;
+    let gate = daemon.root.join("turn-id-conflict");
+    let gate_text = gate.display().to_string();
+    let first = send_turn(
+        &client,
+        &thread_a,
+        &format!("steer-tool {gate_text}"),
+        Vec::new(),
+    )
+    .await;
+    wait_for_tool_event(&mut events, &thread_a, "Steer tool", ToolStatus::Running).await;
+
+    let shared_id = TurnId::new();
+    let pending_bytes = b"late-conflict-pending";
+    let pending = call(
+        &client,
+        methods::ThreadSend {
+            id: thread_a.clone(),
+            text: "pending shared".to_owned(),
+            attachments: vec![attachment("late-conflict.txt", pending_bytes)],
+            turn_id: Some(shared_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        pending,
+        SendOutcome::Steering {
+            turn_id: shared_id.clone()
+        }
+    );
+
+    let foreign = rpc_err(
+        &client,
+        Request::ThreadSend(methods::ThreadSend {
+            id: thread_b.clone(),
+            text: "cross thread".to_owned(),
+            attachments: vec![attachment("foreign.txt", b"foreign")],
+            turn_id: Some(shared_id.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(foreign.code, ErrorCode::Conflict, "{foreign}");
+    assert!(
+        entries(&client, &thread_b).await.is_empty(),
+        "cross-thread conflict is rejected before admission"
+    );
+
+    let database = daemon.state.join("test/viz.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+        .await
+        .expect("open raw database");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box test injects a foreign late-collision turn row to exercise the Conflict path"
+    )]
+    sqlx::query(
+        "INSERT INTO turns (id, thread_id, status, prompt_json, origin, created_at, ended_at)
+         VALUES (?, ?, 'failed', ?, 'user', 1, 1)",
+    )
+    .bind(shared_id.as_str())
+    .bind(thread_b.as_str())
+    .bind(r#"{"text":"foreign turn","attachments":[]}"#)
+    .execute(&pool)
+    .await
+    .expect("insert foreign turn row");
+    pool.close().await;
+
+    fs::write(&gate, "go").expect("release tool");
+    let active_outcome = wait_turn(&client, &thread_a, &first.id, 20_000).await;
+    assert!(
+        matches!(
+            active_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "{active_outcome:?}"
+    );
+    let pending_outcome = wait_turn(&client, &thread_a, &shared_id, 20_000).await;
+    assert!(
+        matches!(
+            pending_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "late store conflict discards the pending steer cleanly: {pending_outcome:?}"
+    );
+    assert_eq!(
+        attachment_get_error(&client, &thread_a, pending_bytes)
+            .await
+            .code,
+        ErrorCode::NotFound
+    );
+    let next = send_turn(&client, &thread_a, "after late conflict", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread_a, &next.id, 20_000).await),
+        "echo: after late conflict",
+        "late StoreError::Conflict must not halt the thread"
+    );
+    let detail = thread_detail(&client, &thread_a).await;
+    assert_eq!(detail.summary.status, ThreadStatus::Idle);
     server.shutdown().await;
 }

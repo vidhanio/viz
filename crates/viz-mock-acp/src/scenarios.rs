@@ -195,8 +195,31 @@ pub fn run(
             let _ = conn.wait_cancel(session)?;
             Ok(PromptOutcome::cancelled())
         }
+        Scenario::WaitCancelCount(gate) => {
+            tools::send_prose(conn, session, "waiting")?;
+            let _ = conn.wait_cancel(session)?;
+            fs::write(format!("{gate}.cancels"), "1\n")
+                .map_err(|error| Error::new(-32603, format!("write cancel count: {error}")))?;
+            Ok(PromptOutcome::cancelled())
+        }
         Scenario::SteerTool(gate) => {
-            tools::report_steer_tool(conn, session, gate)?;
+            crate::steer::report_steer_tool(conn, session, gate)?;
+            Ok(PromptOutcome::cancelled())
+        }
+        Scenario::SteerTools(gate) => {
+            crate::steer::report_steer_tools(conn, session, gate)?;
+            Ok(PromptOutcome::cancelled())
+        }
+        Scenario::SteerConsecutive(gate) => {
+            crate::steer::report_steer_consecutive(conn, session, gate)?;
+            Ok(PromptOutcome::cancelled())
+        }
+        Scenario::SteerFormTool(gate) => {
+            crate::steer::report_steer_form_tool(conn, session, gate)?;
+            Ok(PromptOutcome::cancelled())
+        }
+        Scenario::SteerCrash(gate) => {
+            crate::steer::report_steer_crash(conn, session, gate)?;
             Ok(PromptOutcome::cancelled())
         }
         Scenario::Mixed => {
@@ -466,6 +489,14 @@ pub fn run(
         }
         Scenario::Plan => {
             tools::report_plan(conn, session)?;
+            echo(conn, session, context_seed, prompt)
+        }
+        Scenario::PlanInterleave => {
+            crate::steer::report_plan_interleave(conn, session)?;
+            echo(conn, session, context_seed, prompt)
+        }
+        Scenario::EmptyPlan => {
+            crate::steer::report_empty_plan(conn, session)?;
             echo(conn, session, context_seed, prompt)
         }
         Scenario::ImageBad => {

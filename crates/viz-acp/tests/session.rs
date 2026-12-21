@@ -9,8 +9,8 @@ use std::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use viz_acp::{
-    Attachment, Error, Events, HarnessConfig, HarnessEvent, PendingQuestion, PromptInput, Session,
-    SessionSetup, TurnEnd,
+    Attachment, CancelMode, Error, Events, HarnessConfig, HarnessEvent, PendingQuestion,
+    PromptInput, Session, SessionSetup, TurnEnd,
 };
 use viz_protocol::{
     DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, Question,
@@ -825,10 +825,14 @@ async fn cancelling_a_turn_withdraws_its_questions() {
     let pending = harnessed.question().await;
     let id = pending.question().id().clone();
 
-    harnessed.session.cancel().expect("send cancel");
+    harnessed
+        .session
+        .cancel(CancelMode::Immediate)
+        .expect("send cancel");
     let events = harnessed.finish().await;
     assert!(
         matches!(events.as_slice(), [
+            HarnessEvent::CancelSent,
             HarnessEvent::Withdrawn(withdrawn),
             HarnessEvent::TurnDone { end: TurnEnd::Cancelled, .. },
         ] if *withdrawn == id),
@@ -853,15 +857,18 @@ async fn a_question_arriving_after_cancel_is_rejected() {
             break;
         }
     }
-    harnessed.session.cancel().expect("send cancel");
+    harnessed
+        .session
+        .cancel(CancelMode::Immediate)
+        .expect("send cancel");
     events.extend(harnessed.finish().await);
     assert!(
         matches!(&events[events.len() - 4..], [
-            HarnessEvent::Delta { chunk: first, .. },
+            HarnessEvent::CancelSent,
             HarnessEvent::Notice { .. },
             HarnessEvent::Delta { chunk: late, .. },
             HarnessEvent::TurnDone { end: TurnEnd::Cancelled, .. },
-        ] if first == "waiting" && late == "late=cancel"),
+        ] if late == "late=cancel"),
         "{events:#?}"
     );
     assert_eq!(text(&events), "waitinglate=cancel");
@@ -959,7 +966,10 @@ async fn questions_asked_while_replaying_are_cancelled() {
 async fn cancelling_while_idle_does_not_cancel_the_next_turn() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     assert_eq!(text(&harnessed.turn("hello").await), "echo: hello");
-    harnessed.session.cancel().expect("cancel while idle");
+    harnessed
+        .session
+        .cancel(CancelMode::Immediate)
+        .expect("cancel while idle");
     harnessed.prompt("question");
     let pending = harnessed.question().await;
     pending
@@ -981,7 +991,10 @@ async fn cancel_ends_the_running_turn() {
     });
     assert!(matches!(busy, Err(Error::Busy)), "{busy:?}");
 
-    harnessed.session.cancel().expect("send cancel");
+    harnessed
+        .session
+        .cancel(CancelMode::Immediate)
+        .expect("send cancel");
     assert_eq!(end(&harnessed.finish().await), &TurnEnd::Cancelled);
     assert_eq!(text(&harnessed.turn("after").await), "echo: after");
 }
@@ -1664,5 +1677,295 @@ async fn overloaded_event_stream_fails_the_turn_and_terminates_the_session() {
             HarnessEvent::Exited { .. },
         ] if message.contains("fell behind")),
         "terminal events are not starved: {events:#?}"
+    );
+}
+
+async fn collect_until(
+    harnessed: &mut Harnessed,
+    events: &mut Vec<HarnessEvent>,
+    predicate: impl Fn(&[HarnessEvent]) -> bool,
+) {
+    while !predicate(events) {
+        events.push(harnessed.next().await);
+    }
+}
+
+fn has_tool(events: &[HarnessEvent], title: &str, status: ToolStatus) -> bool {
+    reported_tools(events)
+        .iter()
+        .any(|(_, call)| call.title == title && call.status == status)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one tool-safe cancel scenario asserts events, markers, and cancel count in order"
+)]
+async fn tool_safe_cancel_waits_for_overlapping_tools() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let gate = harnessed.cwd.path().join("overlap-tools");
+    let gate_text = gate.display().to_string();
+    harnessed.prompt(&format!("steer-tools {gate_text}"));
+    let mut events = Vec::new();
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Tool A", ToolStatus::Running)
+            && has_tool(events, "Tool B", ToolStatus::Running)
+    })
+    .await;
+    harnessed
+        .session
+        .cancel(CancelMode::WhenToolsIdle)
+        .expect("cancel when tools idle");
+    std::fs::write(format!("{gate_text}.a_done"), "").expect("complete tool A");
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Tool A", ToolStatus::Completed)
+    })
+    .await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::CancelSent)),
+        "cancel must wait for Tool B: {events:#?}"
+    );
+    std::fs::write(format!("{gate_text}.b_done"), "").expect("complete tool B");
+    let rest = harnessed.finish().await;
+    events.extend(rest);
+    assert_eq!(end(&events), &TurnEnd::Cancelled);
+    assert!(!Path::new(&format!("{gate_text}.early_cancel")).exists());
+    assert_eq!(
+        std::fs::read_to_string(format!("{gate_text}.cancels")).expect("cancel count"),
+        "1\n"
+    );
+    let b_completed = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                HarnessEvent::Tool { call, .. }
+                    if call.title == "Tool B" && call.status == ToolStatus::Completed
+            )
+        })
+        .expect("Tool B completed");
+    let cancel_sent = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::CancelSent))
+        .expect("CancelSent event");
+    let turn_done = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::TurnDone { .. }))
+        .expect("TurnDone event");
+    assert!(
+        b_completed < cancel_sent && cancel_sent < turn_done,
+        "{events:#?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, HarnessEvent::CancelSent))
+            .count(),
+        1,
+        "exactly one cancel notification: {events:#?}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one tool-safe cancel scenario asserts events, markers, and cancel count in order"
+)]
+async fn tool_safe_cancel_waits_for_consecutive_tools() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let gate = harnessed.cwd.path().join("consecutive-tools");
+    let gate_text = gate.display().to_string();
+    harnessed.prompt(&format!("steer-consecutive {gate_text}"));
+    let mut events = Vec::new();
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Consecutive A", ToolStatus::Running)
+    })
+    .await;
+    harnessed
+        .session
+        .cancel(CancelMode::WhenToolsIdle)
+        .expect("cancel when tools idle");
+    std::fs::write(format!("{gate_text}.start_b"), "").expect("start tool B");
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Consecutive B", ToolStatus::Running)
+    })
+    .await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::CancelSent)),
+        "cancel must wait for the immediately consecutive Tool B: {events:#?}"
+    );
+    std::fs::write(format!("{gate_text}.b_done"), "").expect("complete tool B");
+    let rest = harnessed.finish().await;
+    events.extend(rest);
+    assert!(!Path::new(&format!("{gate_text}.early_cancel")).exists());
+    assert_eq!(
+        std::fs::read_to_string(format!("{gate_text}.cancels")).expect("cancel count"),
+        "1\n"
+    );
+    assert_eq!(end(&events), &TurnEnd::Cancelled);
+    let b_completed = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                HarnessEvent::Tool { call, .. }
+                    if call.title == "Consecutive B" && call.status == ToolStatus::Completed
+            )
+        })
+        .expect("Tool B completed");
+    let cancel_sent = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::CancelSent))
+        .expect("CancelSent event");
+    let turn_done = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::TurnDone { .. }))
+        .expect("TurnDone event");
+    assert!(
+        b_completed < cancel_sent && cancel_sent < turn_done,
+        "{events:#?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, HarnessEvent::CancelSent))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn tool_safe_cancel_waits_for_open_tool_while_asking_a_form() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let gate = harnessed.cwd.path().join("form-tool");
+    let gate_text = gate.display().to_string();
+    harnessed.prompt(&format!("steer-form-tool {gate_text}"));
+    let mut events = Vec::new();
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Form tool", ToolStatus::Running)
+            && events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Question(_)))
+    })
+    .await;
+    harnessed
+        .session
+        .cancel(CancelMode::WhenToolsIdle)
+        .expect("cancel while form and tool open");
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::CancelSent)),
+        "cancel is not sent while the form and tool are open"
+    );
+    std::fs::write(&gate, "").expect("release form tool");
+    let rest = harnessed.finish().await;
+    events.extend(rest);
+    assert!(!Path::new(&format!("{gate_text}.early_cancel")).exists());
+    assert_eq!(
+        std::fs::read_to_string(format!("{gate_text}.cancels")).expect("cancel count"),
+        "1\n"
+    );
+    assert_eq!(end(&events), &TurnEnd::Cancelled);
+    let tool_completed = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                HarnessEvent::Tool { call, .. }
+                    if call.title == "Form tool" && call.status == ToolStatus::Completed
+            )
+        })
+        .expect("form tool completed");
+    let cancel_sent = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::CancelSent))
+        .expect("CancelSent event");
+    let turn_done = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::TurnDone { .. }))
+        .expect("TurnDone event");
+    assert!(
+        tool_completed < cancel_sent && cancel_sent < turn_done,
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn plan_update_resets_the_streaming_block() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let events = harnessed.turn("plan-interleave").await;
+    let before = events
+        .iter()
+        .find_map(|event| {
+            if let HarnessEvent::Delta { entry, chunk, .. } = event
+                && chunk == "before"
+            {
+                Some(entry.clone())
+            } else {
+                None
+            }
+        })
+        .expect("before delta");
+    let after = events
+        .iter()
+        .find_map(|event| {
+            if let HarnessEvent::Delta { entry, chunk, .. } = event
+                && chunk == "after"
+            {
+                Some(entry.clone())
+            } else {
+                None
+            }
+        })
+        .expect("after delta");
+    assert_ne!(before, after, "plan must break the streaming block");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::Plan { entries } if entries.len() == 1)),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn empty_plan_update_is_reported() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let events = harnessed.turn("empty-plan").await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::Plan { entries } if entries.is_empty())),
+        "{events:#?}"
+    );
+    assert_eq!(text(&events), "echo: empty-plan");
+}
+
+#[tokio::test]
+async fn cancelling_during_initial_reconcile_preserves_the_preamble() {
+    let gate_dir = tempfile::tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("reconcile-gate");
+    let gate_env = format!("VIZ_MOCK_ACP_CONFIG_GATE={}", gate.display());
+    let mut harnessed = Harnessed::open(&fixture(&[&gate_env]), |setup| {
+        setup.seed = Some("user: earlier transcript".to_owned());
+    })
+    .await;
+    harnessed.prompt("first");
+    wait_for(&PathBuf::from(format!("{}.started", gate.display()))).await;
+    harnessed
+        .session
+        .cancel(CancelMode::WhenToolsIdle)
+        .expect("cancel during reconcile");
+    std::fs::write(&gate, "").expect("release reconcile");
+    let events = harnessed.finish().await;
+    assert_eq!(end(&events), &TurnEnd::Cancelled);
+    let reply = text(&harnessed.turn("second").await);
+    assert!(
+        reply.contains("user: earlier transcript") && reply.ends_with("</context>\n\nsecond"),
+        "preamble must survive cancelled reconcile: {reply}"
     );
 }

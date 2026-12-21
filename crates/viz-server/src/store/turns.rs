@@ -292,7 +292,8 @@ pub(super) async fn insert_running_turn(
         created_at
     )
     .fetch_one(&mut *conn)
-    .await?
+    .await
+    .map_err(map_turn_insert_error)?
     .ok_or_else(|| StoreError::Corrupt("turn insert returned no seq".to_owned()))?;
     Ok(TurnSummary {
         id: turn_id,
@@ -306,6 +307,15 @@ pub(super) async fn insert_running_turn(
         created_at,
         ended_at: None,
     })
+}
+
+fn map_turn_insert_error(error: sqlx::Error) -> StoreError {
+    if let sqlx::Error::Database(database) = &error
+        && database.is_unique_violation()
+    {
+        return StoreError::Conflict("thread already has a running turn".to_owned());
+    }
+    StoreError::Database(error)
 }
 
 async fn outcome_for(pool: &SqlitePool, summary: &TurnSummary) -> Result<WaitOutcome, StoreError> {

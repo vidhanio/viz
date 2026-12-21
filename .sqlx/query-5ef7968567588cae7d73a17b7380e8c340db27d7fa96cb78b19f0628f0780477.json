@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MAX(t.seq) AS \"seq?: i64\" FROM turns t\n         WHERE t.thread_id = ?\n           AND EXISTS (\n             SELECT 1 FROM entries e\n             WHERE e.thread_id = t.thread_id AND e.turn_id = t.id\n           )",
+  "describe": {
+    "columns": [
+      {
+        "name": "seq?: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "5ef7968567588cae7d73a17b7380e8c340db27d7fa96cb78b19f0628f0780477"
+}

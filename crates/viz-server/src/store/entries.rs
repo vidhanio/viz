@@ -1,7 +1,5 @@
 //! Transcript entries, FTS indexing, paging, and fork copies.
 
-use std::collections::BTreeSet;
-
 use sqlx::SqliteConnection;
 use viz_protocol::{Entry, EntryCursor, EntryData, EntryId, EntryPage, ThreadId, TurnId};
 
@@ -254,56 +252,179 @@ fn page_entries(
     Ok((entries, has_more))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one bounded paging query plan owns bearing, entryless, and trailing turns"
+)]
 async fn fetch_turns_for(
     conn: &mut SqliteConnection,
     thread_id: &ThreadId,
     cursor: EntryCursor,
     entries: &[Entry],
 ) -> Result<Vec<viz_protocol::TurnSummary>, StoreError> {
-    let referenced: BTreeSet<&TurnId> = entries
-        .iter()
-        .filter_map(|entry| entry.turn_id.as_ref())
-        .collect();
-    let rows = sqlx::query_as!(
-        TurnRow,
-        "SELECT * FROM turns WHERE thread_id = ? ORDER BY seq ASC",
+    let max_entry_seq: Option<i64> = sqlx::query_scalar!(
+        "SELECT MAX(seq) AS \"seq?: i64\" FROM entries WHERE thread_id = ?",
         thread_id.as_str()
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if entries.is_empty() {
+        return empty_page_turns(conn, thread_id, cursor, max_entry_seq).await;
+    }
+    let (lo, hi) = (
+        entries.first().map_or(0, |entry| entry.seq),
+        entries.last().map_or(0, |entry| entry.seq),
+    );
+    let mut rows = sqlx::query_as!(
+        TurnRow,
+        "SELECT * FROM turns
+         WHERE thread_id = ?
+           AND id IN (
+             SELECT turn_id FROM entries
+             WHERE thread_id = ? AND seq BETWEEN ? AND ? AND turn_id IS NOT NULL
+           )
+         ORDER BY seq ASC",
+        thread_id.as_str(),
+        thread_id.as_str(),
+        lo,
+        hi
     )
     .fetch_all(&mut *conn)
     .await?;
-    let turns = rows
+    let starters = sqlx::query!(
+        "SELECT MIN(t.seq) AS \"min_seq?: i64\", MAX(t.seq) AS \"max_seq?: i64\"
+         FROM turns t
+         WHERE t.thread_id = ?
+           AND EXISTS (
+             SELECT 1 FROM entries e
+             WHERE e.thread_id = t.thread_id AND e.turn_id = t.id
+               AND e.seq BETWEEN ? AND ?
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM entries earlier
+             WHERE earlier.thread_id = t.thread_id
+               AND earlier.turn_id = t.id AND earlier.seq < ?
+           )",
+        thread_id.as_str(),
+        lo,
+        hi,
+        lo
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if let (Some(min_start), Some(max_start)) = (starters.min_seq, starters.max_seq) {
+        let prev_bearing: Option<i64> = sqlx::query_scalar!(
+            "SELECT MAX(t.seq) AS \"seq?: i64\" FROM turns t
+             WHERE t.thread_id = ? AND t.seq < ?
+               AND EXISTS (
+                 SELECT 1 FROM entries e
+                 WHERE e.thread_id = t.thread_id AND e.turn_id = t.id
+               )",
+            thread_id.as_str(),
+            min_start
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let owned = sqlx::query_as!(
+            TurnRow,
+            "SELECT * FROM turns t
+             WHERE t.thread_id = ? AND t.seq > ? AND t.seq <= ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM entries e
+                 WHERE e.thread_id = t.thread_id AND e.turn_id = t.id
+               )
+             ORDER BY t.seq ASC",
+            thread_id.as_str(),
+            prev_bearing.unwrap_or(0),
+            max_start
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        rows.extend(owned);
+    }
+    let include_trailing = match cursor {
+        EntryCursor::Latest => true,
+        EntryCursor::Before { .. } => false,
+        EntryCursor::After { seq } => max_entry_seq.is_some_and(|max| seq >= max),
+    };
+    if include_trailing {
+        rows.extend(trailing_turns(conn, thread_id).await?);
+    }
+    summarize_turns(rows)
+}
+
+async fn empty_page_turns(
+    conn: &mut SqliteConnection,
+    thread_id: &ThreadId,
+    cursor: EntryCursor,
+    max_entry_seq: Option<i64>,
+) -> Result<Vec<viz_protocol::TurnSummary>, StoreError> {
+    match cursor {
+        EntryCursor::Latest => {
+            if max_entry_seq.is_some() {
+                return Ok(Vec::new());
+            }
+            let rows = sqlx::query_as!(
+                TurnRow,
+                "SELECT * FROM turns WHERE thread_id = ? ORDER BY seq ASC",
+                thread_id.as_str()
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+            summarize_turns(rows)
+        }
+        EntryCursor::Before { .. } => Ok(Vec::new()),
+        EntryCursor::After { seq } => {
+            if max_entry_seq.is_some_and(|max| seq >= max) {
+                let rows = trailing_turns(conn, thread_id).await?;
+                summarize_turns(rows)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+async fn trailing_turns(
+    conn: &mut SqliteConnection,
+    thread_id: &ThreadId,
+) -> Result<Vec<TurnRow>, StoreError> {
+    let last_bearing: Option<i64> = sqlx::query_scalar!(
+        "SELECT MAX(t.seq) AS \"seq?: i64\" FROM turns t
+         WHERE t.thread_id = ?
+           AND EXISTS (
+             SELECT 1 FROM entries e
+             WHERE e.thread_id = t.thread_id AND e.turn_id = t.id
+           )",
+        thread_id.as_str()
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query_as!(
+        TurnRow,
+        "SELECT * FROM turns t
+         WHERE t.thread_id = ? AND t.seq > ?
+           AND NOT EXISTS (
+             SELECT 1 FROM entries e
+             WHERE e.thread_id = t.thread_id AND e.turn_id = t.id
+           )
+         ORDER BY t.seq ASC",
+        thread_id.as_str(),
+        last_bearing.unwrap_or(0)
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(StoreError::from)
+}
+
+fn summarize_turns(rows: Vec<TurnRow>) -> Result<Vec<viz_protocol::TurnSummary>, StoreError> {
+    let mut turns = rows
         .into_iter()
         .map(TurnRow::into_summary)
         .collect::<Result<Vec<_>, _>>()?;
-    let entryless: BTreeSet<String> = sqlx::query_scalar!(
-        "SELECT t.id FROM turns t
-         WHERE t.thread_id = ?
-           AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = t.id)",
-        thread_id.as_str()
-    )
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
-    let span = turns
-        .iter()
-        .filter(|turn| referenced.contains(&turn.id))
-        .fold(None::<(i64, i64)>, |span, turn| {
-            Some(match span {
-                Some((min, max)) => (min.min(turn.seq), max.max(turn.seq)),
-                None => (turn.seq, turn.seq),
-            })
-        });
-    let latest = matches!(cursor, EntryCursor::Latest);
-    Ok(turns
-        .into_iter()
-        .filter(|turn| {
-            referenced.contains(&turn.id)
-                || span.is_some_and(|(min, max)| turn.seq >= min && turn.seq <= max)
-                || entryless.contains(turn.id.as_str())
-                || (latest && span.is_some_and(|(_, max)| turn.seq > max))
-        })
-        .collect())
+    turns.sort_by_key(|turn| turn.seq);
+    turns.dedup_by(|left, right| left.id == right.id);
+    Ok(turns)
 }
 
 #[derive(Debug)]

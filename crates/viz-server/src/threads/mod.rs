@@ -3,7 +3,12 @@
 //! Every mutation enters the thread actor, which owns its session, active
 //! turn, pending steer, questions, waiters, and broadcast.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -26,7 +31,7 @@ mod stream;
 mod waiters;
 
 pub use self::{
-    events::{Revisioned, ThreadBus, ThreadBusEvent},
+    events::{Revisioned, ThreadBus, ThreadLifecycleEvent},
     launch::{Launch, LaunchTarget, Launched},
 };
 use self::{
@@ -171,6 +176,57 @@ pub type ThreadResult<T> = Result<T, ThreadsError>;
 pub type StoreResult<T> = Result<T, StoreError>;
 pub type Reply<T> = oneshot::Sender<ThreadResult<T>>;
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "synchronous in-memory TurnId reservation; never held across await"
+)]
+type PendingTurnSet = std::sync::Mutex<BTreeSet<TurnId>>;
+
+/// Process-wide reservation of in-flight turn identifiers across threads.
+#[derive(Debug, Clone, Default)]
+pub struct PendingTurnIds {
+    ids: Arc<PendingTurnSet>,
+}
+
+impl PendingTurnIds {
+    pub fn reserve(&self, turn_id: &TurnId) -> ThreadResult<TurnIdReservation> {
+        let inserted = {
+            let mut ids = self
+                .ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ids.insert(turn_id.clone())
+        };
+        if !inserted {
+            return Err(ThreadsError::Conflict(format!(
+                "turn {turn_id} is already in flight"
+            )));
+        }
+        Ok(TurnIdReservation {
+            ids: self.clone(),
+            turn_id: turn_id.clone(),
+        })
+    }
+}
+
+/// RAII reservation released after SQLite commit or discard.
+#[derive(Debug)]
+pub struct TurnIdReservation {
+    ids: PendingTurnIds,
+    turn_id: TurnId,
+}
+
+impl Drop for TurnIdReservation {
+    fn drop(&mut self) {
+        let mut ids = self
+            .ids
+            .ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _removed = ids.remove(&self.turn_id);
+    }
+}
+
 /// Per-thread actor state owned by the actor task.
 struct Actor {
     thread_id: ThreadId,
@@ -184,6 +240,10 @@ struct Actor {
     summary_changed: bool,
     execution: Execution,
     waiters: Waiters,
+    pending_turn_ids: PendingTurnIds,
+    settle_barrier: Option<oneshot::Receiver<()>>,
+    pending_child: Option<Vec<String>>,
+    discarded_turns: BTreeMap<TurnId, WaitOutcome>,
     reserved_spawns: BTreeMap<String, oneshot::Sender<()>>,
     idle_deadline: Option<Instant>,
     last_turn: Option<TurnOutcome>,
@@ -202,6 +262,7 @@ pub struct Threads {
     registry: mpsc::Sender<RegistryMessage>,
     workspace: broadcast::Sender<Event>,
     settings: Arc<ThreadsConfig>,
+    pub(super) pending_turn_ids: PendingTurnIds,
 }
 
 impl Threads {
@@ -216,16 +277,19 @@ impl Threads {
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
         let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
         let settings = Arc::new(config);
+        let pending_turn_ids = PendingTurnIds::default();
         let threads = Self {
             store,
             registry,
             workspace,
             settings,
+            pending_turn_ids: pending_turn_ids.clone(),
         };
         let manager = Registry {
             store: threads.store.clone(),
             settings: Arc::clone(&threads.settings),
             bus,
+            pending_turn_ids,
             workspace: threads.workspace.clone(),
             actors: std::collections::HashMap::new(),
             cancel,

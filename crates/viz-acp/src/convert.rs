@@ -2,8 +2,8 @@
 use agent_client_protocol::v1::schema as acp;
 use serde_json::Value;
 use viz_protocol::{
-    HarnessOption, NoticeLevel, OptionCategory, OptionChoice, OptionKind, PlanEntry, PlanPriority,
-    PlanStatus, SlashCommand, ToolCall, ToolDiff, ToolKind, ToolStatus,
+    DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionCategory, OptionChoice, OptionKind,
+    PlanEntry, PlanPriority, PlanStatus, SlashCommand, ToolCall, ToolDiff, ToolKind, ToolStatus,
 };
 const MAX_TOOL_TEXT: usize = 64 * 1024;
 const MAX_TOOL_TITLE: usize = 1024;
@@ -659,4 +659,65 @@ impl Text for acp::ContentBlock {
             Self::Image(_) | Self::Audio(_) | Self::ResourceLink(_) | Self::Resource(_) | _ => None,
         }
     }
+}
+
+#[derive(Debug)]
+pub struct Block {
+    pub kind: DeltaKind,
+    pub entry: EntryId,
+    pub message: Option<acp::MessageId>,
+}
+#[derive(Debug)]
+pub struct Tracked {
+    pub entry: EntryId,
+    pub tool: ToolProjection,
+}
+/// A tool report: a full `tool_call` snapshot or a `tool_call_update`.
+#[derive(Debug)]
+pub enum ToolReport {
+    Snapshot(acp::ToolCall),
+    Update(acp::ToolCallUpdate),
+}
+impl ToolReport {
+    pub fn id(&self) -> acp::ToolCallId {
+        match self {
+            Self::Snapshot(call) => call.tool_call_id.clone(),
+            Self::Update(update) => update.tool_call_id.clone(),
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Compacting {
+    pub entry: EntryId,
+    pub summary: String,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Tokens {
+    pub input: u64,
+    pub output: u64,
+    pub cached_read: Option<u64>,
+}
+impl Tokens {
+    pub const ZERO: Self = Self {
+        input: 0,
+        output: 0,
+        cached_read: Some(0),
+    };
+
+    pub fn since(self, before: Self) -> Option<Self> {
+        let cached_read = match (self.cached_read, before.cached_read) {
+            (Some(now), Some(before)) => Some(now.checked_sub(before)?),
+            _ => None,
+        };
+        Some(Self {
+            input: self.input.checked_sub(before.input)?,
+            output: self.output.checked_sub(before.output)?,
+            cached_read,
+        })
+    }
+}
+#[derive(Debug)]
+pub struct CancelTarget {
+    pub session_id: acp::SessionId,
+    pub connection: agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
 }

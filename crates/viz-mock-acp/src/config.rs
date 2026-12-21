@@ -9,6 +9,8 @@ const LOAD_NO_OPTIONS_ENV: &str = "VIZ_MOCK_ACP_LOAD_NO_OPTIONS";
 const LOAD_LIVE_OPTIONS_ENV: &str = "VIZ_MOCK_ACP_LOAD_LIVE_OPTIONS";
 const ASK_ON_OPEN_ENV: &str = "VIZ_MOCK_ACP_ASK_ON_OPEN";
 const ASK_ON_LOAD_ENV: &str = "VIZ_MOCK_ACP_ASK_ON_LOAD";
+const CRASH_ON_OPEN_ENV: &str = "VIZ_MOCK_ACP_CRASH_ON_OPEN";
+const CONFIG_GATE_ENV: &str = "VIZ_MOCK_ACP_CONFIG_GATE";
 
 /// How earlier `echo-*` sessions can be restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,10 @@ pub struct MockConfig {
     pub ask_on_open: bool,
     /// Ask a form question while `session/load` is replaying.
     pub ask_on_load: bool,
+    /// Write `<gate>.started`, wait for `gate`, then exit during session/new.
+    pub crash_on_open: Option<PathBuf>,
+    /// Block the first config option update until `gate` exists.
+    pub config_gate: Option<PathBuf>,
     /// Do not advertise or accept the ACP `systemPrompt`.
     pub no_system_prompt: bool,
 }
@@ -84,6 +90,12 @@ impl MockConfig {
             load_live_options: flag(LOAD_LIVE_OPTIONS_ENV),
             ask_on_open: flag(ASK_ON_OPEN_ENV),
             ask_on_load: flag(ASK_ON_LOAD_ENV),
+            crash_on_open: text(CRASH_ON_OPEN_ENV)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            config_gate: text(CONFIG_GATE_ENV)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             no_system_prompt: args
                 .iter()
                 .any(|arg| arg.to_str() == Some("--no-system-prompt")),
@@ -150,6 +162,8 @@ mod tests {
                 load_live_options: true,
                 ask_on_open: true,
                 ask_on_load: true,
+                crash_on_open: None,
+                config_gate: None,
                 no_system_prompt: true,
             }
         );

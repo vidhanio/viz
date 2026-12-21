@@ -10,8 +10,8 @@ use viz_protocol::{
 };
 
 use super::{
-    Actor, ChildFinished, EVENT_CAPACITY, Reply, SpawnAdmission, Subscription, ThreadResult,
-    ThreadsConfig, ThreadsError, Waiters, events::ThreadBus,
+    Actor, ChildFinished, EVENT_CAPACITY, PendingTurnIds, Reply, SpawnAdmission, Subscription,
+    ThreadResult, ThreadsConfig, ThreadsError, Waiters, events::ThreadBus,
 };
 use crate::store::{NewTurn, Store, StoreError, StoredThread, ThreadPatch};
 
@@ -83,6 +83,7 @@ pub(super) struct Registry {
     pub(super) store: Store,
     pub(super) settings: std::sync::Arc<ThreadsConfig>,
     pub(super) bus: ThreadBus,
+    pub(super) pending_turn_ids: PendingTurnIds,
     pub(super) workspace: broadcast::Sender<Event>,
     pub(super) actors: HashMap<ThreadId, ActorHandle>,
     pub(super) cancel: CancellationToken,
@@ -151,6 +152,10 @@ impl Registry {
             summary_changed: false,
             execution: super::execution::Execution::Cold,
             waiters: Waiters::default(),
+            pending_turn_ids: self.pending_turn_ids.clone(),
+            settle_barrier: None,
+            pending_child: None,
+            discarded_turns: BTreeMap::new(),
             reserved_spawns: BTreeMap::new(),
             idle_deadline: None,
             last_turn: (stored.summary.status == ThreadStatus::Error)

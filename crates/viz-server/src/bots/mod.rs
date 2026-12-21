@@ -24,7 +24,7 @@ pub use self::{
 };
 use crate::{
     store::{CreateKind, NewThread, Store, StoreError, ThreadCreate},
-    threads::{ChildFinished, ThreadBus, ThreadBusEvent, Threads},
+    threads::{ChildFinished, ThreadLifecycleEvent, Threads},
 };
 
 /// One deliverable Discord reply, already filtered and bounded.
@@ -38,8 +38,13 @@ pub struct DiscordReply {
 const DELIVERY_CAPACITY: usize = 64;
 
 enum BotWork {
-    TurnEnded { turn_id: TurnId },
-    ChildFinished { result: ChildFinished },
+    TurnEnded {
+        turn_id: TurnId,
+        settled: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    ChildFinished {
+        result: ChildFinished,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -298,7 +303,7 @@ impl Bots {
         self,
         threads: Threads,
         mut replies: mpsc::Receiver<DiscordReply>,
-        bus: ThreadBus,
+        lifecycle: mpsc::UnboundedReceiver<ThreadLifecycleEvent>,
         shutdown: CancellationToken,
         tasks: TaskTracker,
     ) {
@@ -343,7 +348,7 @@ impl Bots {
         let subscriber_shutdown = shutdown.clone();
         tasks.spawn(async move {
             subscriber
-                .consume_bus(bus, workers, subscriber_shutdown)
+                .consume_bus(lifecycle, workers, subscriber_shutdown)
                 .await;
         });
         let mut ticks =
@@ -365,11 +370,10 @@ impl Bots {
     )]
     async fn consume_bus(
         self,
-        bus: ThreadBus,
+        mut events: mpsc::UnboundedReceiver<ThreadLifecycleEvent>,
         workers: BTreeMap<ThreadId, mpsc::UnboundedSender<BotWork>>,
         shutdown: CancellationToken,
     ) {
-        let mut events = bus.subscribe();
         let mut typing: std::collections::HashMap<(ThreadId, TurnId), TypingGuard> =
             std::collections::HashMap::new();
         loop {
@@ -379,7 +383,7 @@ impl Bots {
                 event = events.recv() => event,
             };
             match event {
-                Ok(ThreadBusEvent::TurnStarted {
+                Some(ThreadLifecycleEvent::TurnStarted {
                     thread_id,
                     turn_id,
                     reply_to,
@@ -388,24 +392,39 @@ impl Bots {
                         let _previous = typing.insert((thread_id, turn_id), guard);
                     }
                 }
-                Ok(ThreadBusEvent::TurnEnded {
+                Some(ThreadLifecycleEvent::TurnEnded {
                     thread_id,
                     turn_id,
                     outcome,
                     answer,
                     error,
                     reply_to,
+                    settled,
                 }) => {
                     drop(typing.remove(&(thread_id.clone(), turn_id.clone())));
                     if let Some(error) = error.as_deref() {
                         tracing::debug!(%error, %thread_id, "turn ended with error");
                     }
                     self.finished(&thread_id, outcome, answer.as_deref(), reply_to.as_deref());
-                    if let Some(worker) = workers.get(&thread_id) {
-                        let _sent = worker.send(BotWork::TurnEnded { turn_id });
+                    let settled = match workers.get(&thread_id) {
+                        Some(worker) => {
+                            match worker.send(BotWork::TurnEnded { turn_id, settled }) {
+                                Err(mpsc::error::SendError(BotWork::TurnEnded {
+                                    settled, ..
+                                })) => settled,
+                                Ok(()) | Err(_) => None,
+                            }
+                        }
+                        None => settled,
+                    };
+                    if let Some(settled) = settled {
+                        let _resolved = settled.send(());
                     }
                 }
-                Ok(ThreadBusEvent::ChildFinished {
+                Some(ThreadLifecycleEvent::Halted { thread_id }) => {
+                    typing.retain(|(typing_thread, _), _| typing_thread != &thread_id);
+                }
+                Some(ThreadLifecycleEvent::ChildFinished {
                     child_thread_id,
                     outcome,
                     answer,
@@ -428,10 +447,7 @@ impl Bots {
                         tracing::warn!(%error, "resolving subagent link for wakeup");
                     }
                 },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "thread bus lagged");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                None => break,
             }
         }
     }
@@ -456,8 +472,12 @@ impl Bots {
             };
             let Some(next) = next else { break };
             match next {
-                BotWork::TurnEnded { turn_id } => {
-                    if let Err(error) = self.commit_home(&handle, &turn_id, &shutdown).await
+                BotWork::TurnEnded { turn_id, settled } => {
+                    let result = self.commit_home(&handle, &turn_id, &shutdown).await;
+                    if let Some(settled) = settled {
+                        let _resolved = settled.send(());
+                    }
+                    if let Err(error) = result
                         && !shutdown.is_cancelled()
                     {
                         tracing::warn!(%error, bot = %handle, "committing bot home");

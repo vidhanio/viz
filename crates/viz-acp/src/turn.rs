@@ -6,9 +6,21 @@ use std::sync::{
 };
 
 use agent_client_protocol::v1::schema::{PromptResponse, StopReason};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use viz_protocol::TurnOutcome;
 
-use crate::Error;
+use crate::{Error, adapter::Inbound};
+
+/// How a cancellation request should treat open tool calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelMode {
+    /// Send `session/cancel` immediately, even while tool calls are open.
+    Immediate,
+    /// Wait until every open tool call has settled before sending
+    /// `session/cancel`, or send it now when none are open.
+    WhenToolsIdle,
+}
 
 /// How a turn ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,5 +111,38 @@ impl Gate {
 impl Default for Gate {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Inbox {
+    pub tx: mpsc::Sender<Inbound>,
+    pub overload: CancellationToken,
+}
+impl Inbox {
+    pub fn send(&self, message: Inbound) {
+        Self::deliver(&self.tx, &self.overload, message);
+    }
+
+    pub fn deliver(tx: &mpsc::Sender<Inbound>, overload: &CancellationToken, message: Inbound) {
+        if overload.is_cancelled() {
+            return;
+        }
+        match tx.try_send(message) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => overload.cancel(),
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct WeakInbox {
+    pub tx: mpsc::WeakSender<Inbound>,
+    pub overload: CancellationToken,
+}
+impl WeakInbox {
+    pub fn send(&self, message: Inbound) {
+        if let Some(tx) = self.tx.upgrade() {
+            Inbox::deliver(&tx, &self.overload, message);
+        }
     }
 }

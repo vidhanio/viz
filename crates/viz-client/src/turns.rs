@@ -65,6 +65,25 @@ pub fn group_turns<'a>(entries: &'a [Entry], turns: &'a [TurnSummary]) -> Vec<Tu
             group.entries.push(entry);
         }
     }
+    let mut ordered: Vec<&TurnSummary> = turns.iter().collect();
+    ordered.sort_by_key(|summary| summary.seq);
+    for summary in ordered {
+        if summary.status.outcome().is_none() || contains_turn(&groups, &summary.id) {
+            continue;
+        }
+        let position = groups
+            .iter()
+            .position(|group| group.summary.is_some_and(|known| known.seq > summary.seq))
+            .unwrap_or(groups.len());
+        groups.insert(
+            position,
+            TurnGroup {
+                turn_id: Some(&summary.id),
+                summary: Some(summary),
+                entries: Vec::new(),
+            },
+        );
+    }
     groups
 }
 

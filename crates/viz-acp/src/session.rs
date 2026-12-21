@@ -2,6 +2,10 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -11,8 +15,8 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            AgentCapabilities, AudioContent, BlobResourceContents, CancelNotification,
-            ClientCapabilities, ContentBlock, CreateElicitationRequest, ElicitationCapabilities,
+            AgentCapabilities, AudioContent, BlobResourceContents, ClientCapabilities,
+            ContentBlock, CreateElicitationRequest, ElicitationCapabilities,
             ElicitationFormCapabilities, EmbeddedResource, EmbeddedResourceResource, ImageContent,
             Implementation, InitializeRequest, LoadSessionRequest, LoadSessionResponse,
             NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
@@ -36,10 +40,10 @@ use viz_protocol::{NoticeLevel, ThreadSettings};
 
 use crate::{
     Error, Events, HarnessConfig,
-    adapter::{Adapter, Inbound, Inbox, Origin, Stage},
+    adapter::{Adapter, Inbound, Origin, Stage},
     harness::Process,
     settings::{Selection, Setting, full_access_selection},
-    turn::Gate,
+    turn::{CancelMode, Gate, Inbox},
 };
 #[derive(Debug, Clone)]
 pub struct SessionSetup {
@@ -282,6 +286,7 @@ pub struct Session {
     accepts: PromptCapabilities,
     /// Text the first prompt of a fresh session leads with.
     preamble: Option<String>,
+    preamble_consumed: Arc<AtomicBool>,
     /// The harness's configured settings, under each prompt's own.
     defaults: ThreadSettings,
     /// Cancelled by [`Session::cancel`], so a prompt still waiting on its
@@ -556,12 +561,17 @@ impl Session {
             Origin::Created => Self::preamble(unsent_system_prompt, setup.seed),
             Origin::Restored => None,
         };
+        link.inbox.send(Inbound::AttachCancel {
+            session_id: id.clone(),
+            connection: link.connection.clone(),
+        });
         link.inbox.send(Inbound::Stage(Stage::Ready(origin)));
         Ok(Self {
             id,
             link,
             accepts,
             preamble,
+            preamble_consumed: Arc::new(AtomicBool::new(false)),
             defaults: harness.settings.clone(),
             turn: CancellationToken::new(),
             gate,
@@ -597,32 +607,50 @@ impl Session {
     /// the harness is gone.
     pub fn prompt(&mut self, input: PromptInput) -> Result<(), Error> {
         self.gate.start()?;
-        let settings = input.settings.or(&self.defaults);
+        let PromptInput {
+            text: prompt_text,
+            attachments,
+            settings: input_settings,
+        } = input;
+        let settings = input_settings.or(&self.defaults);
         self.link.inbox.send(Inbound::TurnStarted);
         self.turn = CancellationToken::new();
-        let text = match self.preamble.take() {
-            Some(mut preamble) => {
-                preamble.push_str(&input.text);
-                preamble
-            }
-            None => input.text,
+        let preamble = if self.preamble_consumed.load(Ordering::Acquire) {
+            None
+        } else {
+            self.preamble.clone()
         };
-        let blocks = std::iter::once(ContentBlock::Text(TextContent::new(text)))
-            .chain(
-                input
-                    .attachments
-                    .iter()
-                    .map(|attachment| attachment.block(&self.accepts)),
-            )
-            .collect();
-        let request = PromptRequest::new(self.id.clone(), blocks);
+        let consumed = Arc::clone(&self.preamble_consumed);
+        let accepts = self.accepts.clone();
+        let session_id = self.id.clone();
         let (link, turn) = (self.link.clone(), self.turn.clone());
         tokio::spawn(async move {
-            link.reconcile(&request.session_id, &settings).await;
+            link.reconcile(&session_id, &settings).await;
+            if turn.is_cancelled() {
+                let cancelled = PromptResponse::new(StopReason::Cancelled);
+                link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
+                return;
+            }
+            let text = match preamble {
+                Some(mut preamble) => {
+                    preamble.push_str(&prompt_text);
+                    preamble
+                }
+                None => prompt_text,
+            };
+            let blocks = std::iter::once(ContentBlock::Text(TextContent::new(text)))
+                .chain(
+                    attachments
+                        .iter()
+                        .map(|attachment| attachment.block(&accepts)),
+                )
+                .collect();
+            let request = PromptRequest::new(session_id, blocks);
             if turn.is_cancelled() {
                 let cancelled = PromptResponse::new(StopReason::Cancelled);
                 link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
             } else {
+                consumed.store(true, Ordering::Release);
                 link.send_prompt(request);
             }
         });
@@ -634,12 +662,9 @@ impl Session {
     /// # Errors
     ///
     /// Returns an error if the connection is closed.
-    pub fn cancel(&self) -> Result<(), Error> {
+    pub fn cancel(&self, mode: CancelMode) -> Result<(), Error> {
         self.turn.cancel();
-        self.link.inbox.send(Inbound::Cancel);
-        self.link
-            .connection
-            .send_notification(CancelNotification::new(self.id.clone()))?;
+        self.link.inbox.send(Inbound::Cancel(mode));
         Ok(())
     }
 }

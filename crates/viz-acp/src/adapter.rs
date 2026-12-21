@@ -1,17 +1,20 @@
 //! Turns ACP traffic into [`HarnessEvent`]s in the order the harness sent it.
-use std::{collections::HashMap, ops::ControlFlow};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::ControlFlow,
+};
 
 use agent_client_protocol::{
     JsonRpcResponse,
     schema::MaybeUndefined,
     v1::{
-        Responder,
+        ConnectionTo, Responder,
         schema::{
-            CompactionId, CompactionStatus, CompactionUpdate, ContentChunk,
+            CancelNotification, CompactionId, CompactionStatus, CompactionUpdate, ContentChunk,
             CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
-            ElicitationMode, MessageId, Notice, PromptResponse, RequestPermissionRequest,
-            RequestPermissionResponse, SessionConfigOption, SessionUpdate, ToolCall, ToolCallId,
-            ToolCallUpdate, UsageUpdate,
+            ElicitationMode, Notice, PromptResponse, RequestPermissionRequest,
+            RequestPermissionResponse, SessionConfigOption, SessionId, SessionUpdate, ToolCall,
+            ToolCallId, UsageUpdate,
         },
     },
 };
@@ -23,9 +26,12 @@ use viz_protocol::{
 
 use crate::{
     PendingQuestion,
-    convert::{Text as _, ToViz, ToolProjection},
+    convert::{
+        Block, CancelTarget, Compacting, Text as _, ToViz, Tokens, ToolProjection, ToolReport,
+        Tracked,
+    },
     question::{Form, Permission},
-    turn::{Gate, TurnEnd},
+    turn::{CancelMode, Gate, Inbox, TurnEnd, WeakInbox},
 };
 /// The stream of everything a session reports; bounded and FIFO.
 pub type Events = mpsc::Receiver<HarnessEvent>;
@@ -82,6 +88,8 @@ pub enum HarnessEvent {
     Exited {
         message: String,
     },
+    /// The safe `session/cancel` notification was actually sent.
+    CancelSent,
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Origin {
@@ -97,6 +105,10 @@ pub enum Stage {
 #[derive(Debug)]
 pub enum Inbound {
     Update(SessionUpdate),
+    AttachCancel {
+        session_id: SessionId,
+        connection: ConnectionTo<agent_client_protocol::Agent>,
+    },
     Stage(Stage),
     Options(Vec<SessionConfigOption>),
     Permission(
@@ -109,110 +121,33 @@ pub enum Inbound {
     ),
     /// A turn started.
     TurnStarted,
-    Cancel,
+    Cancel(CancelMode),
     Withdrawn(RequestId),
     Resolved(RequestId),
     TurnDone(Result<PromptResponse, agent_client_protocol::Error>),
     Notice(NoticeLevel, String),
     Exited(String),
 }
-#[derive(Debug, Clone)]
-pub struct Inbox {
-    tx: mpsc::Sender<Inbound>,
-    overload: CancellationToken,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelState {
+    Idle,
+    Armed,
+    Sent,
 }
-impl Inbox {
-    pub fn send(&self, message: Inbound) {
-        Self::deliver(&self.tx, &self.overload, message);
-    }
 
-    fn deliver(tx: &mpsc::Sender<Inbound>, overload: &CancellationToken, message: Inbound) {
-        if overload.is_cancelled() {
-            return;
-        }
-        match tx.try_send(message) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => overload.cancel(),
-        }
-    }
-}
-#[derive(Debug, Clone)]
-struct WeakInbox {
-    tx: mpsc::WeakSender<Inbound>,
-    overload: CancellationToken,
-}
-impl WeakInbox {
-    fn send(&self, message: Inbound) {
-        if let Some(tx) = self.tx.upgrade() {
-            Inbox::deliver(&tx, &self.overload, message);
-        }
-    }
-}
-#[derive(Debug)]
-struct Block {
-    kind: DeltaKind,
-    entry: EntryId,
-    message: Option<MessageId>,
-}
-#[derive(Debug)]
-struct Tracked {
-    entry: EntryId,
-    tool: ToolProjection,
-}
-/// A tool report: a full `tool_call` snapshot or a `tool_call_update`.
-#[derive(Debug)]
-enum ToolReport {
-    Snapshot(ToolCall),
-    Update(ToolCallUpdate),
-}
-impl ToolReport {
-    fn id(&self) -> ToolCallId {
-        match self {
-            Self::Snapshot(call) => call.tool_call_id.clone(),
-            Self::Update(update) => update.tool_call_id.clone(),
-        }
-    }
-}
-#[derive(Debug)]
-struct Compacting {
-    entry: EntryId,
-    summary: String,
-}
-#[derive(Debug, Clone, Copy)]
-struct Tokens {
-    input: u64,
-    output: u64,
-    cached_read: Option<u64>,
-}
-impl Tokens {
-    const ZERO: Self = Self {
-        input: 0,
-        output: 0,
-        cached_read: Some(0),
-    };
-
-    fn since(self, before: Self) -> Option<Self> {
-        let cached_read = match (self.cached_read, before.cached_read) {
-            (Some(now), Some(before)) => Some(now.checked_sub(before)?),
-            _ => None,
-        };
-        Some(Self {
-            input: self.input.checked_sub(before.input)?,
-            output: self.output.checked_sub(before.output)?,
-            cached_read,
-        })
-    }
-}
 #[derive(Debug)]
 pub struct Adapter {
     events: mpsc::Sender<HarnessEvent>,
     inbox: mpsc::WeakSender<Inbound>,
+    cancel_target: Option<CancelTarget>,
     overload: CancellationToken,
     stop: CancellationToken,
     gate: Gate,
     stage: Stage,
     block: Option<Block>,
     tools: HashMap<ToolCallId, Tracked>,
+    open_tools: HashSet<ToolCallId>,
+    cancel: CancelState,
     compactions: HashMap<CompactionId, Compacting>,
     usage: Usage,
     baseline: Option<Tokens>,
@@ -228,12 +163,15 @@ impl Adapter {
         let adapter = Self {
             events,
             inbox: inbound.downgrade(),
+            cancel_target: None,
             overload: overload.clone(),
             stop,
             gate,
             stage: Stage::Opening,
             block: None,
             tools: HashMap::new(),
+            open_tools: HashSet::new(),
+            cancel: CancelState::Idle,
             compactions: HashMap::new(),
             usage: Usage::default(),
             baseline: None,
@@ -252,7 +190,15 @@ impl Adapter {
     }
 
     async fn run(mut self, mut inbox: mpsc::Receiver<Inbound>) {
+        let mut idle_check: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         loop {
+            if self.cancel != CancelState::Armed || !self.open_tools.is_empty() {
+                idle_check = None;
+            } else if idle_check.is_none() {
+                idle_check = Some(Box::pin(tokio::time::sleep(
+                    std::time::Duration::from_millis(25),
+                )));
+            }
             let message = tokio::select! {
                 biased;
                 () = self.overload.cancelled() => {
@@ -260,6 +206,18 @@ impl Adapter {
                     break;
                 }
                 message = inbox.recv() => message,
+                () = async {
+                    match &mut idle_check {
+                        Some(sleep) => sleep.as_mut().await,
+                        None => std::future::pending().await,
+                    }
+                }, if idle_check.is_some() => {
+                    if self.cancel == CancelState::Armed && self.open_tools.is_empty() {
+                        self.send_cancel();
+                    }
+                    idle_check = None;
+                    continue;
+                }
             };
             let Some(message) = message else { break };
             if self.handle(message).is_break() || self.done {
@@ -308,6 +266,8 @@ impl Adapter {
             turn.cancel();
         }
         self.open_questions.clear();
+        self.open_tools.clear();
+        self.cancel = CancelState::Idle;
         let interrupted = self.gate.close();
         self.terminate(message, interrupted);
     }
@@ -315,6 +275,15 @@ impl Adapter {
     fn handle(&mut self, message: Inbound) -> ControlFlow<()> {
         match message {
             Inbound::Update(update) => self.update(update),
+            Inbound::AttachCancel {
+                session_id,
+                connection,
+            } => {
+                self.cancel_target = Some(CancelTarget {
+                    session_id,
+                    connection,
+                });
+            }
             Inbound::Stage(stage) => {
                 if let Stage::Ready(origin) = stage {
                     self.baseline = match origin {
@@ -329,12 +298,10 @@ impl Adapter {
             Inbound::Elicitation(request, responder) => self.elicitation(request, responder),
             Inbound::TurnStarted => {
                 self.turn_cancel = Some(CancellationToken::new());
+                self.open_tools.clear();
+                self.cancel = CancelState::Idle;
             }
-            Inbound::Cancel => {
-                if self.turn_cancel.is_some() {
-                    self.withdraw_questions();
-                }
-            }
+            Inbound::Cancel(mode) => self.cancel(mode),
             Inbound::Withdrawn(id) => self.withdrawn(id),
             Inbound::Resolved(id) => self.open_questions.retain(|open| open != &id),
             Inbound::TurnDone(result) => self.turn_done(result),
@@ -367,7 +334,46 @@ impl Adapter {
         }
     }
 
+    fn cancel(&mut self, mode: CancelMode) {
+        if self.turn_cancel.is_none() || self.done {
+            return;
+        }
+        match mode {
+            CancelMode::Immediate => {
+                self.send_cancel();
+                self.withdraw_questions();
+            }
+            CancelMode::WhenToolsIdle if self.open_tools.is_empty() => {
+                self.send_cancel();
+                self.withdraw_questions();
+            }
+            CancelMode::WhenToolsIdle => {
+                self.withdraw_questions();
+                if !self.done && self.cancel == CancelState::Idle {
+                    self.cancel = CancelState::Armed;
+                }
+            }
+        }
+    }
+
+    fn send_cancel(&mut self) {
+        if self.done || self.cancel == CancelState::Sent {
+            return;
+        }
+        self.cancel = CancelState::Sent;
+        if let Some(target) = &self.cancel_target
+            && let Err(error) = target
+                .connection
+                .send_notification(CancelNotification::new(target.session_id.clone()))
+        {
+            tracing::debug!(%error, "sending session/cancel failed");
+        }
+        self.emit(HarnessEvent::CancelSent);
+    }
+
     fn settle_unfinished(&mut self) {
+        self.open_tools.clear();
+        self.cancel = CancelState::Idle;
         for Tracked { entry, tool } in std::mem::take(&mut self.tools).into_values() {
             if tool.running() {
                 let mut call = tool.snapshot();
@@ -413,6 +419,7 @@ impl Adapter {
                 let _entry = self.ingest_tool(ToolReport::Update(update), None);
             }
             SessionUpdate::Plan(plan) => {
+                self.block = None;
                 let entries = plan.entries.iter().map(ToViz::to_viz).collect();
                 self.emit(HarnessEvent::Plan { entries });
             }
@@ -533,6 +540,11 @@ impl Adapter {
         let entry = tracked.entry.clone();
         let call = tracked.tool.snapshot();
         self.block = None;
+        if call.status == ToolStatus::Running {
+            let _inserted = self.open_tools.insert(id.clone());
+        } else {
+            let _removed = self.open_tools.remove(&id);
+        }
         self.emit(HarnessEvent::Tool {
             entry: entry.clone(),
             call,

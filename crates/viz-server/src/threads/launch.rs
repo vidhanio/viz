@@ -5,7 +5,7 @@ use std::path::Path;
 use viz_git::Repository;
 use viz_protocol::{Event, RpcError, ThreadId, TurnId, TurnOrigin};
 
-use super::Threads;
+use super::{Threads, ThreadsError};
 use crate::{
     store::{ChildLink, CreateKind, NewThread, Store, StoredThread, ThreadCreate, ThreadCreated},
     worktrees::CreatedWorktree,
@@ -137,6 +137,19 @@ impl Threads {
             ));
         }
         let attachments = Store::validate_attachments(&attachments)?;
+        if let Some(turn_id) = &turn_id
+            && let Some(existing) = self.store.turn(turn_id).await?
+            && existing.thread_id != thread.id
+        {
+            return Err(ThreadsError::Conflict(format!(
+                "turn {turn_id} belongs to another thread"
+            ))
+            .into());
+        }
+        let reservation = match &turn_id {
+            Some(turn_id) => Some(self.pending_turn_ids.reserve(turn_id)?),
+            None => None,
+        };
         let origin = if thread.parent.is_some() {
             TurnOrigin::Agent
         } else {
@@ -164,17 +177,19 @@ impl Threads {
             LaunchTarget::Child { dedup_key } => CreateKind::Child { dedup_key },
             LaunchTarget::Fork { source, up_to_seq } => CreateKind::Fork { source, up_to_seq },
         };
-        let created = self
-            .store
-            .create_thread(ThreadCreate {
-                thread: prepared.thread,
-                attachments,
-                prompt: prompt.clone(),
-                turn_id,
-                origin,
-                kind,
-            })
-            .await;
+        let created = {
+            let _reservation = reservation;
+            self.store
+                .create_thread(ThreadCreate {
+                    thread: prepared.thread,
+                    attachments,
+                    prompt: prompt.clone(),
+                    turn_id,
+                    origin,
+                    kind,
+                })
+                .await
+        };
         match created {
             Err(error) => {
                 discard_created(prepared.created.as_ref()).await;

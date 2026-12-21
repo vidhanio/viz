@@ -3,12 +3,16 @@
 use std::{future::Future, time::Duration};
 
 use tokio::{sync::oneshot, time::Instant};
-use viz_acp::{InvalidAnswer, PendingQuestion, TurnEnd};
-use viz_protocol::{QuestionAnswer, RequestId, TurnId, TurnOutcome, WaitOutcome};
+use viz_acp::{CancelMode, InvalidAnswer, PendingQuestion, TurnEnd};
+use viz_protocol::{
+    NoticeLevel, QuestionAnswer, RequestId, ThreadEvent, TurnId, TurnOutcome, WaitOutcome,
+};
 
 use super::{
-    Reply, ThreadResult, ThreadsError,
-    execution::{ActiveTurn, Cancelling, Execution, ReadyHarness, SteeringStage},
+    Actor, Reply, ThreadResult, ThreadsError,
+    execution::{
+        ActiveTurn, Cancelling, Execution, Halted, ReadyHarness, SteerCancel, Steering, Warm,
+    },
 };
 use crate::store::{StoreError, TurnWait};
 
@@ -94,8 +98,12 @@ pub(super) async fn wait_timeout(
     }
 }
 
-impl super::Actor {
+impl Actor {
     pub(super) async fn on_wait_turn(&mut self, turn_id: TurnId, reply: Reply<WaitOutcome>) {
+        if let Execution::Halted(halted) = &self.execution {
+            deliver(reply, Err(ThreadsError::Execution(halted.reason.clone())));
+            return;
+        }
         let active = self
             .active_turn()
             .is_some_and(|turn| turn.started.summary.id == turn_id);
@@ -105,6 +113,10 @@ impl super::Actor {
             .is_some_and(|pending| pending.turn_id == turn_id);
         if active || pending {
             self.waiters.push_turn(turn_id, reply);
+            return;
+        }
+        if let Some(outcome) = self.discarded_turns.get(&turn_id) {
+            deliver(reply, Ok(outcome.clone()));
             return;
         }
         match self
@@ -119,12 +131,34 @@ impl super::Actor {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one stop transition dispatches every execution state"
+    )]
     pub(super) async fn on_stop(&mut self) -> ThreadResult<()> {
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
-            Execution::Cold | Execution::Warm(_) | Execution::Halted(_) => {
-                self.execution = execution;
-            }
+            Execution::Cold | Execution::Warm(_) | Execution::Halted(_) => match execution {
+                Execution::Warm(Warm {
+                    harness,
+                    pending: Some(pending),
+                }) => {
+                    self.discard_pending_steer(&pending);
+                    self.execution = Execution::Warm(Warm {
+                        harness,
+                        pending: None,
+                    });
+                    self.settle_idle().await;
+                }
+                other @ (Execution::Cold
+                | Execution::Opening(_)
+                | Execution::Configuring(_)
+                | Execution::Running(_)
+                | Execution::Cancelling(_)
+                | Execution::Steering(_)
+                | Execution::Halted(_)
+                | Execution::Warm(Warm { pending: None, .. })) => self.execution = other,
+            },
             Execution::Opening(opening) => {
                 self.complete_without_pending(opening.turn, TurnEnd::Cancelled, false)
                     .await;
@@ -142,19 +176,24 @@ impl super::Actor {
                     .await;
             }
             Execution::Steering(steering) => {
-                self.waiters
-                    .resolve_turn(&steering.pending.turn_id, &cancelled_outcome());
-                match steering.stage {
-                    SteeringStage::Opening(_) => {
-                        self.complete_without_pending(steering.turn, TurnEnd::Cancelled, false)
+                let Steering {
+                    turn,
+                    pending,
+                    stage,
+                } = steering;
+                self.discard_pending_steer(&pending);
+                match stage {
+                    super::execution::SteeringStage::Opening(_) => {
+                        self.complete_without_pending(turn, TurnEnd::Cancelled, false)
                             .await;
                     }
-                    SteeringStage::Configuring(harness) => {
-                        self.stop_with_harness(steering.turn, harness, None).await;
-                    }
-                    SteeringStage::Active(active) => {
-                        self.stop_with_harness(steering.turn, active.harness, active.deadline)
-                            .await;
+                    super::execution::SteeringStage::Active(active) => {
+                        let active = *active;
+                        let deadline = match active.cancel {
+                            SteerCancel::WaitingForTools => None,
+                            SteerCancel::Cancelling { deadline } => Some(deadline),
+                        };
+                        self.stop_with_harness(turn, active.harness, deadline).await;
                     }
                 }
             }
@@ -164,12 +203,11 @@ impl super::Actor {
 
     pub(super) async fn stop_with_harness(
         &mut self,
-        mut turn: ActiveTurn,
+        turn: ActiveTurn,
         harness: ReadyHarness,
         deadline: Option<Instant>,
     ) {
-        turn.cancel_questions();
-        match harness.session.cancel() {
+        match harness.session.cancel(CancelMode::Immediate) {
             Ok(()) => {
                 let deadline =
                     deadline.unwrap_or_else(|| Instant::now() + self.settings.cancel_grace);
@@ -258,5 +296,81 @@ impl super::Actor {
         self.emit_live(None, None);
         self.waiters
             .resolve_thread(&Ok(WaitOutcome::WaitingQuestion { question }));
+    }
+}
+
+impl Actor {
+    pub(super) async fn settle_idle(&mut self) {
+        if matches!(self.execution, Execution::Halted(_)) {
+            return;
+        }
+        self.emit_live(None, None);
+        if self.waiters.has_thread() {
+            let outcome = self.store.last_outcome(self.thread_id.clone()).await;
+            self.waiters
+                .resolve_thread(&outcome.map_err(|error| error.to_string()));
+        }
+        self.idle_deadline =
+            (matches!(self.execution, Execution::Warm(Warm { pending: None, .. }))
+                && !self.cancel.is_cancelled())
+            .then(|| Instant::now() + self.settings.idle_timeout);
+    }
+
+    pub(super) fn drop_idle_harness(&mut self) {
+        let had_harness = matches!(self.execution, Execution::Warm(_));
+        let pending = match std::mem::replace(&mut self.execution, Execution::Cold) {
+            Execution::Warm(Warm { harness, pending }) => {
+                drop(harness);
+                pending
+            }
+            other @ (Execution::Cold
+            | Execution::Opening(_)
+            | Execution::Configuring(_)
+            | Execution::Running(_)
+            | Execution::Cancelling(_)
+            | Execution::Steering(_)
+            | Execution::Halted(_)) => {
+                self.execution = other;
+                None
+            }
+        };
+        if let Some(pending) = pending {
+            self.discard_pending_steer(&pending);
+        }
+        let had_metadata = !self.options.is_empty() || !self.slash_commands.is_empty();
+        self.options.clear();
+        self.slash_commands.clear();
+        self.idle_deadline = None;
+        if had_harness || had_metadata {
+            self.emit_live(Some(Vec::new()), Some(Vec::new()));
+        }
+    }
+
+    pub(super) async fn harness_gone(&mut self, message: String) {
+        if self.active_turn().is_some() {
+            self.complete_turn_with(TurnEnd::Failed { message }, None, true)
+                .await;
+        } else {
+            self.drop_idle_harness();
+        }
+    }
+
+    pub(super) fn terminal_failure(&mut self, message: String) {
+        self.bus
+            .publish(super::events::ThreadLifecycleEvent::Halted {
+                thread_id: self.thread_id.clone(),
+            });
+        self.execution = Execution::Halted(Halted {
+            reason: message.clone(),
+        });
+        self.options.clear();
+        self.slash_commands.clear();
+        self.idle_deadline = None;
+        self.emit_live(Some(Vec::new()), Some(Vec::new()));
+        self.waiters.fail_all(&message);
+        self.emit(ThreadEvent::Notice {
+            level: NoticeLevel::Error,
+            message,
+        });
     }
 }

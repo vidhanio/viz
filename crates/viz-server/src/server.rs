@@ -197,8 +197,8 @@ impl Server {
         worktrees.sweep(&store.list_threads().await?).await;
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
+        let (bus, lifecycle) = ThreadBus::new();
         let (bots, discord_replies) = Bots::open(config, &state, store.clone()).await?;
-        let bus = ThreadBus::new();
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {
@@ -248,7 +248,7 @@ impl Server {
         server.tasks.spawn(bots.run(
             threads,
             discord_replies,
-            bus,
+            lifecycle,
             server.cancel.clone(),
             server.tasks.clone(),
         ));

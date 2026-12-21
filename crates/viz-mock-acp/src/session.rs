@@ -270,6 +270,15 @@ impl Server {
         conn: &mut Connection,
         request: NewSessionRequest,
     ) -> Result<Handled, Error> {
+        if let Some(gate) = &self.config.crash_on_open {
+            let started = format!("{}.started", gate.display());
+            fs::write(&started, "")
+                .map_err(|error| Error::new(-32603, format!("write open gate: {error}")))?;
+            while !gate.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::process::exit(3);
+        }
         if self.config.ask_on_open {
             let outcome = forms::question_outcome(
                 conn,
@@ -363,6 +372,14 @@ impl Server {
         &mut self,
         request: &SetSessionConfigOptionRequest,
     ) -> Result<Handled, Error> {
+        if let Some(gate) = &self.config.config_gate {
+            let started = format!("{}.started", gate.display());
+            fs::write(&started, "")
+                .map_err(|error| Error::new(-32603, format!("write config gate: {error}")))?;
+            while !gate.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         let value = option_value_text(&request.value);
         match request.config_id.0.as_ref() {
             "model" => {

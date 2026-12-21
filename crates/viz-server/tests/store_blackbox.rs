@@ -23,6 +23,30 @@ use viz_protocol::{
     TurnStatus, TurnSummary, WaitOutcome, WorktreeMode, methods,
 };
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "black-box paging test inserts entryless terminal turn rows directly into the sandbox database"
+)]
+async fn insert_turn(
+    pool: &sqlx::SqlitePool,
+    id: &TurnId,
+    thread: &ThreadId,
+    status: &str,
+    text: &str,
+) {
+    sqlx::query(
+        "INSERT INTO turns (id, thread_id, status, prompt_json, origin, created_at, ended_at)
+         VALUES (?, ?, ?, ?, 'user', 1, 1)",
+    )
+    .bind(id.as_str())
+    .bind(thread.as_str())
+    .bind(status)
+    .bind(format!(r#"{{"text":"{text}","attachments":[]}}"#))
+    .execute(pool)
+    .await
+    .expect("insert entryless turn");
+}
+
 fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
     AttachmentInput {
         name: name.to_owned(),
@@ -398,7 +422,7 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
         attachments: vec![attachment("note.txt", "text/plain", b"hello")],
     });
     let error = rpc_err(&client, request).await;
-    assert_eq!(error.code, ErrorCode::Internal);
+    assert_eq!(error.code, ErrorCode::Conflict);
     let missing = rpc_err(
         &client,
         Request::ThreadGet(methods::ThreadGet {
@@ -1235,101 +1259,225 @@ async fn fts_search_replaces_terms_filters_threads_and_bounds_snippets() {
 }
 
 #[tokio::test]
-async fn entryless_failed_and_interrupted_turns_survive_latest_and_before_paging() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one paging fixture covers Latest, Before, After, empty, and entryless-only threads"
+)]
+async fn entryless_turns_have_deterministic_disjoint_page_ownership() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
     let thread = launch(&client, &work).await;
+    let database = daemon.state.join("test/viz.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+        .await
+        .expect("open raw database");
+    let leading = TurnId::new();
+    insert_turn(&pool, &leading, &thread, "interrupted", "leading").await;
     let first = send_turn(&client, &thread, "first entry", Vec::new()).await;
     assert_eq!(
         completed_answer_from(wait_turn(&client, &thread, &first.id, 20_000).await),
         "echo: first entry"
     );
-
-    let database = daemon.state.join("test/viz.sqlite");
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
-        .await
-        .expect("open raw database");
-    let failed_id = TurnId::new();
-    let interrupted_id = TurnId::new();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "black-box paging test inserts entryless terminal turn rows directly into the sandbox database"
-    )]
-    for (id, status, text) in [
-        (&failed_id, "failed", "failed without entries"),
-        (
-            &interrupted_id,
-            "interrupted",
-            "interrupted without entries",
-        ),
-    ] {
-        sqlx::query(
-            "INSERT INTO turns (id, thread_id, status, prompt_json, origin, created_at, ended_at)
-             VALUES (?, ?, ?, ?, 'user', 1, 1)",
-        )
-        .bind(id.as_str())
-        .bind(thread.as_str())
-        .bind(status)
-        .bind(format!(r#"{{"text":"{text}","attachments":[]}}"#))
-        .execute(&pool)
-        .await
-        .expect("insert entryless turn");
-    }
-    pool.close().await;
-
+    let failed = TurnId::new();
+    let cancelled = TurnId::new();
+    insert_turn(&pool, &failed, &thread, "failed", "failed between").await;
+    insert_turn(&pool, &cancelled, &thread, "cancelled", "cancelled between").await;
     let second = send_turn(&client, &thread, "second entry", Vec::new()).await;
     assert_eq!(
         completed_answer_from(wait_turn(&client, &thread, &second.id, 20_000).await),
         "echo: second entry"
     );
+    let trailing = TurnId::new();
+    insert_turn(&pool, &trailing, &thread, "failed", "trailing").await;
 
-    let (all_entries, _, latest_turns) = page(&client, &thread, EntryCursor::Latest, 200).await;
+    let (all_entries, _, latest_all) = page(&client, &thread, EntryCursor::Latest, 200).await;
+    assert_eq!(
+        latest_all
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            leading.clone(),
+            first.id.clone(),
+            failed.clone(),
+            cancelled.clone(),
+            second.id.clone(),
+            trailing.clone()
+        ],
+        "latest full page owns every turn in sequence order"
+    );
+    let first_seq = all_entries
+        .iter()
+        .find(
+            |entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "first entry"),
+        )
+        .expect("first prompt")
+        .seq;
+    let second_seq = all_entries
+        .iter()
+        .find(
+            |entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "second entry"),
+        )
+        .expect("second prompt")
+        .seq;
+
+    let (entries, _, latest_tail) = page(&client, &thread, EntryCursor::Latest, 2).await;
+    assert_eq!(
+        entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+        vec![second_seq, second_seq + 1]
+    );
+    assert_eq!(
+        latest_tail
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            failed.clone(),
+            cancelled.clone(),
+            second.id.clone(),
+            trailing.clone()
+        ],
+        "latest page owns middle entryless turns before its bearing turn plus trailing turns"
+    );
+
+    let (older_entries, _, older_turns) =
+        page(&client, &thread, EntryCursor::Before { seq: second_seq }, 2).await;
+    assert_eq!(
+        older_entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>(),
+        vec![first_seq, first_seq + 1]
+    );
+    assert_eq!(
+        older_turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![leading.clone(), first.id.clone()],
+        "before page owns leading entryless turns and does not duplicate newer ones"
+    );
+    let (empty_entries, _, empty_turns) =
+        page(&client, &thread, EntryCursor::Before { seq: first_seq }, 2).await;
+    assert_eq!(empty_entries, Vec::<Entry>::new());
+    assert_eq!(empty_turns, Vec::<TurnSummary>::new());
+
+    let (after_first_entries, _, after_first_turns) =
+        page(&client, &thread, EntryCursor::After { seq: 0 }, 2).await;
+    assert_eq!(
+        after_first_entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>(),
+        vec![first_seq, first_seq + 1]
+    );
+    assert_eq!(
+        after_first_turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![leading.clone(), first.id.clone()]
+    );
+    let (after_second_entries, _, after_second_turns) = page(
+        &client,
+        &thread,
+        EntryCursor::After { seq: first_seq + 1 },
+        2,
+    )
+    .await;
+    assert_eq!(
+        after_second_entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>(),
+        vec![second_seq, second_seq + 1]
+    );
+    assert_eq!(
+        after_second_turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![failed.clone(), cancelled.clone(), second.id.clone()],
+        "after page owns mid-entryless turns before its bearing turn"
+    );
+    let (past_entries, _, past_turns) = page(
+        &client,
+        &thread,
+        EntryCursor::After {
+            seq: second_seq + 1,
+        },
+        2,
+    )
+    .await;
+    assert_eq!(past_entries, Vec::<Entry>::new());
+    assert_eq!(
+        past_turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![trailing.clone()],
+        "only after-cursor past the last entry returns trailing entryless turns"
+    );
+
+    let empty_thread = launch(&client, &work).await;
+    let (empty_entries, _, empty_turns) =
+        page(&client, &empty_thread, EntryCursor::Latest, 10).await;
+    assert_eq!(empty_entries, Vec::<Entry>::new());
+    assert_eq!(empty_turns, Vec::<TurnSummary>::new());
+    let (_, _, before_turns) =
+        page(&client, &empty_thread, EntryCursor::Before { seq: 100 }, 10).await;
+    assert_eq!(before_turns, Vec::<TurnSummary>::new());
+    let (_, _, after_turns) = page(&client, &empty_thread, EntryCursor::After { seq: 0 }, 10).await;
+    assert_eq!(after_turns, Vec::<TurnSummary>::new());
+
+    let entryless_thread = launch(&client, &work).await;
+    let only_failed = TurnId::new();
+    let only_interrupted = TurnId::new();
+    insert_turn(
+        &pool,
+        &only_failed,
+        &entryless_thread,
+        "failed",
+        "only failed",
+    )
+    .await;
+    insert_turn(
+        &pool,
+        &only_interrupted,
+        &entryless_thread,
+        "interrupted",
+        "only interrupted",
+    )
+    .await;
+    let (latest_entries, _, latest_turns) =
+        page(&client, &entryless_thread, EntryCursor::Latest, 10).await;
+    assert_eq!(latest_entries, Vec::<Entry>::new());
     assert_eq!(
         latest_turns
             .iter()
             .map(|turn| turn.id.clone())
             .collect::<Vec<_>>(),
-        vec![
-            first.id.clone(),
-            failed_id.clone(),
-            interrupted_id.clone(),
-            second.id.clone()
-        ],
-        "latest page includes entryless turns in sequence order"
+        vec![only_failed.clone(), only_interrupted.clone()]
     );
-    let second_prompt_seq = all_entries
-        .iter()
-        .find(
-            |entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "second entry"),
-        )
-        .expect("second prompt entry")
-        .seq;
-    let (before_entries, _, before_turns) = page(
+    let (_, _, before_turns) = page(
         &client,
-        &thread,
-        EntryCursor::Before {
-            seq: second_prompt_seq,
-        },
-        200,
+        &entryless_thread,
+        EntryCursor::Before { seq: 100 },
+        10,
     )
     .await;
-    assert!(
-        before_entries.iter().all(
-            |entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "first entry")
-                || matches!(&entry.data, EntryData::Text { text } if text == "echo: first entry")
-        ),
-        "before page only has the first turn entries: {before_entries:?}"
-    );
-    assert_eq!(
-        before_turns
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<Vec<_>>(),
-        vec![first.id.clone(), failed_id, interrupted_id],
-        "before page keeps entryless turns in sequence order"
-    );
+    assert_eq!(before_turns, Vec::<TurnSummary>::new());
+    let (_, _, after_turns) = page(
+        &client,
+        &entryless_thread,
+        EntryCursor::After { seq: 0 },
+        10,
+    )
+    .await;
+    assert_eq!(after_turns, Vec::<TurnSummary>::new());
+    pool.close().await;
     server.shutdown().await;
 }
 
@@ -1416,5 +1564,80 @@ async fn plan_updates_persist_as_one_first_class_entry_per_turn() {
     );
     assert_eq!(plan_upserts[0], plan_upserts[1], "plan reuses its entry id");
     assert_eq!(plan_upserts[0], plans[0].0);
+
+    let interleaved = send_turn(&client, &thread, "plan-interleave", Vec::new()).await;
+    let interleaved_outcome = wait_turn(&client, &thread, &interleaved.id, 20_000).await;
+    assert!(
+        matches!(
+            interleaved_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "{interleaved_outcome:?}"
+    );
+    let interleaved_entries_all = common::entries(&client, &thread).await;
+    let interleaved_entries: Vec<_> = interleaved_entries_all
+        .iter()
+        .filter(|entry| entry.turn_id.as_ref() == Some(&interleaved.id))
+        .collect();
+    let before = interleaved_entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            EntryData::Text { text } if text == "before" => Some(*entry),
+            _ => None,
+        })
+        .expect("text before plan");
+    let after = interleaved_entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            EntryData::Text { text } if text.starts_with("after") => Some(*entry),
+            _ => None,
+        })
+        .expect("text after plan");
+    let interleaved_plan = interleaved_entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            EntryData::Plan { .. } => Some(*entry),
+            _ => None,
+        })
+        .expect("interleaved plan entry");
+    assert_ne!(
+        before.id, after.id,
+        "plan update starts a distinct text block entry"
+    );
+    assert_ne!(interleaved_plan.id, plans[0].0);
+    assert!(
+        before.seq < interleaved_plan.seq && interleaved_plan.seq < after.seq,
+        "plan sits between the two text entries"
+    );
+
+    let empty_turn = send_turn(&client, &thread, "empty-plan", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &empty_turn.id, 20_000).await),
+        "echo: empty-plan"
+    );
+    let final_entries = common::entries(&client, &thread).await;
+    let empty_plan = final_entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            EntryData::Plan { entries } if entry.turn_id.as_ref() == Some(&empty_turn.id) => {
+                Some((entry.id.clone(), entries.clone()))
+            }
+            _ => None,
+        })
+        .expect("empty plan entry is preserved");
+    assert_eq!(empty_plan.1, Vec::<PlanEntry>::new());
+    assert_ne!(empty_plan.0, plans[0].0);
+    assert_ne!(empty_plan.0, interleaved_plan.id);
+    let plan_count = final_entries
+        .iter()
+        .filter(|entry| matches!(&entry.data, EntryData::Plan { .. }))
+        .count();
+    assert_eq!(
+        plan_count, 3,
+        "each turn owns its own plan entry, even with an empty plan"
+    );
     server.shutdown().await;
 }

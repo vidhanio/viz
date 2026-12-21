@@ -617,6 +617,20 @@ fn crashed_running_turn_is_interrupted_and_pending_steer_is_lost() -> Result<()>
     let page = sandbox.json(&["thread", "read", &parent])?;
     let turns = page["turns"].as_array().context("thread turns")?;
     ensure!(
+        turns
+            .iter()
+            .all(|turn| turn["prompt"]["text"] != json!("after crash")),
+        "discarded pending steer must not persist a turn: {page}"
+    );
+    let entries = page["entries"].as_array().context("thread entries")?;
+    ensure!(
+        entries.iter().all(|entry| {
+            !(entry["data"]["kind"] == json!("prompt")
+                && entry["data"]["text"] == json!("after crash"))
+        }),
+        "discarded pending steer must not persist an entry: {page}"
+    );
+    ensure!(
         turns.iter().any(|turn| turn["status"] == "interrupted"
             && turn["prompt"]["text"]
                 .as_str()

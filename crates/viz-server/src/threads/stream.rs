@@ -1,6 +1,7 @@
 //! Coalesced streaming blocks for active turns.
 
 use tokio::time::Instant;
+use viz_acp::HarnessEvent;
 use viz_protocol::{DeltaKind, EntryData, EntryId, ThreadEvent};
 
 use super::{Actor, STREAM_INTERVAL};
@@ -93,5 +94,93 @@ impl Actor {
         let entry = self.persist_entry(block.entry, data).await?;
         self.emit(ThreadEvent::EntryUpserted { entry });
         Ok(())
+    }
+
+    pub(super) async fn handle_event(&mut self, event: HarnessEvent) {
+        match event {
+            HarnessEvent::Delta { entry, kind, chunk } => self.on_delta(entry, kind, chunk).await,
+            HarnessEvent::Tool { entry, call } => self.durable(entry, EntryData::Tool(call)).await,
+            HarnessEvent::CancelSent => self.on_cancel_sent(),
+            HarnessEvent::Plan { entries } => {
+                let Some(entry) = self
+                    .active_turn_mut()
+                    .map(|turn| turn.plan_entry_id.get_or_insert_with(EntryId::new).clone())
+                else {
+                    return;
+                };
+                self.durable(entry, EntryData::Plan { entries }).await;
+            }
+            HarnessEvent::Question(pending) => self.on_question(pending),
+            HarnessEvent::Withdrawn(id) => {
+                let removed = self
+                    .active_turn_mut()
+                    .is_some_and(|turn| turn.questions.remove(&id).is_some());
+                if removed {
+                    self.emit_live(None, None);
+                }
+            }
+            HarnessEvent::Usage(_) => {}
+            HarnessEvent::Options(options) => {
+                self.options = options;
+                self.emit_live(Some(self.options.clone()), None);
+            }
+            HarnessEvent::Commands(commands) => {
+                self.slash_commands = commands;
+                self.emit_live(None, Some(self.slash_commands.clone()));
+            }
+            HarnessEvent::Title(title) => self.on_title(&title).await,
+            HarnessEvent::Compaction { entry, summary } => {
+                self.durable(entry, EntryData::Compaction { summary }).await;
+            }
+            HarnessEvent::Error { entry, message } => {
+                self.durable(entry, EntryData::Error { message }).await;
+            }
+            HarnessEvent::Notice { level, message } => {
+                self.emit(ThreadEvent::Notice { level, message });
+            }
+            HarnessEvent::TurnDone { end, usage } => {
+                self.complete_turn(end, Some(&usage)).await;
+            }
+            HarnessEvent::Exited { message } => self.harness_gone(message).await,
+        }
+    }
+
+    async fn durable(&mut self, entry_id: EntryId, data: EntryData) {
+        if let Err(error) = self.flush_block().await {
+            return self.durable_failure(error).await;
+        }
+        match self.persist_entry(entry_id, data).await {
+            Ok(entry) => self.emit(ThreadEvent::EntryUpserted { entry }),
+            Err(error) => self.durable_failure(error).await,
+        }
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without making opening futures Sync"
+    )]
+    pub(super) async fn persist_entry(
+        &mut self,
+        entry_id: EntryId,
+        data: EntryData,
+    ) -> Result<viz_protocol::Entry, StoreError> {
+        let turn_id = self
+            .active_turn()
+            .map(|turn| turn.started.summary.id.clone());
+        self.store
+            .upsert_entry(self.thread_id.clone(), entry_id, turn_id, data)
+            .await
+    }
+
+    async fn on_title(&mut self, title: &str) {
+        if !title.is_empty()
+            && self
+                .store
+                .set_title_if_empty(self.thread_id.clone(), title)
+                .await
+                .unwrap_or(false)
+        {
+            self.workspace_changed();
+        }
     }
 }

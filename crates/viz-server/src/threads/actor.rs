@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, ops::ControlFlow};
 
 use tokio::{sync::oneshot, time::Instant};
-use viz_acp::{HarnessEvent, TurnEnd};
+use viz_acp::{CancelMode, HarnessEvent, TurnEnd};
 use viz_config::{CONFIG_ENV, THREAD_ENV};
 use viz_protocol::{
     EntryCursor, EntryData, EntryId, Event, SendOutcome, StreamOverlay, ThreadDetail, ThreadEvent,
@@ -15,10 +15,11 @@ use super::{
     ThreadResult, ThreadsError,
     events::turn_started,
     execution::{
-        ActiveTurn, Execution, PendingSteer, ReadyHarness, SteerActive, Steering, SteeringStage,
+        ActiveTurn, Execution, PendingSteer, ReadyHarness, SteerActive, SteerCancel, Steering,
+        SteeringStage, Warm,
     },
     registry::Command,
-    waiters::deliver,
+    waiters::{cancelled_outcome, deliver},
 };
 use crate::store::{NewTurn, StartedTurn, StoreError, StoredThread, ThreadPatch, TurnStart};
 
@@ -26,6 +27,7 @@ pub(super) enum Wake {
     Command(Option<Command>),
     Opened(Box<super::execution::Opened>),
     Event(Option<HarnessEvent>),
+    Settled,
     Timer,
     Stop,
 }
@@ -38,7 +40,6 @@ pub(super) async fn next_harness_wake(execution: &mut Execution) -> Wake {
         Execution::Cancelling(cancelling) => Wake::Event(cancelling.harness.events.recv().await),
         Execution::Steering(steering) => match &mut steering.stage {
             SteeringStage::Opening(future) => Wake::Opened(Box::new(future.as_mut().await)),
-            SteeringStage::Configuring(harness) => Wake::Event(harness.events.recv().await),
             SteeringStage::Active(active) => Wake::Event(active.harness.events.recv().await),
         },
         Execution::Warm(warm) => Wake::Event(warm.harness.events.recv().await),
@@ -46,15 +47,25 @@ pub(super) async fn next_harness_wake(execution: &mut Execution) -> Wake {
     }
 }
 
+async fn next_settle(barrier: &mut Option<oneshot::Receiver<()>>) {
+    if let Some(receiver) = barrier {
+        let _settled = receiver.await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 impl Actor {
     pub(super) async fn run(mut self) {
         loop {
             let deadline = self.deadline();
+            let awaiting_settle = self.settle_barrier.is_some();
             let wake = {
                 let Self {
                     execution,
                     commands,
                     cancel,
+                    settle_barrier,
                     ..
                 } = &mut self;
                 let timer = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now));
@@ -62,6 +73,7 @@ impl Actor {
                     () = cancel.cancelled() => Wake::Stop,
                     command = commands.recv() => Wake::Command(command),
                     wake = next_harness_wake(execution) => wake,
+                    () = next_settle(settle_barrier), if awaiting_settle => Wake::Settled,
                     () = timer, if deadline.is_some() => Wake::Timer,
                 }
             };
@@ -77,6 +89,10 @@ impl Actor {
                 Wake::Event(None) => {
                     self.harness_gone("harness event stream closed".to_owned())
                         .await;
+                }
+                Wake::Settled => {
+                    self.settle_barrier = None;
+                    self.resume_after_settle().await;
                 }
                 Wake::Timer => self.handle_deadline().await,
             }
@@ -201,15 +217,19 @@ impl Actor {
             )
             .await?;
         self.emit(ThreadEvent::EntryUpserted { entry });
-        let _ = self
-            .submit_turn(NewTurn {
-                text: wakeup,
-                attachments: Vec::new(),
-                origin: TurnOrigin::Agent,
-                reply_to: None,
-                turn_id: None,
-            })
-            .await?;
+        if self.execution.is_busy() || self.settle_barrier.is_some() {
+            self.pending_child.get_or_insert_with(Vec::new).push(wakeup);
+        } else {
+            let _ = self
+                .submit_turn(NewTurn {
+                    text: wakeup,
+                    attachments: Vec::new(),
+                    origin: TurnOrigin::Agent,
+                    reply_to: None,
+                    turn_id: None,
+                })
+                .await?;
+        }
         Ok(true)
     }
 
@@ -219,9 +239,10 @@ impl Actor {
         next_due_at: Option<i64>,
     ) -> ThreadResult<Option<TurnSummary>> {
         self.ensure_running()?;
-        if self.execution.is_busy() {
+        if !self.execution.is_idle() {
             return Ok(None);
         }
+        self.wait_settle().await;
         let stored = self.thread().await?;
         let Some(started) = self
             .store
@@ -394,110 +415,82 @@ impl Actor {
         env
     }
 
-    async fn handle_event(&mut self, event: HarnessEvent) {
-        match event {
-            HarnessEvent::Delta { entry, kind, chunk } => self.on_delta(entry, kind, chunk).await,
-            HarnessEvent::Tool { entry, call } => {
-                let status = call.status;
-                if let Some(turn) = self.active_turn_mut() {
-                    let key = entry.as_str().to_owned();
-                    if status == viz_protocol::ToolStatus::Running {
-                        let _ = turn.open_tools.insert(key);
-                    } else {
-                        let _ = turn.open_tools.remove(&key);
-                    }
-                }
-                self.durable(entry, EntryData::Tool(call)).await;
-                self.maybe_send_steer_cancel().await;
-            }
-            HarnessEvent::Plan { entries } => {
-                let Some(entry) = self
-                    .active_turn_mut()
-                    .map(|turn| turn.plan_entry_id.get_or_insert_with(EntryId::new).clone())
-                else {
-                    return;
-                };
-                self.durable(entry, EntryData::Plan { entries }).await;
-            }
-            HarnessEvent::Question(pending) => self.on_question(pending),
-            HarnessEvent::Withdrawn(id) => {
-                let removed = self
-                    .active_turn_mut()
-                    .is_some_and(|turn| turn.questions.remove(&id).is_some());
-                if removed {
-                    self.emit_live(None, None);
-                }
-            }
-            HarnessEvent::Usage(_) => {}
-            HarnessEvent::Options(options) => {
-                self.options = options;
-                self.emit_live(Some(self.options.clone()), None);
-            }
-            HarnessEvent::Commands(commands) => {
-                self.slash_commands = commands;
-                self.emit_live(None, Some(self.slash_commands.clone()));
-            }
-            HarnessEvent::Title(title) => self.on_title(&title).await,
-            HarnessEvent::Compaction { entry, summary } => {
-                self.durable(entry, EntryData::Compaction { summary }).await;
-            }
-            HarnessEvent::Error { entry, message } => {
-                self.durable(entry, EntryData::Error { message }).await;
-            }
-            HarnessEvent::Notice { level, message } => {
-                self.emit(ThreadEvent::Notice { level, message });
-            }
-            HarnessEvent::TurnDone { end, usage } => {
-                self.complete_turn(end, Some(&usage)).await;
-            }
-            HarnessEvent::Exited { message } => self.harness_gone(message).await,
+    pub(super) async fn wait_settle(&mut self) {
+        if let Some(receiver) = self.settle_barrier.take() {
+            let _settled = receiver.await;
         }
     }
 
-    async fn durable(&mut self, entry_id: EntryId, data: EntryData) {
-        if let Err(error) = self.flush_block().await {
-            return self.durable_failure(error).await;
+    pub(super) async fn resume_after_settle(&mut self) {
+        let deferred = match std::mem::replace(&mut self.execution, Execution::Cold) {
+            Execution::Warm(Warm {
+                harness,
+                pending: Some(pending),
+            }) => Some((pending, harness)),
+            other @ (Execution::Cold
+            | Execution::Opening(_)
+            | Execution::Configuring(_)
+            | Execution::Running(_)
+            | Execution::Cancelling(_)
+            | Execution::Steering(_)
+            | Execution::Halted(_)
+            | Execution::Warm(Warm { pending: None, .. })) => {
+                self.execution = other;
+                None
+            }
+        };
+        if let Some((pending, harness)) = deferred {
+            self.start_pending(pending, harness).await;
+            return;
         }
-        match self.persist_entry(entry_id, data).await {
-            Ok(entry) => self.emit(ThreadEvent::EntryUpserted { entry }),
-            Err(error) => self.durable_failure(error).await,
+        self.maybe_start_child_wakeup().await;
+    }
+
+    pub(super) async fn maybe_start_child_wakeup(&mut self) {
+        if self.pending_child.is_none() || matches!(self.execution, Execution::Halted(_)) {
+            return;
+        }
+        if !self.execution.is_idle() || self.settle_barrier.is_some() {
+            return;
+        }
+        let Some(prompts) = self.pending_child.take() else {
+            return;
+        };
+        let text = if prompts.is_empty() {
+            "Subagent finished.".to_owned()
+        } else {
+            prompts.join("\n\n")
+        };
+        if let Err(error) = self
+            .submit_turn(NewTurn {
+                text,
+                attachments: Vec::new(),
+                origin: TurnOrigin::Agent,
+                reply_to: None,
+                turn_id: None,
+            })
+            .await
+        {
+            tracing::warn!(%error, thread = %self.thread_id, "starting child completion turn");
         }
     }
 
     #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "&mut keeps the actor future Send without making opening futures Sync"
+        clippy::too_many_lines,
+        reason = "one admission path handles idle starts, steering, idempotency, and reservations"
     )]
-    pub(super) async fn persist_entry(
-        &mut self,
-        entry_id: EntryId,
-        data: EntryData,
-    ) -> Result<viz_protocol::Entry, StoreError> {
-        let turn_id = self
-            .active_turn()
-            .map(|turn| turn.started.summary.id.clone());
-        self.store
-            .upsert_entry(self.thread_id.clone(), entry_id, turn_id, data)
-            .await
-    }
-
-    async fn on_title(&mut self, title: &str) {
-        if !title.is_empty()
-            && self
-                .store
-                .set_title_if_empty(self.thread_id.clone(), title)
-                .await
-                .unwrap_or(false)
-        {
-            self.workspace_changed();
-        }
-    }
-
     pub(super) async fn submit_turn(&mut self, turn: NewTurn) -> ThreadResult<SendOutcome> {
         self.ensure_running()?;
-        if matches!(self.execution, Execution::Cold | Execution::Warm(_)) {
+        if self.execution.is_idle() {
+            self.wait_settle().await;
             let stored = self.thread().await?;
-            let started = match self.store.start_turn(self.thread_id.clone(), turn).await? {
+            let reservation = match &turn.turn_id {
+                Some(turn_id) => Some(self.pending_turn_ids.reserve(turn_id)?),
+                None => None,
+            };
+            let started = self.store.start_turn(self.thread_id.clone(), turn).await;
+            drop(reservation);
+            let started = match started? {
                 TurnStart::Created(started) | TurnStart::Existing(started) => started,
             };
             let summary = started.summary.clone();
@@ -534,17 +527,20 @@ impl Actor {
                 "a steer is already pending for this thread".to_owned(),
             ));
         }
+        let turn_id = requested.unwrap_or_default();
+        let reservation = self.pending_turn_ids.reserve(&turn_id)?;
         let pending = PendingSteer {
-            turn_id: requested.unwrap_or_default(),
+            turn_id,
             text: turn.text,
             attachments: turn.attachments,
             origin: turn.origin,
             reply_to: turn.reply_to,
+            reservation,
         };
         let outcome = SendOutcome::Steering {
             turn_id: pending.turn_id.clone(),
         };
-        self.enter_steering(pending).await?;
+        self.enter_steering(pending)?;
         Ok(outcome)
     }
 
@@ -552,7 +548,7 @@ impl Actor {
         clippy::too_many_lines,
         reason = "one transition records the pending steer and sends a tool-safe cancel"
     )]
-    async fn enter_steering(&mut self, pending: PendingSteer) -> ThreadResult<()> {
+    fn enter_steering(&mut self, pending: PendingSteer) -> ThreadResult<()> {
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
             Execution::Opening(opening) => {
@@ -564,43 +560,42 @@ impl Actor {
                 self.emit_live(None, None);
             }
             Execution::Configuring(configuring) => {
-                self.execution = Execution::Steering(Steering {
-                    turn: configuring.turn,
-                    pending,
-                    stage: SteeringStage::Configuring(configuring.harness),
-                });
-                self.emit_live(None, None);
+                self.execution = Execution::Configuring(configuring);
+                return Err(ThreadsError::Conflict(
+                    "thread is configuring a turn".to_owned(),
+                ));
             }
             Execution::Running(running) => {
-                let had_questions = !running.turn.questions.is_empty();
-                let no_tools = running.turn.open_tools.is_empty();
-                let mut turn = running.turn;
-                if had_questions {
-                    turn.cancel_questions();
-                }
+                let turn = running.turn;
                 self.execution = Execution::Steering(Steering {
                     turn,
                     pending,
-                    stage: SteeringStage::Active(SteerActive {
+                    stage: SteeringStage::Active(Box::new(SteerActive {
                         harness: running.harness,
-                        cancel_sent: false,
-                        deadline: None,
-                    }),
+                        cancel: SteerCancel::WaitingForTools,
+                    })),
                 });
                 self.emit_live(None, None);
-                if had_questions || no_tools {
-                    self.send_steer_cancel().await;
+                if let Execution::Steering(Steering {
+                    stage: SteeringStage::Active(active),
+                    ..
+                }) = &self.execution
+                    && let Err(error) = active.harness.session.cancel(CancelMode::WhenToolsIdle)
+                {
+                    tracing::debug!(%error, "sending steer cancel failed");
                 }
             }
             Execution::Cancelling(cancelling) => {
+                let deadline = cancelling
+                    .deadline
+                    .unwrap_or_else(|| Instant::now() + self.settings.cancel_grace);
                 self.execution = Execution::Steering(Steering {
                     turn: cancelling.turn,
                     pending,
-                    stage: SteeringStage::Active(SteerActive {
+                    stage: SteeringStage::Active(Box::new(SteerActive {
                         harness: cancelling.harness,
-                        cancel_sent: true,
-                        deadline: cancelling.deadline,
-                    }),
+                        cancel: SteerCancel::Cancelling { deadline },
+                    })),
                 });
                 self.emit_live(None, None);
             }
@@ -617,46 +612,17 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) async fn maybe_send_steer_cancel(&mut self) {
-        let should_send = if let Execution::Steering(steering) = &self.execution
-            && let SteeringStage::Active(active) = &steering.stage
-        {
-            !active.cancel_sent && steering.turn.open_tools.is_empty()
-        } else {
-            false
-        };
-        if should_send {
-            self.send_steer_cancel().await;
-        }
-    }
-
-    async fn send_steer_cancel(&mut self) {
-        let result = if let Execution::Steering(Steering {
+    pub(super) fn on_cancel_sent(&mut self) {
+        let grace = self.settings.cancel_grace;
+        if let Execution::Steering(Steering {
             stage: SteeringStage::Active(active),
             ..
-        }) = &self.execution
-            && !active.cancel_sent
+        }) = &mut self.execution
+            && matches!(active.cancel, SteerCancel::WaitingForTools)
         {
-            Some(active.harness.session.cancel())
-        } else {
-            None
-        };
-        match result {
-            Some(Ok(())) => {
-                if let Execution::Steering(Steering {
-                    stage: SteeringStage::Active(active),
-                    ..
-                }) = &mut self.execution
-                {
-                    active.cancel_sent = true;
-                }
-            }
-            Some(Err(error)) => {
-                tracing::debug!(%error, "sending steer cancel failed");
-                self.complete_turn_with(TurnEnd::Cancelled, None, true)
-                    .await;
-            }
-            None => {}
+            active.cancel = SteerCancel::Cancelling {
+                deadline: Instant::now() + grace,
+            };
         }
     }
 
@@ -725,6 +691,79 @@ impl Actor {
             self.launch_on_ready(turn, harness, true).await;
         } else {
             self.start_opening_with_turn(turn).await;
+        }
+    }
+}
+
+impl Actor {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pending steer start commits the turn and handles stale, conflict, and failure paths"
+    )]
+    pub(super) async fn start_pending(&mut self, pending: PendingSteer, harness: ReadyHarness) {
+        let stored = match self.thread().await {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.discard_pending_steer(&pending);
+                drop(harness);
+                self.terminal_failure(format!("could not start steer turn: {error}"));
+                return;
+            }
+        };
+        let (new_turn, reservation) = pending.into_new_turn();
+        let turn_id = new_turn.turn_id.clone().unwrap_or_default();
+        let started = self
+            .store
+            .start_turn(self.thread_id.clone(), new_turn)
+            .await;
+        drop(reservation);
+        match started {
+            Ok(TurnStart::Created(started)) => {
+                self.start_claimed_with_harness(started, stored.summary.settings, Some(harness))
+                    .await;
+            }
+            Ok(TurnStart::Existing(started)) => {
+                if started.summary.status == TurnStatus::Running {
+                    self.start_claimed_with_harness(
+                        started,
+                        stored.summary.settings,
+                        Some(harness),
+                    )
+                    .await;
+                } else {
+                    let outcome = match self
+                        .store
+                        .turn_wait(self.thread_id.clone(), turn_id.clone())
+                        .await
+                    {
+                        Ok(crate::store::TurnWait::Finished(outcome)) => outcome,
+                        Ok(crate::store::TurnWait::Missing | crate::store::TurnWait::Active)
+                        | Err(_) => cancelled_outcome(),
+                    };
+                    self.waiters.resolve_turn(&turn_id, &outcome);
+                    self.execution = Execution::Warm(Warm {
+                        harness,
+                        pending: None,
+                    });
+                    self.settle_idle().await;
+                    Box::pin(self.maybe_start_child_wakeup()).await;
+                }
+            }
+            Err(StoreError::Conflict(message)) => {
+                tracing::debug!(%message, thread = %self.thread_id, "pending steer conflicted");
+                self.resolve_discarded(turn_id, cancelled_outcome());
+                self.execution = Execution::Warm(Warm {
+                    harness,
+                    pending: None,
+                });
+                self.settle_idle().await;
+                Box::pin(self.maybe_start_child_wakeup()).await;
+            }
+            Err(error) => {
+                self.resolve_discarded(turn_id, cancelled_outcome());
+                drop(harness);
+                self.terminal_failure(format!("could not start steer turn: {error}"));
+            }
         }
     }
 }

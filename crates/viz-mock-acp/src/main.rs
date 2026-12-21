@@ -5,6 +5,7 @@ mod forms;
 mod rpc;
 mod scenarios;
 mod session;
+mod steer;
 mod tools;
 mod triggers;
 

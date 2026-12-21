@@ -1,13 +1,11 @@
-//! Per-thread revisioned events and the in-process bot event bus.
+//! Per-thread revisioned events and the reliable in-process lifecycle bus.
 
-use tokio::sync::broadcast;
+use tokio::sync::{mpsc, oneshot};
 use viz_protocol::{
     Event, HarnessOption, SlashCommand, ThreadEvent, ThreadId, TurnId, TurnOutcome,
 };
 
 use super::Actor;
-
-const BUS_CAPACITY: usize = 512;
 
 /// One thread event and the actor revision it produced.
 #[derive(Debug, Clone)]
@@ -16,10 +14,10 @@ pub struct Revisioned {
     pub change: ThreadEvent,
 }
 
-/// In-process notifications consumed by bots without coupling the actor to
-/// bot delivery state.
-#[derive(Debug, Clone)]
-pub enum ThreadBusEvent {
+/// Reliable in-process notifications consumed by bots without coupling the
+/// actor to bot delivery state.
+#[derive(Debug)]
+pub enum ThreadLifecycleEvent {
     /// A turn started executing in its thread actor.
     TurnStarted {
         thread_id: ThreadId,
@@ -34,7 +32,12 @@ pub enum ThreadBusEvent {
         answer: Option<String>,
         error: Option<String>,
         reply_to: Option<String>,
+        /// Resolved after the bot-side home commit barrier, or immediately for
+        /// non-bot threads.
+        settled: Option<oneshot::Sender<()>>,
     },
+    /// The thread halted and can no longer run turns.
+    Halted { thread_id: ThreadId },
     /// A subagent thread's turn reached a terminal state.
     ChildFinished {
         child_thread_id: ThreadId,
@@ -44,34 +47,23 @@ pub enum ThreadBusEvent {
     },
 }
 
-/// Broadcast bus for bot-facing thread lifecycle events.
+/// Reliable sender half of the bot-facing thread lifecycle bus.
 #[derive(Debug, Clone)]
 pub struct ThreadBus {
-    sender: broadcast::Sender<ThreadBusEvent>,
+    sender: mpsc::UnboundedSender<ThreadLifecycleEvent>,
 }
 
 impl ThreadBus {
     #[must_use]
-    pub fn new() -> Self {
-        let (sender, _) = broadcast::channel(BUS_CAPACITY);
-        Self { sender }
+    pub fn new() -> (Self, mpsc::UnboundedReceiver<ThreadLifecycleEvent>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self { sender }, receiver)
     }
 
-    pub fn publish(&self, event: ThreadBusEvent) {
+    pub fn publish(&self, event: ThreadLifecycleEvent) {
         if self.sender.send(event).is_err() {
-            tracing::trace!("thread bus event dropped: no subscribers");
+            tracing::trace!("thread lifecycle event dropped: no subscriber");
         }
-    }
-
-    #[must_use]
-    pub fn subscribe(&self) -> broadcast::Receiver<ThreadBusEvent> {
-        self.sender.subscribe()
-    }
-}
-
-impl Default for ThreadBus {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -149,8 +141,8 @@ pub(super) fn turn_started(
     thread_id: &ThreadId,
     turn_id: &TurnId,
     reply_to: Option<&str>,
-) -> ThreadBusEvent {
-    ThreadBusEvent::TurnStarted {
+) -> ThreadLifecycleEvent {
+    ThreadLifecycleEvent::TurnStarted {
         thread_id: thread_id.clone(),
         turn_id: turn_id.clone(),
         reply_to: reply_to.map(str::to_owned),

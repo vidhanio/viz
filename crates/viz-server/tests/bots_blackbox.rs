@@ -16,12 +16,12 @@ use std::{
 };
 
 use common::{
-    Daemon, echo_harness, entries, init_home_repo, rpc_err, rpc_ok, send_turn, wait_turn,
-    wait_until,
+    Daemon, call, completed_answer_from, echo_harness, entries, init_home_repo, rpc_err, rpc_ok,
+    send_turn, thread_detail, wait_turn, wait_until,
 };
 use viz_protocol::{
-    EntryData, ErrorCode, Request, Response, ThreadId, Timer, TimerId, TurnOutcome, WaitOutcome,
-    methods,
+    EntryData, ErrorCode, Request, Response, SendOutcome, ThreadId, ThreadSettings, Timer, TimerId,
+    ToolStatus, TurnId, TurnOutcome, WaitOutcome, WorktreeMode, methods,
 };
 
 fn now_ms() -> i64 {
@@ -566,7 +566,7 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     fs::write(keeper_home.join(".git/index.lock"), "locked").expect("lock");
     let blocked = send_turn(&client, &keeper, "remember blocked", Vec::new()).await;
     await_completion(&client, &keeper, &blocked.id).await;
-    let detail = common::thread_detail(&client, &keeper).await;
+    let detail = thread_detail(&client, &keeper).await;
     assert_eq!(detail.summary.status, viz_protocol::ThreadStatus::Idle);
     assert!(
         !commit_exists(&keeper_home, &format!("Home turn {}", blocked.id)),
@@ -593,11 +593,7 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     server.shutdown().await;
 }
 
-async fn await_completion(
-    client: &viz_rpc::Client,
-    thread: &ThreadId,
-    turn: &viz_protocol::TurnId,
-) {
+async fn await_completion(client: &viz_rpc::Client, thread: &ThreadId, turn: &TurnId) {
     let outcome = wait_turn(client, thread, turn, 20_000).await;
     assert!(
         matches!(
@@ -633,14 +629,187 @@ async fn bot_settings_reach_the_home_thread() {
     let daemon = Daemon::new(&extra);
     let (server, client) = daemon.start().await;
     let home = home_thread(&client, "keeper").await;
-    let detail = common::thread_detail(&client, &home).await;
+    let detail = thread_detail(&client, &home).await;
     assert_eq!(detail.summary.settings.model.as_deref(), Some("deep"));
     assert_eq!(detail.summary.settings.thinking.as_deref(), Some("low"));
     let turn = send_turn(&client, &home, "settings", Vec::new()).await;
-    let answer = common::completed_answer_from(wait_turn(&client, &home, &turn.id, 20_000).await);
+    let answer = completed_answer_from(wait_turn(&client, &home, &turn.id, 20_000).await);
     assert!(
         answer.ends_with("mode=full-access model=deep thinking=low"),
         "{answer}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one busy-parent child completion workflow reads in order"
+)]
+async fn child_finish_while_parent_busy_defers_wakeup_without_steering() {
+    let extra = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let home = home_thread(&client, "keeper").await;
+    let gate = daemon.root.join("busy-child-tool");
+    let gate_text = gate.display().to_string();
+    let first = send_turn(
+        &client,
+        &home,
+        &format!("steer-tool {gate_text}"),
+        Vec::new(),
+    )
+    .await;
+    wait_until(Duration::from_secs(10), || {
+        let client = client.clone();
+        let home = home.clone();
+        async move {
+            entries(&client, &home).await.iter().any(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Tool(call)
+                        if call.title == "Steer tool" && call.status == ToolStatus::Running
+                )
+            })
+        }
+    })
+    .await;
+
+    let steer_id = TurnId::new();
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: home.clone(),
+            text: "pending steer while busy".to_owned(),
+            attachments: Vec::new(),
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+
+    let Response::Child(child) = rpc_ok(
+        &client,
+        Request::AgentSpawn(methods::AgentSpawn {
+            parent_id: home.clone(),
+            prompt: "child task".to_owned(),
+            title: Some("Busy Child".to_owned()),
+            env: None,
+            worktree: WorktreeMode::Inherit,
+            harness: Some("echo".to_owned()),
+            settings: ThreadSettings::default(),
+            dedup_key: None,
+        }),
+    )
+    .await
+    else {
+        panic!("expected child response");
+    };
+    let Response::Wait { outcome } = rpc_ok(
+        &client,
+        Request::ThreadWait(methods::ThreadWait {
+            id: child.child.thread_id.clone(),
+            timeout_ms: Some(20_000),
+        }),
+    )
+    .await
+    else {
+        panic!("expected wait response");
+    };
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "child turn outcome: {outcome:?}"
+    );
+    wait_until(Duration::from_secs(10), || {
+        let client = client.clone();
+        let home = home.clone();
+        async move {
+            entries(&client, &home)
+                .await
+                .iter()
+                .any(|entry| matches!(&entry.data, EntryData::TaskResult { .. }))
+        }
+    })
+    .await;
+
+    let detail = thread_detail(&client, &home).await;
+    assert_eq!(
+        detail.running_turn.expect("active parent turn").id,
+        first.id,
+        "child completion must not replace or steer the active turn"
+    );
+    assert!(
+        !std::path::Path::new(&format!("{gate_text}.early_cancel")).exists(),
+        "child completion must not cancel the open tool"
+    );
+    let before_release = entries(&client, &home).await;
+    assert!(before_release.iter().any(|entry| matches!(
+        &entry.data,
+        EntryData::Tool(call) if call.title == "Steer tool" && call.status == ToolStatus::Running
+    )));
+    assert!(before_release.iter().all(|entry| !matches!(
+        &entry.data,
+        EntryData::Prompt { text, .. }
+            if text == "pending steer while busy" || text.contains("Busy Child")
+    )));
+
+    fs::write(&gate, "go").expect("release parent tool");
+    let active_outcome = wait_turn(&client, &home, &first.id, 20_000).await;
+    assert!(
+        matches!(
+            active_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "active turn cancels after its tool completes: {active_outcome:?}"
+    );
+    let steered = completed_answer_from(wait_turn(&client, &home, &steer_id, 20_000).await);
+    assert_eq!(
+        steered, "echo: pending steer while busy",
+        "the pending user steer runs before the coalesced child wakeup"
+    );
+    wait_until(Duration::from_secs(20), || {
+        let client = client.clone();
+        let home = home.clone();
+        async move {
+            entries(&client, &home).await.iter().any(|entry| {
+                matches!(&entry.data, EntryData::Text { text } if text.contains("Busy Child"))
+            })
+        }
+    })
+    .await;
+    let final_entries = entries(&client, &home).await;
+    assert_eq!(
+        final_entries
+            .iter()
+            .filter(|entry| matches!(&entry.data, EntryData::TaskResult { .. }))
+            .count(),
+        1,
+        "one coalesced child completion entry"
+    );
+    let wakeup = final_entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            EntryData::Prompt { text, .. } if text.contains("Busy Child") => Some(text),
+            _ => None,
+        })
+        .expect("coalesced child wakeup prompt");
+    assert!(
+        wakeup.starts_with("Subagent \"Busy Child\" finished (completed):"),
+        "{wakeup}"
     );
     server.shutdown().await;
 }
