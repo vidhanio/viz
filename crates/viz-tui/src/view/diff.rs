@@ -7,7 +7,7 @@ use ratatui::{
 };
 use viz_app::presentation::{DiffKind, DiffLine, DiffPreview};
 
-use crate::view::text::{Ink, clip_spans, push_text, width_of, wrap_spans};
+use crate::view::text::{Ink, clip_spans, push_text, width_of, wrap_preformatted_spans};
 
 #[derive(Debug, Default)]
 pub(super) struct Rendered {
@@ -110,7 +110,7 @@ fn render_line(line: &DiffLine, width: usize, ink: &Ink) -> Vec<Line<'static>> {
     let paint = paint_for(line.kind, ink);
     let spans = content_spans(line, paint);
     let content_width = width.saturating_sub(2);
-    let wrapped = wrap_spans(&spans, content_width);
+    let wrapped = wrap_preformatted_spans(&spans, content_width);
     let gutter_style = Style::new().fg(paint.gutter_fg);
     let gutter_style = paint.base_bg.map_or(gutter_style, |background| {
         gutter_style.bg(background).add_modifier(Modifier::BOLD)
@@ -154,9 +154,17 @@ fn hunk_header(
 ) -> Line<'static> {
     let text = format!(
         "@@ -{},{} +{},{} @@",
-        old_start.saturating_add(1),
+        if old_len == 0 {
+            old_start
+        } else {
+            old_start.saturating_add(1)
+        },
         old_len,
-        new_start.saturating_add(1),
+        if new_len == 0 {
+            new_start
+        } else {
+            new_start.saturating_add(1)
+        },
         new_len
     );
     let style = Style::new().fg(ink.muted).bg(ink.surface);
@@ -357,10 +365,44 @@ mod tests {
                 .iter()
                 .any(|line| line_text(line).starts_with("+ new line"))
         );
+        assert!(
+            empty
+                .lines
+                .iter()
+                .any(|line| line_text(line).starts_with("@@ -0,0 +1,1 @@")),
+            "empty old file hunk header: {:?}",
+            empty.lines.iter().map(line_text).collect::<Vec<_>>()
+        );
         let narrow = render(&from("删除这一行内容", "新增这一行内容"), 5, None, &ink);
         for line in &narrow.lines {
             assert!(super::width_of(&line.spans) <= 5);
         }
+    }
+
+    #[test]
+    fn indentation_only_edits_preserve_whitespace() {
+        let ink = test_ink(Appearance::Dark);
+        let preview = diff_preview(
+            &ToolDiff {
+                path: "x.rs".into(),
+                old_text: "fn main() {\n  let x = 1;\n}\n".into(),
+                new_text: "fn main() {\n    let x = 1;\n}\n".into(),
+            },
+            Some("x.rs"),
+            60,
+        );
+        let rendered = render(&preview, 60, None, &ink);
+        let texts: Vec<String> = rendered.lines.iter().map(line_text).collect();
+        assert!(
+            texts.iter().any(|line| line.trim_end() == "-   let x = 1;"),
+            "two-space deletion must stay two spaces: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|line| line.trim_end() == "+     let x = 1;"),
+            "four-space insertion must stay four spaces: {texts:?}"
+        );
     }
 
     fn rgb(color: TestColor) -> Rgba {

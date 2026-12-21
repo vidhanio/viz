@@ -219,6 +219,8 @@ fn thought_and_tool_cards_expand_and_collapse_from_hit_targets_and_keyboard() {
             area: Rect::new(0, 0, 130, 40),
             hits: vec![(Rect::new(0, 0, 12, 1), Hit::Toggle(tool_entry.clone()))],
             max_scroll: 0,
+            context_rect: Rect::default(),
+            context_max_scroll: 0,
             form_safe: None,
         }),
         &fixture2.fleet,
@@ -477,6 +479,61 @@ fn entryless_turn_and_styles_remain_bounded() {
     );
     let rendered = texts(&document).join("\n");
     assert!(rendered.contains("failed"));
+}
+
+#[test]
+fn tool_card_honors_diff_path_title_dedupe_and_reserves_status_width() {
+    let fixture = Fixture::new();
+    let ink = test_ink(Appearance::Dark);
+    let images = Images::headless();
+    let context = build(&fixture, None, &images, &ink, 80);
+    let tool = ToolView {
+        entry_id: EntryId::new(),
+        title: "Edit executor.rs".into(),
+        kind: ToolKind::Edit,
+        status: ToolStatus::Completed,
+        command: None,
+        path: Some("src/a.rs".into()),
+        output: ToolOutputPreview::default(),
+        diff: DiffPreview {
+            path: Some("src/b.rs".into()),
+            ..DiffPreview::default()
+        },
+    };
+    let mut document = Document::default();
+    document.push_tool(&context, &tool);
+    let rendered = texts(&document);
+    let header = rendered.first().expect("header");
+    assert!(
+        header.contains("✎ Edit executor.rs") && !header.contains("Edit  Edit"),
+        "title verb duplication removed: {header:?}"
+    );
+    assert!(rendered.iter().any(|line| line.contains("src/a.rs")));
+    assert!(
+        rendered.iter().any(|line| line.contains("diff: src/b.rs")),
+        "secondary diff path rendered: {rendered:?}"
+    );
+
+    let long_title = format!("Edit {}", "very-long-file-name-".repeat(10));
+    let long_tool = ToolView {
+        entry_id: EntryId::new(),
+        title: long_title,
+        kind: ToolKind::Edit,
+        status: ToolStatus::Failed,
+        command: None,
+        path: None,
+        output: ToolOutputPreview::default(),
+        diff: DiffPreview::default(),
+    };
+    let narrow = build(&fixture, None, &images, &ink, 40);
+    let mut long_document = Document::default();
+    long_document.push_tool(&narrow, &long_tool);
+    let long_header = texts(&long_document)[0].clone();
+    assert!(long_header.contains("✗ error"), "{long_header:?}");
+    assert!(
+        unicode_width::UnicodeWidthStr::width(long_header.as_str()) <= 40,
+        "{long_header:?}"
+    );
 }
 
 mod tests_support {

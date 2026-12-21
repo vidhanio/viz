@@ -9,10 +9,14 @@ use viz_app::{
     timeline::{TimelineItem, TimelineModel},
 };
 
-use super::{App, Focus, Hit};
+use super::{App, DockPreference, Focus, Hit};
 use crate::{Effect, dialog::Dialog, view::dock_visible};
 
 impl App {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pointer dispatch maps every modal, hit target, drawer, and focus fallback in one match"
+    )]
     pub(super) fn click(&mut self, pos: Position, fleet: &FleetState) -> Vec<Effect> {
         let hit = self
             .geometry
@@ -45,23 +49,35 @@ impl App {
             (None, Some(Hit::Toggle(entry_id))) => self.toggle_entry(entry_id),
             (None, Some(Hit::Composer)) => self.focus = Focus::Composer,
             (None, _)
-                if self.focus == Focus::Context
-                    || self.geometry.area.width < 110 && self.focus == Focus::Sidebar =>
+                if !self.geometry.context_rect.is_empty()
+                    && self.geometry.context_rect.contains(pos) =>
             {
-                if self.geometry.area.width >= 110 {
+                self.focus = Focus::Context;
+            }
+            (None, _) if self.focus == Focus::Sidebar => {
+                let drawer = self.geometry.area.width.min(38);
+                let inside = self.geometry.area.width < 110
+                    && pos.x < self.geometry.area.x.saturating_add(drawer);
+                if !inside {
                     self.focus = Focus::Composer;
+                }
+            }
+            (None, _) if self.focus == Focus::Context => {
+                let inside = if self.geometry.context_rect.width > 0
+                    && self.geometry.context_rect.height > 0
+                {
+                    self.geometry.context_rect.contains(pos)
                 } else {
-                    let drawer = self.geometry.area.width.min(38);
-                    let inside = match self.focus {
-                        Focus::Sidebar => pos.x < self.geometry.area.x.saturating_add(drawer),
-                        Focus::Context => {
-                            pos.x >= self.geometry.area.right().saturating_sub(drawer)
-                        }
-                        Focus::Composer => false,
-                    };
-                    if !inside {
-                        self.focus = Focus::Composer;
-                    }
+                    self.geometry.area.width < 110
+                        && pos.x
+                            >= self
+                                .geometry
+                                .area
+                                .right()
+                                .saturating_sub(self.geometry.area.width.min(38))
+                };
+                if !inside {
+                    self.focus = Focus::Composer;
                 }
             }
             _ => {}
@@ -95,6 +111,7 @@ impl App {
                     self.steering.remove(&key);
                     self.expanded.remove(&key);
                     self.selected_entry = None;
+                    self.release_attachment_bookkeeping(&key);
                     let mut effects = self.switched();
                     effects.push(Effect::Close(key));
                     return effects;
@@ -153,6 +170,10 @@ impl App {
         self.selected_entry = Some(entry_id);
     }
 
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "panel toggles handle narrow drawers and responsive dock mutual exclusion in one place"
+    )]
     fn toggle_panel(&mut self, action: Action) {
         let width = self.geometry.area.width;
         if width < 110 {
@@ -174,25 +195,28 @@ impl App {
         let (left, right) = dock_visible(width, self.context, self.sidebar_dock);
         if action == Action::ToggleSidebar {
             if left {
-                self.sidebar_dock = Some(false);
+                self.sidebar_dock = DockPreference::Hidden;
                 if self.focus == Focus::Sidebar {
                     self.focus = Focus::Composer;
                 }
             } else {
-                self.sidebar_dock = Some(true);
+                self.sidebar_dock = DockPreference::Shown;
                 if width < 140 {
-                    self.context = Some(false);
+                    self.context = DockPreference::Hidden;
+                    if self.focus == Focus::Context {
+                        self.focus = Focus::Composer;
+                    }
                 }
             }
         } else if right {
-            self.context = Some(false);
-            if width < 140 && self.sidebar_dock == Some(false) {
-                self.sidebar_dock = None;
+            self.context = DockPreference::Hidden;
+            if self.focus == Focus::Context {
+                self.focus = Focus::Composer;
             }
         } else {
-            self.context = Some(true);
-            if width < 140 {
-                self.sidebar_dock = Some(false);
+            self.context = DockPreference::Shown;
+            if width < 140 && self.focus == Focus::Sidebar {
+                self.focus = Focus::Context;
             }
         }
     }

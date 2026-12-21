@@ -5,7 +5,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use viz_app::highlight::{HighlightSpan, highlight};
+use viz_app::highlight::{HighlightSpan, highlight_lines};
 
 use crate::view::text::{Ink, clip_spans, push_text, width_of};
 
@@ -64,7 +64,7 @@ pub(super) fn render(lang: &str, code: &str, width: usize, ink: &Ink) -> Vec<Lin
         let trimmed = lang.trim();
         if trimmed.is_empty() { "text" } else { trimmed }
     };
-    let highlighted = highlight(lang, code);
+    let highlighted = highlight_lines(lang, code);
     let source_lines: Vec<&str> = code.split('\n').collect();
     let line_count = highlighted.len().max(1);
     let mut lines = Vec::with_capacity(line_count + 2);

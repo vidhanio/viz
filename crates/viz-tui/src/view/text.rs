@@ -37,9 +37,7 @@ pub(super) fn push_text(out: &mut Vec<Span<'static>>, text: &str, style: Style) 
     if let Some(last) = out.last_mut()
         && last.style == style
     {
-        let mut merged = last.content.to_string();
-        merged.push_str(text);
-        last.content = merged.into();
+        last.content.to_mut().push_str(text);
         return;
     }
     out.push(Span::styled(text.to_owned(), style));
@@ -139,21 +137,18 @@ pub(super) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<
     let mut pending_width = 0_usize;
     let mut pending_glyphs: Vec<Glyph> = Vec::new();
 
-    let flush = |lines: &mut Vec<Vec<Span<'static>>>,
-                 line: &mut Vec<Span<'static>>,
-                 line_width: &mut usize| {
-        if *line_width > 0 || !lines.is_empty() {
-            lines.push(std::mem::take(line));
-        }
-        *line_width = 0;
-    };
-
-    for token in tokens {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
         match token {
             Token::Break => {
                 pending_width = 0;
                 pending_glyphs.clear();
-                flush(&mut lines, &mut line, &mut line_width);
+                if line_width > 0 || !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_width = 0;
+                } else if lines.is_empty() || tokens.peek().is_some() {
+                    lines.push(Vec::new());
+                }
             }
             Token::Space(glyphs) => {
                 // Only keep spaces that can trail non-empty content; they are
@@ -167,7 +162,8 @@ pub(super) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<
                 let word_width = glyph_width(&glyphs);
                 let total_with_pending = pending_width.saturating_add(word_width);
                 if line_width > 0 && line_width.saturating_add(total_with_pending) > width {
-                    flush(&mut lines, &mut line, &mut line_width);
+                    lines.push(std::mem::take(&mut line));
+                    line_width = 0;
                     pending_glyphs.clear();
                     pending_width = 0;
                 } else if line_width == 0 {
@@ -186,16 +182,14 @@ pub(super) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<
                         push_glyph(&mut line, glyph);
                         line_width = line_width.saturating_add(glyph.width);
                     }
-                    if line_width >= width {
-                        flush(&mut lines, &mut line, &mut line_width);
-                    }
                     continue;
                 }
                 // Long word: break at grapheme boundaries.
                 for glyph in &glyphs {
                     if glyph.width > width {
                         if line_width > 0 {
-                            flush(&mut lines, &mut line, &mut line_width);
+                            lines.push(std::mem::take(&mut line));
+                            line_width = 0;
                         }
                         let ellipsis = Glyph::new("…", glyph.style);
                         push_glyph(&mut line, &ellipsis);
@@ -203,13 +197,11 @@ pub(super) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<
                         continue;
                     }
                     if line_width.saturating_add(glyph.width) > width {
-                        flush(&mut lines, &mut line, &mut line_width);
+                        lines.push(std::mem::take(&mut line));
+                        line_width = 0;
                     }
                     push_glyph(&mut line, glyph);
                     line_width = line_width.saturating_add(glyph.width);
-                    if line_width >= width {
-                        flush(&mut lines, &mut line, &mut line_width);
-                    }
                 }
             }
         }
@@ -217,11 +209,51 @@ pub(super) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<
     if line_width > 0 || lines.is_empty() {
         lines.push(std::mem::take(&mut line));
     }
-    // A trailing forced break leaves a trailing empty visual line only when it
-    // was explicit mid-content; trim the empty tail introduced by final flush.
-    if lines.len() > 1 && lines.last().is_some_and(Vec::is_empty) {
-        let blank = lines.len() - 1;
-        lines.remove(blank);
+    lines
+}
+
+/// Wraps preformatted text without dropping or collapsing whitespace.
+///
+/// Every grapheme is preserved in order (leading/trailing spaces included) and
+/// lines break only at the width boundary or explicit newlines. Used for diff
+/// lines where indentation is semantically meaningful.
+pub(super) fn wrap_preformatted_spans(
+    spans: &[Span<'static>],
+    width: usize,
+) -> Vec<Vec<Span<'static>>> {
+    if width == 0 {
+        return vec![Vec::new()];
+    }
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut line: Vec<Span<'static>> = Vec::new();
+    let mut line_width = 0_usize;
+    for span in spans {
+        for grapheme in span.content.graphemes(true) {
+            if grapheme == "\n" {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+                continue;
+            }
+            let glyph_width = UnicodeWidthStr::width(grapheme);
+            if glyph_width > width {
+                if line_width > 0 {
+                    lines.push(std::mem::take(&mut line));
+                    line_width = 0;
+                }
+                push_text(&mut line, "…", span.style);
+                lines.push(std::mem::take(&mut line));
+                continue;
+            }
+            if line_width > 0 && line_width.saturating_add(glyph_width) > width {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+            }
+            push_text(&mut line, grapheme, span.style);
+            line_width = line_width.saturating_add(glyph_width);
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
     }
     lines
 }
@@ -276,7 +308,7 @@ mod tests {
     use ratatui::{style::Color, text::Span};
     use viz_app::theme::Appearance;
 
-    use super::{clip_spans, test_ink, width_of, wrap_spans};
+    use super::{clip_spans, test_ink, width_of, wrap_preformatted_spans, wrap_spans};
 
     fn plain(text: &str) -> Vec<Span<'static>> {
         vec![Span::raw(text.to_owned())]
@@ -348,5 +380,23 @@ mod tests {
             "he…"
         );
         assert_eq!(width_of(&clip_spans(&plain("hello"), 1)), 1);
+    }
+
+    #[test]
+    fn exact_width_followed_by_newline_does_not_insert_blank_row() {
+        let lines = wrap_spans(&plain("abcd\nef"), 4);
+        assert_eq!(line_texts(lines), vec!["abcd", "ef"]);
+        let double = wrap_spans(&plain("abcd\n\nef"), 4);
+        assert_eq!(line_texts(double), vec!["abcd", "", "ef"]);
+    }
+
+    #[test]
+    fn preformatted_wrapping_preserves_leading_trailing_and_inner_spaces() {
+        let lines = wrap_preformatted_spans(&plain("  two\n    four  "), 5);
+        assert_eq!(line_texts(lines), vec!["  two", "    f", "our  "]);
+        let exact = wrap_preformatted_spans(&plain("abcd"), 4);
+        assert_eq!(line_texts(exact), vec!["abcd"]);
+        let empty = wrap_preformatted_spans(&plain(""), 4);
+        assert_eq!(line_texts(empty), vec![""]);
     }
 }

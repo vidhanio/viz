@@ -1,4 +1,5 @@
 mod actions;
+mod feeds;
 #[cfg(test)]
 mod tests;
 
@@ -16,15 +17,17 @@ use tui_textarea::{TextArea, WrapMode};
 use viz_app::{
     EnvId, EnvState, FleetState, Tabs, ThreadKey,
     actions::Action,
-    protocol::{EntryData, EntryId, QuestionAnswer, SendOutcome, ThreadStatus, TurnId},
+    protocol::{EntryId, QuestionAnswer, SendOutcome, ThreadStatus, Timer, TurnId},
     theme::{Appearance, Roles, Scheme},
 };
 
+pub use self::feeds::bot_handle;
 use crate::{
     Effect, LaunchOrigin, Msg,
     dialog::{Choice, Dialog, DialogStack, Form},
     images::AttachmentKey,
     keymap::{self, Command},
+    msg::AttachmentOutcome,
     sidebar::{Sidebar, Target},
 };
 
@@ -47,11 +50,12 @@ pub enum Hit {
     Composer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttachmentState {
-    Pending,
-    Ready,
-    Failed,
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum DockPreference {
+    #[default]
+    Auto,
+    Shown,
+    Hidden,
 }
 
 #[derive(Debug)]
@@ -64,8 +68,9 @@ pub struct App {
     pub(crate) dialogs: DialogStack,
     pub(crate) sidebar: Sidebar,
     pub(crate) focus: Focus,
-    pub(crate) context: Option<bool>,
-    pub(crate) sidebar_dock: Option<bool>,
+    pub(crate) context: DockPreference,
+    pub(crate) sidebar_dock: DockPreference,
+    pub(crate) context_scroll: usize,
     geometry: crate::Geometry,
     pub(crate) scroll: usize,
     pub(crate) notice: String,
@@ -75,7 +80,12 @@ pub struct App {
     pub(crate) steering: BTreeMap<ThreadKey, TurnId>,
     pub(crate) expanded: BTreeMap<ThreadKey, BTreeSet<EntryId>>,
     pub(crate) selected_entry: Option<EntryId>,
-    attachments: BTreeMap<AttachmentKey, AttachmentState>,
+    pub(crate) inline_images: bool,
+    attachments_in_flight: BTreeSet<AttachmentKey>,
+    attachments_failed: BTreeSet<AttachmentKey>,
+    bot_timers: BTreeMap<(EnvId, String), Vec<Timer>>,
+    bot_timers_pending: BTreeSet<(EnvId, String)>,
+    bot_timers_failed: BTreeSet<(EnvId, String)>,
 }
 
 impl App {
@@ -92,8 +102,9 @@ impl App {
             dialogs: DialogStack::default(),
             sidebar: Sidebar::default(),
             focus: Focus::Composer,
-            context: None,
-            sidebar_dock: None,
+            context: DockPreference::Auto,
+            sidebar_dock: DockPreference::Auto,
+            context_scroll: 0,
             geometry: crate::Geometry::default(),
             scroll: 0,
             notice: String::new(),
@@ -103,7 +114,12 @@ impl App {
             steering: BTreeMap::new(),
             expanded: BTreeMap::new(),
             selected_entry: None,
-            attachments: BTreeMap::new(),
+            inline_images: true,
+            attachments_in_flight: BTreeSet::new(),
+            attachments_failed: BTreeSet::new(),
+            bot_timers: BTreeMap::new(),
+            bot_timers_pending: BTreeSet::new(),
+            bot_timers_failed: BTreeSet::new(),
         };
         app.restore("");
         app
@@ -161,17 +177,27 @@ impl App {
         }
         self.focus = Focus::Composer;
         self.scroll = 0;
+        self.context_scroll = 0;
         self.selected_entry = None;
+        if let Some(key) = self.active().cloned() {
+            self.clear_failed_attachments_for(&key);
+        }
         vec![Effect::Restore]
     }
 
     fn open(&mut self, key: ThreadKey, fleet: &FleetState) -> Vec<Effect> {
         let opened = self.tabs.open_or_focus(&key);
         let mut effects = self.switched();
+        self.clear_failed_attachments_for(&key);
+        if let Some(bot) = bot_handle(fleet, &key) {
+            let timer_key = (key.env.clone(), bot);
+            self.bot_timers_failed.remove(&timer_key);
+        }
         if opened || fleet.thread(&key).is_none() {
             effects.push(Effect::Open(key));
         }
         self.request_attachments(fleet, &mut effects);
+        self.request_bot_timers(fleet, &mut effects);
         effects
     }
 
@@ -240,8 +266,26 @@ impl App {
         match msg {
             Msg::Rendered(geometry) => {
                 self.scroll = self.scroll.min(geometry.max_scroll);
-                if geometry.area.width >= 110 && self.focus == Focus::Context {
+                self.context_scroll = self.context_scroll.min(geometry.context_max_scroll);
+                if self.focus == Focus::Context && geometry.context_rect.is_empty() {
                     self.focus = Focus::Composer;
+                }
+                let sidebar_hidden = self.focus == Focus::Sidebar
+                    && geometry.area.width >= 110
+                    && !crate::view::dock_visible(
+                        geometry.area.width,
+                        self.context,
+                        self.sidebar_dock,
+                    )
+                    .0;
+                if sidebar_hidden {
+                    let context_visible =
+                        geometry.context_rect.width > 0 && geometry.context_rect.height > 0;
+                    self.focus = if context_visible {
+                        Focus::Context
+                    } else {
+                        Focus::Composer
+                    };
                 }
                 self.geometry = geometry;
             }
@@ -249,6 +293,7 @@ impl App {
                 self.refresh(fleet);
                 let mut effects = Vec::new();
                 self.request_attachments(fleet, &mut effects);
+                self.request_bot_timers(fleet, &mut effects);
                 return effects;
             }
             Msg::Open(key) => return self.open(key, fleet),
@@ -265,14 +310,34 @@ impl App {
                 outcome,
             } => return self.answered(&key, &request_id, outcome),
             Msg::Sent { key, outcome, .. } => return self.sent(&key, outcome),
-            Msg::AttachmentLoaded { key, digest, ok } => {
-                let state = if ok {
-                    AttachmentState::Ready
-                } else {
-                    AttachmentState::Failed
-                };
-                self.attachments
-                    .insert(AttachmentKey::new(&key, digest), state);
+            Msg::AttachmentLoaded {
+                key,
+                digest,
+                outcome,
+            } => {
+                let attachment_key = AttachmentKey::new(&key, digest);
+                self.attachments_in_flight.remove(&attachment_key);
+                match outcome {
+                    AttachmentOutcome::Ready { .. } => {
+                        self.attachments_failed.remove(&attachment_key);
+                    }
+                    AttachmentOutcome::Failed(_) => {
+                        self.attachments_failed.insert(attachment_key);
+                    }
+                }
+            }
+            Msg::BotTimersLoaded { env, bot, result } => {
+                let timer_key = (env, bot);
+                self.bot_timers_pending.remove(&timer_key);
+                match result {
+                    Ok(timers) => {
+                        self.bot_timers_failed.remove(&timer_key);
+                        self.bot_timers.insert(timer_key, timers);
+                    }
+                    Err(_error) => {
+                        self.bot_timers_failed.insert(timer_key);
+                    }
+                }
             }
             Msg::Launched { result, .. } => {
                 self.launching = None;
@@ -292,42 +357,13 @@ impl App {
                     return self.click(pos, fleet);
                 }
                 if matches!(mouse.kind, Mouse::ScrollUp | Mouse::ScrollDown) {
-                    return self.wheel(mouse.kind == Mouse::ScrollUp, fleet);
+                    let pos = Position::new(mouse.column, mouse.row);
+                    return self.wheel(mouse.kind == Mouse::ScrollUp, pos, fleet);
                 }
             }
             Msg::Input(_) => {}
         }
         vec![]
-    }
-
-    fn request_attachments(&mut self, fleet: &FleetState, effects: &mut Vec<Effect>) {
-        let Some(key) = self.active().cloned() else {
-            return;
-        };
-        let Some(view) = fleet.thread(&key) else {
-            return;
-        };
-        for entry in view.entries() {
-            let EntryData::Prompt { attachments, .. } = &entry.data else {
-                continue;
-            };
-            for attachment in attachments {
-                if !attachment.mime.starts_with("image/") {
-                    continue;
-                }
-                let attachment_key = AttachmentKey::new(&key, attachment.digest.clone());
-                if self.attachments.contains_key(&attachment_key) {
-                    continue;
-                }
-                self.attachments
-                    .insert(attachment_key, AttachmentState::Pending);
-                effects.push(Effect::FetchAttachment {
-                    key: key.clone(),
-                    digest: attachment.digest.clone(),
-                    name: attachment.name.clone(),
-                });
-            }
-        }
     }
 
     fn startup_launch(&mut self) -> Vec<Effect> {
@@ -418,8 +454,16 @@ impl App {
         vec![]
     }
 
-    fn wheel(&mut self, up: bool, fleet: &FleetState) -> Vec<Effect> {
-        if self.dialogs.top().is_some() || self.focus == Focus::Sidebar {
+    fn wheel(&mut self, up: bool, pos: Position, fleet: &FleetState) -> Vec<Effect> {
+        if self.dialogs.top().is_some() {
+            let code = if up { Code::Up } else { Code::Down };
+            return self.key(KeyEvent::new(code, Mods::NONE), fleet);
+        }
+        if !self.geometry.context_rect.is_empty() && self.geometry.context_rect.contains(pos) {
+            self.scroll_context(up, 3);
+            return Vec::new();
+        }
+        if self.focus == Focus::Sidebar {
             let code = if up { Code::Up } else { Code::Down };
             return self.key(KeyEvent::new(code, Mods::NONE), fleet);
         }
@@ -427,6 +471,31 @@ impl App {
             return self.page(up, 3, fleet);
         }
         Vec::new()
+    }
+
+    fn scroll_context(&mut self, up: bool, amount: usize) {
+        let max = self.geometry.context_max_scroll;
+        if up {
+            self.context_scroll = self.context_scroll.saturating_sub(amount);
+        } else {
+            self.context_scroll = self.context_scroll.saturating_add(amount).min(max);
+        }
+    }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only vertical scroll keys are intercepted; all other keys pass through"
+    )]
+    fn context_scroll_key(&mut self, code: Code) -> bool {
+        let page = usize::from(self.geometry.area.height.saturating_sub(4).max(1));
+        match code {
+            Code::Up => self.scroll_context(true, 1),
+            Code::Down => self.scroll_context(false, 1),
+            Code::PageUp => self.scroll_context(true, page),
+            Code::PageDown => self.scroll_context(false, page),
+            _ => return false,
+        }
+        true
     }
 
     fn save(&self) -> Vec<Effect> {
@@ -503,6 +572,9 @@ impl App {
         }
         if self.focus == Focus::Sidebar && key.code == Code::Enter {
             return self.side_enter(fleet);
+        }
+        if self.focus == Focus::Context && self.context_scroll_key(key.code) {
+            return vec![];
         }
         if let Some(command) = keymap::lookup(key) {
             if self.geometry.area.width < 110

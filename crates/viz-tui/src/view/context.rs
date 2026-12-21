@@ -585,6 +585,7 @@ fn build_rows(
 /// Paints the right Context Panel with `ink` into `area`.
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "panel rendering takes explicit frame, area, context, fleet, image cache, appearance, ink, and hit sink"
 )]
 pub(super) fn render_panel(
@@ -595,8 +596,9 @@ pub(super) fn render_panel(
     images: &Images,
     appearance: Appearance,
     ink: &Ink,
+    scroll: usize,
     hits: &mut Vec<(Rect, Hit)>,
-) {
+) -> usize {
     frame.render_widget(Clear, area);
     frame.render_widget(
         Block::new()
@@ -608,27 +610,40 @@ pub(super) fn render_panel(
     );
     let inner = area.inner(Margin::new(2, 0));
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return 0;
     }
-    let rows = build_rows(
+    let mut content_width = inner.width;
+    let mut rows = build_rows(
         context,
         fleet,
         images,
         appearance,
         ink,
-        usize::from(inner.width),
+        usize::from(content_width),
     );
-    for (index, row) in rows.into_iter().enumerate() {
-        let Ok(offset) = u16::try_from(index) else {
+    let viewport = usize::from(inner.height);
+    let overflow = rows.len() > viewport;
+    if overflow && inner.width >= 2 {
+        content_width = inner.width.saturating_sub(1);
+        rows = build_rows(
+            context,
+            fleet,
+            images,
+            appearance,
+            ink,
+            usize::from(content_width),
+        );
+    }
+    let max_scroll = rows.len().saturating_sub(viewport);
+    let scroll = scroll.min(max_scroll);
+    for (visible_index, row) in rows.iter().skip(scroll).take(viewport).enumerate() {
+        let Ok(offset) = u16::try_from(visible_index) else {
             break;
         };
-        if offset >= inner.height {
-            break;
-        }
         let y = inner.y.saturating_add(offset);
-        let slot = Rect::new(inner.x, y, inner.width, 1);
+        let slot = Rect::new(inner.x, y, content_width, 1);
         if !row.spans.is_empty() {
-            frame.render_widget(Line::from(row.spans), slot);
+            frame.render_widget(Line::from(row.spans.clone()), slot);
         }
         if let Some(brand) = row.brand
             && let Some(protocol) = images.brand_protocol(brand.brand, appearance)
@@ -644,10 +659,37 @@ pub(super) fn render_panel(
                 );
             }
         }
-        if let Some(hit) = row.hit {
-            hits.push((slot, hit));
+        if let Some(hit) = &row.hit {
+            hits.push((slot, hit.clone()));
         }
     }
+    if overflow && inner.width >= 2 && max_scroll > 0 {
+        let bar_x = inner.x.saturating_add(content_width);
+        let height = viewport;
+        let thumb_len = ((height.saturating_mul(height)) / rows.len().max(1))
+            .max(1)
+            .min(height);
+        let thumb_start = scroll
+            .saturating_mul(height.saturating_sub(thumb_len))
+            .checked_div(max_scroll)
+            .unwrap_or(0);
+        for offset in 0..height {
+            let (symbol, style) =
+                if offset >= thumb_start && offset < thumb_start.saturating_add(thumb_len) {
+                    ("┃", Style::new().fg(ink.muted))
+                } else {
+                    ("│", Style::new().fg(ink.hairline))
+                };
+            let Ok(row_offset) = u16::try_from(offset) else {
+                break;
+            };
+            frame.render_widget(
+                Line::from(Span::styled(symbol, style)),
+                Rect::new(bar_x, inner.y.saturating_add(row_offset), 1, 1),
+            );
+        }
+    }
+    max_scroll
 }
 
 #[cfg(test)]

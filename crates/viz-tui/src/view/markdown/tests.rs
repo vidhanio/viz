@@ -291,3 +291,75 @@ fn all_builtin_schemes_keep_markdown_code_legible() {
         }
     }
 }
+
+#[test]
+fn tight_lists_keep_one_inline_run_and_task_markers_are_direct_only() {
+    let ink = test_ink(Appearance::Dark);
+    let lines = render(
+        "- **bold** and `code` and *italic*\n- parent\n  - [x] child\n- [ ] own task\n",
+        80,
+        &ink,
+    );
+    assert_bounded(&lines, 80);
+    let rendered = texts(&lines);
+    let styled = lines
+        .iter()
+        .find(|line| line_text(line).contains("bold"))
+        .expect("bold list line");
+    let line_text_value = line_text(styled);
+    assert!(line_text_value.contains("bold"), "{line_text_value}");
+    assert!(line_text_value.contains("code"), "{line_text_value}");
+    assert!(line_text_value.contains("italic"), "{line_text_value}");
+    assert!(
+        styled.spans.iter().any(|span| {
+            span.content.contains("bold") && span.style.add_modifier.contains(Modifier::BOLD)
+        }),
+        "bold style preserved in inline run: {styled:?}"
+    );
+    assert!(
+        styled
+            .spans
+            .iter()
+            .any(|span| span.content.contains("code") && span.style.bg == Some(ink.surface)),
+        "inline code style preserved: {styled:?}"
+    );
+    assert!(rendered.iter().any(|line| line.contains("☑ child")));
+    assert!(rendered.iter().any(|line| line.contains("☐ own task")));
+    assert!(
+        rendered.iter().any(|line| line.contains("• parent")),
+        "nested task marker must not mark its parent: {rendered:?}"
+    );
+    assert!(
+        !rendered
+            .iter()
+            .any(|line| line.contains("☐ parent") || line.contains("☑ parent")),
+        "sub-lists must not leak task markers upward: {rendered:?}"
+    );
+}
+
+#[test]
+fn deeply_nested_markdown_is_bounded_and_does_not_overflow() {
+    let ink = test_ink(Appearance::Dark);
+    let source = format!("{}deep thought", "> ".repeat(200));
+    let lines = render(&source, 220, &ink);
+    assert_bounded(&lines, 220);
+    assert!(texts(&lines).join("\n").contains("deep thought"));
+    let list = format!("- {}", "**nested** ".repeat(100));
+    let lines = render(&list, 30, &ink);
+    assert_bounded(&lines, 30);
+}
+
+#[test]
+fn compact_cjk_table_shrinks_padding_before_crushing_wide_characters() {
+    let ink = test_ink(Appearance::Dark);
+    let source = "| 名称 | 状态 |\n|---|---|\n| 你好世界 | 完成 |\n";
+    let lines = render(source, 9, &ink);
+    assert_bounded(&lines, 9);
+    let text = texts(&lines).join("\n");
+    assert!(
+        !text.contains('…'),
+        "wide chars must not be crushed: {text}"
+    );
+    assert!(text.contains("你好世界") || (text.contains("你好") && text.contains("世界")));
+    assert!(text.contains('┌') && text.contains('└'));
+}

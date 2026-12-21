@@ -51,6 +51,10 @@ pub struct TestDaemon {
 
 impl TestDaemon {
     pub async fn start(environment: &str) -> Self {
+        Self::start_with_extra(environment, "").await
+    }
+
+    pub async fn start_with_extra(environment: &str, extra_toml: &str) -> Self {
         let dir = SandboxDir::ephemeral().expect("sandbox");
         let work = dir.work_dir();
         fs::create_dir_all(&work).expect("work dir");
@@ -59,6 +63,7 @@ impl TestDaemon {
             .harness(mock_acp_harness("echo", "Echo", &[]))
             .default_harness("echo")
             .probe_settle_ms(20)
+            .extra_toml(extra_toml)
             .build()
             .write(&config)
             .expect("write server config");
@@ -90,6 +95,17 @@ impl TestDaemon {
     }
 
     pub async fn launch(&self, cwd: &Path, title: &str, prompt: Option<&str>) -> ThreadId {
+        self.launch_with_attachments(cwd, title, prompt, Vec::new())
+            .await
+    }
+
+    pub async fn launch_with_attachments(
+        &self,
+        cwd: &Path,
+        title: &str,
+        prompt: Option<&str>,
+        attachments: Vec<AttachmentInput>,
+    ) -> ThreadId {
         let request = methods::ThreadLaunch {
             cwd: cwd.to_string_lossy().into_owned(),
             parent: None,
@@ -100,7 +116,7 @@ impl TestDaemon {
             harness: Some("echo".into()),
             settings: ThreadSettings::default(),
             prompt: prompt.map(ToOwned::to_owned),
-            attachments: Vec::<AttachmentInput>::new(),
+            attachments,
         };
         self.client
             .call(request)
@@ -108,6 +124,34 @@ impl TestDaemon {
             .expect("launch thread")
             .summary
             .id
+    }
+
+    pub async fn bot_home(&self, handle: &str) -> ThreadId {
+        let snapshot = self
+            .client
+            .call(methods::WorkspaceSnapshot)
+            .await
+            .expect("workspace snapshot");
+        snapshot
+            .bots
+            .into_iter()
+            .find(|bot| bot.handle == handle)
+            .expect("configured bot")
+            .home_thread
+    }
+
+    pub async fn remind(&self, bot: &str, due_at: i64, prompt: &str) {
+        let _timer = self
+            .client
+            .call(methods::BotRemind {
+                bot: bot.to_owned(),
+                due_at,
+                recurrence: None,
+                prompt: prompt.to_owned(),
+                reply_to: None,
+            })
+            .await
+            .expect("create timer");
     }
 
     pub async fn thread(&self, id: &ThreadId) -> ThreadDetail {
@@ -313,13 +357,42 @@ impl TuiHarness {
     where
         E: FnMut(&str) -> io::Result<io::Result<String>> + Send + 'static,
     {
+        Self::start_with_editor_and_images(
+            config,
+            initial_env,
+            thread,
+            prompt,
+            width,
+            height,
+            editor,
+            viz_tui::Images::headless(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test harness seam mirrors the runtime seam with explicit image cache"
+    )]
+    pub fn start_with_editor_and_images<E>(
+        config: PathBuf,
+        initial_env: EnvId,
+        thread: Option<ThreadId>,
+        prompt: Option<String>,
+        width: u16,
+        height: u16,
+        editor: E,
+        images: viz_tui::Images,
+    ) -> Self
+    where
+        E: FnMut(&str) -> io::Result<io::Result<String>> + Send + 'static,
+    {
         let (events_tx, events_rx) = mpsc::unbounded_channel::<io::Result<Event>>();
         let (frames_tx, frames_rx) = mpsc::unbounded_channel::<Frame>();
         let backend = CaptureBackend::new(width, height, frames_tx);
         let stream = futures_util::stream::unfold(events_rx, |mut rx| async move {
             rx.recv().await.map(|event| (event, rx))
         });
-        let task = tokio::spawn(viz_tui::run_with(
+        let task = tokio::spawn(viz_tui::run_with_images(
             Some(config),
             initial_env,
             thread,
@@ -327,6 +400,7 @@ impl TuiHarness {
             backend,
             stream,
             editor,
+            images,
         ));
         Self {
             events: Some(events_tx),
@@ -334,6 +408,27 @@ impl TuiHarness {
             task: Some(task),
             last: None,
         }
+    }
+
+    pub fn start_with_images(
+        config: PathBuf,
+        initial_env: EnvId,
+        thread: Option<ThreadId>,
+        prompt: Option<String>,
+        width: u16,
+        height: u16,
+        images: viz_tui::Images,
+    ) -> Self {
+        Self::start_with_editor_and_images(
+            config,
+            initial_env,
+            thread,
+            prompt,
+            width,
+            height,
+            |text| Ok(Ok(text.to_owned())),
+            images,
+        )
     }
 
     pub fn key(&self, code: KeyCode) {

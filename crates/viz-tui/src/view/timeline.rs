@@ -21,7 +21,7 @@ mod style;
 use self::style::{align_header, bar, kind_look, outcome_status, tool_status};
 use super::{
     diff, markdown, plan,
-    text::{Ink, clip_spans, push_text, wrap_spans},
+    text::{Ink, clip_spans, push_text, width_of, wrap_spans},
 };
 use crate::{
     App,
@@ -216,7 +216,9 @@ impl Document {
             let is_image = attachment.mime.starts_with("image/");
             if is_image && let Some(key) = context.key {
                 let attachment_key = AttachmentKey::new(key, attachment.digest.clone());
-                if let Some(protocol) = context.images.attachment_protocol(&attachment_key) {
+                if let Some(asset) = context.images.attachment(&attachment_key)
+                    && let Some(protocol) = asset.protocol()
+                {
                     let height = protocol.size().height.max(1);
                     image_rows.push((attachment_key, attachment.name.clone(), height));
                     continue;
@@ -464,18 +466,22 @@ impl Document {
         } else {
             Style::new().fg(ink.muted)
         };
+        let title = tool.title_text();
+        let title_has_verb = title.is_some_and(|title| starts_with_kind_verb(title, look.label));
         let mut left = vec![
             Span::styled(if expanded { "▾ " } else { "▸ " }, arrow_style),
             Span::styled(
                 format!("{} ", look.glyph),
                 Style::new().fg(look.color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
+        ];
+        if !title_has_verb {
+            left.push(Span::styled(
                 format!("{}  ", look.label),
                 Style::new().fg(look.color).add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if let Some(title) = tool.title_text() {
+            ));
+        }
+        if let Some(title) = title {
             push_text(&mut left, title, Style::new().fg(ink.text_strong));
         }
         let (status_glyph, status_label, status_color) = tool_status(tool.status, ink);
@@ -513,6 +519,18 @@ impl Document {
                 path.clone(),
                 Style::new().fg(ink.text_secondary),
             )];
+            self.push_card_wrapped(bar_style, &spans, content_width, context.width);
+        }
+        if let Some(diff_path) = tool
+            .diff
+            .path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty() && Some(*path) != tool.path.as_deref())
+        {
+            let spans = vec![
+                Span::styled("diff: ", Style::new().fg(ink.muted)),
+                Span::styled(diff_path.to_owned(), Style::new().fg(ink.text_secondary)),
+            ];
             self.push_card_wrapped(bar_style, &spans, content_width, context.width);
         }
 
@@ -574,6 +592,36 @@ impl Document {
             }
         }
     }
+}
+
+fn starts_with_kind_verb(title: &str, label: &str) -> bool {
+    title.len() >= label.len()
+        && title.is_char_boundary(label.len())
+        && title[..label.len()].eq_ignore_ascii_case(label)
+        && title[label.len()..]
+            .chars()
+            .next()
+            .is_none_or(|character| character.is_whitespace() || character == ':')
+}
+
+fn image_fallback_line(name: &str, width: usize, ink: &Ink) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let border = Style::new().fg(ink.hairline);
+    let label = format!(" [image: {name}] ");
+    let mut spans = vec![
+        Span::styled("╭─", border),
+        Span::styled(label.clone(), Style::new().fg(ink.info)),
+    ];
+    let used = width_of(&[
+        Span::styled("╭─", border),
+        Span::styled(label, Style::new()),
+    ]);
+    let fill = width.saturating_sub(1).saturating_sub(used);
+    push_text(&mut spans, &"─".repeat(fill), border);
+    push_text(&mut spans, "╮", border);
+    Line::from(clip_spans(&spans, width))
 }
 
 impl App {
@@ -639,24 +687,28 @@ impl App {
                     }
                     frame.render_widget(Line::from(spans.clone()), rect);
                 }
-                VisualRow::Image { key, name, .. } => {
-                    if let Some(protocol) = images.attachment_protocol(key) {
+                VisualRow::Image { key, name, height } => {
+                    let full_height = usize::from(*height);
+                    let row_end = start.saturating_add(full_height);
+                    let viewport_end = offset.saturating_add(viewport_height);
+                    let full_visible = start >= offset && row_end <= viewport_end;
+                    if full_visible
+                        && let Some(asset) = images.attachment(key)
+                        && let Some(protocol) = asset.protocol()
+                    {
                         let size = protocol.size();
                         let width = size.width.min(rect.width);
-                        let height = size.height.min(rect.height);
-                        if width > 0 && height > 0 {
+                        let widget_height = size.height.min(rect.height);
+                        if width > 0 && widget_height > 0 {
                             frame.render_widget(
                                 ratatui_image::Image::new(protocol).allow_clipping(true),
-                                Rect::new(rect.x, rect.y, width, height),
+                                Rect::new(rect.x, rect.y, width, widget_height),
                             );
                         }
                     } else {
                         frame.render_widget(
-                            Line::from(Span::styled(
-                                format!("[image: {name}]"),
-                                Style::new().fg(self.roles.info),
-                            )),
-                            rect,
+                            image_fallback_line(name, usize::from(rect.width), &self.roles),
+                            Rect::new(rect.x, rect.y, rect.width, 1),
                         );
                     }
                 }

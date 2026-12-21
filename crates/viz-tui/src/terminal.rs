@@ -12,6 +12,8 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
+use crate::probe::ProbePlan;
+
 trait Ops: std::fmt::Debug + Send {
     fn enable_raw_mode(&mut self) -> io::Result<()>;
     fn disable_raw_mode(&mut self) -> io::Result<()>;
@@ -98,8 +100,9 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    pub fn enter() -> io::Result<Self> {
-        let kitty = io::stdin().is_terminal()
+    pub fn enter(probe: ProbePlan) -> io::Result<Self> {
+        let kitty = probe.allows_queries()
+            && io::stdin().is_terminal()
             && io::stdout().is_terminal()
             && matches!(terminal::supports_keyboard_enhancement(), Ok(true));
         let mut guard = Self::with_ops(Box::new(RealOps), kitty);

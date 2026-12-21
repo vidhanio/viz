@@ -102,16 +102,19 @@ pub(super) fn align_header(
         return Vec::new();
     }
     let right_width = width_of(&right);
-    let left_clipped = clip_spans(left, width);
+    if right_width == 0 {
+        return clip_spans(left, width);
+    }
+    if right_width >= width {
+        return clip_spans(&right, width);
+    }
+    let left_budget = width.saturating_sub(right_width).saturating_sub(1);
+    let left_clipped = clip_spans(left, left_budget);
     let left_width = width_of(&left_clipped);
     let mut spans = left_clipped;
-    if left_width.saturating_add(right_width).saturating_add(1) <= width {
-        let fill = width - left_width - right_width;
-        if fill > 0 {
-            push_text(&mut spans, &" ".repeat(fill), fill_style(background));
-        }
-    } else {
-        push_text(&mut spans, " ", fill_style(background));
+    let fill = width.saturating_sub(left_width).saturating_sub(right_width);
+    if fill > 0 {
+        push_text(&mut spans, &" ".repeat(fill), fill_style(background));
     }
     spans.extend(right);
     clip_spans(&spans, width)

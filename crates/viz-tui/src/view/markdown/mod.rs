@@ -40,6 +40,14 @@ struct ListItem {
 
 type TableRow = Vec<Vec<Span<'static>>>;
 
+const MAX_MARKDOWN_DEPTH: usize = 32;
+
+struct Frame {
+    tag: Tag<'static>,
+    children: Vec<Node>,
+    keep: bool,
+}
+
 #[derive(Debug, Clone)]
 enum Block {
     Heading {
@@ -72,24 +80,44 @@ fn options() -> Options {
     options
 }
 
-fn push_node(stack: &mut [(Tag<'static>, Vec<Node>)], roots: &mut Vec<Node>, node: Node) {
-    if let Some((_, children)) = stack.last_mut() {
-        children.push(node);
+fn push_node(stack: &mut [Frame], roots: &mut Vec<Node>, node: Node) {
+    if let Some(frame) = stack.last_mut() {
+        frame.children.push(node);
     } else {
         roots.push(node);
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "capped parse tree construction keeps every pulldown event mapping together"
+)]
 fn parse_tree(source: &str) -> Vec<Node> {
-    let mut stack: Vec<(Tag<'static>, Vec<Node>)> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
     let mut roots: Vec<Node> = Vec::new();
     for event in Parser::new_ext(source, options()) {
         match event {
-            Event::Start(tag) => stack.push((tag.into_static(), Vec::new())),
+            Event::Start(tag) => {
+                let keep = stack.len() < MAX_MARKDOWN_DEPTH;
+                stack.push(Frame {
+                    tag: tag.into_static(),
+                    children: Vec::new(),
+                    keep,
+                });
+            }
             Event::End(_) => {
-                if let Some((tag, children)) = stack.pop() {
-                    let node = Node::Element { tag, children };
-                    push_node(&mut stack, &mut roots, node);
+                if let Some(frame) = stack.pop() {
+                    if frame.keep {
+                        let node = Node::Element {
+                            tag: frame.tag,
+                            children: frame.children,
+                        };
+                        push_node(&mut stack, &mut roots, node);
+                    } else if let Some(parent) = stack.last_mut() {
+                        parent.children.extend(frame.children);
+                    } else {
+                        roots.extend(frame.children);
+                    }
                 }
             }
             Event::Text(text)
@@ -117,8 +145,21 @@ fn parse_tree(source: &str) -> Vec<Node> {
             }
         }
     }
-    while let Some((tag, children)) = stack.pop() {
-        push_node(&mut stack, &mut roots, Node::Element { tag, children });
+    while let Some(frame) = stack.pop() {
+        if frame.keep {
+            push_node(
+                &mut stack,
+                &mut roots,
+                Node::Element {
+                    tag: frame.tag,
+                    children: frame.children,
+                },
+            );
+        } else if let Some(parent) = stack.last_mut() {
+            parent.children.extend(frame.children);
+        } else {
+            roots.extend(frame.children);
+        }
     }
     roots
 }
@@ -138,16 +179,29 @@ fn collect_plain_text(nodes: &[Node]) -> String {
     out
 }
 
-fn find_task_marker(nodes: &[Node]) -> Option<bool> {
+fn direct_task_marker(nodes: &[Node]) -> Option<bool> {
     for node in nodes {
         match node {
             Node::TaskListMarker(checked) => return Some(*checked),
-            Node::Element { children, .. } => {
-                if let Some(checked) = find_task_marker(children) {
+            Node::Element {
+                tag: Tag::Paragraph,
+                children,
+            } => {
+                if let Some(checked) = children.iter().find_map(|child| match child {
+                    Node::TaskListMarker(checked) => Some(*checked),
+                    Node::Text(_)
+                    | Node::Code(_)
+                    | Node::SoftBreak
+                    | Node::HardBreak
+                    | Node::Element { .. }
+                    | Node::Rule
+                    | Node::FootnoteReference(_) => None,
+                }) {
                     return Some(checked);
                 }
             }
-            Node::Text(_)
+            Node::Element { .. }
+            | Node::Text(_)
             | Node::Code(_)
             | Node::SoftBreak
             | Node::HardBreak
@@ -177,116 +231,150 @@ fn heading_style(level: HeadingLevel, ink: &Ink) -> Style {
     }
 }
 
+const fn is_block_node(node: &Node) -> bool {
+    match node {
+        Node::Rule => true,
+        Node::Element { tag, .. } => matches!(
+            tag,
+            Tag::Paragraph
+                | Tag::Heading { .. }
+                | Tag::CodeBlock(_)
+                | Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Item
+                | Tag::Table(_)
+                | Tag::HtmlBlock
+                | Tag::MetadataBlock(_)
+                | Tag::FootnoteDefinition(_)
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition
+        ),
+        Node::Text(_)
+        | Node::Code(_)
+        | Node::SoftBreak
+        | Node::HardBreak
+        | Node::TaskListMarker(_)
+        | Node::FootnoteReference(_) => false,
+    }
+}
+
+fn flush_pending(blocks: &mut Vec<Block>, pending: &mut Vec<Span<'static>>) {
+    if pending.iter().any(|span| !span.content.trim().is_empty()) {
+        blocks.push(Block::Paragraph(std::mem::take(pending)));
+    } else {
+        pending.clear();
+    }
+}
+
 struct Converter<'a> {
     ink: &'a Ink,
 }
 
 impl Converter<'_> {
+    fn blocks(&self, nodes: &[Node], base: Style) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let mut pending: Vec<Span<'static>> = Vec::new();
+        for node in nodes {
+            if is_block_node(node) {
+                flush_pending(&mut blocks, &mut pending);
+                self.push_block(node, base, &mut blocks);
+            } else {
+                self.walk_inlines(std::slice::from_ref(node), base, &mut pending);
+            }
+        }
+        flush_pending(&mut blocks, &mut pending);
+        blocks
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one block converter keeps every pulldown block tag in one exhaustive match"
     )]
-    fn blocks(&self, nodes: &[Node], base: Style) -> Vec<Block> {
-        let mut blocks = Vec::new();
-        for node in nodes {
-            match node {
-                Node::Element { tag, children } => match tag {
-                    Tag::Heading { level, .. } => {
-                        let style = heading_style(*level, self.ink);
-                        blocks.push(Block::Heading {
-                            spans: self.inlines(children, style),
-                        });
-                    }
-                    Tag::CodeBlock(kind) => {
-                        let lang = match kind {
-                            CodeBlockKind::Fenced(info) => info
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or_default()
-                                .to_owned(),
-                            CodeBlockKind::Indented => String::new(),
-                        };
-                        let raw = collect_plain_text(children);
-                        let code = raw.strip_suffix('\n').unwrap_or(&raw).to_owned();
-                        blocks.push(Block::Code { lang, code });
-                    }
-                    Tag::BlockQuote(_) => {
-                        let quote_base = Style::new()
-                            .fg(self.ink.text_secondary)
-                            .add_modifier(Modifier::ITALIC);
-                        blocks.push(Block::Quote(self.blocks(children, quote_base)));
-                    }
-                    Tag::List(start) => {
-                        blocks.push(Block::List {
-                            start: *start,
-                            items: self.list_items(children, base),
-                        });
-                    }
-                    Tag::Table(alignments) => {
-                        let (header, rows) = self.table_parts(children, base);
-                        blocks.push(Block::Table {
-                            alignments: alignments.clone(),
-                            header,
-                            rows,
-                        });
-                    }
-                    Tag::HtmlBlock | Tag::MetadataBlock(_) => {
-                        let text = collect_plain_text(children);
-                        if !text.trim().is_empty() {
-                            blocks.push(Block::Paragraph(vec![Span::styled(text, base)]));
-                        }
-                    }
-                    Tag::FootnoteDefinition(label) => {
-                        let mut spans = vec![Span::styled(
-                            format!("[^{label}] "),
-                            Style::new().fg(self.ink.accent_text),
-                        )];
-                        spans.extend(self.inlines(children, base));
-                        blocks.push(Block::Paragraph(spans));
-                    }
-                    Tag::Item => {
-                        blocks.extend(self.blocks(children, base));
-                    }
-                    Tag::Paragraph
-                    | Tag::Emphasis
-                    | Tag::Strong
-                    | Tag::Strikethrough
-                    | Tag::Superscript
-                    | Tag::Subscript
-                    | Tag::Link { .. }
-                    | Tag::Image { .. }
-                    | Tag::TableHead
-                    | Tag::TableRow
-                    | Tag::TableCell
-                    | Tag::DefinitionList
-                    | Tag::DefinitionListTitle
-                    | Tag::DefinitionListDefinition => {
-                        blocks.push(Block::Paragraph(self.inlines(children, base)));
-                    }
-                },
-                Node::Text(text) => {
+    fn push_block(&self, node: &Node, base: Style, blocks: &mut Vec<Block>) {
+        match node {
+            Node::Element { tag, children } => match tag {
+                Tag::Heading { level, .. } => {
+                    let style = heading_style(*level, self.ink);
+                    blocks.push(Block::Heading {
+                        spans: self.inlines(children, style),
+                    });
+                }
+                Tag::CodeBlock(kind) => {
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    let raw = collect_plain_text(children);
+                    let code = raw.strip_suffix('\n').unwrap_or(&raw).to_owned();
+                    blocks.push(Block::Code { lang, code });
+                }
+                Tag::BlockQuote(_) => {
+                    let quote_base = Style::new()
+                        .fg(self.ink.text_secondary)
+                        .add_modifier(Modifier::ITALIC);
+                    blocks.push(Block::Quote(self.blocks(children, quote_base)));
+                }
+                Tag::List(start) => {
+                    blocks.push(Block::List {
+                        start: *start,
+                        items: self.list_items(children, base),
+                    });
+                }
+                Tag::Table(alignments) => {
+                    let (header, rows) = self.table_parts(children, base);
+                    blocks.push(Block::Table {
+                        alignments: alignments.clone(),
+                        header,
+                        rows,
+                    });
+                }
+                Tag::HtmlBlock | Tag::MetadataBlock(_) => {
+                    let text = collect_plain_text(children);
                     if !text.trim().is_empty() {
-                        blocks.push(Block::Paragraph(
-                            self.inlines(std::slice::from_ref(node), base),
-                        ));
+                        blocks.push(Block::Paragraph(vec![Span::styled(text, base)]));
                     }
                 }
-                Node::Code(_) => {
-                    blocks.push(Block::Paragraph(
-                        self.inlines(std::slice::from_ref(node), base),
-                    ));
+                Tag::FootnoteDefinition(label) => {
+                    let mut spans = vec![Span::styled(
+                        format!("[^{label}] "),
+                        Style::new().fg(self.ink.accent_text),
+                    )];
+                    spans.extend(self.inlines(children, base));
+                    blocks.push(Block::Paragraph(spans));
                 }
-                Node::Rule => blocks.push(Block::Rule),
-                Node::SoftBreak | Node::HardBreak | Node::TaskListMarker(_) => {}
-                Node::FootnoteReference(label) => {
-                    blocks.push(Block::Paragraph(vec![Span::styled(
-                        format!("[{label}]"),
-                        base,
-                    )]));
+                Tag::Item
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition => {
+                    blocks.extend(self.blocks(children, base));
                 }
-            }
+                Tag::Paragraph
+                | Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. }
+                | Tag::Image { .. }
+                | Tag::TableHead
+                | Tag::TableRow
+                | Tag::TableCell => {
+                    blocks.push(Block::Paragraph(self.inlines(children, base)));
+                }
+            },
+            Node::Rule => blocks.push(Block::Rule),
+            Node::Text(_)
+            | Node::Code(_)
+            | Node::SoftBreak
+            | Node::HardBreak
+            | Node::TaskListMarker(_)
+            | Node::FootnoteReference(_) => {}
         }
-        blocks
     }
 
     fn list_items(&self, nodes: &[Node], base: Style) -> Vec<ListItem> {
@@ -300,7 +388,7 @@ impl Converter<'_> {
                 continue;
             };
             items.push(ListItem {
-                task: find_task_marker(children),
+                task: direct_task_marker(children),
                 blocks: self.blocks(children, base),
             });
         }
@@ -467,6 +555,9 @@ impl Renderer<'_> {
     }
 
     fn render_blocks(&self, blocks: &[Block], width: usize, depth: usize) -> Vec<Line<'static>> {
+        if depth > MAX_MARKDOWN_DEPTH {
+            return Vec::new();
+        }
         let mut lines = Vec::new();
         for block in blocks {
             let rendered = self.render_block(block, width, depth);
@@ -496,7 +587,8 @@ impl Renderer<'_> {
                 }
             }
             Block::Quote(blocks) => {
-                let inner = self.render_blocks(blocks, width.saturating_sub(2), depth);
+                let inner =
+                    self.render_blocks(blocks, width.saturating_sub(2), depth.saturating_add(1));
                 let prefix = Style::new().fg(self.ink.hairline);
                 inner
                     .into_iter()

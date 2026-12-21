@@ -6,6 +6,8 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr;
 
 use crate::view::text::{Ink, clip_spans, push_text, width_of, wrap_spans};
 
@@ -47,98 +49,112 @@ fn natural_widths(
     widths
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "table column widths are small positive UI integers fitting f64 exactly"
-)]
-fn proportional_base(width: usize, available: usize, total: usize) -> usize {
-    let share = (width as f64 * available as f64 / total as f64).floor();
-    let base = if share.is_finite() && share >= 1.0 {
-        share as usize
-    } else {
-        1
+fn minimum_widths(
+    header: &[Vec<Span<'static>>],
+    rows: &[Vec<Vec<Span<'static>>>],
+    columns: usize,
+) -> Vec<usize> {
+    let cell_min = |cell: &[Span<'static>]| {
+        cell.iter()
+            .flat_map(|span| span.content.graphemes(true))
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 2)
     };
-    base.min(width).max(1)
+    let mut minimums = vec![1_usize; columns];
+    for (index, cell) in header.iter().enumerate().take(columns) {
+        minimums[index] = minimums[index].max(cell_min(cell));
+    }
+    for row in rows {
+        for (index, cell) in row.iter().enumerate().take(columns) {
+            minimums[index] = minimums[index].max(cell_min(cell));
+        }
+    }
+    minimums
 }
 
 /// Shrinks column widths proportionally to fit `available` cells while
 /// keeping every column at least one cell wide.
+#[cfg(test)]
+fn shrink_widths(natural: &[usize], available: usize) -> Vec<usize> {
+    let minimums = vec![1_usize; natural.len()];
+    shrink_widths_with_minimums(natural, &minimums, available)
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "proportional width shrinking keeps floor, remainder, and clamp passes together"
+    reason = "width allocation keeps minimums, proportional shares, remainders, and clamps together"
 )]
-fn shrink_widths(natural: &[usize], available: usize) -> Vec<usize> {
+fn shrink_widths_with_minimums(
+    natural: &[usize],
+    minimums: &[usize],
+    available: usize,
+) -> Vec<usize> {
     let count = natural.len();
     if count == 0 || available == 0 {
         return vec![0; count];
     }
-    if available < count {
-        return vec![1; count];
-    }
-    let mut widths: Vec<usize> = natural.iter().map(|width| (*width).max(1)).collect();
-    let total: usize = widths.iter().sum();
+    let natural: Vec<usize> = natural.iter().map(|width| (*width).max(1)).collect();
+    let total: usize = natural.iter().sum();
     if total <= available {
-        return widths;
+        return natural;
     }
-    let mut result = vec![1_usize; count];
-    for (slot, width) in result.iter_mut().zip(&widths) {
-        *slot = proportional_base(*width, available, total);
+    let ones = vec![1_usize; count];
+    let minimums: Vec<usize> = if minimums.len() == count {
+        minimums.iter().map(|width| (*width).max(1)).collect()
+    } else {
+        ones.clone()
+    };
+    let min_total: usize = minimums.iter().sum();
+    let effective_minimums = if min_total <= available {
+        minimums
+    } else {
+        ones
+    };
+    let min_total: usize = effective_minimums.iter().sum();
+    let mut result = effective_minimums.clone();
+    let weights: Vec<usize> = natural
+        .iter()
+        .zip(&effective_minimums)
+        .map(|(width, minimum)| width.saturating_sub(*minimum))
+        .collect();
+    let weight_total: usize = weights.iter().sum();
+    if weight_total == 0 {
+        return result;
     }
-    let mut sum: usize = result.iter().sum();
-    if sum < available {
+    let extra = available.saturating_sub(min_total);
+    let mut allocated = 0_usize;
+    for (slot, weight) in result.iter_mut().zip(&weights) {
+        let share = (weight.saturating_mul(extra)) / weight_total;
+        *slot = slot.saturating_add(share);
+        allocated = allocated.saturating_add(share);
+    }
+    let mut remaining = extra.saturating_sub(allocated);
+    if remaining > 0 {
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by(|left, right| {
-            let left_rem = (widths[*left] * available) % total;
-            let right_rem = (widths[*right] * available) % total;
-            right_rem.cmp(&left_rem).then_with(|| left.cmp(right))
+            let left_rem = (weights[*left].saturating_mul(extra)) % weight_total;
+            let right_rem = (weights[*right].saturating_mul(extra)) % weight_total;
+            right_rem
+                .cmp(&left_rem)
+                .then_with(|| weights[*right].cmp(&weights[*left]))
+                .then_with(|| left.cmp(right))
         });
-        let mut remaining = available - sum;
         for index in order {
             if remaining == 0 {
                 break;
             }
-            if result[index] < widths[index] {
+            if result[index] < natural[index] {
                 result[index] += 1;
                 remaining -= 1;
-                sum += 1;
             }
-        }
-        while sum < available {
-            if let Some(index) = result
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, width)| **width)
-                .map(|(index, _)| index)
-            {
-                result[index] += 1;
-                sum += 1;
-            } else {
-                break;
-            }
-        }
-    } else if sum > available {
-        while sum > available {
-            let Some(index) = result
-                .iter()
-                .enumerate()
-                .filter(|(_, width)| **width > 1)
-                .max_by_key(|(_, width)| **width)
-                .map(|(index, _)| index)
-            else {
-                break;
-            };
-            result[index] -= 1;
-            sum -= 1;
         }
     }
-    // Never grow a column beyond its natural width when space is tight.
-    for (width, natural) in result.iter_mut().zip(&widths) {
+    for (width, natural) in result.iter_mut().zip(&natural) {
         *width = (*width).min(*natural).max(1);
     }
-    widths = result;
-    widths
+    result
 }
 
 #[expect(
@@ -325,7 +341,9 @@ pub(super) fn render(
     let rows: Vec<Vec<Vec<Span<'static>>>> = rows.iter().map(|row| fit_row(row, columns)).collect();
     let padded_overhead = columns.saturating_mul(3).saturating_add(1);
     let compact_overhead = columns.saturating_add(1);
-    let bounds = if width >= padded_overhead.saturating_add(columns) {
+    let minimums = minimum_widths(&header, &rows, columns);
+    let needed: usize = minimums.iter().sum();
+    let bounds = if width >= padded_overhead.saturating_add(needed) {
         Bounds::Padded
     } else if width >= compact_overhead.saturating_add(columns) {
         Bounds::Compact
@@ -343,7 +361,7 @@ pub(super) fn render(
     };
     let available = width.saturating_sub(overhead);
     let natural = natural_widths(&header, &rows, columns);
-    let widths = shrink_widths(&natural, available);
+    let widths = shrink_widths_with_minimums(&natural, &minimums, available);
     let mut lines = Vec::new();
     lines.push(horizontal_border(&widths, pad, "┌", "┬", "┐", ink));
     lines.extend(header_row(&widths, &header, &aligns, pad, ink));

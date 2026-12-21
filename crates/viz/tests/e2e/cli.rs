@@ -1004,6 +1004,44 @@ fn tui_pty_smoke_restores_terminal() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn tui_pty_skips_terminal_probes_under_multiplexers_and_dumb_term() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+    for env in [
+        &[("TERM", "xterm-256color"), ("TMUX", "1")][..],
+        &[("TERM", "xterm-256color"), ("ZELLIJ", "")][..],
+        &[("TERM", "dumb")][..],
+    ] {
+        let mut pty = sandbox.spawn_tui_pty(&thread, env)?;
+        wait_for_tui_ready(&mut pty)?;
+        pty.send(&[0x11])?;
+        let status = pty.wait_exit(Duration::from_secs(5))?;
+        ensure!(
+            status.success(),
+            "tui exit {status} for env {env:?}; output:\n{}",
+            String::from_utf8_lossy(pty.output())
+        );
+        ensure!(
+            pty.termios_restored()?,
+            "terminal attributes were not restored for env {env:?}"
+        );
+        let output = pty.output();
+        for query in [
+            b"\x1b[6n".as_slice(),
+            b"\x1b[?u".as_slice(),
+            b"\x1b[c".as_slice(),
+        ] {
+            ensure!(
+                !output.windows(query.len()).any(|window| window == query),
+                "terminal probe sequence {query:?} emitted under {env:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn editor_script() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/editor.sh")
 }

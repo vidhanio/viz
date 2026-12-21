@@ -1,17 +1,19 @@
 //! Inline terminal images: multiplexer-safe protocol detection, cached brand
-//! mark rasterization through `usvg` + `resvg`, and an async attachment LRU.
+//! mark rasterization through `usvg` + `resvg`, and a bounded attachment LRU.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque},
-    ffi::OsString,
     fmt,
-    io::IsTerminal as _,
+    sync::Arc,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{DynamicImage, RgbaImage};
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use viz_app::{EnvId, ThreadKey, brand::Brand, protocol::ThreadId, theme::Appearance};
+
+use crate::probe::{ProbePlan, Tty, startup_probe};
 
 /// Maximum decoded image attachments retained in memory.
 const ATTACHMENT_CAPACITY: usize = 16;
@@ -38,6 +40,13 @@ impl AttachmentKey {
             thread: key.id.clone(),
             digest: digest.into(),
         }
+    }
+
+    /// Whether this key belongs to `thread` regardless of its digest.
+    #[must_use]
+    pub fn belongs_to(&self, thread: &ThreadKey) -> bool {
+        let ThreadKey { env, id } = thread;
+        self.env == *env && self.thread == *id
     }
 }
 
@@ -91,7 +100,7 @@ impl fmt::Debug for BrandAsset {
 
 struct AttachmentCache {
     capacity: usize,
-    entries: BTreeMap<AttachmentKey, AttachmentAsset>,
+    entries: BTreeMap<AttachmentKey, Arc<AttachmentAsset>>,
     order: VecDeque<AttachmentKey>,
 }
 
@@ -105,9 +114,8 @@ impl AttachmentCache {
     }
 
     fn insert(&mut self, key: AttachmentKey, asset: AttachmentAsset) {
-        if self.entries.insert(key.clone(), asset).is_some() {
-            self.order.retain(|existing| existing != &key);
-        }
+        let _previous = self.entries.insert(key.clone(), Arc::new(asset));
+        self.order.retain(|existing| existing != &key);
         self.order.push_back(key);
         while self.entries.len() > self.capacity {
             if let Some(oldest) = self.order.pop_front() {
@@ -116,79 +124,12 @@ impl AttachmentCache {
         }
     }
 
-    fn get(&self, key: &AttachmentKey) -> Option<&AttachmentAsset> {
-        self.entries.get(key)
+    fn get(&mut self, key: &AttachmentKey) -> Option<Arc<AttachmentAsset>> {
+        let asset = Arc::clone(self.entries.get(key)?);
+        self.order.retain(|existing| existing != key);
+        self.order.push_back(key.clone());
+        Some(asset)
     }
-}
-
-/// What terminal image probing is safe in the current environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbePlan {
-    /// No TTY: never emit terminal queries, use text fallbacks.
-    TextOnly,
-    /// Multiplexer detected: skip capability probes and use halfblocks.
-    Halfblocks,
-    /// Interactive terminal: query graphics/font capabilities once.
-    Query,
-}
-
-/// Which standard streams are attached to an interactive terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tty {
-    Interactive,
-    StdinOnly,
-    StdoutOnly,
-    None,
-}
-
-impl Tty {
-    /// Detects the current process's standard terminal state.
-    #[must_use]
-    pub fn current() -> Self {
-        match (
-            std::io::stdin().is_terminal(),
-            std::io::stdout().is_terminal(),
-        ) {
-            (true, true) => Self::Interactive,
-            (true, false) => Self::StdinOnly,
-            (false, true) => Self::StdoutOnly,
-            (false, false) => Self::None,
-        }
-    }
-
-    const fn stdin(self) -> bool {
-        matches!(self, Self::Interactive | Self::StdinOnly)
-    }
-
-    const fn stdout(self) -> bool {
-        matches!(self, Self::Interactive | Self::StdoutOnly)
-    }
-}
-
-/// Decides whether terminal capability probing is safe.
-///
-/// `$TMUX`, `$ZELLIJ`, and `$STY` multiplexers can swallow or hang on probe
-/// escape sequences, and non-TTY/test environments never have a terminal to
-/// answer them. Both cases skip [`Picker::from_query_stdio`] entirely.
-pub fn probe_plan(mut env: impl FnMut(&str) -> Option<OsString>, tty: Tty) -> ProbePlan {
-    if !tty.stdin() || !tty.stdout() {
-        return ProbePlan::TextOnly;
-    }
-    let multiplexed = ["TMUX", "ZELLIJ", "STY"]
-        .iter()
-        .any(|name| env(name).is_some_and(|value| !value.is_empty()));
-    if multiplexed {
-        return ProbePlan::Halfblocks;
-    }
-    let term_missing = env("TERM").is_none_or(|value| {
-        let term = value.to_string_lossy();
-        let trimmed = term.trim();
-        trimmed.is_empty() || trimmed.eq_ignore_ascii_case("dumb")
-    });
-    if term_missing {
-        return ProbePlan::TextOnly;
-    }
-    ProbePlan::Query
 }
 
 /// Rasterizes a brand SVG into a normalized transparent square RGBA image.
@@ -254,7 +195,7 @@ pub fn decode_attachment_data(
 pub struct Images {
     picker: Option<Picker>,
     brands: HashMap<(Brand, bool), BrandAsset>,
-    attachments: AttachmentCache,
+    attachments: RefCell<AttachmentCache>,
 }
 
 impl fmt::Debug for Images {
@@ -262,7 +203,7 @@ impl fmt::Debug for Images {
         f.debug_struct("Images")
             .field("inline", &self.picker.is_some())
             .field("brands", &self.brands.len())
-            .field("attachments", &self.attachments.entries.len())
+            .field("attachments", &self.attachments.borrow().entries.len())
             .finish()
     }
 }
@@ -280,7 +221,7 @@ impl Images {
         Self {
             picker: None,
             brands: HashMap::new(),
-            attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
+            attachments: RefCell::new(AttachmentCache::new(ATTACHMENT_CAPACITY)),
         }
     }
 
@@ -290,17 +231,15 @@ impl Images {
         let mut images = Self {
             picker: Some(Picker::halfblocks()),
             brands: HashMap::new(),
-            attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
+            attachments: RefCell::new(AttachmentCache::new(ATTACHMENT_CAPACITY)),
         };
         images.warm_brands();
         images
     }
 
-    /// Detects terminal graphics capabilities, skipping all probes under
-    /// multiplexers or non-TTY environments.
+    /// Builds the image cache for a unified startup probe decision.
     #[must_use]
-    pub fn detect() -> Self {
-        let plan = probe_plan(|name| std::env::var_os(name), Tty::current());
+    pub fn from_probe(plan: ProbePlan) -> Self {
         match plan {
             ProbePlan::TextOnly => Self::headless(),
             ProbePlan::Halfblocks => Self::halfblocks(),
@@ -310,12 +249,18 @@ impl Images {
                 let mut images = Self {
                     picker: Some(picker),
                     brands: HashMap::new(),
-                    attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
+                    attachments: RefCell::new(AttachmentCache::new(ATTACHMENT_CAPACITY)),
                 };
                 images.warm_brands();
                 images
             }
         }
+    }
+
+    /// Detects terminal graphics capabilities using the unified startup policy.
+    #[must_use]
+    pub fn detect() -> Self {
+        Self::from_probe(startup_probe(|name| std::env::var_os(name), Tty::current()))
     }
 
     fn warm_brands(&mut self) {
@@ -349,7 +294,7 @@ impl Images {
     }
 
     /// Cloneable picker for preparing attachment protocols off the UI thread.
-    pub(crate) fn picker_clone(&self) -> Option<Picker> {
+    pub fn picker_clone(&self) -> Option<Picker> {
         self.picker.clone()
     }
 
@@ -362,20 +307,13 @@ impl Images {
 
     /// Copies an attachment into the bounded LRU cache.
     pub fn insert_attachment(&mut self, key: AttachmentKey, asset: AttachmentAsset) {
-        self.attachments.insert(key, asset);
+        self.attachments.borrow_mut().insert(key, asset);
     }
 
-    /// Cached attachment asset.
+    /// Cached attachment asset, touching its LRU recency.
     #[must_use]
-    pub fn attachment(&self, key: &AttachmentKey) -> Option<&AttachmentAsset> {
-        self.attachments.get(key)
-    }
-
-    /// Inline protocol for a cached attachment, when available.
-    pub(super) fn attachment_protocol(&self, key: &AttachmentKey) -> Option<&Protocol> {
-        self.attachments
-            .get(key)
-            .and_then(AttachmentAsset::protocol)
+    pub fn attachment(&self, key: &AttachmentKey) -> Option<Arc<AttachmentAsset>> {
+        self.attachments.borrow_mut().get(key)
     }
 
     /// Fallback glyph used when inline graphics are unavailable.
@@ -394,7 +332,7 @@ impl Images {
 
     #[cfg(test)]
     pub(crate) fn attachment_count(&self) -> usize {
-        self.attachments.entries.len()
+        self.attachments.borrow().entries.len()
     }
 }
 
@@ -408,31 +346,41 @@ mod tests {
     use viz_app::{ThreadKey, brand::Brand, protocol::ThreadId, theme::Appearance};
 
     use super::{
-        ATTACHMENT_CAPACITY, AttachmentKey, Images, ProbePlan, Tty, decode_attachment_data,
-        probe_plan, rasterize_brand,
+        ATTACHMENT_CAPACITY, AttachmentCache, AttachmentKey, Images, decode_attachment_data,
+        rasterize_brand,
     };
+    use crate::probe::{ProbePlan, Tty, startup_probe};
 
     #[test]
     fn multiplexer_and_non_tty_environments_skip_probing() {
         let interactive = |name: &str| (name == "TERM").then(|| OsString::from("xterm-256color"));
-        assert_eq!(probe_plan(|_| None, Tty::StdoutOnly), ProbePlan::TextOnly);
-        assert_eq!(probe_plan(|_| None, Tty::StdinOnly), ProbePlan::TextOnly);
-        assert_eq!(probe_plan(|_| None, Tty::None), ProbePlan::TextOnly);
-        assert_eq!(probe_plan(interactive, Tty::Interactive), ProbePlan::Query);
         assert_eq!(
-            probe_plan(|_| None, Tty::Interactive),
+            startup_probe(interactive, Tty::StdoutOnly),
+            ProbePlan::TextOnly
+        );
+        assert_eq!(
+            startup_probe(interactive, Tty::StdinOnly),
+            ProbePlan::TextOnly
+        );
+        assert_eq!(startup_probe(interactive, Tty::None), ProbePlan::TextOnly);
+        assert_eq!(
+            startup_probe(interactive, Tty::Interactive),
+            ProbePlan::Query
+        );
+        assert_eq!(
+            startup_probe(|_| None, Tty::Interactive),
             ProbePlan::TextOnly,
             "test PTYs without TERM must not send blocking capability queries"
         );
         assert_eq!(
-            probe_plan(
+            startup_probe(
                 |name| (name == "TERM").then(|| OsString::from("dumb")),
                 Tty::Interactive
             ),
             ProbePlan::TextOnly
         );
         for variable in ["TMUX", "ZELLIJ", "STY"] {
-            let plan = probe_plan(
+            let plan = startup_probe(
                 |name| {
                     if name == variable {
                         Some(OsString::from("1"))
@@ -443,21 +391,21 @@ mod tests {
                 Tty::Interactive,
             );
             assert_eq!(plan, ProbePlan::Halfblocks, "{variable} must skip probing");
+            assert_eq!(
+                startup_probe(
+                    |name| {
+                        if name == variable {
+                            Some(OsString::new())
+                        } else {
+                            interactive(name)
+                        }
+                    },
+                    Tty::Interactive
+                ),
+                ProbePlan::Halfblocks,
+                "empty {variable} presence still suppresses probing"
+            );
         }
-        assert_eq!(
-            probe_plan(
-                |name| {
-                    if name == "TMUX" {
-                        Some(OsString::new())
-                    } else {
-                        interactive(name)
-                    }
-                },
-                Tty::Interactive
-            ),
-            ProbePlan::Query,
-            "empty multiplexer variables are ignored",
-        );
     }
 
     #[test]
@@ -489,13 +437,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn image_attachments_decode_and_respect_bounded_lru() {
+    fn encoded_png() -> String {
         let mut source = Vec::new();
         RgbImage::from_pixel(4, 2, image::Rgb([200, 30, 40]))
             .write_to(&mut Cursor::new(&mut source), ImageFormat::Png)
             .expect("encode png");
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&source);
+        base64::engine::general_purpose::STANDARD.encode(&source)
+    }
+
+    #[test]
+    fn image_attachments_decode_and_respect_bounded_lru() {
+        let encoded = encoded_png();
         let picker = Picker::halfblocks();
         let asset = decode_attachment_data(&encoded, Some(&picker)).expect("decode attachment");
         assert_eq!((asset.width(), asset.height()), (4, 2));
@@ -521,5 +473,37 @@ mod tests {
         assert!(images.attachment(&oldest).is_none());
         let newest = AttachmentKey::new(&thread, format!("digest-{ATTACHMENT_CAPACITY}"));
         assert!(images.attachment(&newest).is_some());
+    }
+
+    #[test]
+    fn attachment_cache_evicts_least_recently_used_and_allows_reload() {
+        let encoded = encoded_png();
+        let thread = ThreadKey::new(viz_app::EnvId::local(), ThreadId::new());
+        let key = |digest: &str| AttachmentKey::new(&thread, digest.to_owned());
+        let mut cache = AttachmentCache::new(2);
+        cache.insert(
+            key("a"),
+            decode_attachment_data(&encoded, None).expect("decode a"),
+        );
+        cache.insert(
+            key("b"),
+            decode_attachment_data(&encoded, None).expect("decode b"),
+        );
+        // Reading `a` makes `b` the least recently used entry.
+        assert!(cache.get(&key("a")).is_some());
+        cache.insert(
+            key("c"),
+            decode_attachment_data(&encoded, None).expect("decode c"),
+        );
+        assert!(cache.get(&key("b")).is_none(), "b must be evicted");
+        assert!(cache.get(&key("a")).is_some(), "a was touched on read");
+        assert!(cache.get(&key("c")).is_some());
+        // An evicted key can be reloaded on demand.
+        cache.insert(
+            key("b"),
+            decode_attachment_data(&encoded, None).expect("decode b again"),
+        );
+        assert!(cache.get(&key("b")).is_some());
+        assert_eq!(cache.entries.len(), 2);
     }
 }

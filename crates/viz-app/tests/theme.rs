@@ -34,11 +34,30 @@ proptest! {
         ] {
             grounds.push(roles.selected.flatten(under));
         }
-        let code = [roles.canvas, roles.surface, roles.added_word, roles.removed_word];
+        let code = [
+            roles.canvas,
+            roles.surface,
+            roles.added,
+            roles.removed,
+            roles.added_word,
+            roles.removed_word,
+        ];
+        let diff_washes = vec![
+            roles.added,
+            roles.removed,
+            roles.added_word,
+            roles.removed_word,
+        ];
         let syntax = roles.syntax;
         let mut checks = vec![
             ("text", roles.text, TEXT, grounds.clone()),
             ("text_strong", roles.text_strong, TEXT, grounds.clone()),
+            (
+                "text_strong on diff washes",
+                roles.text_strong,
+                TEXT,
+                diff_washes,
+            ),
             ("text_secondary", roles.text_secondary, SECONDARY, grounds.clone()),
             ("muted", roles.muted, SECONDARY, grounds.clone()),
             ("faint", roles.faint, LEGIBLE, grounds.clone()),

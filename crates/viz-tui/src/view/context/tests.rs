@@ -6,7 +6,10 @@
 use ratatui::{Terminal, backend::TestBackend};
 use viz_app::{
     Fixture, ThreadContext, ThreadKey,
-    protocol::{HarnessPresence, HarnessProbeState, ThreadId, ThreadStatus},
+    protocol::{
+        HarnessPresence, HarnessProbeState, PlanEntry, PlanPriority, PlanStatus, ThreadId,
+        ThreadStatus,
+    },
     theme::Appearance,
 };
 
@@ -264,6 +267,7 @@ fn panel_renders_in_test_backend_and_records_subagent_hits() {
                 &Images::headless(),
                 Appearance::Dark,
                 &ink,
+                0,
                 &mut hits,
             );
         })
@@ -331,6 +335,7 @@ fn inline_brand_mark_renders_when_graphics_are_available() {
                     images,
                     Appearance::Dark,
                     &ink,
+                    0,
                     &mut hits,
                 );
             })
@@ -353,4 +358,110 @@ fn inline_brand_mark_renders_when_graphics_are_available() {
         inline.contains('▀'),
         "inline brand protocol must paint halfblock cells: {inline:?}"
     );
+}
+
+#[test]
+fn long_context_scrolls_to_later_sections_and_translates_hits() {
+    let fixture = Fixture::new();
+    let ink = test_ink(Appearance::Dark);
+    let mut context = fixture.context().expect("fixture context");
+    context.plan = (0..30)
+        .map(|index| PlanEntry {
+            content: format!("Plan step {index}"),
+            priority: PlanPriority::Medium,
+            status: PlanStatus::Pending,
+        })
+        .collect();
+    let render = |scroll: usize| {
+        let mut terminal = Terminal::new(TestBackend::new(36, 12)).expect("terminal");
+        let mut hits = Vec::new();
+        let mut max_scroll = 0;
+        terminal
+            .draw(|frame| {
+                max_scroll = render_panel(
+                    frame,
+                    frame.area(),
+                    Some(&context),
+                    &fixture.fleet,
+                    &Images::headless(),
+                    Appearance::Dark,
+                    &ink,
+                    scroll,
+                    &mut hits,
+                );
+            })
+            .expect("render panel");
+        let rows: Vec<String> = (0..12)
+            .map(|row| {
+                (0..36)
+                    .map(|column| terminal.backend().buffer()[(column, row)].symbol())
+                    .collect()
+            })
+            .collect();
+        let indicator = (0..12).any(|row| terminal.backend().buffer()[(33, row)].symbol() == "┃");
+        (rows, hits, max_scroll, indicator)
+    };
+    let (top_rows, top_hits, max_scroll, indicator) = render(0);
+    let top_text = top_rows.join("\n");
+    assert!(max_scroll > 10, "long plan must overflow the panel");
+    assert!(indicator, "overflowed panel shows a scroll indicator");
+    assert!(top_text.contains("Plan step 0"));
+    assert!(!top_text.contains("SUBAGENTS"));
+    assert!(
+        !top_hits.iter().any(|(_, hit)| matches!(hit, Hit::Open(_))),
+        "subagent hits are absent while offscreen"
+    );
+    assert!(
+        (0..=max_scroll).any(|scroll| render(scroll).0.join("\n").contains("SESSION")),
+        "session section is reachable by scrolling"
+    );
+    let (sub_scroll, scrolled_rows, scrolled_hits) = (0..=max_scroll)
+        .find_map(|scroll| {
+            let (rows, hits, _, _) = render(scroll);
+            let text = rows.join("\n");
+            (text.contains("SUBAGENTS") && hits.iter().any(|(_, hit)| matches!(hit, Hit::Open(_))))
+                .then_some((scroll, rows, hits))
+        })
+        .expect("a scroll offset exposes subagents");
+    let subagent_hits: Vec<_> = scrolled_hits
+        .iter()
+        .filter(|(_, hit)| matches!(hit, Hit::Open(_)))
+        .collect();
+    assert!(!subagent_hits.is_empty());
+    for (rect, hit) in &subagent_hits {
+        let Hit::Open(key) = hit else {
+            continue;
+        };
+        let row = scrolled_rows
+            .get(usize::from(rect.y))
+            .expect("hit row inside panel");
+        let child = context
+            .subagents
+            .iter()
+            .find(|child| &child.key == key)
+            .expect("hit references subagent");
+        let prefix: String = child.title.chars().take(8).collect();
+        assert!(
+            row.contains(&prefix),
+            "hit row {row:?} should contain {prefix:?} for scrolled scroll={sub_scroll}"
+        );
+    }
+    if sub_scroll < max_scroll {
+        let (_, next_hits, _, _) = render(sub_scroll + 1);
+        for (rect, hit) in &scrolled_hits {
+            let Hit::Open(key) = hit else {
+                continue;
+            };
+            if let Some((next_rect, _)) = next_hits
+                .iter()
+                .find(|(_, other)| matches!(other, Hit::Open(other_key) if other_key == key))
+            {
+                assert_eq!(
+                    next_rect.y,
+                    rect.y.saturating_sub(1),
+                    "hit targets translate with scroll offset"
+                );
+            }
+        }
+    }
 }

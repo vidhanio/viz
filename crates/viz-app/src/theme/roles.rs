@@ -263,7 +263,6 @@ impl Roles<Rgba> {
         } else {
             base[0x6]
         };
-        let text_strong = legible(strong, TEXT);
         let text_secondary = legible(base[0x5].mix(base[0x4], 0.35), SECONDARY);
         let muted = legible(base[0x4], SECONDARY);
         let faint = legible(base[0x3], LEGIBLE);
@@ -292,6 +291,9 @@ impl Roles<Rgba> {
         let added_word = ground(background.over(success, word));
         let removed = ground(background.over(danger, line));
         let removed_word = ground(background.over(danger, word));
+        let mut text_backgrounds = backgrounds.to_vec();
+        text_backgrounds.extend([added, removed, added_word, removed_word]);
+        let text_strong = strong.legible(&text_backgrounds, toward, TEXT);
         let code = |color: Rgba| {
             color.legible(
                 &[

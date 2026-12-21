@@ -27,6 +27,11 @@ pub enum Effect {
         digest: String,
         name: String,
     },
+    /// Load read-only scheduled timers for one bot on one environment.
+    LoadBotTimers {
+        env: EnvId,
+        bot: String,
+    },
     /// Create a new empty thread without touching any draft.
     CreateEmptyThread(EnvId),
     /// Launch a new thread from the active new-thread draft. Only explicit

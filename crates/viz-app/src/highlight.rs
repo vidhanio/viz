@@ -192,13 +192,6 @@ pub fn highlight_lines(language: &str, source: &str) -> Vec<Vec<HighlightSpan>> 
     Highlighter::new(language, source).all_lines()
 }
 
-/// One-shot syntax highlighting of `source` in `language`, returning spans
-/// per source line.
-#[must_use]
-pub fn highlight(language: &str, source: &str) -> Vec<Vec<HighlightSpan>> {
-    highlight_lines(language, source)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

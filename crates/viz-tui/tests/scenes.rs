@@ -40,13 +40,7 @@ fn render_buffer_with(
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal
         .draw(|frame| {
-            let _geometry = app.view_with(
-                frame,
-                &fixture.fleet,
-                &Drafts::new(),
-                images,
-                &fixture.timers,
-            );
+            let _geometry = app.view_with(frame, &fixture.fleet, &Drafts::new(), images);
         })
         .expect("render");
     terminal.backend().buffer().clone()
@@ -72,13 +66,8 @@ fn render_synced(app: &mut App, fixture: &Fixture, width: u16, height: u16) -> S
     let mut geometry = None;
     terminal
         .draw(|frame| {
-            geometry = Some(app.view_with(
-                frame,
-                &fixture.fleet,
-                &Drafts::new(),
-                &Images::headless(),
-                &fixture.timers,
-            ));
+            geometry =
+                Some(app.view_with(frame, &fixture.fleet, &Drafts::new(), &Images::headless()));
         })
         .expect("render");
     let buffer = terminal.backend().buffer().clone();
@@ -145,6 +134,14 @@ fn wide_bot_context_panel() {
     let mut app = fixture_app(&fixture, Appearance::Dark);
     let bot_key = ThreadKey::new(fixture.local_env.clone(), fixture_thread_id(7));
     let _effects = app.reduce(Msg::Open(bot_key), &fixture.fleet);
+    let _ignored = app.reduce(
+        Msg::BotTimersLoaded {
+            env: fixture.local_env.clone(),
+            bot: "maya".into(),
+            result: Ok(fixture.timers.clone()),
+        },
+        &fixture.fleet,
+    );
     let buffer = render_buffer(&app, &fixture, 180, 48);
     insta::assert_snapshot!(buffer_text(&buffer, 180));
 }
@@ -270,6 +267,14 @@ fn light_and_dark_syntax_diff_and_context_roles_meet_legible_contrast() {
         let bot_key = ThreadKey::new(fixture.local_env.clone(), fixture_thread_id(7));
         let mut bot_app = fixture_app(&fixture, appearance);
         let _effects = bot_app.reduce(Msg::Open(bot_key), &fixture.fleet);
+        let _ignored = bot_app.reduce(
+            Msg::BotTimersLoaded {
+                env: fixture.local_env.clone(),
+                bot: "maya".into(),
+                result: Ok(fixture.timers.clone()),
+            },
+            &fixture.fleet,
+        );
         let bot_buffer = render_buffer(&bot_app, &fixture, 180, 48);
         let bot_text = buffer_text(&bot_buffer, 180);
         for needle in [

@@ -16,13 +16,13 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Clear},
 };
-use viz_app::{Drafts, FleetState, ThreadContext, protocol::Timer};
+use viz_app::{Drafts, FleetState, ThreadContext};
 
 use self::text::Ink;
 pub use self::text::dense_roles;
 use crate::{
     App,
-    app::{Focus, Hit},
+    app::{DockPreference, Focus, Hit},
     images::Images,
     sidebar::Target,
 };
@@ -32,6 +32,8 @@ pub struct Geometry {
     pub(crate) area: Rect,
     pub(crate) hits: Vec<(Rect, Hit)>,
     pub(crate) max_scroll: usize,
+    pub(crate) context_rect: Rect,
+    pub(crate) context_max_scroll: usize,
     pub(crate) form_safe: Option<bool>,
 }
 
@@ -42,7 +44,6 @@ pub struct Render<'a> {
     pub(crate) fleet: &'a FleetState,
     pub(crate) drafts: &'a Drafts,
     pub(crate) images: &'a Images,
-    pub(crate) timers: &'a [Timer],
 }
 
 struct Panels {
@@ -54,19 +55,21 @@ struct Panels {
 /// Which docked panels are visible at `width`.
 pub const fn dock_visible(
     width: u16,
-    context: Option<bool>,
-    sidebar_dock: Option<bool>,
+    context: DockPreference,
+    sidebar_dock: DockPreference,
 ) -> (bool, bool) {
     if width < 110 {
         return (false, false);
     }
     let right_wanted = match context {
-        Some(value) => value,
-        None => width >= 168,
+        DockPreference::Shown => true,
+        DockPreference::Hidden => false,
+        DockPreference::Auto => width >= 168,
     };
     let left_wanted = match sidebar_dock {
-        Some(value) => value,
-        None => width >= 140 || !right_wanted,
+        DockPreference::Shown => true,
+        DockPreference::Hidden => false,
+        DockPreference::Auto => width >= 140 || !right_wanted,
     };
     if width < 140 {
         // Below 140, the chat lane needs at least 80 columns, so only one
@@ -81,7 +84,12 @@ pub const fn dock_visible(
 }
 
 impl Panels {
-    fn new(body: Rect, context: Option<bool>, sidebar_dock: Option<bool>, focus: Focus) -> Self {
+    fn new(
+        body: Rect,
+        context: DockPreference,
+        sidebar_dock: DockPreference,
+        focus: Focus,
+    ) -> Self {
         let width = body.width;
         if width < 110 {
             let drawer = width.min(38);
@@ -172,9 +180,17 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
         ..Geometry::default()
     };
     let ink = &app.roles;
-    let context = app
-        .active()
-        .and_then(|key| ThreadContext::project(fleet, key, render.timers));
+    let active_key = app.active().cloned();
+    let bot_timers = active_key
+        .as_ref()
+        .and_then(|key| {
+            let bot = crate::app::bot_handle(fleet, key)?;
+            Some(app.bot_timers(&key.env, &bot))
+        })
+        .unwrap_or(&[]);
+    let context = active_key
+        .as_ref()
+        .and_then(|key| ThreadContext::project(fleet, key, bot_timers));
     let [header, rule, body, status] =
         Layout::vertical([Length(1), Length(1), Min(0), Length(1)]).areas(geometry.area);
     frame.render_widget(Block::new().bg(ink.canvas).fg(ink.text), geometry.area);
@@ -197,7 +213,7 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
         app.tree(frame, panels.left, fleet, &mut geometry.hits);
     }
     if !panels.right.is_empty() {
-        context::render_panel(
+        geometry.context_max_scroll = context::render_panel(
             frame,
             panels.right,
             context.as_ref(),
@@ -205,8 +221,10 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
             images,
             app.appearance,
             ink,
+            app.context_scroll,
             &mut geometry.hits,
         );
+        geometry.context_rect = panels.right;
     }
     app.status(frame, status, fleet);
     app.overlay(frame, &mut geometry);
@@ -216,22 +234,16 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
 impl App {
     /// Draws the current projection with a headless image cache and no timers.
     pub fn view(&self, frame: &mut Frame<'_>, fleet: &FleetState, drafts: &Drafts) -> Geometry {
-        self.view_with(frame, fleet, drafts, &Images::headless(), &[])
+        self.view_with(frame, fleet, drafts, &Images::headless())
     }
 
-    /// Draws the current projection with explicit image cache and timer
-    /// projections.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the public view seam takes explicit frame, fleet, drafts, image cache, and timer projections"
-    )]
+    /// Draws the current projection with an explicit image cache.
     pub fn view_with(
         &self,
         frame: &mut Frame<'_>,
         fleet: &FleetState,
         drafts: &Drafts,
         images: &Images,
-        timers: &[Timer],
     ) -> Geometry {
         render(
             frame,
@@ -240,7 +252,6 @@ impl App {
                 fleet,
                 drafts,
                 images,
-                timers,
             },
         )
     }
@@ -561,26 +572,42 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{Focus, Panels, Rect, dock_visible};
+    use super::{DockPreference, Focus, Panels, Rect, dock_visible};
     #[test]
     fn docks_keep_reading_space_and_drawers_overlay() {
         for (width, context, left, right) in [
-            (109, None, 0, 0),
-            (110, None, 30, 0),
-            (139, Some(true), 0, 30),
-            (140, Some(true), 30, 30),
-            (167, None, 30, 0),
-            (168, None, 36, 36),
+            (109, DockPreference::Auto, 0, 0),
+            (110, DockPreference::Auto, 30, 0),
+            (139, DockPreference::Shown, 0, 30),
+            (140, DockPreference::Shown, 30, 30),
+            (167, DockPreference::Auto, 30, 0),
+            (168, DockPreference::Auto, 36, 36),
         ] {
-            let panels = Panels::new(Rect::new(0, 0, width, 40), context, None, Focus::Composer);
+            let panels = Panels::new(
+                Rect::new(0, 0, width, 40),
+                context,
+                DockPreference::Auto,
+                Focus::Composer,
+            );
             assert_eq!((panels.left.width, panels.right.width), (left, right));
             assert!(panels.chat.width >= 80);
         }
         let narrow = Rect::new(0, 0, 92, 30);
-        let panels = Panels::new(narrow, None, None, Focus::Sidebar);
+        let panels = Panels::new(
+            narrow,
+            DockPreference::Auto,
+            DockPreference::Auto,
+            Focus::Sidebar,
+        );
         assert_eq!(panels.chat, narrow);
         assert!(!panels.left.is_empty());
-        assert_eq!(dock_visible(130, None, Some(false)), (false, false));
-        assert_eq!(dock_visible(130, Some(true), Some(true)), (false, true));
+        assert_eq!(
+            dock_visible(130, DockPreference::Auto, DockPreference::Hidden),
+            (false, false)
+        );
+        assert_eq!(
+            dock_visible(130, DockPreference::Shown, DockPreference::Shown),
+            (false, true)
+        );
     }
 }

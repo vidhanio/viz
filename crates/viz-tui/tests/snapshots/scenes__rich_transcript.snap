@@ -13,7 +13,7 @@ expression: "scene(132, 72, None)"
  ⌄ viz ?1 ●2                 │  ▎ ● [H] Extract the pure state machine
   ? Refactor session resolver│  ▎ ○ [M] Add regression tests
    ├● @studio Peer review re…│
-   └· Extract parser state m…│  ▎ ▸ ✎ Edit  Edit executor.rs                                                                ✓ done
+   └· Extract parser state m…│  ▎ ▸ ✎ Edit executor.rs                                                                      ✓ done
      └· Write parser tests   │  ▎ crates/viz-server/src/threads/executor.rs
   ● Fix flaky steering test  │  ▎ @@ -1,2 +1,2 @@
  ⌄ rune                      │  ▎ - let execution = Execution::Cold;

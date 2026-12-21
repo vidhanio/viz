@@ -1,7 +1,24 @@
 use crossterm::event::Event;
-use viz_app::{EnvId, ThreadKey, protocol::SendOutcome};
+use viz_app::{
+    EnvId, ThreadKey,
+    protocol::{SendOutcome, Timer},
+};
 
 use crate::{Geometry, effect::LaunchOrigin};
+
+/// Typed result of one asynchronous image-attachment fetch and decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentOutcome {
+    /// Decoded and cached successfully.
+    Ready {
+        /// Decoded pixel width.
+        width: u32,
+        /// Decoded pixel height.
+        height: u32,
+    },
+    /// Fetch or decode failed; the caller may retry after reopening.
+    Failed(String),
+}
 
 /// Messages reduced by [`crate::App::reduce`].
 #[expect(
@@ -37,7 +54,13 @@ pub enum Msg {
     AttachmentLoaded {
         key: ThreadKey,
         digest: String,
-        ok: bool,
+        outcome: AttachmentOutcome,
+    },
+    /// Read-only bot timer projection completion for `(env, bot)`.
+    BotTimersLoaded {
+        env: EnvId,
+        bot: String,
+        result: Result<Vec<Timer>, String>,
     },
     /// Typed completion for a thread launch.
     Launched {

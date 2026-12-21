@@ -45,6 +45,8 @@ fn rendered(width: u16, height: u16, form_safe: Option<bool>) -> Msg {
         area: Rect::new(0, 0, width, height),
         hits: Vec::new(),
         max_scroll: 0,
+        context_rect: Rect::default(),
+        context_max_scroll: 0,
         form_safe,
     })
 }
@@ -413,13 +415,13 @@ fn help_is_display_only_and_ctrl_b_toggles_sidebar() {
         press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
         &fixture.fleet,
     );
-    assert_eq!(app.sidebar_dock, Some(false));
+    assert_eq!(app.sidebar_dock, crate::app::DockPreference::Hidden);
     assert_eq!(app.focus, Focus::Composer);
     let _ignored = app.reduce(
         press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
         &fixture.fleet,
     );
-    assert_eq!(app.sidebar_dock, Some(true));
+    assert_eq!(app.sidebar_dock, crate::app::DockPreference::Shown);
 
     let _ignored = app.reduce(rendered(92, 30, None), &fixture.fleet);
     let _ignored = app.reduce(
@@ -480,6 +482,8 @@ fn modal_ignores_background_clicks_and_selects_with_the_mouse() {
             (Rect::new(20, 10, 50, 1), Hit::Pick(0)),
         ],
         max_scroll: 0,
+        context_rect: Rect::default(),
+        context_max_scroll: 0,
         form_safe: None,
     };
     let _effects = app.reduce(Msg::Rendered(geometry), &fixture.fleet);

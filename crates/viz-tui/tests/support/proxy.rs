@@ -50,6 +50,7 @@ pub struct ProxySpec {
     pub drop_send_ack: bool,
     pub drop_launch_ack: bool,
     pub answer_failures: usize,
+    pub attachment_failures: usize,
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +58,7 @@ struct ProxyState {
     drop_send_ack: bool,
     drop_launch_ack: bool,
     answer_failures: usize,
+    attachment_failures: usize,
 }
 
 type Holds = Arc<Mutex<VecDeque<(ProxyMethod, watch::Receiver<bool>)>>>;
@@ -88,6 +90,7 @@ impl Proxy {
             drop_send_ack: spec.drop_send_ack,
             drop_launch_ack: spec.drop_launch_ack,
             answer_failures: spec.answer_failures,
+            attachment_failures: spec.attachment_failures,
         }));
         let accept_requests = Arc::clone(&requests);
         let accept_holds = Arc::clone(&holds);
@@ -192,6 +195,10 @@ async fn relay(
                                 state.answer_failures -= 1;
                                 forward = false;
                             }
+                            Request::AttachmentGet(_) if state.attachment_failures > 0 => {
+                                state.attachment_failures -= 1;
+                                forward = false;
+                            }
                             _ => {}
                         }
                         drop(state);
@@ -213,7 +220,11 @@ async fn relay(
                             id,
                             result: Err(RpcError::new(
                                 ErrorCode::Unavailable,
-                                "injected answer failure",
+                                if matches!(request, Request::AttachmentGet(_)) {
+                                    "injected attachment failure"
+                                } else {
+                                    "injected answer failure"
+                                },
                             )),
                         })
                         .expect("encode synthetic error");
