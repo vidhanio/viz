@@ -1,8 +1,8 @@
 //! Durable SQLite storage for the viz server.
 //!
 //! One `sqlx` pool over one WAL SQLite database. Statements are checked at
-//! compile time against the migrations; the dev shell supplies the throwaway
-//! SQLite database through `DATABASE_URL`.
+//! compile time against the migrations; offline query metadata lives in the
+//! committed `.sqlx/` directory (rebuild with `just db-prepare`).
 
 use std::{
     path::{Path, PathBuf},

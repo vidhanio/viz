@@ -11,12 +11,26 @@ db-prepare:
     #!/usr/bin/env bash
     set -euo pipefail
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/viz-sqlx.XXXXXX")"
-    trap 'rm -rf "$tmp"' EXIT
+    backup="$tmp/sqlx-backup"
+    cleanup() {
+      status=$?
+      if [ "$status" -ne 0 ]; then
+        rm -rf .sqlx
+        if [ -d "$backup" ]; then
+          mv "$backup" .sqlx
+        fi
+      fi
+      rm -rf "$tmp"
+      exit "$status"
+    }
+    trap cleanup EXIT
     export DATABASE_URL="sqlite:$tmp/viz.sqlite3"
     unset SQLX_OFFLINE
     sqlx database create --database-url "$DATABASE_URL"
     sqlx migrate run --database-url "$DATABASE_URL" --source crates/viz-server/migrations
-    rm -rf .sqlx
+    if [ -d .sqlx ]; then
+      mv .sqlx "$backup"
+    fi
     cargo sqlx prepare --workspace -- --all-targets
 
 # Verify committed `.sqlx/` offline metadata matches the current schema and queries

@@ -1,10 +1,5 @@
 //! Repository discovery and checkout identity.
 
-#![expect(
-    clippy::multiple_inherent_impl,
-    reason = "`Repository` methods live in the repository, branches, and history modules"
-)]
-
 use std::path::{Path, PathBuf};
 
 use crate::{Error, bytes_path, command, run, trim_newline};

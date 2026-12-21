@@ -14,6 +14,8 @@ allow-dbg-in-tests = true
 disallowed-methods = [
   { path = "sqlx::Connection::begin", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
   { path = "sqlx::Connection::begin_with", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
+  { path = "sqlx::Connection::transaction", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
+  { path = "sqlx::Acquire::begin", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
   { path = "sqlx::query", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
   { path = "sqlx::query_as", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
   { path = "sqlx::query_scalar", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
@@ -23,6 +25,15 @@ disallowed-methods = [
   { path = "sqlx::raw_sql", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
   { path = "sqlx::QueryBuilder::new", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
   { path = "sqlx::QueryBuilder::with_arguments", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::execute", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::execute_many", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::fetch", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::fetch_many", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::fetch_all", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::fetch_one", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::fetch_optional", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::prepare", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::Executor::prepare_with", reason = "run SQL only through compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
 ]
 disallowed-macros = [
   { path = "sqlx::query_unchecked", reason = "unchecked SQLx macro bypasses compile-time verification; use sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
@@ -40,4 +51,5 @@ disallowed-types = [
   { path = "std::sync::RwLock", reason = "live state should have one owning task; use #[expect(clippy::disallowed_types, reason = \"...\")] only for brief synchronous locks with no .await" },
   { path = "tokio::sync::Mutex", reason = "live state should have one owning task; use #[expect(clippy::disallowed_types, reason = \"...\")] only for brief synchronous locks with no .await" },
   { path = "tokio::sync::RwLock", reason = "live state should have one owning task; use #[expect(clippy::disallowed_types, reason = \"...\")] only for brief synchronous locks with no .await" },
+  { path = "sqlx::QueryBuilder", reason = "dynamic QueryBuilder bypasses compile-time SQL verification; use sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
 ]
