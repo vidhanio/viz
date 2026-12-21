@@ -596,8 +596,9 @@ async fn restore_model(
     }
 }
 
-/// Discovers the thinking choices of `model` by switching a probe session to
-/// it, then always restores the original model before closing.
+/// Discovers the thinking choices and advertised default thinking value of
+/// `model` by switching a probe session to it, then always restores the
+/// original model before closing.
 ///
 /// The lifecycle runs in a tracked task: cancelling `cancel` interrupts
 /// discovery and settle, but restoration, `session/delete`, and teardown
@@ -612,7 +613,7 @@ async fn restore_model(
     clippy::too_many_arguments,
     reason = "a probe identifies its harness config, directory, process tracker, model, settle window, and cancellation token"
 )]
-pub async fn probe_model_thinking_details(
+pub async fn probe_model_thinking(
     config: &HarnessConfig,
     cwd: &Path,
     tracker: &ProcessTracker,
@@ -664,31 +665,6 @@ pub async fn probe_model_thinking_details(
             "probe task failed: {error}"
         ))),
     }
-}
-
-/// Discovers the thinking choices of `model`, restoring the original model
-/// before closing.
-///
-/// # Errors
-///
-/// Returns [`ProbeError::NeedsAuth`] when the harness requires sign-in,
-/// [`ProbeError::Retryable`] when the harness did not activate `model`, and
-/// [`ProbeError::Unavailable`] when it cannot start or complete the probe.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a probe identifies its harness config, directory, process tracker, model, settle window, and cancellation token"
-)]
-pub async fn probe_model_thinking(
-    config: &HarnessConfig,
-    cwd: &Path,
-    tracker: &ProcessTracker,
-    model: &str,
-    settle_window: Duration,
-    cancel: &CancellationToken,
-) -> Result<Knowledge<Vec<OptionChoice>>, ProbeError> {
-    probe_model_thinking_details(config, cwd, tracker, model, settle_window, cancel)
-        .await
-        .map(|probe| probe.knowledge)
 }
 
 #[expect(

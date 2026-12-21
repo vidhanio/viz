@@ -315,7 +315,12 @@ fn unknown_thinking_requests_targeted_discovery() {
     )
     .expect("unknown thinking needs discovery")
     {
-        Resolution::NeedsDiscovery { harness_id, model } => {
+        Resolution::NeedsDiscovery {
+            harness_id,
+            model,
+            needs_default_thinking,
+        } => {
+            assert!(!needs_default_thinking);
             assert_eq!(harness_id, "echo");
             assert_eq!(model, "deep");
         }

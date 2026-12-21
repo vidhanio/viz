@@ -1,3 +1,4 @@
+mod admit;
 mod config;
 mod discord;
 mod home;
@@ -6,14 +7,19 @@ mod timers;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_config::{ConfigRoot, StateRoot};
 use viz_protocol::{BotInfo, ThreadId, Timer, TurnId, TurnOutcome};
 
 use self::{
+    admit::{PendingBot, spawn_worker, sync_schedules},
     config::{Declaration, Declarations, Instructions},
     home::BotHome,
 };
@@ -24,7 +30,7 @@ pub use self::{
 };
 use crate::{
     catalog::{HarnessCatalog, SettingsError},
-    store::{CreateKind, NewThread, Store, StoreError, ThreadCreate},
+    store::{CreateKind, NewThread, Store, StoreError, StoredThread, ThreadCreate},
     threads::{ChildFinished, ThreadLifecycleEvent, Threads},
 };
 
@@ -37,6 +43,13 @@ pub struct DiscordReply {
 }
 
 const DELIVERY_CAPACITY: usize = 64;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "brief synchronous worker lookup; never held across await"
+)]
+type SyncMutex<T> = std::sync::Mutex<T>;
+type Workers = Arc<SyncMutex<BTreeMap<ThreadId, mpsc::UnboundedSender<BotWork>>>>;
 
 enum BotWork {
     TurnEnded {
@@ -66,17 +79,20 @@ struct Bot {
     name: String,
     home: BotHome,
     thread: ThreadId,
-    instructions: Option<String>,
     discord: Option<discord::Bridge>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Bots {
-    by_handle: BTreeMap<String, Bot>,
+    by_handle: watch::Sender<BTreeMap<String, Bot>>,
+    pending: Vec<PendingBot>,
+    homes: BotHomes,
     root: ConfigRoot,
     store: Store,
     replies: mpsc::Sender<DiscordReply>,
     timer_origin: Instant,
+    catalog: HarnessCatalog,
+    state: StateRoot,
 }
 
 impl Bots {
@@ -100,9 +116,11 @@ impl Bots {
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         let root = ConfigRoot::resolve(explicit)?;
+        let homes = BotHomes::new(root.clone());
         let existing = store.list_threads().await?;
         let (replies, events) = mpsc::channel(DELIVERY_CAPACITY);
         let mut by_handle = BTreeMap::new();
+        let mut pending = Vec::new();
         let mut active_handles = BTreeSet::new();
         for (handle, declaration) in declarations.iter() {
             let home = BotHome::new(state, handle);
@@ -129,6 +147,21 @@ impl Bots {
                     Err(error @ SettingsError::Invalid { .. }) => {
                         return Err(Error::bot(handle, error.to_string()));
                     }
+                    Err(
+                        error @ (SettingsError::Discovering { .. }
+                        | SettingsError::Retryable { .. }),
+                    ) => {
+                        tracing::debug!(
+                            bot = handle,
+                            %error,
+                            "deferring bot home admission after boot grace"
+                        );
+                        pending.push(PendingBot {
+                            handle: handle.to_owned(),
+                            declaration: declaration.clone(),
+                        });
+                        continue;
+                    }
                     Err(error) => {
                         tracing::warn!(
                             bot = handle,
@@ -141,7 +174,10 @@ impl Bots {
                 home.prepare()
                     .await
                     .map_err(io_error(handle, "creating home directory"))?;
-                create_home_thread(&store, handle, declaration, &home).await?
+                create_home_thread(&store, handle, declaration, &home)
+                    .await?
+                    .summary
+                    .id
             };
             let instructions = match &declaration.instructions {
                 Some(Instructions::Text(text)) => Some(text.clone()),
@@ -158,6 +194,12 @@ impl Bots {
                 .transpose()?
                 .flatten();
             active_handles.insert(handle.to_owned());
+            homes.insert(
+                thread.clone(),
+                handle.to_owned(),
+                home.clone(),
+                instructions.clone(),
+            );
             by_handle.insert(
                 handle.to_owned(),
                 Bot {
@@ -167,17 +209,21 @@ impl Bots {
                         .unwrap_or_else(|| handle.to_owned()),
                     home,
                     thread,
-                    instructions,
                     discord,
                 },
             );
         }
+        let (by_handle, _receiver) = watch::channel(by_handle);
         let bots = Self {
             by_handle,
+            pending,
+            homes,
             root,
             store,
             replies,
             timer_origin: Instant::now(),
+            catalog: catalog.clone(),
+            state: state.clone(),
         };
         sync_schedules(&bots.store, &declarations, &active_handles, now_ms()).await?;
         Ok((bots, events))
@@ -186,7 +232,8 @@ impl Bots {
     /// Configured bots and their live Discord connection state.
     #[must_use]
     pub fn catalog(&self) -> Vec<BotInfo> {
-        self.by_handle
+        let by_handle = self.by_handle.borrow();
+        by_handle
             .iter()
             .map(|(handle, bot)| BotInfo {
                 handle: handle.clone(),
@@ -201,24 +248,14 @@ impl Bots {
     /// Bot home briefings for thread actors.
     #[must_use]
     pub fn homes(&self) -> BotHomes {
-        BotHomes::new(
-            self.root.clone(),
-            self.by_handle.iter().map(|(handle, bot)| {
-                (
-                    bot.thread.clone(),
-                    handle.clone(),
-                    bot.home.clone(),
-                    bot.instructions.clone(),
-                )
-            }),
-        )
+        self.homes.clone()
     }
 
     fn typing_guard(&self, thread: &ThreadId, reply_to: Option<&str>) -> Option<TypingGuard> {
         let reply_to = reply_to?;
-        self.bot_by_thread(thread)
-            .and_then(|(_, bot)| bot.discord.as_ref())
-            .and_then(|discord| discord.typing(reply_to))
+        let (_, bot) = self.bot_by_thread(thread)?;
+        let discord = bot.discord?;
+        discord.typing(reply_to)
     }
 
     /// Queues a completed Discord reply when one is deliverable.
@@ -245,7 +282,7 @@ impl Bots {
             return;
         }
         match self.replies.try_send(DiscordReply {
-            handle: handle.to_owned(),
+            handle: handle.clone(),
             channel: reply_to.to_owned(),
             answer: answer.to_owned(),
         }) {
@@ -265,11 +302,15 @@ impl Bots {
         turn_id: &TurnId,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        let Some(bot) = self.by_handle.get(handle) else {
+        let Some(home) = self
+            .by_handle
+            .borrow()
+            .get(handle)
+            .map(|bot| bot.home.clone())
+        else {
             return Ok(());
         };
-        bot.home
-            .commit(&format!("Home turn {turn_id}"), cancel)
+        home.commit(&format!("Home turn {turn_id}"), cancel)
             .await
             .map_err(|error| Error::bot(handle, format!("committing home: {error}")))?;
         Ok(())
@@ -300,7 +341,7 @@ impl Bots {
         recurrence: Option<&str>,
         reply_to: Option<&str>,
     ) -> Result<(), Error> {
-        if !self.by_handle.contains_key(bot) {
+        if !self.by_handle.borrow().contains_key(bot) {
             return Err(Error::bot(bot, "not configured"));
         }
         if let Some(expression) = recurrence {
@@ -341,7 +382,8 @@ impl Bots {
         shutdown: CancellationToken,
         tasks: TaskTracker,
     ) {
-        for (handle, bot) in &self.by_handle {
+        let initial = self.by_handle.borrow().clone();
+        for (handle, bot) in &initial {
             if let Some(discord) = &bot.discord {
                 discord.start(
                     discord::Target {
@@ -364,16 +406,25 @@ impl Bots {
                 }
             }
         });
-        let mut workers = BTreeMap::new();
-        for (handle, bot) in &self.by_handle {
-            let (sender, receiver) = mpsc::unbounded_channel();
-            workers.insert(bot.thread.clone(), sender);
-            let bots = self.clone();
-            let greeting = handle.clone();
-            let worker_shutdown = shutdown.clone();
-            tasks.spawn(async move {
-                bots.worker(greeting, receiver, worker_shutdown).await;
-            });
+        let workers: Workers = Arc::new(SyncMutex::new(BTreeMap::new()));
+        for (handle, bot) in &initial {
+            spawn_worker(
+                &self,
+                handle.clone(),
+                bot.thread.clone(),
+                &workers,
+                &shutdown,
+                &tasks,
+            );
+        }
+        for pending in self.pending.clone() {
+            self.spawn_pending(
+                pending,
+                threads.clone(),
+                Arc::clone(&workers),
+                shutdown.clone(),
+                tasks.clone(),
+            );
         }
         let subscriber = self.clone();
         let subscriber_shutdown = shutdown.clone();
@@ -411,7 +462,7 @@ impl Bots {
     async fn consume_bus(
         self,
         mut events: mpsc::UnboundedReceiver<ThreadLifecycleEvent>,
-        workers: BTreeMap<ThreadId, mpsc::UnboundedSender<BotWork>>,
+        workers: Workers,
         threads: Threads,
         tasks: TaskTracker,
         shutdown: CancellationToken,
@@ -448,7 +499,12 @@ impl Bots {
                         tracing::debug!(%error, %thread_id, "turn ended with error");
                     }
                     self.finished(&thread_id, outcome, answer.as_deref(), reply_to.as_deref());
-                    let settled = match workers.get(&thread_id) {
+                    let worker = workers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&thread_id)
+                        .cloned();
+                    let settled = match worker {
                         Some(worker) => {
                             match worker.send(BotWork::TurnEnded { turn_id, settled }) {
                                 Err(mpsc::error::SendError(BotWork::TurnEnded {
@@ -472,17 +528,23 @@ impl Bots {
                     answer,
                     error,
                 }) => match self.store.child_link(child_thread_id).await {
-                    Ok(Some(link)) if workers.contains_key(&link.parent_id) => {
-                        let result = ChildFinished {
-                            child: link.child,
-                            title: link.title,
-                            outcome,
-                            answer,
-                            error,
-                        };
-                        tasks.spawn(record_child_task(threads.clone(), link.parent_id, result));
+                    Ok(Some(link)) => {
+                        let has_worker = workers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains_key(&link.parent_id);
+                        if has_worker {
+                            let result = ChildFinished {
+                                child: link.child,
+                                title: link.title,
+                                outcome,
+                                answer,
+                                error,
+                            };
+                            tasks.spawn(record_child_task(threads.clone(), link.parent_id, result));
+                        }
                     }
-                    Ok(Some(_) | None) => {}
+                    Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(%error, "resolving subagent link for wakeup");
                     }
@@ -521,15 +583,21 @@ impl Bots {
         }
     }
 
-    fn bot_by_thread(&self, thread: &ThreadId) -> Option<(&str, &Bot)> {
-        self.by_handle
+    fn bot_by_thread(&self, thread: &ThreadId) -> Option<(String, Bot)> {
+        let by_handle = self.by_handle.borrow();
+        by_handle
             .iter()
             .find(|(_, bot)| &bot.thread == thread)
-            .map(|(handle, bot)| (handle.as_str(), bot))
+            .map(|(handle, bot)| (handle.clone(), bot.clone()))
     }
 
     async fn fire_due(&self, threads: &Threads, timer: Timer, now_ms: i64) {
-        let Some(thread) = self.by_handle.get(&timer.bot).map(|bot| bot.thread.clone()) else {
+        let Some(thread) = self
+            .by_handle
+            .borrow()
+            .get(&timer.bot)
+            .map(|bot| bot.thread.clone())
+        else {
             tracing::warn!(bot = %timer.bot, "timer has no configured bot");
             return;
         };
@@ -561,10 +629,12 @@ impl Bots {
     }
 
     async fn deliver(&self, reply: DiscordReply, shutdown: &CancellationToken) {
-        let Some(bot) = self.by_handle.get(&reply.handle) else {
-            return;
-        };
-        let Some(discord) = bot.discord.as_ref() else {
+        let Some(discord) = self
+            .by_handle
+            .borrow()
+            .get(&reply.handle)
+            .and_then(|bot| bot.discord.clone())
+        else {
             return;
         };
         let delivery = deliver_answer(&discord.http, &reply.channel, &reply.answer);
@@ -588,7 +658,7 @@ async fn create_home_thread(
     handle: &str,
     declaration: &Declaration,
     home: &BotHome,
-) -> Result<ThreadId, Error> {
+) -> Result<StoredThread, Error> {
     let path = tokio::fs::canonicalize(home.path())
         .await
         .map_err(|error| Error::bot(handle, format!("resolving home directory: {error}")))?;
@@ -624,68 +694,12 @@ async fn create_home_thread(
         })
         .await?;
     match created {
-        crate::store::ThreadCreated::Created { thread, .. } => Ok(thread.summary.id),
+        crate::store::ThreadCreated::Created { thread, .. } => Ok(thread),
         crate::store::ThreadCreated::Existing(_)
         | crate::store::ThreadCreated::ExistingChild(_) => {
             Err(StoreError::Conflict("bot home thread already exists".to_owned()).into())
         }
     }
-}
-
-fn schedule_error(
-    handle: &str,
-    schedule: &config::Schedule,
-    message: impl std::fmt::Display,
-) -> Error {
-    Error::bot(handle, format!("schedule {:?}: {message}", schedule.name))
-}
-
-async fn sync_schedules(
-    store: &Store,
-    declarations: &Declarations,
-    active_handles: &BTreeSet<String>,
-    now_ms: i64,
-) -> Result<(), Error> {
-    let mut desired = BTreeSet::new();
-    let mut timers = Vec::new();
-    for (handle, declaration) in declarations.iter() {
-        if !active_handles.contains(handle) {
-            continue;
-        }
-        for schedule in &declaration.schedule {
-            if schedule.name.trim().is_empty() {
-                return Err(Error::bot(handle, "schedule name must not be empty"));
-            }
-            if schedule.prompt.trim().is_empty() {
-                return Err(schedule_error(handle, schedule, "prompt must not be empty"));
-            }
-            let cron = parse_recurrence(&schedule.cron)
-                .map_err(|error| schedule_error(handle, schedule, &error))?;
-            let due_at = timers::next_due(&cron, now_ms)
-                .ok_or_else(|| schedule_error(handle, schedule, "no future occurrence"))?;
-            let timer = Timer {
-                id: timers::schedule_timer_id(handle, &schedule.name),
-                bot: handle.to_owned(),
-                due_at,
-                recurrence: Some(schedule.cron.clone()),
-                prompt: schedule.prompt.clone(),
-                reply_to: None,
-            };
-            if !desired.insert(timer.id.clone()) {
-                return Err(schedule_error(handle, schedule, "declared twice"));
-            }
-            timers.push(timer);
-        }
-    }
-    for timer in timers {
-        store.upsert_timer(timer).await?;
-    }
-    for timer in store.list_timers(None).await? {
-        if timers::is_schedule(&timer.id) && !desired.contains(&timer.id) {
-            store.delete_timer(timer.id).await?;
-        }
-    }
-    Ok(())
 }
 
 fn io_error(handle: &str, action: &'static str) -> impl FnOnce(std::io::Error) -> Error {

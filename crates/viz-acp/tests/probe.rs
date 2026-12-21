@@ -9,10 +9,7 @@ use std::{
 
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
-use viz_acp::{
-    HarnessConfig, ProbeError, ProcessTracker, probe_harness, probe_model_thinking,
-    probe_model_thinking_details,
-};
+use viz_acp::{HarnessConfig, ProbeError, ProcessTracker, probe_harness, probe_model_thinking};
 use viz_protocol::{HarnessCapabilities, Knowledge, OptionCategory, OptionKind, ThreadSettings};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -158,7 +155,7 @@ async fn probe_model_thinking_restores_the_original_model_on_success_and_error()
 
     let probe = tokio::time::timeout(
         PATIENCE,
-        probe_model_thinking_details(&config, cwd.path(), &tracker, "deep", SETTLE, &cancel),
+        probe_model_thinking(&config, cwd.path(), &tracker, "deep", SETTLE, &cancel),
     )
     .await
     .expect("probe before timeout")

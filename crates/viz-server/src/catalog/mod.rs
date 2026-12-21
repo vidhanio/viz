@@ -546,10 +546,7 @@ fn observe_live_entry(
                 entry.default_model = Some(model.clone());
             }
             let knowledge = thinking_from_options(options);
-            let _previous = entry.info.model_thinking.insert(model.clone(), knowledge);
-            if let Some(value) = default_thinking_from_options(options) {
-                let _previous = entry.model_default_thinking.entry(model).or_insert(value);
-            }
+            let _previous = entry.info.model_thinking.insert(model, knowledge);
         }
         if entry.info.options.is_empty()
             || matches!(entry.info.probe_state, HarnessProbeState::Unprobed)
@@ -582,13 +579,6 @@ fn thinking_from_options(options: &[HarnessOption]) -> Knowledge<Vec<OptionChoic
     match thinking_option(options).map(|option| &option.kind) {
         Some(OptionKind::Select { choices, .. }) => Knowledge::Known(choices.clone()),
         Some(OptionKind::Boolean { .. }) | None => Knowledge::Unsupported,
-    }
-}
-
-fn default_thinking_from_options(options: &[HarnessOption]) -> Option<String> {
-    match thinking_option(options).map(|option| &option.kind) {
-        Some(OptionKind::Select { value, .. }) => Some(value.clone()),
-        Some(OptionKind::Boolean { .. }) | None => None,
     }
 }
 

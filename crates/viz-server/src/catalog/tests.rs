@@ -132,16 +132,38 @@ fn live_options_merge_model_thinking_without_replacing_global_options() {
     entry.default_model = Some("echo".to_owned());
     let mut live = options();
     for option in &mut live {
-        if option.id == "model" {
-            option.kind = OptionKind::Select {
-                value: "deep".to_owned(),
-                choices: vec![OptionChoice {
-                    value: "echo".to_owned(),
-                    name: "Echo".to_owned(),
-                    description: None,
-                    group: None,
-                }],
-            };
+        match option.id.as_str() {
+            "model" => {
+                option.kind = OptionKind::Select {
+                    value: "deep".to_owned(),
+                    choices: vec![OptionChoice {
+                        value: "echo".to_owned(),
+                        name: "Echo".to_owned(),
+                        description: None,
+                        group: None,
+                    }],
+                };
+            }
+            "effort" => {
+                option.kind = OptionKind::Select {
+                    value: "low".to_owned(),
+                    choices: vec![
+                        OptionChoice {
+                            value: "low".to_owned(),
+                            name: "Low".to_owned(),
+                            description: None,
+                            group: None,
+                        },
+                        OptionChoice {
+                            value: "high".to_owned(),
+                            name: "High".to_owned(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                };
+            }
+            _ => {}
         }
     }
     assert!(observe_live_entry(&mut entry, Some(&live), None));
@@ -152,9 +174,9 @@ fn live_options_merge_model_thinking_without_replacing_global_options() {
         entry.info.model_thinking.get("deep"),
         Some(Knowledge::Known(_))
     ));
-    assert_eq!(
-        entry.model_default_thinking.get("deep").map(String::as_str),
-        Some("high")
+    assert!(
+        entry.model_default_thinking.is_empty(),
+        "live thinking values must not populate advertised model defaults"
     );
 
     let mut fresh = make_entry(HarnessProbeState::Unprobed);

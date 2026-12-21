@@ -16,7 +16,11 @@ use super::{
 #[derive(Debug)]
 pub enum Resolution {
     Admitted(ResolvedSettings),
-    NeedsDiscovery { harness_id: String, model: String },
+    NeedsDiscovery {
+        harness_id: String,
+        model: String,
+        needs_default_thinking: bool,
+    },
 }
 
 const RESERVED_OPTION_REASON: &str =
@@ -55,8 +59,17 @@ pub fn resolve_entry(
         .clone()
         .or_else(|| entry.default_model.clone())
         .or_else(|| model_option.and_then(current_select_value));
-    if effective.thinking.is_none() {
-        effective.thinking = default_thinking(entry, effective_model.as_deref());
+    if effective.thinking.is_none()
+        && let Some(model) = effective_model.as_deref()
+    {
+        effective.thinking = default_thinking(entry, Some(model));
+        if effective.thinking.is_none() && needs_default_thinking_discovery(info, model) {
+            return Ok(Resolution::NeedsDiscovery {
+                harness_id: harness_id.to_owned(),
+                model: model.to_owned(),
+                needs_default_thinking: true,
+            });
+        }
     }
     if let Some(thinking) = effective.thinking.as_deref() {
         let Some(model) = effective_model else {
@@ -70,6 +83,7 @@ pub fn resolve_entry(
             return Ok(Resolution::NeedsDiscovery {
                 harness_id: harness_id.to_owned(),
                 model,
+                needs_default_thinking: false,
             });
         }
     }
@@ -119,6 +133,13 @@ fn populate_option_defaults(
         };
         let _previous = effective.insert(option.id.clone(), value);
     }
+}
+
+fn needs_default_thinking_discovery(info: &viz_protocol::HarnessInfo, model: &str) -> bool {
+    matches!(
+        info.model_thinking.get(model),
+        Some(Knowledge::Known(choices)) if !choices.is_empty()
+    )
 }
 
 fn default_thinking(entry: &HarnessEntry, model: Option<&str>) -> Option<String> {

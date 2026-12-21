@@ -286,8 +286,7 @@ impl HarnessCatalog {
         let processes = self.inner.processes.clone();
         let cancel = self.inner.cancel.clone();
         let settle = self.inner.timing.probe_settle;
-        viz_acp::probe_model_thinking_details(&config, &cwd, &processes, model, settle, &cancel)
-            .await
+        viz_acp::probe_model_thinking(&config, &cwd, &processes, model, settle, &cancel).await
     }
 }
 
@@ -351,10 +350,12 @@ impl HarnessCatalog {
         match resolve_entry(&harness_id, &defaults, &entry, desired)? {
             Resolution::Admitted(resolved) => Ok(resolved),
             Resolution::NeedsDiscovery {
-                harness_id, model, ..
+                harness_id,
+                model,
+                needs_default_thinking,
             } => {
                 let _knowledge = self
-                    .discover_thinking(&harness_id, &model, deadline)
+                    .discover_thinking(&harness_id, &model, deadline, needs_default_thinking)
                     .await?;
                 let current = self.wait_ready(&harness_id, slot, deadline).await?;
                 match resolve_entry(&harness_id, &defaults, &current, desired)? {
@@ -447,6 +448,7 @@ impl HarnessCatalog {
         harness_id: &str,
         model: &str,
         deadline: Instant,
+        needs_default_thinking: bool,
     ) -> Result<Knowledge<Vec<OptionChoice>>, SettingsError> {
         let key = (harness_id.to_owned(), model.to_owned());
         let rx = {
@@ -457,8 +459,10 @@ impl HarnessCatalog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(slot) = self.inner.harnesses.get(harness_id) {
                 let entry = slot.state.borrow();
+                let has_default = entry.model_default_thinking.contains_key(model);
                 if let Some(knowledge) = entry.info.model_thinking.get(model)
                     && !matches!(knowledge, Knowledge::Unknown)
+                    && (!needs_default_thinking || has_default)
                 {
                     return Ok(knowledge.clone());
                 }

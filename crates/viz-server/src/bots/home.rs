@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use viz_config::{ConfigRoot, StateRoot};
 use viz_git::Repository;
@@ -83,7 +84,7 @@ impl BotHome {
 #[derive(Debug, Clone)]
 pub struct BotHomes {
     root: ConfigRoot,
-    by_thread: BTreeMap<ThreadId, HomeBrief>,
+    entries: watch::Sender<BTreeMap<ThreadId, HomeBrief>>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,24 +95,28 @@ struct HomeBrief {
 }
 
 impl BotHomes {
-    pub(super) fn new(
-        root: ConfigRoot,
-        entries: impl IntoIterator<Item = (ThreadId, String, BotHome, Option<String>)>,
-    ) -> Self {
-        let by_thread = entries
-            .into_iter()
-            .map(|(thread, handle, home, instructions)| {
-                (
-                    thread,
-                    HomeBrief {
-                        handle,
-                        home,
-                        instructions,
-                    },
-                )
-            })
-            .collect();
-        Self { root, by_thread }
+    pub(super) fn new(root: ConfigRoot) -> Self {
+        let (entries, _receiver) = watch::channel(BTreeMap::new());
+        Self { root, entries }
+    }
+
+    pub(super) fn insert(
+        &self,
+        thread: ThreadId,
+        handle: String,
+        home: BotHome,
+        instructions: Option<String>,
+    ) {
+        self.entries.send_modify(|by_thread| {
+            let _previous = by_thread.insert(
+                thread,
+                HomeBrief {
+                    handle,
+                    home,
+                    instructions,
+                },
+            );
+        });
     }
 
     /// Builds the fresh-session briefing for a bot home thread, if it is one.
@@ -119,7 +124,8 @@ impl BotHomes {
     /// # Errors
     /// Returns a message when an existing bot file cannot be read.
     pub async fn seed(&self, thread: &ThreadId) -> Result<Option<String>, String> {
-        let Some(brief) = self.by_thread.get(thread) else {
+        let brief = self.entries.borrow().get(thread).cloned();
+        let Some(brief) = brief else {
             return Ok(None);
         };
         brief

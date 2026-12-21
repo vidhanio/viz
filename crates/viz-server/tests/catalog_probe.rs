@@ -863,6 +863,70 @@ async fn slow_probing_bot_home_respects_boot_grace_budget() {
 }
 
 #[tokio::test]
+async fn valid_deferred_bot_finishes_targeted_discovery_after_boot_grace() {
+    let fixture = Fixture::new();
+    let echo = mock_acp_harness("echo", "Echo fixture", &[]);
+    fixture.configure(
+        &[echo],
+        "",
+        Timing {
+            boot_grace_ms: 300,
+            harness_wait_ms: 2_000,
+            probe_settle_ms: 200,
+        },
+    );
+    let mut config = fs::read_to_string(&fixture.config).expect("read config");
+    config.push_str(
+        "[bots.ghost]\nharness = \"echo\"\n\
+         [bots.ghost.settings]\nmodel = \"deep\"\nthinking = \"low\"\n",
+    );
+    fs::write(&fixture.config, config).expect("write bot config");
+
+    let started = tokio::time::Instant::now();
+    let server = fixture.start_server().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "startup must return near the boot grace instead of awaiting discovery: {elapsed:?}"
+    );
+    let client = fixture.connect().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = workspace_snapshot(&client).await;
+        if let Some(bot) = snapshot.bots.iter().find(|bot| bot.handle == "ghost") {
+            let thread = snapshot
+                .threads
+                .iter()
+                .find(|thread| thread.id == bot.home_thread)
+                .expect("deferred bot home thread");
+            assert_eq!(thread.bot.as_deref(), Some("ghost"));
+            assert_eq!(thread.settings.model.as_deref(), Some("deep"));
+            assert_eq!(thread.settings.thinking.as_deref(), Some("low"));
+            assert!(
+                matches!(
+                    find_harness(&snapshot.harnesses, "echo")
+                        .model_thinking
+                        .get("deep"),
+                    Some(Knowledge::Known(_))
+                ),
+                "targeted discovery finished for the deferred bot"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "valid deferred bot never created its home thread"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        fixture.state.join("bots/ghost").is_dir(),
+        "deferred bot home directory was created"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn epoch_discarded_thinking_discovery_is_not_minted_as_resolved_settings() {
     let fixture = Fixture::new();
     let config_gate = fixture.root.join("config-gate");

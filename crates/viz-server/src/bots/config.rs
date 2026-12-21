@@ -8,7 +8,7 @@ use super::Error;
 
 // `name`, `harness`, and `settings` are creation defaults for a new home
 // thread.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Declaration {
     pub(super) name: Option<String>,
@@ -21,21 +21,21 @@ pub(super) struct Declaration {
     pub(super) schedule: Vec<Schedule>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Instructions {
     Text(String),
     File { file: String },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DiscordDecl {
     pub(super) token: Secret,
     pub(super) owner: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Schedule {
     pub(super) name: String,

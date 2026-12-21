@@ -512,6 +512,96 @@ async fn clearing_thinking_restores_the_models_advertised_default_on_a_warm_sess
 }
 
 #[tokio::test]
+async fn clearing_thinking_triggers_clean_discovery_after_live_observation() {
+    let fixture = Fixture::new();
+    let model_log = fixture.root.join("models.log");
+    let model_log_path = fixture.secret("model-log-path", &model_log.to_string_lossy());
+    let echo = mock_acp_harness("echo", "Echo fixture", &[]);
+    let env = Fixture::env_block("echo", &[("VIZ_MOCK_ACP_MODEL_LOG", &model_log_path)]);
+    fixture.configure(&[echo], &env, FAST);
+    let (server, client) = fixture.start().await;
+
+    let detail = launch_ok(
+        &client,
+        launch_request(
+            &fixture.root,
+            Some("echo"),
+            ThreadSettings {
+                model: Some("deep".to_owned()),
+                ..ThreadSettings::default()
+            },
+            Some("settings"),
+            None,
+        ),
+    )
+    .await;
+    let thread_id = detail.summary.id.clone();
+    let first = detail.running_turn.expect("running turn");
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread_id, &first.id, 20_000).await),
+        "echo: mode=full-access model=deep thinking=high"
+    );
+    assert_eq!(
+        model_log_lines(&model_log),
+        ["deep"],
+        "launch admitted deep without thinking discovery"
+    );
+
+    rpc_ok(
+        &client,
+        Request::ThreadUpdate(methods::ThreadUpdate {
+            id: thread_id.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Unchanged,
+            settings: Some(ThreadSettings {
+                model: Some("deep".to_owned()),
+                thinking: Some("low".to_owned()),
+                ..ThreadSettings::default()
+            }),
+        }),
+    )
+    .await;
+    let second = send_turn(&client, &thread_id, "settings", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread_id, &second.id, 20_000).await),
+        "echo: mode=full-access model=deep thinking=low",
+        "live session reports deep with thinking low"
+    );
+    assert_eq!(model_log_lines(&model_log), ["deep"]);
+
+    rpc_ok(
+        &client,
+        Request::ThreadUpdate(methods::ThreadUpdate {
+            id: thread_id.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Unchanged,
+            settings: Some(ThreadSettings {
+                model: Some("deep".to_owned()),
+                thinking: None,
+                options: BTreeMap::new(),
+            }),
+        }),
+    )
+    .await;
+    let third = send_turn(&client, &thread_id, "settings", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread_id, &third.id, 20_000).await),
+        "echo: mode=full-access model=deep thinking=high",
+        "clearing thinking learns the clean model default and restores high"
+    );
+    assert_eq!(
+        model_log_lines(&model_log),
+        ["deep", "deep", "echo"],
+        "clearing thinking ran targeted discovery and restored the original model"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn metadata_only_update_skips_catalog_resolution() {
     let fixture = Fixture::new();
     let needs_auth = fixture.secret("needs-auth", "0");
