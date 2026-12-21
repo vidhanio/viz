@@ -2,9 +2,9 @@
 
 use std::{path::Path, sync::Arc};
 
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
-use viz_config::{Component, ConfiguredEndpoint, Endpoint, EnvId, ResolveEndpointError};
+use viz_config::{ConfiguredEndpoint, Endpoint, EnvId, ResolveEndpointError};
 use viz_protocol::{
     DirectMethod, HarnessInfo, Hello, SendOutcome, SubscriptionUsage, ThreadSummary,
 };
@@ -46,12 +46,6 @@ impl EnvState {
     #[must_use]
     pub const fn is_connected(&self) -> bool {
         self.hello().is_some()
-    }
-
-    /// This environment's connection lifecycle.
-    #[must_use]
-    pub const fn connection(&self) -> &ConnectionStatus {
-        &self.status
     }
 
     /// This environment's connection lifecycle.
@@ -165,25 +159,22 @@ struct EnvClient {
     client: WorkspaceClient,
 }
 
-struct StateUpdate {
-    index: usize,
-    state: Arc<ClientState>,
-}
-
 impl FleetClient {
     /// Connects one [`WorkspaceClient`] per configured endpoint and begins
     /// merging their state and notices into one fleet watch.
     #[must_use]
-    pub fn new(
+    pub fn connect(
         endpoints: Vec<ConfiguredEndpoint>,
         default_env: EnvId,
         options: ClientOptions,
     ) -> Self {
         let mut env_clients = Vec::with_capacity(endpoints.len());
         let mut initial_envs = Vec::with_capacity(endpoints.len());
+        let mut state_receivers = Vec::with_capacity(endpoints.len());
         for configured in endpoints {
             let client = WorkspaceClient::connect(configured.endpoint.clone(), options);
-            let snapshot = client.snapshot();
+            let mut state = client.state();
+            let snapshot = state.borrow_and_update().clone();
             initial_envs.push(EnvState {
                 id: configured.id.clone(),
                 endpoint: configured.endpoint,
@@ -192,22 +183,23 @@ impl FleetClient {
                 workspace: snapshot.workspace.clone(),
                 workspace_rev: snapshot.workspace.workspace_rev(),
             });
+            state_receivers.push((state.clone(), state));
             env_clients.push(EnvClient {
                 id: configured.id,
                 client,
             });
         }
-        let initial = Arc::new(FleetState {
-            envs: initial_envs,
-            default_env: default_env.clone(),
-            fleet_rev: 0,
-        });
+        let initial = Arc::new(FleetState::new(initial_envs, default_env.clone()));
         let (state_tx, state_rx) = watch::channel(Arc::clone(&initial));
         let (notice_tx, _) = broadcast::channel(NOTICE_CAPACITY);
         let cancel = CancellationToken::new();
-        let (update_tx, update_rx) = mpsc::unbounded_channel();
-        for (index, env) in env_clients.iter().enumerate() {
-            spawn_state_watcher(index, env.client.state(), update_tx.clone(), cancel.clone());
+        let notify = Arc::new(Notify::new());
+        let mut merger_states = Vec::with_capacity(state_receivers.len());
+        for (watcher, merger) in state_receivers {
+            spawn_state_watcher(watcher, Arc::clone(&notify), cancel.clone());
+            merger_states.push(merger);
+        }
+        for env in &env_clients {
             spawn_notice_pump(
                 env.id.clone(),
                 env.client.subscribe_notices(),
@@ -215,9 +207,14 @@ impl FleetClient {
                 cancel.clone(),
             );
         }
-        drop(update_tx);
         let fleet = initial.as_ref().clone();
-        tokio::spawn(run_merger(fleet, state_tx, update_rx, cancel.clone()));
+        tokio::spawn(run_merger(
+            fleet,
+            state_tx,
+            merger_states,
+            notify,
+            cancel.clone(),
+        ));
         Self {
             inner: Arc::new(Handle {
                 envs: env_clients,
@@ -229,16 +226,6 @@ impl FleetClient {
         }
     }
 
-    /// Alias for [`Self::new`] mirroring [`WorkspaceClient::connect`].
-    #[must_use]
-    pub fn connect(
-        endpoints: Vec<ConfiguredEndpoint>,
-        default_env: EnvId,
-        options: ClientOptions,
-    ) -> Self {
-        Self::new(endpoints, default_env, options)
-    }
-
     /// Connects every endpoint resolved from `[environments]` using
     /// [`ClientConfig::endpoints`]; `[client] environment` selects the
     /// default environment when set.
@@ -247,7 +234,7 @@ impl FleetClient {
     /// Returns configuration or endpoint resolution errors.
     pub fn connect_config(config: Option<&Path>, options: ClientOptions) -> Result<Self> {
         let endpoints = ClientConfig::endpoints(config)?;
-        let client: ClientConfig = Component::Client.load(config)?;
+        let client = ClientConfig::load(config)?;
         let default_env = match client.environment {
             None => EnvId::local(),
             Some(name) => {
@@ -261,19 +248,13 @@ impl FleetClient {
                 }
             }
         };
-        Ok(Self::new(endpoints, default_env, options))
+        Ok(Self::connect(endpoints, default_env, options))
     }
 
     /// The latest merged fleet state snapshot.
     #[must_use]
     pub fn state(&self) -> Arc<FleetState> {
         self.inner.state.borrow().clone()
-    }
-
-    /// Alias for [`Self::state`].
-    #[must_use]
-    pub fn snapshot(&self) -> Arc<FleetState> {
-        self.state()
     }
 
     /// Subscribes to merged state updates.
@@ -398,26 +379,20 @@ impl FleetClient {
 }
 
 fn spawn_state_watcher(
-    index: usize,
     mut state: watch::Receiver<Arc<ClientState>>,
-    updates: mpsc::UnboundedSender<StateUpdate>,
+    notify: Arc<Notify>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
         loop {
-            let current = { state.borrow_and_update().clone() };
-            if updates
-                .send(StateUpdate {
-                    index,
-                    state: current,
-                })
-                .is_err()
-            {
-                return;
-            }
             tokio::select! {
                 () = cancel.cancelled() => return,
-                changed = state.changed() => if changed.is_err() { return; },
+                changed = state.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    notify.notify_one();
+                }
             }
         }
     });
@@ -448,22 +423,30 @@ fn spawn_notice_pump(
 async fn run_merger(
     mut fleet: FleetState,
     state_tx: watch::Sender<Arc<FleetState>>,
-    mut updates: mpsc::UnboundedReceiver<StateUpdate>,
+    mut states: Vec<watch::Receiver<Arc<ClientState>>>,
+    notify: Arc<Notify>,
     cancel: CancellationToken,
 ) {
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
-            update = updates.recv() => {
-                let Some(update) = update else { return; };
-                let Some(env) = fleet.envs.get_mut(update.index) else {
-                    continue;
-                };
-                env.status = update.state.connection.clone();
-                env.workspace = update.state.workspace.clone();
-                env.workspace_rev = env.workspace.workspace_rev();
-                fleet.fleet_rev = fleet.fleet_rev.saturating_add(1);
-                let _previous = state_tx.send_replace(Arc::new(fleet.clone()));
+            () = notify.notified() => {
+                let mut changed = false;
+                for (index, state) in states.iter_mut().enumerate() {
+                    if state.has_changed().unwrap_or(false) {
+                        let current = state.borrow_and_update().clone();
+                        if let Some(env) = fleet.envs.get_mut(index) {
+                            env.status = current.connection.clone();
+                            env.workspace = current.workspace.clone();
+                            env.workspace_rev = env.workspace.workspace_rev();
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    fleet.fleet_rev = fleet.fleet_rev.saturating_add(1);
+                    let _previous = state_tx.send_replace(Arc::new(fleet.clone()));
+                }
             }
         }
     }

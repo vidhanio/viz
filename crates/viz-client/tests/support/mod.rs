@@ -6,7 +6,11 @@
     reason = "shared test support exposes helpers used by several test binaries"
 )]
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -70,6 +74,12 @@ type Subscriptions = Arc<std::sync::Mutex<BTreeMap<ThreadId, SyncPoint>>>;
 )]
 type ActiveConnections = Arc<std::sync::Mutex<Vec<broadcast::Sender<()>>>>;
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a brief synchronous lock shared by test connections for queued subscribe gates; never held across .await"
+)]
+type SubscribeGates = Arc<std::sync::Mutex<VecDeque<watch::Receiver<bool>>>>;
+
 /// Tags `change` with the thread's subscription and its next revision.
 fn next_thread_event(
     subscriptions: &Subscriptions,
@@ -103,8 +113,10 @@ pub struct ServerData {
     pub files: Vec<FileEntry>,
     pub send_result: Result<SendOutcome, RpcError>,
     pub subscribe_gate: Option<watch::Receiver<bool>>,
+    pub subscribe_gates: SubscribeGates,
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
     pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
+    pub thread_get_errors: BTreeMap<ThreadId, RpcError>,
     pub send_gate: Option<watch::Receiver<bool>>,
     pub entries_gate: Option<watch::Receiver<bool>>,
     pub snapshot_gate: Option<watch::Receiver<bool>>,
@@ -127,8 +139,10 @@ impl ServerData {
             files: Vec::new(),
             send_result: Err(RpcError::unavailable("no send configured")),
             subscribe_gate: None,
+            subscribe_gates: Arc::default(),
             subscribe_errors: BTreeMap::new(),
             subscribe_events: BTreeMap::new(),
+            thread_get_errors: BTreeMap::new(),
             send_gate: None,
             entries_gate: None,
             snapshot_gate: None,
@@ -160,6 +174,13 @@ impl ServerData {
         let thread = self.thread_mut(id);
         thread.entries = entries;
         thread.turns = turns;
+    }
+
+    pub fn push_subscribe_gate(&self, gate: watch::Receiver<bool>) {
+        self.subscribe_gates
+            .lock()
+            .expect("subscribe gates lock")
+            .push_back(gate);
     }
 }
 
@@ -549,10 +570,14 @@ async fn reply(
             harnesses: data.snapshot.harnesses.clone(),
         }),
         Request::ThreadGet(methods::ThreadGet { id: thread_id }) => {
-            data.threads.get(&thread_id).map_or_else(
-                || Err(RpcError::not_found("missing thread")),
-                |thread| Ok(Response::Thread(Box::new(thread.detail.clone()))),
-            )
+            if let Some(error) = data.thread_get_errors.get(&thread_id) {
+                Err(error.clone())
+            } else {
+                data.threads.get(&thread_id).map_or_else(
+                    || Err(RpcError::not_found("missing thread")),
+                    |thread| Ok(Response::Thread(Box::new(thread.detail.clone()))),
+                )
+            }
         }
         Request::ThreadEntries(methods::ThreadEntries {
             id: thread_id,
@@ -571,7 +596,12 @@ async fn reply(
             )
         }
         Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread_id }) => {
-            wait_gate(data.subscribe_gate.as_ref()).await;
+            let gate = data
+                .subscribe_gates
+                .lock()
+                .expect("subscribe gates lock")
+                .pop_front();
+            wait_gate(gate.as_ref().or(data.subscribe_gate.as_ref())).await;
             if let Some(error) = data.subscribe_errors.get(&thread_id) {
                 Err(error.clone())
             } else if let Some(thread) = data.threads.get(&thread_id) {
@@ -596,8 +626,12 @@ async fn reply(
                 Err(RpcError::not_found("missing thread"))
             }
         }
-        Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { .. }) => {
+        Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id: thread_id }) => {
             wait_gate(data.unsubscribe_gate.as_ref()).await;
+            let _removed = subscriptions
+                .lock()
+                .expect("subscriptions lock")
+                .remove(&thread_id);
             Ok(Response::Ok)
         }
         Request::ThreadStop(methods::ThreadStop { .. }) => Ok(Response::Ok),

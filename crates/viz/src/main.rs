@@ -162,7 +162,7 @@ fn run(cli: Cli) -> Result<Exit> {
         Command::Tui(args) => {
             let prompt = args.prompt.join(" ");
             let prompt = (!prompt.trim().is_empty()).then_some(prompt);
-            run_tui(config, args.thread, prompt)
+            run_tui(config, args.thread, prompt, on)
         }
         Command::Completions { shell } => {
             shell.write_registration(&mut io::stdout())?;
@@ -179,8 +179,9 @@ fn run_tui(
     config: Option<PathBuf>,
     thread: Option<ThreadId>,
     prompt: Option<String>,
+    on: Option<String>,
 ) -> Result<Exit> {
-    block_on(tui::run(config, thread, prompt))
+    block_on(tui::run(config, thread, prompt, on))
 }
 fn block_on(future: impl Future<Output = Result<Exit>>) -> Result<Exit> {
     let runtime = tokio::runtime::Builder::new_current_thread()

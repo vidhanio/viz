@@ -165,6 +165,12 @@ impl ThreadView {
         self.thread_rev
     }
 
+    /// Live subscription identifier for this loaded view.
+    #[must_use]
+    pub const fn subscription_id(&self) -> &SubscriptionId {
+        &self.sync.subscription
+    }
+
     /// Entry prose or reasoning with its streaming overlay appended.
     #[must_use]
     pub fn composed_text(&self, entry: &Entry) -> String {

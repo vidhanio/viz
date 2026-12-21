@@ -252,6 +252,17 @@ fn is_model_option(option: &HarnessOption) -> bool {
         || (option.category.is_none() && option.id == "model")
 }
 
+fn model_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
+    options
+        .iter()
+        .find(|option| matches!(option.category, Some(OptionCategory::Model)))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.category.is_none() && option.id == "model")
+        })
+}
+
 fn is_thinking_option(option: &HarnessOption) -> bool {
     matches!(option.category, Some(OptionCategory::ThoughtLevel))
         || (option.category.is_none()
@@ -275,10 +286,7 @@ fn choice_label(choice: &OptionChoice) -> String {
 }
 
 fn write_harness_models(out: &mut dyn io::Write, harness: &HarnessInfo) -> io::Result<()> {
-    let model_option = harness
-        .options
-        .iter()
-        .find(|option| is_model_option(option));
+    let model_option = model_option(&harness.options);
     let mut models: Vec<(String, String)> = Vec::new();
     if let Some(option) = model_option
         && let OptionKind::Select { choices, .. } = &option.kind
@@ -551,5 +559,51 @@ mod tests {
         assert!(text.contains("fast (Fast)"), "{text}");
         assert!(text.contains("verbose Verbose: false (boolean)"), "{text}");
         assert!(!text.contains("mode Access"), "{text}");
+    }
+
+    #[test]
+    fn harness_model_option_prefers_category_over_fallback_id() {
+        let choice = |value: &str| OptionChoice {
+            value: value.into(),
+            name: value.into(),
+            description: None,
+            group: None,
+        };
+        let harness = HarnessInfo {
+            id: "echo".into(),
+            name: "Echo".into(),
+            default: true,
+            options: vec![
+                HarnessOption {
+                    id: "model".into(),
+                    name: "Fallback Model".into(),
+                    description: None,
+                    category: None,
+                    kind: OptionKind::Select {
+                        value: "fallback".into(),
+                        choices: vec![choice("fallback")],
+                    },
+                },
+                HarnessOption {
+                    id: "canonical".into(),
+                    name: "Canonical Model".into(),
+                    description: None,
+                    category: Some(OptionCategory::Model),
+                    kind: OptionKind::Select {
+                        value: "canonical".into(),
+                        choices: vec![choice("canonical")],
+                    },
+                },
+            ],
+            commands: Vec::new(),
+            probe_state: HarnessProbeState::Ready,
+            capabilities: HarnessCapabilities::default(),
+            model_thinking: BTreeMap::new(),
+        };
+        let mut out = Vec::new();
+        harness.write_text(&mut out).expect("render harness");
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert!(text.contains("canonical (default)"), "{text}");
+        assert!(!text.contains("fallback"), "{text}");
     }
 }

@@ -60,9 +60,10 @@ fn parse_option(text: &str) -> Result<(String, OptionValue), String> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
     use viz_protocol::OptionValue;
 
-    use super::parse_option;
+    use super::{SettingsArgs, parse_option};
 
     #[test]
     fn options_parse_select_and_boolean_values() {
@@ -99,5 +100,34 @@ mod tests {
             parse_option("bad key=fast").unwrap_err(),
             "option key must not contain whitespace"
         );
+    }
+
+    #[test]
+    fn repeated_option_flags_keep_the_last_value() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            settings: SettingsArgs,
+        }
+        let args = Args::try_parse_from([
+            "viz",
+            "--option",
+            "speed=fast",
+            "--option",
+            "verbose=true",
+            "--option",
+            "speed=standard",
+        ])
+        .expect("parse repeated options");
+        let settings = args.settings.apply(viz_protocol::ThreadSettings::default());
+        assert_eq!(
+            settings.options.get("speed"),
+            Some(&OptionValue::Select("standard".to_owned()))
+        );
+        assert_eq!(
+            settings.options.get("verbose"),
+            Some(&OptionValue::Boolean(true))
+        );
+        assert_eq!(settings.options.len(), 2);
     }
 }

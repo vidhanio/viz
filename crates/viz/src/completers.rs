@@ -1,19 +1,16 @@
 //! Dynamic value completions for CLI arguments.
 
 use std::{
-    collections::BTreeMap,
     ffi::OsStr,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use clap_complete::{CompletionCandidate, engine::ValueCompleter};
-use serde::Deserialize;
-use viz_client::{ClientConfig, Endpoint};
-use viz_config::Component;
+use viz_client::{ClientConfig, OneShotClient};
 use viz_protocol::methods;
 
-/// How long completion waits for the local daemon before returning nothing.
+/// How long completion waits for the daemon before returning nothing.
 const DAEMON_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// A category of dynamic argument values.
@@ -24,35 +21,50 @@ pub enum Value {
     Thread,
 }
 
+#[derive(Debug, Default)]
+struct CompletionArgs {
+    config: Option<PathBuf>,
+    on: Option<String>,
+}
+
 impl Value {
-    fn config() -> Option<PathBuf> {
+    fn args() -> CompletionArgs {
+        let mut parsed = CompletionArgs::default();
         let mut args = std::env::args_os().skip(1);
         if args.next().as_deref() != Some(OsStr::new("--")) {
-            return None;
+            return parsed;
         }
         while let Some(arg) = args.next() {
             if arg == "--" {
                 break;
             }
             if arg == "--config" {
-                return args.next().map(PathBuf::from);
+                parsed.config = args.next().map(PathBuf::from);
+                continue;
             }
             if let Some(path) = arg.to_str().and_then(|arg| arg.strip_prefix("--config=")) {
-                return Some(PathBuf::from(path));
+                parsed.config = Some(PathBuf::from(path));
+                continue;
+            }
+            if arg == "--on" {
+                parsed.on = args.next().and_then(|value| value.into_string().ok());
+                continue;
+            }
+            if let Some(environment) = arg.to_str().and_then(|arg| arg.strip_prefix("--on=")) {
+                parsed.on = Some(environment.to_owned());
             }
         }
-        None
+        parsed
     }
 
     fn harnesses(config: Option<&Path>) -> Vec<(String, String)> {
-        let Ok(server) = Component::Server.load::<ServerConfig>(config) else {
+        let Ok(harnesses) = ClientConfig::configured_harnesses(config) else {
             return Vec::new();
         };
-        server
-            .harnesses
+        harnesses
             .into_iter()
             .map(|(id, harness)| {
-                let description = harness.name.filter(|name| name != &id).unwrap_or_default();
+                let description = harness.filter(|name| name != &id).unwrap_or_default();
                 (id, description)
             })
             .collect()
@@ -75,13 +87,7 @@ impl Value {
             .collect()
     }
 
-    fn threads(config: Option<&Path>) -> Vec<(String, String)> {
-        let Ok(target) = ClientConfig::resolve_target(config, None, None) else {
-            return Vec::new();
-        };
-        if !matches!(target.endpoint, Endpoint::Unix(_)) {
-            return Vec::new();
-        }
+    fn threads(config: Option<&Path>, on: Option<&str>) -> Vec<(String, String)> {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -89,7 +95,7 @@ impl Value {
             return Vec::new();
         };
         let threads = runtime.block_on(async {
-            tokio::time::timeout(DAEMON_TIMEOUT, Self::fetch_threads(&target.endpoint))
+            tokio::time::timeout(DAEMON_TIMEOUT, Self::fetch_threads(config, on))
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -101,9 +107,12 @@ impl Value {
             .collect()
     }
 
-    async fn fetch_threads(endpoint: &Endpoint) -> Result<Vec<ThreadCandidate>, viz_rpc::Error> {
-        let client = viz_rpc::Client::connect(endpoint).await?;
-        let snapshot = client.call(methods::WorkspaceSnapshot).await?;
+    async fn fetch_threads(
+        config: Option<&Path>,
+        on: Option<&str>,
+    ) -> Result<Vec<ThreadCandidate>, viz_client::Error> {
+        let one_shot = OneShotClient::connect_selected(config, on).await?;
+        let snapshot = one_shot.client.call(methods::WorkspaceSnapshot).await?;
         Ok(snapshot
             .threads
             .into_iter()
@@ -136,26 +145,14 @@ impl ValueCompleter for Value {
         let Some(current) = current.to_str() else {
             return Vec::new();
         };
-        let config = Self::config();
-        let config = config.as_deref();
+        let args = Self::args();
+        let config = args.config.as_deref();
         match self {
             Self::Harness => Self::candidates(current, Self::harnesses(config)),
             Self::Environment => Self::candidates(current, Self::environments(config)),
-            Self::Thread => Self::candidates(current, Self::threads(config)),
+            Self::Thread => Self::candidates(current, Self::threads(config, args.on.as_deref())),
         }
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ServerConfig {
-    #[serde(default)]
-    harnesses: BTreeMap<String, HarnessConfig>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HarnessConfig {
-    #[serde(default)]
-    name: Option<String>,
 }
 
 #[derive(Debug)]

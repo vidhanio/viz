@@ -3,8 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use viz_client::ClientConfig;
-use viz_config::{Channel, Component, THREAD_ENV};
+use viz_client::{ClientConfig, OneShotClient};
+use viz_config::{Channel, THREAD_ENV};
 use viz_protocol::{EntryPage, Method, ThreadId, ThreadRef, WaitOutcome, methods};
 
 use crate::{
@@ -18,27 +18,23 @@ pub struct Context {
     remote: bool,
 }
 impl Context {
-    async fn open(endpoint: viz_client::Endpoint, remote: bool, output: Output) -> Result<Self> {
-        let client = viz_rpc::Client::connect(&endpoint).await?;
-        Ok(Self {
-            client,
-            output,
-            remote,
-        })
-    }
-
     /// Connects to `on`, else `[client] environment`, else this machine. A
     /// command run by a harness (with `$VIZ_THREAD` set) defaults to this
     /// machine instead, where its calling thread lives.
     pub async fn connect(config: Option<PathBuf>, json: bool, on: Option<String>) -> Result<Self> {
-        let client: ClientConfig = Component::Client.load(config.as_deref())?;
+        let client_config = ClientConfig::load(config.as_deref())?;
         let (explicit_env, default_env) = if Self::harness_thread()?.is_some() {
             (on.as_deref(), None)
         } else {
-            (on.as_deref(), client.environment.as_deref())
+            (on.as_deref(), client_config.environment.as_deref())
         };
         let target = ClientConfig::resolve_target(config.as_deref(), explicit_env, default_env)?;
-        Self::open(target.endpoint, !target.local, Output::new(json)).await
+        let one_shot = OneShotClient::connect(target).await?;
+        Ok(Self {
+            client: one_shot.client,
+            output: Output::new(json),
+            remote: !one_shot.target.local,
+        })
     }
 
     /// The thread whose harness runs this command, from `$VIZ_THREAD`.

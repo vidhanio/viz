@@ -1,42 +1,28 @@
 //! Daemon lifecycle: configuration, listeners, and graceful shutdown.
 
+mod connection;
 mod settings;
-
 use std::{
     fs::{self, DirBuilder, File, Permissions},
     io::{self, ErrorKind},
     net::SocketAddr,
-    ops::ControlFlow,
     os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use futures_util::{
-    StreamExt as _,
-    stream::{Repeat, Zip, repeat},
-};
+use connection::serve_connection;
 use settings::{EnvironmentId, ServerSettings};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{broadcast, mpsc},
-    task::JoinSet,
+    sync::broadcast,
     time::{sleep, timeout},
-};
-use tokio_stream::{
-    StreamMap,
-    wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::ProcessTracker;
 use viz_config::{Component, ConfigFile, SocketPath, StateRoot, default_socket};
-use viz_protocol::{
-    Event, Request, Response, RpcError, SubscriptionId, ThreadBaseline, ThreadId, methods,
-};
-use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
 use crate::{
     agents::Agents,
@@ -46,8 +32,8 @@ use crate::{
     store::{Store, StoreError},
     subscriptions::Subscriptions,
     threads::{
-        DEFAULT_CANCEL_GRACE, Harnesses, Revisioned, Subscription, ThreadBus, Threads,
-        ThreadsConfig, ThreadsError, WORKSPACE_CAPACITY,
+        DEFAULT_CANCEL_GRACE, Harnesses, ThreadBus, Threads, ThreadsConfig, ThreadsError,
+        WORKSPACE_CAPACITY,
     },
     worktrees::ManagedWorktrees,
 };
@@ -401,258 +387,6 @@ async fn serve_tailnet_connection(
     match admitted {
         Ok(stream) => serve_connection(stream, rpc, cancel).await,
         Err(error) => tracing::debug!(%error, %peer, "tailnet connection refused"),
-    }
-}
-
-async fn serve_connection<S>(stream: S, rpc: Arc<Rpc>, cancel: CancellationToken)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (connection, driver) = Connection::split(stream);
-    let (requests, responder, events) = connection.into_parts();
-    let owner = ConnectionOwner {
-        requests,
-        responder,
-        events,
-        workspace: BroadcastStream::new(rpc.workspace_events()),
-        threads: ThreadFeeds::default(),
-        inflight: JoinSet::new(),
-        waits: JoinSet::new(),
-    };
-    let owner_cancel = cancel.child_token();
-    tokio::pin!(driver);
-    tokio::select! {
-        () = cancel.cancelled() => {}
-        () = &mut driver => {}
-        () = owner.run(rpc, owner_cancel) => {}
-    }
-}
-
-enum Admission {
-    Ordinary,
-    Wait,
-}
-
-/// One subscription's actor events, each paired with the subscription id it
-/// is forwarded under. The id lives and dies with its stream.
-type Feed = Zip<Repeat<SubscriptionId>, BroadcastStream<Revisioned>>;
-
-/// This connection's thread subscriptions, at most one per thread.
-#[derive(Default)]
-struct ThreadFeeds {
-    streams: StreamMap<ThreadId, Feed>,
-}
-
-impl ThreadFeeds {
-    /// Subscribes to `events` under `id`, replacing any earlier subscription
-    /// to the same thread.
-    fn insert(
-        &mut self,
-        thread_id: ThreadId,
-        id: SubscriptionId,
-        events: BroadcastStream<Revisioned>,
-    ) {
-        self.streams.insert(thread_id, repeat(id).zip(events));
-    }
-
-    fn remove(&mut self, thread_id: &ThreadId) {
-        self.streams.remove(thread_id);
-    }
-
-    fn is_empty(&self) -> bool {
-        self.streams.is_empty()
-    }
-
-    /// The next subscribed thread event tagged with its subscription. A lagged
-    /// receiver resumes at the oldest event still buffered, so the very next
-    /// event carries the revision gap and the client resubscribes that thread.
-    async fn next(&mut self) -> Option<Event> {
-        loop {
-            let (thread_id, (subscription_id, received)) = self.streams.next().await?;
-            match received {
-                Ok(Revisioned { revision, change }) => {
-                    return Some(Event::Thread {
-                        subscription_id,
-                        revision,
-                        thread_id,
-                        change,
-                    });
-                }
-                Err(BroadcastStreamRecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, %thread_id, "thread subscriber lagged");
-                }
-            }
-        }
-    }
-}
-
-struct ConnectionOwner {
-    requests: mpsc::Receiver<IncomingRequest>,
-    responder: Responder,
-    events: EventSender,
-    workspace: BroadcastStream<Event>,
-    threads: ThreadFeeds,
-    inflight: JoinSet<()>,
-    waits: JoinSet<()>,
-}
-
-impl ConnectionOwner {
-    async fn run(mut self, rpc: Arc<Rpc>, cancel: CancellationToken) {
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => return,
-                incoming = self.requests.recv() => {
-                    let Some(incoming) = incoming else { return };
-                    if self.handle(incoming, Arc::clone(&rpc)).await.is_break() {
-                        return;
-                    }
-                }
-                Some(event) = self.threads.next(), if !self.threads.is_empty() => {
-                    if self.events.send(event).await.is_err() {
-                        return;
-                    }
-                }
-                received = self.workspace.next() => {
-                    let event = match received {
-                        Some(Ok(event)) => event,
-                        Some(Err(_lagged)) => Event::WorkspaceInvalidated,
-                        None => return,
-                    };
-                    if self.events.send(event).await.is_err() {
-                        return;
-                    }
-                }
-                Some(result) = self.inflight.join_next(), if !self.inflight.is_empty() => {
-                    if result.is_err() {
-                        tracing::warn!("ordinary RPC task failed");
-                    }
-                }
-                Some(result) = self.waits.join_next(), if !self.waits.is_empty() => {
-                    if result.is_err() {
-                        tracing::warn!("wait RPC task failed");
-                    }
-                }
-            }
-        }
-    }
-
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "subscription requests are intercepted; every other request shares admission"
-    )]
-    async fn handle(&mut self, incoming: IncomingRequest, rpc: Arc<Rpc>) -> ControlFlow<()> {
-        let IncomingRequest { id, request } = incoming;
-        match request {
-            Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread_id }) => {
-                if self.subscribe(id, thread_id, &rpc).await.is_err() {
-                    return ControlFlow::Break(());
-                }
-            }
-            Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id: thread_id }) => {
-                self.threads.remove(&thread_id);
-                if self.responder.reply(id, Ok(Response::Ok)).await.is_err() {
-                    return ControlFlow::Break(());
-                }
-            }
-            request => {
-                let budget = if matches!(
-                    &request,
-                    Request::ThreadWait(_) | Request::ThreadWaitTurn(_) | Request::AgentWait(_)
-                ) {
-                    Admission::Wait
-                } else {
-                    Admission::Ordinary
-                };
-                let responder = self.responder.clone();
-                return self.admit(budget, id, request, rpc, responder).await;
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "admission carries the request identity, payload, handler, and response channel"
-    )]
-    async fn admit(
-        &mut self,
-        admission: Admission,
-        id: u64,
-        request: Request,
-        rpc: Arc<Rpc>,
-        responder: Responder,
-    ) -> ControlFlow<()> {
-        let (inflight, limit, message) = match admission {
-            Admission::Ordinary => (
-                &mut self.inflight,
-                MAX_IN_FLIGHT_REQUESTS,
-                "too many concurrent requests",
-            ),
-            Admission::Wait => (
-                &mut self.waits,
-                MAX_IN_FLIGHT_WAITS,
-                "too many concurrent waits",
-            ),
-        };
-        while inflight.try_join_next().is_some() {}
-        if inflight.len() < limit {
-            inflight.spawn(async move {
-                rpc.handle(IncomingRequest { id, request }, &responder)
-                    .await;
-            });
-            return ControlFlow::Continue(());
-        }
-        let error = RpcError::unavailable(message);
-        if self.responder.reply(id, Err(error)).await.is_err() {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-
-    async fn subscribe(
-        &mut self,
-        request_id: u64,
-        thread_id: ThreadId,
-        rpc: &Rpc,
-    ) -> Result<(), ()> {
-        self.threads.remove(&thread_id);
-        let subscription = match rpc.subscription(thread_id.clone()).await {
-            Ok(subscription) => subscription,
-            Err(error) => {
-                return self
-                    .responder
-                    .reply(request_id, Err(error))
-                    .await
-                    .map_err(|_closed| ());
-            }
-        };
-        let Subscription {
-            detail,
-            page,
-            overlay,
-            revision,
-            events,
-        } = subscription;
-        let subscription_id = SubscriptionId::new();
-        let baseline = Response::ThreadSubscribed(ThreadBaseline {
-            subscription_id: subscription_id.clone(),
-            revision,
-            detail: Box::new(detail),
-            entries: page.entries,
-            turns: page.turns,
-            overlay,
-            has_more: page.has_more,
-        });
-        let sent = self
-            .responder
-            .reply_checked(request_id, Ok(baseline))
-            .await
-            .map_err(|_closed| ())?;
-        if sent {
-            self.threads
-                .insert(thread_id, subscription_id, BroadcastStream::new(events));
-        }
-        Ok(())
     }
 }
 

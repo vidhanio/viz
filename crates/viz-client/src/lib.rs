@@ -37,7 +37,7 @@ pub use crate::{
         MentionItem, MentionKind, MentionSources, MentionToken, mention_token, rank_mentions,
         short_thread_id,
     },
-    config::ClientConfig,
+    config::{ClientConfig, OneShotClient},
     draft::{DraftSlot, Drafts, DraftsError, SwitchedDraft},
     error::{Error, Result},
     fleet::{EnvState, FleetClient, FleetNotice, FleetState},

@@ -1,11 +1,15 @@
-//! Complete `[client]` table configuration for viz clients.
+//! Complete `[client]` table configuration and one-shot connections.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
-use viz_config::{ConfiguredEndpoint, Endpoint, EnvId, ResolveEndpointError};
+use viz_config::{Component, ConfiguredEndpoint, Endpoint, EnvId, ResolveEndpointError};
+use viz_rpc::Client;
 
 use crate::theme::ThemeConfig;
+
+/// One configured harness identifier and optional display name.
+pub type ConfiguredHarness = (String, Option<String>);
 
 /// The shared `[client]` table, combining connection selection with client
 /// presentation configuration.
@@ -19,6 +23,14 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// Loads the `[client]` table, defaulting when absent.
+    ///
+    /// # Errors
+    /// Returns configuration read or parse errors.
+    pub fn load(config: Option<&Path>) -> Result<Self, viz_config::Error> {
+        Component::Client.load(config)
+    }
+
     /// Every configured endpoint, with this machine's `local` entry first and
     /// configured `[environments.<name>]` peers following in name order.
     ///
@@ -55,6 +67,20 @@ impl ClientConfig {
             .ok_or_else(|| ResolveEndpointError::Unknown(name.to_owned()))
     }
 
+    /// Resolves explicit `--on` first, then this `[client]` table's
+    /// `environment`, then this machine.
+    ///
+    /// # Errors
+    /// Returns configuration, socket resolution, or unknown-environment
+    /// errors.
+    pub fn select_target(
+        &self,
+        config: Option<&Path>,
+        explicit_env: Option<&str>,
+    ) -> Result<ConfiguredEndpoint, ResolveEndpointError> {
+        Self::resolve_target(config, explicit_env, self.environment.as_deref())
+    }
+
     /// Resolves this client's selected environment, defaulting to this machine.
     ///
     /// # Errors
@@ -63,92 +89,61 @@ impl ClientConfig {
         Self::resolve_target(config, self.environment.as_deref(), None)
             .map(|target| target.endpoint)
     }
+
+    /// Configured `[server.harnesses.<id>]` declarations for completions.
+    ///
+    /// # Errors
+    /// Returns configuration read or parse errors.
+    pub fn configured_harnesses(
+        config: Option<&Path>,
+    ) -> Result<Vec<ConfiguredHarness>, viz_config::Error> {
+        #[derive(Default, Deserialize)]
+        struct ServerTable {
+            #[serde(default)]
+            harnesses: BTreeMap<String, HarnessDeclaration>,
+        }
+        #[derive(Deserialize)]
+        struct HarnessDeclaration {
+            #[serde(default)]
+            name: Option<String>,
+        }
+        let table: ServerTable = Component::Server.load(config)?;
+        Ok(table
+            .harnesses
+            .into_iter()
+            .map(|(id, harness)| (id, harness.name))
+            .collect())
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{fs, path::Path};
+/// A negotiated one-shot RPC connection plus the resolved target it used.
+#[derive(Debug)]
+pub struct OneShotClient {
+    pub target: ConfiguredEndpoint,
+    pub client: Client,
+}
 
-    use viz_config::{Endpoint, EnvId, ResolveEndpointError, SocketPath};
-
-    use super::ClientConfig;
-
-    fn write_config(directory: &Path, text: &str) -> std::path::PathBuf {
-        let path = directory.join("config.toml");
-        fs::write(&path, text).expect("write test config");
-        path
+impl OneShotClient {
+    /// Connects to a resolved target without starting a background task.
+    ///
+    /// # Errors
+    /// Returns transport or protocol negotiation errors.
+    pub async fn connect(target: ConfiguredEndpoint) -> Result<Self, viz_rpc::Error> {
+        let client = Client::connect(&target.endpoint).await?;
+        Ok(Self { target, client })
     }
 
-    #[test]
-    fn endpoints_order_local_first_and_deduplicate_local() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = write_config(
-            directory.path(),
-            r#"
-[server]
-socket = "/tmp/viz-test-local.sock"
-
-[environments.peer]
-endpoint = "unix:/tmp/viz-test-peer.sock"
-
-[environments.local]
-endpoint = "tailnet://ignored:7650"
-
-[environments.alpha]
-endpoint = "local"
-"#,
-        );
-        let endpoints = ClientConfig::endpoints(Some(&path)).expect("resolve endpoints");
-        let ids: Vec<&str> = endpoints.iter().map(|target| target.id.as_str()).collect();
-        assert_eq!(ids, vec!["local", "alpha", "peer"]);
-        assert_eq!(endpoints[0].id, EnvId::local());
-        assert!(endpoints[0].local);
-        assert_eq!(
-            endpoints[0].endpoint,
-            Endpoint::Unix(SocketPath::new("/tmp/viz-test-local.sock".into()).expect("socket"))
-        );
-        assert_eq!(endpoints[1].id, EnvId::parse("alpha").expect("alpha"));
-        assert!(endpoints[1].local);
-        assert_eq!(endpoints[1].endpoint, endpoints[0].endpoint);
-        assert_eq!(endpoints[2].id, EnvId::parse("peer").expect("peer"));
-        assert!(!endpoints[2].local);
-        assert_eq!(
-            endpoints[2].endpoint,
-            Endpoint::Unix(SocketPath::new("/tmp/viz-test-peer.sock".into()).expect("socket"))
-        );
-    }
-
-    #[test]
-    fn resolve_target_prefers_explicit_then_default_then_local() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = write_config(
-            directory.path(),
-            r#"
-[server]
-socket = "/tmp/viz-test-local.sock"
-
-[environments.alpha]
-endpoint = "unix:/tmp/viz-test-alpha.sock"
-
-[environments.peer]
-endpoint = "unix:/tmp/viz-test-peer.sock"
-"#,
-        );
-        let explicit = ClientConfig::resolve_target(Some(&path), Some("peer"), Some("alpha"))
-            .expect("explicit target");
-        assert_eq!(explicit.id, EnvId::parse("peer").expect("peer"));
-        let default =
-            ClientConfig::resolve_target(Some(&path), None, Some("alpha")).expect("default target");
-        assert_eq!(default.id, EnvId::parse("alpha").expect("alpha"));
-        let local = ClientConfig::resolve_target(Some(&path), None, None).expect("local target");
-        assert_eq!(local.id, EnvId::local());
-        assert!(local.local);
-        let explicit_local = ClientConfig::resolve_target(Some(&path), Some("local"), Some("peer"))
-            .expect("explicit local wins");
-        assert_eq!(explicit_local.id, EnvId::local());
-        assert!(matches!(
-            ClientConfig::resolve_target(Some(&path), Some("missing"), None),
-            Err(ResolveEndpointError::Unknown(name)) if name == "missing"
-        ));
+    /// Loads `[client]` and connects to explicit `--on`, else
+    /// `[client].environment`, else this machine.
+    ///
+    /// # Errors
+    /// Returns configuration, endpoint resolution, or transport errors.
+    pub async fn connect_selected(
+        config: Option<&Path>,
+        explicit_env: Option<&str>,
+    ) -> crate::Result<Self> {
+        let client_config = ClientConfig::load(config)?;
+        let target = client_config.select_target(config, explicit_env)?;
+        Ok(Self::connect(target).await?)
     }
 }

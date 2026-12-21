@@ -1326,21 +1326,23 @@ async fn reconnect_unloads_failed_subscription_without_dropping_siblings() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one scenario blocks a workspace refetch to force broadcast lag and verify reconnection"
+    reason = "one scenario verifies background invalidation refresh plus independent per-thread detail failures"
 )]
-async fn lagged_events_drop_connection_and_refetch() {
-    let thread_id = ThreadId::new();
+async fn workspace_invalidated_refreshes_in_background_and_isolates_thread_failures() {
+    let first_id = ThreadId::new();
+    let second_id = ThreadId::new();
+    let third_id = ThreadId::new();
     let turn_id = TurnId::new();
-    let first = text_entry(1, &thread_id, &turn_id, "before");
-    let second = text_entry(2, &thread_id, &turn_id, "after");
-    let thread = sample_thread(thread_id.clone(), "Before");
-    let mut data = ServerData::new(thread);
+    let first = text_entry(1, &first_id, &turn_id, "before");
+    let mut data = ServerData::new(sample_thread(first_id.clone(), "Before"));
+    data.add_thread(sample_thread(second_id.clone(), "Second"));
+    data.add_thread(sample_thread(third_id.clone(), "Third"));
     data.set_page(
-        &thread_id,
-        vec![first.clone()],
+        &first_id,
+        vec![first],
         vec![sample_turn(
-            &thread_id,
-            turn_id.clone(),
+            &first_id,
+            turn_id,
             1,
             TurnStatus::Completed,
             "before",
@@ -1352,31 +1354,40 @@ async fn lagged_events_drop_connection_and_refetch() {
     let client = WorkspaceClient::connect(server.endpoint(), fast_options());
     client.wait_connected().await.expect("connect");
     let control = server.next_connection().await;
-    client
-        .open_thread(thread_id.clone())
-        .await
-        .expect("open thread");
+    for id in [&first_id, &second_id, &third_id] {
+        client.open_thread(id.clone()).await.expect("open thread");
+    }
     wait_for(&client, |state| {
-        state.workspace.thread(&thread_id).is_some()
+        state.workspace.thread(&first_id).is_some()
+            && state.workspace.thread(&second_id).is_some()
+            && state.workspace.thread(&third_id).is_some()
     })
     .await;
     let _ = drain_requests(&mut log_rx);
 
-    let after = sample_thread(thread_id.clone(), "After");
+    let after = sample_thread(first_id.clone(), "After");
+    let mut detail = sample_detail(after.clone());
+    detail.commands = vec![SlashCommand {
+        name: "review".into(),
+        description: None,
+    }];
     let (snapshot_gate_tx, snapshot_gate_rx) = watch::channel(false);
     let mut recovered = data;
-    recovered.snapshot = sample_snapshot(vec![after.clone()], Vec::new());
-    recovered.thread_mut(&thread_id).detail = sample_detail(after);
-    recovered.set_page(
-        &thread_id,
-        vec![first, second],
-        vec![sample_turn(
-            &thread_id,
-            turn_id,
-            2,
-            TurnStatus::Running,
-            "after",
-        )],
+    recovered.snapshot = sample_snapshot(
+        vec![
+            after.clone(),
+            sample_thread(second_id.clone(), "Second"),
+            sample_thread(third_id.clone(), "Third"),
+        ],
+        Vec::new(),
+    );
+    recovered.thread_mut(&first_id).detail = detail.clone();
+    recovered
+        .thread_get_errors
+        .insert(second_id.clone(), RpcError::not_found("deleted"));
+    recovered.thread_get_errors.insert(
+        third_id.clone(),
+        RpcError::unavailable("temporarily unavailable"),
     );
     recovered.snapshot_gate = Some(snapshot_gate_rx);
     server.update(recovered);
@@ -1388,32 +1399,53 @@ async fn lagged_events_drop_connection_and_refetch() {
         )
     })
     .await;
-    for _ in 0..1100 {
-        control
-            .push_thread(
-                &thread_id,
-                ThreadEvent::StreamDelta {
-                    entry_id: EntryId::new(),
-                    kind: DeltaKind::Text,
-                    chunk: "x".into(),
-                },
-            )
-            .await;
-    }
+
+    let live_id = EntryId::new();
+    control
+        .push_thread(
+            &first_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id.clone(),
+                kind: DeltaKind::Text,
+                chunk: "while refreshing".into(),
+            },
+        )
+        .await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_for(&client, |state| {
+            state
+                .workspace
+                .thread(&first_id)
+                .is_some_and(|view| view.overlay().get(&live_id).is_some())
+        }),
+    )
+    .await
+    .expect("events while workspace refresh pending");
+    tokio::time::timeout(Duration::from_secs(2), client.stop(first_id.clone()))
+        .await
+        .expect("command while workspace refresh pending")
+        .expect("stop ok");
+
     let _sent = snapshot_gate_tx.send(true);
     let state = wait_for(&client, |state| {
         matches!(state.connection, ConnectionStatus::Connected { .. })
             && state
                 .workspace
-                .thread_summary(&thread_id)
+                .thread_summary(&first_id)
                 .is_some_and(|summary| summary.title == "After")
             && state
                 .workspace
-                .thread(&thread_id)
-                .is_some_and(|view| view.entries().len() == 2 && view.overlay().is_empty())
+                .thread(&first_id)
+                .is_some_and(|view| view.detail().commands == detail.commands)
+            && state.workspace.thread(&second_id).is_none()
     })
     .await;
-    assert!(state.workspace.thread(&thread_id).is_some());
+    assert!(state.workspace.thread(&first_id).is_some());
+    assert!(
+        state.workspace.thread(&third_id).is_some(),
+        "transient per-thread detail failure must not unload the thread"
+    );
 }
 
 #[tokio::test]
@@ -2094,4 +2126,746 @@ async fn late_started_send_reply_does_not_downgrade_terminal_turn() {
         Some(TurnStatus::Completed)
     );
     assert!(view.detail().running_turn.is_none());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers a gated initial subscribe, close, and immediate reopen"
+)]
+async fn close_during_pending_subscribe_then_reopen_keeps_new_subscription_live() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Pending"));
+    let (first_gate_tx, first_gate_rx) = watch::channel(false);
+    data.push_subscribe_gate(first_gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+
+    let first_client = client.clone();
+    let first_thread = thread_id.clone();
+    let first_open = tokio::spawn(async move { first_client.open_thread(first_thread).await });
+    let initial = wait_request_matching(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    assert!(matches!(initial, Request::ThreadSubscribe(_)));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.close_thread(thread_id.clone()),
+    )
+    .await
+    .expect("close returns while subscribe is pending")
+    .expect("close ok");
+    assert!(client.snapshot().workspace.thread(&thread_id).is_none());
+
+    let reopen_client = client.clone();
+    let reopen_thread = thread_id.clone();
+    let second_open = tokio::spawn(async move { reopen_client.open_thread(reopen_thread).await });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let _sent = first_gate_tx.send(true);
+    let first_result = tokio::time::timeout(Duration::from_secs(2), first_open)
+        .await
+        .expect("first open resolves")
+        .expect("first join");
+    assert!(matches!(
+        first_result,
+        Err(viz_client::Error::ThreadNotOpen(_))
+    ));
+    tokio::time::timeout(Duration::from_secs(2), second_open)
+        .await
+        .expect("second open resolves")
+        .expect("second join")
+        .expect("second open ok");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let requests: Vec<Request> = drain_requests(&mut log_rx)
+        .into_iter()
+        .filter(|request| {
+            matches!(
+                request,
+                Request::ThreadSubscribe(_) | Request::ThreadUnsubscribe(_)
+            )
+        })
+        .collect();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(matches!(
+        &requests[0],
+        Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id }) if id == &thread_id
+    ));
+    assert!(matches!(
+        &requests[1],
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+    ));
+
+    let live_id = EntryId::new();
+    control
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id.clone(),
+                kind: DeltaKind::Text,
+                chunk: "live".into(),
+            },
+        )
+        .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.overlay().get(&live_id).is_some())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers stale pagination after resubscribe and concurrent load_older"
+)]
+async fn load_older_guards_cursor_and_subscription_across_resubscribe() {
+    let thread_id = ThreadId::new();
+    let turn_id = TurnId::new();
+    let entries: Vec<Entry> = (1..=4)
+        .map(|seq| text_entry(seq, &thread_id, &turn_id, &format!("entry {seq}")))
+        .collect();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Paged"));
+    data.page_size = 2;
+    data.set_page(
+        &thread_id,
+        entries,
+        vec![sample_turn(
+            &thread_id,
+            turn_id,
+            1,
+            TurnStatus::Running,
+            "paged",
+        )],
+    );
+    let (entries_gate_tx, entries_gate_rx) = watch::channel(false);
+    data.entries_gate = Some(entries_gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data.clone());
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    let seqs = |state: &viz_client::ClientState| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .map(|view| {
+                view.entries()
+                    .iter()
+                    .map(|entry| entry.seq)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.entries().len() == 2 && view.has_more_older())
+    })
+    .await;
+    assert_eq!(seqs(&state), vec![3, 4]);
+    let thread_rev = state
+        .workspace
+        .thread(&thread_id)
+        .expect("view")
+        .thread_rev();
+    let _ = drain_requests(&mut log_rx);
+
+    let older_client = client.clone();
+    let older_thread = thread_id.clone();
+    let older_task = tokio::spawn(async move { older_client.load_older(older_thread).await });
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadEntries(methods::ThreadEntries { .. })
+        )
+    })
+    .await;
+    let baseline = control.sync_point(&thread_id);
+    control
+        .push_thread_at(
+            &thread_id,
+            support::SyncPoint {
+                subscription_id: baseline.subscription_id,
+                revision: baseline.revision + 2,
+            },
+            ThreadEvent::EntryUpserted {
+                entry: sample_entry(
+                    99,
+                    EntryId::new(),
+                    thread_id.clone(),
+                    None,
+                    EntryData::Text { text: "gap".into() },
+                ),
+            },
+        )
+        .await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.thread_rev() > thread_rev)
+    })
+    .await;
+    let _sent = entries_gate_tx.send(true);
+    let _has_more = older_task
+        .await
+        .expect("load_older task")
+        .expect("load_older ok");
+    assert_eq!(
+        seqs(&client.snapshot()),
+        vec![3, 4],
+        "stale prepend after baseline replacement must not mutate entries"
+    );
+
+    let (concurrent_gate_tx, concurrent_gate_rx) = watch::channel(false);
+    let mut updated = server.snapshot_data();
+    updated.entries_gate = Some(concurrent_gate_rx);
+    server.update(updated);
+    let _ = drain_requests(&mut log_rx);
+    let first_client = client.clone();
+    let first_thread = thread_id.clone();
+    let first = tokio::spawn(async move { first_client.load_older(first_thread).await });
+    let second_client = client.clone();
+    let second_thread = thread_id.clone();
+    let second = tokio::spawn(async move { second_client.load_older(second_thread).await });
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadEntries(methods::ThreadEntries { .. })
+        )
+    })
+    .await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadEntries(methods::ThreadEntries { .. })
+        )
+    })
+    .await;
+    let _sent = concurrent_gate_tx.send(true);
+    let (first_result, second_result) = tokio::join!(first, second);
+    first_result.expect("first join").expect("first load_older");
+    second_result
+        .expect("second join")
+        .expect("second load_older");
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.entries().len() == 4)
+    })
+    .await;
+    assert_eq!(seqs(&state), vec![1, 2, 3, 4]);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario disconnects twice while resubscribe is gated and then restores it"
+)]
+async fn disconnect_during_gated_resubscribe_keeps_thread_loaded_and_restores() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Guarded"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data.clone());
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let first_control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = data;
+    gated.subscribe_gate = Some(gate_rx);
+    server.update(gated);
+    let _ = drain_requests(&mut log_rx);
+
+    first_control.disconnect();
+    let second_control = server.next_connection().await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    assert!(
+        client.snapshot().workspace.thread(&thread_id).is_some(),
+        "thread remains loaded while resubscribe is gated"
+    );
+
+    let _ = drain_requests(&mut log_rx);
+    second_control.disconnect();
+    let third_control = server.next_connection().await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    let state = wait_for(&client, |state| {
+        matches!(state.connection, ConnectionStatus::Connected { .. })
+            && state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let thread_rev = state
+        .workspace
+        .thread(&thread_id)
+        .expect("view")
+        .thread_rev();
+    let _sent = gate_tx.send(true);
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.thread_rev() > thread_rev)
+    })
+    .await;
+    drop(third_control);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario verifies sibling progress while a recovery subscription is gated"
+)]
+async fn sibling_progress_while_recovery_subscribe_is_gated() {
+    let first_id = ThreadId::new();
+    let second_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(first_id.clone(), "First"));
+    data.add_thread(sample_thread(second_id.clone(), "Second"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(first_id.clone())
+        .await
+        .expect("open first");
+    client
+        .open_thread(second_id.clone())
+        .await
+        .expect("open second");
+    wait_for(&client, |state| {
+        state.workspace.thread(&first_id).is_some() && state.workspace.thread(&second_id).is_some()
+    })
+    .await;
+    let _ = drain_requests(&mut log_rx);
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = server.snapshot_data();
+    gated.subscribe_gate = Some(gate_rx);
+    server.update(gated);
+    let baseline = control.sync_point(&first_id);
+    control
+        .push_thread_at(
+            &first_id,
+            support::SyncPoint {
+                subscription_id: baseline.subscription_id,
+                revision: baseline.revision + 2,
+            },
+            ThreadEvent::EntryUpserted {
+                entry: sample_entry(
+                    1,
+                    EntryId::new(),
+                    first_id.clone(),
+                    None,
+                    EntryData::Text { text: "gap".into() },
+                ),
+            },
+        )
+        .await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &first_id
+        )
+    })
+    .await;
+
+    let sibling_entry = sample_entry(
+        1,
+        EntryId::new(),
+        second_id.clone(),
+        None,
+        EntryData::Text {
+            text: "sibling".into(),
+        },
+    );
+    control
+        .push_thread(
+            &second_id,
+            ThreadEvent::EntryUpserted {
+                entry: sibling_entry.clone(),
+            },
+        )
+        .await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_for(&client, |state| {
+            state.workspace.thread(&second_id).is_some_and(|view| {
+                view.entries()
+                    .iter()
+                    .any(|entry| entry.id == sibling_entry.id)
+            })
+        }),
+    )
+    .await
+    .expect("sibling progress while recovery gated");
+    let detail = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call(methods::ThreadGet {
+            id: second_id.clone(),
+        }),
+    )
+    .await
+    .expect("rpc while recovery gated")
+    .expect("thread get");
+    assert_eq!(detail.summary.title, "Second");
+
+    let first_rev = client
+        .snapshot()
+        .workspace
+        .thread(&first_id)
+        .expect("first view")
+        .thread_rev();
+    let _sent = gate_tx.send(true);
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&first_id)
+            .is_some_and(|view| view.thread_rev() > first_rev)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pending_subscribe_reapplies_newer_summary_upsert() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Before"));
+    let (gate_tx, gate_rx) = watch::channel(false);
+    data.push_subscribe_gate(gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    let open_client = client.clone();
+    let open_thread = thread_id.clone();
+    let open_task = tokio::spawn(async move { open_client.open_thread(open_thread).await });
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    let mut renamed = sample_thread(thread_id.clone(), "Renamed");
+    renamed.settings.model = Some("deep".into());
+    renamed.status = ThreadStatus::Working;
+    control
+        .push(Event::ThreadSummaryUpserted(renamed.clone()))
+        .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.title == "Renamed")
+    })
+    .await;
+    let _sent = gate_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), open_task)
+        .await
+        .expect("open resolves")
+        .expect("join")
+        .expect("open ok");
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let view = state.workspace.thread(&thread_id).expect("view");
+    assert_eq!(view.detail().summary.title, "Renamed");
+    assert_eq!(view.detail().summary.settings, renamed.settings);
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| summary.status),
+        Some(ThreadStatus::Working)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario triggers a gated gap recovery and checks open_thread waits"
+)]
+async fn open_thread_during_gap_recovery_waits_for_recovery() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Recovering"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let _ = drain_requests(&mut log_rx);
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = server.snapshot_data();
+    gated.subscribe_gate = Some(gate_rx);
+    server.update(gated);
+    let baseline = control.sync_point(&thread_id);
+    control
+        .push_thread_at(
+            &thread_id,
+            support::SyncPoint {
+                subscription_id: baseline.subscription_id,
+                revision: baseline.revision + 2,
+            },
+            ThreadEvent::EntryUpserted {
+                entry: sample_entry(
+                    1,
+                    EntryId::new(),
+                    thread_id.clone(),
+                    None,
+                    EntryData::Text { text: "gap".into() },
+                ),
+            },
+        )
+        .await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    let open_client = client.clone();
+    let open_thread = thread_id.clone();
+    let mut open_task = tokio::spawn(async move { open_client.open_thread(open_thread).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut open_task)
+            .await
+            .is_err(),
+        "open_thread must wait for pending recovery"
+    );
+    let _sent = gate_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), open_task)
+        .await
+        .expect("open resolves")
+        .expect("join")
+        .expect("open ok");
+    assert!(client.snapshot().workspace.thread(&thread_id).is_some());
+}
+
+#[tokio::test]
+async fn close_with_outstanding_call_resolves_it() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Shutdown"));
+    let (wait_gate_tx, wait_gate_rx) = watch::channel(false);
+    data.wait_gate = Some(wait_gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let call_client = client.clone();
+    let call_thread = thread_id.clone();
+    let call_task = tokio::spawn(async move {
+        call_client
+            .call(methods::ThreadWait {
+                id: call_thread,
+                timeout_ms: None,
+            })
+            .await
+    });
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::ThreadWait(methods::ThreadWait { .. }))
+    })
+    .await;
+    client.close();
+    let result = tokio::time::timeout(Duration::from_secs(2), call_task)
+        .await
+        .expect("outstanding call returns")
+        .expect("call join");
+    let _error = result.expect_err("outstanding call must fail after close");
+    let _sent = wait_gate_tx.send(true);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario verifies a late send acknowledgement cannot mutate a replacement baseline"
+)]
+async fn late_send_reply_does_not_mutate_replacement_baseline() {
+    let thread_id = ThreadId::new();
+    let turn_id = TurnId::new();
+    let running = sample_turn(&thread_id, turn_id.clone(), 2, TurnStatus::Running, "late");
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Race"));
+    let (send_gate_tx, send_gate_rx) = watch::channel(false);
+    data.send_gate = Some(send_gate_rx);
+    data.send_result = Ok(SendOutcome::Started(running));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let thread_rev = state
+        .workspace
+        .thread(&thread_id)
+        .expect("view")
+        .thread_rev();
+    let _ = drain_requests(&mut log_rx);
+    let send_client = client.clone();
+    let send_thread = thread_id.clone();
+    let send_task = tokio::spawn(async move {
+        send_client
+            .send(PromptSubmission::new(send_thread, "late"))
+            .await
+    });
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::ThreadSend(methods::ThreadSend { .. }))
+    })
+    .await;
+
+    let baseline = control.sync_point(&thread_id);
+    control
+        .push_thread_at(
+            &thread_id,
+            support::SyncPoint {
+                subscription_id: baseline.subscription_id,
+                revision: baseline.revision + 2,
+            },
+            ThreadEvent::EntryUpserted {
+                entry: sample_entry(
+                    1,
+                    EntryId::new(),
+                    thread_id.clone(),
+                    None,
+                    EntryData::Text { text: "gap".into() },
+                ),
+            },
+        )
+        .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.thread_rev() > thread_rev)
+    })
+    .await;
+    let _sent = send_gate_tx.send(true);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), send_task)
+        .await
+        .expect("send resolves")
+        .expect("send join")
+        .expect("send acknowledged");
+    assert_eq!(outcome.turn_id(), &turn_id);
+    let state = client.snapshot();
+    let view = state.workspace.thread(&thread_id).expect("view");
+    assert!(
+        view.turns().iter().all(|turn| turn.id != turn_id),
+        "late send reply must not mutate replacement baseline"
+    );
+}
+
+#[tokio::test]
+async fn failed_subscribe_propagates_error_to_all_waiters() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Failing"));
+    let (gate_tx, gate_rx) = watch::channel(false);
+    data.subscribe_gate = Some(gate_rx);
+    data.subscribe_errors.insert(
+        thread_id.clone(),
+        RpcError::unavailable("catalog unavailable"),
+    );
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let _control = server.next_connection().await;
+    let first_client = client.clone();
+    let first_thread = thread_id.clone();
+    let first = tokio::spawn(async move { first_client.open_thread(first_thread).await });
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    let second_client = client.clone();
+    let second_thread = thread_id.clone();
+    let second = tokio::spawn(async move { second_client.open_thread(second_thread).await });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let _sent = gate_tx.send(true);
+    for task in [first, second] {
+        let error = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("open resolves")
+            .expect("join")
+            .expect_err("subscribe fails");
+        let viz_client::Error::Rpc(viz_rpc::Error::Rpc(rpc)) = error else {
+            panic!("expected server RPC error, got {error:?}");
+        };
+        assert_eq!(rpc.code, viz_client::protocol::ErrorCode::Unavailable);
+        assert_eq!(rpc.message, "catalog unavailable");
+    }
 }

@@ -83,6 +83,13 @@ pub struct ClientState {
     pub workspace: Workspace,
 }
 
+/// The currently live negotiated connection and its connection generation.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveConnection {
+    pub generation: u64,
+    pub client: Client,
+}
+
 /// Background connection options for [`WorkspaceClient`].
 #[derive(Debug, Clone, Copy)]
 pub struct ClientOptions {
@@ -112,7 +119,7 @@ pub struct WorkspaceClient {
 struct Handle {
     commands: mpsc::UnboundedSender<Command>,
     state: watch::Receiver<Arc<ClientState>>,
-    live: watch::Receiver<Option<Client>>,
+    live: watch::Receiver<Option<LiveConnection>>,
     notices: broadcast::Sender<Notice>,
     cancel: CancellationToken,
     reconnect: watch::Sender<u64>,
@@ -266,22 +273,8 @@ impl WorkspaceClient {
     /// # Errors
     /// Returns [`Error::NotConnected`] if the connection task has stopped.
     pub async fn close_thread(&self, id: ThreadId) -> Result<()> {
-        let live = self.live_client();
-        self.send_command(|reply| Command::CloseThread {
-            id: id.clone(),
-            reply,
-        })
-        .await?;
-        if let Some(client) = live {
-            let request = methods::ThreadUnsubscribe { id };
-            match client.call(request).await {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::debug!(%error, "unsubscribing closed thread");
-                }
-            }
-        }
-        Ok(())
+        self.send_command(|reply| Command::CloseThread { id, reply })
+            .await
     }
 
     /// Loads the next older page of entries for an open thread. Returns whether
@@ -290,8 +283,8 @@ impl WorkspaceClient {
     /// # Errors
     /// Returns [`Error::ThreadNotOpen`] or transport/server errors.
     pub async fn load_older(&self, id: ThreadId) -> Result<bool> {
-        let client = self.live_client().ok_or(Error::NotConnected)?;
-        let cursor = {
+        let live = self.live_connection().ok_or(Error::NotConnected)?;
+        let (subscription_id, cursor) = {
             let state = self.snapshot();
             let Some(view) = state.workspace.thread(&id) else {
                 return Err(Error::ThreadNotOpen(id.clone()));
@@ -302,19 +295,24 @@ impl WorkspaceClient {
             let Some(cursor) = older_cursor(view.entries()) else {
                 return Ok(false);
             };
-            cursor
+            (view.subscription_id().clone(), cursor)
         };
-        let page = client
+        let page = live
+            .client
             .call(methods::ThreadEntries {
                 id: id.clone(),
                 cursor,
                 limit: Some(self.inner.page_size),
             })
             .await?;
-        let has_more = page.has_more;
-        self.send_command(|reply| Command::PrependPage { id, page, reply })
-            .await?;
-        Ok(has_more)
+        self.send_command(|reply| Command::PrependPage {
+            id,
+            subscription_id,
+            cursor,
+            page,
+            reply,
+        })
+        .await
     }
 
     /// Sends a prompt submission and updates the thread's live view from the
@@ -322,20 +320,33 @@ impl WorkspaceClient {
     /// # Errors
     /// Returns transport, server, or connection-state errors.
     pub async fn send(&self, submission: PromptSubmission) -> Result<SendOutcome> {
-        let client = self.live_client().ok_or(Error::NotConnected)?;
+        let live = self.live_connection().ok_or(Error::NotConnected)?;
+        let thread_id = submission.thread_id.clone();
+        let subscription_id = self
+            .snapshot()
+            .workspace
+            .thread(&thread_id)
+            .map(|view| view.subscription_id().clone());
         let request = methods::ThreadSend {
             id: submission.thread_id,
             text: submission.text,
             attachments: submission.attachments,
             turn_id: Some(submission.turn_id),
         };
-        let outcome = client.call(request).await?;
+        let outcome = live.client.call(request).await?;
         let turn = match &outcome {
             SendOutcome::Started(turn) => Some(turn.clone()),
             SendOutcome::Steering { .. } => None,
         };
-        self.send_command(|reply| Command::ApplySend { turn, reply })
-            .await?;
+        let _applied = self
+            .send_command(|reply| Command::ApplySend {
+                generation: live.generation,
+                thread_id,
+                subscription_id,
+                turn,
+                reply,
+            })
+            .await;
         Ok(outcome)
     }
 
@@ -398,6 +409,10 @@ impl WorkspaceClient {
     }
 
     fn live_client(&self) -> Option<Client> {
+        self.live_connection().map(|live| live.client)
+    }
+
+    fn live_connection(&self) -> Option<LiveConnection> {
         self.inner.live.borrow().clone()
     }
 

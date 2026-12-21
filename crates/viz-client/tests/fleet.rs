@@ -103,7 +103,7 @@ async fn fleet_merges_envs_and_routes_monotonically() {
             local: false,
         },
     ];
-    let fleet = FleetClient::new(endpoints, local_env.clone(), fast_options());
+    let fleet = FleetClient::connect(endpoints, local_env.clone(), fast_options());
     let local_control = local_server.next_connection().await;
     let _peer_control = peer_server.next_connection().await;
     let local_key = env_key(&local_env, &local_thread_id);
@@ -341,7 +341,7 @@ async fn offline_peer_does_not_disturb_healthy_local_env() {
     let mut peer_server = TestServer::start(peer_data);
     let local_env = EnvId::local();
     let peer_env = EnvId::parse("peer").expect("peer env");
-    let fleet = FleetClient::new(
+    let fleet = FleetClient::connect(
         vec![
             ConfiguredEndpoint {
                 id: local_env.clone(),
@@ -497,7 +497,7 @@ async fn reconnect_resubscribes_open_threads_independently() {
     data.add_thread(second);
     let mut server = TestServer::start(data.clone());
     let local_env = EnvId::local();
-    let fleet = FleetClient::new(
+    let fleet = FleetClient::connect(
         vec![ConfiguredEndpoint {
             id: local_env.clone(),
             endpoint: server.endpoint(),
@@ -596,7 +596,7 @@ async fn thread_notice_preserves_thread_id_and_env() {
     data.environment = "peer".into();
     let mut server = TestServer::start(data);
     let peer_env = EnvId::parse("peer").expect("peer env");
-    let fleet = FleetClient::new(
+    let fleet = FleetClient::connect(
         vec![ConfiguredEndpoint {
             id: peer_env.clone(),
             endpoint: server.endpoint(),
@@ -683,7 +683,7 @@ async fn fleet_state_snapshot_and_event_shapes_are_consistent() {
     let data = ServerData::new(sample_thread(thread_id.clone(), "Shape"));
     let mut server = TestServer::start(data);
     let local_env = EnvId::local();
-    let fleet = FleetClient::new(
+    let fleet = FleetClient::connect(
         vec![ConfiguredEndpoint {
             id: local_env.clone(),
             endpoint: server.endpoint(),
@@ -730,4 +730,64 @@ async fn fleet_state_snapshot_and_event_shapes_are_consistent() {
         updated.env(&local_env).expect("env").status,
         ConnectionStatus::Connected { .. }
     ));
+}
+
+#[tokio::test]
+async fn shutdown_resolves_outstanding_calls() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Shutdown"));
+    let (wait_gate_tx, wait_gate_rx) = tokio::sync::watch::channel(false);
+    data.wait_gate = Some(wait_gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let server = TestServer::start(data);
+    let local_env = EnvId::local();
+    let fleet = FleetClient::connect(
+        vec![ConfiguredEndpoint {
+            id: local_env.clone(),
+            endpoint: server.endpoint(),
+            local: true,
+        }],
+        local_env.clone(),
+        fast_options(),
+    );
+    wait_fleet(&fleet, |state| {
+        state.env(&local_env).is_some_and(EnvState::is_connected)
+    })
+    .await;
+    let call_fleet = fleet.clone();
+    let call_env = local_env.clone();
+    let call_thread = thread_id;
+    let call_task = tokio::spawn(async move {
+        call_fleet
+            .call(
+                &call_env,
+                methods::ThreadWait {
+                    id: call_thread,
+                    timeout_ms: None,
+                },
+            )
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let found = drain_requests(&mut log_rx)
+            .iter()
+            .any(|request| matches!(request, Request::ThreadWait(methods::ThreadWait { .. })));
+        if found {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wait request logged"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fleet.shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(2), call_task)
+        .await
+        .expect("outstanding call returns")
+        .expect("call join");
+    let _error = result.expect_err("outstanding call must fail after shutdown");
+    let _sent = wait_gate_tx.send(true);
 }
