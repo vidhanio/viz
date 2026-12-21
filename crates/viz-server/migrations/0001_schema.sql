@@ -5,10 +5,9 @@ CREATE TABLE threads (
     cwd          TEXT NOT NULL,
     worktree     TEXT UNIQUE,                    -- managed worktree under $STATE/worktrees/
     harness      TEXT,
-    -- desired settings (ThreadSettings); NULL takes the harness default
     model        TEXT,
-    thinking     TEXT,
-    options_json TEXT NOT NULL DEFAULT '{}',
+    options_json TEXT NOT NULL DEFAULT '{}',     -- desired session options
+    permissions  TEXT NOT NULL DEFAULT 'ask' CHECK (permissions IN ('ask','allow')),
     session_id   TEXT,                           -- native ACP session to resume; NULL -> fresh + seed
     parent_env   TEXT,
     parent_id    TEXT,
@@ -26,7 +25,7 @@ CREATE TABLE turns (
     id          TEXT NOT NULL UNIQUE,
     thread_id   TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     status      TEXT NOT NULL CHECK (status IN
-                    ('running','completed','failed','cancelled','interrupted')),
+                    ('queued','running','completed','failed','cancelled','interrupted')),
     prompt_json TEXT NOT NULL,                   -- { text, attachments: [digest] }
     origin      TEXT NOT NULL DEFAULT 'user',    -- user | agent | discord | timer
     reply_to    TEXT,                            -- Discord channel id if replying to a DM
@@ -36,6 +35,7 @@ CREATE TABLE turns (
     ended_at    INTEGER
 ) STRICT;
 CREATE UNIQUE INDEX turns_one_running ON turns(thread_id) WHERE status = 'running';
+CREATE INDEX turns_queue ON turns(thread_id, seq) WHERE status = 'queued';
 CREATE INDEX turns_thread ON turns(thread_id, seq);
 
 -- Unified transcript. Tool calls UPDATE in place by `id`; huge tool outputs truncated once on ingest.
