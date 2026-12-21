@@ -168,388 +168,6 @@ fn viz_server_lib_exports_only_daemon_surface() {
     );
 }
 
-/// Design Rule 2: live state has one owning task, never `Arc<Mutex<_>>` or
-/// `Arc<RwLock<_>>`.
-#[test]
-fn no_shared_mutex_or_rwlock_in_crates() {
-    let root = workspace_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root.join("crates"), &mut files);
-
-    let mut violations = Vec::new();
-    for path in files {
-        if path.ends_with("tests/arch.rs") {
-            continue;
-        }
-        let content = fs::read_to_string(&path).expect("read source file");
-        for (line_no, line) in content.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if contains_shared_lock(line) {
-                let rel = path.strip_prefix(&root).unwrap_or(&path);
-                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
-            }
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "Design Rule 2 violation (shared Arc<Mutex/RwLock> found):\n{}",
-        violations.join("\n")
-    );
-}
-
-fn contains_shared_lock(line: &str) -> bool {
-    let Some(start) = line.find("Arc<") else {
-        return false;
-    };
-    let rest = &line[start + 4..];
-    rest.contains("Mutex<") || rest.contains("RwLock<")
-}
-
-/// Server SQLite statements must be checked at compile time. Runtime query
-/// constructors, unchecked macros, `raw_sql`, `QueryBuilder`, and their
-/// whitespace/import aliases are rejected by a token scan with no escape hatch.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the self-check matrix covers imports, runtime constructors, and unchecked file macros"
-)]
-fn sqlx_queries_are_compile_time_checked() {
-    let root = workspace_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root.join("crates/viz-server/src"), &mut files);
-    let mut violations = Vec::new();
-    for path in files {
-        let content = fs::read_to_string(&path).expect("read source file");
-        let rel = path.strip_prefix(&root).unwrap_or(&path);
-        for (line, token) in sqlx_query_violations(&content) {
-            violations.push(format!("{}:{line}: {token}", rel.display()));
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "unchecked SQLx queries found in viz-server/src:\n{}",
-        violations.join("\n")
-    );
-
-    let rejected = [
-        "sqlx::query(\"x\")",
-        "sqlx::query_as::<_, Row>(\"x\")",
-        "sqlx::query_scalar(\"x\")",
-        "sqlx::query_scalar::<_, i64>(\"x\")",
-        "sqlx\n::\nquery\n(\"x\")",
-        "sqlx :: query (\"x\")",
-        "sqlx::query_unchecked!(\"x\")",
-        "sqlx::query_as_unchecked!(\"x\")",
-        "sqlx::query_scalar_unchecked!(\"x\")",
-        "sqlx::query_file_unchecked!(\"x\")",
-        "sqlx::query_file_as_unchecked!(\"x\")",
-        "sqlx::query_file_scalar!(\"x\")",
-        "sqlx::query_file_scalar_unchecked!(\"x\")",
-        "use sqlx::{query_file_unchecked};",
-        "use sqlx::{query_file_as_unchecked};",
-        "use sqlx::{query_file_scalar};",
-        "use sqlx::{query_file_scalar_unchecked};",
-        "use sqlx::{query_file_unchecked}; query_file_unchecked!(\"x\")",
-        "use sqlx::{query_file_as_unchecked}; query_file_as_unchecked!(\"x\")",
-        "use sqlx::{query_file_scalar}; query_file_scalar!(\"x\")",
-        "use sqlx::{query_file_scalar_unchecked}; query_file_scalar_unchecked!(\"x\")",
-        "sqlx::raw_sql(\"x\")",
-        "sqlx::QueryBuilder::new(\"x\")",
-        "sqlx::query_with(\"x\", vec![])",
-        "sqlx::query_as_with(\"x\", vec![])",
-        "sqlx::query_scalar_with(\"x\", vec![])",
-        "use sqlx::query;",
-        "use sqlx::{query_as, QueryBuilder};",
-        "query(\"x\")",
-        "query_as!(\"x\")",
-        "query_scalar(\"x\")",
-        "// sqlx: dynamic because test\nsqlx::query(\"x\")",
-    ];
-    for source in rejected {
-        assert!(
-            !sqlx_query_violations(source).is_empty(),
-            "SQLx guard missed forbidden form: {source}"
-        );
-    }
-    for source in [
-        "sqlx::query_as!(Row, \"SELECT 1\")",
-        "sqlx::query_scalar!(r#\"SELECT 1\"#)",
-        "sqlx::query!(\"UPDATE t SET x = 1\")",
-        "sqlx::migrate!(\"./migrations\")",
-        "use sqlx::{SqliteConnection, sqlite::SqlitePool};",
-        "use sqlx::{Error, Result, SqliteConnection, sqlite::{SqlitePool, SqliteJournalMode}};",
-        "let query = \"select\"; search(query);",
-        "let result: sqlx::Result<()> = Ok(());",
-    ] {
-        assert!(
-            sqlx_query_violations(source).is_empty(),
-            "SQLx guard rejected allowed form: {source}"
-        );
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    clippy::excessive_nesting,
-    reason = "one token scan checks every forbidden SQLx import, runtime, and macro form"
-)]
-fn sqlx_query_violations(source: &str) -> Vec<(usize, String)> {
-    let tokens = code_tokens(source);
-    let mut violations = Vec::new();
-    let mut skip_until = 0;
-    for (index, (token, line)) in tokens.iter().enumerate() {
-        if index < skip_until {
-            continue;
-        }
-        if token == "use" {
-            let end = tokens[index..]
-                .iter()
-                .position(|(token, _)| token == ";")
-                .map_or(tokens.len(), |offset| index + offset);
-            skip_until = end + 1;
-            if tokens[index..end].iter().any(|(token, _)| token == "sqlx") {
-                for (identifier, line) in &tokens[index..end] {
-                    if !identifier
-                        .chars()
-                        .next()
-                        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-                    {
-                        continue;
-                    }
-                    let allowed = matches!(
-                        identifier.as_str(),
-                        "use"
-                            | "sqlx"
-                            | "as"
-                            | "self"
-                            | "Error"
-                            | "Result"
-                            | "MigrateError"
-                            | "migrate"
-                            | "sqlite"
-                            | "SqliteConnection"
-                            | "SqlitePool"
-                            | "SqliteConnectOptions"
-                            | "SqliteJournalMode"
-                            | "SqlitePoolOptions"
-                            | "SqliteSynchronous"
-                            | "Connection"
-                            | "Executor"
-                            | "Row"
-                            | "FromRow"
-                            | "Type"
-                            | "Encode"
-                            | "Decode"
-                    );
-                    if !allowed {
-                        violations.push((*line, format!("forbidden SQLx import {identifier}")));
-                    }
-                }
-            }
-            continue;
-        }
-        let banned = matches!(
-            token.as_str(),
-            "raw_sql"
-                | "QueryBuilder"
-                | "query_with"
-                | "query_as_with"
-                | "query_scalar_with"
-                | "query_unchecked"
-                | "query_as_unchecked"
-                | "query_scalar_unchecked"
-                | "query_file"
-                | "query_file_as"
-                | "query_file_unchecked"
-                | "query_file_as_unchecked"
-                | "query_file_scalar"
-                | "query_file_scalar_unchecked"
-        );
-        if banned {
-            violations.push((*line, token.clone()));
-            continue;
-        }
-        if token == "sqlx"
-            && tokens
-                .get(index + 1)
-                .is_some_and(|(token, _)| token == "::")
-            && let Some((identifier, line)) = tokens.get(index + 2)
-            && identifier != "{"
-        {
-            let query_macro = matches!(identifier.as_str(), "query" | "query_as" | "query_scalar");
-            let allowed = matches!(
-                identifier.as_str(),
-                "Error"
-                    | "Result"
-                    | "migrate"
-                    | "sqlite"
-                    | "SqliteConnection"
-                    | "SqlitePool"
-                    | "SqliteConnectOptions"
-                    | "SqliteJournalMode"
-                    | "SqlitePoolOptions"
-                    | "SqliteSynchronous"
-            );
-            if query_macro {
-                if tokens.get(index + 3).map(|(token, _)| token.as_str()) != Some("!") {
-                    violations.push((*line, format!("unchecked sqlx::{identifier}")));
-                }
-            } else if !allowed {
-                violations.push((*line, format!("forbidden sqlx::{identifier}")));
-            }
-            continue;
-        }
-        if matches!(token.as_str(), "query" | "query_as" | "query_scalar") {
-            let qualified =
-                index >= 2 && tokens[index - 2].0 == "sqlx" && tokens[index - 1].0 == "::";
-            if qualified {
-                continue;
-            }
-            let previous_is_dot = index > 0 && tokens[index - 1].0 == ".";
-            let previous_is_fn = index > 0 && tokens[index - 1].0 == "fn";
-            let call_like = tokens
-                .get(index + 1)
-                .is_some_and(|(next, _)| matches!(next.as_str(), "(" | "!" | "::"));
-            if !previous_is_dot && !previous_is_fn && call_like {
-                violations.push((*line, format!("unchecked {token}")));
-            }
-        }
-    }
-    violations
-}
-
-#[expect(
-    clippy::too_many_lines,
-    clippy::excessive_nesting,
-    reason = "one lexical scanner skips comments, strings, and raw strings"
-)]
-fn code_tokens(source: &str) -> Vec<(String, usize)> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut tokens = Vec::new();
-    let mut line = 1;
-    let mut index = 0;
-    while index < chars.len() {
-        let current = chars[index];
-        if current == '\n' {
-            line += 1;
-            index += 1;
-            continue;
-        }
-        if current.is_whitespace() {
-            index += 1;
-            continue;
-        }
-        if current == '/' && chars.get(index + 1) == Some(&'/') {
-            while index < chars.len() && chars[index] != '\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if current == '/' && chars.get(index + 1) == Some(&'*') {
-            index += 2;
-            while index < chars.len()
-                && !(chars[index] == '*' && chars.get(index + 1) == Some(&'/'))
-            {
-                if chars[index] == '\n' {
-                    line += 1;
-                }
-                index += 1;
-            }
-            index += 2;
-            continue;
-        }
-        if current == 'r' {
-            let mut hashes = 0;
-            let mut probe = index + 1;
-            while chars.get(probe) == Some(&'#') {
-                hashes += 1;
-                probe += 1;
-            }
-            if chars.get(probe) == Some(&'"') {
-                index = probe + 1;
-                loop {
-                    if index >= chars.len() {
-                        break;
-                    }
-                    if chars[index] == '\n' {
-                        line += 1;
-                    }
-                    if chars[index] == '"'
-                        && (0..hashes).all(|offset| chars.get(index + 1 + offset) == Some(&'#'))
-                    {
-                        index += hashes + 1;
-                        break;
-                    }
-                    index += 1;
-                }
-                continue;
-            }
-        }
-        if current == '"' {
-            index += 1;
-            while index < chars.len() {
-                let character = chars[index];
-                if character == '\\' {
-                    index += 2;
-                    continue;
-                }
-                if character == '\n' {
-                    line += 1;
-                }
-                index += 1;
-                if character == '"' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if current == '\'' {
-            let mut probe = index + 1;
-            if chars.get(probe) == Some(&'\\') {
-                probe += 2;
-            } else {
-                probe += 1;
-            }
-            if chars.get(probe) == Some(&'\'') {
-                index = probe + 1;
-                continue;
-            }
-            index += 1;
-            continue;
-        }
-        if current.is_ascii_digit() {
-            while index < chars.len()
-                && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
-            {
-                index += 1;
-            }
-            continue;
-        }
-        if current.is_ascii_alphabetic() || current == '_' {
-            let start = index;
-            while index < chars.len()
-                && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
-            {
-                index += 1;
-            }
-            tokens.push((chars[start..index].iter().collect(), line));
-            continue;
-        }
-        if current == ':' && chars.get(index + 1) == Some(&':') {
-            tokens.push(("::".to_owned(), line));
-            index += 2;
-            continue;
-        }
-        tokens.push((current.to_string(), line));
-        index += 1;
-    }
-    tokens
-}
-
 /// Anti-golf invariant: never disable rustfmt with `#[rustfmt::skip]`.
 #[test]
 fn no_rustfmt_skip_in_crates() {
@@ -714,11 +332,11 @@ fn all_sqlite_tables_are_strict() {
     );
 }
 
-/// Testing invariant: never add unit tests (`#[cfg(test)]`, `#[test]`,
-/// `#[tokio::test]`) inside `src/`. Test E2E black-box in `crates/viz/tests/`
-/// or via public-API integration tests in `crates/<lib>/tests/`.
+/// Testing invariant: synchronous colocated unit tests (`#[cfg(test)]`,
+/// `#[test]`, sibling `tests.rs`) are allowed under `src/`, but async
+/// `#[tokio::test]` tests are rejected (pure logic only; no runtime or I/O).
 #[test]
-fn no_unit_tests_in_src() {
+fn no_async_unit_tests_in_src() {
     let root = workspace_root();
     let mut files = Vec::new();
     collect_rust_files(&root.join("crates"), &mut files);
@@ -736,13 +354,7 @@ fn no_unit_tests_in_src() {
             if trimmed.starts_with("//") {
                 continue;
             }
-            if trimmed.starts_with("#[cfg(test)]")
-                || trimmed.starts_with("#[cfg(all(test,")
-                || trimmed.starts_with("#[test]")
-                || trimmed.starts_with("#[test(")
-                || trimmed.starts_with("#[tokio::test]")
-                || trimmed.starts_with("#[tokio::test(")
-            {
+            if trimmed.starts_with("#[tokio::test]") || trimmed.starts_with("#[tokio::test(") {
                 violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
             }
         }
@@ -750,7 +362,84 @@ fn no_unit_tests_in_src() {
 
     assert!(
         violations.is_empty(),
-        "Unit test found under src/ (move to tests/ or E2E, or delete):\n{}",
+        "async unit test found under src/ (move async tests to integration/E2E; src/ allows synchronous unit tests only):\n{}",
+        violations.join("\n")
+    );
+}
+
+const SOURCE_FILE_LINE_CAP: usize = 800;
+
+/// Existing files above the 800-line cap. Each ceiling is the file's exact
+/// current line count and may only shrink as files are split; remove the entry
+/// once the file is at or below the cap.
+const RATCHET_CEILINGS: &[(&str, usize)] = &[
+    ("crates/viz-server/src/store.rs", 2249),
+    ("crates/viz-server/src/threads.rs", 2087),
+    ("crates/viz-tui/src/ui.rs", 1640),
+    ("crates/viz-tui/src/runtime.rs", 1392),
+    ("crates/viz-protocol/src/types.rs", 1080),
+    ("crates/viz-client/src/client.rs", 913),
+    ("crates/viz-acp/src/adapter.rs", 863),
+];
+
+/// Every `.rs` file under `crates/*/src/` stays at or below 800 lines unless
+/// grandfathered in `RATCHET_CEILINGS`, whose ceilings only ever shrink.
+#[test]
+fn source_files_stay_under_size_cap() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("crates"), &mut files);
+
+    let mut actual = BTreeMap::new();
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap_or(&path);
+        let rel = rel.to_string_lossy();
+        if !rel.contains("/src/") {
+            continue;
+        }
+        let lines = fs::read_to_string(&path)
+            .expect("read source file")
+            .lines()
+            .count();
+        actual.insert(rel.into_owned(), lines);
+    }
+
+    let ceilings: BTreeMap<String, usize> = RATCHET_CEILINGS
+        .iter()
+        .map(|(rel, ceiling)| ((*rel).to_owned(), *ceiling))
+        .collect();
+    let mut violations = Vec::new();
+    for (rel, &ceiling) in &ceilings {
+        match actual.get(rel) {
+            None => violations.push(format!(
+                "RATCHET_CEILINGS entry {rel} ({ceiling}) is stale: file does not exist under crates/*/src/"
+            )),
+            Some(&lines) if lines <= SOURCE_FILE_LINE_CAP => violations.push(format!(
+                "RATCHET_CEILINGS entry {rel} ({ceiling}) is stale: file is now {lines} lines (<= {SOURCE_FILE_LINE_CAP}); remove the entry"
+            )),
+            Some(_) if ceiling <= SOURCE_FILE_LINE_CAP => violations.push(format!(
+                "RATCHET_CEILINGS entry {rel} has ceiling {ceiling} <= {SOURCE_FILE_LINE_CAP}; remove the stale entry"
+            )),
+            Some(&lines) if lines > ceiling => violations.push(format!(
+                "{rel}: {lines} lines exceeds its RATCHET_CEILINGS cap of {ceiling}"
+            )),
+            Some(&lines) if lines < ceiling => violations.push(format!(
+                "{rel}: {lines} lines is below its RATCHET_CEILINGS cap of {ceiling}; lower the ceiling to {lines}"
+            )),
+            Some(_) => {}
+        }
+    }
+    for (rel, &lines) in &actual {
+        if lines > SOURCE_FILE_LINE_CAP && !ceilings.contains_key(rel) {
+            violations.push(format!(
+                "{rel}: {lines} lines exceeds the {SOURCE_FILE_LINE_CAP}-line cap; split the file instead of adding a ceiling"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Source file size ratchet violations:\n{}",
         violations.join("\n")
     );
 }

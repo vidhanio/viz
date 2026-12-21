@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE timers SET due_at = ? WHERE id = ? AND due_at = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "8ecf212a637dd33596897b06c29ffd1390da71a7d5eeb700c1e6fe7196bd698f"
+}

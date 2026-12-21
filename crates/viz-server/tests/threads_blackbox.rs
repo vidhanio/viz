@@ -292,6 +292,10 @@ async fn durable_prompt_entry_failure_prevents_submission() {
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
         .await
         .expect("open raw db connection");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box durability test installs a denying trigger in the sandbox SQLite database"
+    )]
     sqlx::query(
         "CREATE TRIGGER deny_entries BEFORE INSERT ON entries
          BEGIN SELECT RAISE(FAIL, 'entry write denied'); END",
@@ -338,6 +342,10 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
         .await
         .expect("open raw db connection");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box durability test installs a denying trigger in the sandbox SQLite database"
+    )]
     sqlx::query(
         "CREATE TRIGGER deny_finish BEFORE UPDATE OF status ON turns
          WHEN OLD.status = 'running'

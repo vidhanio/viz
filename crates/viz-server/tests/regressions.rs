@@ -549,11 +549,19 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
             .await
             .expect("open db")
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box timer rollback test corrupts the sandbox SQLite database to simulate a hidden home row"
+    )]
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&mut conn)
         .await
         .expect("disable fk");
     let hidden = format!("{one}-hidden");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box timer rollback test corrupts the sandbox SQLite database to simulate a hidden home row"
+    )]
     let hidden_rows = sqlx::query("UPDATE threads SET id = ?1 WHERE id = ?2")
         .bind(&hidden)
         .bind(one.as_str())
@@ -612,6 +620,10 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         !timers.iter().any(|timer| timer.id == canceled.id),
         "canceled timer is still listed"
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box timer rollback test restores the sandbox SQLite database after simulating a hidden home row"
+    )]
     let restored_rows = sqlx::query("UPDATE threads SET id = ?2 WHERE id = ?1")
         .bind(&hidden)
         .bind(one.as_str())

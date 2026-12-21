@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO attachments (thread_id, digest, mime, name, data)\n             SELECT ?, digest, mime, name, data FROM attachments\n             WHERE thread_id = ? AND digest = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "2b26620afcb8b54a60bb467b3c93edcf38b7806ae1d3b49c9f331a3ca48655d6"
+}

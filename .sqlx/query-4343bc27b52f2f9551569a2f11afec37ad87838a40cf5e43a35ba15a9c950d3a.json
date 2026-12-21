@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO timers (id, bot, due_at, recurrence, prompt, reply_to)\n             VALUES (?, ?, ?, ?, ?, ?)\n             ON CONFLICT(id) DO UPDATE SET\n                 bot = excluded.bot,\n                 due_at = excluded.due_at,\n                 recurrence = excluded.recurrence,\n                 prompt = excluded.prompt,\n                 reply_to = excluded.reply_to",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "4343bc27b52f2f9551569a2f11afec37ad87838a40cf5e43a35ba15a9c950d3a"
+}

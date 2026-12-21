@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO entries (id, thread_id, turn_id, data_json, created_at)\n             VALUES (?, ?, NULL, ?, ?) RETURNING seq",
+  "describe": {
+    "columns": [
+      {
+        "name": "seq",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "entries",
+            "name": "seq"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dbd355d9b0922c27cb94f5dcd9e632c2c63a2f0df0e8b9e4a2e82ed4d0f06794"
+}

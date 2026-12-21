@@ -1017,6 +1017,10 @@ async fn rejects_mismatched_database_schema_with_actionable_error() {
                 .expect("create foreign database");
         // A database whose applied migration 1 differs from ours (e.g. an
         // older viz schema) fails sqlx's checksum validation.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "black-box test plants a foreign migration table in the sandbox SQLite database to test schema mismatch handling"
+        )]
         sqlx::query(
             "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
              installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, \
@@ -1025,6 +1029,10 @@ async fn rejects_mismatched_database_schema_with_actionable_error() {
         .execute(&mut connection)
         .await
         .expect("create migrations table");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "black-box test plants a foreign migration table in the sandbox SQLite database to test schema mismatch handling"
+        )]
         sqlx::query(
             "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
              VALUES (1, 'schema', TRUE, x'00', 0)",

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE threads SET cwd = ?, repo = ?, session_id = ?, updated_at = ?\n             WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "f6e44f0d5873f91e92c6d6794222ad29506c52426c4f283ffd83e44596c0c1be"
+}

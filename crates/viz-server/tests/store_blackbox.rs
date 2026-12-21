@@ -329,6 +329,10 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
         let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", database.display()))
             .await
             .expect("open lock connection");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "black-box concurrency test holds a SQLite write lock on the sandbox database to force a reservation conflict"
+        )]
         sqlx::query("BEGIN IMMEDIATE")
             .execute(&mut conn)
             .await
@@ -354,6 +358,10 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
             false
         }
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box concurrency test releases the sandbox SQLite write lock held to force a reservation conflict"
+    )]
     sqlx::query("COMMIT")
         .execute(&mut lock)
         .await

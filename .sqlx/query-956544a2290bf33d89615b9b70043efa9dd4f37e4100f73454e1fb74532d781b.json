@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO turns\n         (id, thread_id, status, prompt_json, origin, reply_to, created_at)\n         VALUES (?, ?, 'queued', ?, ?, ?, ?)\n         RETURNING seq",
+  "describe": {
+    "columns": [
+      {
+        "name": "seq",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "turns",
+            "name": "seq"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "956544a2290bf33d89615b9b70043efa9dd4f37e4100f73454e1fb74532d781b"
+}

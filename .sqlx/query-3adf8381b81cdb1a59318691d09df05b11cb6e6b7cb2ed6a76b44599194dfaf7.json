@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT mime, name, length(data) AS \"size!: i64\" FROM attachments\n             WHERE thread_id = ? AND digest = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "mime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attachments",
+            "name": "mime"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attachments",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "size!: i64",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "3adf8381b81cdb1a59318691d09df05b11cb6e6b7cb2ed6a76b44599194dfaf7"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO entries_fts (rowid, text) VALUES (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "ba3dec83740ff461f3cdea891c4bffe31399b09b06bb36bd77fb46f0bd00d38c"
+}

@@ -12,6 +12,32 @@ allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
 disallowed-methods = [
-  { path = "sqlx::Connection::begin", reason = "the writer opens the only transaction; a nested savepoint rolled back would leave its Dirty marks behind" },
-  { path = "sqlx::Connection::begin_with", reason = "the writer opens the only transaction; a nested savepoint rolled back would leave its Dirty marks behind" },
+  { path = "sqlx::Connection::begin", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
+  { path = "sqlx::Connection::begin_with", reason = "open transactions only via SqlitePool::begin, never nested savepoints on an existing Connection" },
+  { path = "sqlx::query", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::query_as", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::query_scalar", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::query_with", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::query_as_with", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::query_scalar_with", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::raw_sql", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::QueryBuilder::new", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+  { path = "sqlx::QueryBuilder::with_arguments", reason = "use compile-time-checked sqlx::query!/query_as!/query_scalar! macros backed by committed .sqlx offline metadata" },
+]
+disallowed-macros = [
+  { path = "sqlx::query_unchecked", reason = "unchecked SQLx macro bypasses compile-time verification; use sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_as_unchecked", reason = "unchecked SQLx macro bypasses compile-time verification; use sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_scalar_unchecked", reason = "unchecked SQLx macro bypasses compile-time verification; use sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_file", reason = "file-based SQLx macros are banned; keep SQL inline in sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_file_as", reason = "file-based SQLx macros are banned; keep SQL inline in sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_file_unchecked", reason = "file-based SQLx macros are banned; keep SQL inline in sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_file_as_unchecked", reason = "file-based SQLx macros are banned; keep SQL inline in sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_file_scalar", reason = "file-based SQLx macros are banned; keep SQL inline in sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+  { path = "sqlx::query_file_scalar_unchecked", reason = "file-based SQLx macros are banned; keep SQL inline in sqlx::query!/query_as!/query_scalar! with committed .sqlx offline metadata" },
+]
+disallowed-types = [
+  { path = "std::sync::Mutex", reason = "live state should have one owning task; use #[expect(clippy::disallowed_types, reason = \"...\")] only for brief synchronous locks with no .await" },
+  { path = "std::sync::RwLock", reason = "live state should have one owning task; use #[expect(clippy::disallowed_types, reason = \"...\")] only for brief synchronous locks with no .await" },
+  { path = "tokio::sync::Mutex", reason = "live state should have one owning task; use #[expect(clippy::disallowed_types, reason = \"...\")] only for brief synchronous locks with no .await" },
+  { path = "tokio::sync::RwLock", reason = "live state should have one owning task; use #[expect(clippy::disallowed_types, reason = \"...\")] only for brief synchronous locks with no .await" },
 ]

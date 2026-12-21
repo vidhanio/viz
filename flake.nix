@@ -65,11 +65,13 @@
               ./crates/viz-client/assets
               ./crates/viz-client/themes
               ./crates/viz-server/migrations
+              ./.sqlx
             ];
           };
 
           commonArgs = {
             inherit src;
+            SQLX_OFFLINE = "true";
             strictDeps = true;
             nativeBuildInputs = [
               pkgs.pkg-config
@@ -84,16 +86,6 @@
             cargoExtraArgs = "--locked --package viz";
           };
           cargoArtifacts = craneLib.buildDepsOnly (packageArgs // { doCheck = false; });
-
-          # The `sqlx` query macros check against a disposable SQLite database
-          # built from the server migrations under `dir`.
-          sqlxDatabases = dir: ''
-            export DATABASE_URL="sqlite:${dir}/sqlx-server.sqlite3"
-            rm -f "${dir}/sqlx-server.sqlite3"*
-            sqlx database create --database-url "$DATABASE_URL"
-            sqlx migrate run --database-url "$DATABASE_URL" --source crates/viz-server/migrations
-          '';
-          sqlxPreBuild = sqlxDatabases "$TMPDIR";
         in
         {
           _module.args.pkgs = import inputs.nixpkgs {
@@ -112,9 +104,7 @@
                 nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
                   pkgs.installShellFiles
                   pkgs.makeWrapper
-                  pkgs.sqlx-cli
                 ];
-                preBuild = sqlxPreBuild;
                 postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
                   installShellCompletion --cmd viz \
                     --bash <($out/bin/viz completions bash) \
@@ -132,6 +122,7 @@
           };
 
           devShells.default = craneLib.devShell {
+            SQLX_OFFLINE = "true";
             packages = [
               pkgs.cargo-llvm-cov
               pkgs.cargo-nextest
@@ -145,8 +136,7 @@
             ];
             shellHook = ''
               mkdir -p target
-            ''
-            + sqlxDatabases "$PWD/target";
+            '';
           };
 
           treefmt = {

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id = ?\n                 AND status IN ('running', 'queued'))",
+  "describe": {
+    "columns": [
+      {
+        "name": "EXISTS(SELECT 1 FROM turns WHERE thread_id = ?\n                 AND status IN ('running', 'queued'))",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0f3baa2ca977cb73ec0effe6fdf63b5b91a86d082b5e8731130387c48476c9e5"
+}

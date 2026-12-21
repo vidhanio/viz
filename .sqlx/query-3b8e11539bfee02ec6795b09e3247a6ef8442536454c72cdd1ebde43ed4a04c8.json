@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO threads\n         (id, title, repo, cwd, worktree, harness, model, thinking, options_json,\n          session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 15
+    },
+    "nullable": []
+  },
+  "hash": "3b8e11539bfee02ec6795b09e3247a6ef8442536454c72cdd1ebde43ed4a04c8"
+}

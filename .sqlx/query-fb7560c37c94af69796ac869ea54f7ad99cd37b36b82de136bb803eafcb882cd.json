@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT * FROM timers WHERE (? IS NULL OR bot = ?) ORDER BY due_at ASC, id ASC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "bot",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "bot"
+          }
+        }
+      },
+      {
+        "name": "due_at",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "due_at"
+          }
+        }
+      },
+      {
+        "name": "recurrence",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "recurrence"
+          }
+        }
+      },
+      {
+        "name": "prompt",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "name": "reply_to",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "reply_to"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "fb7560c37c94af69796ac869ea54f7ad99cd37b36b82de136bb803eafcb882cd"
+}
