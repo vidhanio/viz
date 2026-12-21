@@ -28,6 +28,7 @@ mod execution;
 mod idle;
 mod launch;
 mod registry;
+mod settle;
 mod stream;
 mod waiters;
 
@@ -46,6 +47,7 @@ use crate::{
     worktrees::ManagedWorktrees,
 };
 
+const COMMAND_CAPACITY: usize = 64;
 pub const EVENT_CAPACITY: usize = 512;
 const WORKSPACE_CAPACITY: usize = 256;
 const STREAM_INTERVAL: Duration = Duration::from_millis(50);
@@ -232,14 +234,20 @@ impl Drop for TurnIdReservation {
 const DISCARDED_TURN_CAP: usize = 64;
 
 /// Per-thread actor state owned by the actor task.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent child, archived, and summary-dirty flags"
+)]
 struct Actor {
     thread_id: ThreadId,
     store: Store,
     settings: Arc<ThreadsConfig>,
     child: bool,
+    archived: bool,
     workspace: broadcast::Sender<Event>,
-    commands: mpsc::UnboundedReceiver<Command>,
-    commands_tx: mpsc::UnboundedSender<Command>,
+    commands: mpsc::Receiver<Command>,
+    eviction_tx: mpsc::UnboundedSender<idle::IdleTicket>,
+    evictions: mpsc::UnboundedReceiver<idle::IdleTicket>,
     idle_budget: Arc<idle::IdleBudget>,
     processes: ProcessTracker,
     events: broadcast::Sender<Revisioned>,
@@ -283,7 +291,7 @@ impl Threads {
         tasks: TaskTracker,
     ) -> Self {
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
-        let (registry, requests) = mpsc::channel(64);
+        let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
         let settings = Arc::new(config);
         let idle_budget = Arc::new(idle::IdleBudget::new(settings.max_idle_harnesses));
         let processes = ProcessTracker::new();

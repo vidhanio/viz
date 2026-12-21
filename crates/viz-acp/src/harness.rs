@@ -4,12 +4,12 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     path::Path,
-    process::{ExitStatus, Stdio},
+    process::Stdio,
     time::Duration,
 };
 
 #[cfg(unix)]
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt as _,
@@ -75,10 +75,19 @@ impl ProcessTracker {
         self.tasks.spawn(future)
     }
 
-    /// Stops tracking new work and awaits every tracked teardown task, bounded
-    /// by `timeout`.
-    pub async fn shutdown(&self, timeout: Duration) {
+    /// Closes this tracker so pending waits can complete.
+    ///
+    /// Callers must cancel and drain all producers (for example thread
+    /// actors) before closing and awaiting the tracker, so no new harness
+    /// driver task can be spawned after close.
+    pub fn close(&self) {
         self.tasks.close();
+    }
+
+    /// Closes the tracker (if still open) and awaits every tracked teardown
+    /// task, bounded by `timeout`.
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.close();
         if tokio::time::timeout(timeout, self.tasks.wait())
             .await
             .is_err()
@@ -110,8 +119,9 @@ pub struct HarnessConfig {
     pub settings: ThreadSettings,
 }
 
-/// Signals the harness process group once and disarms, so a reaped group id
-/// is never signalled again.
+/// Signals the harness process group while the leader is still unreaped, and
+/// disarms once the leader has been reaped so a recycled group id is never
+/// signalled.
 #[cfg(unix)]
 #[derive(Debug)]
 struct GroupKill(Option<Pid>);
@@ -122,6 +132,10 @@ impl GroupKill {
         Self(i32::try_from(pgid).ok().and_then(Pid::from_raw))
     }
 
+    const fn pid(&self) -> Option<Pid> {
+        self.0
+    }
+
     fn terminate(&self) {
         if let Some(group) = self.0
             && let Err(error) = kill_process_group(group, Signal::TERM)
@@ -130,12 +144,16 @@ impl GroupKill {
         }
     }
 
-    fn kill(&mut self) {
-        if let Some(group) = self.0.take()
+    fn kill(&self) {
+        if let Some(group) = self.0
             && let Err(error) = kill_process_group(group, Signal::KILL)
         {
             tracing::debug!(%error, "harness process group was already gone");
         }
+    }
+
+    const fn disarm(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -143,6 +161,7 @@ impl GroupKill {
 impl Drop for GroupKill {
     fn drop(&mut self) {
         self.kill();
+        self.disarm();
     }
 }
 
@@ -230,38 +249,78 @@ impl Process {
         String::from_utf8_lossy(&tail).trim().to_owned()
     }
 
-    /// Waits for the group leader, without waiting for descendants.
-    pub async fn wait_leader(&mut self) -> std::io::Result<ExitStatus> {
+    #[cfg(unix)]
+    fn leader_has_exited(pid: Pid) -> std::io::Result<bool> {
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let status = waitid(WaitId::Pid(pid), options).map_err(std::io::Error::from)?;
+        Ok(status.is_some())
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_leader_exit_observed(&self) -> std::io::Result<()> {
+        let pid = self
+            .group
+            .pid()
+            .ok_or_else(|| std::io::Error::other("harness has no pid"))?;
+        loop {
+            if Self::leader_has_exited(pid)? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits for the group leader to exit without reaping it, so its zombie
+    /// keeps the process group id pinned until teardown signals the group.
+    #[cfg(unix)]
+    pub async fn wait_leader(&self) -> std::io::Result<()> {
+        self.wait_for_leader_exit_observed().await
+    }
+
+    /// Waits for the group leader, reaping it on platforms without `waitid`.
+    #[cfg(not(unix))]
+    pub async fn wait_leader(&mut self) -> std::io::Result<()> {
         let child = self
             .child
             .as_mut()
             .ok_or_else(|| std::io::Error::other("harness already reaped"))?;
-        child.wait().await
+        child.wait().await.map(|_status| ())
     }
 
     /// Terminates the whole group (`SIGTERM`, then `SIGKILL` after a bounded
-    /// grace), reaps the leader, and describes how it ended.
+    /// grace) while keeping the leader unreaped until every group signal has
+    /// been sent, then reaps the leader and describes how it ended.
     pub async fn finish(mut self) -> String {
         let Some(mut child) = self.child.take() else {
             return "harness already reaped".to_owned();
         };
-        #[cfg(unix)]
-        self.group.terminate();
-        #[cfg(not(unix))]
-        if let Err(error) = child.start_kill() {
-            tracing::debug!(%error, "harness process was already gone");
-        }
-        let status = match tokio::time::timeout(TERM_GRACE, child.wait()).await {
-            Ok(Ok(status)) => {
-                self.kill_group();
-                format!("harness exited ({status})")
+        let status = {
+            #[cfg(unix)]
+            {
+                self.group.terminate();
+                let observed =
+                    tokio::time::timeout(TERM_GRACE, self.wait_for_leader_exit_observed()).await;
+                match observed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "could not observe the harness leader's exit");
+                    }
+                    Err(_elapsed) => {}
+                }
+                self.group.kill();
+                let reaped = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
+                self.group.disarm();
+                match reaped {
+                    Ok(Ok(status)) => format!("harness exited ({status})"),
+                    Ok(Err(error)) => format!("harness could not be reaped: {error}"),
+                    Err(_elapsed) => "harness did not exit after being killed".to_owned(),
+                }
             }
-            Ok(Err(error)) => {
-                self.kill_group();
-                format!("harness could not be reaped: {error}")
-            }
-            Err(_elapsed) => {
-                self.kill_group();
+            #[cfg(not(unix))]
+            {
+                if let Err(error) = child.start_kill() {
+                    tracing::debug!(%error, "harness process was already gone");
+                }
                 match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
                     Ok(Ok(status)) => format!("harness exited ({status})"),
                     Ok(Err(error)) => format!("harness could not be reaped: {error}"),
@@ -282,7 +341,7 @@ impl Process {
     }
 
     #[cfg(unix)]
-    pub fn start_kill(&mut self) {
+    pub fn start_kill(&self) {
         self.group.kill();
     }
 
@@ -294,14 +353,6 @@ impl Process {
             tracing::debug!(%error, "harness process was already gone");
         }
     }
-
-    #[cfg(unix)]
-    fn kill_group(&mut self) {
-        self.group.kill();
-    }
-
-    #[cfg(not(unix))]
-    fn kill_group(&mut self) {}
 }
 
 #[cfg(not(unix))]

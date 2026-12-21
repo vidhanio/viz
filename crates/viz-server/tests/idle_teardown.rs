@@ -1,4 +1,5 @@
 #![expect(
+    clippy::panic,
     clippy::too_many_lines,
     reason = "black-box test assertions extract expected wire variants and scenarios read in order"
 )]
@@ -8,16 +9,16 @@
 
 mod common;
 
-use std::{fmt::Write as _, fs, path::Path, time::Duration};
+use std::{fmt::Write as _, fs, os::unix::fs::PermissionsExt as _, path::Path, time::Duration};
 
 use common::{
-    Daemon, call, completed_answer, echo_harness, launch, rpc_ok, secret_file, send_turn,
-    thread_detail, wait_for_file, wait_turn,
+    Daemon, call, completed_answer, echo_harness, init_home_repo, launch, rpc_ok, secret_file,
+    send_turn, thread_detail, wait_for_file, wait_turn,
 };
 use tokio::sync::broadcast;
 use viz_protocol::{
-    Event, HarnessOption, HarnessPresence, Patch, Request, SlashCommand, ThreadEvent, ThreadId,
-    ThreadSettings, methods,
+    Event, HarnessOption, HarnessPresence, Patch, Request, Response, SlashCommand, ThreadEvent,
+    ThreadId, ThreadSettings, methods,
 };
 use viz_rpc::Client;
 
@@ -183,28 +184,48 @@ async fn max_idle_zero_closes_harness_on_idle() {
 #[tokio::test]
 async fn per_harness_idle_timeout_overrides_server_default() {
     let extra = format!(
-        "{}{}",
+        "{}{}{}",
         harness_toml("fast", Some(1)),
-        harness_toml("slow", Some(60))
+        harness_toml("slow", Some(60)),
+        harness_toml("zero", Some(0))
     );
-    let daemon = Daemon::new_with_limits(&extra, Some(60), Some(4));
+    let daemon = Daemon::new_with_limits(&extra, Some(1), Some(4));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
     let (server, client) = daemon.start().await;
-    let fast = launch_harness(&client, &work, "fast").await;
     let slow = launch_harness(&client, &work, "slow").await;
+    let fast = launch_harness(&client, &work, "fast").await;
+    let zero = launch_harness(&client, &work, "zero").await;
     let mut events = client.subscribe_events().expect("events");
     subscribe_thread(&client, &fast).await;
+    subscribe_thread(&client, &zero).await;
 
+    run_turn(&client, &slow, "slow").await;
+    wait_for_presence(&client, &slow, HarnessPresence::Ready).await;
     run_turn(&client, &fast, "fast").await;
     let fast_idle_start = tokio::time::Instant::now();
-    run_turn(&client, &slow, "slow").await;
     wait_live_presence(&mut events, &fast, HarnessPresence::Closed).await;
     let elapsed = fast_idle_start.elapsed();
     assert!(
         elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(5),
         "fast harness closed after {elapsed:?}"
     );
+    assert_eq!(
+        thread_detail(&client, &slow).await.presence,
+        HarnessPresence::Ready
+    );
+
+    run_turn(&client, &zero, "zero").await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(800),
+        wait_live_presence(&mut events, &zero, HarnessPresence::Closed),
+    )
+    .await
+    .expect("Some(0) closes immediately on idle");
+    let detail = thread_detail(&client, &zero).await;
+    assert_eq!(detail.presence, HarnessPresence::Closed);
+    assert_eq!(detail.available_options.len(), 0);
+    assert_eq!(detail.commands.len(), 0);
     assert_eq!(
         thread_detail(&client, &slow).await.presence,
         HarnessPresence::Ready
@@ -271,6 +292,146 @@ async fn idle_stop_and_archive_release_warm_harness_immediately() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn archiving_busy_thread_closes_warm_harness_when_turn_ends() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = client.subscribe_events().expect("events");
+    subscribe_thread(&client, &thread).await;
+    let gate = daemon.root.join("archive-hold");
+    let turn = send_turn(
+        &client,
+        &thread,
+        &format!("hold {}", gate.display()),
+        Vec::new(),
+    )
+    .await;
+    wait_for_file(
+        &std::path::PathBuf::from(format!("{}.started", gate.display())),
+        Duration::from_secs(10),
+    )
+    .await;
+
+    rpc_ok(
+        &client,
+        Request::ThreadUpdate(methods::ThreadUpdate {
+            id: thread.clone(),
+            title: None,
+            archived: Some(true),
+            unread: None,
+            harness: Patch::Unchanged,
+            settings: None,
+        }),
+    )
+    .await;
+    assert!(thread_detail(&client, &thread).await.summary.archived);
+    fs::write(&gate, "go").expect("release held turn");
+    let _answer =
+        common::completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await);
+
+    let (options, commands) =
+        wait_live_presence(&mut events, &thread, HarnessPresence::Closed).await;
+    assert_eq!(options, Some(Vec::new()));
+    assert_eq!(commands, Some(Vec::new()));
+    let detail = thread_detail(&client, &thread).await;
+    assert!(detail.summary.archived);
+    assert_eq!(detail.presence, HarnessPresence::Closed);
+    assert_eq!(detail.available_options.len(), 0);
+    assert_eq!(detail.commands.len(), 0);
+    server.shutdown().await;
+}
+
+async fn bot_home_thread(client: &Client, handle: &str) -> ThreadId {
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    else {
+        panic!("expected workspace snapshot");
+    };
+    snapshot
+        .bots
+        .into_iter()
+        .find(|bot| bot.handle == handle)
+        .expect("configured bot")
+        .home_thread
+}
+
+#[tokio::test]
+async fn stalled_bot_settlement_defers_idle_registration_and_eviction() {
+    let extra = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
+    let daemon = Daemon::new_with_limits(&extra, None, Some(2));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let home = bot_home_thread(&client, "keeper").await;
+    let home_path = daemon.state.join("bots/keeper");
+    init_home_repo(&home_path);
+    let commit_gate = daemon.root.join("commit-gate");
+    let commit_started = daemon.root.join("commit-started");
+    let filter = daemon.root.join("stall-filter.sh");
+    fs::write(
+        &filter,
+        format!(
+            "#!/bin/sh\ntouch {commit_started:?}\nwhile [ ! -f {commit_gate:?} ]; \
+             do sleep 0.01; done\ncat\n"
+        ),
+    )
+    .expect("write filter");
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod filter");
+    common::git(
+        &home_path,
+        &[
+            "config",
+            "filter.stall.clean",
+            filter.to_str().expect("filter path UTF-8"),
+        ],
+    );
+    fs::write(home_path.join(".gitattributes"), "MEMORY.md filter=stall\n")
+        .expect("write gitattributes");
+
+    let first = launch(&client, &work).await;
+    let second = launch(&client, &work).await;
+    run_turn(&client, &first, "first").await;
+    run_turn(&client, &second, "second").await;
+    wait_for_presence(&client, &first, HarnessPresence::Ready).await;
+    wait_for_presence(&client, &second, HarnessPresence::Ready).await;
+
+    let bot_turn = send_turn(&client, &home, "remember blocked", Vec::new()).await;
+    let _ = common::completed_answer_from(wait_turn(&client, &home, &bot_turn.id, 20_000).await);
+    wait_for_file(&commit_started, Duration::from_secs(10)).await;
+    let _ = thread_detail(&client, &home).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        thread_detail(&client, &first).await.presence,
+        HarnessPresence::Ready,
+        "stalled settlement must not evict another warm harness"
+    );
+    assert_eq!(
+        thread_detail(&client, &second).await.presence,
+        HarnessPresence::Ready,
+        "stalled settlement must not evict another warm harness"
+    );
+
+    let mut events = client.subscribe_events().expect("events");
+    subscribe_thread(&client, &first).await;
+    fs::write(&commit_gate, "go").expect("release home commit");
+    wait_live_presence(&mut events, &first, HarnessPresence::Closed).await;
+    assert_eq!(
+        thread_detail(&client, &second).await.presence,
+        HarnessPresence::Ready
+    );
+    assert_eq!(
+        thread_detail(&client, &home).await.presence,
+        HarnessPresence::Ready
+    );
+    server.shutdown().await;
+}
+
 fn reported_pids(answer: &str) -> Vec<u32> {
     answer
         .trim_start_matches("echo: pids ")
@@ -293,14 +454,14 @@ fn assert_reaped(pid: u32) {
     );
 }
 
-fn pid_harness(id: &str, pid_secret: &Path) -> String {
+fn harness_with_env(id: &str, env: &[(&str, &Path)]) -> String {
     let mut text = viz_testkit::mock_acp_harness(id, "Fixture", &[])
         .to_toml()
         .expect("serialize harness");
     write!(
         text,
         "[server.harnesses.{id}.env]\n{}\n",
-        common::harness_env(&[("VIZ_MOCK_ACP_PID_FILE", pid_secret)])
+        common::harness_env(env)
     )
     .expect("write harness env");
     text
@@ -311,6 +472,7 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
     let fixture = tempfile::tempdir().expect("fixture temp dir");
     let warm_pid_path = fixture.path().join("warm.pid");
     let busy_pid_path = fixture.path().join("busy.pid");
+    let opening_pid_path = fixture.path().join("opening.pid");
     let warm_secret = secret_file(
         &fixture.path().join("warm-pid.secret"),
         warm_pid_path.to_str().expect("pid path UTF-8"),
@@ -319,10 +481,33 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
         &fixture.path().join("busy-pid.secret"),
         busy_pid_path.to_str().expect("pid path UTF-8"),
     );
+    let opening_secret = secret_file(
+        &fixture.path().join("opening-pid.secret"),
+        opening_pid_path.to_str().expect("pid path UTF-8"),
+    );
+    let ignore_secret = secret_file(&fixture.path().join("ignore-sigterm.secret"), "1");
+    let open_gate = fixture.path().join("open-gate");
+    let open_gate_secret = secret_file(
+        &fixture.path().join("open-gate.secret"),
+        open_gate.to_str().expect("open gate path UTF-8"),
+    );
     let extra = format!(
-        "{}{}",
-        pid_harness("warm", &warm_secret),
-        pid_harness("busy", &busy_secret)
+        "{}{}{}",
+        harness_with_env(
+            "warm",
+            &[
+                ("VIZ_MOCK_ACP_PID_FILE", &warm_secret),
+                ("VIZ_MOCK_ACP_IGNORE_SIGTERM", &ignore_secret),
+            ]
+        ),
+        harness_with_env("busy", &[("VIZ_MOCK_ACP_PID_FILE", &busy_secret)]),
+        harness_with_env(
+            "opening",
+            &[
+                ("VIZ_MOCK_ACP_PID_FILE", &opening_secret),
+                ("VIZ_MOCK_ACP_CRASH_ON_OPEN", &open_gate_secret),
+            ]
+        )
     );
     let daemon = Daemon::new(&extra);
     let work = daemon.root.join("work");
@@ -330,7 +515,7 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
     let (server, client) = daemon.start().await;
 
     let warm = launch_harness(&client, &work, "warm").await;
-    let stall_gate = daemon.root.join("warm-stall");
+    let stall_gate = fixture.path().join("warm-stall");
     let turn = send_turn(
         &client,
         &warm,
@@ -354,11 +539,11 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
     assert_eq!(warm_pid, pids[0]);
     assert!(
         process_alive(warm_pid),
-        "warm harness stays alive while idle"
+        "SIGTERM-ignoring warm harness stays alive while idle"
     );
 
     let busy = launch_harness(&client, &work, "busy").await;
-    let gate = daemon.root.join("busy-gate");
+    let gate = fixture.path().join("busy-gate");
     let _busy_turn = send_turn(
         &client,
         &busy,
@@ -378,13 +563,38 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
         .expect("busy pid");
     assert!(process_alive(busy_pid), "running harness stays alive");
 
+    let opening = launch_harness(&client, &work, "opening").await;
+    let _opening_turn = send_turn(&client, &opening, "open-session", Vec::new()).await;
+    wait_for_file(
+        &std::path::PathBuf::from(format!("{}.started", open_gate.display())),
+        Duration::from_secs(10),
+    )
+    .await;
+    let opening_pid: u32 = fs::read_to_string(&opening_pid_path)
+        .expect("opening pid file")
+        .trim()
+        .parse()
+        .expect("opening pid");
+    assert!(process_alive(opening_pid), "opening harness stays alive");
+
+    let shutdown_started = tokio::time::Instant::now();
     server.shutdown().await;
+    let elapsed = shutdown_started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "shutdown must await SIGTERM grace before SIGKILL escalation: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "shutdown exceeded its teardown bound: {elapsed:?}"
+    );
 
     assert_reaped(warm_pid);
     assert_reaped(busy_pid);
+    assert_reaped(opening_pid);
     assert!(
         !process_alive(pids[1]),
-        "warm harness descendant {} survived shutdown",
+        "SIGTERM-ignoring warm harness descendant {} survived shutdown",
         pids[1]
     );
 }

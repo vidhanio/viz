@@ -1501,6 +1501,132 @@ async fn wait_for_exit(pids: &[u32]) {
 }
 
 #[cfg(target_os = "linux")]
+fn process_reaped(pid: u32) -> bool {
+    let raw = i32::try_from(pid).expect("pid fits i32");
+    let pid = rustix::process::Pid::from_raw(raw).expect("nonzero pid");
+    matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_reaped(pid: u32) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while !process_reaped(pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{pid} was not reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_pid(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .expect("read pid file")
+        .trim()
+        .parse()
+        .expect("parse pid")
+}
+
+#[cfg(target_os = "linux")]
+fn shell_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "linux")]
+fn write_harness_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, body).expect("write harness script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod harness script");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn spontaneous_leader_exit_kills_background_descendant_before_reaping() {
+    let fixture = TempDir::new().expect("fixture");
+    let script = fixture.path().join("harness.sh");
+    let leader_pidfile = fixture.path().join("leader.pid");
+    let child_pidfile = fixture.path().join("child.pid");
+    write_harness_script(
+        &script,
+        &format!(
+            "#!/bin/sh\n(trap '' TERM; exec sleep 600) &\necho $! > {}\necho $$ > {}\nexit 0\n",
+            shell_path(&child_pidfile),
+            shell_path(&leader_pidfile)
+        ),
+    );
+    let harness = HarnessConfig {
+        name: None,
+        command: script.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        idle_timeout_secs: None,
+        settings: ThreadSettings::default(),
+    };
+    let cwd = TempDir::new().expect("working directory");
+    let setup = SessionSetup {
+        cwd: cwd.path().to_path_buf(),
+        resume: None,
+        seed: None,
+        system_prompt: None,
+        env: BTreeMap::new(),
+    };
+    let _error = Session::open(&harness, setup)
+        .await
+        .expect_err("leader exits before ACP initializes");
+    wait_for(&leader_pidfile).await;
+    wait_for(&child_pidfile).await;
+    let leader = read_pid(&leader_pidfile);
+    let child = read_pid(&child_pidfile);
+    wait_for_reaped(leader).await;
+    wait_for_reaped(child).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_leader_exit_kills_background_descendant_before_reaping() {
+    let fixture = TempDir::new().expect("fixture");
+    let script = fixture.path().join("harness.sh");
+    let leader_pidfile = fixture.path().join("leader.pid");
+    let child_pidfile = fixture.path().join("child.pid");
+    write_harness_script(
+        &script,
+        &format!(
+            "#!/bin/sh\necho $$ > {}\n(trap '' TERM; exec sleep 600) &\necho $! > {}\nexec {}\n",
+            shell_path(&leader_pidfile),
+            shell_path(&child_pidfile),
+            shell_path(&viz_testkit::mock_acp_binary())
+        ),
+    );
+    let harness = HarnessConfig {
+        name: None,
+        command: script.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        idle_timeout_secs: None,
+        settings: ThreadSettings::default(),
+    };
+    let mut harnessed = Harnessed::open(&harness, |_setup| {}).await;
+    let gate = harnessed.cwd.path().join("stall");
+    let _events = harnessed.turn(&format!("stall {}", gate.display())).await;
+    wait_for(&PathBuf::from(format!("{}.stalled", gate.display()))).await;
+    let leader = read_pid(&leader_pidfile);
+    let child = read_pid(&child_pidfile);
+    assert!(
+        process_alive(leader) && process_alive(child),
+        "leader {leader} and background descendant {child} should be alive"
+    );
+    drop(harnessed);
+    wait_for_reaped(leader).await;
+    wait_for_reaped(child).await;
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dropping_a_session_kills_its_process_group() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;

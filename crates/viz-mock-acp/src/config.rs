@@ -12,6 +12,7 @@ const ASK_ON_LOAD_ENV: &str = "VIZ_MOCK_ACP_ASK_ON_LOAD";
 const CRASH_ON_OPEN_ENV: &str = "VIZ_MOCK_ACP_CRASH_ON_OPEN";
 const CONFIG_GATE_ENV: &str = "VIZ_MOCK_ACP_CONFIG_GATE";
 const PID_FILE_ENV: &str = "VIZ_MOCK_ACP_PID_FILE";
+const IGNORE_SIGTERM_ENV: &str = "VIZ_MOCK_ACP_IGNORE_SIGTERM";
 
 /// How earlier `echo-*` sessions can be restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,8 @@ pub struct MockConfig {
     pub config_gate: Option<PathBuf>,
     /// File that receives this process's PID on startup.
     pub pid_file: Option<PathBuf>,
+    /// Ignore SIGTERM to exercise forced SIGKILL teardown.
+    pub ignore_sigterm: bool,
     /// Do not advertise or accept the ACP `systemPrompt`.
     pub no_system_prompt: bool,
 }
@@ -102,6 +105,7 @@ impl MockConfig {
             pid_file: text(PID_FILE_ENV)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
+            ignore_sigterm: flag(IGNORE_SIGTERM_ENV),
             no_system_prompt: args
                 .iter()
                 .any(|arg| arg.to_str() == Some("--no-system-prompt")),
@@ -157,6 +161,7 @@ mod tests {
                 ("VIZ_MOCK_ACP_ASK_ON_LOAD", "1"),
                 ("VIZ_MOCK_ACP_PROMPT_LOG", "/tmp/prompts.jsonl"),
                 ("VIZ_MOCK_ACP_PID_FILE", "/tmp/pid"),
+                ("VIZ_MOCK_ACP_IGNORE_SIGTERM", "1"),
             ],
         );
         assert_eq!(
@@ -172,6 +177,7 @@ mod tests {
                 crash_on_open: None,
                 config_gate: None,
                 pid_file: Some(PathBuf::from("/tmp/pid")),
+                ignore_sigterm: true,
                 no_system_prompt: true,
             }
         );

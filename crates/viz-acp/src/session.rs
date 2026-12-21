@@ -308,7 +308,7 @@ impl Driver {
 
     async fn run(self, connected: oneshot::Sender<ConnectionTo<Agent>>) -> String {
         let Self {
-            mut process,
+            process,
             stdin,
             stdout,
             inbox,

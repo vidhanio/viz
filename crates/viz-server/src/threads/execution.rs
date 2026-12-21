@@ -299,20 +299,6 @@ impl Actor {
         ThreadLiveState::Idle
     }
 
-    pub(super) async fn on_drain(&mut self) -> ThreadResult<()> {
-        if !self.execution.is_idle() {
-            return Ok(());
-        }
-        self.wait_settle().await;
-        let started = self.store.running_turn(self.thread_id.clone()).await?;
-        let Some(started) = started else {
-            return Ok(());
-        };
-        let stored = self.thread().await?;
-        self.start_claimed(started, stored.summary.settings).await;
-        Ok(())
-    }
-
     pub(super) async fn close_for_start_failure(
         &mut self,
         turn: ActiveTurn,

@@ -15,9 +15,7 @@ use viz_protocol::{
 
 use super::{
     Actor, ChildFinished, EVENT_CAPACITY, PendingTurnIds, Reply, SpawnAdmission, Subscription,
-    ThreadResult, ThreadsConfig, ThreadsError, Waiters,
-    events::ThreadBus,
-    idle::{IdleBudget, SessionGeneration},
+    ThreadResult, ThreadsConfig, ThreadsError, Waiters, events::ThreadBus, idle::IdleBudget,
 };
 use crate::store::{NewTurn, Store, StoreError, StoredThread, ThreadPatch};
 
@@ -26,7 +24,7 @@ type StoreResult<T> = Result<T, StoreError>;
 pub(super) enum RegistryMessage {
     Handle {
         thread_id: ThreadId,
-        reply: oneshot::Sender<StoreResult<mpsc::UnboundedSender<Command>>>,
+        reply: oneshot::Sender<StoreResult<mpsc::Sender<Command>>>,
     },
     Remove(ThreadId),
     Statuses {
@@ -78,13 +76,10 @@ pub(super) enum Command {
         reply: Reply<StoredThread>,
     },
     Delete(Reply<bool>),
-    EvictIdle {
-        generation: SessionGeneration,
-    },
 }
 
 pub(super) struct ActorHandle {
-    commands: mpsc::UnboundedSender<Command>,
+    commands: mpsc::Sender<Command>,
     status: watch::Receiver<ThreadStatus>,
 }
 
@@ -138,7 +133,7 @@ impl Registry {
         }
     }
 
-    async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::UnboundedSender<Command>> {
+    async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
         if let Some(actor) = self.actors.get(&thread_id) {
             if !actor.commands.is_closed() {
                 return Ok(actor.commands.clone());
@@ -148,7 +143,8 @@ impl Registry {
         let Some(stored) = self.store.get_thread(thread_id.clone()).await? else {
             return Err(StoreError::NoThread(thread_id));
         };
-        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::channel(super::COMMAND_CAPACITY);
+        let (eviction_tx, evictions) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (status_tx, status_rx) = watch::channel(stored.summary.status);
         let actor = Actor {
@@ -156,9 +152,11 @@ impl Registry {
             store: self.store.clone(),
             settings: Arc::clone(&self.settings),
             child: stored.summary.parent.is_some(),
+            archived: stored.summary.archived,
             workspace: self.workspace.clone(),
             commands: command_rx,
-            commands_tx: commands.clone(),
+            eviction_tx,
+            evictions,
             idle_budget: Arc::clone(&self.idle_budget),
             processes: self.processes.clone(),
             events,
@@ -197,7 +195,7 @@ impl Registry {
 pub(super) async fn registry_handle(
     registry: &mpsc::Sender<RegistryMessage>,
     thread_id: ThreadId,
-) -> ThreadResult<mpsc::UnboundedSender<Command>> {
+) -> ThreadResult<mpsc::Sender<Command>> {
     let (reply, response) = oneshot::channel();
     registry
         .send(RegistryMessage::Handle { thread_id, reply })
@@ -218,6 +216,7 @@ pub(super) async fn registry_command<R>(
     let (reply, response) = oneshot::channel();
     commands
         .send(make(reply))
+        .await
         .map_err(|_closed| ThreadsError::Closed)?;
     response.await.map_err(|_closed| ThreadsError::Closed)?
 }

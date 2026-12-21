@@ -4221,6 +4221,7 @@ name = "viz-mock-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

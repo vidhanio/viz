@@ -361,8 +361,9 @@ impl Actor {
                 | StoreError::NoThread(_)
                 | StoreError::NoTurn(_)) => other.into(),
             })?;
+        self.archived = updated.thread.summary.archived;
         if updated.harness_changed
-            || (updated.thread.summary.archived
+            || (self.archived
                 && matches!(self.execution, Execution::Warm(Warm { pending: None, .. })))
         {
             self.drop_idle_harness().await;
