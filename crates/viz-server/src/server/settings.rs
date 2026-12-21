@@ -6,8 +6,13 @@ use serde::Deserialize;
 use viz_acp::HarnessConfig;
 use viz_config::{SocketPath, Tailnet};
 
+use super::ServeError;
+
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_MAX_IDLE_HARNESSES: usize = 4;
+const DEFAULT_BOOT_GRACE_MS: u64 = 3_000;
+const DEFAULT_HARNESS_WAIT_MS: u64 = 10_000;
+const DEFAULT_PROBE_SETTLE_MS: u64 = 2_000;
 
 const fn default_idle_timeout_secs() -> u64 {
     DEFAULT_IDLE_TIMEOUT_SECS
@@ -15,6 +20,18 @@ const fn default_idle_timeout_secs() -> u64 {
 
 const fn default_max_idle_harnesses() -> usize {
     DEFAULT_MAX_IDLE_HARNESSES
+}
+
+const fn default_boot_grace_ms() -> u64 {
+    DEFAULT_BOOT_GRACE_MS
+}
+
+const fn default_harness_wait_ms() -> u64 {
+    DEFAULT_HARNESS_WAIT_MS
+}
+
+const fn default_probe_settle_ms() -> u64 {
+    DEFAULT_PROBE_SETTLE_MS
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +44,15 @@ pub(super) struct ServerSettings {
     pub(super) idle_timeout_secs: u64,
     #[serde(default = "default_max_idle_harnesses")]
     pub(super) max_idle_harnesses: usize,
+    /// How long `Server::start` waits for initial harness probes.
+    #[serde(default = "default_boot_grace_ms")]
+    pub(super) boot_grace_ms: u64,
+    /// How long admission requests wait for a probing harness.
+    #[serde(default = "default_harness_wait_ms")]
+    pub(super) harness_wait_ms: u64,
+    /// How long startup probes settle late options and commands.
+    #[serde(default = "default_probe_settle_ms")]
+    pub(super) probe_settle_ms: u64,
     #[serde(default)]
     pub(super) harnesses: BTreeMap<String, HarnessConfig>,
     pub(super) default_harness: Option<String>,
@@ -41,8 +67,42 @@ impl Default for ServerSettings {
             tailnet: None,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             max_idle_harnesses: DEFAULT_MAX_IDLE_HARNESSES,
+            boot_grace_ms: DEFAULT_BOOT_GRACE_MS,
+            harness_wait_ms: DEFAULT_HARNESS_WAIT_MS,
+            probe_settle_ms: DEFAULT_PROBE_SETTLE_MS,
             harnesses: BTreeMap::new(),
             default_harness: None,
         }
+    }
+}
+
+/// A validated environment identifier safe to use as one component of the
+/// state directory path. Only ASCII letters, digits, `-`, and `_` are allowed,
+/// rejecting absolute paths, `..`, and path separators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EnvironmentId(pub(super) String);
+
+impl EnvironmentId {
+    pub(super) fn parse(value: String) -> Result<Self, ServeError> {
+        let valid = !value.is_empty()
+            && value.len() <= 64
+            && value
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(ServeError::Refused(format!(
+                "invalid environment ID {value:?}: expected an identifier"
+            )))
+        }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
     }
 }

@@ -123,6 +123,12 @@ impl Threads {
         reason = "one creation path validates, prepares, commits, and starts the initial turn"
     )]
     pub async fn create(&self, launch: Launch) -> Result<Launched, RpcError> {
+        let _resolved = self
+            .settings
+            .catalog
+            .resolve(launch.thread.harness.as_deref(), &launch.thread.settings)
+            .await
+            .map_err(RpcError::from)?;
         let Launch {
             thread,
             worktree_branch,

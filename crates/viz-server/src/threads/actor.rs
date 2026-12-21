@@ -7,7 +7,7 @@ use viz_acp::{CancelMode, HarnessEvent, TurnEnd};
 use viz_config::{CONFIG_ENV, THREAD_ENV};
 use viz_protocol::{
     EntryCursor, EntryData, EntryId, Event, SendOutcome, StreamOverlay, ThreadDetail, ThreadEvent,
-    ThreadSettings, Timer, TurnOrigin, TurnStatus, TurnSummary,
+    Timer, TurnOrigin, TurnStatus, TurnSummary,
 };
 
 use super::{
@@ -22,7 +22,10 @@ use super::{
     registry::Command,
     waiters::{cancelled_outcome, deliver},
 };
-use crate::store::{NewTurn, StartedTurn, StoreError, StoredThread, TurnStart};
+use crate::{
+    catalog::ResolvedSettings,
+    store::{NewTurn, StartedTurn, StoreError, StoredThread, TurnStart},
+};
 
 pub(super) enum Wake {
     Command(Option<Command>),
@@ -262,6 +265,18 @@ impl Actor {
                 return Err(error.into());
             }
         };
+        let resolved = match self
+            .settings
+            .catalog
+            .resolve(stored.summary.harness.as_deref(), &stored.summary.settings)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.sync_idle_registration().await;
+                return Err(error.into());
+            }
+        };
         let fired = match self
             .store
             .fire_timer(self.thread_id.clone(), &timer, next_due_at)
@@ -278,7 +293,7 @@ impl Actor {
             return Ok(None);
         };
         let summary = started.summary.clone();
-        self.start_claimed(started, stored.summary.settings).await;
+        self.start_claimed(started, resolved).await;
         Ok(Some(summary))
     }
 
@@ -430,6 +445,18 @@ impl Actor {
                     return Err(error.into());
                 }
             };
+            let resolved = match self
+                .settings
+                .catalog
+                .resolve(stored.summary.harness.as_deref(), &stored.summary.settings)
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    self.sync_idle_registration().await;
+                    return Err(error.into());
+                }
+            };
             let reservation = match &turn.turn_id {
                 Some(turn_id) => match self.pending_turn_ids.reserve(turn_id) {
                     Ok(reservation) => Some(reservation),
@@ -451,7 +478,7 @@ impl Actor {
             };
             let summary = started.summary.clone();
             if started.summary.status == TurnStatus::Running {
-                self.start_claimed(started, stored.summary.settings).await;
+                self.start_claimed(started, resolved).await;
             } else {
                 self.sync_idle_registration().await;
             }
@@ -587,7 +614,7 @@ impl Actor {
         }
     }
 
-    pub(super) async fn start_claimed(&mut self, started: StartedTurn, settings: ThreadSettings) {
+    pub(super) async fn start_claimed(&mut self, started: StartedTurn, resolved: ResolvedSettings) {
         let harness = match std::mem::replace(&mut self.execution, Execution::Cold) {
             Execution::Warm(warm) => Some(warm.into_harness()),
             other @ (Execution::Cold
@@ -601,14 +628,14 @@ impl Actor {
                 None
             }
         };
-        self.start_claimed_with_harness(started, settings, harness, PromptExitPolicy::Reopen)
+        self.start_claimed_with_harness(started, resolved, harness, PromptExitPolicy::Reopen)
             .await;
     }
 
     pub(super) async fn start_claimed_with_harness(
         &mut self,
         started: StartedTurn,
-        settings: ThreadSettings,
+        resolved: ResolvedSettings,
         harness: Option<ReadyHarness>,
         policy: PromptExitPolicy,
     ) {
@@ -621,7 +648,7 @@ impl Actor {
             started.reply_to.as_deref(),
         ));
         self.workspace_changed();
-        let turn = ActiveTurn::new(started, settings);
+        let turn = ActiveTurn::new(started, resolved);
         let prompt = EntryData::Prompt {
             text: turn.started.summary.prompt.text.clone(),
             attachments: turn.started.summary.prompt.attachments.clone(),
@@ -685,6 +712,21 @@ impl Actor {
                 return;
             }
         };
+        let resolved = match self
+            .settings
+            .catalog
+            .resolve(stored.summary.harness.as_deref(), &stored.summary.settings)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(_error) => {
+                self.discard_pending_steer(&pending);
+                self.execution = Execution::Warm(Warm::new(harness, None));
+                self.settle_idle().await;
+                Box::pin(self.maybe_start_child_wakeup()).await;
+                return;
+            }
+        };
         let (new_turn, reservation) = pending.into_new_turn();
         let turn_id = new_turn.turn_id.clone().unwrap_or_default();
         let started = self
@@ -696,7 +738,7 @@ impl Actor {
             Ok(TurnStart::Created(started)) => {
                 self.start_claimed_with_harness(
                     started,
-                    stored.summary.settings,
+                    resolved,
                     Some(harness),
                     PromptExitPolicy::Cancel,
                 )
@@ -706,7 +748,7 @@ impl Actor {
                 if started.summary.status == TurnStatus::Running {
                     self.start_claimed_with_harness(
                         started,
-                        stored.summary.settings,
+                        resolved,
                         Some(harness),
                         PromptExitPolicy::Cancel,
                     )

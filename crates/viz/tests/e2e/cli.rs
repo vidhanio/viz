@@ -113,7 +113,7 @@ fn thread_lifecycle_and_json_shapes() -> Result<()> {
     ensure_eq(&echo["default"], &json!(true), "echo default")?;
     ensure_eq(
         &echo["probe_state"],
-        &json!({ "state": "unprobed" }),
+        &json!({ "state": "ready" }),
         "echo probe state",
     )?;
 

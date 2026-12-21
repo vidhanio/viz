@@ -1,9 +1,9 @@
 //! Settlement barriers, deferred child wakeup, and pending-turn drain.
 
-use viz_protocol::TurnOrigin;
+use viz_protocol::{TurnOrigin, TurnOutcome};
 
-use super::{Actor, ThreadResult, execution::Execution, idle::Warm};
-use crate::store::NewTurn;
+use super::{Actor, ThreadLifecycleEvent, ThreadResult, execution::Execution, idle::Warm};
+use crate::store::{NewTurn, StartedTurn, TurnCompletion};
 
 impl Actor {
     pub(super) async fn wait_settle(&mut self) {
@@ -94,7 +94,68 @@ impl Actor {
                 return Err(error.into());
             }
         };
-        self.start_claimed(started, stored.summary.settings).await;
+        let resolved = match self
+            .settings
+            .catalog
+            .resolve(stored.summary.harness.as_deref(), &stored.summary.settings)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.fail_claimed(started, error.to_string()).await;
+                return Ok(());
+            }
+        };
+        self.start_claimed(started, resolved).await;
         Ok(())
+    }
+
+    async fn fail_claimed(&mut self, started: StartedTurn, message: String) {
+        let turn_id = started.summary.id.clone();
+        let reply_to = started.reply_to.clone();
+        let finished = self
+            .store
+            .finish_turn(
+                turn_id.clone(),
+                TurnCompletion::Failed { error: message },
+                None,
+            )
+            .await;
+        match finished {
+            Ok(summary) => {
+                self.last_turn = summary.status.outcome();
+                self.emit_turn(summary.clone());
+                self.workspace_changed();
+                let outcome = summary.status.outcome().unwrap_or(TurnOutcome::Failed);
+                let result = viz_protocol::WaitOutcome::Completed {
+                    status: outcome,
+                    answer: None,
+                    error: summary.error.clone(),
+                };
+                self.waiters.resolve_turn(&summary.id, &result);
+                self.bus.publish(ThreadLifecycleEvent::TurnEnded {
+                    thread_id: self.thread_id.clone(),
+                    turn_id,
+                    outcome,
+                    answer: None,
+                    error: summary.error.clone(),
+                    reply_to,
+                    settled: None,
+                });
+                if self.child && !self.cancel.is_cancelled() {
+                    self.bus.publish(ThreadLifecycleEvent::ChildFinished {
+                        child_thread_id: self.thread_id.clone(),
+                        outcome,
+                        answer: None,
+                        error: summary.error.clone(),
+                    });
+                }
+                self.settle_idle().await;
+                Box::pin(self.maybe_start_child_wakeup()).await;
+            }
+            Err(error) => {
+                self.terminal_failure(format!("could not finish turn: {error}"));
+            }
+        }
     }
 }

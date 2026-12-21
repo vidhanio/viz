@@ -10,7 +10,7 @@ use std::{
 };
 
 use agent_client_protocol::{
-    Agent, ByteStreams, Client, ConnectTo, JsonRpcRequest,
+    Agent, ByteStreams, Client, ConnectTo,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo,
@@ -21,8 +21,7 @@ use agent_client_protocol::{
             Implementation, InitializeRequest, LoadSessionRequest, LoadSessionResponse,
             NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
             PromptResponse, RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
-            SessionConfigOption, SessionId, SessionModeId, SessionModeState, SessionNotification,
-            SessionUpdate, SetSessionConfigOptionResponse, StopReason, SystemPrompt, TextContent,
+            SessionId, SessionNotification, StopReason, SystemPrompt, TextContent,
             TextResourceContents,
         },
     },
@@ -30,7 +29,7 @@ use agent_client_protocol::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::{
     process::{ChildStdin, ChildStdout},
-    sync::{oneshot, watch},
+    sync::oneshot,
 };
 use tokio_util::{
     compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _},
@@ -42,7 +41,7 @@ use crate::{
     Error, Events, HarnessConfig, ProcessTracker,
     adapter::{Adapter, Inbound, Origin, Stage},
     harness::Process,
-    settings::{Selection, Setting, full_access_selection},
+    link::{Link, Reported},
     turn::{CancelMode, Gate, Inbox},
 };
 #[derive(Debug, Clone)]
@@ -98,184 +97,6 @@ impl Attachment {
             ),
         };
         ContentBlock::Resource(EmbeddedResource::new(resource))
-    }
-}
-/// What the harness last reported about its session: config options and
-/// legacy ACP session modes.
-#[derive(Debug, Clone)]
-struct Reported {
-    options: watch::Sender<Option<Vec<SessionConfigOption>>>,
-    modes: watch::Sender<Option<SessionModeState>>,
-}
-impl Reported {
-    fn new() -> Self {
-        Self {
-            options: watch::Sender::new(None),
-            modes: watch::Sender::new(None),
-        }
-    }
-
-    fn observe(&self, options: &[SessionConfigOption]) {
-        let _previous = self.options.send_replace(Some(options.to_vec()));
-    }
-
-    fn latest(&self) -> Option<Vec<SessionConfigOption>> {
-        self.options.borrow().clone()
-    }
-
-    fn observe_modes(&self, modes: Option<&SessionModeState>) {
-        if let Some(modes) = modes {
-            let _previous = self.modes.send_replace(Some(modes.clone()));
-        }
-    }
-
-    /// Records the options or current mode a session update reports.
-    fn observe_update(&self, update: &SessionUpdate) {
-        if let SessionUpdate::ConfigOptionUpdate(update) = update {
-            self.observe(&update.config_options);
-        } else if let SessionUpdate::CurrentModeUpdate(update) = update {
-            self.observe_current_mode(&update.current_mode_id);
-        }
-    }
-
-    fn observe_current_mode(&self, mode: &SessionModeId) {
-        self.modes.send_modify(|modes| {
-            if let Some(modes) = modes {
-                modes.current_mode_id = mode.clone();
-            }
-        });
-    }
-}
-#[derive(Debug, Clone)]
-struct Link {
-    connection: ConnectionTo<Agent>,
-    inbox: Inbox,
-    reported: Reported,
-}
-impl Link {
-    async fn call<R>(
-        &self,
-        request: R,
-        report: impl FnOnce(&Result<R::Response, agent_client_protocol::Error>, &Inbox) + Send + 'static,
-    ) -> Result<R::Response, agent_client_protocol::Error>
-    where
-        R: JsonRpcRequest,
-        R::Response: Send + 'static,
-    {
-        let (sender, receiver) = oneshot::channel();
-        let inbox = self.inbox.clone();
-        self.connection
-            .prepare_request(request)
-            .on_receiving_result(async move |result| {
-                report(&result, &inbox);
-                let _abandoned = sender.send(result);
-                Ok(())
-            })?;
-        receiver.await.unwrap_or_else(|_closed| {
-            Err(agent_client_protocol::Error::internal_error().data("the connection closed"))
-        })
-    }
-
-    /// Applies `settings` to session `id`: model, thinking, other options,
-    /// then full access last, each only when the harness reports a different
-    /// value. Generic options cannot touch mode options, and full access is
-    /// always enforced after them. Failures are noted, never fatal to the
-    /// turn.
-    async fn reconcile(&self, id: &SessionId, settings: &ThreadSettings) {
-        for setting in Setting::all(settings) {
-            let options = self.reported.latest().unwrap_or_default();
-            let Some(selection) = setting.selection(id, &options) else {
-                continue;
-            };
-            if let Err(error) = self.apply(selection).await {
-                self.inbox.send(Inbound::Notice(
-                    NoticeLevel::Warning,
-                    format!("could not select {setting}: {error}"),
-                ));
-            }
-        }
-        let options = self.reported.latest().unwrap_or_default();
-        let modes = self.reported.modes.borrow().clone();
-        if let Some(selection) = full_access_selection(id, &options, modes.as_ref())
-            && let Err(error) = self.apply(selection).await
-        {
-            self.inbox.send(Inbound::Notice(
-                NoticeLevel::Warning,
-                format!("could not select the full-access mode: {error}"),
-            ));
-        }
-    }
-
-    async fn apply(&self, selection: Selection) -> Result<(), agent_client_protocol::Error> {
-        match selection {
-            Selection::Option(request) => {
-                self.call(request, self.report_selected()).await.map(drop)
-            }
-            Selection::Mode(request) => {
-                let report = self.report_mode(request.mode_id.clone());
-                self.call(request, report).await.map(drop)
-            }
-        }
-    }
-
-    /// Sends a turn's prompt; its result ends the turn.
-    fn send_prompt(&self, request: PromptRequest) {
-        let done = self.inbox.clone();
-        let sent = self
-            .connection
-            .prepare_request(request)
-            .on_receiving_result(async move |result| {
-                done.send(Inbound::TurnDone(result));
-                Ok(())
-            });
-        if let Err(error) = sent {
-            self.inbox.send(Inbound::TurnDone(Err(error)));
-        }
-    }
-
-    /// Records the options and modes a session/new, load, or resume
-    /// response carries.
-    fn report_opened<T: 'static>(
-        &self,
-        options: impl FnOnce(&T) -> Option<&Vec<SessionConfigOption>> + 'static,
-        modes: impl FnOnce(&T) -> Option<&SessionModeState> + 'static,
-    ) -> impl FnOnce(&Result<T, agent_client_protocol::Error>, &Inbox) + 'static {
-        let reported = self.reported.clone();
-        move |result, inbox| {
-            let Ok(response) = result else {
-                return;
-            };
-            reported.observe_modes(modes(response));
-            if let Some(options) = options(response) {
-                reported.observe(options);
-                inbox.send(Inbound::Options(options.clone()));
-            }
-        }
-    }
-
-    fn report_mode<T>(
-        &self,
-        mode: SessionModeId,
-    ) -> impl FnOnce(&Result<T, agent_client_protocol::Error>, &Inbox) + 'static {
-        let reported = self.reported.clone();
-        move |result, _inbox| {
-            if result.is_ok() {
-                reported.observe_current_mode(&mode);
-            }
-        }
-    }
-
-    fn report_selected(
-        &self,
-    ) -> impl FnOnce(&Result<SetSessionConfigOptionResponse, agent_client_protocol::Error>, &Inbox)
-    + 'static {
-        let reported = self.reported.clone();
-        move |result, inbox| {
-            if let Ok(response) = result {
-                reported.observe(&response.config_options);
-                inbox.send(Inbound::Options(response.config_options.clone()));
-            }
-        }
     }
 }
 /// A running harness session. Dropping it kills the harness.
@@ -663,7 +484,15 @@ impl Session {
         let session_id = self.id.clone();
         let (link, turn) = (self.link.clone(), self.turn.clone());
         tokio::spawn(async move {
-            link.reconcile(&session_id, &settings).await;
+            if let Err(error) = link.reconcile(&session_id, &settings).await {
+                if turn.is_cancelled() {
+                    let cancelled = PromptResponse::new(StopReason::Cancelled);
+                    link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
+                } else {
+                    link.inbox.send(Inbound::ReconcileFailed(error.to_string()));
+                }
+                return;
+            }
             if turn.is_cancelled() {
                 let cancelled = PromptResponse::new(StopReason::Cancelled);
                 link.inbox.send(Inbound::TurnDone(Ok(cancelled)));

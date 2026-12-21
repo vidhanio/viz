@@ -3,7 +3,6 @@
 mod settings;
 
 use std::{
-    collections::BTreeMap,
     fs::{self, DirBuilder, File, Permissions},
     io::{self, ErrorKind},
     net::SocketAddr,
@@ -18,12 +17,12 @@ use futures_util::{
     StreamExt as _,
     stream::{Repeat, Zip, repeat},
 };
-use settings::ServerSettings;
+use settings::{EnvironmentId, ServerSettings};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -32,10 +31,10 @@ use tokio_stream::{
     wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use viz_acp::ProcessTracker;
 use viz_config::{Component, ConfigFile, SocketPath, StateRoot, default_socket};
 use viz_protocol::{
-    Event, HarnessCapabilities, HarnessInfo, HarnessProbeState, Request, Response, RpcError,
-    SubscriptionId, ThreadBaseline, ThreadId, methods,
+    Event, Request, Response, RpcError, SubscriptionId, ThreadBaseline, ThreadId, methods,
 };
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
@@ -43,11 +42,12 @@ use crate::{
     agents::Agents,
     api::Rpc,
     bots::{self, Bots},
+    catalog::{CatalogTiming, HarnessCatalog},
     store::{Store, StoreError},
     subscriptions::Subscriptions,
     threads::{
         DEFAULT_CANCEL_GRACE, Harnesses, Revisioned, Subscription, ThreadBus, Threads,
-        ThreadsConfig, ThreadsError,
+        ThreadsConfig, ThreadsError, WORKSPACE_CAPACITY,
     },
     worktrees::ManagedWorktrees,
 };
@@ -76,37 +76,6 @@ pub enum ServeError {
 
 fn io_error(context: &'static str, path: &Path, source: &io::Error) -> ServeError {
     ServeError::Refused(format!("{context} {}: {source}", path.display()))
-}
-
-/// A validated environment identifier safe to use as one component of the
-/// state directory path. Only ASCII letters, digits, `-`, and `_` are allowed,
-/// rejecting absolute paths, `..`, and path separators.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EnvironmentId(String);
-
-impl EnvironmentId {
-    fn parse(value: String) -> Result<Self, ServeError> {
-        let valid = !value.is_empty()
-            && value.len() <= 64
-            && value
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric())
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-        if valid {
-            Ok(Self(value))
-        } else {
-            Err(ServeError::Refused(format!(
-                "invalid environment ID {value:?}: expected an identifier"
-            )))
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// A running server with bound listeners and supervised connection tasks.
@@ -173,101 +142,130 @@ impl Server {
             configs: harnesses,
             default: default_harness,
         };
-        let harness_catalog = harnesses
-            .configs
-            .iter()
-            .map(|(id, config)| HarnessInfo {
-                id: id.clone(),
-                name: config.name.clone().unwrap_or_else(|| id.clone()),
-                default: harnesses.default.as_deref() == Some(id.as_str()),
-                options: Vec::new(),
-                commands: Vec::new(),
-                probe_state: HarnessProbeState::Unprobed,
-                capabilities: HarnessCapabilities::default(),
-                model_thinking: BTreeMap::new(),
-            })
-            .collect();
-        let store = Store::open(state_dir.join("viz.sqlite")).await?;
-        let interrupted = store.mark_running_interrupted().await?;
-        if interrupted > 0 {
-            tracing::info!(interrupted, "marked running turns interrupted");
-        }
-        let worktrees_dir = state.environment("worktrees");
-        let worktrees = ManagedWorktrees::open(worktrees_dir.clone())
-            .await
-            .map_err(|source| io_error("creating worktrees directory", &worktrees_dir, &source))?;
-        worktrees.sweep(&store.list_threads().await?).await;
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
-        let (bus, lifecycle) = ThreadBus::new();
-        let (bots, discord_replies) = Bots::open(config, &state, store.clone()).await?;
-        let threads = Threads::new(
-            store.clone(),
-            ThreadsConfig {
-                harnesses,
-                idle_timeout: Duration::from_secs(settings.idle_timeout_secs),
-                max_idle_harnesses: settings.max_idle_harnesses,
-                cancel_grace: DEFAULT_CANCEL_GRACE,
-                worktrees: worktrees.clone(),
-                config_path,
-                bot_homes: Some(bots.homes()),
-            },
-            bus.clone(),
-            cancel.clone(),
-            tasks.clone(),
-        );
-        let agents = Agents::new(
-            store.clone(),
-            threads.clone(),
-            &environment.0,
-            config,
-            cancel.clone(),
-            tasks.clone(),
-        )
-        .map_err(ServeError::Refused)?;
-        let subscriptions = Subscriptions::spawn(
-            &subscription_harnesses,
-            threads.workspace_sender(),
-            cancel.clone(),
-            &tasks,
-        );
-        let rpc = Arc::new(Rpc::new(
-            store,
-            environment.0,
-            uuid::Uuid::now_v7().to_string(),
-            pinned_repos,
-            threads.clone(),
-            harness_catalog,
-            bots.clone(),
-            agents,
-            worktrees,
-            subscriptions,
-        ));
-        let server = Self {
-            cancel,
-            tasks,
-            threads: threads.clone(),
-            _state_lock: state_lock,
+        let processes = ProcessTracker::new();
+        let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
+        let timing = CatalogTiming {
+            boot_grace: Duration::from_millis(settings.boot_grace_ms),
+            admission_wait: Duration::from_millis(settings.harness_wait_ms),
+            probe_settle: Duration::from_millis(settings.probe_settle_ms),
         };
-        server.tasks.spawn(bots.run(
-            threads,
-            discord_replies,
-            lifecycle,
-            server.cancel.clone(),
-            server.tasks.clone(),
-        ));
-        server.spawn_listeners(
-            Listeners {
-                unix,
-                cleanup,
-                tailnet,
-            },
-            rpc,
+        let catalog = HarnessCatalog::new(
+            harnesses.configs.clone(),
+            harnesses.default.clone(),
+            state.environment("probe"),
+            workspace.clone(),
+            processes.clone(),
+            cancel.clone(),
+            tasks.clone(),
+            timing,
         );
-        if let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
-            tracing::warn!(%error, "notifying service manager of readiness");
+        catalog.start_startup();
+        let idle_timeout_secs = settings.idle_timeout_secs;
+        let max_idle_harnesses = settings.max_idle_harnesses;
+        let cleanup_cancel = cancel.clone();
+        let cleanup_tasks = tasks.clone();
+        let cleanup_processes = processes.clone();
+        let started: Result<Self, ServeError> = async move {
+            let store = Store::open(state_dir.join("viz.sqlite")).await?;
+            let interrupted = store.mark_running_interrupted().await?;
+            if interrupted > 0 {
+                tracing::info!(interrupted, "marked running turns interrupted");
+            }
+            let worktrees_dir = state.environment("worktrees");
+            let worktrees = ManagedWorktrees::open(worktrees_dir.clone())
+                .await
+                .map_err(|source| {
+                    io_error("creating worktrees directory", &worktrees_dir, &source)
+                })?;
+            worktrees.sweep(&store.list_threads().await?).await;
+            let (bus, lifecycle) = ThreadBus::new();
+            let (bots, discord_replies) =
+                Bots::open(config, &state, store.clone(), &catalog).await?;
+            let threads = Threads::new(
+                store.clone(),
+                ThreadsConfig {
+                    harnesses,
+                    idle_timeout: Duration::from_secs(idle_timeout_secs),
+                    max_idle_harnesses,
+                    cancel_grace: DEFAULT_CANCEL_GRACE,
+                    worktrees: worktrees.clone(),
+                    config_path,
+                    bot_homes: Some(bots.homes()),
+                    catalog: catalog.clone(),
+                },
+                bus.clone(),
+                cancel.clone(),
+                tasks.clone(),
+                workspace.clone(),
+                processes.clone(),
+            );
+            let agents = Agents::new(
+                store.clone(),
+                threads.clone(),
+                &environment.0,
+                config,
+                cancel.clone(),
+                tasks.clone(),
+            )
+            .map_err(ServeError::Refused)?;
+            let subscriptions = Subscriptions::spawn(
+                &subscription_harnesses,
+                threads.workspace_sender(),
+                cancel.clone(),
+                &tasks,
+            );
+            let rpc = Arc::new(Rpc::new(
+                store,
+                environment.0,
+                uuid::Uuid::now_v7().to_string(),
+                pinned_repos,
+                threads.clone(),
+                catalog.clone(),
+                bots.clone(),
+                agents,
+                worktrees,
+                subscriptions,
+            ));
+            catalog.wait_for_startup(timing.boot_grace).await;
+            let server = Self {
+                cancel,
+                tasks,
+                threads: threads.clone(),
+                _state_lock: state_lock,
+            };
+            server.tasks.spawn(bots.run(
+                threads,
+                discord_replies,
+                lifecycle,
+                server.cancel.clone(),
+                server.tasks.clone(),
+            ));
+            server.spawn_listeners(
+                Listeners {
+                    unix,
+                    cleanup,
+                    tailnet,
+                },
+                rpc,
+            );
+            if let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
+                tracing::warn!(%error, "notifying service manager of readiness");
+            }
+            Ok(server)
         }
-        Ok(server)
+        .await;
+        match started {
+            Ok(server) => Ok(server),
+            Err(error) => {
+                cleanup_cancel.cancel();
+                cleanup_tasks.close();
+                cleanup_tasks.wait().await;
+                cleanup_processes.shutdown(Duration::from_secs(3)).await;
+                Err(error)
+            }
+        }
     }
 
     /// Stops accepting connections, drains tasks, and removes any owned socket.

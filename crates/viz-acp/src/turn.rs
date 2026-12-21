@@ -48,9 +48,8 @@ impl TurnEnd {
         }
     }
 
-    pub(crate) fn from_response(
-        result: Result<PromptResponse, agent_client_protocol::Error>,
-    ) -> Self {
+    #[must_use]
+    pub fn from_response(result: Result<PromptResponse, agent_client_protocol::Error>) -> Self {
         let stop = match result {
             Ok(response) => response.stop_reason,
             Err(error) => {
@@ -86,7 +85,7 @@ impl Gate {
         Self(Arc::new(AtomicU8::new(Self::IDLE)))
     }
 
-    pub(crate) fn start(&self) -> Result<(), Error> {
+    pub fn start(&self) -> Result<(), Error> {
         match (self.0).compare_exchange(
             Self::IDLE,
             Self::RUNNING,
@@ -99,15 +98,15 @@ impl Gate {
         }
     }
 
-    pub(crate) fn finish(&self) {
+    pub fn finish(&self) {
         self.0.store(Self::IDLE, Ordering::Release);
     }
 
-    pub(crate) fn close(&self) -> bool {
+    pub fn close(&self) -> bool {
         self.0.swap(Self::EXITED, Ordering::AcqRel) == Self::RUNNING
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.0.load(Ordering::Acquire) == Self::EXITED
     }
 }
@@ -150,3 +149,14 @@ impl WeakInbox {
         }
     }
 }
+
+/// Marks an unfinished tool call as failed when its turn ends.
+pub fn settle_unfinished_tool(call: &mut viz_protocol::ToolCall) {
+    call.status = viz_protocol::ToolStatus::Failed;
+    call.output = Some(match call.output.take() {
+        Some(output) if !output.is_empty() => format!("{output}\n\n{UNFINISHED}"),
+        Some(_) | None => UNFINISHED.to_owned(),
+    });
+}
+
+const UNFINISHED: &str = "The turn ended before this finished.";

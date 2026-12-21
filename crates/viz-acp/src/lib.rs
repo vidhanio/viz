@@ -4,6 +4,8 @@ mod adapter;
 mod convert;
 mod error;
 mod harness;
+mod link;
+mod probe;
 mod question;
 mod session;
 mod settings;
@@ -11,8 +13,9 @@ mod turn;
 
 pub use crate::{
     adapter::{Events, HarnessEvent},
-    error::Error,
+    error::{Error, ReconcileError},
     harness::{HarnessConfig, INHERITED_ENV, ProcessTracker},
+    probe::{ProbeError, ProbeSnapshot, probe_harness, probe_model_thinking},
     question::{InvalidAnswer, PendingQuestion},
     session::{Attachment, PromptInput, Session, SessionSetup},
     turn::{CancelMode, TurnEnd},

@@ -1,21 +1,24 @@
 //! ACP session lifecycle and configuration state for the mock harness.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use agent_client_protocol_schema::{
     MethodDispatchError, ProtocolVersion,
     v1::{
-        AgentCapabilities, ClientRequest, ConfigOptionUpdate, ContentBlock, ContentChunk, Error,
-        Implementation, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-        NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
-        ResumeSessionRequest, ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities,
-        SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-        SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionInfoUpdate,
+        AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, ClientRequest,
+        ConfigOptionUpdate, ContentBlock, ContentChunk, DeleteSessionRequest,
+        DeleteSessionResponse, Error, Implementation, InitializeResponse, LoadSessionRequest,
+        LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities,
+        PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse,
+        SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionConfigKind,
+        SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+        SessionConfigSelectOption, SessionDeleteCapabilities, SessionId, SessionInfoUpdate,
         SessionMode, SessionModeState, SessionResumeCapabilities, SessionSystemPromptCapabilities,
         SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
         SetSessionModeRequest, SetSessionModeResponse, SystemPrompt, SystemPromptMode, TextContent,
@@ -25,7 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    config::{MockConfig, ResumeMode},
+    config::{MockConfig, ResumeMode, append_line},
     forms,
     rpc::Connection,
     scenarios::{self, PromptOutcome},
@@ -38,6 +41,13 @@ pub enum AfterResponse {
     SessionTitle { session: SessionId, title: String },
     /// Write `<marker>.stalled` and stop reading stdin.
     Stall { marker: String },
+    /// Send late config/command updates after answering.
+    LateUpdates {
+        session: SessionId,
+        delay: Duration,
+        options: Vec<SessionConfigOption>,
+        commands: Vec<AvailableCommand>,
+    },
 }
 
 /// One handled request's serialized result and post-response actions.
@@ -67,6 +77,7 @@ pub struct Server {
     restored_by: Option<&'static str>,
     open_question: Option<String>,
     cwds: HashMap<SessionId, PathBuf>,
+    live_sessions: HashSet<SessionId>,
     next_session: u64,
 }
 
@@ -91,6 +102,7 @@ impl Server {
             restored_by: None,
             open_question: None,
             cwds: HashMap::new(),
+            live_sessions: HashSet::new(),
             next_session: 0,
         }
     }
@@ -153,6 +165,7 @@ impl Server {
             ClientRequest::NewSessionRequest(request) => self.new_session(conn, request),
             ClientRequest::LoadSessionRequest(request) => self.load_session(conn, request),
             ClientRequest::ResumeSessionRequest(request) => self.resume_session(request),
+            ClientRequest::DeleteSessionRequest(request) => self.delete_session(&request),
             ClientRequest::SetSessionConfigOptionRequest(request) => {
                 self.set_config_option(&request)
             }
@@ -178,6 +191,9 @@ impl Server {
             .is_some_and(ResumeMode::advertises_resume)
         {
             session_capabilities = session_capabilities.resume(SessionResumeCapabilities::new());
+        }
+        if self.config.delete_session {
+            session_capabilities = session_capabilities.delete(SessionDeleteCapabilities::new());
         }
         let capabilities = AgentCapabilities::new()
             .load_session(true)
@@ -265,17 +281,44 @@ impl Server {
         })
     }
 
+    fn late_config_options(&self) -> Vec<SessionConfigOption> {
+        let mut options = self.config_options();
+        for option in &mut options {
+            if option.id.0.as_ref() == "speed"
+                && let SessionConfigKind::Select(select) = &mut option.kind
+            {
+                select.current_value = "fast".into();
+            }
+        }
+        options
+    }
+
+    fn late_commands() -> Vec<AvailableCommand> {
+        vec![
+            AvailableCommand::new("compact", "Compact conversation context"),
+            AvailableCommand::new("late-command", "Reported after session/new"),
+        ]
+    }
+
     fn new_session(
         &mut self,
         conn: &mut Connection,
         request: NewSessionRequest,
     ) -> Result<Handled, Error> {
-        if let Some(gate) = &self.config.crash_on_open {
+        if let Some(delay) = self.config.slow_probe_ms {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        if self.config.needs_auth {
+            return Err(Error::auth_required());
+        }
+        if request.system_prompt.is_some()
+            && let Some(gate) = &self.config.crash_on_open
+        {
             let started = format!("{}.started", gate.display());
             fs::write(&started, "")
                 .map_err(|error| Error::new(-32603, format!("write open gate: {error}")))?;
             while !gate.exists() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(10));
             }
             std::process::exit(3);
         }
@@ -291,15 +334,27 @@ impl Server {
         self.next_session += 1;
         let session_id =
             SessionId::new(format!("echo-{}-{}", std::process::id(), self.next_session));
+        let live = request.system_prompt.is_some();
         self.take_system_prompt(request.system_prompt.as_ref())?;
+        if live {
+            let _inserted = self.live_sessions.insert(session_id.clone());
+        }
         self.cwds.insert(session_id.clone(), request.cwd);
         self.additional_dirs = request.additional_directories;
         let mut response =
-            NewSessionResponse::new(session_id).config_options(self.config_options());
+            NewSessionResponse::new(session_id.clone()).config_options(self.config_options());
         if let Some(modes) = self.session_modes() {
             response = response.modes(modes);
         }
-        handled(response, Vec::new())
+        let after = self.config.late_options_ms.map_or_else(Vec::new, |delay| {
+            vec![AfterResponse::LateUpdates {
+                session: session_id,
+                delay: Duration::from_millis(delay),
+                options: self.late_config_options(),
+                commands: Self::late_commands(),
+            }]
+        });
+        handled(response, after)
     }
 
     fn loadable(&self, session_id: &SessionId) -> bool {
@@ -332,6 +387,9 @@ impl Server {
             )?;
         }
         self.take_system_prompt(request.system_prompt.as_ref())?;
+        if request.system_prompt.is_some() {
+            let _inserted = self.live_sessions.insert(session_id.clone());
+        }
         self.cwds.insert(session_id.clone(), request.cwd);
         self.additional_dirs = request.additional_directories;
         self.restored_by = Some("load");
@@ -359,6 +417,9 @@ impl Server {
             return Err(Error::new(-32601, "resume failed"));
         }
         self.take_system_prompt(request.system_prompt.as_ref())?;
+        if request.system_prompt.is_some() {
+            let _inserted = self.live_sessions.insert(session_id.clone());
+        }
         self.cwds.insert(session_id, request.cwd);
         self.restored_by = Some("resume");
         let mut response = ResumeSessionResponse::new().config_options(self.config_options());
@@ -368,19 +429,56 @@ impl Server {
         handled(response, Vec::new())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one option handler logs values, enforces live-only rejection knobs, and updates state"
+    )]
     fn set_config_option(
         &mut self,
         request: &SetSessionConfigOptionRequest,
     ) -> Result<Handled, Error> {
+        let value = option_value_text(&request.value);
+        if request.config_id.0.as_ref() == "model"
+            && let Some(path) = &self.config.model_log
+        {
+            append_line(path, value.as_deref().unwrap_or_default())?;
+        }
+        if self.live_sessions.contains(&request.session_id) {
+            if request.config_id.0.as_ref() == "model"
+                && self
+                    .config
+                    .reject_live_model
+                    .as_deref()
+                    .is_some_and(|reject| value.as_deref() == Some(reject))
+            {
+                return Err(Error::new(
+                    -32602,
+                    format!(
+                        "live session rejected model {}",
+                        value.as_deref().unwrap_or_default()
+                    ),
+                ));
+            }
+            if self
+                .config
+                .reject_live_option
+                .as_deref()
+                .is_some_and(|reject| request.config_id.0.as_ref() == reject)
+            {
+                return Err(Error::new(
+                    -32602,
+                    format!("live session rejected option {}", request.config_id.0),
+                ));
+            }
+        }
         if let Some(gate) = &self.config.config_gate {
             let started = format!("{}.started", gate.display());
             fs::write(&started, "")
                 .map_err(|error| Error::new(-32603, format!("write config gate: {error}")))?;
             while !gate.exists() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
-        let value = option_value_text(&request.value);
         match request.config_id.0.as_ref() {
             "model" => {
                 let value = value.unwrap_or_default();
@@ -426,8 +524,18 @@ impl Server {
         handled(SetSessionModeResponse::new(), Vec::new())
     }
 
+    fn delete_session(&mut self, request: &DeleteSessionRequest) -> Result<Handled, Error> {
+        if let Some(path) = &self.config.delete_log {
+            append_line(path, request.session_id.0.as_ref())?;
+        }
+        let _removed = self.live_sessions.remove(&request.session_id);
+        let _removed = self.cwds.remove(&request.session_id);
+        handled(DeleteSessionResponse::new(), Vec::new())
+    }
+
     fn prompt(&mut self, conn: &mut Connection, request: PromptRequest) -> Result<Handled, Error> {
         let session_id = request.session_id;
+        let _inserted = self.live_sessions.insert(session_id.clone());
         let blocks = request.prompt;
         let mut prompt = blocks.iter().filter_map(content_text).collect::<String>();
         let system = prompt
@@ -467,7 +575,23 @@ fn run_after(conn: &mut Connection, after: Vec<AfterResponse>) -> Result<(), Err
             }
             AfterResponse::Stall { marker } => {
                 drop(fs::write(format!("{marker}.stalled"), ""));
-                std::thread::sleep(std::time::Duration::from_secs(600));
+                std::thread::sleep(Duration::from_secs(600));
+            }
+            AfterResponse::LateUpdates {
+                session,
+                delay,
+                options,
+                commands,
+            } => {
+                std::thread::sleep(delay);
+                conn.send_update(
+                    &session,
+                    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
+                )?;
+                conn.send_update(
+                    &session,
+                    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands)),
+                )?;
             }
         }
     }

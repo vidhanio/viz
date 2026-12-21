@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use common::{Daemon, harness_env, rpc_ok, secret_file};
+use common::{Daemon, echo_harness, harness_env, rpc_ok, secret_file};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpListener,
@@ -682,7 +682,8 @@ async fn refresh_coalesces_slow_probe_and_acknowledges_during_backoff() {
     let url_file = secret_path(&dir, "url", &fixture.url("/slow-usage"));
     let env = harness_env(&[("HOME", &home_file), ("VIZ_CLAUDE_USAGE_URL", &url_file)]);
     let extra = format!(
-        "[server.harnesses.claude]\ncommand = \"claude\"\nargs = []\n[server.harnesses.claude.env]\n{env}\n"
+        "{}[server.harnesses.claude]\ncommand = \"claude\"\nargs = []\n[server.harnesses.claude.env]\n{env}\n",
+        echo_harness("")
     );
     let daemon = Daemon::new(&extra);
     let server = daemon.start_server().await;
@@ -699,7 +700,7 @@ async fn refresh_coalesces_slow_probe_and_acknowledges_during_backoff() {
             turn_id: None,
             title: Some("Refresh barrier".to_owned()),
             worktree_branch: None,
-            harness: Some("claude".to_owned()),
+            harness: Some("echo".to_owned()),
             settings: viz_protocol::ThreadSettings::default(),
             prompt: None,
             attachments: Vec::new(),

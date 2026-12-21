@@ -43,13 +43,14 @@ use self::{
 };
 use crate::{
     bots::BotHomes,
+    catalog::{HarnessCatalog, SettingsError},
     store::{NewTurn, Store, StoreError, StoredThread, ThreadPatch},
     worktrees::ManagedWorktrees,
 };
 
 const COMMAND_CAPACITY: usize = 64;
 pub const EVENT_CAPACITY: usize = 512;
-const WORKSPACE_CAPACITY: usize = 256;
+pub const WORKSPACE_CAPACITY: usize = 256;
 const STREAM_INTERVAL: Duration = Duration::from_millis(50);
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,6 +91,8 @@ pub struct ThreadsConfig {
     pub config_path: Option<PathBuf>,
     /// Bot home briefings injected into fresh bot-home sessions.
     pub bot_homes: Option<BotHomes>,
+    /// Validated harness catalog used for admission and live observations.
+    pub catalog: HarnessCatalog,
 }
 
 /// Terminal turn outcome of a child subagent, recorded in its parent's
@@ -162,6 +165,8 @@ pub enum ThreadsError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Acp(#[from] viz_acp::Error),
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
     #[error("no pending question {0}")]
     NoQuestion(RequestId),
     #[error("invalid answer: {0}")]
@@ -283,18 +288,22 @@ pub struct Threads {
 
 impl Threads {
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor wires storage, configuration, bus, cancellation, tasks, workspace, and processes"
+    )]
     pub fn new(
         store: Store,
         config: ThreadsConfig,
         bus: ThreadBus,
         cancel: CancellationToken,
         tasks: TaskTracker,
+        workspace: broadcast::Sender<Event>,
+        processes: ProcessTracker,
     ) -> Self {
-        let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
         let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
         let settings = Arc::new(config);
         let idle_budget = Arc::new(idle::IdleBudget::new(settings.max_idle_harnesses));
-        let processes = ProcessTracker::new();
         let pending_turn_ids = PendingTurnIds::default();
         let threads = Self {
             store,

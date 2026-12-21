@@ -4,6 +4,7 @@
 mod agents;
 mod api;
 mod bots;
+mod catalog;
 mod files;
 mod server;
 mod store;

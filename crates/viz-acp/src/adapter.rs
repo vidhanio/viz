@@ -41,7 +41,6 @@ const INBOX_BUDGET: usize = 128;
 /// Coalesces immediately consecutive wire tool updates before arming a
 /// tool-safe cancel, so `Tool A completed -> Tool B started` stays safe.
 const TOOL_IDLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(25);
-const UNFINISHED: &str = "The turn ended before this finished.";
 const OVERLOAD: &str =
     "the session stopped because its event reader fell behind; reopen the session and retry";
 /// Something a harness session reported, as `viz-protocol` data.
@@ -93,6 +92,11 @@ pub enum HarnessEvent {
     Exited {
         message: String,
     },
+    /// Applying the turn's requested settings failed before the prompt was
+    /// sent; the turn ends as failed and nothing ran on the wrong settings.
+    ReconcileFailed {
+        message: String,
+    },
     /// The safe `session/cancel` notification was actually sent.
     CancelSent,
 }
@@ -130,6 +134,7 @@ pub enum Inbound {
     Withdrawn(RequestId),
     Resolved(RequestId),
     TurnDone(Result<PromptResponse, agent_client_protocol::Error>),
+    ReconcileFailed(String),
     Notice(NoticeLevel, String),
     Exited(String),
 }
@@ -309,6 +314,7 @@ impl Adapter {
             Inbound::Withdrawn(id) => self.withdrawn(id),
             Inbound::Resolved(id) => self.open_questions.retain(|open| open != &id),
             Inbound::TurnDone(result) => self.turn_done(result),
+            Inbound::ReconcileFailed(message) => self.reconcile_failed(message),
             Inbound::Notice(level, message) => self.emit(HarnessEvent::Notice { level, message }),
             Inbound::Exited(message) => {
                 self.exited(message);
@@ -388,7 +394,7 @@ impl Adapter {
         for Tracked { entry, tool } in std::mem::take(&mut self.tools).into_values() {
             if tool.running() {
                 let mut call = tool.snapshot();
-                Self::settle(&mut call);
+                crate::turn::settle_unfinished_tool(&mut call);
                 self.emit(HarnessEvent::Tool { entry, call });
                 if self.done {
                     return;
@@ -731,6 +737,19 @@ impl Adapter {
         self.end_turn(TurnEnd::from_response(result), tokens);
     }
 
+    fn reconcile_failed(&mut self, message: String) {
+        if self.done {
+            return;
+        }
+        self.emit(HarnessEvent::ReconcileFailed {
+            message: message.clone(),
+        });
+        if self.done {
+            return;
+        }
+        self.end_turn(TurnEnd::Failed { message }, None);
+    }
+
     fn usage_now(&self, spent: Option<Tokens>) -> Usage {
         Usage {
             input_tokens: spent.map(|tokens| tokens.input),
@@ -773,13 +792,5 @@ impl Adapter {
             self.gate.close();
             self.stop.cancel();
         }
-    }
-
-    fn settle(call: &mut viz_protocol::ToolCall) {
-        call.status = ToolStatus::Failed;
-        call.output = Some(match call.output.take() {
-            Some(output) if !output.is_empty() => format!("{output}\n\n{UNFINISHED}"),
-            Some(_) | None => UNFINISHED.to_owned(),
-        });
     }
 }

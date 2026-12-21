@@ -1,6 +1,14 @@
 //! Environment and CLI configuration for the mock ACP harness.
 
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+};
+
+use agent_client_protocol_schema::v1::Error;
 
 const LOG_ENV: &str = "VIZ_MOCK_ACP_PROMPT_LOG";
 const RESUME_ENV: &str = "VIZ_MOCK_ACP_RESUME";
@@ -13,6 +21,14 @@ const CRASH_ON_OPEN_ENV: &str = "VIZ_MOCK_ACP_CRASH_ON_OPEN";
 const CONFIG_GATE_ENV: &str = "VIZ_MOCK_ACP_CONFIG_GATE";
 const PID_FILE_ENV: &str = "VIZ_MOCK_ACP_PID_FILE";
 const IGNORE_SIGTERM_ENV: &str = "VIZ_MOCK_ACP_IGNORE_SIGTERM";
+const NEEDS_AUTH_ENV: &str = "VIZ_MOCK_ACP_NEEDS_AUTH";
+const SLOW_PROBE_MS_ENV: &str = "VIZ_MOCK_ACP_SLOW_PROBE_MS";
+const LATE_OPTIONS_MS_ENV: &str = "VIZ_MOCK_ACP_LATE_OPTIONS_MS";
+const DELETE_SESSION_ENV: &str = "VIZ_MOCK_ACP_DELETE_SESSION";
+const DELETE_LOG_ENV: &str = "VIZ_MOCK_ACP_DELETE_LOG";
+const MODEL_LOG_ENV: &str = "VIZ_MOCK_ACP_MODEL_LOG";
+const REJECT_LIVE_MODEL_ENV: &str = "VIZ_MOCK_ACP_REJECT_LIVE_MODEL";
+const REJECT_LIVE_OPTION_ENV: &str = "VIZ_MOCK_ACP_REJECT_LIVE_OPTION";
 
 /// How earlier `echo-*` sessions can be restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +89,23 @@ pub struct MockConfig {
     pub ignore_sigterm: bool,
     /// Do not advertise or accept the ACP `systemPrompt`.
     pub no_system_prompt: bool,
+    /// Fail `session/new` with ACP `AUTH_REQUIRED` (`-32000`).
+    pub needs_auth: bool,
+    /// Delay `session/new` by this many milliseconds.
+    pub slow_probe_ms: Option<u64>,
+    /// Send late `config_option_update`/`available_commands_update` after
+    /// `session/new`.
+    pub late_options_ms: Option<u64>,
+    /// Advertise and accept `session/delete`.
+    pub delete_session: bool,
+    /// Append deleted session ids to this file.
+    pub delete_log: Option<PathBuf>,
+    /// Append each `session/set_config_option` model value to this file.
+    pub model_log: Option<PathBuf>,
+    /// Reject this model value on live sessions only.
+    pub reject_live_model: Option<String>,
+    /// Reject this option id on live sessions only.
+    pub reject_live_option: Option<String>,
 }
 
 impl MockConfig {
@@ -86,6 +119,12 @@ impl MockConfig {
     fn from_lookup(args: &[OsString], lookup: impl Fn(&str) -> Option<OsString>) -> Self {
         let text = |name: &str| lookup(name).and_then(|value| value.into_string().ok());
         let flag = |name: &str| lookup(name).is_some_and(|value| value.to_str() == Some("1"));
+        let millis = |name: &str| text(name).and_then(|value| value.parse::<u64>().ok());
+        let path = |name: &str| {
+            text(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
         Self {
             log_path: lookup(LOG_ENV)
                 .filter(|value| !value.is_empty())
@@ -109,8 +148,27 @@ impl MockConfig {
             no_system_prompt: args
                 .iter()
                 .any(|arg| arg.to_str() == Some("--no-system-prompt")),
+            needs_auth: flag(NEEDS_AUTH_ENV),
+            slow_probe_ms: millis(SLOW_PROBE_MS_ENV),
+            late_options_ms: millis(LATE_OPTIONS_MS_ENV),
+            delete_session: flag(DELETE_SESSION_ENV),
+            delete_log: path(DELETE_LOG_ENV),
+            model_log: path(MODEL_LOG_ENV),
+            reject_live_model: text(REJECT_LIVE_MODEL_ENV).filter(|value| !value.is_empty()),
+            reject_live_option: text(REJECT_LIVE_OPTION_ENV).filter(|value| !value.is_empty()),
         }
     }
+}
+
+pub fn append_line(path: &Path, value: &str) -> Result<(), Error> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| Error::new(-32603, format!("open log {}: {error}", path.display())))?;
+    file.write_all(value.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|error| Error::new(-32603, format!("write log {}: {error}", path.display())))
 }
 
 #[cfg(test)]
@@ -179,6 +237,7 @@ mod tests {
                 pid_file: Some(PathBuf::from("/tmp/pid")),
                 ignore_sigterm: true,
                 no_system_prompt: true,
+                ..MockConfig::default()
             }
         );
     }

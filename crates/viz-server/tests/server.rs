@@ -13,10 +13,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
     AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent, FileEntry,
-    FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessInfo,
-    HarnessProbeState, Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
-    SearchHit, SendOutcome, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer,
-    TurnSummary, WaitOutcome, WorkspaceSnapshot, methods,
+    FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessProbeState,
+    Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError, SearchHit,
+    SendOutcome, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer, TurnSummary,
+    WaitOutcome, WorkspaceSnapshot, methods,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{ServeError, Server};
@@ -342,19 +342,28 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
     .await
     .snapshot();
     assert_eq!(snapshot.pinned_repos, vec!["/srv/pinned"]);
+    assert_eq!(snapshot.harnesses.len(), 1);
+    let echo = &snapshot.harnesses[0];
     assert_eq!(
-        snapshot.harnesses,
-        vec![HarnessInfo {
-            id: "echo".to_owned(),
-            name: "echo".to_owned(),
-            default: true,
-            options: Vec::new(),
-            commands: Vec::new(),
-            probe_state: HarnessProbeState::Unprobed,
-            capabilities: HarnessCapabilities::default(),
-            model_thinking: BTreeMap::new(),
-        }]
+        (
+            echo.id.as_str(),
+            echo.name.as_str(),
+            echo.default,
+            echo.options.len(),
+            echo.commands.len(),
+            echo.model_thinking.len(),
+        ),
+        ("echo", "echo", true, 0, 0, 0)
     );
+    assert!(
+        matches!(
+            &echo.probe_state,
+            HarnessProbeState::Unavailable { message } if message.contains("echo-acp")
+        ),
+        "missing harness binary must be reported unavailable: {:?}",
+        echo.probe_state
+    );
+    assert_eq!(echo.capabilities, HarnessCapabilities::default());
     assert_eq!(
         snapshot.bots,
         vec![BotInfo {
@@ -399,9 +408,12 @@ async fn thread_update_move_steer_stop_and_delete() {
             unread: None,
             harness: Patch::Set("echo".to_owned()),
             settings: Some(ThreadSettings {
-                model: Some("model-1".to_owned()),
-                options: BTreeMap::from([("thinking".to_owned(), OptionValue::Boolean(true))]),
-                ..ThreadSettings::default()
+                model: Some("deep".to_owned()),
+                thinking: Some("low".to_owned()),
+                options: BTreeMap::from([(
+                    "speed".to_owned(),
+                    OptionValue::Select("fast".to_owned()),
+                )]),
             }),
         }),
     )
@@ -412,13 +424,13 @@ async fn thread_update_move_steer_stop_and_delete() {
             updated.summary.title.as_str(),
             updated.summary.archived,
             updated.summary.harness.as_deref(),
-            updated.summary.settings.options.get("thinking").cloned(),
+            updated.summary.settings.options.get("speed").cloned(),
         ),
         (
             "Renamed",
             true,
             Some("echo"),
-            Some(OptionValue::Boolean(true))
+            Some(OptionValue::Select("fast".to_owned()))
         )
     );
     let moved_detail = rpc_ok(&client, thread_move(&thread_id, &moved))
@@ -549,7 +561,7 @@ async fn thread_update_move_steer_stop_and_delete() {
 #[tokio::test]
 async fn configured_bot_home_cannot_move_or_delete() {
     let sandbox = Sandbox::new();
-    sandbox.configure("", "[bots.keeper]\n");
+    sandbox.configure("", &format!("{}[bots.keeper]\n", echo_harness()));
     let work = sandbox.root().join("work");
     fs::create_dir(&work).expect("create work directory");
     let (server, client) = sandbox.start().await;

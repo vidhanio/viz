@@ -2,14 +2,15 @@
 
 use tokio::sync::broadcast;
 use viz_protocol::{
-    Event, HarnessInfo, Hello, PROTOCOL_VERSION, Request, Response, RpcError, ThreadId,
-    WorkspaceSnapshot, methods,
+    Event, Hello, PROTOCOL_VERSION, Request, Response, RpcError, ThreadId, WorkspaceSnapshot,
+    methods,
 };
 use viz_rpc::{IncomingRequest, Responder};
 
 use crate::{
     agents::Agents,
     bots::Bots,
+    catalog::HarnessCatalog,
     store::{Store, StoreError, StoredThread},
     subscriptions::{Subscriptions, SubscriptionsError},
     threads::{Subscription, Threads, ThreadsError},
@@ -36,7 +37,7 @@ pub struct Rpc {
     server_instance_id: String,
     pinned_repos: Vec<String>,
     threads: Threads,
-    harnesses: Vec<HarnessInfo>,
+    catalog: HarnessCatalog,
     bots: Bots,
     agents: Agents,
     worktrees: ManagedWorktrees,
@@ -56,7 +57,7 @@ impl Rpc {
         server_instance_id: String,
         pinned_repos: Vec<String>,
         threads: Threads,
-        harnesses: Vec<HarnessInfo>,
+        catalog: HarnessCatalog,
         bots: Bots,
         agents: Agents,
         worktrees: ManagedWorktrees,
@@ -68,7 +69,7 @@ impl Rpc {
             server_instance_id,
             pinned_repos,
             threads,
-            harnesses,
+            catalog,
             bots,
             agents,
             worktrees,
@@ -121,7 +122,7 @@ impl Rpc {
             Request::SubscriptionsRefresh(methods::SubscriptionsRefresh) => {
                 self.subscriptions_refresh().await
             }
-            Request::HarnessesRefresh(methods::HarnessesRefresh) => Self::harnesses_refresh(),
+            Request::HarnessesRefresh(methods::HarnessesRefresh) => self.harnesses_refresh().await,
             Request::ThreadLaunch(params) => self.thread_launch(params).await,
             Request::ThreadGet(params) => self.thread_get(params).await,
             Request::ThreadEntries(params) => self.thread_entries(params).await,
@@ -169,7 +170,7 @@ impl Rpc {
         Ok(Response::WorkspaceSnapshot(WorkspaceSnapshot {
             threads,
             pinned_repos: self.pinned_repos.clone(),
-            harnesses: self.harnesses.clone(),
+            harnesses: self.catalog.infos(),
             bots: self.bots.catalog(),
             subscriptions,
         }))
@@ -205,6 +206,7 @@ impl From<ThreadsError> for RpcError {
             ThreadsError::InvalidAnswer(message) => Self::invalid_input(message),
             ThreadsError::Execution(message) => Self::internal(message),
             ThreadsError::Closed => Self::unavailable("thread executor stopped"),
+            ThreadsError::Settings(error) => error.into(),
         }
     }
 }

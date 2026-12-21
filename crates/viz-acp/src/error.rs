@@ -1,5 +1,53 @@
 //! Failures opening or driving a harness session.
 
+/// A live harness session rejected or did not confirm requested settings.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReconcileError {
+    /// The harness offers nothing that matches the requested setting.
+    #[error("{field}: {reason}")]
+    Missing {
+        /// Setting that could not be matched.
+        field: String,
+        /// Why nothing matched.
+        reason: String,
+    },
+    /// The harness offers a different option kind or value domain.
+    #[error("{field}: {reason}")]
+    Unsupported {
+        /// Setting that was not accepted.
+        field: String,
+        /// Why the offered options do not accept the value.
+        reason: String,
+        /// Values the harness does offer.
+        offered: Vec<String>,
+    },
+    /// The harness rejected the setting with an RPC error.
+    #[error("{field}: harness rejected {value:?}: {message}")]
+    Rejected {
+        /// Setting that was rejected.
+        field: String,
+        /// Requested value.
+        value: String,
+        /// Error reported by the harness.
+        message: String,
+    },
+    /// The harness answered success but did not report the requested value
+    /// active in its refreshed options.
+    #[error("{field}: harness did not confirm {value:?}")]
+    Unconfirmed {
+        /// Setting that was not confirmed.
+        field: String,
+        /// Requested value.
+        value: String,
+    },
+    /// A mode option was requested through the generic options map.
+    #[error("{option}: mode options cannot be set as generic options")]
+    ForbiddenMode {
+        /// Requested mode option identifier.
+        option: String,
+    },
+}
+
 /// A harness session operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

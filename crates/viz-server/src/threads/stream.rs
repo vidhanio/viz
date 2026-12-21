@@ -2,7 +2,9 @@
 
 use tokio::time::Instant;
 use viz_acp::HarnessEvent;
-use viz_protocol::{DeltaKind, EntryData, EntryId, ThreadEvent};
+use viz_protocol::{
+    DeltaKind, EntryData, EntryId, HarnessOption, NoticeLevel, SlashCommand, ThreadEvent,
+};
 
 use super::{Actor, STREAM_INTERVAL};
 use crate::store::StoreError;
@@ -121,10 +123,12 @@ impl Actor {
             }
             HarnessEvent::Usage(_) => {}
             HarnessEvent::Options(options) => {
+                self.observe_live(Some(&options), None);
                 self.options = options;
                 self.emit_live(Some(self.options.clone()), None);
             }
             HarnessEvent::Commands(commands) => {
+                self.observe_live(None, Some(&commands));
                 self.slash_commands = commands;
                 self.emit_live(None, Some(self.slash_commands.clone()));
             }
@@ -147,7 +151,31 @@ impl Actor {
                     .await;
             }
             HarnessEvent::Exited { message } => self.harness_gone(message).await,
+            HarnessEvent::ReconcileFailed { message } => {
+                self.on_reconcile_failed(message);
+            }
         }
+    }
+
+    fn observe_live(&self, options: Option<&[HarnessOption]>, commands: Option<&[SlashCommand]>) {
+        if let Some(harness_id) = self.execution.active_harness_id() {
+            self.settings
+                .catalog
+                .observe_live(harness_id, options, commands);
+        }
+    }
+
+    fn on_reconcile_failed(&mut self, message: String) {
+        if let Some(harness_id) = self.execution.active_harness_id() {
+            let harness_id = harness_id.to_owned();
+            self.settings
+                .catalog
+                .invalidate_live(&harness_id, message.clone());
+        }
+        self.emit(ThreadEvent::Notice {
+            level: NoticeLevel::Error,
+            message,
+        });
     }
 
     async fn durable(&mut self, entry_id: EntryId, data: EntryData) {

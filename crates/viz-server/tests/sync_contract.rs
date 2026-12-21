@@ -13,8 +13,8 @@ use std::{fs, time::Duration};
 use common::{Daemon, call, echo_harness, entries, launch, rpc_err, wait_turn};
 use tokio::sync::broadcast;
 use viz_protocol::{
-    EntryData, ErrorCode, Event, HarnessPresence, Request, ThreadEvent, ThreadId, ThreadStatus,
-    ThreadSummary, TurnId, TurnOutcome, WaitOutcome, methods,
+    EntryData, ErrorCode, Event, HarnessPresence, HarnessProbeState, Request, ThreadEvent,
+    ThreadId, ThreadStatus, ThreadSummary, TurnId, TurnOutcome, WaitOutcome, methods,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -167,11 +167,17 @@ async fn presence_tracks_the_harness_session_on_detail_and_live_events() {
 }
 
 #[tokio::test]
-async fn harnesses_refresh_reports_unavailable() {
+async fn harnesses_refresh_reports_ready_catalog() {
     let daemon = Daemon::new(&echo_harness(""));
     let (server, client) = daemon.start().await;
-    let error = rpc_err(&client, methods::HarnessesRefresh.into()).await;
-    assert_eq!(error.code, ErrorCode::Unavailable, "{error}");
+    let harnesses = call(&client, methods::HarnessesRefresh).await;
+    assert_eq!(harnesses.len(), 1);
+    assert_eq!(harnesses[0].id, "echo");
+    assert!(matches!(harnesses[0].probe_state, HarnessProbeState::Ready));
+    assert!(
+        harnesses[0].model_thinking.contains_key("echo"),
+        "startup probe records the default model's thinking knowledge"
+    );
     server.shutdown().await;
 }
 

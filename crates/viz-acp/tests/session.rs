@@ -1204,12 +1204,15 @@ async fn settings_are_reconciled_before_each_prompt() {
         ..ThreadSettings::default()
     };
     let events = harnessed.turn_with("settings", echo).await;
-    assert_eq!(
-        text(&events),
-        "echo: mode=full-access model=echo thinking=-",
-        "a thinking level the selected model lacks is skipped"
+    assert!(
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message }
+                if message.contains("thinking") && message.contains("does not offer")
+        ),
+        "harness default thinking cannot apply to echo: {events:#?}"
     );
-    assert!(notices(&events).is_empty(), "{events:#?}");
+    assert_eq!(text(&events), "", "no prompt is sent on wrong thinking");
 
     let unknown = ThreadSettings {
         model: Some("nope".to_owned()),
@@ -1217,19 +1220,18 @@ async fn settings_are_reconciled_before_each_prompt() {
     };
     let events = harnessed.turn_with("settings", unknown).await;
     assert!(
-        notices(&events)
-            .iter()
-            .any(|notice| notice.starts_with("could not select model nope")),
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message }
+                if message.contains("model") && message.contains("nope")
+        ),
         "{events:#?}"
     );
-    assert!(
-        text(&events).ends_with("model=echo thinking=-"),
-        "a rejected setting still runs the turn: {events:#?}"
-    );
+    assert_eq!(text(&events), "", "no prompt is sent on an unknown model");
 }
 
 #[tokio::test]
-async fn generic_mode_option_cannot_override_full_access() {
+async fn generic_mode_option_is_rejected_before_the_prompt() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     let thread = ThreadSettings {
         options: BTreeMap::from([(
@@ -1239,15 +1241,15 @@ async fn generic_mode_option_cannot_override_full_access() {
         ..ThreadSettings::default()
     };
     let events = harnessed.turn_with("settings", thread).await;
-    assert_eq!(
-        text(&events),
-        "echo: mode=full-access model=echo thinking=-"
+    assert!(
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message }
+                if message.contains("mode options cannot be set as generic options")
+        ),
+        "{events:#?}"
     );
-    assert_eq!(
-        selected(last_options(&events), "mode"),
-        Some("full-access"),
-        "generic mode option must not override full access"
-    );
+    assert_eq!(text(&events), "", "the prompt never reached the harness");
 }
 
 #[tokio::test]

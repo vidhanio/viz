@@ -331,8 +331,8 @@ impl Actor {
     }
 
     pub(super) async fn update(&mut self, patch: ThreadPatch) -> ThreadResult<StoredThread> {
+        let current = self.thread().await?;
         if self.execution.is_busy() && !matches!(&patch.harness, Patch::Unchanged) {
-            let current = self.thread().await?;
             let changes = match &patch.harness {
                 Patch::Unchanged => false,
                 Patch::Clear => current.summary.harness.is_some(),
@@ -344,6 +344,15 @@ impl Actor {
                 ));
             }
         }
+        let target_harness = patch.harness.clone().apply(current.summary.harness.clone());
+        let target_settings = patch
+            .settings
+            .clone()
+            .unwrap_or_else(|| current.summary.settings.clone());
+        self.settings
+            .catalog
+            .resolve(target_harness.as_deref(), &target_settings)
+            .await?;
         let updated = self
             .store
             .update_thread(self.thread_id.clone(), patch)

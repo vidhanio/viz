@@ -1,13 +1,10 @@
 //! How a thread's [`ThreadSettings`] map onto a harness's ACP session
 //! config options and legacy session modes.
-use std::fmt;
-
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionModeState,
-    SetSessionConfigOptionRequest, SetSessionModeRequest,
+    SessionConfigSelect, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
+    SessionModeState, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
-use viz_protocol::{OptionValue, ThreadSettings};
 
 /// Native ACP mode IDs harnesses advertise for full access, most specific
 /// first (Codex `agent-full-access`, Claude Code `bypassPermissions`,
@@ -20,110 +17,106 @@ const FULL_ACCESS_MODE_IDS: &[&str] = &[
     "full",
 ];
 
-/// One thing a thread's settings ask of its harness session.
-#[derive(Debug, Clone, Copy)]
-pub enum Setting<'a> {
-    Model(&'a str),
-    Thinking(&'a str),
-    Option(&'a str, &'a OptionValue),
-}
+/// Option IDs harnesses use for a setting without tagging its ACP category.
+const MODEL_IDS: &[&str] = &["model"];
+const MODE_IDS: &[&str] = &["mode"];
+const THINKING_IDS: &[&str] = &["thought_level", "reasoning_effort", "effort", "thinking"];
 
-/// The request that applies a [`Setting`] to a session.
+/// The request that applies a setting to a session.
 #[derive(Debug)]
 pub enum Selection {
     Option(SetSessionConfigOptionRequest),
     Mode(SetSessionModeRequest),
 }
 
-impl<'a> Setting<'a> {
-    /// Option IDs harnesses use for a setting without tagging its ACP
-    /// category.
-    const MODEL_IDS: &'static [&'static str] = &["model"];
-    const MODE_IDS: &'static [&'static str] = &["mode"];
-    const THINKING_IDS: &'static [&'static str] =
-        &["thought_level", "reasoning_effort", "effort", "thinking"];
-
-    /// Every setting in `settings`, in the order they are applied.
-    pub fn all(settings: &'a ThreadSettings) -> impl Iterator<Item = Self> {
-        let model = settings.model.as_deref().map(Self::Model);
-        let thinking = settings.thinking.as_deref().map(Self::Thinking);
-        let options = settings
-            .options
-            .iter()
-            .map(|(id, value)| Self::Option(id, value));
-        model.into_iter().chain(thinking).chain(options)
-    }
-
-    /// The request that puts `session` in this setting, or `None` when it is
-    /// already there or the harness offers nothing that matches.
-    pub fn selection(
-        self,
-        session: &SessionId,
-        options: &[SessionConfigOption],
-    ) -> Option<Selection> {
-        let option = self.option(options)?;
-        let value = self.value(option)?;
-        let request = SetSessionConfigOptionRequest::new(session.clone(), option.id.clone(), value);
-        Some(Selection::Option(request))
-    }
-
-    fn option(self, options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
-        let (category, ids) = match self {
-            Self::Model(_) => (SessionConfigOptionCategory::Model, Self::MODEL_IDS),
-            Self::Thinking(_) => (
-                SessionConfigOptionCategory::ThoughtLevel,
-                Self::THINKING_IDS,
-            ),
-            Self::Option(id, _) => {
-                if is_mode_id(id) {
-                    return None;
-                }
-                return options
-                    .iter()
-                    .find(|option| *option.id.0 == *id && !is_mode_option(option));
-            }
-        };
-        options
-            .iter()
-            .find(|option| option.category.as_ref() == Some(&category))
-            .or_else(|| {
-                options
-                    .iter()
-                    .find(|option| option.category.is_none() && ids.contains(&option.id.0.as_ref()))
-            })
-    }
-
-    /// The value to select on `option`, unless it is already selected.
-    fn value(self, option: &SessionConfigOption) -> Option<SessionConfigOptionValue> {
-        match (&option.kind, self) {
-            (SessionConfigKind::Select(select), setting) => {
-                let value = setting.select_value()?;
-                (*select.current_value.0 != *value)
-                    .then(|| SessionConfigOptionValue::value_id(value.to_owned()))
-            }
-            (SessionConfigKind::Boolean(boolean), Self::Option(_, OptionValue::Boolean(value))) => {
-                (boolean.current_value != *value).then(|| SessionConfigOptionValue::boolean(*value))
-            }
-            _ => None,
-        }
-    }
-
-    fn select_value(self) -> Option<&'a str> {
-        match self {
-            Self::Model(value) | Self::Thinking(value) => Some(value),
-            Self::Option(_, OptionValue::Select(value)) => Some(value),
-            Self::Option(_, OptionValue::Boolean(_)) => None,
-        }
-    }
+/// The model-category option, falling back to an uncategorized `model` option.
+pub fn model_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
+    category_or_id(options, &SessionConfigOptionCategory::Model, MODEL_IDS)
 }
 
-fn is_mode_id(id: &str) -> bool {
-    Setting::MODE_IDS.contains(&id)
+/// The thought-level option, falling back to an uncategorized harness option.
+pub fn thinking_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
+    category_or_id(
+        options,
+        &SessionConfigOptionCategory::ThoughtLevel,
+        THINKING_IDS,
+    )
 }
 
-fn is_mode_option(option: &SessionConfigOption) -> bool {
+fn category_or_id<'a>(
+    options: &'a [SessionConfigOption],
+    category: &SessionConfigOptionCategory,
+    ids: &[&str],
+) -> Option<&'a SessionConfigOption> {
+    options
+        .iter()
+        .find(|option| option.category.as_ref() == Some(category))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.category.is_none() && ids.contains(&option.id.0.as_ref()))
+        })
+}
+
+/// Whether `id` is a mode option identifier.
+pub fn is_mode_id(id: &str) -> bool {
+    MODE_IDS.contains(&id)
+}
+
+/// Whether `option` is a mode option by category or identifier.
+pub fn is_mode_option(option: &SessionConfigOption) -> bool {
     option.category.as_ref() == Some(&SessionConfigOptionCategory::Mode)
         || is_mode_id(option.id.0.as_ref())
+}
+
+/// The selected value and available choices of a select option.
+pub fn select_details(option: &SessionConfigOption) -> Option<(String, Vec<String>)> {
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    Some((select.current_value.0.to_string(), select_choices(select)))
+}
+
+/// All choice values of a select option.
+pub fn select_choices(select: &SessionConfigSelect) -> Vec<String> {
+    choices(&select.options)
+        .into_iter()
+        .map(|choice| choice.value.0.to_string())
+        .collect()
+}
+
+/// The current boolean value of a boolean option.
+pub const fn boolean_value(option: &SessionConfigOption) -> Option<bool> {
+    match &option.kind {
+        SessionConfigKind::Boolean(boolean) => Some(boolean.current_value),
+        SessionConfigKind::Select(_) | _ => None,
+    }
+}
+
+/// Builds a request that selects `value` on option `option` for `session`.
+pub fn select_request(
+    session: &SessionId,
+    option: &SessionConfigOption,
+    value: &str,
+) -> SetSessionConfigOptionRequest {
+    SetSessionConfigOptionRequest::new(
+        session.clone(),
+        option.id.clone(),
+        SessionConfigOptionValue::value_id(value.to_owned()),
+    )
+}
+
+/// Builds a request that toggles option `option` to `value` for `session`.
+pub fn boolean_request(
+    session: &SessionId,
+    option: &SessionConfigOption,
+    value: bool,
+) -> SetSessionConfigOptionRequest {
+    SetSessionConfigOptionRequest::new(
+        session.clone(),
+        option.id.clone(),
+        SessionConfigOptionValue::boolean(value),
+    )
 }
 
 /// The request that selects the harness's native full-access mode when one
@@ -169,6 +162,33 @@ pub fn full_access_selection(
     })
 }
 
+/// Whether the harness advertises any native full-access mode.
+pub fn has_full_access_mode(
+    options: &[SessionConfigOption],
+    modes: Option<&SessionModeState>,
+) -> bool {
+    let in_options = options
+        .iter()
+        .filter(|option| is_mode_option(option))
+        .any(|option| {
+            let SessionConfigKind::Select(select) = &option.kind else {
+                return false;
+            };
+            choices(&select.options)
+                .iter()
+                .any(|choice| FULL_ACCESS_MODE_IDS.contains(&choice.value.0.as_ref()))
+        });
+    if in_options {
+        return true;
+    }
+    modes.is_some_and(|modes| {
+        modes
+            .available_modes
+            .iter()
+            .any(|mode| FULL_ACCESS_MODE_IDS.contains(&mode.id.0.as_ref()))
+    })
+}
+
 fn choices(options: &SessionConfigSelectOptions) -> Vec<&SessionConfigSelectOption> {
     match options {
         SessionConfigSelectOptions::Ungrouped(choices) => choices.iter().collect(),
@@ -176,16 +196,5 @@ fn choices(options: &SessionConfigSelectOptions) -> Vec<&SessionConfigSelectOpti
             groups.iter().flat_map(|group| &group.options).collect()
         }
         _ => Vec::new(),
-    }
-}
-
-impl fmt::Display for Setting<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Model(model) => write!(f, "model {model}"),
-            Self::Thinking(level) => write!(f, "thinking {level}"),
-            Self::Option(id, OptionValue::Select(value)) => write!(f, "{id} {value}"),
-            Self::Option(id, OptionValue::Boolean(value)) => write!(f, "{id} {value}"),
-        }
     }
 }

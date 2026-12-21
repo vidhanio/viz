@@ -18,7 +18,10 @@ use super::{
     stream::Block,
     waiters::cancelled_outcome,
 };
-use crate::store::{NewTurn, StartedTurn, StoreError, StoredAttachment, TurnCompletion};
+use crate::{
+    catalog::ResolvedSettings,
+    store::{NewTurn, StartedTurn, StoreError, StoredAttachment, TurnCompletion},
+};
 
 pub(super) enum PromptExitPolicy {
     Reopen,
@@ -32,7 +35,7 @@ pub(super) type OpenFuture = Pin<Box<dyn Future<Output = Opened> + Send>>;
 /// State of one active turn, including the immutable settings claimed with it.
 pub(super) struct ActiveTurn {
     pub(super) started: StartedTurn,
-    pub(super) settings: ThreadSettings,
+    pub(super) resolved: ResolvedSettings,
     pub(super) answer: Option<String>,
     pub(super) questions: BTreeMap<RequestId, PendingQuestion>,
     pub(super) block: Option<Block>,
@@ -41,16 +44,24 @@ pub(super) struct ActiveTurn {
 }
 
 impl ActiveTurn {
-    pub(super) const fn new(started: StartedTurn, settings: ThreadSettings) -> Self {
+    pub(super) const fn new(started: StartedTurn, resolved: ResolvedSettings) -> Self {
         Self {
             started,
-            settings,
+            resolved,
             answer: None,
             questions: BTreeMap::new(),
             block: None,
             stream_due: None,
             plan_entry_id: None,
         }
+    }
+
+    pub(super) const fn settings(&self) -> &ThreadSettings {
+        self.resolved.settings()
+    }
+
+    pub(super) fn harness_id(&self) -> &str {
+        self.resolved.harness_id()
     }
 }
 
@@ -252,6 +263,18 @@ impl Execution {
             | Self::Halted(_) => None,
         }
     }
+
+    pub(super) fn active_harness_id(&self) -> Option<&str> {
+        match self {
+            Self::Opening(Opening { turn, .. })
+            | Self::Configuring(Configuring { turn, .. })
+            | Self::Running(Running { turn, .. })
+            | Self::Cancelling(Cancelling { turn, .. })
+            | Self::Steering(Steering { turn, .. }) => Some(turn.harness_id()),
+            Self::Warm(Warm { harness, .. }) => Some(harness.harness_id.as_str()),
+            Self::Cold | Self::Halted(_) => None,
+        }
+    }
 }
 
 impl Actor {
@@ -322,7 +345,7 @@ impl Actor {
         policy: PromptExitPolicy,
     ) {
         let prompt = turn.started.summary.prompt.clone();
-        let settings = turn.settings.clone();
+        let settings = turn.settings().clone();
         match prepare_input(self.store.clone(), self.thread_id.clone(), prompt, settings).await {
             Ok(input) => {
                 self.submit_ready(turn, harness, input, policy).await;
@@ -408,10 +431,6 @@ impl Actor {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one opening path validates harness config, prepares input and seed, and starts the harness"
-    )]
     pub(super) async fn start_opening_with_turn(&mut self, turn: ActiveTurn) {
         let stored = match self.thread().await {
             Ok(stored) => stored,
@@ -422,22 +441,7 @@ impl Actor {
                 return;
             }
         };
-        let harness_id = stored
-            .summary
-            .harness
-            .clone()
-            .or_else(|| self.settings.harnesses.default.clone());
-        let Some(harness_id): Option<String> = harness_id else {
-            self.close_for_start_failure(
-                turn,
-                None,
-                TurnEnd::Failed {
-                    message: "thread has no harness configured".to_owned(),
-                },
-            )
-            .await;
-            return;
-        };
+        let harness_id = turn.harness_id().to_owned();
         let Some(config) = self.settings.harnesses.config(&harness_id).cloned() else {
             self.close_for_start_failure(
                 turn,
@@ -454,7 +458,7 @@ impl Actor {
         let bot_homes = self.settings.bot_homes.clone();
         let processes = self.processes.clone();
         let opened_harness_id = harness_id.clone();
-        let settings = turn.settings.clone();
+        let settings = turn.settings().clone();
         let prompt = turn.started.summary.prompt.clone();
         let turn_id = turn.started.summary.id.clone();
         let mut setup = SessionSetup {

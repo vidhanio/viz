@@ -144,6 +144,15 @@ pub struct ServerConfig {
     /// Maximum warm idle harness sessions kept across all threads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_idle_harnesses: Option<usize>,
+    /// How long startup waits for initial harness probes, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_grace_ms: Option<u64>,
+    /// How long admission waits for a probing harness, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_wait_ms: Option<u64>,
+    /// Late-update settle cap for startup probes, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_settle_ms: Option<u64>,
     /// Harness definitions keyed by id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harnesses: BTreeMap<String, HarnessConfig>,
@@ -230,6 +239,9 @@ impl ConfigBuilder {
                     default_harness: None,
                     idle_timeout_secs: None,
                     max_idle_harnesses: None,
+                    boot_grace_ms: None,
+                    harness_wait_ms: None,
+                    probe_settle_ms: None,
                     harnesses: BTreeMap::new(),
                 },
                 environments: BTreeMap::new(),
@@ -284,6 +296,27 @@ impl ConfigBuilder {
     #[must_use]
     pub const fn max_idle_harnesses(mut self, max_idle_harnesses: usize) -> Self {
         self.config.server.max_idle_harnesses = Some(max_idle_harnesses);
+        self
+    }
+
+    /// Sets `[server] boot_grace_ms`.
+    #[must_use]
+    pub const fn boot_grace_ms(mut self, boot_grace_ms: u64) -> Self {
+        self.config.server.boot_grace_ms = Some(boot_grace_ms);
+        self
+    }
+
+    /// Sets `[server] harness_wait_ms`.
+    #[must_use]
+    pub const fn harness_wait_ms(mut self, harness_wait_ms: u64) -> Self {
+        self.config.server.harness_wait_ms = Some(harness_wait_ms);
+        self
+    }
+
+    /// Sets `[server] probe_settle_ms`.
+    #[must_use]
+    pub const fn probe_settle_ms(mut self, probe_settle_ms: u64) -> Self {
+        self.config.server.probe_settle_ms = Some(probe_settle_ms);
         self
     }
 

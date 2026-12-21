@@ -23,6 +23,7 @@ pub use self::{
     timers::{TIMER_INTERVAL, parse_recurrence},
 };
 use crate::{
+    catalog::{HarnessCatalog, SettingsError},
     store::{CreateKind, NewThread, Store, StoreError, ThreadCreate},
     threads::{ChildFinished, ThreadLifecycleEvent, Threads},
 };
@@ -86,13 +87,36 @@ impl Bots {
     /// # Errors
     /// Returns [`Error`] when config, files, credentials, store, schedules, or
     /// home thread creation fail.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bot startup validates declarations, prepares homes, and wires Discord bridges"
+    )]
     pub async fn open(
         explicit: Option<&Path>,
         state: &StateRoot,
         store: Store,
+        catalog: &HarnessCatalog,
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         let root = ConfigRoot::resolve(explicit)?;
+        for (handle, declaration) in declarations.iter() {
+            match catalog
+                .resolve(declaration.harness.as_deref(), &declaration.settings)
+                .await
+            {
+                Ok(_resolved) => {}
+                Err(error @ SettingsError::Invalid { .. }) => {
+                    return Err(Error::bot(handle, error.to_string()));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        bot = handle,
+                        %error,
+                        "bot harness is not ready; bot turns may fail until it is"
+                    );
+                }
+            }
+        }
         let existing = store.list_threads().await?;
         let (replies, events) = mpsc::channel(DELIVERY_CAPACITY);
         let mut by_handle = BTreeMap::new();
