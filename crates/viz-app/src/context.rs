@@ -86,6 +86,8 @@ pub struct BotContext {
 pub struct ThreadContext {
     /// Thread key this context describes.
     pub key: ThreadKey,
+    /// Live execution status of the thread.
+    pub status: ThreadStatus,
     /// Latest plan entries from the transcript.
     pub plan: Vec<PlanEntry>,
     /// Child subagent threads linked across the fleet or task results.
@@ -246,6 +248,7 @@ impl ThreadContext {
 
         Some(Self {
             key: key.clone(),
+            status: live_summary.status,
             plan,
             subagents: subagents.into_values().collect(),
             usage,

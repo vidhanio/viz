@@ -729,6 +729,31 @@ fn reconnecting_env_retains_canonical_hello_environment_for_parent_resolution() 
     assert_eq!(parent.children[0].key.id, thread_id(31));
 }
 
+#[test]
+fn steering_stays_distinct_and_counts_as_working_attention() {
+    let local = make_env(
+        "local",
+        true,
+        vec![
+            ThreadSpec::new(32, "Working", "/r/app")
+                .status(ThreadStatus::Working)
+                .build(),
+            ThreadSpec::new(33, "Steering", "/r/app")
+                .status(ThreadStatus::Steering)
+                .build(),
+        ],
+        vec![],
+        vec![],
+    );
+    let tree = WorkspaceTree::from_fleet(&fleet(local, None));
+    let steering = tree
+        .find_thread(&ThreadKey::new(EnvId::local(), thread_id(33)))
+        .expect("steering thread");
+    assert_eq!(steering.status, ThreadStatus::Steering);
+    assert_eq!(steering.attention.working, 1);
+    assert_eq!(tree.envs[0].attention.working, 2);
+}
+
 proptest! {
     #[test]
     fn arbitrary_parent_graphs_keep_every_thread_exactly_once(

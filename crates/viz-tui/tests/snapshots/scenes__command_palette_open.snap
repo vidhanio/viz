@@ -1,12 +1,12 @@
 ---
 source: crates/viz-tui/tests/scenes.rs
-expression: "scene(130, 40,\nSome(Msg::Input(Event::Key(KeyEvent::new(KeyCode::Char('p'),\nKeyModifiers::CONTROL)))))"
+expression: "scene(130, 40, Some(ctrl('p')))"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ▌ You   Refactor the session resolver and add tests
+ ⌕ Filter   Ctrl+B           │  ▌ Refactor the session resolver and add tests
                              │
- ⌄ @local ?1 ●2 •2           │  Thinking  ·  Let me inspect the resolver first.
+ ⌄ @local ?1 ●2 •2           │  · Let me inspect the resolver first.
  BOTS                        │
   • Maya                     │  Plan  ·  1/3
  REPOSITORIES                │   ✓  Inspect the resolver
@@ -33,11 +33,11 @@ expression: "scene(130, 40,\nSome(Msg::Input(Event::Key(KeyEvent::new(KeyCode::C
                            │     Send prompt                                                  Enter   │
                            │  ↑ ↓ navigate    Enter select    Esc close                               │
                            │                                                                          │
-                           ╰──────────────────────────────────────────────────────────────────────────╯────────────────────────╮
-                             │  │  Ask anything…                                                                               │
-                             │  │                                                                                              │
-                             │  │                                                                                              │
-                             │  │                                                                                              │
+                           ╰──────────────────────────────────────────────────────────────────────────╯
+                             │
+                             │
+                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │  Steer the running turn…                                                                     │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
                              │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crossterm::event::{
     Event, KeyCode as Code, KeyEvent, KeyEventKind, KeyModifiers as Mods, MouseButton,
     MouseEventKind as Mouse,
@@ -8,17 +10,18 @@ use ratatui::{
 };
 use tui_textarea::{TextArea, WrapMode};
 use viz_app::{
-    EnvId, FleetState, Tabs, ThreadKey,
+    EnvId, EnvState, FleetState, Tabs, ThreadKey,
     actions::Action,
-    protocol::{RequestId, ThreadStatus},
+    protocol::{QuestionAnswer, SendOutcome, ThreadStatus, TurnId},
     theme::{Roles, Scheme},
 };
 
 use crate::{
-    Effect, Msg,
+    Effect, LaunchOrigin, Msg,
     dialog::{Choice, Dialog, DialogStack, Form},
     keymap::{self, Command},
     sidebar::{Sidebar, Target},
+    view::dock_visible,
 };
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -28,6 +31,7 @@ pub enum Focus {
     Sidebar,
     Context,
 }
+
 #[derive(Debug, Clone)]
 pub enum Hit {
     Open(ThreadKey),
@@ -37,6 +41,7 @@ pub enum Hit {
     Field(usize),
     Composer,
 }
+
 #[derive(Debug)]
 pub struct App {
     pub(crate) tabs: Tabs,
@@ -47,12 +52,16 @@ pub struct App {
     pub(crate) sidebar: Sidebar,
     pub(crate) focus: Focus,
     pub(crate) context: Option<bool>,
+    pub(crate) sidebar_dock: Option<bool>,
     geometry: crate::Geometry,
     pub(crate) scroll: usize,
-
     pub(crate) notice: String,
-    answered: Option<(ThreadKey, RequestId)>,
+    suppressed: BTreeSet<(ThreadKey, String)>,
+    in_flight: BTreeSet<ThreadKey>,
+    launching: Option<LaunchOrigin>,
+    pub(crate) steering: BTreeMap<ThreadKey, TurnId>,
 }
+
 impl App {
     #[must_use]
     pub fn new(env: EnvId, scheme: &Scheme) -> Self {
@@ -71,11 +80,14 @@ impl App {
             sidebar: Sidebar::default(),
             focus: Focus::Composer,
             context: None,
+            sidebar_dock: None,
             geometry: crate::Geometry::default(),
             scroll: 0,
-
             notice: String::new(),
-            answered: None,
+            suppressed: BTreeSet::new(),
+            in_flight: BTreeSet::new(),
+            launching: None,
+            steering: BTreeMap::new(),
         };
         app.restore("");
         app
@@ -90,7 +102,7 @@ impl App {
             fleet.summary(key).is_some_and(|summary| {
                 matches!(
                     summary.status,
-                    ThreadStatus::Working | ThreadStatus::WaitingQuestion
+                    ThreadStatus::Working | ThreadStatus::Steering | ThreadStatus::WaitingQuestion
                 )
             }) || fleet
                 .thread(key)
@@ -98,12 +110,25 @@ impl App {
         })
     }
 
+    /// Whether `key` is in an active steering state (live state or an
+    /// acknowledged steer still waiting for the turn transition).
+    pub(crate) fn steering(&self, key: &ThreadKey, fleet: &FleetState) -> bool {
+        let status = fleet
+            .thread(key)
+            .map(|view| view.detail().summary.status)
+            .or_else(|| fleet.summary(key).map(|summary| summary.status));
+        status == Some(ThreadStatus::Steering) || self.steering.contains_key(key)
+    }
+
+    pub(crate) fn active_steering(&self, fleet: &FleetState) -> bool {
+        self.active().is_some_and(|key| self.steering(key, fleet))
+    }
+
     fn restore(&mut self, text: &str) {
         let mut area = TextArea::default();
         area.set_cursor_line_style(Style::default());
         area.set_cursor_style(Style::new().bg(self.roles.accent).fg(self.roles.on_accent));
         area.set_selection_style(Style::new().bg(self.roles.selected));
-        area.set_placeholder_text("Ask anything…");
         area.set_placeholder_style(Style::new().fg(self.roles.muted));
         area.set_wrap_mode(WrapMode::Word);
         area.insert_str(text);
@@ -116,26 +141,43 @@ impl App {
         }
         self.focus = Focus::Composer;
         self.scroll = 0;
-        self.answered = None;
         vec![Effect::Restore]
     }
 
-    fn open(&mut self, key: ThreadKey) -> Vec<Effect> {
+    fn open(&mut self, key: ThreadKey, fleet: &FleetState) -> Vec<Effect> {
         let opened = self.tabs.open_or_focus(&key);
         let mut effects = self.switched();
-        if opened {
+        if opened || fleet.thread(&key).is_none() {
             effects.push(Effect::Open(key));
         }
         effects
     }
 
     fn refresh(&mut self, fleet: &FleetState) {
-        self.sidebar.steering = self
-            .active()
-            .filter(|_| {
-                self.busy(fleet) && self.composer.lines().iter().any(|line| !line.is_empty())
-            })
-            .cloned();
+        self.reap_steering(fleet);
+        self.sync_form(fleet);
+    }
+
+    fn reap_steering(&mut self, fleet: &FleetState) {
+        self.steering.retain(|key, turn_id| {
+            let status = fleet
+                .thread(key)
+                .map(|view| view.detail().summary.status)
+                .or_else(|| fleet.summary(key).map(|summary| summary.status));
+            match status {
+                Some(ThreadStatus::Steering) => true,
+                Some(ThreadStatus::Working) => fleet.thread(key).is_none_or(|view| {
+                    view.detail()
+                        .running_turn
+                        .as_ref()
+                        .is_none_or(|running| &running.id != turn_id)
+                }),
+                _ => false,
+            }
+        });
+    }
+
+    fn sync_form(&mut self, fleet: &FleetState) {
         let pending = self.active().and_then(|key| {
             fleet
                 .thread(key)?
@@ -145,16 +187,19 @@ impl App {
                 .map(|question| (key.clone(), question.clone()))
         });
         if let Some(Dialog::Form(form)) = self.dialogs.top() {
-            if pending.as_ref().is_some_and(|(key, question)| {
-                key == &form.key && question.id() == form.question.id()
-            }) {
+            if pending
+                .as_ref()
+                .is_some_and(|(key, question)| key == &form.key && question.id() == form.id())
+            {
                 return;
             }
             self.dialogs.pop();
         }
         if self.dialogs.top().is_none()
             && let Some((key, question)) = pending
-            && self.answered.as_ref() != Some(&(key.clone(), question.id().clone()))
+            && !self
+                .suppressed
+                .contains(&(key.clone(), question.id().to_string()))
         {
             self.dialogs.push(Dialog::Form(Form::new(key, question)));
         }
@@ -171,15 +216,26 @@ impl App {
                 self.geometry = geometry;
             }
             Msg::Refresh => self.refresh(fleet),
-            Msg::Open(key) => return self.open(key),
+            Msg::Open(key) => return self.open(key, fleet),
             Msg::Restore(text) => self.restore(&text),
             Msg::Edited(text) => {
                 self.restore(&text);
                 return vec![Effect::Save(text)];
             }
-            Msg::Notice(text) => {
-                self.notice = text;
-                self.answered = None;
+            Msg::Notice(text) => self.notice = text,
+            Msg::StartupLaunch => return self.startup_launch(),
+            Msg::Answered {
+                key,
+                request_id,
+                outcome,
+            } => return self.answered(&key, &request_id, outcome),
+            Msg::Sent { key, outcome, .. } => return self.sent(&key, outcome),
+            Msg::Launched { result, .. } => {
+                self.launching = None;
+                match result {
+                    Ok(key) => return self.open(key, fleet),
+                    Err(error) => self.notice = format!("new thread: {error}"),
+                }
             }
             Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.notice.clear();
@@ -200,15 +256,79 @@ impl App {
         vec![]
     }
 
+    fn startup_launch(&mut self) -> Vec<Effect> {
+        if self.active().is_none()
+            && self.launching.is_none()
+            && self
+                .composer
+                .lines()
+                .iter()
+                .any(|line| !line.trim().is_empty())
+        {
+            self.launching = Some(LaunchOrigin::Startup);
+            self.scroll = 0;
+            vec![Effect::LaunchDraft {
+                env: self.env.clone(),
+                origin: LaunchOrigin::Startup,
+            }]
+        } else {
+            vec![]
+        }
+    }
+
+    fn answered(
+        &mut self,
+        key: &ThreadKey,
+        request_id: &str,
+        outcome: Result<(), String>,
+    ) -> Vec<Effect> {
+        match outcome {
+            Ok(()) => {
+                self.suppressed.insert((key.clone(), request_id.to_owned()));
+                let matches = self.dialogs.top().is_some_and(|dialog| {
+                    matches!(dialog, Dialog::Form(form) if &form.key == key && form.id().as_str() == request_id)
+                });
+                if matches {
+                    self.dialogs.pop();
+                }
+            }
+            Err(error) => {
+                if let Some(Dialog::Form(form)) = self.dialogs.current()
+                    && &form.key == key
+                    && form.id().as_str() == request_id
+                {
+                    form.fail(error.clone());
+                }
+                self.notice = format!("answer: {error}");
+            }
+        }
+        vec![]
+    }
+
+    fn sent(&mut self, key: &ThreadKey, outcome: Result<SendOutcome, String>) -> Vec<Effect> {
+        self.in_flight.remove(key);
+        match outcome {
+            Ok(SendOutcome::Steering { turn_id }) => {
+                self.steering.insert(key.clone(), turn_id);
+                if self.active() == Some(key) {
+                    self.notice = "◆ Steering current turn".into();
+                }
+            }
+            Ok(SendOutcome::Started(_)) => {}
+            Err(error) => self.notice = format!("send failed: {error}"),
+        }
+        vec![]
+    }
+
     fn paste(&mut self, text: &str) -> Vec<Effect> {
         match self.dialogs.current() {
             Some(Dialog::Form(form)) => {
-                form.values.append_text(form.index, text);
+                if self.geometry.form_safe != Some(false) {
+                    let _changed = form.paste(text);
+                }
             }
-            Some(Dialog::Picker(select)) => {
-                select.query.push_str(text);
-                select.filter();
-            }
+            Some(Dialog::Picker(select)) => select.append_query(text),
+            Some(Dialog::Help(select)) => select.append_query(text),
             None => match self.focus {
                 Focus::Composer => {
                     self.composer.insert_str(text);
@@ -245,10 +365,18 @@ impl App {
             .map(|(_, hit)| hit.clone());
         match (self.dialogs.current(), hit) {
             (Some(Dialog::Picker(select)), Some(Hit::Pick(index))) => {
-                select.selected = index;
-                return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
+                if select.select_match(index) {
+                    return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
+                }
             }
-            (Some(Dialog::Form(form)), Some(Hit::Field(index))) => form.index = index,
+            (Some(Dialog::Help(select)), Some(Hit::Pick(index))) => {
+                let _selected = select.select_match(index);
+            }
+            (Some(Dialog::Form(form)), Some(Hit::Field(index)))
+                if !form.submitting && self.geometry.form_safe != Some(false) =>
+            {
+                form.index = index.min(form.fields().len().saturating_sub(1));
+            }
             (None, Some(Hit::Filter)) => self.focus = Focus::Sidebar,
             (None, Some(Hit::Side(index))) => {
                 self.focus = Focus::Sidebar;
@@ -261,7 +389,7 @@ impl App {
             {
                 self.focus = Focus::Composer;
             }
-            (None, Some(Hit::Open(key))) => return self.open(key),
+            (None, Some(Hit::Open(key))) => return self.open(key, fleet),
             (None, Some(Hit::Composer)) => self.focus = Focus::Composer,
             _ => {}
         }
@@ -282,14 +410,28 @@ impl App {
     fn dialog_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
         match self.dialogs.current() {
             Some(Dialog::Form(form)) => {
+                if form.submitting {
+                    return vec![];
+                }
+                let clipped = self.geometry.form_safe == Some(false);
+                if clipped {
+                    let cancel = key.code == Code::Esc
+                        || (key.code == Code::Char('c') && key.modifiers == Mods::CONTROL);
+                    if cancel {
+                        form.mark_submitting();
+                        let id = form.id().clone();
+                        let thread = form.key.clone();
+                        return vec![Effect::Answer(thread, id, QuestionAnswer::Cancel)];
+                    }
+                    return vec![];
+                }
                 if let Some(answer) = form.key(key) {
-                    let id = form.question.id().clone();
+                    form.mark_submitting();
+                    let id = form.id().clone();
                     let thread = form.key.clone();
-                    self.answered = Some((thread.clone(), id.clone()));
-                    self.dialogs.pop();
                     return vec![Effect::Answer(thread, id, answer)];
                 }
-                return vec![];
+                vec![]
             }
             Some(Dialog::Picker(select)) => {
                 if key.code == Code::Esc {
@@ -300,14 +442,21 @@ impl App {
                     return vec![];
                 };
                 self.dialogs.pop();
-                return match choice {
-                    Choice::Open(thread) => self.open(thread),
+                match choice {
+                    Choice::Open(thread) => self.open(thread, fleet),
                     Choice::Run(command) => self.command(command, fleet),
-                };
+                }
             }
-            None => {}
+            Some(Dialog::Help(select)) => {
+                if key.code == Code::Esc || key.code == Code::Enter {
+                    self.dialogs.pop();
+                } else {
+                    let _selected = select.key(key);
+                }
+                vec![]
+            }
+            None => vec![],
         }
-        vec![]
     }
 
     #[expect(
@@ -349,8 +498,12 @@ impl App {
                 }
                 Code::Up => self.sidebar.index = self.sidebar.index.saturating_sub(1),
                 Code::Down => {
-                    self.sidebar.index = (self.sidebar.index + 1)
-                        .min(self.sidebar.rows(fleet).len().saturating_sub(1));
+                    self.sidebar.index = (self.sidebar.index + 1).min(
+                        self.sidebar
+                            .rows(fleet, &self.steering)
+                            .len()
+                            .saturating_sub(1),
+                    );
                 }
                 _ => {}
             },
@@ -360,21 +513,31 @@ impl App {
     }
 
     fn side_enter(&mut self, fleet: &FleetState) -> Vec<Effect> {
-        if let Some(row) = self.sidebar.rows(fleet).get(self.sidebar.index) {
-            match &row.target {
-                Target::Thread(key) => return self.open(key.clone()),
-                Target::Heading => {}
-                target @ (Target::Env(_) | Target::Repo(..)) => {
-                    if let Target::Env(env) = target
-                        && self.active().is_none()
-                        && self.env != *env
-                    {
-                        self.env = env.clone();
-                        return vec![Effect::Restore];
-                    }
-                    if !self.sidebar.folded.remove(target) {
-                        self.sidebar.folded.insert(target.clone());
-                    }
+        let target = self
+            .sidebar
+            .rows(fleet, &self.steering)
+            .get(self.sidebar.index)
+            .map(|row| row.target.clone());
+        let Some(target) = target else {
+            return vec![];
+        };
+        match target {
+            Target::Thread(key) => return self.open(key, fleet),
+            Target::Heading => {}
+            Target::Env(env) => {
+                if self.active().is_none() && self.env != env {
+                    self.env = env;
+                    return vec![Effect::Restore];
+                }
+                let target = Target::Env(env);
+                if !self.sidebar.folded.remove(&target) {
+                    self.sidebar.folded.insert(target);
+                }
+            }
+            Target::Repo(env, repo) => {
+                let target = Target::Repo(env, repo);
+                if !self.sidebar.folded.remove(&target) {
+                    self.sidebar.folded.insert(target);
                 }
             }
         }
@@ -421,6 +584,58 @@ impl App {
         vec![]
     }
 
+    fn submit(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        if !self
+            .composer
+            .lines()
+            .iter()
+            .any(|line| !line.trim().is_empty())
+        {
+            return vec![];
+        }
+        if let Some(key) = self.active().cloned() {
+            if self.in_flight.contains(&key) {
+                self.notice = "send already in progress".into();
+                return vec![];
+            }
+            if !connected(fleet, &key.env) {
+                self.notice = format!("send failed: @{} is disconnected", key.env);
+                return vec![];
+            }
+            self.in_flight.insert(key.clone());
+            self.scroll = 0;
+            vec![Effect::Send(key)]
+        } else {
+            if self.launching.is_some() {
+                self.notice = "new thread launch already in progress".into();
+                return vec![];
+            }
+            if !connected(fleet, &self.env) {
+                self.notice = format!("new thread: @{} is disconnected", self.env);
+                return vec![];
+            }
+            self.launching = Some(LaunchOrigin::NewThread);
+            self.scroll = 0;
+            vec![Effect::LaunchDraft {
+                env: self.env.clone(),
+                origin: LaunchOrigin::NewThread,
+            }]
+        }
+    }
+
+    fn create_empty_thread(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        if self.launching.is_some() {
+            self.notice = "new thread launch already in progress".into();
+            return vec![];
+        }
+        if !connected(fleet, &self.env) {
+            self.notice = format!("new thread: @{} is disconnected", self.env);
+            return vec![];
+        }
+        self.launching = Some(LaunchOrigin::NewThread);
+        vec![Effect::CreateEmptyThread(self.env.clone())]
+    }
+
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only actions bound in ACTIONS can be dispatched"
@@ -432,7 +647,7 @@ impl App {
             Action::OpenCommandPalette => self
                 .dialogs
                 .push(Dialog::picker("Command palette", Some(fleet))),
-            Action::OpenKeybindings => self.dialogs.push(Dialog::picker("Keybindings", None)),
+            Action::OpenKeybindings => self.dialogs.push(Dialog::help()),
             Action::Quit => return vec![Effect::Quit],
             Action::EditInEditor => {
                 return vec![Effect::Editor(self.composer.lines().join("\n"))];
@@ -449,20 +664,8 @@ impl App {
                     return effects;
                 }
             }
-            Action::SubmitPrompt => {
-                if self
-                    .composer
-                    .lines()
-                    .iter()
-                    .any(|line| !line.trim().is_empty())
-                {
-                    self.scroll = 0;
-                    return vec![
-                        active.map_or_else(|| Effect::Launch(self.env.clone()), Effect::Send),
-                    ];
-                }
-            }
-            Action::NewThread => return vec![Effect::Launch(self.env.clone())],
+            Action::SubmitPrompt => return self.submit(fleet),
+            Action::NewThread => return self.create_empty_thread(fleet),
             Action::StopTurn => {
                 if self.busy(fleet)
                     && let Some(key) = active
@@ -481,24 +684,47 @@ impl App {
     }
 
     fn toggle_panel(&mut self, action: Action) {
-        if action == Action::ToggleSidebar {
-            self.focus = if self.focus == Focus::Sidebar {
-                Focus::Composer
+        let width = self.geometry.area.width;
+        if width < 110 {
+            if action == Action::ToggleSidebar {
+                self.focus = if self.focus == Focus::Sidebar {
+                    Focus::Composer
+                } else {
+                    Focus::Sidebar
+                };
             } else {
-                if (110..140).contains(&self.geometry.area.width) {
+                self.focus = if self.focus == Focus::Context {
+                    Focus::Composer
+                } else {
+                    Focus::Context
+                };
+            }
+            return;
+        }
+        let (left, right) = dock_visible(width, self.context, self.sidebar_dock);
+        if action == Action::ToggleSidebar {
+            if left {
+                self.sidebar_dock = Some(false);
+                if self.focus == Focus::Sidebar {
+                    self.focus = Focus::Composer;
+                }
+            } else {
+                self.sidebar_dock = Some(true);
+                if width < 140 {
                     self.context = Some(false);
                 }
-                Focus::Sidebar
-            };
-        } else if self.geometry.area.width < 110 {
-            self.focus = if self.focus == Focus::Context {
-                Focus::Composer
-            } else {
-                Focus::Context
-            };
+            }
+        } else if right {
+            self.context = Some(false);
         } else {
-            self.focus = Focus::Composer;
-            self.context = Some(!self.context.unwrap_or(self.geometry.area.width >= 168));
+            self.context = Some(true);
+            if width < 140 {
+                self.sidebar_dock = Some(false);
+            }
         }
     }
+}
+
+fn connected(fleet: &FleetState, env: &EnvId) -> bool {
+    fleet.env(env).is_some_and(EnvState::is_connected)
 }

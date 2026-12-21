@@ -7,7 +7,7 @@ use ratatui::{
         Layout, Margin, Rect,
     },
     style::{Color, Style, Stylize as _},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use viz_app::{
@@ -22,19 +22,43 @@ use crate::{
 };
 type Ink = viz_app::theme::Roles<Color>;
 
-#[derive(Default, Debug)]
+#[derive(Debug, Default)]
 pub struct Geometry {
     pub(crate) area: Rect,
     pub(crate) hits: Vec<(Rect, Hit)>,
     pub(crate) max_scroll: usize,
+    pub(crate) form_safe: Option<bool>,
 }
+
 struct Panels {
     left: Rect,
     right: Rect,
     chat: Rect,
 }
+
+/// Which docked panels are visible at `width`.
+pub const fn dock_visible(
+    width: u16,
+    context: Option<bool>,
+    sidebar_dock: Option<bool>,
+) -> (bool, bool) {
+    if width < 110 {
+        return (false, false);
+    }
+    let right_wanted = match context {
+        Some(value) => value,
+        None => width >= 168,
+    };
+    let left = match sidebar_dock {
+        Some(value) => value,
+        None => width >= 140 || !right_wanted,
+    };
+    let right = right_wanted && (width >= 140 || !left);
+    (left, right)
+}
+
 impl Panels {
-    fn new(body: Rect, context: Option<bool>, focus: Focus) -> Self {
+    fn new(body: Rect, context: Option<bool>, sidebar_dock: Option<bool>, focus: Focus) -> Self {
         let width = body.width;
         if width < 110 {
             let drawer = width.min(38);
@@ -51,25 +75,36 @@ impl Panels {
                 chat: body,
             };
         }
-        let right = context.unwrap_or(width >= 168);
-        let left = width >= 140 || !right;
+        let (left_on, right_on) = dock_visible(width, context, sidebar_dock);
         let dock = if width >= 168 { 36 } else { 30 };
-        let [left, chat, right] = Layout::horizontal([
-            Length(if left { dock } else { 0 }),
-            Min(0),
-            Length(if right { dock } else { 0 }),
-        ])
-        .areas(body);
+        let left_width = if left_on { dock } else { 0 };
+        let right_width = if right_on { dock } else { 0 };
+        let left = Rect::new(body.x, body.y, left_width, body.height);
+        let right = Rect::new(
+            body.right().saturating_sub(right_width),
+            body.y,
+            right_width,
+            body.height,
+        );
+        let chat = Rect::new(
+            body.x + left_width,
+            body.y,
+            body.width.saturating_sub(left_width + right_width),
+            body.height,
+        );
         Self { left, right, chat }
     }
 }
+
 const fn inset(area: Rect, width: u16) -> Rect {
     area.inner(Margin::new(width, 0))
 }
+
 fn row(area: Rect, index: u16) -> Rect {
     let top = area.y.saturating_add(index);
     Rect::new(area.x, top, area.width, u16::from(top < area.bottom()))
 }
+
 /// Reserve a cell for an ellipsis when a single-line label runs out of space.
 fn label(frame: &mut Frame, area: Rect, text: Line<'_>) {
     if area.width > 0 && text.width() > usize::from(area.width) {
@@ -81,6 +116,7 @@ fn label(frame: &mut Frame, area: Rect, text: Line<'_>) {
         frame.render_widget(text, area);
     }
 }
+
 fn pair(frame: &mut Frame, area: Rect, left: Line<'_>, right: Line<'_>) {
     let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
     if width >= area.width {
@@ -97,6 +133,7 @@ fn pair(frame: &mut Frame, area: Rect, left: Line<'_>, right: Line<'_>) {
     );
     frame.render_widget(right.right_aligned(), area);
 }
+
 fn plan(entry: &PlanEntry, ink: &Ink) -> Line<'static> {
     let (mark, color) = match entry.status {
         PlanStatus::Completed => ("✓", ink.success),
@@ -108,6 +145,11 @@ fn plan(entry: &PlanEntry, ink: &Ink) -> Line<'static> {
         Span::raw(entry.content.clone()),
     ])
 }
+
+fn keycap(label: &'static str, ink: &Ink) -> Span<'static> {
+    Span::styled(label, Style::new().bg(ink.chip_fill).fg(ink.text_secondary))
+}
+
 impl App {
     /// Draw the current projection and record geometry for pointer input.
     pub fn view(&self, frame: &mut Frame, fleet: &FleetState, drafts: &Drafts) -> Geometry {
@@ -126,12 +168,11 @@ impl App {
         let strip = self.header(frame, header, fleet, &tabs);
         self.tab_strip(frame, strip, &tabs, &mut geometry.hits);
         frame.render_widget(Block::new().borders(Borders::TOP).fg(ink.hairline), rule);
-        let panels = Panels::new(body, self.context, self.focus);
+        let panels = Panels::new(body, self.context, self.sidebar_dock, self.focus);
         let lane = inset(panels.chat, 2);
-        let [timeline, composer, gap] =
-            Layout::vertical([Min(0), Length(7), Length(1)]).areas(lane);
+        let (timeline, composer, gap) = self.chat_areas(lane);
         self.timeline(frame, timeline, fleet, &mut geometry);
-        self.composer_card(frame, composer, context.as_ref(), self.busy(fleet));
+        self.composer_card(frame, composer, fleet, context.as_ref());
         geometry.hits.push((composer, Hit::Composer));
         frame.render_widget(Line::from(self.notice.as_str()).fg(ink.warning), gap);
         if geometry.area.width < 110 && self.focus != Focus::Composer {
@@ -145,8 +186,37 @@ impl App {
             self.details(frame, panels.right, context.as_ref());
         }
         self.status(frame, status, fleet);
-        self.overlay(frame, &mut geometry.hits);
+        self.overlay(frame, &mut geometry);
         geometry
+    }
+
+    fn chat_areas(&self, lane: Rect) -> (Rect, Rect, Rect) {
+        let composer_width = lane.width.saturating_sub(4).max(1);
+        let mut measured = self.composer.clone();
+        let input_rows = measured.measure(composer_width).preferred_rows.clamp(1, 6);
+        let desired = input_rows.saturating_add(3);
+        let max_composer = lane.height.saturating_sub(1).min(desired);
+        let composer_height = desired.min(max_composer).min(lane.height);
+        let timeline_height = lane
+            .height
+            .saturating_sub(composer_height)
+            .saturating_sub(1);
+        let timeline = Rect::new(lane.x, lane.y, lane.width, timeline_height);
+        let composer = Rect::new(
+            lane.x,
+            lane.y + timeline_height,
+            lane.width,
+            composer_height,
+        );
+        let gap = Rect::new(
+            lane.x,
+            lane.y + timeline_height + composer_height,
+            lane.width,
+            lane.height
+                .saturating_sub(timeline_height + composer_height)
+                .min(1),
+        );
+        (timeline, composer, gap)
     }
 
     fn status(&self, frame: &mut Frame, status: Rect, fleet: &FleetState) {
@@ -302,7 +372,7 @@ impl App {
             format!("⌕ {}", self.sidebar.query)
         };
         frame.render_widget(filter.fg(ink.muted), row(inner, 0));
-        let rows = self.sidebar.rows(fleet);
+        let rows = self.sidebar.rows(fleet, &self.steering);
         hits.push((row(inner, 0), Hit::Filter));
         let selected = self.sidebar.index.min(rows.len().saturating_sub(1));
         let start = (selected + 3).saturating_sub(usize::from(area.height));
@@ -320,6 +390,11 @@ impl App {
                 }
                 Target::Thread(_) => Style::new().fg(ink.text),
             };
+            let style = if item.steering {
+                style.fg(ink.steer)
+            } else {
+                style
+            };
             let style = if self.focus == Focus::Sidebar && index == selected {
                 style.bg(ink.selected)
             } else {
@@ -331,24 +406,64 @@ impl App {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "composer paints its input, placeholder, session meta, and keycaps together"
+    )]
     fn composer_card(
         &self,
         frame: &mut Frame,
         area: Rect,
+        fleet: &FleetState,
         context: Option<&ThreadContext>,
-        busy: bool,
     ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let ink = &self.roles;
+        let busy = self.busy(fleet);
+        let steering = self.active_steering(fleet);
         let border = if busy { ink.steer } else { ink.border_control };
+        let title = if steering {
+            " ◆ Steering "
+        } else if busy {
+            " Steer "
+        } else {
+            " Prompt "
+        };
         let block = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .title(if busy { " ◆ Steering " } else { " Prompt " })
+            .title(title)
             .border_style(border)
             .bg(ink.surface);
-        let [input, meta] =
-            Layout::vertical([Min(0), Length(1)]).areas(inset(block.inner(area), 1));
+        let inner = inset(block.inner(area), 1);
+        let [input, meta] = Layout::vertical([Min(0), Length(1)]).areas(inner);
         frame.render_widget(block, area);
-        frame.render_widget(&self.composer, input);
+        if input.height > 0 && input.width > 0 {
+            let mut styled = self.composer.clone();
+            styled.set_style(Style::new().fg(ink.text).bg(ink.surface));
+            styled.set_cursor_line_style(Style::new().bg(ink.surface));
+            let focused = self.focus == Focus::Composer && self.dialogs.top().is_none();
+            styled.set_cursor_style(if focused {
+                Style::new()
+                    .fg(if busy { ink.on_steer } else { ink.on_accent })
+                    .bg(if busy { ink.steer } else { ink.accent })
+            } else {
+                Style::new().fg(ink.text).bg(ink.surface)
+            });
+            let placeholder = if self.active().is_none() {
+                "Start a thread — type a prompt and press Enter"
+            } else if busy {
+                "Steer the running turn…"
+            } else {
+                "Type a message…"
+            };
+            styled.set_styled_placeholder(Text::from(Line::from(Span::styled(
+                placeholder.to_owned(),
+                Style::new().fg(ink.faint).bg(ink.surface),
+            ))));
+            frame.render_widget(&styled, input);
+        }
         let mut parts = Vec::new();
         if let Some(context) = context {
             let session = &context.session;
@@ -367,20 +482,25 @@ impl App {
                     .bg(ink.chip_fill),
             );
         }
+        let action_ink = if busy { ink.steer } else { ink.accent_text };
         pair(
             frame,
             meta,
             Line::from(parts),
             Line::from(vec![
-                " Enter ".bg(ink.chip_fill),
-                if busy { " steer  " } else { " send  " }.fg(border),
-                " Ctrl+P ".bg(ink.chip_fill),
+                keycap(" Enter ", ink),
+                if busy { " steer  " } else { " send  " }.fg(action_ink),
+                keycap(" Ctrl+P ", ink),
                 "  ".into(),
-                " F1 ".bg(ink.chip_fill),
+                keycap(" F1 ", ink),
             ]),
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "context panel projects plan, session, and presence in one pass"
+    )]
     fn details(&self, frame: &mut Frame, area: Rect, context: Option<&ThreadContext>) {
         let ink = &self.roles;
         frame.render_widget(Clear, area);
@@ -414,10 +534,17 @@ impl App {
                 .as_deref()
                 .and_then(|path| path.rsplit('/').next());
             for (label, value) in [
-                ("Harness", session.harness.as_deref()),
-                ("Model", session.settings.model.as_deref()),
-                ("Thinking", session.settings.thinking.as_deref()),
-                ("Worktree", worktree),
+                ("Status", Some(format!("{:?}", context.status))),
+                ("Harness", session.harness.as_deref().map(str::to_owned)),
+                (
+                    "Model",
+                    session.settings.model.as_deref().map(str::to_owned),
+                ),
+                (
+                    "Thinking",
+                    session.settings.thinking.as_deref().map(str::to_owned),
+                ),
+                ("Worktree", worktree.map(str::to_owned)),
             ] {
                 if let Some(value) = value {
                     lines.push(Line::from(vec![
@@ -440,9 +567,10 @@ impl App {
         );
     }
 }
+
 #[cfg(test)]
 mod tests {
-    use super::{Focus, Panels, Rect};
+    use super::{Focus, Panels, Rect, dock_visible};
     #[test]
     fn docks_keep_reading_space_and_drawers_overlay() {
         for (width, context, left, right) in [
@@ -453,13 +581,15 @@ mod tests {
             (167, None, 30, 0),
             (168, None, 36, 36),
         ] {
-            let panels = Panels::new(Rect::new(0, 0, width, 40), context, Focus::Composer);
+            let panels = Panels::new(Rect::new(0, 0, width, 40), context, None, Focus::Composer);
             assert_eq!((panels.left.width, panels.right.width), (left, right));
             assert!(panels.chat.width >= 80);
         }
         let narrow = Rect::new(0, 0, 92, 30);
-        let panels = Panels::new(narrow, None, Focus::Sidebar);
+        let panels = Panels::new(narrow, None, None, Focus::Sidebar);
         assert_eq!(panels.chat, narrow);
         assert!(!panels.left.is_empty());
+        assert_eq!(dock_visible(130, None, Some(false)), (false, false));
+        assert_eq!(dock_visible(130, Some(true), Some(true)), (true, false));
     }
 }

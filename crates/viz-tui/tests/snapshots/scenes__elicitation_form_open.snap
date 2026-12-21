@@ -4,9 +4,9 @@ expression: "scene(130, 40, Some(Msg::Refresh))"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ▌ You   Refactor the session resolver and add tests
+ ⌕ Filter   Ctrl+B           │  ▌ Refactor the session resolver and add tests
                              │
- ⌄ @local ?1 ●2 •2           │  Thinking  ·  Let me inspect the resolver first.
+ ⌄ @local ?1 ●2 •2           │  · Let me inspect the resolver first.
  BOTS                        │
   • Maya                     │  Plan  ·  1/3
  REPOSITORIES                │   ✓  Inspect the resolver
@@ -14,30 +14,30 @@ expression: "scene(130, 40, Some(Msg::Refresh))"
   ? Refactor session resolver│   ○  Add regression tests
    ├● @studio Peer review re…│
    └· Extract parser state m…│  ◇ edit   Edit executor.rs   ·   done
-     └· Write parser tests ╭ Input requested ─────────────────────────────────────────────────────────╮
-  ● Fix flaky steering test│                                                                          │
- ⌄ rune                    │  How should the resolver handle a cancelled turn during steering?        │
+     └· Write parser tests   │    Applied 1 hunk
+  ● Fix flaky steering test  │
+ ⌄ rune                    ╭ Input requested ─────────────────────────────────────────────────────────╮
  ⌄ notes •1                │                                                                          │
-  • Document context panel │                                                                          │
- ⌄ @studio                 │   › Strategy *    Wait for safe boundary                                 │
- REPOSITORIES              │                                                                          │
- ⌄ infra                   │     Note    Preserve the steer slot                                      │
-  · Studio deployment      │                                                                          │
-                           │     Notify on completion    yes                                          │
+  • Document context panel │  How should the resolver handle a cancelled turn during steering?        │
+ ⌄ @studio                 │                                                                          │
+ REPOSITORIES              │  › Strategy *   ‹ Wait for safe boundary ›                               │
+ ⌄ infra                   │      Choose how to reconcile the steer                                   │
+  · Studio deployment      │    Note   Preserve the steer slot                                        │
+                           │    Notify on completion   ● yes                                          │
                            │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
-                           │  Tab next  ←→ select  Space flip  Enter accept  ^D decline  Esc cancel   │
+                           │   Enter accept   ^D decline   Esc cancel                                 │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯
                              │
-                             │  I'm wiring the actor into the resolver and checking the event loop.
+                             │  · Next I will wire the actor to the extracted state machine.
                              │
-                             │  ╭ ◆ Steering ──────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Ask anything…                                                                               │
-                             │  │                                                                                              │
-                             │  │                                                                                              │
-                             │  │                                                                                              │
+                             │  I'm wiring the actor into the resolver and checking the event loop.▌
+                             │
+                             │
+                             │
+                             │
+                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │  Steer the running turn…                                                                     │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
                              │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

@@ -258,7 +258,10 @@ fn collect_threads(
             thread.title.trim().to_owned()
         };
         let score = if empty {
-            let active = if thread.status == ThreadStatus::Working {
+            let active = if matches!(
+                thread.status,
+                ThreadStatus::Working | ThreadStatus::Steering
+            ) {
                 20
             } else {
                 0

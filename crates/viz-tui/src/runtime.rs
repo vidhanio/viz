@@ -1,37 +1,98 @@
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context, Result};
-use crossterm::event::EventStream;
-use futures_util::StreamExt as _;
-use ratatui::{Terminal, backend::CrosstermBackend};
+use anyhow::Result;
+use crossterm::event::{Event, EventStream};
+use futures_util::{Stream, StreamExt as _};
+use ratatui::{
+    Terminal,
+    backend::{Backend, CrosstermBackend},
+};
 use tokio::task::JoinSet;
 use viz_app::{
-    AppConfig, Drafts, EnvId, ThreadKey,
+    AppConfig, Drafts, EnvId, EnvState, FleetState, ThreadKey,
     protocol::{SendOutcome, ThreadId, methods},
     theme::Appearance,
 };
 use viz_client::{ClientOptions, FleetClient};
 use viz_config::StateRoot;
 
-use crate::{App, Effect, Msg, terminal::TerminalGuard};
+use crate::{App, Effect, LaunchOrigin, Msg, terminal::TerminalGuard};
 
+type Editor = Box<dyn FnMut(&str) -> io::Result<io::Result<String>> + Send>;
+
+struct Loaded {
+    settings: AppConfig,
+    root: StateRoot,
+    drafts: Drafts,
+    fleet: FleetClient,
+}
+
+impl Loaded {
+    fn load(config: Option<&Path>) -> Result<Self> {
+        let settings = AppConfig::load(config)?;
+        let root = StateRoot::load(config)?;
+        let drafts = Drafts::load(&root)?;
+        let fleet = FleetClient::connect_config(config, ClientOptions::default())?;
+        Ok(Self {
+            settings,
+            root,
+            drafts,
+            fleet,
+        })
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Send outcomes mirror the wire payload"
+)]
 enum Done {
     Updated,
-    Sent(ThreadKey, u64, Box<SendOutcome>),
-    Launched(ThreadKey, Option<u64>),
+    Notice(String),
+    Opened {
+        key: ThreadKey,
+        result: Result<(), String>,
+    },
+    Sent {
+        key: ThreadKey,
+        revision: u64,
+        outcome: Result<SendOutcome, String>,
+    },
+    Launched {
+        env: EnvId,
+        origin: LaunchOrigin,
+        key: Result<ThreadKey, String>,
+        revision: Option<u64>,
+    },
+    Answered {
+        key: ThreadKey,
+        request_id: String,
+        outcome: Result<(), String>,
+    },
 }
-struct Runtime {
+
+struct Runtime<B: Backend<Error = io::Error>> {
     fleet: FleetClient,
     drafts: Drafts,
     root: StateRoot,
     app: App,
-    guard: TerminalGuard,
-    terminal: Terminal<CrosstermBackend<io::Stdout>>,
-    jobs: JoinSet<Result<Done>>,
-    // An initial turn retry must address the very same thread on the daemon.
+    guard: Option<TerminalGuard>,
+    editor: Editor,
+    terminal: Terminal<B>,
+    jobs: JoinSet<Done>,
+    // An initial prompt retry must address the very same thread on the daemon.
     launch_ids: BTreeMap<EnvId, ThreadId>,
+    // Tabs whose thread views should remain open.
+    desired: BTreeSet<ThreadKey>,
+    // Only the initial startup handoff may wait for a connection.
+    handoff: bool,
 }
-impl Drop for Runtime {
+
+impl<B: Backend<Error = io::Error>> Drop for Runtime<B> {
     fn drop(&mut self) {
         self.fleet.shutdown();
     }
@@ -40,67 +101,208 @@ impl Drop for Runtime {
 /// Run the interactive fleet shell.
 ///
 /// # Errors
-/// Returns configuration, terminal or startup connection failures.
+/// Returns configuration, terminal, or startup connection failures.
 pub async fn run(
     config: Option<PathBuf>,
     initial_env: EnvId,
     thread: Option<ThreadId>,
     prompt: Option<String>,
 ) -> Result<()> {
-    let path = config.as_deref();
-    let settings = AppConfig::load(path)?;
-    let root = StateRoot::load(path)?;
-    let drafts = Drafts::load(&root)?;
-    let fleet = FleetClient::connect_config(path, ClientOptions::default())?;
-    let appearance = if matches!(
-        terminal_colorsaurus::theme_mode(terminal_colorsaurus::QueryOptions::default()),
-        Ok(terminal_colorsaurus::ThemeMode::Light)
-    ) {
-        Appearance::Light
-    } else {
-        Appearance::Dark
-    };
-    let scheme = settings
+    let loaded = Loaded::load(config.as_deref())?;
+    let appearance = detect_appearance();
+    let guard = TerminalGuard::enter()?;
+    let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let editor: Editor = Box::new(|_text| Ok(Err(io::Error::other("terminal editor unavailable"))));
+    start(
+        loaded,
+        initial_env,
+        thread,
+        prompt,
+        appearance,
+        terminal,
+        EventStream::new(),
+        Some(guard),
+        editor,
+    )
+    .await
+}
+
+/// Run the runtime over injected terminal backend, event stream, and editor
+/// hooks; the integration test seam.
+///
+/// # Errors
+/// Returns configuration, terminal, or startup connection failures.
+#[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the outermost terminal seam injects backend, events, and editor hook"
+)]
+pub async fn run_with<B, S, E>(
+    config: Option<PathBuf>,
+    initial_env: EnvId,
+    thread: Option<ThreadId>,
+    prompt: Option<String>,
+    backend: B,
+    events: S,
+    editor: E,
+) -> Result<()>
+where
+    B: Backend<Error = io::Error> + Send + 'static,
+    S: Stream<Item = io::Result<Event>> + Send + 'static,
+    E: FnMut(&str) -> io::Result<io::Result<String>> + Send + 'static,
+{
+    let loaded = Loaded::load(config.as_deref())?;
+    let terminal = Terminal::new(backend)?;
+    start(
+        loaded,
+        initial_env,
+        thread,
+        prompt,
+        Appearance::Dark,
+        terminal,
+        events,
+        None,
+        Box::new(editor),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup wires loaded state, terminal seam, and editor hook together"
+)]
+async fn start<B, S>(
+    loaded: Loaded,
+    initial_env: EnvId,
+    thread: Option<ThreadId>,
+    prompt: Option<String>,
+    appearance: Appearance,
+    terminal: Terminal<B>,
+    events: S,
+    guard: Option<TerminalGuard>,
+    editor: Editor,
+) -> Result<()>
+where
+    B: Backend<Error = io::Error> + Send + 'static,
+    S: Stream<Item = io::Result<Event>> + Send + 'static,
+{
+    let scheme = loaded
+        .settings
         .theme
         .scheme(appearance)
         .map_err(anyhow::Error::msg)?;
     let app = App::new(initial_env.clone(), &scheme);
-    let guard = TerminalGuard::enter()?;
-    let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut runtime = Runtime {
-        fleet,
+        fleet: loaded.fleet,
+        drafts: loaded.drafts,
+        root: loaded.root,
         app,
-        drafts,
         guard,
+        editor,
         terminal,
-        root,
         jobs: JoinSet::new(),
         launch_ids: BTreeMap::new(),
+        desired: BTreeSet::new(),
+        handoff: false,
     };
-    if let Some(id) = thread {
-        runtime.dispatch(Msg::Open(ThreadKey::new(initial_env, id)))?;
-    } else {
-        runtime.restore();
-    }
-    if let Some(text) = prompt.filter(|text| !text.trim().is_empty()) {
-        runtime.dispatch(Msg::Edited(text))?;
-        runtime.dispatch(Msg::Input(crossterm::event::Event::Key(
-            crossterm::event::KeyCode::Enter.into(),
-        )))?;
-    }
-    runtime.listen().await
+    runtime.startup(initial_env, thread, prompt)?;
+    runtime.listen(events).await
 }
-impl Runtime {
-    async fn listen(&mut self) -> Result<()> {
-        let mut events = EventStream::new();
+
+fn merge_prompt(existing: &str, prompt: &str) -> Option<String> {
+    if existing.is_empty() {
+        Some(prompt.to_owned())
+    } else if existing == prompt
+        || existing
+            .strip_prefix(prompt)
+            .is_some_and(|rest| rest.starts_with('\n'))
+    {
+        None
+    } else {
+        Some(format!("{prompt}\n{existing}"))
+    }
+}
+
+fn is_connected(fleet: &FleetClient, env: &EnvId) -> bool {
+    fleet.state().env(env).is_some_and(EnvState::is_connected)
+}
+
+fn launch_target(app: &App, state: &FleetState) -> Result<(String, Option<String>)> {
+    let selected = app.active().and_then(|key| state.summary(key));
+    let cwd = match selected {
+        Some(summary) => summary.cwd.clone(),
+        None => std::env::current_dir()?.to_string_lossy().into_owned(),
+    };
+    let harness = selected.and_then(|summary| summary.harness.clone());
+    Ok((cwd, harness))
+}
+
+impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
+    fn startup(
+        &mut self,
+        env: EnvId,
+        thread: Option<ThreadId>,
+        prompt: Option<String>,
+    ) -> Result<()> {
+        let prompt = prompt.filter(|text| !text.trim().is_empty());
+        if let Some(id) = thread {
+            let key = ThreadKey::new(env, id);
+            let existing = self.drafts.text(&key).to_owned();
+            if let Some(prompt) = prompt
+                && let Some(merged) = merge_prompt(&existing, &prompt)
+            {
+                let _revision = self.drafts.set_text(&key, merged);
+                self.persist();
+                if !existing.is_empty() {
+                    self.app.notice = "CLI prompt merged with existing draft".into();
+                }
+            }
+            self.handoff = true;
+            let _quit = self.dispatch(Msg::Open(key))?;
+            self.handoff = false;
+            return Ok(());
+        }
+        let existing = self.drafts.new_text(&env).to_owned();
+        let Some(prompt) = prompt else {
+            let _quit = self.dispatch(Msg::Restore(existing))?;
+            return Ok(());
+        };
+        let fresh = existing.is_empty();
+        let merged = if fresh {
+            let _revision = self.drafts.set_new_text(&env, prompt.clone());
+            self.persist();
+            prompt
+        } else if let Some(merged) = merge_prompt(&existing, &prompt) {
+            let _revision = self.drafts.set_new_text(&env, merged.clone());
+            self.persist();
+            self.app.notice = "CLI prompt merged with existing draft".into();
+            merged
+        } else {
+            existing
+        };
+        let _quit = self.dispatch(Msg::Restore(merged))?;
+        if fresh {
+            let _quit = self.dispatch(Msg::StartupLaunch)?;
+        }
+        Ok(())
+    }
+
+    async fn listen<S>(&mut self, events: S) -> Result<()>
+    where
+        S: Stream<Item = io::Result<Event>> + Send + 'static,
+    {
+        let mut events = Box::pin(events);
         let mut changes = self.fleet.subscribe();
         let mut notices = self.fleet.subscribe_notices();
+        let mut notices_open = true;
         loop {
             let state = changes.borrow_and_update().clone();
             let _effects = self.app.reduce(Msg::Refresh, &state);
             let mut geometry = crate::Geometry::default();
+            let app = &self.app;
+            let drafts = &self.drafts;
             self.terminal
-                .draw(|frame| geometry = self.app.view(frame, &state, &self.drafts))?;
+                .draw(|frame| geometry = app.view(frame, &state, drafts))?;
             let _effects = self.app.reduce(Msg::Rendered(geometry), &state);
             let msg = tokio::select! {
                 event = events.next() => match event {
@@ -111,14 +313,21 @@ impl Runtime {
                     change?;
                     continue;
                 }
-                Ok(notice) = notices.recv() => Msg::Notice(notice.notice.message),
-                Some(result) = self.jobs.join_next() => match result? {
+                notice = notices.recv(), if notices_open => match notice {
+                    Ok(notice) => Msg::Notice(notice.notice.message),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Msg::Refresh,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        notices_open = false;
+                        Msg::Refresh
+                    }
+                },
+                Some(result) = self.jobs.join_next() => match result {
                     Ok(done) => {
                         self.completed(done)?;
                         continue;
                     }
                     Err(error) => Msg::Notice(error.to_string()),
-                }
+                },
             };
             if self.dispatch(msg)? {
                 break;
@@ -127,30 +336,79 @@ impl Runtime {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one completion dispatcher translates every typed job result"
+    )]
     fn completed(&mut self, done: Done) -> Result<()> {
         match done {
             Done::Updated => {}
-            Done::Sent(key, revision, outcome) => {
-                if self.drafts.ack_submission(&key, revision) {
+            Done::Notice(text) => self.app.notice = text,
+            Done::Opened { key, result } => match result {
+                Ok(()) => {
+                    if !self.desired.contains(&key) {
+                        self.close(key);
+                    }
+                }
+                Err(error) => {
+                    if self.desired.contains(&key) {
+                        self.app.notice = format!("open thread: {error}");
+                    }
+                }
+            },
+            Done::Sent {
+                key,
+                revision,
+                outcome,
+            } => {
+                if outcome.is_ok() && self.drafts.ack_submission(&key, revision) {
                     if self.app.active() == Some(&key) {
                         self.restore();
                     }
                     self.persist();
                 }
-                if matches!(*outcome, SendOutcome::Steering { .. })
-                    && self.app.active() == Some(&key)
-                {
-                    self.app.notice = "◆ Steering".into();
-                }
+                self.dispatch(Msg::Sent {
+                    key,
+                    revision,
+                    outcome,
+                })?;
             }
-            Done::Launched(key, revision) => {
-                if let Some(revision) = revision
-                    && self.drafts.ack_new_submission(&key.env, revision)
-                {
-                    self.launch_ids.remove(&key.env);
-                    self.persist();
-                }
-                self.dispatch(Msg::Open(key))?;
+            Done::Launched {
+                env,
+                origin,
+                key,
+                revision,
+            } => {
+                let result = match key {
+                    Ok(thread_key) => {
+                        if let Some(revision) = revision
+                            && self.drafts.ack_new_submission(&env, revision)
+                        {
+                            self.persist();
+                        }
+                        if revision.is_some() {
+                            self.launch_ids.remove(&env);
+                        }
+                        Ok(thread_key)
+                    }
+                    Err(error) => Err(error),
+                };
+                self.dispatch(Msg::Launched {
+                    env,
+                    origin,
+                    result,
+                })?;
+            }
+            Done::Answered {
+                key,
+                request_id,
+                outcome,
+            } => {
+                self.dispatch(Msg::Answered {
+                    key,
+                    request_id,
+                    outcome,
+                })?;
             }
         }
         Ok(())
@@ -176,131 +434,279 @@ impl Runtime {
         for effect in self.app.reduce(msg, &self.fleet.state()) {
             match effect {
                 Effect::Quit => return Ok(true),
-                Effect::Save(text) => {
-                    if let Some(key) = self.app.active() {
-                        self.drafts.set_text(key, text);
-                    } else {
-                        self.launch_ids.remove(&self.app.env);
-                        self.drafts.set_new_text(&self.app.env, text);
-                    }
-                    self.persist();
-                }
+                Effect::Save(text) => self.save(text),
                 Effect::Restore => self.restore(),
                 Effect::Editor(text) => {
-                    let edited = self.guard.edit(&text)?;
+                    let edited = match self.guard.as_mut() {
+                        Some(guard) => guard.edit(&text)?,
+                        None => (self.editor)(&text)?,
+                    };
                     self.terminal.clear()?;
-                    self.dispatch(match edited {
+                    let _quit = self.dispatch(match edited {
                         Ok(text) => Msg::Edited(text),
                         Err(error) => Msg::Notice(format!("editor: {error}")),
                     })?;
                 }
-                Effect::Send(key) => self.send(key),
-                Effect::Launch(env) => self.launch(env)?,
-                request @ (Effect::Open(_)
-                | Effect::Close(_)
-                | Effect::Stop(_)
-                | Effect::Older(_)
-                | Effect::Answer(..)) => {
-                    let fleet = self.fleet.clone();
-                    self.jobs.spawn(Self::request(fleet, request));
+                Effect::Send(key) => self.send(key)?,
+                Effect::Open(key) => self.open(key),
+                Effect::Close(key) => self.close(key),
+                Effect::CreateEmptyThread(env) => self.launch_empty(env)?,
+                Effect::LaunchDraft { env, origin } => self.launch_draft(env, origin)?,
+                Effect::Answer(key, request_id, answer) => {
+                    self.answer(key, request_id, answer);
                 }
+                Effect::Stop(key) => self.stop(key),
+                Effect::Older(key) => self.older(key),
             }
         }
         Ok(false)
     }
 
-    fn send(&mut self, key: ThreadKey) {
-        if let Some(submission) = self.drafts.begin_submission(&key) {
-            let fleet = self.fleet.clone();
-            self.jobs.spawn(async move {
-                fleet.wait_connected(&key.env).await?;
-                let revision = submission.revision;
-                let outcome = fleet
-                    .send(&key.env, submission.into_prompt_submission(key.id.clone()))
-                    .await?;
-                Ok(Done::Sent(key, revision, Box::new(outcome)))
-            });
+    fn save(&mut self, text: String) {
+        if let Some(key) = self.app.active().cloned() {
+            if self.drafts.text(&key) == text {
+                return;
+            }
+            let _revision = self.drafts.set_text(&key, text);
+        } else {
+            let env = self.app.env.clone();
+            if self.drafts.new_text(&env) == text {
+                return;
+            }
+            self.launch_ids.remove(&env);
+            let _revision = self.drafts.set_new_text(&env, text);
         }
+        self.persist();
     }
 
-    async fn request(fleet: FleetClient, effect: Effect) -> Result<Done> {
-        match effect {
-            Effect::Open(key) => {
-                fleet.wait_connected(&key.env).await?;
-                fleet.open_thread(&key).await?;
-            }
-            Effect::Close(key) => fleet.close_thread(&key).await?,
-            Effect::Older(key) => {
-                fleet.load_older(&key).await?;
-            }
-            Effect::Stop(key) => {
-                fleet
-                    .client(&key.env)
-                    .context("unknown environment")?
-                    .stop(key.id)
-                    .await?;
-            }
-            Effect::Answer(key, request_id, answer) => {
-                fleet
-                    .call(
-                        &key.env,
-                        methods::QuestionAnswer {
-                            thread_id: key.id,
-                            request_id,
-                            answer,
-                        },
-                    )
-                    .await?;
-            }
-            Effect::Send(_)
-            | Effect::Launch(_)
-            | Effect::Save(_)
-            | Effect::Restore
-            | Effect::Editor(_)
-            | Effect::Quit => anyhow::bail!("invalid network effect"),
+    fn send(&mut self, key: ThreadKey) -> Result<()> {
+        if !is_connected(&self.fleet, &key.env) {
+            let _quit = self.dispatch(Msg::Sent {
+                key: key.clone(),
+                revision: 0,
+                outcome: Err(format!("@{} is disconnected", key.env)),
+            })?;
+            return Ok(());
         }
-        Ok(Done::Updated)
-    }
-
-    fn launch(&mut self, env: EnvId) -> Result<()> {
+        let Some(submission) = self.drafts.begin_submission(&key) else {
+            let _quit = self.dispatch(Msg::Sent {
+                key,
+                revision: 0,
+                outcome: Err("empty draft".into()),
+            })?;
+            return Ok(());
+        };
+        let revision = submission.revision;
+        let prompt = submission.into_prompt_submission(key.id.clone());
         let fleet = self.fleet.clone();
-        let state = fleet.state();
-        let selected = self.app.active().and_then(|key| state.summary(key));
-        let cwd = if let Some(summary) = selected {
-            summary.cwd.clone()
-        } else {
-            std::env::current_dir()?.to_string_lossy().into_owned()
-        };
-        let harness = selected.and_then(|summary| summary.harness.clone());
-        let submission = if self.app.active().is_none() {
-            self.drafts.begin_new_submission(&env)
-        } else {
-            None
-        };
-        let thread_id = submission
-            .as_ref()
-            .map(|_| self.launch_ids.entry(env.clone()).or_default().clone());
+        let env = key.env.clone();
         self.jobs.spawn(async move {
-            fleet.wait_connected(&env).await?;
-            let revision = submission.as_ref().map(|draft| draft.revision);
+            let outcome = fleet
+                .send(&env, prompt)
+                .await
+                .map_err(|error| error.to_string());
+            Done::Sent {
+                key,
+                revision,
+                outcome,
+            }
+        });
+        Ok(())
+    }
+
+    fn open(&mut self, key: ThreadKey) {
+        self.desired.insert(key.clone());
+        let fleet = self.fleet.clone();
+        let wait = self.handoff && !is_connected(&self.fleet, &key.env);
+        self.jobs.spawn(async move {
+            if wait && let Err(error) = fleet.wait_connected(&key.env).await {
+                return Done::Opened {
+                    key,
+                    result: Err(error.to_string()),
+                };
+            }
+            let result = fleet
+                .open_thread(&key)
+                .await
+                .map_err(|error| error.to_string());
+            Done::Opened { key, result }
+        });
+    }
+
+    fn close(&mut self, key: ThreadKey) {
+        self.desired.remove(&key);
+        let fleet = self.fleet.clone();
+        self.jobs.spawn(async move {
+            let _result = fleet.close_thread(&key).await;
+            Done::Updated
+        });
+    }
+
+    fn launch_empty(&mut self, env: EnvId) -> Result<()> {
+        let state = self.fleet.state();
+        let (cwd, harness) = launch_target(&self.app, &state)?;
+        let fleet = self.fleet.clone();
+        self.jobs.spawn(async move {
             let request = methods::ThreadLaunch {
                 cwd,
                 parent: None,
-                thread_id,
-                turn_id: submission.as_ref().map(|draft| draft.turn_id.clone()),
+                thread_id: None,
+                turn_id: None,
                 title: None,
                 worktree_branch: None,
                 harness,
                 settings: viz_app::protocol::ThreadSettings::default(),
-                prompt: submission.as_ref().map(|draft| draft.text.clone()),
-                attachments: submission.map_or_else(Vec::new, |draft| draft.attachments),
+                prompt: None,
+                attachments: Vec::new(),
             };
-            let detail = fleet.call(&env, request).await?;
-            Ok(Done::Launched(
-                ThreadKey::new(env, detail.summary.id),
-                revision,
-            ))
+            let key = fleet
+                .call(&env, request)
+                .await
+                .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
+                .map_err(|error| error.to_string());
+            Done::Launched {
+                env,
+                origin: LaunchOrigin::NewThread,
+                key,
+                revision: None,
+            }
         });
         Ok(())
+    }
+
+    fn launch_draft(&mut self, env: EnvId, origin: LaunchOrigin) -> Result<()> {
+        let Some(submission) = self.drafts.begin_new_submission(&env) else {
+            let _quit = self.dispatch(Msg::Launched {
+                env,
+                origin,
+                result: Err("empty draft".into()),
+            })?;
+            return Ok(());
+        };
+        let revision = submission.revision;
+        let thread_id = Some(self.launch_ids.entry(env.clone()).or_default().clone());
+        let turn_id = submission.turn_id;
+        let prompt = submission.text;
+        let attachments = submission.attachments;
+        let state = self.fleet.state();
+        let (cwd, harness) = launch_target(&self.app, &state)?;
+        let fleet = self.fleet.clone();
+        let wait = origin == LaunchOrigin::Startup;
+        self.jobs.spawn(async move {
+            if wait && let Err(error) = fleet.wait_connected(&env).await {
+                return Done::Launched {
+                    env,
+                    origin,
+                    key: Err(error.to_string()),
+                    revision: Some(revision),
+                };
+            }
+            let request = methods::ThreadLaunch {
+                cwd,
+                parent: None,
+                thread_id,
+                turn_id: Some(turn_id),
+                title: None,
+                worktree_branch: None,
+                harness,
+                settings: viz_app::protocol::ThreadSettings::default(),
+                prompt: Some(prompt),
+                attachments,
+            };
+            let key = fleet
+                .call(&env, request)
+                .await
+                .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
+                .map_err(|error| error.to_string());
+            Done::Launched {
+                env,
+                origin,
+                key,
+                revision: Some(revision),
+            }
+        });
+        Ok(())
+    }
+
+    fn answer(
+        &mut self,
+        key: ThreadKey,
+        request_id: viz_app::protocol::RequestId,
+        answer: viz_app::protocol::QuestionAnswer,
+    ) {
+        let fleet = self.fleet.clone();
+        let request_id_string = request_id.to_string();
+        self.jobs.spawn(async move {
+            let outcome = fleet
+                .call(
+                    &key.env,
+                    methods::QuestionAnswer {
+                        thread_id: key.id.clone(),
+                        request_id,
+                        answer,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string());
+            Done::Answered {
+                key,
+                request_id: request_id_string,
+                outcome,
+            }
+        });
+    }
+
+    fn stop(&mut self, key: ThreadKey) {
+        let fleet = self.fleet.clone();
+        self.jobs.spawn(async move {
+            match fleet
+                .call(&key.env, methods::ThreadStop { id: key.id.clone() })
+                .await
+            {
+                Ok(()) => Done::Updated,
+                Err(error) => Done::Notice(format!("stop turn: {error}")),
+            }
+        });
+    }
+
+    fn older(&mut self, key: ThreadKey) {
+        let fleet = self.fleet.clone();
+        self.jobs.spawn(async move {
+            match fleet.load_older(&key).await {
+                Ok(_has_more) => Done::Updated,
+                Err(error) => Done::Notice(format!("load older: {error}")),
+            }
+        });
+    }
+}
+
+fn detect_appearance() -> Appearance {
+    if matches!(
+        terminal_colorsaurus::theme_mode(terminal_colorsaurus::QueryOptions::default()),
+        Ok(terminal_colorsaurus::ThemeMode::Light)
+    ) {
+        Appearance::Light
+    } else {
+        Appearance::Dark
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_prompt;
+
+    #[test]
+    fn cli_prompt_merge_is_deterministic_and_idempotent() {
+        assert_eq!(merge_prompt("", "review"), Some("review".to_owned()));
+        assert_eq!(
+            merge_prompt("saved work", "review"),
+            Some("review\nsaved work".to_owned())
+        );
+        assert_eq!(merge_prompt("review", "review"), None);
+        assert_eq!(merge_prompt("review\nsaved work", "review"), None);
+        assert_eq!(
+            merge_prompt("review old", "review"),
+            Some("review\nreview old".to_owned())
+        );
     }
 }

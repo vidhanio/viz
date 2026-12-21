@@ -1,33 +1,56 @@
+#![expect(
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "snapshot tests assert against known fixture colors and states"
+)]
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 use viz_app::{
     Drafts, Fixture,
-    theme::{Appearance, Scheme},
+    theme::{Appearance, LEGIBLE, Rgba, Scheme},
 };
 use viz_tui::{App, Msg};
 
-fn scene(width: u16, height: u16, overlay: Option<Msg>) -> String {
-    let fixture = Fixture::new();
-    let mut app = App::new(fixture.local_env, &Scheme::default_for(Appearance::Dark));
+fn fixture_app(fixture: &Fixture, appearance: Appearance) -> App {
+    let mut app = App::new(fixture.local_env.clone(), &Scheme::default_for(appearance));
     for key in [
         fixture.active_key.clone(),
-        fixture.studio_child_key,
-        fixture.active_key,
+        fixture.studio_child_key.clone(),
+        fixture.active_key.clone(),
     ] {
         let _effects = app.reduce(Msg::Open(key), &fixture.fleet);
     }
-    if let Some(msg) = overlay {
-        let _effects = app.reduce(msg, &fixture.fleet);
-    }
+    app
+}
+
+fn render_buffer(app: &App, fixture: &Fixture, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal
         .draw(|frame| {
-            app.view(frame, &fixture.fleet, &Drafts::new());
+            let _geometry = app.view(frame, &fixture.fleet, &Drafts::new());
         })
         .expect("render");
-    terminal
-        .backend()
-        .buffer()
+    terminal.backend().buffer().clone()
+}
+
+fn scene(width: u16, height: u16, overlay: Option<Msg>) -> String {
+    scene_with_appearance(width, height, overlay, Appearance::Dark)
+}
+
+fn scene_with_appearance(
+    width: u16,
+    height: u16,
+    overlay: Option<Msg>,
+    appearance: Appearance,
+) -> String {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, appearance);
+    if let Some(msg) = overlay {
+        let _effects = app.reduce(msg, &fixture.fleet);
+    }
+    let buffer = render_buffer(&app, &fixture, width, height);
+    buffer
         .content
         .chunks(usize::from(width))
         .map(|row| {
@@ -40,33 +63,53 @@ fn scene(width: u16, height: u16, overlay: Option<Msg>) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+const fn ctrl(ch: char) -> Msg {
+    Msg::Input(Event::Key(KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::CONTROL,
+    )))
+}
+
 #[test]
 fn wide_dual_dock() {
     insta::assert_snapshot!(scene(180, 48, None));
 }
+
 #[test]
 fn standard_layout() {
     insta::assert_snapshot!(scene(130, 40, None));
 }
+
 #[test]
 fn narrow_layout() {
     insta::assert_snapshot!(scene(92, 30, None));
 }
+
+#[test]
+fn narrow_sidebar_drawer_open() {
+    insta::assert_snapshot!(scene(92, 30, Some(ctrl('b'))));
+}
+
+#[test]
+fn ctrl_b_toggles_docked_sidebar_visibility() {
+    let visible = scene(130, 40, None);
+    assert!(visible.contains("Filter"));
+    let hidden = scene(130, 40, Some(ctrl('b')));
+    assert!(!hidden.contains("Filter"));
+    assert!(hidden.contains("Start") || hidden.contains("Refactor"));
+}
+
 #[test]
 fn command_palette_open() {
-    insta::assert_snapshot!(scene(
-        130,
-        40,
-        Some(Msg::Input(Event::Key(KeyEvent::new(
-            KeyCode::Char('p'),
-            KeyModifiers::CONTROL
-        ))))
-    ));
+    insta::assert_snapshot!(scene(130, 40, Some(ctrl('p'))));
 }
+
 #[test]
 fn elicitation_form_open() {
     insta::assert_snapshot!(scene(130, 40, Some(Msg::Refresh)));
 }
+
 #[test]
 fn keybindings_help_open() {
     insta::assert_snapshot!(scene(
@@ -74,4 +117,65 @@ fn keybindings_help_open() {
         40,
         Some(Msg::Input(Event::Key(KeyCode::F(1).into())))
     ));
+}
+
+#[test]
+fn light_and_dark_labels_meet_legible_contrast() {
+    for appearance in [Appearance::Light, Appearance::Dark] {
+        let fixture = Fixture::new();
+        let scheme = Scheme::default_for(appearance);
+        let idle = App::new(fixture.local_env.clone(), &scheme);
+        let buffer = render_buffer(&idle, &fixture, 130, 40);
+        assert_label_contrast(&buffer, "send", appearance);
+        assert_label_contrast(&buffer, "Start", appearance);
+
+        let busy = fixture_app(&fixture, appearance);
+        let buffer = render_buffer(&busy, &fixture, 130, 40);
+        assert_label_contrast(&buffer, "steer", appearance);
+        assert_label_contrast(&buffer, "Steer", appearance);
+    }
+}
+
+fn assert_label_contrast(buffer: &Buffer, needle: &str, appearance: Appearance) {
+    let area = buffer.area;
+    for row in area.y..area.bottom() {
+        let line: String = (area.x..area.right())
+            .map(|column| buffer[(column, row)].symbol())
+            .collect();
+        let Some(byte) = line.find(needle) else {
+            continue;
+        };
+        let end = byte + needle.len();
+        let mut offset = 0;
+        let mut checked = 0;
+        for column in area.x..area.right() {
+            let symbol = buffer[(column, row)].symbol();
+            let start = offset;
+            offset += symbol.len();
+            if start < byte || offset > end {
+                continue;
+            }
+            let cell = &buffer[(column, row)];
+            let fg = rgb(cell.fg);
+            let bg = rgb(cell.bg);
+            let contrast = fg.contrast(bg);
+            assert!(
+                contrast >= LEGIBLE,
+                "{appearance:?} label {needle:?} cell {symbol:?} contrast {contrast:.2} < {LEGIBLE} (fg={:?}, bg={:?})",
+                cell.fg,
+                cell.bg
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, needle.chars().count());
+        return;
+    }
+    panic!("label {needle:?} missing from {appearance:?}-mode frame");
+}
+
+fn rgb(color: Color) -> Rgba {
+    match color {
+        Color::Rgb(red, green, blue) => Rgba::from_srgb8([red, green, blue]),
+        other => panic!("expected an exact RGB role, got {other:?}"),
+    }
 }

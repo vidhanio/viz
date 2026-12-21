@@ -25,14 +25,20 @@ impl AttentionRollup {
         Self {
             waiting_question: match status {
                 ThreadStatus::WaitingQuestion => 1,
-                ThreadStatus::Idle | ThreadStatus::Working | ThreadStatus::Error => 0,
+                ThreadStatus::Idle
+                | ThreadStatus::Working
+                | ThreadStatus::Steering
+                | ThreadStatus::Error => 0,
             },
             error: match status {
                 ThreadStatus::Error => 1,
-                ThreadStatus::Idle | ThreadStatus::Working | ThreadStatus::WaitingQuestion => 0,
+                ThreadStatus::Idle
+                | ThreadStatus::Working
+                | ThreadStatus::Steering
+                | ThreadStatus::WaitingQuestion => 0,
             },
             working: match status {
-                ThreadStatus::Working => 1,
+                ThreadStatus::Working | ThreadStatus::Steering => 1,
                 ThreadStatus::Idle | ThreadStatus::WaitingQuestion | ThreadStatus::Error => 0,
             },
             unread: if unread { 1 } else { 0 },

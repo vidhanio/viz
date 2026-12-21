@@ -2,8 +2,9 @@ use std::{collections::HashSet, fmt::Write as _};
 
 use viz_app::{
     AttentionRollup, EnvId, FleetState, ThreadKey, ThreadNode, TreeFilter, WorkspaceTree,
-    protocol::ThreadStatus,
+    protocol::{ThreadStatus, TurnId},
 };
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
     Env(EnvId),
@@ -11,20 +12,27 @@ pub enum Target {
     Thread(ThreadKey),
     Heading,
 }
+
 #[derive(Debug)]
 pub struct Row {
     pub text: String,
     pub target: Target,
+    pub steering: bool,
 }
+
 #[derive(Default, Debug)]
 pub struct Sidebar {
     pub query: String,
     pub index: usize,
-    pub steering: Option<ThreadKey>,
     pub folded: HashSet<Target>,
 }
+
 impl Sidebar {
-    pub fn rows(&self, fleet: &FleetState) -> Vec<Row> {
+    pub fn rows<'a>(
+        &self,
+        fleet: &'a FleetState,
+        steering: &'a std::collections::BTreeMap<ThreadKey, TurnId>,
+    ) -> Vec<Row> {
         let mut rows = Vec::new();
         for env in WorkspaceTree::filtered(fleet, &TreeFilter::with_query(&self.query)).envs {
             if self.section(
@@ -39,13 +47,16 @@ impl Sidebar {
                 rows.push(Row {
                     text: "BOTS".into(),
                     target: Target::Heading,
+                    steering: false,
                 });
             }
             for bot in env.bots {
+                let is_steering =
+                    bot.status == ThreadStatus::Steering || steering.contains_key(&bot.home);
                 rows.push(Row {
                     text: format!(
                         " {} {}",
-                        if self.steering.as_ref() == Some(&bot.home) {
+                        if is_steering {
                             "◆"
                         } else {
                             glyph(bot.status, bot.unread)
@@ -53,12 +64,14 @@ impl Sidebar {
                         bot.info.name
                     ),
                     target: Target::Thread(bot.home),
+                    steering: is_steering,
                 });
-                self.children(&mut rows, &bot.children, "  ");
+                children(&mut rows, &bot.children, "  ", steering);
             }
             rows.push(Row {
                 text: "REPOSITORIES".into(),
                 target: Target::Heading,
+                steering: false,
             });
             for repo in env.repos {
                 if !self.section(
@@ -67,7 +80,7 @@ impl Sidebar {
                     &repo.label,
                     repo.attention,
                 ) {
-                    self.children(&mut rows, &repo.threads, "");
+                    children(&mut rows, &repo.threads, "", steering);
                 }
             }
         }
@@ -94,42 +107,55 @@ impl Sidebar {
                 let _written = write!(text, " {symbol}{count}");
             }
         }
-        rows.push(Row { text, target });
+        rows.push(Row {
+            text,
+            target,
+            steering: false,
+        });
         folded
     }
+}
 
-    fn children(&self, rows: &mut Vec<Row>, nodes: &[ThreadNode], indent: &str) {
-        for (index, node) in nodes.iter().enumerate() {
-            let connector = if indent.is_empty() {
-                " "
-            } else if index + 1 == nodes.len() {
-                "└"
-            } else {
-                "├"
-            };
-            let badge = node
-                .badge()
-                .map(|name| format!("{name} "))
-                .unwrap_or_default();
-            rows.push(Row {
-                text: format!(
-                    "{indent}{connector}{} {badge}{}",
-                    if self.steering.as_ref() == Some(&node.key) {
-                        "◆"
-                    } else {
-                        glyph(node.status, node.summary.unread)
-                    },
-                    node.title()
-                ),
-                target: Target::Thread(node.key.clone()),
-            });
-            self.children(rows, &node.children, &format!("{indent}  "));
-        }
+fn children(
+    rows: &mut Vec<Row>,
+    nodes: &[ThreadNode],
+    indent: &str,
+    steering: &std::collections::BTreeMap<ThreadKey, TurnId>,
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let connector = if indent.is_empty() {
+            " "
+        } else if index + 1 == nodes.len() {
+            "└"
+        } else {
+            "├"
+        };
+        let badge = node
+            .badge()
+            .map(|name| format!("{name} "))
+            .unwrap_or_default();
+        let is_steering = node.status == ThreadStatus::Steering || steering.contains_key(&node.key);
+        rows.push(Row {
+            text: format!(
+                "{indent}{connector}{} {badge}{}",
+                if is_steering {
+                    "◆"
+                } else {
+                    glyph(node.status, node.summary.unread)
+                },
+                node.title()
+            ),
+            target: Target::Thread(node.key.clone()),
+            steering: is_steering,
+        });
+        children(rows, &node.children, &format!("{indent}  "), steering);
     }
 }
+
 const fn glyph(status: ThreadStatus, unread: bool) -> &'static str {
     match status {
         ThreadStatus::Working => "●",
+        ThreadStatus::Steering => "◆",
         ThreadStatus::WaitingQuestion => "?",
         ThreadStatus::Error => "!",
         ThreadStatus::Idle if unread => "•",

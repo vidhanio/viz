@@ -72,6 +72,9 @@ pub enum ThreadStatus {
     Idle,
     /// A turn is actively executing.
     Working,
+    /// A pending steer turn will replace the active turn at its next safe
+    /// cancellation boundary.
+    Steering,
     /// The harness is blocked on a pending [`Question`].
     WaitingQuestion,
     /// The most recent turn ended in an error.
@@ -235,7 +238,8 @@ impl ThreadLiveState {
     pub const fn status(&self) -> ThreadStatus {
         match self {
             Self::Idle => ThreadStatus::Idle,
-            Self::Working | Self::Steering => ThreadStatus::Working,
+            Self::Working => ThreadStatus::Working,
+            Self::Steering => ThreadStatus::Steering,
             Self::WaitingQuestion { .. } => ThreadStatus::WaitingQuestion,
             Self::Error => ThreadStatus::Error,
         }

@@ -1,0 +1,34 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: "scene(92, 30, Some(ctrl('b')))"
+---
+  viz  ▌ @local  ! Refactor session … │ @studio    Peer review reso… Ready  │  ● 2/2 online
+────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ ▏                                 │
+                                     │
+ ⌄ @local ?1 ●2 •2                   │
+ BOTS                                │
+  • Maya                             │
+ REPOSITORIES                        │
+ ⌄ viz ?1 ●2                         │
+  ? Refactor session resolver        │
+   ├● @studio Peer review resolver   │ed
+   └· Extract parser state machine   │
+     └· Write parser tests           │thr_01900000  completed
+  ● Fix flaky steering test          │h tests passing.
+ ⌄ rune                              │
+ ⌄ notes •1                          │
+  • Document context panel           │
+ ⌄ @studio                           │
+ REPOSITORIES                        │
+ ⌄ infra                             │
+  · Studio deployment                │
+                                     │extracted state machine.
+                                     │
+                                     │er and checking the event loop.▌
+                                     │───────────────────────────────────────────────────╮
+                                     │                                                   │
+                                     │ady                   Enter  steer   Ctrl+P    F1  │
+                                     │───────────────────────────────────────────────────╯
+                                     │
+ @local  viz / refactor-session-resolver  │  Sidebar        ^B Sidebar  ^] Context  ^Q Quit

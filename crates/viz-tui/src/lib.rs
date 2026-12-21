@@ -9,9 +9,9 @@ mod sidebar;
 mod terminal;
 mod view;
 pub use app::App;
-pub use effect::Effect;
+pub use effect::{Effect, LaunchOrigin};
 pub use msg::Msg;
-pub use runtime::run;
+pub use runtime::{run, run_with};
 #[cfg(test)]
 mod tests;
 pub use view::Geometry;

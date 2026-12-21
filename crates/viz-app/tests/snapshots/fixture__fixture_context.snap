@@ -11,6 +11,7 @@ ThreadContext {
             "thr_01900000-0000-7000-8000-000000000001",
         ),
     },
+    status: WaitingQuestion,
     plan: [
         PlanEntry {
             content: "Inspect the resolver",

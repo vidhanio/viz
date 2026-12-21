@@ -4,48 +4,48 @@ expression: "scene(180, 48, None)"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                                                                             Ready  │  ● 2/2 online
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B                 │  ── user  ·  completed ──                                                                                  │ CONTEXT
+ ⌕ Filter   Ctrl+B                 │  ▌ Refactor the session resolver and add tests                                                             │ CONTEXT
                                    │                                                                                                            │
- ⌄ @local ?1 ●2 •2                 │  ▌ You   Refactor the session resolver and add tests                                                       │ PLAN   1/3
+ ⌄ @local ?1 ●2 •2                 │  · Let me inspect the resolver first.                                                                      │ PLAN   1/3
  BOTS                              │                                                                                                            │  ✓  Inspect the resolver
-  • Maya                           │  Thinking  ·  Let me inspect the resolver first.                                                           │  ●  Extract the pure state
- REPOSITORIES                      │                                                                                                            │ machine
- ⌄ viz ?1 ●2                       │  Plan  ·  1/3                                                                                              │  ○  Add regression tests
-  ? Refactor session resolver      │   ✓  Inspect the resolver                                                                                  │
-   ├● @studio Peer review resolver │   ●  Extract the pure state machine                                                                        │ SESSION
-   └· Extract parser state machine │   ○  Add regression tests                                                                                  │ Harness   claude
-     └· Write parser tests         │                                                                                                            │ Model     claude-opus-4
-  ● Fix flaky steering test        │  ◇ edit   Edit executor.rs   ·   done                                                                      │ Thinking  high
- ⌄ rune                            │                                                                                                            │ Worktree
- ⌄ notes •1                        │  ◇ bash   Run tests   ·   done                                                                             │ refactor-session-resolver
-  • Document context panel         │                                                                                                            │
- ⌄ @studio                         │  ↳ Extract parser state machine  ·  @thr_01900000  completed                                               │ PRESENCE
- REPOSITORIES                      │  Parser state machine extracted with tests passing.                                                        │ ● Ready
- ⌄ infra                           │                                                                                                            │
-  · Studio deployment              │  ── user  ·  failed ──                                                                                     │
-                                   │                                                                                                            │
+  • Maya                           │  Plan  ·  1/3                                                                                              │  ●  Extract the pure state
+ REPOSITORIES                      │   ✓  Inspect the resolver                                                                                  │ machine
+ ⌄ viz ?1 ●2                       │   ●  Extract the pure state machine                                                                        │  ○  Add regression tests
+  ? Refactor session resolver      │   ○  Add regression tests                                                                                  │
+   ├● @studio Peer review resolver │                                                                                                            │ SESSION
+   └· Extract parser state machine │  ◇ edit   Edit executor.rs   ·   done                                                                      │ Status    WaitingQuestion
+     └· Write parser tests         │    Applied 1 hunk                                                                                          │ Harness   claude
+  ● Fix flaky steering test        │                                                                                                            │ Model     claude-opus-4
+ ⌄ rune                            │  ◇ bash   Run tests   ·   done                                                                             │ Thinking  high
+ ⌄ notes •1                        │    running 14 tests                                                                                        │ Worktree
+  • Document context panel         │    test result: ok. 14 passed; 0 failed                                                                    │ refactor-session-resolver
+ ⌄ @studio                         │                                                                                                            │
+ REPOSITORIES                      │  ↳ Extract parser state machine  ·  @thr_01900000  completed                                               │ PRESENCE
+ ⌄ infra                           │    Parser state machine extracted with tests passing.                                                      │ ● Ready
+  · Studio deployment              │                                                                                                            │
                                    │  ▌ Run the migration check  ·  failed                                                                      │
                                    │                                                                                                            │
                                    │  harness exited with status 1                                                                              │
-                                   │  ── user  ·  running ──                                                                                    │
                                    │                                                                                                            │
-                                   │  ▌ You   Continue with resolver wiring                                                                     │
+                                   │  ▌ Continue with resolver wiring                                                                           │
                                    │                                                                                                            │
-                                   │  Thinking  ·  Next I will wire the actor to the extracted state machine.                                   │
+                                   │  · Next I will wire the actor to the extracted state machine.                                              │
                                    │                                                                                                            │
-                                   │  I'm wiring the actor into the resolver and checking the event loop.                                       │
-                                   │                                                                                                            │
+                                   │  I'm wiring the actor into the resolver and checking the event loop.▌                                      │
                                    │                                                                                                            │
                                    │                                                                                                            │
                                    │                                                                                                            │
                                    │                                                                                                            │
                                    │                                                                                                            │
                                    │                                                                                                            │
-                                   │  ╭ ◆ Steering ──────────────────────────────────────────────────────────────────────────────────────────╮  │
-                                   │  │  Ask anything…                                                                                       │  │
-                                   │  │                                                                                                      │  │
-                                   │  │                                                                                                      │  │
-                                   │  │                                                                                                      │  │
+                                   │                                                                                                            │
+                                   │                                                                                                            │
+                                   │                                                                                                            │
+                                   │                                                                                                            │
+                                   │                                                                                                            │
+                                   │                                                                                                            │
+                                   │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────────────╮  │
+                                   │  │  Steer the running turn…                                                                             │  │
                                    │  │ claude · claude-opus-4 · high   Ready                                   Enter  steer   Ctrl+P    F1  │  │
                                    │  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯  │
                                    │                                                                                                            │

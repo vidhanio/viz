@@ -1019,7 +1019,7 @@ fn refusals_and_turn_status_helpers() {
         question: sample_question(),
     };
     assert_eq!(waiting.status(), ThreadStatus::WaitingQuestion);
-    assert_eq!(ThreadLiveState::Steering.status(), ThreadStatus::Working);
+    assert_eq!(ThreadLiveState::Steering.status(), ThreadStatus::Steering);
 }
 
 #[test]

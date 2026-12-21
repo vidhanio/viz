@@ -630,6 +630,30 @@ async fn thread_live_applies_question_options_and_commands() {
         .push_thread(
             &thread_id,
             ThreadEvent::Live {
+                state: ThreadLiveState::Steering,
+                presence: HarnessPresence::Ready,
+                available_options: None,
+                commands: None,
+            },
+        )
+        .await;
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some_and(|view| {
+            view.detail().summary.status == ThreadStatus::Steering
+                && view.detail().pending_question.is_none()
+        })
+    })
+    .await;
+    {
+        let view = state.workspace.thread(&thread_id).expect("view");
+        assert_eq!(view.detail().summary.status, ThreadStatus::Steering);
+        assert_eq!(view.detail().available_options, options);
+        assert_eq!(view.detail().commands, commands);
+    }
+    control
+        .push_thread(
+            &thread_id,
+            ThreadEvent::Live {
                 state: ThreadLiveState::Idle,
                 presence: HarnessPresence::Ready,
                 available_options: None,

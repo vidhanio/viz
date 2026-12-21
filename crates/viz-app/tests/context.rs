@@ -516,3 +516,25 @@ fn streaming_overlay_does_not_add_fake_subagents_or_queue_sections() {
     assert!(!bot.discord_connected);
     assert!(bot.next_timer.is_some());
 }
+
+#[test]
+fn context_preserves_live_steering_status() {
+    let fixture = fixture::Fixture::new();
+    let mut fleet = fixture.fleet.clone();
+    let env = fleet
+        .envs
+        .iter_mut()
+        .find(|env| env.id == fixture.local_env)
+        .expect("local env");
+    let mut snapshot = env.workspace.snapshot().expect("snapshot").clone();
+    snapshot
+        .threads
+        .iter_mut()
+        .find(|thread| thread.id == fixture.active_key.id)
+        .expect("active summary")
+        .status = ThreadStatus::Steering;
+    env.workspace = Workspace::from_snapshot(snapshot);
+    let context =
+        ThreadContext::project(&fleet, &fixture.active_key, &[]).expect("steering context");
+    assert_eq!(context.status, ThreadStatus::Steering);
+}
