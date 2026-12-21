@@ -260,6 +260,18 @@ impl StateRoot {
     }
 }
 
+/// Names under [`StateRoot`] reserved for shared state, never environment
+/// directories.
+const RESERVED_STATE_DIRS: &[&str] = &["worktrees", "bots", "probe", "client", "logs"];
+
+/// Returns the reserved state sibling name matching `name`, if any.
+pub fn reserved_state_name(name: &str) -> Option<&'static str> {
+    RESERVED_STATE_DIRS
+        .iter()
+        .copied()
+        .find(|reserved| *reserved == name)
+}
+
 /// Locates viz's per-user runtime directory (`$XDG_RUNTIME_DIR/viz`, or
 /// `/run/user/<uid>/viz` on Linux), falling back to the state directory.
 /// Debug builds use the isolated `viz-dev` channel unless `VIZ_LIVE=1`.

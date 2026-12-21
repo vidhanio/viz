@@ -267,21 +267,11 @@ pub fn stop_process(identity: ProcessIdentity, config_path: &Path, grace: Durati
     }
     let _ignored = send_group_signal(identity.pid, libc::SIGTERM);
     let deadline = Instant::now() + grace;
-    let mut confirmed_exit = false;
-    loop {
-        match identity.ownership(config_path) {
-            Ownership::Owned => {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Ownership::Exited => {
-                confirmed_exit = true;
-                break;
-            }
-            Ownership::Mismatch => break,
+    while identity.ownership(config_path) == Ownership::Owned {
+        if Instant::now() >= deadline {
+            break;
         }
+        thread::sleep(Duration::from_millis(25));
     }
     if identity.ownership(config_path) == Ownership::Owned {
         // Re-verified owned immediately before escalating to SIGKILL.
@@ -295,14 +285,8 @@ pub fn stop_process(identity: ProcessIdentity, config_path: &Path, grace: Durati
             Ownership::Owned => {
                 bail!("process group {} did not exit after SIGKILL", identity.pid);
             }
-            Ownership::Exited => confirmed_exit = true,
-            Ownership::Mismatch => {}
+            Ownership::Exited | Ownership::Mismatch => {}
         }
-    }
-    if confirmed_exit {
-        // Best-effort group kill so descendants in the confirmed owned
-        // daemon's process group do not linger after the leader exits.
-        let _ignored = send_group_signal(identity.pid, libc::SIGKILL);
     }
     Ok(())
 }

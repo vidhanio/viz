@@ -1,12 +1,15 @@
-use std::io::{self, Write as _};
+use std::{
+    collections::HashMap,
+    io::{self, Write as _},
+};
 
 use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
     ChildSummary, Entry, EntryData, EntryPage, HarnessInfo, HarnessOption, HarnessProbeState,
     Knowledge, OptionCategory, OptionChoice, OptionKind, PlanStatus, Question, SearchHit,
-    SendOutcome, SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary,
-    UsageStatus, WaitOutcome,
+    SendOutcome, SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnId, TurnOutcome,
+    TurnSummary, UsageStatus, WaitOutcome,
 };
 
 use crate::error::Result;
@@ -54,10 +57,85 @@ impl Output {
         if self.json {
             Self::write_json(page)
         } else {
-            page.entries.write_text(&mut io::stdout().lock())?;
+            write_entry_page(page, &mut io::stdout().lock())?;
             Ok(())
         }
     }
+}
+
+struct PageTurn<'a> {
+    turn_id: Option<&'a TurnId>,
+    summary: Option<&'a TurnSummary>,
+    entries: Vec<&'a Entry>,
+}
+
+impl PageTurn<'_> {
+    fn contains(&self, id: &TurnId) -> bool {
+        self.turn_id == Some(id) || self.summary.is_some_and(|summary| &summary.id == id)
+    }
+}
+
+fn page_turns<'a>(entries: &'a [Entry], turns: &'a [TurnSummary]) -> Vec<PageTurn<'a>> {
+    let summaries: HashMap<&TurnId, &TurnSummary> =
+        turns.iter().map(|summary| (&summary.id, summary)).collect();
+    let mut groups: Vec<PageTurn<'a>> = Vec::new();
+    for entry in entries {
+        let turn_id = entry.turn_id.as_ref();
+        let extends_last = groups.last().is_some_and(|group| group.turn_id == turn_id);
+        if !extends_last {
+            groups.push(PageTurn {
+                turn_id,
+                summary: turn_id.and_then(|id| summaries.get(id).copied()),
+                entries: Vec::new(),
+            });
+        }
+        if let Some(group) = groups.last_mut() {
+            group.entries.push(entry);
+        }
+    }
+    let mut ordered: Vec<&TurnSummary> = turns.iter().collect();
+    ordered.sort_by_key(|summary| summary.seq);
+    for summary in ordered {
+        if summary.status.outcome().is_none()
+            || groups.iter().any(|group| group.contains(&summary.id))
+        {
+            continue;
+        }
+        let position = groups
+            .iter()
+            .position(|group| group.summary.is_some_and(|known| known.seq > summary.seq))
+            .unwrap_or(groups.len());
+        groups.insert(
+            position,
+            PageTurn {
+                turn_id: Some(&summary.id),
+                summary: Some(summary),
+                entries: Vec::new(),
+            },
+        );
+    }
+    groups
+}
+
+fn write_entry_page(page: &EntryPage, out: &mut dyn io::Write) -> io::Result<()> {
+    for group in page_turns(&page.entries, &page.turns) {
+        for &entry in &group.entries {
+            entry.write_text(out)?;
+        }
+        if group.entries.is_empty()
+            && let Some(summary) = group.summary
+            && let Some(outcome) = summary.status.outcome()
+            && outcome != TurnOutcome::Completed
+        {
+            writeln!(out, "> {}", summary.prompt.text)?;
+            write!(out, "[{}]", summary.status.wire_name())?;
+            if let Some(error) = &summary.error {
+                write!(out, " {error}")?;
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
 }
 pub trait Text {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()>;
@@ -446,11 +524,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use viz_protocol::{
-        EntryData, HarnessCapabilities, HarnessInfo, HarnessOption, HarnessProbeState, Knowledge,
-        OptionCategory, OptionChoice, OptionKind, PlanEntry, PlanPriority, PlanStatus,
+        Entry, EntryData, EntryId, EntryPage, HarnessCapabilities, HarnessInfo, HarnessOption,
+        HarnessProbeState, Knowledge, OptionCategory, OptionChoice, OptionKind, PlanEntry,
+        PlanPriority, PlanStatus, Prompt, ThreadId, TurnId, TurnOrigin, TurnStatus, TurnSummary,
     };
 
-    use super::Text as _;
+    use super::{Text as _, write_entry_page};
 
     #[test]
     fn plan_entries_render_as_a_checklist() {
@@ -605,5 +684,54 @@ mod tests {
         let text = String::from_utf8(out).expect("UTF-8");
         assert!(text.contains("canonical (default)"), "{text}");
         assert!(!text.contains("fallback"), "{text}");
+    }
+
+    #[test]
+    fn entry_page_renders_entryless_terminal_turns_in_chronological_order() {
+        let thread_id = ThreadId::new();
+        let turn = |seq: i64, status: TurnStatus, prompt: &str, error: Option<&str>| TurnSummary {
+            id: TurnId::new(),
+            thread_id: thread_id.clone(),
+            seq,
+            status,
+            prompt: Prompt {
+                text: prompt.into(),
+                attachments: Vec::new(),
+            },
+            origin: TurnOrigin::User,
+            error: error.map(str::to_owned),
+            usage: None,
+            created_at: 1_000 + seq,
+            ended_at: status.is_terminal().then_some(2_000 + seq),
+        };
+        let entry = |seq: i64, turn: &TurnSummary, text: &str| Entry {
+            seq,
+            id: EntryId::new(),
+            thread_id: thread_id.clone(),
+            turn_id: Some(turn.id.clone()),
+            data: EntryData::Text { text: text.into() },
+            created_at: 1_000 + seq,
+        };
+        let first = turn(1, TurnStatus::Completed, "one", None);
+        let failed = turn(2, TurnStatus::Failed, "failed prompt", Some("boom"));
+        let interrupted = turn(3, TurnStatus::Interrupted, "interrupted prompt", None);
+        let last = turn(4, TurnStatus::Completed, "four", None);
+        let empty_completed = turn(5, TurnStatus::Completed, "empty", None);
+        let entries = vec![
+            entry(1, &first, "answer one"),
+            entry(2, &last, "answer four"),
+        ];
+        let page = EntryPage {
+            entries,
+            turns: vec![last, first, failed, interrupted, empty_completed],
+            has_more: false,
+        };
+        let mut out = Vec::new();
+        write_entry_page(&page, &mut out).expect("render page");
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert_eq!(
+            text,
+            "answer one\n> failed prompt\n[failed] boom\n> interrupted prompt\n[interrupted]\nanswer four\n"
+        );
     }
 }

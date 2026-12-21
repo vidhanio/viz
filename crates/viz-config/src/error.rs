@@ -24,7 +24,7 @@ pub enum Error {
         reason: &'static str,
     },
     /// A config file could not be read.
-    #[error("reading {path}")]
+    #[error("reading {path}: {source}")]
     Read {
         /// The file or directory being read.
         path: PathBuf,
@@ -57,7 +57,7 @@ impl Error {
             path: path.to_path_buf(),
             line,
             column,
-            message: "invalid TOML".to_owned(),
+            message: format!("invalid TOML: {source}"),
         }
     }
 

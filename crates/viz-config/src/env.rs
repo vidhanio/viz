@@ -4,6 +4,8 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::paths::reserved_state_name;
+
 /// Failure parsing an environment identifier.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvIdError {
@@ -13,6 +15,12 @@ pub enum EnvIdError {
     /// The identifier contained whitespace or control characters.
     #[error("environment name must not contain whitespace or control characters")]
     Invalid,
+    /// The identifier could escape or alias a state directory path.
+    #[error("environment name must not contain path separators or be '.' or '..'")]
+    Unsafe,
+    /// The identifier collides with a reserved state directory sibling.
+    #[error("environment name {0:?} is reserved")]
+    Reserved(&'static str),
 }
 
 /// Validated non-empty identifier for one configured environment.
@@ -31,7 +39,10 @@ impl EnvId {
     ///
     /// # Errors
     /// Returns [`EnvIdError::Empty`] for an empty string and
-    /// [`EnvIdError::Invalid`] for whitespace or control characters.
+    /// [`EnvIdError::Invalid`] for whitespace or control characters,
+    /// [`EnvIdError::Unsafe`] for path separators or dot components, and
+    /// [`EnvIdError::Reserved`] for reserved [`crate::StateRoot`] sibling
+    /// names.
     pub fn parse(value: &str) -> Result<Self, EnvIdError> {
         if value.is_empty() {
             return Err(EnvIdError::Empty);
@@ -41,6 +52,12 @@ impl EnvId {
             .any(|character| character.is_whitespace() || character.is_control())
         {
             return Err(EnvIdError::Invalid);
+        }
+        if value == "." || value == ".." || value.contains(['/', '\\', '\0']) {
+            return Err(EnvIdError::Unsafe);
+        }
+        if let Some(reserved) = reserved_state_name(value) {
+            return Err(EnvIdError::Reserved(reserved));
         }
         Ok(Self(value.to_owned()))
     }
@@ -115,6 +132,21 @@ mod tests {
         assert_eq!(EnvId::parse(""), Err(EnvIdError::Empty));
         assert_eq!(EnvId::parse("bad name"), Err(EnvIdError::Invalid));
         assert_eq!(EnvId::parse("bad\nname"), Err(EnvIdError::Invalid));
+        for unsafe_name in ["/", "\\", ".", "..", "../escape", "a/b", "a\\b"] {
+            assert_eq!(
+                EnvId::parse(unsafe_name),
+                Err(EnvIdError::Unsafe),
+                "{unsafe_name:?}"
+            );
+        }
+        assert_eq!(EnvId::parse("bad\0name"), Err(EnvIdError::Invalid));
+        for reserved in ["worktrees", "bots", "probe", "client", "logs"] {
+            assert_eq!(
+                EnvId::parse(reserved),
+                Err(EnvIdError::Reserved(reserved)),
+                "{reserved:?}"
+            );
+        }
     }
 
     #[test]

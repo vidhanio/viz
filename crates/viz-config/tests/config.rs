@@ -3,7 +3,10 @@
 use std::{fs, path::Path};
 
 use serde::Deserialize;
-use viz_config::{Component, ConfigRoot, Endpoint, ExposeSecret as _, Secret, StateRoot};
+use viz_config::{
+    Component, ConfigFile, ConfigRoot, Endpoint, Error as ConfigError, ExposeSecret as _, Secret,
+    StateRoot,
+};
 
 #[derive(Debug, Deserialize)]
 struct SecretDocument {
@@ -123,5 +126,54 @@ fn endpoints_validate_addresses() -> Result<(), Box<dyn std::error::Error>> {
     "unix:relative.sock"
         .parse::<Endpoint>()
         .expect_err("relative sockets are invalid");
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NonDestructiveSection {
+    environment: Option<String>,
+}
+
+#[test]
+fn config_file_section_borrows_and_repeated_reads_succeed() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
+    let config = write_config(
+        root.path(),
+        "projects = [\"/srv/one\"]\n\n[client]\nenvironment = \"studio\"\n\n[server]\n",
+    )?;
+    let mut file = ConfigFile::load(Some(&config))?;
+    let first: NonDestructiveSection = file.section(Component::Client)?;
+    let second: NonDestructiveSection = file.section(Component::Client)?;
+    assert_eq!(first.environment.as_deref(), Some("studio"));
+    assert_eq!(second.environment.as_deref(), Some("studio"));
+    let server: toml::Table = file.section(Component::Server)?;
+    assert!(server.is_empty());
+    assert_eq!(file.pinned_repos()?, vec!["/srv/one".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn config_error_display_includes_underlying_io_and_toml_details()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let missing = root.path().join("missing.toml");
+    let error = ConfigFile::load(Some(&missing)).expect_err("missing explicit config must fail");
+    let ConfigError::Read { source, .. } = &error else {
+        panic!("expected Read error, got {error}");
+    };
+    let display = error.to_string();
+    assert!(
+        display.contains(&source.to_string()),
+        "Read Display must include the OS error: {display}"
+    );
+
+    let invalid = write_config(root.path(), "not toml =\n")?;
+    let error = ConfigFile::load(Some(&invalid)).expect_err("malformed config must fail");
+    let display = error.to_string();
+    assert!(
+        display.contains("TOML parse error"),
+        "Parse Display must include the TOML diagnostic: {display}"
+    );
     Ok(())
 }

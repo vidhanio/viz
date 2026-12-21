@@ -7,7 +7,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     EntryCursor, EntryPage, ErrorCode, Event, NoticeLevel, SubscriptionId, ThreadBaseline,
-    ThreadDetail, ThreadEvent, ThreadId, ThreadSummary, TurnSummary, WorkspaceSnapshot,
+    ThreadDetail, ThreadEvent, ThreadId, ThreadStatus, ThreadSummary, TurnSummary,
+    WorkspaceSnapshot,
 };
 use viz_rpc::Client;
 
@@ -104,7 +105,8 @@ enum RpcEvent {
     },
     WorkspaceSnapshot {
         generation: u64,
-        start_workspace_rev: u64,
+        start_server_rev: u64,
+        start_loaded: Vec<ThreadId>,
         result: std::result::Result<WorkspaceSnapshot, viz_rpc::Error>,
     },
     ThreadDetail {
@@ -222,7 +224,7 @@ impl ConnectionTask {
             live.client.close();
         }
         let _previous = self.live_tx.send_replace(None);
-        self.workspace.clear_overlays();
+        self.workspace.clear_ephemeral_live_state();
         self.refreshing_workspace = false;
         self.workspace_refresh_dirty = false;
         let subs = std::mem::take(&mut self.subs);
@@ -334,10 +336,11 @@ impl ConnectionTask {
             } => self.handle_unsubscribed(generation, id, &result),
             RpcEvent::WorkspaceSnapshot {
                 generation,
-                start_workspace_rev,
+                start_server_rev,
+                start_loaded,
                 result,
             } => {
-                self.handle_workspace_snapshot(generation, start_workspace_rev, result);
+                self.handle_workspace_snapshot(generation, start_server_rev, &start_loaded, result);
             }
             RpcEvent::ThreadDetail {
                 generation,
@@ -407,9 +410,19 @@ impl ConnectionTask {
     ) {
         match result {
             Ok(baseline) => {
+                let baseline_updated_at = baseline.detail.summary.updated_at;
+                let baseline_status = baseline.detail.summary.status;
                 let view = ThreadView::from_baseline(baseline);
                 self.workspace.insert_thread(id.clone(), view);
-                if let Some(summary) = pending.latest_summary.clone() {
+                if let Some(mut summary) = pending.latest_summary
+                    && summary.updated_at >= baseline_updated_at
+                {
+                    if summary.updated_at == baseline_updated_at
+                        && is_active_status(baseline_status)
+                        && !is_active_status(summary.status)
+                    {
+                        summary.status = baseline_status;
+                    }
                     self.workspace.upsert_summary(summary);
                 }
                 if let Some(state) = self.subs.get_mut(&id) {
@@ -436,7 +449,6 @@ impl ConnectionTask {
                 }
             }
             Err(error) => {
-                let is_rpc = matches!(error, viz_rpc::Error::Rpc(_));
                 let not_found = matches!(
                     &error,
                     viz_rpc::Error::Rpc(rpc) if rpc.code == ErrorCode::NotFound
@@ -454,7 +466,8 @@ impl ConnectionTask {
                         }
                     }
                     SubscribeOrigin::Recovery => {
-                        if is_rpc {
+                        let closed = matches!(error, viz_rpc::Error::Closed(_));
+                        if !closed {
                             self.workspace.unload_thread(&id);
                             self.publish();
                             self.note_recovery_failure(&id, &error, not_found);
@@ -463,7 +476,7 @@ impl ConnectionTask {
                         for waiter in pending.waiters {
                             let _sent = waiter.send(Err(duplicate_error(&error)));
                         }
-                        if is_rpc && active_before {
+                        if !closed && active_before {
                             self.start_wire_unsubscribe(id, Vec::new());
                         }
                     }
@@ -662,6 +675,13 @@ fn duplicate_error(error: &Error) -> Error {
         Error::Config(error) => Error::Rpc(viz_rpc::Error::Protocol(error.to_string())),
         Error::Endpoint(error) => Error::Rpc(viz_rpc::Error::Protocol(error.to_string())),
     }
+}
+
+const fn is_active_status(status: ThreadStatus) -> bool {
+    matches!(
+        status,
+        ThreadStatus::Working | ThreadStatus::Steering | ThreadStatus::WaitingQuestion
+    )
 }
 
 async fn next_event(

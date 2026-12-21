@@ -108,7 +108,7 @@ fn crate_dependency_dag_matches_architecture() {
         // Dependents limited to the shared leaf crates.
         ("viz-acp", &["viz-protocol", "viz-config"]),
         // Dev-only sandbox library and lifecycle CLI stay on the leaf crates.
-        ("viz-testkit", &["viz-config"]),
+        ("viz-testkit", &["viz-config", "viz-protocol"]),
         ("viz-dev", &["viz-testkit", "viz-config"]),
         ("viz-mock-acp", &[]),
     ];

@@ -70,6 +70,7 @@ impl Repository {
         git.args([
             "rev-parse",
             "--path-format=absolute",
+            "--git-dir",
             "--git-common-dir",
             "--is-bare-repository",
         ]);
@@ -81,17 +82,30 @@ impl Repository {
             Err(error) => return Err(error),
         };
         let lines = output.split(|byte| *byte == b'\n').collect::<Vec<_>>();
-        let [common_dir, bare, ..] = lines.as_slice() else {
+        let [git_dir, common_dir, bare, ..] = lines.as_slice() else {
             return Err(Error::Invalid("git rev-parse output"));
         };
         if *bare == b"true" {
             return Ok(None);
         }
+        let git_dir = canonical(git_dir).await?;
         let common_dir = canonical(common_dir).await?;
-        let root = common_dir
-            .parent()
-            .ok_or(Error::Invalid("git common directory parent"))?;
-        Ok(Some(root.to_path_buf()))
+        if git_dir == common_dir {
+            let mut git = command(path);
+            git.args(["rev-parse", "--path-format=absolute", "--show-toplevel"]);
+            let top = run(git).await?;
+            return Ok(Some(canonical(trim_newline(&top)).await?));
+        }
+        if common_dir.file_name().is_some_and(|name| name == ".git") {
+            let root = common_dir
+                .parent()
+                .ok_or(Error::Invalid("git common directory parent"))?;
+            return Ok(Some(root.to_path_buf()));
+        }
+        if let Some(worktree) = core_worktree(&common_dir).await? {
+            return Ok(Some(worktree));
+        }
+        first_worktree(path).await
     }
 
     /// The repository or worktree root; the Git directory for a bare repo.
@@ -135,4 +149,35 @@ impl Repository {
 
 async fn canonical(path: &[u8]) -> Result<PathBuf, Error> {
     Ok(tokio::fs::canonicalize(bytes_path(path)).await?)
+}
+
+async fn core_worktree(common_dir: &Path) -> Result<Option<PathBuf>, Error> {
+    let mut git = command(common_dir);
+    git.args(["config", "--get", "core.worktree"]);
+    let output = crate::output(&mut git).await?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let raw = trim_newline(&output.stdout);
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let configured = bytes_path(raw);
+    let path = if configured.is_absolute() {
+        configured
+    } else {
+        common_dir.join(configured)
+    };
+    Ok(Some(tokio::fs::canonicalize(path).await?))
+}
+
+async fn first_worktree(path: &Path) -> Result<Option<PathBuf>, Error> {
+    let mut git = command(path);
+    git.args(["worktree", "list", "--porcelain", "-z"]);
+    let output = run(git).await?;
+    let first = output
+        .split(|byte| *byte == 0)
+        .find_map(|field| field.strip_prefix(b"worktree "))
+        .ok_or(Error::Invalid("git worktree list output"))?;
+    Ok(Some(canonical(first).await?))
 }

@@ -16,6 +16,17 @@ use viz_config::SocketPath;
 
 use crate::fixture::coverage_env;
 
+/// Safe inherited TLS, locale, and temporary-directory variables forwarded to
+/// isolated child environments (needed for `--real` TLS on NixOS).
+const SAFE_INHERITED_ENV: &[&str] = &[
+    "SSL_CERT_FILE",
+    "NIX_SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+];
+
 /// A private (`0700`) sandbox directory with standard isolated paths.
 ///
 /// Ephemeral directories are removed on drop; named directories stay on disk.
@@ -253,6 +264,11 @@ pub fn configure_command_with_env(
     command.env("XDG_RUNTIME_DIR", root.join("xdg-runtime"));
     command.env("PATH", path_with_viz(viz_binary));
     command.env_remove("VIZ_THREAD");
+    for name in SAFE_INHERITED_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     for (name, value) in coverage_env() {
         command.env(name, value);
     }

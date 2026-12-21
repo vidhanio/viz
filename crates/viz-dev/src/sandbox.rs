@@ -156,12 +156,6 @@ impl Sandbox {
         PathBuf::from("/tmp").join(format!("v-{hash}"))
     }
 
-    /// Whether a named sandbox directory exists.
-    #[must_use]
-    pub fn exists(name: &SandboxName) -> bool {
-        Self::named_path(name).is_dir()
-    }
-
     /// Creates or opens a named private sandbox directory.
     ///
     /// # Errors

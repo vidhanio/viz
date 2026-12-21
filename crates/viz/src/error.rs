@@ -67,7 +67,7 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("starting Tokio runtime")]
+    #[error("starting Tokio runtime: {0}")]
     Runtime(#[source] io::Error),
     #[error("{0}")]
     InvalidInput(String),
@@ -87,7 +87,8 @@ impl Error {
                 ErrorCode::NotFound => Exit::NotFound,
                 ErrorCode::Unavailable => Exit::Unreachable,
                 ErrorCode::Conflict => Exit::Conflict,
-                ErrorCode::InvalidInput | ErrorCode::Internal | ErrorCode::Timeout => Exit::Failure,
+                ErrorCode::Timeout => Exit::TimedOut,
+                ErrorCode::InvalidInput | ErrorCode::Internal => Exit::Failure,
             },
             viz_rpc::Error::Connect { .. }
             | viz_rpc::Error::Refused(_)
@@ -101,3 +102,32 @@ impl Error {
     }
 }
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use viz_protocol::{ErrorCode, RpcError};
+
+    use super::{Error, Exit};
+
+    #[test]
+    fn timeout_rpc_maps_to_timed_out_exit_code() {
+        let error = Error::Client(viz_rpc::Error::Rpc(RpcError::new(
+            ErrorCode::Timeout,
+            "slow",
+        )));
+        assert_eq!(error.exit(), Exit::TimedOut);
+        assert_eq!(Exit::TimedOut.code(), 7);
+    }
+
+    #[test]
+    fn runtime_error_display_includes_underlying_source() {
+        let error = Error::Runtime(io::Error::other("runtime build failed"));
+        let text = error.to_string();
+        assert!(
+            text.contains("runtime build failed"),
+            "runtime Display: {text}"
+        );
+    }
+}

@@ -127,6 +127,7 @@ fn run_tui(args: &SessionArgs) -> Result<ExitCode> {
     let mut command = Command::new(viz_binary()?);
     command.arg("--config").arg(config).arg("tui");
     command.env_remove("VIZ_THREAD");
+    command.env_remove("VIZ_LIVE");
     let mut child = command.spawn().context("run viz tui")?;
     let status = wait_child(&mut child, &guard)?;
     Ok(exit_code(status))
@@ -142,6 +143,7 @@ fn run_shell(args: &SessionArgs) -> Result<ExitCode> {
     command.env(DEV_SANDBOX_ENV, "1");
     command.env("PATH", path_with_viz(&binary));
     command.env_remove("VIZ_THREAD");
+    command.env_remove("VIZ_LIVE");
     let mut child = command.spawn().context("run shell")?;
     let status = wait_child(&mut child, &guard)?;
     Ok(exit_code(status))
@@ -156,6 +158,7 @@ fn run_cli(args: &CliArgs) -> Result<ExitCode> {
         .arg(sandbox.config_path())
         .args(&args.args);
     command.env_remove("VIZ_THREAD");
+    command.env_remove("VIZ_LIVE");
     let status = command
         .status()
         .with_context(|| format!("run viz {}", args.args.join(" ")))?;
@@ -287,15 +290,11 @@ fn acquire_session(
 ) -> Result<Session> {
     if let Some(raw_name) = name {
         let name = SandboxName::parse(raw_name)?;
-        if Sandbox::exists(&name) {
-            let sandbox = Sandbox::open(name.clone())?;
-            if sandbox.is_running()? {
-                return Ok(Session::Existing(sandbox));
-            }
+        let sandbox = Sandbox::open(name.clone())?;
+        if !sandbox.is_running()? {
+            bail!("sandbox {name} is not running; run `just dev up --name {name}` first");
         }
-        let sandbox = Sandbox::ephemeral(name)?;
-        let daemons = sandbox.start_ephemeral(peers, real)?;
-        return Ok(Session::Ephemeral(EphemeralSession::new(sandbox, daemons)));
+        return Ok(Session::Existing(sandbox));
     }
     let name = SandboxName::parse(default_name)?;
     let sandbox = Sandbox::ephemeral(name)?;
@@ -332,27 +331,17 @@ fn exit_code(status: ExitStatus) -> ExitCode {
 }
 
 fn wait_child(child: &mut Child, guard: &SignalGuard) -> Result<ExitStatus> {
-    let mut interrupts = 0_u32;
     let mut terminate_sent = false;
     let mut kill_deadline = None;
     loop {
         if let Some(status) = child.try_wait().context("poll child process")? {
             return Ok(status);
         }
-        let received_interrupts = guard.take_interrupts();
-        let received_terminate = guard.take_terminate();
-        if received_interrupts > 0 {
-            let first = interrupts == 0;
-            interrupts = interrupts.saturating_add(received_interrupts);
-            if first && interrupts == 1 {
-                let _ignored = signal_process(child.id(), TerminationSignal::Interrupt);
-            } else if !terminate_sent {
-                let _ignored = signal_process(child.id(), TerminationSignal::Terminate);
-                terminate_sent = true;
-                kill_deadline = Some(Instant::now() + Duration::from_secs(3));
-            }
-        }
-        if received_terminate && !terminate_sent {
+        // Interactive foreground children share our terminal process group, so
+        // Ctrl+C is already delivered to them by the terminal. Never forward a
+        // duplicate SIGINT or escalate a later Ctrl+C into SIGTERM/SIGKILL.
+        let _interrupts = guard.take_interrupts();
+        if guard.take_terminate() && !terminate_sent {
             let _ignored = signal_process(child.id(), TerminationSignal::Terminate);
             terminate_sent = true;
             kill_deadline = Some(Instant::now() + Duration::from_secs(3));

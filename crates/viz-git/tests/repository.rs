@@ -124,6 +124,103 @@ async fn main_root_resolves_checkouts_subdirectories_and_worktrees() -> TestResu
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers submodules, separate git directories, and bare linked worktrees"
+)]
+async fn main_root_resolves_submodules_separate_git_dirs_and_bare_worktrees() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let (_, root) = repository(outer.path()).await?;
+
+    let subsource = outer.path().join("subsource");
+    init(&subsource)?;
+    write(&subsource, "sub.txt", "sub\n")?;
+    git(&subsource, &["add", "-A"])?;
+    git(&subsource, &["commit", "-q", "-m", "sub"])?;
+    let subsource_arg = subsource.to_string_lossy();
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &subsource_arg,
+            "sub",
+        ],
+    )?;
+    let submodule = root.join("sub").canonicalize()?;
+    assert_eq!(
+        Repository::main_root(&root.join("sub")).await?,
+        Some(submodule.clone())
+    );
+    let sub_worktree = outer.path().join("sub-worktree");
+    let sub_worktree_arg = sub_worktree.to_string_lossy();
+    git(
+        &root.join("sub"),
+        &["worktree", "add", "-q", &sub_worktree_arg, "-b", "sub-feat"],
+    )?;
+    assert_eq!(Repository::main_root(&sub_worktree).await?, Some(submodule));
+
+    let separate_repo = outer.path().join("separate");
+    let separate_git = outer.path().join("separate.git");
+    let separate_repo_arg = separate_repo.to_string_lossy();
+    let separate_git_arg = separate_git.to_string_lossy();
+    git(
+        outer.path(),
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            &separate_git_arg,
+            &separate_repo_arg,
+        ],
+    )?;
+    git(&separate_repo, &["config", "user.name", "Test"])?;
+    git(
+        &separate_repo,
+        &["config", "user.email", "test@example.com"],
+    )?;
+    write(&separate_repo, "file.txt", "file\n")?;
+    git(&separate_repo, &["add", "-A"])?;
+    git(&separate_repo, &["commit", "-q", "-m", "base"])?;
+    assert_eq!(
+        Repository::main_root(&separate_repo).await?,
+        Some(separate_repo.canonicalize()?)
+    );
+
+    let bare = outer.path().join("bare.git");
+    let bare_arg = bare.to_string_lossy();
+    let root_arg = root.to_string_lossy();
+    git(
+        outer.path(),
+        &["clone", "-q", "--bare", &root_arg, &bare_arg],
+    )?;
+    let bare_worktree = outer.path().join("bare-worktree");
+    let bare_worktree_arg = bare_worktree.to_string_lossy();
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &bare_worktree_arg,
+            "-b",
+            "bare-feat",
+        ],
+    )?;
+    assert_eq!(
+        Repository::main_root(&bare_worktree).await?,
+        Some(bare.canonicalize()?)
+    );
+    assert_eq!(Repository::main_root(&bare).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn worktrees_add_list_open_and_remove() -> TestResult<()> {
     let outer = tempfile::tempdir()?;
     let (repository, root) = repository(outer.path()).await?;

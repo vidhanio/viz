@@ -101,6 +101,7 @@ impl Value {
                 .and_then(Result::ok)
                 .unwrap_or_default()
         });
+        runtime.shutdown_background();
         threads
             .into_iter()
             .map(|thread| (thread.id, thread.title))

@@ -18,13 +18,15 @@ impl ConnectionTask {
         };
         self.refreshing_workspace = true;
         let generation = self.generation;
-        let start_workspace_rev = self.workspace.workspace_rev();
+        let start_server_rev = self.workspace.server_rev();
+        let start_loaded = self.workspace.loaded_thread_ids();
         let rpc_tx = self.rpc_tx.clone();
         tokio::spawn(async move {
             let result = client.call(methods::WorkspaceSnapshot).await;
             let _sent = rpc_tx.send(RpcEvent::WorkspaceSnapshot {
                 generation,
-                start_workspace_rev,
+                start_server_rev,
+                start_loaded,
                 result,
             });
         });
@@ -33,7 +35,8 @@ impl ConnectionTask {
     pub(super) fn handle_workspace_snapshot(
         &mut self,
         generation: u64,
-        start_workspace_rev: u64,
+        start_server_rev: u64,
+        start_loaded: &[ThreadId],
         result: Result<WorkspaceSnapshot, viz_rpc::Error>,
     ) {
         if generation != self.generation {
@@ -46,17 +49,24 @@ impl ConnectionTask {
         self.refreshing_workspace = false;
         match result {
             Ok(snapshot) => {
-                if self.workspace.workspace_rev() != start_workspace_rev {
+                if self.workspace.server_rev() != start_server_rev {
                     tracing::debug!(
-                        start_workspace_rev,
-                        current_workspace_rev = self.workspace.workspace_rev(),
-                        "discarding stale workspace snapshot after concurrent mutations"
+                        start_server_rev,
+                        current_server_rev = self.workspace.server_rev(),
+                        "discarding stale workspace snapshot after concurrent server changes"
                     );
                     self.workspace_refresh_dirty = false;
                     self.request_workspace_refresh();
                     return;
                 }
-                self.workspace.replace_snapshot(snapshot);
+                let preserve: Vec<ThreadId> = self
+                    .workspace
+                    .loaded_thread_ids()
+                    .into_iter()
+                    .filter(|id| !start_loaded.contains(id))
+                    .collect();
+                self.workspace
+                    .replace_snapshot_preserving(snapshot, &preserve);
                 self.publish();
                 self.spawn_thread_detail_refreshes();
                 if self.workspace_refresh_dirty {

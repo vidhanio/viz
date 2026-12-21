@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     process::{Child, ChildStderr, ChildStdout, Command},
@@ -27,6 +27,7 @@ pub use branches::{Branch, Worktree};
 pub use repository::Repository;
 
 const MAX_ERROR_CHARS: usize = 4 * 1024;
+const MAX_STDERR_BYTES: usize = MAX_ERROR_CHARS * 4;
 const TERMINATE_GRACE: Duration = Duration::from_millis(500);
 
 /// Errors from Git repository operations.
@@ -76,17 +77,53 @@ fn command(dir: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command.process_group(0);
     command
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ProcessGroup(Option<Pid>);
+
+impl ProcessGroup {
+    fn new(pid: u32) -> Self {
+        Self(i32::try_from(pid).ok().and_then(Pid::from_raw))
+    }
+
+    fn terminate(self) {
+        if let Some(group) = self.0
+            && let Err(_error) = kill_process_group(group, Signal::TERM)
+        {
+            // The process group already exited; there is nothing left to
+            // signal.
+        }
+    }
+
+    fn kill(self) {
+        if let Some(group) = self.0
+            && let Err(_error) = kill_process_group(group, Signal::KILL)
+        {
+            // The process group already exited; there is nothing left to
+            // signal.
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.0 = None;
+    }
 }
 
 struct GracefulChild {
     child: Option<Child>,
+    group: ProcessGroup,
 }
 
 impl GracefulChild {
     fn spawn(command: &mut Command) -> Result<Self, Error> {
+        let child = command.spawn()?;
+        let group = ProcessGroup::new(child.id().unwrap_or_default());
         Ok(Self {
-            child: Some(command.spawn()?),
+            child: Some(child),
+            group,
         })
     }
 
@@ -113,6 +150,7 @@ impl GracefulChild {
             child.wait().await?
         };
         self.child = None;
+        self.group.disarm();
         Ok(status)
     }
 
@@ -120,10 +158,9 @@ impl GracefulChild {
         let Some(child) = self.child.take() else {
             return;
         };
-        if let Some(pid) = child.id() {
-            signal_term(pid);
-        }
-        reap(child).await;
+        let group = std::mem::take(&mut self.group);
+        group.terminate();
+        reap(child, group).await;
     }
 }
 
@@ -132,38 +169,67 @@ impl Drop for GracefulChild {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let Some(pid) = child.id() else {
-            return;
-        };
-        signal_term(pid);
+        let group = std::mem::take(&mut self.group);
+        group.terminate();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            group.kill();
             drop(child.start_kill());
             return;
         };
-        drop(handle.spawn(reap(child)));
+        drop(handle.spawn(reap(child, group)));
     }
 }
 
-fn signal_term(pid: u32) {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return;
-    };
-    if let Err(_error) = kill_process(pid, Signal::TERM) {
-        // The process already exited; there is nothing left to signal.
-    }
-}
-
-async fn reap(mut child: Child) {
+async fn reap(mut child: Child, mut group: ProcessGroup) {
     if timeout(TERMINATE_GRACE, child.wait()).await.is_err() {
+        group.kill();
         drop(child.start_kill());
         drop(child.wait().await);
     }
+    group.disarm();
 }
 
 async fn read_all<R: AsyncRead + Unpin>(mut pipe: R) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     pipe.read_to_end(&mut bytes).await?;
     Ok(bytes)
+}
+
+struct BoundedBytes {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedBytes {
+    const fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let remaining = self.limit.saturating_sub(self.bytes.len());
+        let take = remaining.min(chunk.len());
+        self.bytes.extend_from_slice(&chunk[..take]);
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+async fn read_stderr<R: AsyncRead + Unpin>(mut pipe: R) -> std::io::Result<Vec<u8>> {
+    let mut buffer = BoundedBytes::new(MAX_STDERR_BYTES);
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        buffer.push(&chunk[..read]);
+    }
+    Ok(buffer.into_bytes())
 }
 
 async fn output_until(
@@ -178,7 +244,7 @@ async fn output_until(
     let result = {
         let mut operation = Box::pin(async {
             let (stdout, stderr, status) =
-                tokio::try_join!(read_all(stdout), read_all(stderr), child.wait())?;
+                tokio::try_join!(read_all(stdout), read_stderr(stderr), child.wait())?;
             Ok::<Output, Error>(Output {
                 status,
                 stdout,
@@ -241,4 +307,28 @@ fn bytes_path(bytes: &[u8]) -> PathBuf {
 
 fn trim_newline(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundedBytes, MAX_STDERR_BYTES};
+
+    #[test]
+    fn bounded_bytes_keeps_only_the_configured_prefix() {
+        let mut buffer = BoundedBytes::new(8);
+        buffer.push(b"1234");
+        buffer.push(b"567890");
+        buffer.push(b"more");
+        assert_eq!(buffer.into_bytes(), b"12345678");
+    }
+
+    #[test]
+    fn stderr_buffer_cap_is_bounded() {
+        let mut buffer = BoundedBytes::new(MAX_STDERR_BYTES);
+        let chunk = vec![b'x'; 4096];
+        for _ in 0..16 {
+            buffer.push(&chunk);
+        }
+        assert_eq!(buffer.into_bytes().len(), MAX_STDERR_BYTES);
+    }
 }

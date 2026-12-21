@@ -153,7 +153,9 @@ fn run(cli: Cli) -> Result<Exit> {
     } else {
         "viz=warn"
     };
-    init_logging(default_log);
+    if !matches!(&command, Command::Tui(_)) {
+        init_logging(default_log);
+    }
     match command {
         Command::Server => {
             viz_server::serve(config.as_deref())?;

@@ -12,7 +12,7 @@ pub use crate::{
     config::{
         ConfigBuilder, EnvironmentConfig, HarnessConfig, NamedHarness, SandboxConfig, ServerConfig,
     },
-    daemon::DaemonProcess,
+    daemon::{DaemonProcess, probe_hello},
     fixture::{coverage_env, mock_acp_binary, mock_acp_harness},
     process::{
         ProcessIdentity, SignalGuard, TerminationSignal, current_uid, group_alive, process_alive,

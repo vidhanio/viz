@@ -7,7 +7,7 @@
 )]
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -107,6 +107,7 @@ fn next_thread_event(
 #[derive(Debug, Clone)]
 pub struct ServerData {
     pub environment: String,
+    pub server_instance_id: String,
     pub snapshot: WorkspaceSnapshot,
     pub threads: BTreeMap<ThreadId, ThreadData>,
     pub page_size: usize,
@@ -115,6 +116,7 @@ pub struct ServerData {
     pub subscribe_gate: Option<watch::Receiver<bool>>,
     pub subscribe_gates: SubscribeGates,
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
+    pub subscribe_wrong_response: BTreeSet<ThreadId>,
     pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
     pub thread_get_errors: BTreeMap<ThreadId, RpcError>,
     pub thread_get_gate: Option<watch::Receiver<bool>>,
@@ -134,6 +136,7 @@ impl ServerData {
         threads.insert(id, ThreadData::new(thread));
         Self {
             environment: "test".into(),
+            server_instance_id: "test-instance".into(),
             snapshot,
             threads,
             page_size: 100,
@@ -142,6 +145,7 @@ impl ServerData {
             subscribe_gate: None,
             subscribe_gates: Arc::default(),
             subscribe_errors: BTreeMap::new(),
+            subscribe_wrong_response: BTreeSet::new(),
             subscribe_events: BTreeMap::new(),
             thread_get_errors: BTreeMap::new(),
             thread_get_gate: None,
@@ -567,7 +571,7 @@ async fn reply(
             protocol_version: PROTOCOL_VERSION,
             environment: data.environment.clone(),
             version: "0.5.0".into(),
-            server_instance_id: "test-instance".into(),
+            server_instance_id: data.server_instance_id.clone(),
         })),
         Request::WorkspaceSnapshot(methods::WorkspaceSnapshot) => {
             wait_gate(data.snapshot_gate.as_ref()).await;
@@ -615,7 +619,9 @@ async fn reply(
                 .expect("subscribe gates lock")
                 .pop_front();
             wait_gate(gate.as_ref().or(data.subscribe_gate.as_ref())).await;
-            if let Some(error) = data.subscribe_errors.get(&thread_id) {
+            if data.subscribe_wrong_response.contains(&thread_id) {
+                Ok(Response::Ok)
+            } else if let Some(error) = data.subscribe_errors.get(&thread_id) {
                 Err(error.clone())
             } else if let Some(thread) = data.threads.get(&thread_id) {
                 let point = SyncPoint {

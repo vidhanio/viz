@@ -160,16 +160,16 @@ impl ConfigFile {
         }
     }
 
-    /// Removes and deserializes one component's table, defaulting when absent.
+    /// Deserializes one component's table, defaulting when absent.
     ///
     /// # Errors
     /// Returns an error if the table cannot be deserialized.
-    pub fn section<T: DeserializeOwned + Default>(&mut self, component: Component) -> Result<T> {
+    pub fn section<T: DeserializeOwned + Default>(&self, component: Component) -> Result<T> {
         let key = component.table();
-        let Some(table) = self.table.remove(key) else {
+        let Some(value) = self.table.get(key) else {
             return Ok(T::default());
         };
-        table.try_into().map_err(|error| Error::Parse {
+        value.clone().try_into().map_err(|error| Error::Parse {
             path: self.path.as_path().to_path_buf(),
             line: None,
             column: None,

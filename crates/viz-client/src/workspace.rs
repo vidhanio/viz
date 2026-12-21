@@ -362,6 +362,7 @@ pub struct Workspace {
     threads: BTreeMap<ThreadId, Arc<ThreadView>>,
     thread_revs: BTreeMap<ThreadId, u64>,
     workspace_rev: u64,
+    server_rev: u64,
 }
 
 impl Workspace {
@@ -388,6 +389,12 @@ impl Workspace {
         self.workspace_rev
     }
 
+    /// Revision bumped only by server-owned workspace data changes, excluding
+    /// local tab/view operations such as opening or closing a thread.
+    pub(crate) const fn server_rev(&self) -> u64 {
+        self.server_rev
+    }
+
     /// Revision of an open thread's view, if loaded.
     #[must_use]
     pub fn thread_rev(&self, id: &ThreadId) -> Option<u64> {
@@ -396,6 +403,10 @@ impl Workspace {
 
     const fn bump_workspace(&mut self) {
         self.workspace_rev = self.workspace_rev.saturating_add(1);
+    }
+
+    const fn bump_server(&mut self) {
+        self.server_rev = self.server_rev.saturating_add(1);
     }
 
     fn next_thread_rev(&mut self, id: &ThreadId) -> u64 {
@@ -456,6 +467,7 @@ impl Workspace {
         if let Some(snapshot) = &mut self.snapshot {
             Arc::make_mut(snapshot).subscriptions = subscriptions;
             self.bump_workspace();
+            self.bump_server();
         }
     }
 
@@ -463,6 +475,7 @@ impl Workspace {
         if let Some(snapshot) = &mut self.snapshot {
             Arc::make_mut(snapshot).harnesses = harnesses;
             self.bump_workspace();
+            self.bump_server();
         }
     }
 
@@ -489,6 +502,7 @@ impl Workspace {
             }
         }
         self.bump_workspace();
+        self.bump_server();
     }
 
     /// Summary for one thread from the latest snapshot.
@@ -569,26 +583,56 @@ impl Workspace {
     }
 
     pub(crate) fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
-        let snapshot = Arc::new(snapshot);
+        self.replace_snapshot_preserving(snapshot, &[]);
+    }
+
+    /// Replaces the workspace snapshot while keeping loaded threads opened
+    /// after the refresh began, until a detail refresh reconciles them.
+    pub(crate) fn replace_snapshot_preserving(
+        &mut self,
+        mut snapshot: WorkspaceSnapshot,
+        preserve: &[ThreadId],
+    ) {
         let ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
         for thread_id in ids {
-            let Some(summary) = snapshot
+            let preserved = preserve.contains(&thread_id);
+            let Some(index) = snapshot
                 .threads
                 .iter()
-                .find(|summary| summary.id == thread_id)
+                .position(|summary| summary.id == thread_id)
             else {
-                self.threads.remove(&thread_id);
+                if !preserved {
+                    self.threads.remove(&thread_id);
+                    continue;
+                }
+                let summary = self
+                    .threads
+                    .get(&thread_id)
+                    .map(|view| view.detail.summary.clone());
+                if let Some(summary) = summary {
+                    snapshot.threads.push(summary);
+                }
+                let rev = self.next_thread_rev(&thread_id);
+                if let Some(view) = self.threads.get_mut(&thread_id) {
+                    Arc::make_mut(view).thread_rev = rev;
+                }
                 continue;
             };
             let rev = self.next_thread_rev(&thread_id);
-            if let Some(view) = self.threads.get_mut(&thread_id) {
-                let view = Arc::make_mut(view);
-                view.adopt_summary(summary);
-                view.thread_rev = rev;
+            let Some(view) = self.threads.get_mut(&thread_id) else {
+                continue;
+            };
+            let view = Arc::make_mut(view);
+            if preserved {
+                snapshot.threads[index] = view.detail.summary.clone();
+            } else {
+                view.adopt_summary(&snapshot.threads[index]);
             }
+            view.thread_rev = rev;
         }
-        self.snapshot = Some(snapshot);
+        self.snapshot = Some(Arc::new(snapshot));
         self.bump_workspace();
+        self.bump_server();
     }
 
     /// Installs a thread view from a fresh subscription baseline, reconciling
@@ -605,7 +649,10 @@ impl Workspace {
                 None => threads.push(summary),
             }
         }
-        self.threads.insert(id, Arc::new(view));
+        let replaced = self.threads.insert(id, Arc::new(view)).is_some();
+        if replaced {
+            self.bump_server();
+        }
         self.bump_workspace();
     }
 
@@ -618,6 +665,7 @@ impl Workspace {
         }
         if removed || self.snapshot.is_some() {
             self.bump_workspace();
+            self.bump_server();
         }
     }
 
@@ -686,20 +734,50 @@ impl Workspace {
         outcome
     }
 
-    pub(crate) fn clear_overlays(&mut self) {
+    /// Clears ephemeral live state so a dead daemon leaves no ghost state.
+    pub(crate) fn clear_ephemeral_live_state(&mut self) {
         let ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
         for id in ids {
             let changed = self.threads.get_mut(&id).is_some_and(|view| {
                 let view = Arc::make_mut(view);
-                if view.overlay.is_empty() {
+                let overlay_changed = if view.overlay.is_empty() {
                     false
                 } else {
                     view.overlay.clear();
                     true
+                };
+                let detail = Arc::make_mut(&mut view.detail);
+                let question_changed = detail.pending_question.take().is_some();
+                let turn_changed = detail.running_turn.take().is_some();
+                let presence_changed = detail.presence != HarnessPresence::Closed;
+                if presence_changed {
+                    detail.presence = HarnessPresence::Closed;
                 }
+                let status_changed = detail.summary.status != ThreadStatus::Idle;
+                if status_changed {
+                    detail.summary.status = ThreadStatus::Idle;
+                }
+                overlay_changed
+                    || question_changed
+                    || turn_changed
+                    || presence_changed
+                    || status_changed
             });
             if changed {
                 self.bump_existing_thread(&id);
+            }
+        }
+        if let Some(snapshot) = &mut self.snapshot {
+            let snapshot = Arc::make_mut(snapshot);
+            let mut changed = false;
+            for summary in &mut snapshot.threads {
+                if summary.status != ThreadStatus::Idle {
+                    summary.status = ThreadStatus::Idle;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.bump_workspace();
             }
         }
     }

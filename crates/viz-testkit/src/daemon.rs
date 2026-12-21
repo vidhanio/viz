@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
+    io::{Read as _, Write as _},
     os::unix::{net::UnixStream, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -14,6 +15,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use viz_config::DEV_SANDBOX_ENV;
+use viz_protocol::{Hello, PROTOCOL_VERSION, Request, Response, WireMessage, methods};
 
 use crate::{
     process::{ProcessIdentity, group_alive, send_group_signal},
@@ -22,6 +24,8 @@ use crate::{
 
 const STARTUP: Duration = Duration::from_secs(15);
 const SHUTDOWN: Duration = Duration::from_secs(5);
+const HELLO_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_HELLO_FRAME_BYTES: usize = 1024 * 1024;
 
 /// A running `viz server --config <sandbox>/config.toml` process.
 ///
@@ -137,7 +141,10 @@ impl DaemonProcess {
                 match daemon.try_wait() {
                     Ok(Some(_status)) => reaped = true,
                     Ok(None) => {}
-                    Err(_) => break,
+                    Err(_) => {
+                        reaped = true;
+                        break;
+                    }
                 }
             }
             if reaped && !group_alive(pgid) {
@@ -148,10 +155,12 @@ impl DaemonProcess {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        if send_group_signal(pgid, libc::SIGKILL).is_err() && !reaped {
-            let _ignored = daemon.kill();
-        }
         if !reaped {
+            // The unreaped leader keeps the process group id pinned, so the
+            // group SIGKILL cannot hit a recycled PID.
+            if send_group_signal(pgid, libc::SIGKILL).is_err() {
+                let _ignored = daemon.kill();
+            }
             let _ignored = daemon.wait();
         }
     }
@@ -202,7 +211,9 @@ impl DaemonProcess {
     fn wait_ready(&mut self) -> Result<()> {
         let deadline = Instant::now() + STARTUP;
         loop {
-            if UnixStream::connect(&self.socket).is_ok() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let probe_timeout = remaining.min(HELLO_PROBE_TIMEOUT);
+            if !probe_timeout.is_zero() && probe_hello(&self.socket, probe_timeout).is_ok() {
                 return Ok(());
             }
             let status = self
@@ -232,6 +243,65 @@ impl DaemonProcess {
     fn log_text(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
+}
+
+/// Connects to `socket` and completes one bounded typed `Hello` handshake.
+///
+/// # Errors
+/// Returns an error if the socket cannot be reached, the peer does not answer
+/// within `timeout`, or the reply is not a matching `Hello`.
+pub fn probe_hello(socket: &Path, timeout: Duration) -> Result<Hello> {
+    let mut stream = UnixStream::connect(socket)
+        .with_context(|| format!("connect to daemon socket {}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .context("set daemon hello read timeout")?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .context("set daemon hello write timeout")?;
+    let request = WireMessage::Request {
+        id: 1,
+        request: Request::Hello(methods::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        }),
+    };
+    let payload = serde_json::to_vec(&request).context("encode daemon hello request")?;
+    let length = u32::try_from(payload.len()).context("daemon hello request length")?;
+    stream
+        .write_all(&length.to_be_bytes())
+        .context("write daemon hello length")?;
+    stream
+        .write_all(&payload)
+        .context("write daemon hello payload")?;
+    let mut length = [0_u8; 4];
+    stream
+        .read_exact(&mut length)
+        .context("read daemon hello length")?;
+    let length = usize::try_from(u32::from_be_bytes(length)).context("daemon hello length")?;
+    if length == 0 || length > MAX_HELLO_FRAME_BYTES {
+        bail!("invalid daemon hello response length {length}");
+    }
+    let mut payload = vec![0_u8; length];
+    stream
+        .read_exact(&mut payload)
+        .context("read daemon hello payload")?;
+    let message: WireMessage =
+        serde_json::from_slice(&payload).context("decode daemon hello response")?;
+    let WireMessage::Response { id: 1, result } = message else {
+        bail!("unexpected wire message in daemon hello response");
+    };
+    let Response::Hello(hello) =
+        result.map_err(|error| anyhow::anyhow!("daemon hello: {error}"))?
+    else {
+        bail!("unexpected response to daemon hello");
+    };
+    if hello.protocol_version != PROTOCOL_VERSION {
+        bail!(
+            "daemon speaks protocol {}, expected {PROTOCOL_VERSION}",
+            hello.protocol_version
+        );
+    }
+    Ok(hello)
 }
 
 impl Drop for DaemonProcess {

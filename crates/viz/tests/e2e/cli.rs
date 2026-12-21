@@ -364,8 +364,8 @@ fn answers_cover_empty_forms_typed_json_and_validation() -> Result<()> {
         "answer",
         &thread,
         "req_01900000-0000-7000-8000-000000000000",
-        "--option",
-        "allow",
+        "--field",
+        "color=red",
         "--decline",
     ])?;
     ensure!(!conflicting.status.success(), "conflicting modes must fail");

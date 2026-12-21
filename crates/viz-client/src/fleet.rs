@@ -6,7 +6,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use viz_config::{ConfiguredEndpoint, Endpoint, EnvId, ResolveEndpointError};
 use viz_protocol::{
-    DirectMethod, HarnessInfo, Hello, SendOutcome, SubscriptionUsage, ThreadSummary,
+    DirectMethod, HarnessInfo, Hello, SendOutcome, SubscriptionUsage, ThreadStatus, ThreadSummary,
 };
 
 use crate::{
@@ -135,6 +135,15 @@ impl FleetState {
         self.env(&key.env)?.workspace.thread_summary(&key.id)
     }
 
+    /// Canonical live status for one thread across environments, preferring
+    /// the loaded view's detail over the snapshot summary.
+    #[must_use]
+    pub fn status(&self, key: &ThreadKey) -> Option<ThreadStatus> {
+        self.thread(key)
+            .map(|view| view.detail().summary.status)
+            .or_else(|| self.summary(key).map(|summary| summary.status))
+    }
+
     /// Resolves an environment name to its configured [`EnvId`], matching
     /// either the configured id itself or the connected daemon's handshake
     /// `Hello.environment`.
@@ -148,11 +157,11 @@ impl FleetState {
     pub fn resolve_env(&self, name: &str) -> Option<&EnvId> {
         self.envs
             .iter()
-            .find(|env| {
-                env.id.as_str() == name
-                    || env
-                        .environment_name()
-                        .is_some_and(|environment| environment == name)
+            .find(|env| env.id.as_str() == name)
+            .or_else(|| {
+                self.envs
+                    .iter()
+                    .find(|env| env.environment_name() == Some(name))
             })
             .map(|env| &env.id)
     }
