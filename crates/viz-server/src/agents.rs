@@ -23,7 +23,7 @@ use crate::{
     threads::{ChildFinished, SpawnAdmission, Threads},
 };
 
-const PEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Result<T> = std::result::Result<T, RpcError>;
 
@@ -363,13 +363,9 @@ impl Agents {
                     id: child_id,
                     timeout_ms,
                 };
-                match self.peer_call(&env, request, timeout).await {
-                    Ok(outcome) => Ok(outcome),
-                    Err(error) if error.code == viz_protocol::ErrorCode::Timeout => {
-                        Ok(WaitOutcome::Timeout)
-                    }
-                    Err(error) => Err(error),
-                }
+                let deadline =
+                    timeout.map(|duration| duration.saturating_add(PEER_OPERATION_TIMEOUT));
+                self.peer_call(&env, request, deadline).await
             }
         }
     }

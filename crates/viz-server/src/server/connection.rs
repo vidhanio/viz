@@ -15,7 +15,7 @@ use tokio_stream::{
     StreamMap,
     wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
     Event, Request, Response, RpcError, SubscriptionId, ThreadBaseline, ThreadId, methods,
 };
@@ -27,8 +27,12 @@ use crate::{
     threads::{Revisioned, Subscription},
 };
 
-pub(super) async fn serve_connection<S>(stream: S, rpc: Arc<Rpc>, cancel: CancellationToken)
-where
+pub(super) async fn serve_connection<S>(
+    stream: S,
+    rpc: Arc<Rpc>,
+    cancel: CancellationToken,
+    tasks: TaskTracker,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (connection, driver) = Connection::split(stream);
@@ -45,6 +49,7 @@ where
         subscription_done_tx,
         subscription_done,
         subscribe_tasks: JoinSet::new(),
+        mutations: tasks,
     };
     let owner_cancel = cancel.child_token();
     tokio::pin!(driver);
@@ -137,6 +142,7 @@ struct ConnectionOwner {
     subscription_done_tx: mpsc::UnboundedSender<SubscriptionDone>,
     subscription_done: mpsc::UnboundedReceiver<SubscriptionDone>,
     subscribe_tasks: JoinSet<()>,
+    mutations: TaskTracker,
 }
 
 struct SubscriptionDone {
@@ -223,6 +229,20 @@ impl ConnectionOwner {
                 }
             }
             request => {
+                if matches!(
+                    &request,
+                    Request::ThreadLaunch(_)
+                        | Request::ThreadFork(_)
+                        | Request::ThreadDelete(_)
+                        | Request::AgentSpawn(_)
+                ) {
+                    let responder = self.responder.clone();
+                    self.mutations.spawn(async move {
+                        rpc.handle(IncomingRequest { id, request }, &responder)
+                            .await;
+                    });
+                    return ControlFlow::Continue(());
+                }
                 let budget = if matches!(
                     &request,
                     Request::ThreadWait(_) | Request::ThreadWaitTurn(_) | Request::AgentWait(_)

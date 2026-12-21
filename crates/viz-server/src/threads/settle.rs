@@ -18,14 +18,13 @@ impl Actor {
                 harness,
                 pending: Some(pending),
                 ..
-            }) => Some((pending, harness)),
+            }) => Some((pending, Some(harness))),
+            Execution::Pending(pending) => Some((pending, None)),
             other @ (Execution::Cold
             | Execution::Opening(_)
-            | Execution::Configuring(_)
             | Execution::Running(_)
             | Execution::Cancelling(_)
             | Execution::Steering(_)
-            | Execution::Halted(_)
             | Execution::Warm(Warm { pending: None, .. })) => {
                 self.execution = other;
                 None
@@ -36,11 +35,11 @@ impl Actor {
             return;
         }
         self.maybe_start_child_wakeup().await;
-        self.sync_idle_registration().await;
+        self.sync_idle_registration();
     }
 
     pub(super) async fn maybe_start_child_wakeup(&mut self) {
-        if self.pending_child.is_none() || matches!(self.execution, Execution::Halted(_)) {
+        if self.pending_child.is_none() {
             return;
         }
         if !self.execution.is_idle() || self.settle_barrier.is_some() {
@@ -79,25 +78,23 @@ impl Actor {
         let started = match self.store.running_turn(self.thread_id.clone()).await {
             Ok(started) => started,
             Err(error) => {
-                self.sync_idle_registration().await;
+                self.sync_idle_registration();
                 return Err(error.into());
             }
         };
         let Some(started) = started else {
-            self.sync_idle_registration().await;
+            self.sync_idle_registration();
             return Ok(());
         };
         let stored = match self.thread().await {
             Ok(stored) => stored,
             Err(error) => {
-                self.sync_idle_registration().await;
+                self.sync_idle_registration();
                 return Err(error.into());
             }
         };
         let resolved = match self
-            .settings
-            .catalog
-            .resolve(stored.summary.harness.as_deref(), &stored.summary.settings)
+            .resolve_settings(stored.summary.harness.as_deref(), &stored.summary.settings)
             .await
         {
             Ok(resolved) => resolved,
@@ -107,6 +104,9 @@ impl Actor {
             }
         };
         self.start_claimed(started, resolved).await;
+        if let Some(reason) = &self.exit_reason {
+            return Err(super::ThreadsError::Execution(reason.clone()));
+        }
         Ok(())
     }
 

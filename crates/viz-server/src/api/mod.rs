@@ -197,9 +197,7 @@ impl From<WorktreesError> for RpcError {
 impl From<ThreadsError> for RpcError {
     fn from(error: ThreadsError) -> Self {
         match error {
-            ThreadsError::Store(StoreError::Invalid(message)) | ThreadsError::Conflict(message) => {
-                Self::conflict(message)
-            }
+            ThreadsError::Conflict(message) => Self::conflict(message),
             ThreadsError::Store(error) => error.into(),
             ThreadsError::Acp(error) => Self::unavailable(error.to_string()),
             ThreadsError::NoQuestion(id) => Self::not_found(format!("no pending question {id}")),

@@ -118,8 +118,12 @@ impl HarnessCatalog {
             if let Some(infos) = value {
                 return infos;
             }
-            if rx.changed().await.is_err() {
-                return self.infos();
+            tokio::select! {
+                biased;
+                () = self.inner.cancel.cancelled() => return self.infos(),
+                changed = rx.changed() => if changed.is_err() {
+                    return self.infos();
+                },
             }
         }
     }
@@ -139,7 +143,7 @@ impl HarnessCatalog {
     }
 
     /// Joins an in-flight probe for `id` or starts a new one.
-    async fn ensure_probe(&self, id: &str) -> bool {
+    pub(super) async fn ensure_probe(&self, id: &str) -> bool {
         let Some(slot) = self.inner.harnesses.get(id).cloned() else {
             return false;
         };
@@ -182,7 +186,7 @@ impl HarnessCatalog {
     fn mark_probing(slot: &Arc<Slot>) -> u64 {
         let mut epoch = 0;
         slot.state.send_modify(|entry| {
-            if !matches!(entry.info.probe_state, HarnessProbeState::Probing) {
+            if !entry.has_ready && !matches!(entry.info.probe_state, HarnessProbeState::Probing) {
                 entry.info.probe_state = HarnessProbeState::Probing;
             }
             epoch = entry.epoch;
@@ -206,7 +210,6 @@ impl HarnessCatalog {
         if !cancel.is_cancelled() {
             self.apply_probe_result(&slot, result, epoch);
         }
-        let _sent = done.send(true);
         {
             let mut probe = slot
                 .probe
@@ -214,6 +217,7 @@ impl HarnessCatalog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *probe = None;
         }
+        let _sent = done.send(true);
     }
 
     fn apply_probe_result(
@@ -243,6 +247,7 @@ impl HarnessCatalog {
                     let previous_defaults = std::mem::take(&mut entry.model_default_thinking);
                     entry.model_default_thinking =
                         merge_model_defaults(&previous_defaults, fresh_defaults, &offered);
+                    super::prune_model_default_thinking(entry);
                     entry.info.capabilities = snapshot.capabilities;
                     entry.info.options = snapshot.options;
                     entry.info.commands = snapshot.commands;
@@ -424,7 +429,11 @@ impl HarnessCatalog {
                             harness: harness_id.to_owned(),
                         });
                     }
-                    match tokio::time::timeout(remaining, rx.changed()).await {
+                    match tokio::select! {
+                        biased;
+                        () = self.inner.cancel.cancelled() => return Err(shutting_down(harness_id)),
+                        result = tokio::time::timeout(remaining, rx.changed()) => result,
+                    } {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) => {
                             return Err(SettingsError::Unavailable {
@@ -459,7 +468,7 @@ impl HarnessCatalog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(slot) = self.inner.harnesses.get(harness_id) {
                 let entry = slot.state.borrow();
-                let has_default = entry.model_default_thinking.contains_key(model);
+                let has_default = entry.valid_default_thinking(model).is_some();
                 if let Some(knowledge) = entry.info.model_thinking.get(model)
                     && !matches!(knowledge, Knowledge::Unknown)
                     && (discovery == DiscoveryKind::ThinkingChoices || has_default)
@@ -521,7 +530,11 @@ impl HarnessCatalog {
                     harness: harness_id.to_owned(),
                 });
             }
-            match tokio::time::timeout(remaining, rx.changed()).await {
+            match tokio::select! {
+                biased;
+                () = self.inner.cancel.cancelled() => return Err(shutting_down(harness_id)),
+                result = tokio::time::timeout(remaining, rx.changed()) => result,
+            } {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     return Err(SettingsError::Unavailable {
@@ -563,5 +576,12 @@ impl HarnessCatalog {
             let _removed = thinking.remove(&key);
         }
         let _sent = tx.send(Some(result));
+    }
+}
+
+fn shutting_down(harness_id: &str) -> SettingsError {
+    SettingsError::Unavailable {
+        harness: harness_id.to_owned(),
+        message: "harness catalog is shutting down".to_owned(),
     }
 }

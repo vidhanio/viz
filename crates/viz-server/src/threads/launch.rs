@@ -7,7 +7,10 @@ use viz_protocol::{Event, RpcError, ThreadId, TurnId, TurnOrigin};
 
 use super::{Threads, ThreadsError};
 use crate::{
-    store::{ChildLink, CreateKind, NewThread, Store, StoredThread, ThreadCreate, ThreadCreated},
+    store::{
+        ChildLink, CreateKind, NewThread, Store, StoreError, StoredThread, ThreadCreate,
+        ThreadCreated, TurnCompletion,
+    },
     worktrees::CreatedWorktree,
 };
 
@@ -202,16 +205,21 @@ impl Threads {
                 Err(error.into())
             }
             Ok(ThreadCreated::Created { thread, child }) => {
-                self.publish(Event::ThreadSummaryUpserted(thread.summary.clone()));
-                if prompt.is_some() {
-                    let id = child.as_ref().map_or_else(
-                        || thread.summary.id.clone(),
-                        |link| link.child.thread_id.clone(),
-                    );
-                    if let Err(error) = self.drain(id.clone()).await {
-                        tracing::warn!(%error, thread = %id, "starting initial turn");
-                    }
+                let id = child.as_ref().map_or_else(
+                    || thread.summary.id.clone(),
+                    |link| link.child.thread_id.clone(),
+                );
+                if prompt.is_some()
+                    && let Err(error) = self.drain(id.clone()).await
+                    && let Err(fail_error) = self.fail_initial_turn(id.clone(), &error).await
+                {
+                    tracing::warn!(%fail_error, thread = %id, "failing initial turn");
                 }
+                let summary = match self.store.get_thread(id).await {
+                    Ok(Some(stored)) => stored.summary,
+                    Ok(None) | Err(_) => thread.summary.clone(),
+                };
+                self.publish(Event::ThreadSummaryUpserted(summary));
                 if is_child {
                     let child = child.ok_or_else(|| {
                         RpcError::internal("child creation returned no child link")
@@ -240,6 +248,27 @@ impl Threads {
                 Ok(Launched::Child(link))
             }
         }
+    }
+
+    async fn fail_initial_turn(
+        &self,
+        id: ThreadId,
+        error: &ThreadsError,
+    ) -> Result<(), StoreError> {
+        let Some(started) = self.store.running_turn(id).await? else {
+            return Ok(());
+        };
+        let _finished = self
+            .store
+            .finish_turn(
+                started.summary.id,
+                TurnCompletion::Failed {
+                    error: format!("could not start initial turn: {error}"),
+                },
+                None,
+            )
+            .await?;
+        Ok(())
     }
 }
 

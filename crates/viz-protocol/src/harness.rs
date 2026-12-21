@@ -113,6 +113,173 @@ pub struct HarnessOption {
     pub kind: OptionKind,
 }
 
+impl HarnessOption {
+    const MODEL_IDS: &[&str] = &["model"];
+    const MODE_IDS: &[&str] = &["mode"];
+    const THINKING_IDS: &[&str] = &["thought_level", "reasoning_effort", "effort", "thinking"];
+
+    /// Whether `id` is a model option identifier.
+    #[must_use]
+    pub fn is_model_id(id: &str) -> bool {
+        Self::MODEL_IDS.contains(&id)
+    }
+
+    /// Whether `id` is a thinking option identifier.
+    #[must_use]
+    pub fn is_thinking_id(id: &str) -> bool {
+        Self::THINKING_IDS.contains(&id)
+    }
+
+    /// Whether `id` is a mode option identifier.
+    #[must_use]
+    pub fn is_mode_id(id: &str) -> bool {
+        Self::MODE_IDS.contains(&id)
+    }
+
+    /// Whether `id` names a model, thinking, or mode option that cannot be
+    /// set through the generic options map.
+    #[must_use]
+    pub fn is_reserved_id(id: &str) -> bool {
+        Self::is_model_id(id) || Self::is_thinking_id(id) || Self::is_mode_id(id)
+    }
+
+    /// Whether `category` is an explicit model category.
+    #[must_use]
+    pub const fn is_model_category(category: &OptionCategory) -> bool {
+        matches!(category, OptionCategory::Model)
+    }
+
+    /// Whether `category` is an explicit thinking category.
+    #[must_use]
+    pub const fn is_thinking_category(category: &OptionCategory) -> bool {
+        matches!(category, OptionCategory::ThoughtLevel)
+    }
+
+    /// Whether `category` is an explicit mode category.
+    #[must_use]
+    pub const fn is_mode_category(category: &OptionCategory) -> bool {
+        matches!(category, OptionCategory::Mode)
+    }
+
+    /// Whether `category` is an explicit reserved category.
+    #[must_use]
+    pub const fn is_reserved_category(category: &OptionCategory) -> bool {
+        Self::is_model_category(category)
+            || Self::is_thinking_category(category)
+            || Self::is_mode_category(category)
+    }
+
+    /// Whether this option is a model option, preferring its explicit category
+    /// and falling back to its identifier only when uncategorized.
+    #[must_use]
+    pub fn is_model(&self) -> bool {
+        self.category.as_ref().is_some_and(Self::is_model_category)
+            || (self.category.is_none() && Self::is_model_id(&self.id))
+    }
+
+    /// Whether this option is a thinking option, preferring its explicit
+    /// category and falling back to its identifier only when uncategorized.
+    #[must_use]
+    pub fn is_thinking(&self) -> bool {
+        self.category
+            .as_ref()
+            .is_some_and(Self::is_thinking_category)
+            || (self.category.is_none() && Self::is_thinking_id(&self.id))
+    }
+
+    /// Whether this option is a mode option, preferring its explicit category
+    /// and falling back to its identifier only when uncategorized.
+    #[must_use]
+    pub fn is_mode(&self) -> bool {
+        self.category.as_ref().is_some_and(Self::is_mode_category)
+            || (self.category.is_none() && Self::is_mode_id(&self.id))
+    }
+
+    /// Whether this option is a model, thinking, or mode option that cannot be
+    /// set through the generic options map.
+    #[must_use]
+    pub fn is_reserved(&self) -> bool {
+        self.category
+            .as_ref()
+            .is_some_and(Self::is_reserved_category)
+            || Self::is_reserved_id(&self.id)
+    }
+
+    /// Finds a model option in `options`, preferring an explicit model
+    /// category and falling back to an uncategorized model identifier.
+    #[must_use]
+    pub fn find_model_option(options: &[Self]) -> Option<&Self> {
+        options
+            .iter()
+            .find(|option| {
+                option
+                    .category
+                    .as_ref()
+                    .is_some_and(Self::is_model_category)
+            })
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|option| option.category.is_none() && Self::is_model_id(&option.id))
+            })
+    }
+
+    /// Finds a thinking option in `options`, preferring an explicit
+    /// thought-level category and falling back to an uncategorized thinking
+    /// identifier.
+    #[must_use]
+    pub fn find_thinking_option(options: &[Self]) -> Option<&Self> {
+        options
+            .iter()
+            .find(|option| {
+                option
+                    .category
+                    .as_ref()
+                    .is_some_and(Self::is_thinking_category)
+            })
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|option| option.category.is_none() && Self::is_thinking_id(&option.id))
+            })
+    }
+
+    /// Finds a mode option in `options`, preferring an explicit mode category
+    /// and falling back to an uncategorized mode identifier.
+    #[must_use]
+    pub fn find_mode_option(options: &[Self]) -> Option<&Self> {
+        options
+            .iter()
+            .find(|option| option.category.as_ref().is_some_and(Self::is_mode_category))
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|option| option.category.is_none() && Self::is_mode_id(&option.id))
+            })
+    }
+}
+
+/// Finds a model option, preferring explicit categories and then uncategorized
+/// model identifiers.
+#[must_use]
+pub fn find_model_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
+    HarnessOption::find_model_option(options)
+}
+
+/// Finds a thinking option, preferring explicit categories and then
+/// uncategorized thinking identifiers.
+#[must_use]
+pub fn find_thinking_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
+    HarnessOption::find_thinking_option(options)
+}
+
+/// Finds a mode option, preferring explicit categories and then uncategorized
+/// mode identifiers.
+#[must_use]
+pub fn find_mode_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
+    HarnessOption::find_mode_option(options)
+}
+
 /// Semantic category for a [`HarnessOption`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,4 +342,74 @@ pub struct SlashCommand {
     pub name: String,
     /// Optional one-line description.
     pub description: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn option(id: &str, category: Option<OptionCategory>) -> HarnessOption {
+        HarnessOption {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: None,
+            category,
+            kind: OptionKind::Boolean { value: false },
+        }
+    }
+
+    #[test]
+    fn slice_finders_prefer_explicit_categories_over_earlier_ids() {
+        let options = vec![
+            option("model", None),
+            option("effort", None),
+            option("mode", None),
+            option("primary-model", Some(OptionCategory::Model)),
+            option("reasoning", Some(OptionCategory::ThoughtLevel)),
+            option("access", Some(OptionCategory::Mode)),
+        ];
+        assert_eq!(
+            HarnessOption::find_model_option(&options).map(|found| found.id.as_str()),
+            Some("primary-model")
+        );
+        assert_eq!(
+            HarnessOption::find_thinking_option(&options).map(|found| found.id.as_str()),
+            Some("reasoning")
+        );
+        assert_eq!(
+            HarnessOption::find_mode_option(&options).map(|found| found.id.as_str()),
+            Some("access")
+        );
+    }
+
+    #[test]
+    fn classification_falls_back_to_ids_only_without_a_category() {
+        assert!(option("model", None).is_model());
+        assert!(option("thinking", None).is_thinking());
+        assert!(option("mode", None).is_mode());
+        assert!(!option("model", Some(OptionCategory::Other("x".into()))).is_model());
+        assert!(option("anything", Some(OptionCategory::Model)).is_model());
+        assert!(option("anything", Some(OptionCategory::ThoughtLevel)).is_thinking());
+        assert!(option("anything", Some(OptionCategory::Mode)).is_mode());
+    }
+
+    #[test]
+    fn reserved_ids_and_categories_are_classified_consistently() {
+        for id in [
+            "model",
+            "mode",
+            "thought_level",
+            "reasoning_effort",
+            "effort",
+            "thinking",
+        ] {
+            assert!(HarnessOption::is_reserved_id(id), "{id}");
+            assert!(option(id, None).is_reserved(), "{id}");
+        }
+        assert!(!HarnessOption::is_reserved_id("speed"));
+        assert!(option("speed", Some(OptionCategory::Model)).is_reserved());
+        assert!(option("speed", Some(OptionCategory::ThoughtLevel)).is_reserved());
+        assert!(option("speed", Some(OptionCategory::Mode)).is_reserved());
+        assert!(!option("speed", Some(OptionCategory::Other("speed".into()))).is_reserved());
+    }
 }

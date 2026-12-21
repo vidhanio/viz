@@ -1,10 +1,13 @@
 //! How a thread's [`ThreadSettings`] map onto a harness's ACP session
 //! config options and legacy session modes.
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelect, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
-    SessionModeState, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelect,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionModeState,
+    SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
+use viz_protocol::{HarnessOption, OptionCategory};
+
+use crate::convert::ToViz;
 
 /// Native ACP mode IDs harnesses advertise for full access, most specific
 /// first (Codex `agent-full-access`, Claude Code `bypassPermissions`,
@@ -17,11 +20,6 @@ const FULL_ACCESS_MODE_IDS: &[&str] = &[
     "full",
 ];
 
-/// Option IDs harnesses use for a setting without tagging its ACP category.
-const MODEL_IDS: &[&str] = &["model"];
-const MODE_IDS: &[&str] = &["mode"];
-const THINKING_IDS: &[&str] = &["thought_level", "reasoning_effort", "effort", "thinking"];
-
 /// The request that applies a setting to a session.
 #[derive(Debug)]
 pub enum Selection {
@@ -31,61 +29,72 @@ pub enum Selection {
 
 /// The model-category option, falling back to an uncategorized `model` option.
 pub fn model_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
-    category_or_id(options, &SessionConfigOptionCategory::Model, MODEL_IDS)
+    find_option(
+        options,
+        HarnessOption::is_model_category,
+        HarnessOption::is_model_id,
+    )
 }
 
 /// The thought-level option, falling back to an uncategorized harness option.
 pub fn thinking_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
-    category_or_id(
+    find_option(
         options,
-        &SessionConfigOptionCategory::ThoughtLevel,
-        THINKING_IDS,
+        HarnessOption::is_thinking_category,
+        HarnessOption::is_thinking_id,
     )
 }
 
-fn category_or_id<'a>(
-    options: &'a [SessionConfigOption],
-    category: &SessionConfigOptionCategory,
-    ids: &[&str],
-) -> Option<&'a SessionConfigOption> {
+fn option_category(option: &SessionConfigOption) -> Option<OptionCategory> {
+    option.category.as_ref().map(ToViz::to_viz)
+}
+
+fn find_option(
+    options: &[SessionConfigOption],
+    category_matches: fn(&OptionCategory) -> bool,
+    id_matches: fn(&str) -> bool,
+) -> Option<&SessionConfigOption> {
     options
         .iter()
-        .find(|option| option.category.as_ref() == Some(category))
+        .find(|option| {
+            option_category(option)
+                .as_ref()
+                .is_some_and(category_matches)
+        })
         .or_else(|| {
             options
                 .iter()
-                .find(|option| option.category.is_none() && ids.contains(&option.id.0.as_ref()))
+                .find(|option| option.category.is_none() && id_matches(&option.id.0))
         })
-}
-
-/// Whether `id` is a mode option identifier.
-pub fn is_mode_id(id: &str) -> bool {
-    MODE_IDS.contains(&id)
 }
 
 /// Whether `option` is a mode option by category or identifier.
 pub fn is_mode_option(option: &SessionConfigOption) -> bool {
-    option.category.as_ref() == Some(&SessionConfigOptionCategory::Mode)
-        || is_mode_id(option.id.0.as_ref())
+    option
+        .category
+        .as_ref()
+        .map(ToViz::to_viz)
+        .as_ref()
+        .is_some_and(HarnessOption::is_mode_category)
+        || (option.category.is_none() && HarnessOption::is_mode_id(&option.id.0))
 }
 
 /// Whether `id` names a specialized model, thinking, or mode option that
 /// cannot be set through the generic options map.
 pub fn is_reserved_option_id(id: &str) -> bool {
-    MODEL_IDS.contains(&id) || THINKING_IDS.contains(&id) || MODE_IDS.contains(&id)
+    HarnessOption::is_reserved_id(id)
 }
 
 /// Whether `option` is a model, thinking, or mode option by category or
 /// fallback identifier and therefore cannot be set generically.
 pub fn is_reserved_option(option: &SessionConfigOption) -> bool {
-    matches!(
-        option.category,
-        Some(
-            SessionConfigOptionCategory::Model
-                | SessionConfigOptionCategory::ThoughtLevel
-                | SessionConfigOptionCategory::Mode
-        )
-    ) || is_reserved_option_id(option.id.0.as_ref())
+    option
+        .category
+        .as_ref()
+        .map(ToViz::to_viz)
+        .as_ref()
+        .is_some_and(HarnessOption::is_reserved_category)
+        || HarnessOption::is_reserved_id(&option.id.0)
 }
 
 /// The selected value and available choices of a select option.

@@ -236,7 +236,7 @@ impl Probe {
     }
 
     async fn antigravity(env: &ProbeEnv) -> Result<ProbedUsage, Diagnostic> {
-        let (child, _group) = spawn_probe(
+        let (child, mut group) = spawn_probe(
             "agy",
             &["usage", "--json"],
             env,
@@ -247,6 +247,7 @@ impl Probe {
             .await
             .map_err(|_error| Diagnostic::Fixed("CLI failed"))?
             .map_err(|_error| Diagnostic::Fixed("CLI failed"))?;
+        group.0 = None;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let parsed = parse::antigravity(&stdout);
         if matches!(parsed, Ok(ProbedUsage::Unsupported { .. })) {

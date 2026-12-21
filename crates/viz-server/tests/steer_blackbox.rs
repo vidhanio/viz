@@ -556,7 +556,7 @@ async fn explicit_stop_hard_cancels_open_tool_and_discards_pending_steer() {
 }
 
 #[tokio::test]
-async fn stubborn_cancel_deadline_discards_pending_steer_and_kills_harness() {
+async fn stubborn_cancel_deadline_restarts_pending_steer_fresh_and_kills_harness() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
@@ -601,15 +601,10 @@ async fn stubborn_cancel_deadline_discards_pending_steer_and_kills_harness() {
         }
     );
     let pending_outcome = wait_turn(&client, &thread, &steer_id, 20_000).await;
+    let pending_answer = completed_answer_from(pending_outcome);
     assert!(
-        matches!(
-            pending_outcome,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Cancelled,
-                ..
-            }
-        ),
-        "pending steer must be discarded when the cancel deadline expires: {pending_outcome:?}"
+        pending_answer.ends_with("pending after stubborn"),
+        "pending steer restarts fresh when the cancel deadline expires: {pending_answer}"
     );
     let active_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
     assert!(
@@ -626,21 +621,25 @@ async fn stubborn_cancel_deadline_discards_pending_steer_and_kills_harness() {
         fs::read_to_string(format!("{gate_text}.cancels")).expect("stubborn cancel count"),
         "1\n"
     );
-    assert_eq!(
-        attachment_get_error(&client, &thread, pending_bytes)
-            .await
-            .code,
-        ErrorCode::NotFound
-    );
+    let digest = digest(pending_bytes);
+    let Response::Attachment(attachment) = rpc_ok(
+        &client,
+        Request::AttachmentGet(methods::AttachmentGet {
+            thread_id: thread.clone(),
+            digest,
+        }),
+    )
+    .await
+    else {
+        panic!("expected attachment");
+    };
+    assert_eq!(attachment.name, "stubborn-pending.txt");
     assert!(
-        entries(&client, &thread)
-            .await
-            .iter()
-            .all(|entry| !matches!(
-                &entry.data,
-                EntryData::Prompt { text, .. } if text == "pending after stubborn"
-            )),
-        "pending steer never persisted a prompt"
+        entries(&client, &thread).await.iter().any(|entry| matches!(
+            &entry.data,
+            EntryData::Prompt { text, .. } if text == "pending after stubborn"
+        )),
+        "pending steer persisted its prompt on the fresh turn"
     );
     let detail = thread_detail(&client, &thread).await;
     assert_eq!(detail.summary.status, ThreadStatus::Idle);
@@ -657,7 +656,7 @@ async fn stubborn_cancel_deadline_discards_pending_steer_and_kills_harness() {
 }
 
 #[tokio::test]
-async fn harness_crash_during_opening_discards_pending_steer() {
+async fn harness_crash_during_opening_restarts_pending_steer_fresh() {
     let daemon = Daemon::new(&echo_harness(""));
     let gate = daemon.root.join("open-crash");
     let gate_text = gate.display().to_string();
@@ -701,13 +700,14 @@ async fn harness_crash_during_opening_discards_pending_steer() {
     let pending_outcome = pending_outcome.await;
     assert!(
         matches!(
-            pending_outcome,
+            &pending_outcome,
             WaitOutcome::Completed {
-                status: TurnOutcome::Cancelled,
+                status: TurnOutcome::Failed,
+                error: Some(message),
                 ..
-            }
+            } if message.contains("harness failed to start")
         ),
-        "pending steer during opening is discarded when opening fails: {pending_outcome:?}"
+        "pending steer during opening retries as a fresh turn and fails cleanly: {pending_outcome:?}"
     );
     let active_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
     assert!(
@@ -720,22 +720,26 @@ async fn harness_crash_during_opening_discards_pending_steer() {
         ),
         "opening turn fails when the harness dies: {active_outcome:?}"
     );
-    assert_eq!(
-        attachment_get_error(&client, &thread, pending_bytes)
-            .await
-            .code,
-        ErrorCode::NotFound
-    );
     assert!(
-        entries(&client, &thread)
-            .await
-            .iter()
-            .all(|entry| !matches!(
-                &entry.data,
-                EntryData::Prompt { text, .. } if text == "pending opening steer"
-            )),
-        "pending steer during opening never persisted a prompt"
+        entries(&client, &thread).await.iter().any(|entry| matches!(
+            &entry.data,
+            EntryData::Prompt { text, .. } if text == "pending opening steer"
+        )),
+        "pending steer during opening persisted its prompt on the fresh attempt"
     );
+    let digest = digest(pending_bytes);
+    let Response::Attachment(attachment) = rpc_ok(
+        &client,
+        Request::AttachmentGet(methods::AttachmentGet {
+            thread_id: thread.clone(),
+            digest,
+        }),
+    )
+    .await
+    else {
+        panic!("expected attachment");
+    };
+    assert_eq!(attachment.name, "opening-pending.txt");
     let next = send_turn(&client, &thread, "next after crash", Vec::new()).await;
     assert_eq!(next.status, viz_protocol::TurnStatus::Running);
     let next_outcome = wait_turn(&client, &thread, &next.id, 20_000).await;
@@ -753,7 +757,7 @@ async fn harness_crash_during_opening_discards_pending_steer() {
 }
 
 #[tokio::test]
-async fn harness_crash_during_tool_steer_discards_pending_steer() {
+async fn harness_crash_during_tool_steer_restarts_pending_steer_fresh() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
@@ -796,15 +800,10 @@ async fn harness_crash_during_tool_steer_discards_pending_steer() {
     let pending_outcome = wait_turn(&client, &thread, &steer_id, 20_000);
     fs::write(&gate, "crash").expect("crash harness");
     let pending_outcome = pending_outcome.await;
+    let pending_answer = completed_answer_from(pending_outcome);
     assert!(
-        matches!(
-            pending_outcome,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Cancelled,
-                ..
-            }
-        ),
-        "pending steer is discarded on harness crash: {pending_outcome:?}"
+        pending_answer.ends_with("pending crash steer"),
+        "pending steer restarts fresh after the harness crash: {pending_answer}"
     );
     let active_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
     assert!(
@@ -817,26 +816,29 @@ async fn harness_crash_during_tool_steer_discards_pending_steer() {
         ),
         "active turn fails when the harness crashes: {active_outcome:?}"
     );
-    assert_eq!(
-        attachment_get_error(&client, &thread, pending_bytes)
-            .await
-            .code,
-        ErrorCode::NotFound
-    );
     assert!(
-        entries(&client, &thread)
-            .await
-            .iter()
-            .all(|entry| !matches!(
-                &entry.data,
-                EntryData::Prompt { text, .. } if text == "pending crash steer"
-            )),
-        "pending steer never persisted a prompt"
+        entries(&client, &thread).await.iter().any(|entry| matches!(
+            &entry.data,
+            EntryData::Prompt { text, .. } if text == "pending crash steer"
+        )),
+        "pending steer persisted its prompt on the fresh turn"
     );
+    let digest = digest(pending_bytes);
+    let Response::Attachment(attachment) = rpc_ok(
+        &client,
+        Request::AttachmentGet(methods::AttachmentGet {
+            thread_id: thread.clone(),
+            digest,
+        }),
+    )
+    .await
+    else {
+        panic!("expected attachment");
+    };
+    assert_eq!(attachment.name, "crash-pending.txt");
     let next = send_turn(&client, &thread, "after crash", Vec::new()).await;
     let answer = completed_answer_from(wait_turn(&client, &thread, &next.id, 20_000).await);
     assert!(answer.ends_with("after crash"), "{answer}");
-    assert!(!answer.contains("pending crash steer"), "{answer}");
     server.shutdown().await;
 }
 

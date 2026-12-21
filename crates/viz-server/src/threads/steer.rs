@@ -6,7 +6,7 @@ use super::{
     Actor,
     execution::{Execution, PendingSteer, PromptExitPolicy, ReadyHarness},
     idle::Warm,
-    waiters::cancelled_outcome,
+    waiters::{cancelled_outcome, failed_outcome},
 };
 use crate::store::{StoreError, TurnStart};
 
@@ -15,32 +15,32 @@ impl Actor {
         clippy::too_many_lines,
         reason = "pending steer start commits the turn and handles stale, conflict, and failure paths"
     )]
-    pub(super) async fn start_pending(&mut self, pending: PendingSteer, harness: ReadyHarness) {
-        if harness.session.is_closed() || harness.events.is_closed() {
-            self.discard_pending_steer(&pending);
-            drop(harness);
-            self.options.clear();
-            self.slash_commands.clear();
-            self.execution = Execution::Cold;
-            self.idle_deadline = None;
-            self.resolve_idle_waiters().await;
-            self.emit_live(Some(Vec::new()), Some(Vec::new()));
-            Box::pin(self.maybe_start_child_wakeup()).await;
-            return;
-        }
+    pub(super) async fn start_pending(
+        &mut self,
+        pending: PendingSteer,
+        harness: Option<ReadyHarness>,
+    ) {
+        let harness = match harness {
+            Some(harness) if harness.session.is_closed() || harness.events.is_closed() => {
+                drop(harness);
+                self.options.clear();
+                self.slash_commands.clear();
+                None
+            }
+            other => other,
+        };
         let stored = match self.thread().await {
             Ok(stored) => stored,
             Err(error) => {
-                self.discard_pending_steer(&pending);
+                let message = format!("could not start steer turn: {error}");
+                self.fail_pending_steer(&pending, message.clone());
                 drop(harness);
-                self.terminal_failure(format!("could not start steer turn: {error}"));
+                self.terminal_failure(message);
                 return;
             }
         };
         let resolved = match self
-            .settings
-            .catalog
-            .resolve(stored.summary.harness.as_deref(), &stored.summary.settings)
+            .resolve_settings(stored.summary.harness.as_deref(), &stored.summary.settings)
             .await
         {
             Ok(resolved) => resolved,
@@ -51,9 +51,7 @@ impl Actor {
                     level: NoticeLevel::Error,
                     message,
                 });
-                self.execution = Execution::Warm(Warm::new(harness, None));
-                self.settle_idle().await;
-                Box::pin(self.maybe_start_child_wakeup()).await;
+                self.finish_pending_failure(harness).await;
                 return;
             }
         };
@@ -69,8 +67,8 @@ impl Actor {
                 self.start_claimed_with_harness(
                     started,
                     resolved,
-                    Some(harness),
-                    PromptExitPolicy::Cancel,
+                    harness,
+                    PromptExitPolicy::Reopen,
                 )
                 .await;
             }
@@ -79,8 +77,8 @@ impl Actor {
                     self.start_claimed_with_harness(
                         started,
                         resolved,
-                        Some(harness),
-                        PromptExitPolicy::Cancel,
+                        harness,
+                        PromptExitPolicy::Reopen,
                     )
                     .await;
                 } else {
@@ -94,23 +92,30 @@ impl Actor {
                         | Err(_) => cancelled_outcome(),
                     };
                     self.waiters.resolve_turn(&turn_id, &outcome);
-                    self.execution = Execution::Warm(Warm::new(harness, None));
-                    self.settle_idle().await;
-                    Box::pin(self.maybe_start_child_wakeup()).await;
+                    self.finish_pending_failure(harness).await;
                 }
             }
             Err(StoreError::Conflict(message)) => {
                 tracing::debug!(%message, thread = %self.thread_id, "pending steer conflicted");
                 self.resolve_discarded(turn_id, cancelled_outcome());
-                self.execution = Execution::Warm(Warm::new(harness, None));
-                self.settle_idle().await;
-                Box::pin(self.maybe_start_child_wakeup()).await;
+                self.finish_pending_failure(harness).await;
             }
             Err(error) => {
-                self.resolve_discarded(turn_id, cancelled_outcome());
+                let message = format!("could not start steer turn: {error}");
+                self.resolve_discarded(turn_id, failed_outcome(message.clone()));
                 drop(harness);
-                self.terminal_failure(format!("could not start steer turn: {error}"));
+                self.terminal_failure(message);
             }
         }
+    }
+
+    async fn finish_pending_failure(&mut self, harness: Option<ReadyHarness>) {
+        if let Some(harness) = harness {
+            self.execution = Execution::Warm(Warm::new(harness, None));
+        } else {
+            self.execution = Execution::Cold;
+        }
+        self.settle_idle().await;
+        Box::pin(self.maybe_start_child_wakeup()).await;
     }
 }

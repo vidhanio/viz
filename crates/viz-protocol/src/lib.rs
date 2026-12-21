@@ -27,6 +27,7 @@ pub use crate::{
     harness::{
         HarnessCapabilities, HarnessInfo, HarnessOption, HarnessPresence, HarnessProbeState,
         Knowledge, OptionCategory, OptionChoice, OptionKind, OptionValue, SlashCommand,
+        find_mode_option, find_model_option, find_thinking_option,
     },
     ids::{EntryId, IdError, RequestId, SubscriptionId, ThreadId, TimerId, TurnId},
     methods::{DirectMethod, Request},

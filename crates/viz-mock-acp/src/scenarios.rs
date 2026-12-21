@@ -219,6 +219,10 @@ pub fn run(
             crate::steer::report_steer_form_tool(conn, session, gate)?;
             Ok(PromptOutcome::cancelled())
         }
+        Scenario::SteerPermissionTool(gate) => {
+            crate::steer::report_steer_permission_tool(conn, session, gate)?;
+            Ok(PromptOutcome::cancelled())
+        }
         Scenario::SteerCrash(gate) => {
             crate::steer::report_steer_crash(conn, session, gate)?;
             Ok(PromptOutcome::cancelled())
@@ -456,6 +460,16 @@ pub fn run(
         }
         Scenario::Flood { count, done } => {
             tools::flood(conn, session, count, done)?;
+            Ok(PromptOutcome::completed())
+        }
+        Scenario::PacedFlood {
+            gate,
+            count,
+            delay_ms,
+            done,
+        } => {
+            tools::hold(conn, gate)?;
+            tools::paced_flood(conn, session, count, delay_ms, done)?;
             Ok(PromptOutcome::completed())
         }
         Scenario::SpawnChild => {

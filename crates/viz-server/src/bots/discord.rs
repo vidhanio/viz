@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,7 +11,7 @@ use backon::{BackoffBuilder as _, ExponentialBuilder};
 use serenity::{
     all::{
         ChannelId, Client, Context, CreateMessage, EventHandler, GatewayIntents, Http, Message,
-        Typing, UserId,
+        MessageId, Typing, UserId,
     },
     async_trait,
 };
@@ -25,10 +26,73 @@ pub const DISCORD_MESSAGE_CHARS: usize = 2000;
 const NO_REPLY: &str = "NO_REPLY";
 const RECONNECT_MIN_DELAY: Duration = Duration::from_millis(500);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+const DEDUP_CAPACITY: usize = 2048;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "brief synchronous in-memory Discord message dedup; never held across await"
+)]
+type SyncMutex<T> = std::sync::Mutex<T>;
 
 pub(super) fn has_message(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty() && text != NO_REPLY
+}
+
+fn dm_prompt(content: &str, attachment_count: usize) -> Option<&str> {
+    if content.trim().is_empty() {
+        if attachment_count > 0 {
+            tracing::debug!(
+                attachments = attachment_count,
+                "skipping attachment-only Discord DM"
+            );
+        }
+        None
+    } else {
+        Some(content)
+    }
+}
+
+#[derive(Debug, Default)]
+struct MessageDedup {
+    inner: SyncMutex<MessageDedupInner>,
+}
+
+#[derive(Debug, Default)]
+struct MessageDedupInner {
+    order: VecDeque<MessageId>,
+    seen: HashSet<MessageId>,
+}
+
+impl MessageDedup {
+    fn reserve(&self, id: MessageId) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.seen.insert(id) {
+            return false;
+        }
+        inner.order.push_back(id);
+        if inner.order.len() > DEDUP_CAPACITY
+            && let Some(evicted) = inner.order.pop_front()
+        {
+            let _removed = inner.seen.remove(&evicted);
+        }
+        true
+    }
+
+    fn release(&self, id: MessageId) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.seen.remove(&id)
+            && let Some(position) = inner.order.iter().position(|seen| *seen == id)
+        {
+            let _removed = inner.order.remove(position);
+        }
+    }
 }
 
 /// A live Discord typing indicator; dropping it stops the indicator.
@@ -49,6 +113,7 @@ pub(super) struct Bridge {
     owner: UserId,
     pub(super) http: Arc<Http>,
     connected: Arc<AtomicBool>,
+    dedup: Arc<MessageDedup>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +146,7 @@ impl Bridge {
             owner,
             http,
             connected: Arc::new(AtomicBool::new(false)),
+            dedup: Arc::new(MessageDedup::default()),
         }))
     }
 
@@ -98,6 +164,7 @@ impl Bridge {
             owner: self.owner,
             connected: Arc::clone(&self.connected),
             target,
+            dedup: Arc::clone(&self.dedup),
         };
         let token = self.token.expose_secret().to_owned();
         tasks.spawn(async move { connect(token, handler, shutdown).await });
@@ -166,6 +233,7 @@ struct Handler {
     owner: UserId,
     connected: Arc<AtomicBool>,
     target: Target,
+    dedup: Arc<MessageDedup>,
 }
 
 #[async_trait]
@@ -181,9 +249,17 @@ impl EventHandler for Handler {
         {
             return;
         }
+        let Some(content) =
+            dm_prompt(&new_message.content, new_message.attachments.len()).map(str::to_owned)
+        else {
+            return;
+        };
+        if !self.dedup.reserve(new_message.id) {
+            return;
+        }
         let reply_to = new_message.channel_id.to_string();
         let input = NewTurn {
-            text: new_message.content,
+            text: content,
             attachments: Vec::new(),
             origin: TurnOrigin::Discord,
             reply_to: Some(reply_to),
@@ -195,6 +271,7 @@ impl EventHandler for Handler {
             .send(self.target.thread.clone(), input)
             .await
         {
+            self.dedup.release(new_message.id);
             tracing::warn!(%error, bot = %self.target.bot, "sending Discord turn");
         }
     }
@@ -314,5 +391,29 @@ mod tests {
         assert!(!has_message(""));
         assert!(!has_message("   \n "));
         assert!(has_message("hello"));
+    }
+
+    #[test]
+    fn attachment_only_and_blank_dms_are_skipped() {
+        assert_eq!(dm_prompt("", 1), None);
+        assert_eq!(dm_prompt("   \n", 2), None);
+        assert_eq!(dm_prompt("hello", 0), Some("hello"));
+    }
+
+    #[test]
+    fn message_dedup_reserves_releases_and_evicts_oldest() {
+        let dedup = MessageDedup::default();
+        let first = MessageId::new(1);
+        assert!(dedup.reserve(first));
+        assert!(!dedup.reserve(first));
+        dedup.release(first);
+        assert!(dedup.reserve(first));
+        for raw in 2..=(u64::try_from(DEDUP_CAPACITY).expect("capacity") + 2) {
+            assert!(dedup.reserve(MessageId::new(raw)));
+        }
+        assert!(
+            dedup.reserve(MessageId::new(2)),
+            "evicted old messages may be seen again"
+        );
     }
 }

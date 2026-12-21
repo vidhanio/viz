@@ -46,6 +46,12 @@ pub enum Scenario<'a> {
         count: usize,
         done: &'a str,
     },
+    PacedFlood {
+        gate: &'a str,
+        count: usize,
+        delay_ms: u64,
+        done: &'a str,
+    },
     SpawnChild,
     SessionId,
     Notice,
@@ -77,6 +83,7 @@ pub enum Scenario<'a> {
     SteerTools(&'a str),
     SteerConsecutive(&'a str),
     SteerFormTool(&'a str),
+    SteerPermissionTool(&'a str),
     SteerCrash(&'a str),
     WaitCancelCount(&'a str),
     PlanInterleave,
@@ -164,6 +171,20 @@ impl<'a> Scenario<'a> {
         {
             return Self::Flood { count, done };
         }
+        if let Some(rest) = prompt.strip_prefix("paced-flood ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(gate), Some(count), Some(delay), Some(done)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && let (Ok(count), Ok(delay_ms)) = (count.parse(), delay.parse())
+            {
+                return Self::PacedFlood {
+                    gate,
+                    count,
+                    delay_ms,
+                    done,
+                };
+            }
+        }
         if let Some(rest) = prompt.strip_prefix("notice-hold ") {
             return Self::NoticeHold(rest);
         }
@@ -206,6 +227,9 @@ impl<'a> Scenario<'a> {
         }
         if let Some(rest) = prompt.strip_prefix("steer-form-tool ") {
             return Self::SteerFormTool(rest.trim());
+        }
+        if let Some(rest) = prompt.strip_prefix("steer-permission-tool ") {
+            return Self::SteerPermissionTool(rest.trim());
         }
         if let Some(rest) = prompt.strip_prefix("steer-crash ") {
             return Self::SteerCrash(rest.trim());

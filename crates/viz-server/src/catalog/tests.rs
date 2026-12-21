@@ -1,5 +1,7 @@
 //! Unit tests for in-memory catalog entry merging and live observations.
 
+use viz_protocol::OptionCategory;
+
 use super::*;
 
 fn options() -> Vec<HarnessOption> {
@@ -41,11 +43,11 @@ fn options() -> Vec<HarnessOption> {
 fn model_and_thinking_options_prefer_categories_and_fall_back_to_ids() {
     let options = options();
     assert_eq!(
-        model_option(&options).map(|option| option.id.as_str()),
+        HarnessOption::find_model_option(&options).map(|option| option.id.as_str()),
         Some("model")
     );
     assert_eq!(
-        thinking_option(&options).map(|option| option.id.as_str()),
+        HarnessOption::find_thinking_option(&options).map(|option| option.id.as_str()),
         Some("effort")
     );
     let fallback = vec![
@@ -71,11 +73,11 @@ fn model_and_thinking_options_prefer_categories_and_fall_back_to_ids() {
         },
     ];
     assert_eq!(
-        model_option(&fallback).map(|option| option.id.as_str()),
+        HarnessOption::find_model_option(&fallback).map(|option| option.id.as_str()),
         Some("model")
     );
     assert_eq!(
-        thinking_option(&fallback).map(|option| option.id.as_str()),
+        HarnessOption::find_thinking_option(&fallback).map(|option| option.id.as_str()),
         Some("thought_level")
     );
     assert_eq!(
@@ -206,4 +208,130 @@ fn refresh_merge_preserves_offered_models_and_drops_removed_ones() {
     assert_eq!(merged.get("echo"), Some(&Knowledge::Unsupported));
     assert!(matches!(merged.get("deep"), Some(Knowledge::Known(_))));
     assert!(!merged.contains_key("gone"));
+}
+
+#[test]
+fn live_observation_never_overwrites_baseline_custom_option_values() {
+    let mut entry = make_entry(HarnessProbeState::Unprobed);
+    let baseline = vec![HarnessOption {
+        id: "speed".into(),
+        name: "Speed".into(),
+        description: None,
+        category: Some(OptionCategory::Other("speed".into())),
+        kind: OptionKind::Select {
+            value: "standard".into(),
+            choices: vec![
+                OptionChoice {
+                    value: "standard".into(),
+                    name: "Standard".into(),
+                    description: None,
+                    group: None,
+                },
+                OptionChoice {
+                    value: "fast".into(),
+                    name: "Fast".into(),
+                    description: None,
+                    group: None,
+                },
+            ],
+        },
+    }];
+    entry.info.options = baseline.clone();
+    let mut live = baseline.clone();
+    live[0].kind = OptionKind::Select {
+        value: "fast".into(),
+        choices: vec![
+            OptionChoice {
+                value: "standard".into(),
+                name: "Standard".into(),
+                description: None,
+                group: None,
+            },
+            OptionChoice {
+                value: "fast".into(),
+                name: "Fast".into(),
+                description: None,
+                group: None,
+            },
+        ],
+    };
+    assert!(observe_live_entry(&mut entry, Some(&live), None));
+    assert_eq!(
+        entry.info.options, baseline,
+        "baseline custom option default values survive live observation"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one catalog fixture proves stale default pruning and rediscovery resolution together"
+)]
+fn stale_thinking_default_is_pruned_and_rediscovers() {
+    let choice = |value: &str| OptionChoice {
+        value: value.to_owned(),
+        name: value.to_owned(),
+        description: None,
+        group: None,
+    };
+    let mut entry = make_entry(HarnessProbeState::Ready);
+    entry.info.options = options();
+    entry.default_model = Some("echo".to_owned());
+    let _ = entry.info.model_thinking.insert(
+        "deep".to_owned(),
+        Knowledge::Known(vec![choice("low"), choice("high")]),
+    );
+    let _ = entry
+        .model_default_thinking
+        .insert("deep".to_owned(), "high".to_owned());
+    assert_eq!(entry.valid_default_thinking("deep"), Some("high"));
+    let live = vec![
+        HarnessOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some(OptionCategory::Model),
+            kind: OptionKind::Select {
+                value: "deep".into(),
+                choices: vec![choice("echo"), choice("deep")],
+            },
+        },
+        HarnessOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            description: None,
+            category: Some(OptionCategory::ThoughtLevel),
+            kind: OptionKind::Select {
+                value: "low".into(),
+                choices: vec![choice("low")],
+            },
+        },
+    ];
+    assert!(observe_live_entry(&mut entry, Some(&live), None));
+    assert!(
+        !entry.model_default_thinking.contains_key("deep"),
+        "choices excluding the cached default invalidate it"
+    );
+    assert_eq!(entry.valid_default_thinking("deep"), None);
+    let resolution = resolve::resolve_entry(
+        "echo",
+        &ThreadSettings::default(),
+        &entry,
+        &ThreadSettings {
+            model: Some("deep".to_owned()),
+            thinking: None,
+            options: BTreeMap::new(),
+        },
+    )
+    .expect("resolve entry");
+    assert!(
+        matches!(
+            resolution,
+            resolve::Resolution::NeedsDiscovery {
+                discovery: resolve::DiscoveryKind::DefaultThinking,
+                ..
+            }
+        ),
+        "{resolution:?}"
+    );
 }

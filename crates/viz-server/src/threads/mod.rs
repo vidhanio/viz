@@ -17,7 +17,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::{Attachment, HarnessConfig, ProcessTracker, PromptInput};
 use viz_protocol::{
-    AttachmentInput, ChildSummary, EntryPage, Event, HarnessOption, Prompt, QuestionAnswer,
+    AttachmentInput, ChildSummary, EntryPage, Event, HarnessOption, Patch, Prompt, QuestionAnswer,
     RequestId, SendOutcome, SlashCommand, StreamOverlay, ThreadDetail, ThreadId, ThreadRef,
     ThreadSettings, ThreadStatus, Timer, TurnId, TurnOrigin, TurnOutcome, TurnSummary, WaitOutcome,
 };
@@ -28,6 +28,7 @@ mod execution;
 mod idle;
 mod launch;
 mod registry;
+mod resolve;
 mod settle;
 mod steer;
 mod stream;
@@ -249,6 +250,7 @@ struct Actor {
     store: Store,
     settings: Arc<ThreadsConfig>,
     child: bool,
+    bot: bool,
     archived: bool,
     workspace: broadcast::Sender<Event>,
     commands: mpsc::Receiver<Command>,
@@ -275,6 +277,13 @@ struct Actor {
     slash_commands: Vec<SlashCommand>,
     cancel: CancellationToken,
     bus: ThreadBus,
+    exited: bool,
+    exit_reason: Option<String>,
+}
+
+struct UpdateAdmission {
+    harness: Option<String>,
+    settings: ThreadSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -514,8 +523,44 @@ impl Threads {
     }
 
     pub async fn update(&self, id: ThreadId, patch: ThreadPatch) -> ThreadResult<StoredThread> {
-        self.command(id, |reply| Command::Update { patch, reply })
-            .await
+        let detail = self.detail(id.clone()).await?;
+        if !matches!(patch.harness, Patch::Unchanged) {
+            let changes = match &patch.harness {
+                Patch::Unchanged => false,
+                Patch::Clear => detail.summary.harness.is_some(),
+                Patch::Set(value) => detail.summary.harness.as_deref() != Some(value.as_str()),
+            };
+            if changes
+                && (detail.running_turn.is_some()
+                    || matches!(
+                        detail.summary.status,
+                        ThreadStatus::Working
+                            | ThreadStatus::Steering
+                            | ThreadStatus::WaitingQuestion
+                    ))
+            {
+                return Err(ThreadsError::Conflict(
+                    "cannot switch harness while the thread is active".to_owned(),
+                ));
+            }
+        }
+        let admission = if !matches!(patch.harness, Patch::Unchanged) || patch.settings.is_some() {
+            let harness = patch.harness.clone().apply(detail.summary.harness);
+            let settings = patch.settings.clone().unwrap_or(detail.summary.settings);
+            self.settings
+                .catalog
+                .resolve(harness.as_deref(), &settings)
+                .await?;
+            Some(UpdateAdmission { harness, settings })
+        } else {
+            None
+        };
+        self.command(id, |reply| Command::Update {
+            patch,
+            admission,
+            reply,
+        })
+        .await
     }
 
     pub async fn move_thread(

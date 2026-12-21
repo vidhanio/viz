@@ -26,6 +26,44 @@ use crate::{
 
 type SelectFinder = fn(&[SessionConfigOption]) -> Option<&SessionConfigOption>;
 
+#[derive(Debug)]
+enum CallFailure {
+    TransportClosed,
+    Acp(agent_client_protocol::Error),
+}
+
+impl CallFailure {
+    fn from_acp(error: agent_client_protocol::Error) -> Self {
+        if agent_client_protocol::is_incoming_transport_closed(&error)
+            || agent_client_protocol::is_connection_terminated(&error)
+        {
+            Self::TransportClosed
+        } else {
+            Self::Acp(error)
+        }
+    }
+
+    fn into_acp(self) -> agent_client_protocol::Error {
+        match self {
+            Self::TransportClosed => {
+                agent_client_protocol::Error::internal_error().data("the connection closed")
+            }
+            Self::Acp(error) => error,
+        }
+    }
+
+    fn rejected(self, field: &str, value: &str) -> ReconcileError {
+        match self {
+            Self::TransportClosed => ReconcileError::TransportClosed,
+            Self::Acp(error) => ReconcileError::Rejected {
+                field: field.to_owned(),
+                value: value.to_owned(),
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
 /// What the harness last reported about its session: config options and
 /// legacy ACP session modes.
 #[derive(Debug, Clone)]
@@ -88,18 +126,37 @@ impl Link {
         R: JsonRpcRequest,
         R::Response: Send + 'static,
     {
+        self.call_checked(request, report)
+            .await
+            .map_err(CallFailure::into_acp)
+    }
+
+    async fn call_checked<R>(
+        &self,
+        request: R,
+        report: impl FnOnce(&Result<R::Response, agent_client_protocol::Error>, &Inbox) + Send + 'static,
+    ) -> Result<R::Response, CallFailure>
+    where
+        R: JsonRpcRequest,
+        R::Response: Send + 'static,
+    {
         let (sender, receiver) = oneshot::channel();
         let inbox = self.inbox.clone();
-        self.connection
+        if let Err(error) = self
+            .connection
             .prepare_request(request)
             .on_receiving_result(async move |result| {
                 report(&result, &inbox);
                 let _abandoned = sender.send(result);
                 Ok(())
-            })?;
-        receiver.await.unwrap_or_else(|_closed| {
-            Err(agent_client_protocol::Error::internal_error().data("the connection closed"))
-        })
+            })
+        {
+            return Err(CallFailure::from_acp(error));
+        }
+        match receiver.await {
+            Ok(result) => result.map_err(CallFailure::from_acp),
+            Err(_closed) => Err(CallFailure::TransportClosed),
+        }
     }
 
     /// Applies `settings` to session `id`: model, thinking, custom options,
@@ -170,11 +227,7 @@ impl Link {
         };
         self.apply(selection)
             .await
-            .map_err(|error| ReconcileError::Rejected {
-                field: "full-access".to_owned(),
-                value: target.clone(),
-                message: error.to_string(),
-            })?;
+            .map_err(|failure| failure.rejected("full-access", &target))?;
         let confirmed = mode_option.as_deref().map_or_else(
             || {
                 let modes = self.reported.modes.borrow().clone();
@@ -276,11 +329,7 @@ impl Link {
             let request = select_request(id, option, value);
             self.apply(Selection::Option(request))
                 .await
-                .map_err(|error| ReconcileError::Rejected {
-                    field: field.to_owned(),
-                    value: value.to_owned(),
-                    message: error.to_string(),
-                })?;
+                .map_err(|failure| failure.rejected(field, value))?;
         }
         let refreshed = self.reported.latest().unwrap_or_default();
         let active = find(&refreshed)
@@ -340,11 +389,7 @@ impl Link {
                     let request = select_request(id, option, value);
                     self.apply(Selection::Option(request))
                         .await
-                        .map_err(|error| ReconcileError::Rejected {
-                            field: field.clone(),
-                            value: value.clone(),
-                            message: error.to_string(),
-                        })?;
+                        .map_err(|failure| failure.rejected(&field, value))?;
                 }
                 let refreshed = self.reported.latest().unwrap_or_default();
                 let active = refreshed
@@ -373,11 +418,7 @@ impl Link {
                     let request = boolean_request(id, option, *value);
                     self.apply(Selection::Option(request))
                         .await
-                        .map_err(|error| ReconcileError::Rejected {
-                            field: field.clone(),
-                            value: value.to_string(),
-                            message: error.to_string(),
-                        })?;
+                        .map_err(|failure| failure.rejected(&field, &value.to_string()))?;
                 }
                 let refreshed = self.reported.latest().unwrap_or_default();
                 let active = refreshed
@@ -396,20 +437,21 @@ impl Link {
         }
     }
 
-    async fn apply(&self, selection: Selection) -> Result<(), agent_client_protocol::Error> {
+    async fn apply(&self, selection: Selection) -> Result<(), CallFailure> {
         match selection {
-            Selection::Option(request) => {
-                self.call(request, self.report_selected()).await.map(drop)
-            }
+            Selection::Option(request) => self
+                .call_checked(request, self.report_selected())
+                .await
+                .map(drop),
             Selection::Mode(request) => {
                 let report = self.report_mode(request.mode_id.clone());
-                self.call(request, report).await.map(drop)
+                self.call_checked(request, report).await.map(drop)
             }
         }
     }
 
     /// Sends a turn's prompt; its result ends the turn.
-    pub fn send_prompt(&self, request: PromptRequest) {
+    pub fn send_prompt(&self, request: PromptRequest) -> bool {
         let done = self.inbox.clone();
         let sent = self
             .connection
@@ -420,7 +462,9 @@ impl Link {
             });
         if let Err(error) = sent {
             self.inbox.send(Inbound::TurnDone(Err(error)));
+            return false;
         }
+        true
     }
 
     /// Records the options and modes a session/new, load, or resume

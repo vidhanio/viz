@@ -12,7 +12,7 @@ use viz_protocol::{
 };
 
 use super::{
-    Actor, OPEN_TIMEOUT, ThreadResult, ThreadsError, TurnIdReservation,
+    Actor, OPEN_TIMEOUT, TurnIdReservation,
     idle::{SessionGeneration, Warm},
     prepare_input, seed,
     stream::Block,
@@ -26,7 +26,6 @@ use crate::{
 pub(super) enum PromptExitPolicy {
     Reopen,
     Fail,
-    Cancel,
 }
 
 pub(super) type Opened = Result<(ReadyHarness, PromptInput), String>;
@@ -96,16 +95,12 @@ pub(super) struct ReadyHarness {
     pub(super) events: Events,
     pub(super) harness_id: String,
     pub(super) generation: SessionGeneration,
+    pub(super) applied_settings: Option<ThreadSettings>,
 }
 
 pub(super) struct Opening {
     pub(super) turn: ActiveTurn,
     pub(super) future: OpenFuture,
-}
-
-pub(super) struct Configuring {
-    pub(super) turn: ActiveTurn,
-    pub(super) harness: ReadyHarness,
 }
 
 pub(super) struct Running {
@@ -140,42 +135,35 @@ pub(super) struct SteerActive {
     pub(super) cancel: SteerCancel,
 }
 
-pub(super) struct Halted {
-    pub(super) reason: String,
-}
-
 /// Lifecycle state of one thread actor.
 pub(super) enum Execution {
     Cold,
     Opening(Opening),
-    Configuring(Configuring),
     Running(Running),
     Cancelling(Cancelling),
     Steering(Steering),
+    Pending(PendingSteer),
     Warm(Warm),
-    Halted(Halted),
 }
 
 impl Execution {
     pub(super) const fn active_turn(&self) -> Option<&ActiveTurn> {
         match self {
             Self::Opening(Opening { turn, .. })
-            | Self::Configuring(Configuring { turn, .. })
             | Self::Running(Running { turn, .. })
             | Self::Cancelling(Cancelling { turn, .. })
             | Self::Steering(Steering { turn, .. }) => Some(turn),
-            Self::Cold | Self::Warm(_) | Self::Halted(_) => None,
+            Self::Cold | Self::Pending(_) | Self::Warm(_) => None,
         }
     }
 
     pub(super) const fn active_turn_mut(&mut self) -> Option<&mut ActiveTurn> {
         match self {
             Self::Opening(Opening { turn, .. })
-            | Self::Configuring(Configuring { turn, .. })
             | Self::Running(Running { turn, .. })
             | Self::Cancelling(Cancelling { turn, .. })
             | Self::Steering(Steering { turn, .. }) => Some(turn),
-            Self::Cold | Self::Warm(_) | Self::Halted(_) => None,
+            Self::Cold | Self::Pending(_) | Self::Warm(_) => None,
         }
     }
 
@@ -185,32 +173,27 @@ impl Execution {
             Self::Warm(Warm {
                 pending: Some(pending),
                 ..
-            }) => Some(pending),
+            })
+            | Self::Pending(pending) => Some(pending),
             Self::Cold
             | Self::Opening(_)
-            | Self::Configuring(_)
             | Self::Running(_)
             | Self::Cancelling(_)
-            | Self::Warm(Warm { pending: None, .. })
-            | Self::Halted(_) => None,
+            | Self::Warm(Warm { pending: None, .. }) => None,
         }
     }
 
     pub(super) const fn is_busy(&self) -> bool {
         matches!(
             self,
-            Self::Opening(_)
-                | Self::Configuring(_)
-                | Self::Running(_)
-                | Self::Cancelling(_)
-                | Self::Steering(_)
+            Self::Opening(_) | Self::Running(_) | Self::Cancelling(_) | Self::Steering(_)
         ) || matches!(
             self,
             Self::Warm(Warm {
                 pending: Some(_),
                 ..
             })
-        )
+        ) || matches!(self, Self::Pending(_))
     }
 
     pub(super) const fn is_idle(&self) -> bool {
@@ -226,6 +209,7 @@ impl Execution {
                     ..
                 })
             )
+            || matches!(self, Self::Pending(_))
     }
 
     pub(super) const fn presence(&self) -> HarnessPresence {
@@ -235,12 +219,10 @@ impl Execution {
                 stage: SteeringStage::Opening(_),
                 ..
             }) => HarnessPresence::Opening,
-            Self::Configuring(_)
-            | Self::Running(_)
-            | Self::Cancelling(_)
-            | Self::Warm(_)
-            | Self::Steering(_) => HarnessPresence::Ready,
-            Self::Cold | Self::Halted(_) => HarnessPresence::Closed,
+            Self::Running(_) | Self::Cancelling(_) | Self::Warm(_) | Self::Steering(_) => {
+                HarnessPresence::Ready
+            }
+            Self::Cold | Self::Pending(_) => HarnessPresence::Closed,
         }
     }
 
@@ -256,23 +238,37 @@ impl Execution {
             },
             Self::Cold
             | Self::Opening(_)
-            | Self::Configuring(_)
             | Self::Running(_)
             | Self::Steering(_)
             | Self::Warm(_)
-            | Self::Halted(_) => None,
+            | Self::Pending(_) => None,
         }
     }
 
     pub(super) fn active_harness_id(&self) -> Option<&str> {
         match self {
             Self::Opening(Opening { turn, .. })
-            | Self::Configuring(Configuring { turn, .. })
             | Self::Running(Running { turn, .. })
             | Self::Cancelling(Cancelling { turn, .. })
             | Self::Steering(Steering { turn, .. }) => Some(turn.harness_id()),
             Self::Warm(Warm { harness, .. }) => Some(harness.harness_id.as_str()),
-            Self::Cold | Self::Halted(_) => None,
+            Self::Cold | Self::Pending(_) => None,
+        }
+    }
+
+    pub(super) fn record_applied_settings(&mut self, settings: ThreadSettings) {
+        match self {
+            Self::Running(running) => running.harness.applied_settings = Some(settings),
+            Self::Steering(Steering {
+                stage: SteeringStage::Active(active),
+                ..
+            }) => active.harness.applied_settings = Some(settings),
+            Self::Cold
+            | Self::Opening(_)
+            | Self::Cancelling(_)
+            | Self::Steering(_)
+            | Self::Pending(_)
+            | Self::Warm(_) => {}
         }
     }
 }
@@ -286,22 +282,11 @@ impl Actor {
         self.execution.active_turn_mut()
     }
 
-    pub(super) fn ensure_running(&self) -> ThreadResult<()> {
-        if let Execution::Halted(halted) = &self.execution {
-            Err(ThreadsError::Execution(halted.reason.clone()))
-        } else {
-            Ok(())
-        }
-    }
-
     pub(super) const fn presence(&self) -> HarnessPresence {
         self.execution.presence()
     }
 
     pub(super) fn live_state(&self) -> ThreadLiveState {
-        if matches!(self.execution, Execution::Halted(_)) {
-            return ThreadLiveState::Error;
-        }
         if self.execution.is_steering() {
             return ThreadLiveState::Steering;
         }
@@ -357,14 +342,10 @@ impl Actor {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one prompt start handles cancellation, configuration, and prompt failure policy"
-    )]
     async fn submit_ready(
         &mut self,
         turn: ActiveTurn,
-        harness: ReadyHarness,
+        mut harness: ReadyHarness,
         input: PromptInput,
         policy: PromptExitPolicy,
     ) {
@@ -373,36 +354,12 @@ impl Actor {
                 .await;
             return;
         }
-        self.execution = Execution::Configuring(Configuring { turn, harness });
-        self.emit_live(None, None);
-        let (result, session_id) = match &mut self.execution {
-            Execution::Configuring(configuring) => {
-                let result = configuring.harness.session.prompt(input);
-                let session_id = configuring.harness.session.id().to_owned();
-                (result, session_id)
-            }
-            Execution::Cold
-            | Execution::Opening(_)
-            | Execution::Running(_)
-            | Execution::Cancelling(_)
-            | Execution::Steering(_)
-            | Execution::Warm(_)
-            | Execution::Halted(_) => return,
-        };
-        match result {
+        match harness.session.prompt(input) {
             Ok(()) => {
-                let execution = std::mem::replace(&mut self.execution, Execution::Cold);
-                let Execution::Configuring(Configuring { turn, harness }) = execution else {
-                    return;
-                };
                 self.execution = Execution::Running(Running { turn, harness });
-                self.persist_session(session_id).await;
+                self.emit_live(None, None);
             }
             Err(AcpError::Exited) => {
-                let execution = std::mem::replace(&mut self.execution, Execution::Cold);
-                let Execution::Configuring(Configuring { turn, harness }) = execution else {
-                    return;
-                };
                 drop(harness);
                 self.options.clear();
                 self.slash_commands.clear();
@@ -421,13 +378,13 @@ impl Actor {
                         )
                         .await;
                     }
-                    PromptExitPolicy::Cancel => {
-                        self.finish_turn_parts(turn, None, None, TurnEnd::Cancelled, None, true)
-                            .await;
-                    }
                 }
             }
-            Err(error) => self.fail_running(error.to_string()).await,
+            Err(error) => {
+                let message = error.to_string();
+                self.execution = Execution::Running(Running { turn, harness });
+                self.fail_running(message).await;
+            }
         }
     }
 
@@ -479,6 +436,7 @@ impl Actor {
                         events,
                         harness_id: opened_harness_id,
                         generation: SessionGeneration::next(),
+                        applied_settings: None,
                     },
                     input,
                 )),
@@ -539,19 +497,18 @@ impl Actor {
                 }
             },
             other @ (Execution::Cold
-            | Execution::Configuring(_)
             | Execution::Running(_)
             | Execution::Cancelling(_)
             | Execution::Steering(_)
-            | Execution::Warm(_)
-            | Execution::Halted(_)) => {
+            | Execution::Pending(_)
+            | Execution::Warm(_)) => {
                 self.execution = other;
                 tracing::debug!("unexpected harness opened result");
             }
         }
     }
 
-    async fn persist_session(&mut self, session_id: String) {
+    pub(super) async fn persist_session(&mut self, session_id: String) {
         if self.session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
@@ -596,9 +553,6 @@ impl Actor {
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         let (turn, harness, pending) = match execution {
             Execution::Running(running) => (running.turn, Some(running.harness), None),
-            Execution::Configuring(configuring) => {
-                (configuring.turn, Some(configuring.harness), None)
-            }
             Execution::Cancelling(cancelling) => (cancelling.turn, Some(cancelling.harness), None),
             Execution::Steering(steering) => match steering.stage {
                 SteeringStage::Active(active) => {
@@ -608,7 +562,7 @@ impl Actor {
                 SteeringStage::Opening(_) => (steering.turn, None, Some(steering.pending)),
             },
             Execution::Opening(opening) => (opening.turn, None, None),
-            other @ (Execution::Cold | Execution::Warm(_) | Execution::Halted(_)) => {
+            other @ (Execution::Cold | Execution::Pending(_) | Execution::Warm(_)) => {
                 self.execution = other;
                 return;
             }
@@ -675,8 +629,14 @@ impl Actor {
                     error: summary.error.clone(),
                 };
                 self.waiters.resolve_turn(&summary.id, &result);
-                let (settled, barrier) = oneshot::channel();
-                self.settle_barrier = Some(barrier);
+                let settled = if self.bot {
+                    let (settled, barrier) = oneshot::channel();
+                    self.settle_barrier = Some(barrier);
+                    Some(settled)
+                } else {
+                    self.settle_barrier = None;
+                    None
+                };
                 self.bus
                     .publish(super::events::ThreadLifecycleEvent::TurnEnded {
                         thread_id: self.thread_id.clone(),
@@ -685,7 +645,7 @@ impl Actor {
                         answer: answer.clone(),
                         error: summary.error.clone(),
                         reply_to,
-                        settled: Some(settled),
+                        settled,
                     });
                 if self.child && !self.cancel.is_cancelled() {
                     self.bus
@@ -699,14 +659,24 @@ impl Actor {
                 if closed {
                     self.emit_live(Some(Vec::new()), Some(Vec::new()));
                 }
-                let live_harness = if closed { None } else { harness };
+                let live_harness = if closed {
+                    drop(harness);
+                    None
+                } else {
+                    harness
+                };
                 if let Some(pending) = pending {
-                    if let Some(harness) = live_harness {
-                        self.execution = Execution::Warm(Warm::new(harness, Some(pending)));
+                    if self.settle_barrier.is_some() {
+                        self.execution = match live_harness {
+                            Some(harness) => Execution::Warm(Warm::new(harness, Some(pending))),
+                            None => Execution::Pending(pending),
+                        };
                         self.emit_live(None, None);
                         return;
                     }
-                    self.discard_pending_steer(&pending);
+                    self.execution = Execution::Cold;
+                    Box::pin(self.start_pending(pending, live_harness)).await;
+                    return;
                 }
                 if let Some(harness) = live_harness {
                     self.execution = Execution::Warm(Warm::new(harness, None));
@@ -717,13 +687,14 @@ impl Actor {
                 Box::pin(self.maybe_start_child_wakeup()).await;
             }
             Err(error) => {
+                let message = format!("could not finish turn: {error}");
                 drop(harness);
                 if let Some(pending) = pending {
-                    self.discard_pending_steer(&pending);
+                    self.fail_pending_steer(&pending, message.clone());
                 }
                 self.options.clear();
                 self.slash_commands.clear();
-                self.terminal_failure(format!("could not finish turn: {error}"));
+                self.terminal_failure(message);
             }
         }
     }

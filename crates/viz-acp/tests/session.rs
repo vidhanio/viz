@@ -1191,20 +1191,25 @@ async fn settings_are_reconciled_before_each_prompt() {
     };
     let mut harnessed = Harnessed::open(&harness, |_setup| {}).await;
 
-    let events = harnessed.turn("settings").await;
+    let resolved_defaults = ThreadSettings {
+        model: Some("deep".to_owned()),
+        thinking: Some("low".to_owned()),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("settings", resolved_defaults).await;
     assert_eq!(
         text(&events),
         "echo: mode=full-access model=deep thinking=low",
-        "harness defaults fill unset settings; full-access mode is selected"
+        "catalog-resolved settings apply; full-access mode is selected"
     );
 
     let thread = ThreadSettings {
+        model: Some("deep".to_owned()),
         thinking: Some("high".to_owned()),
         options: BTreeMap::from([
             ("speed".to_owned(), OptionValue::Select("fast".to_owned())),
             ("verbose".to_owned(), OptionValue::Boolean(true)),
         ]),
-        ..ThreadSettings::default()
     };
     let events = harnessed.turn_with("settings", thread).await;
     assert_eq!(
@@ -1221,15 +1226,11 @@ async fn settings_are_reconciled_before_each_prompt() {
         ..ThreadSettings::default()
     };
     let events = harnessed.turn_with("settings", echo).await;
-    assert!(
-        matches!(
-            end(&events),
-            TurnEnd::Failed { message }
-                if message.contains("thinking") && message.contains("does not offer")
-        ),
-        "harness default thinking cannot apply to echo: {events:#?}"
+    assert_eq!(
+        text(&events),
+        "echo: mode=full-access model=echo thinking=-",
+        "the session must not re-inject harness default thinking onto a model where it is unsupported"
     );
-    assert_eq!(text(&events), "", "no prompt is sent on wrong thinking");
 
     let unknown = ThreadSettings {
         model: Some("nope".to_owned()),
@@ -1245,6 +1246,113 @@ async fn settings_are_reconciled_before_each_prompt() {
         "{events:#?}"
     );
     assert_eq!(text(&events), "", "no prompt is sent on an unknown model");
+}
+
+#[tokio::test]
+async fn prompt_dispatched_event_waits_for_reconcile_and_successful_dispatch() {
+    let gate_dir = tempfile::tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("dispatch-gate");
+    let gate_env = format!("VIZ_MOCK_ACP_CONFIG_GATE={}", gate.display());
+    let mut harnessed = Harnessed::open(&fixture(&[&gate_env]), |_setup| {}).await;
+    harnessed.prompt("first");
+    wait_for(&PathBuf::from(format!("{}.started", gate.display()))).await;
+    std::fs::write(&gate, "").expect("release reconcile");
+    let events = harnessed.finish().await;
+    let dispatched = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::PromptDispatched { .. }))
+        .expect("prompt dispatched event");
+    let done = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::TurnDone { .. }))
+        .expect("turn done");
+    assert!(dispatched < done, "{events:#?}");
+    assert!(matches!(
+        &events[dispatched],
+        HarnessEvent::PromptDispatched { session_id } if session_id.starts_with("echo-")
+    ));
+    assert_eq!(text(&events), "echo: first");
+}
+
+#[tokio::test]
+async fn rejected_reconcile_emits_no_dispatch_and_preserves_the_preamble() {
+    let mut harnessed = Harnessed::open(
+        &fixture(&["VIZ_MOCK_ACP_REJECT_LIVE_MODEL=deep"]),
+        |setup| {
+            setup.seed = Some("user: earlier transcript".to_owned());
+            setup.system_prompt = Some("test system prompt".to_owned());
+        },
+    )
+    .await;
+    let deep = ThreadSettings {
+        model: Some("deep".to_owned()),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("must not run", deep).await;
+    assert!(
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message }
+                if message.contains("deep") && message.contains("rejected")
+        ),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::PromptDispatched { .. })),
+        "{events:#?}"
+    );
+    assert_eq!(text(&events), "");
+    let next = harnessed.turn("second").await;
+    let reply = text(&next);
+    assert!(
+        reply.contains("user: earlier transcript") && reply.ends_with("</context>\n\nsecond"),
+        "preamble survives a rejected reconcile: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn harness_crash_during_reconcile_defers_to_exited() {
+    let gate_dir = tempfile::tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("crash-reconcile-gate");
+    let pid_file = gate_dir.path().join("probe.pid");
+    let gate_env = format!("VIZ_MOCK_ACP_CONFIG_GATE={}", gate.display());
+    let pid_env = format!("VIZ_MOCK_ACP_PID_FILE={}", pid_file.display());
+    let mut harnessed = Harnessed::open(&fixture(&[&gate_env, &pid_env]), |_setup| {}).await;
+    harnessed.prompt("first");
+    wait_for(&PathBuf::from(format!("{}.started", gate.display()))).await;
+    wait_for(&pid_file).await;
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("pid file")
+        .trim()
+        .parse()
+        .expect("pid");
+    let status = std::process::Command::new("kill")
+        .arg("-9")
+        .arg(pid.to_string())
+        .status()
+        .expect("kill harness");
+    assert!(status.success());
+    let events = harnessed.rest().await;
+    assert!(
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message } if message.contains("harness exited")
+        ),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::ReconcileFailed { .. })),
+        "a transport closure must defer to Exited, not invalidate the catalog: {events:#?}"
+    );
+    assert!(
+        matches!(events.last(), Some(HarnessEvent::Exited { .. })),
+        "{events:#?}"
+    );
+    assert!(harnessed.session.is_closed());
 }
 
 #[tokio::test]
@@ -2150,6 +2258,80 @@ async fn tool_safe_cancel_waits_for_open_tool_while_asking_a_form() {
         .expect("TurnDone event");
     assert!(
         tool_completed < cancel_sent && cancel_sent < turn_done,
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered scenario asserts tool tracking, cancellation timing, and cancel count"
+)]
+async fn tool_safe_cancel_tracks_tools_newly_authorized_after_steering_arms() {
+    let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+    let gate = harnessed.cwd.path().join("permission-tool");
+    let gate_text = gate.display().to_string();
+    harnessed.prompt(&format!("steer-permission-tool {gate_text}"));
+    let mut events = Vec::new();
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Tool A", ToolStatus::Running)
+    })
+    .await;
+    harnessed
+        .session
+        .cancel(CancelMode::WhenToolsIdle)
+        .expect("cancel when tools idle");
+    std::fs::write(format!("{gate_text}.start_b"), "").expect("authorize tool B");
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Tool B", ToolStatus::Running)
+    })
+    .await;
+    std::fs::write(format!("{gate_text}.a_done"), "").expect("complete tool A");
+    collect_until(&mut harnessed, &mut events, |events| {
+        has_tool(events, "Tool A", ToolStatus::Completed)
+    })
+    .await;
+    wait_for(&PathBuf::from(format!("{gate_text}.a_completed"))).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !Path::new(&format!("{gate_text}.early_cancel")).exists(),
+        "cancel must wait for the newly authorized Tool B: {events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::CancelSent)),
+        "cancel must not be sent while Tool B runs: {events:#?}"
+    );
+    std::fs::write(format!("{gate_text}.b_done"), "").expect("complete tool B");
+    let rest = harnessed.finish().await;
+    events.extend(rest);
+    assert_eq!(end(&events), &TurnEnd::Cancelled);
+    assert!(!Path::new(&format!("{gate_text}.early_cancel")).exists());
+    assert_eq!(
+        std::fs::read_to_string(format!("{gate_text}.cancels")).expect("cancel count"),
+        "1\n"
+    );
+    let b_completed = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                HarnessEvent::Tool { call, .. }
+                    if call.title == "Tool B" && call.status == ToolStatus::Completed
+            )
+        })
+        .expect("Tool B completed");
+    let cancel_sent = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::CancelSent))
+        .expect("CancelSent event");
+    let turn_done = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::TurnDone { .. }))
+        .expect("TurnDone event");
+    assert!(
+        b_completed < cancel_sent && cancel_sent < turn_done,
         "{events:#?}"
     );
 }

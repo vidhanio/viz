@@ -15,7 +15,8 @@ use viz_protocol::{
 
 use super::{
     Actor, ChildFinished, EVENT_CAPACITY, PendingTurnIds, Reply, SpawnAdmission, Subscription,
-    ThreadResult, ThreadsConfig, ThreadsError, Waiters, events::ThreadBus, idle::IdleBudget,
+    ThreadResult, ThreadsConfig, ThreadsError, UpdateAdmission, Waiters, events::ThreadBus,
+    idle::IdleBudget,
 };
 use crate::store::{NewTurn, Store, StoreError, StoredThread, ThreadPatch};
 
@@ -68,6 +69,7 @@ pub(super) enum Command {
     },
     Update {
         patch: ThreadPatch,
+        admission: Option<UpdateAdmission>,
         reply: Reply<StoredThread>,
     },
     Move {
@@ -133,12 +135,21 @@ impl Registry {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "actor creation wires storage, catalog, bus, cancellation, and task tracking in one place"
+    )]
     async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
-        if let Some(actor) = self.actors.get(&thread_id) {
-            if !actor.commands.is_closed() {
-                return Ok(actor.commands.clone());
+        let stale_actor = match self.actors.get(&thread_id) {
+            Some(actor) if !actor.commands.is_closed() => return Ok(actor.commands.clone()),
+            Some(_) => {
+                self.actors.remove(&thread_id);
+                true
             }
-            self.actors.remove(&thread_id);
+            None => false,
+        };
+        if stale_actor {
+            let _interrupted = self.store.interrupt_running_turn(thread_id.clone()).await?;
         }
         let Some(stored) = self.store.get_thread(thread_id.clone()).await? else {
             return Err(StoreError::NoThread(thread_id));
@@ -152,6 +163,7 @@ impl Registry {
             store: self.store.clone(),
             settings: Arc::clone(&self.settings),
             child: stored.summary.parent.is_some(),
+            bot: stored.summary.bot.is_some(),
             archived: stored.summary.archived,
             workspace: self.workspace.clone(),
             commands: command_rx,
@@ -179,6 +191,8 @@ impl Registry {
             slash_commands: Vec::new(),
             cancel: self.cancel.clone(),
             bus: self.bus.clone(),
+            exited: false,
+            exit_reason: None,
         };
         self.tasks.clone().spawn(actor.run());
         self.actors.insert(

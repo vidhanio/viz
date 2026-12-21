@@ -210,7 +210,7 @@ impl Store {
                 return Err(StoreError::NoThread(parent.thread_id.clone()));
             }
         }
-        let row = insert_thread(&mut tx, thread).await?;
+        let _inserted = insert_thread(&mut tx, thread).await?;
         let references = put_attachments_conn(&mut tx, thread_id.clone(), &attachments).await?;
         let child = match kind {
             CreateKind::Child { dedup_key } => {
@@ -240,7 +240,7 @@ impl Store {
         if let Some(text) = prompt {
             insert_running_turn(
                 &mut tx,
-                thread_id,
+                thread_id.clone(),
                 Prompt {
                     text,
                     attachments: references,
@@ -251,6 +251,9 @@ impl Store {
             )
             .await?;
         }
+        let row = fetch_thread_row(&mut tx, thread_id.as_str())
+            .await?
+            .ok_or_else(|| StoreError::NoThread(thread_id.clone()))?;
         tx.commit().await?;
         Ok(ThreadCreated::Created {
             thread: row.into_stored()?,
@@ -316,7 +319,7 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             if pending != 0 {
-                return Err(StoreError::Invalid(
+                return Err(StoreError::Conflict(
                     "cannot switch harness while the thread is active".to_owned(),
                 ));
             }
@@ -401,7 +404,7 @@ impl Store {
         if let Some(worktree) = current.worktree.as_deref()
             && !Path::new(cwd).starts_with(worktree)
         {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Conflict(
                 "thread owning a managed worktree cannot move out of it".to_owned(),
             ));
         }

@@ -9,8 +9,8 @@ use viz_protocol::{
 };
 
 use super::{
-    Actor, Reply, ThreadResult, ThreadsError,
-    execution::{ActiveTurn, Cancelling, Execution, Halted, ReadyHarness, SteerCancel, Steering},
+    Actor, Reply, ThreadResult, ThreadsError, UpdateAdmission,
+    execution::{ActiveTurn, Cancelling, Execution, ReadyHarness, SteerCancel, Steering},
     idle::Warm,
 };
 use crate::store::{StoreError, StoredThread, ThreadPatch, TurnWait};
@@ -107,10 +107,6 @@ pub(super) async fn wait_timeout(
 
 impl Actor {
     pub(super) async fn on_wait_turn(&mut self, turn_id: TurnId, reply: Reply<WaitOutcome>) {
-        if let Execution::Halted(halted) = &self.execution {
-            deliver(reply, Err(ThreadsError::Execution(halted.reason.clone())));
-            return;
-        }
         let active = self
             .active_turn()
             .is_some_and(|turn| turn.started.summary.id == turn_id);
@@ -147,7 +143,7 @@ impl Actor {
     pub(super) async fn on_stop(&mut self) -> ThreadResult<()> {
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
-            other @ (Execution::Cold | Execution::Halted(_)) => self.execution = other,
+            Execution::Cold => self.execution = Execution::Cold,
             Execution::Warm(Warm {
                 harness,
                 pending: None,
@@ -158,7 +154,7 @@ impl Actor {
                     pending: None,
                     idle,
                 });
-                self.drop_idle_harness().await;
+                self.drop_idle_harness();
             }
             Execution::Warm(Warm {
                 harness,
@@ -171,10 +167,6 @@ impl Actor {
             }
             Execution::Opening(opening) => {
                 self.complete_without_pending(opening.turn, TurnEnd::Cancelled, false)
-                    .await;
-            }
-            Execution::Configuring(configuring) => {
-                self.stop_with_harness(configuring.turn, configuring.harness, None)
                     .await;
             }
             Execution::Running(running) => {
@@ -206,6 +198,10 @@ impl Actor {
                         self.stop_with_harness(turn, active.harness, deadline).await;
                     }
                 }
+            }
+            Execution::Pending(pending) => {
+                self.discard_pending_steer(&pending);
+                self.settle_idle().await;
             }
         }
         Ok(())
@@ -277,10 +273,6 @@ impl Actor {
             self.waiters.push_thread(reply);
             return;
         }
-        if let Execution::Halted(halted) = &self.execution {
-            deliver(reply, Err(ThreadsError::Execution(halted.reason.clone())));
-            return;
-        }
         let outcome = self.store.last_outcome(self.thread_id.clone()).await;
         deliver(reply, outcome.map_err(ThreadsError::from));
     }
@@ -314,9 +306,38 @@ impl Actor {
         if self.active_turn().is_some() {
             self.complete_turn_with(TurnEnd::Failed { message }, None, true)
                 .await;
-        } else {
-            self.drop_idle_harness().await;
+            return;
         }
+        if matches!(
+            &self.execution,
+            Execution::Warm(Warm {
+                pending: Some(_),
+                ..
+            })
+        ) {
+            let execution = std::mem::replace(&mut self.execution, Execution::Cold);
+            let Execution::Warm(Warm {
+                harness,
+                pending: Some(pending),
+                idle,
+            }) = execution
+            else {
+                return;
+            };
+            drop(idle);
+            drop(harness);
+            self.options.clear();
+            self.slash_commands.clear();
+            self.idle_deadline = None;
+            self.emit_live(Some(Vec::new()), Some(Vec::new()));
+            if self.settle_barrier.is_some() {
+                self.execution = Execution::Pending(pending);
+            } else {
+                Box::pin(self.start_pending(pending, None)).await;
+            }
+            return;
+        }
+        self.drop_idle_harness();
     }
 
     pub(super) fn terminal_failure(&mut self, message: String) {
@@ -324,9 +345,7 @@ impl Actor {
             .publish(super::events::ThreadLifecycleEvent::Halted {
                 thread_id: self.thread_id.clone(),
             });
-        self.execution = Execution::Halted(Halted {
-            reason: message.clone(),
-        });
+        self.execution = Execution::Cold;
         self.options.clear();
         self.slash_commands.clear();
         self.idle_deadline = None;
@@ -334,11 +353,17 @@ impl Actor {
         self.waiters.fail_all(&message);
         self.emit(ThreadEvent::Notice {
             level: NoticeLevel::Error,
-            message,
+            message: message.clone(),
         });
+        self.exit_reason = Some(message);
+        self.exited = true;
     }
 
-    pub(super) async fn update(&mut self, patch: ThreadPatch) -> ThreadResult<StoredThread> {
+    pub(super) async fn update(
+        &mut self,
+        patch: ThreadPatch,
+        admission: Option<UpdateAdmission>,
+    ) -> ThreadResult<StoredThread> {
         let current = self.thread().await?;
         if self.execution.is_busy() && !matches!(&patch.harness, Patch::Unchanged) {
             let changes = match &patch.harness {
@@ -352,25 +377,21 @@ impl Actor {
                 ));
             }
         }
-        if !matches!(patch.harness, Patch::Unchanged) || patch.settings.is_some() {
-            let target_harness = patch.harness.clone().apply(current.summary.harness.clone());
-            let target_settings = patch
-                .settings
-                .clone()
-                .unwrap_or_else(|| current.summary.settings.clone());
-            self.settings
-                .catalog
-                .resolve(target_harness.as_deref(), &target_settings)
-                .await?;
+        if let Some(admission) = &admission {
+            let target_harness = patch.harness.clone().apply(current.summary.harness);
+            let target_settings = patch.settings.clone().unwrap_or(current.summary.settings);
+            if target_harness != admission.harness || target_settings != admission.settings {
+                return Err(ThreadsError::Conflict(
+                    "thread changed while validating settings; retry".to_owned(),
+                ));
+            }
         }
         let updated = self
             .store
             .update_thread(self.thread_id.clone(), patch)
             .await
             .map_err(|error| match error {
-                StoreError::Invalid(message) | StoreError::Conflict(message) => {
-                    ThreadsError::Conflict(message)
-                }
+                StoreError::Conflict(message) => ThreadsError::Conflict(message),
                 other @ (StoreError::Open { .. }
                 | StoreError::Migrate(_)
                 | StoreError::SchemaMismatch { .. }
@@ -378,14 +399,15 @@ impl Actor {
                 | StoreError::Json(_)
                 | StoreError::Corrupt(_)
                 | StoreError::NoThread(_)
-                | StoreError::NoTurn(_)) => other.into(),
+                | StoreError::NoTurn(_)
+                | StoreError::Invalid(_)) => other.into(),
             })?;
         self.archived = updated.thread.summary.archived;
         if updated.harness_changed
             || (self.archived
                 && matches!(self.execution, Execution::Warm(Warm { pending: None, .. })))
         {
-            self.drop_idle_harness().await;
+            self.drop_idle_harness();
         }
         self.session_id.clone_from(&updated.thread.session_id);
         self.workspace_changed();

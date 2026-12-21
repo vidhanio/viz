@@ -581,6 +581,35 @@ pub fn flood(
     fs::write(done, "").map_err(|error| Error::new(-32603, format!("write flood done: {error}")))
 }
 
+/// Sends `count` paced prose updates after `hold` releases, writing `done` at
+/// the end.
+pub fn paced_flood(
+    conn: &mut Connection,
+    session: &SessionId,
+    count: usize,
+    delay_ms: u64,
+    done: &str,
+) -> Result<(), Error> {
+    const MAX_FLOOD_COUNT: usize = 256;
+    if count > MAX_FLOOD_COUNT {
+        return Err(Error::new(
+            -32602,
+            format!("flood count exceeds fixture bound ({MAX_FLOOD_COUNT})"),
+        ));
+    }
+    for step in 0..count {
+        conn.send_update(
+            session,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(format!("p{step} ")),
+            ))),
+        )?;
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+    fs::write(done, "")
+        .map_err(|error| Error::new(-32603, format!("write paced flood done: {error}")))
+}
+
 /// Reports an invalid image payload as completed tool output.
 pub fn report_bad_image(conn: &mut Connection, session: &SessionId) -> Result<(), Error> {
     send_tool_call(

@@ -338,7 +338,7 @@ async fn durable_prompt_entry_failure_prevents_submission() {
 }
 
 #[tokio::test]
-async fn durable_terminal_finish_failure_reports_notice_and_halts() {
+async fn durable_terminal_finish_failure_exits_actor_and_retry_recovers() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
@@ -402,11 +402,6 @@ async fn durable_terminal_finish_failure_reports_notice_and_halts() {
     assert_eq!(error.code, ErrorCode::Internal);
     assert!(error.message.contains("finish turn"), "{error}");
 
-    let detail = thread_detail(&client, &thread).await;
-    let running = detail.running_turn.expect("failed finish stays running");
-    assert_eq!(running.id, held.id);
-    assert_eq!(running.status, TurnStatus::Running);
-    assert_eq!(detail.summary.status, ThreadStatus::Error);
     assert!(
         entries(&client, &thread)
             .await
@@ -458,17 +453,46 @@ async fn durable_terminal_finish_failure_reports_notice_and_halts() {
     assert!(saw_notice);
     assert!(!terminal_upsert, "terminal turn event must not be emitted");
 
-    let later = rpc_err(
-        &client,
-        Request::ThreadSend(methods::ThreadSend {
-            id: thread.clone(),
-            text: "later".to_owned(),
-            attachments: Vec::new(),
-            turn_id: None,
-        }),
-    )
-    .await;
-    assert_eq!(later.code, ErrorCode::Internal);
-    assert!(later.message.contains("finish turn"), "{later}");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+        .await
+        .expect("open raw db connection");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box durability test removes its temporary denying trigger"
+    )]
+    sqlx::query("DROP TRIGGER deny_finish")
+        .execute(&pool)
+        .await
+        .expect("drop denying trigger");
+    pool.close().await;
+
+    let later = send_turn(&client, &thread, "later", Vec::new()).await;
+    let answer =
+        common::completed_answer_from(wait_turn(&client, &thread, &later.id, 20_000).await);
+    assert!(answer.ends_with("later"), "{answer}");
+    let interrupted = wait_turn(&client, &thread, &held.id, 20_000).await;
+    assert!(
+        matches!(
+            &interrupted,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Interrupted,
+                ..
+            }
+        ),
+        "the stale running row is marked interrupted when the fresh actor replaces the dead one: {interrupted:?}"
+    );
+    let detail = thread_detail(&client, &thread).await;
+    assert_eq!(detail.summary.status, ThreadStatus::Idle);
+    assert!(detail.running_turn.is_none());
+    assert!(
+        entries(&client, &thread)
+            .await
+            .iter()
+            .all(|entry| !matches!(
+                &entry.data,
+                viz_protocol::EntryData::Prompt { text, .. } if text == "successor"
+            )),
+        "a pending steer is not persisted when the active finish fails"
+    );
     server.shutdown().await;
 }

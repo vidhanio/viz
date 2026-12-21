@@ -443,10 +443,10 @@ async fn clearing_settings_restores_the_harness_default_on_a_warm_session() {
         "clearing settings keeps the warm session"
     );
     let second = send_turn(&client, &thread_id, "settings", Vec::new()).await;
-    assert_eq!(
-        completed_answer_from(wait_turn(&client, &thread_id, &second.id, 20_000).await),
-        "echo: mode=full-access model=echo thinking=-",
-        "clearing model restores the advertised harness default on the warm session"
+    let answer = completed_answer_from(wait_turn(&client, &thread_id, &second.id, 20_000).await);
+    assert!(
+        answer.ends_with("mode=full-access model=echo thinking=-"),
+        "clearing model rotates the warm session and restores the advertised harness default: {answer}"
     );
     server.shutdown().await;
 }

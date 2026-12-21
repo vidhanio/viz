@@ -6,6 +6,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper::{Request, body::Bytes as HyperBytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::{
@@ -56,6 +57,13 @@ impl TailnetIdentity {
     }
 }
 
+fn whois_query(address: SocketAddr) -> String {
+    let addr = SocketAddr::new(address.ip().to_canonical(), address.port());
+    let text = addr.to_string();
+    let encoded = utf8_percent_encode(&text, NON_ALPHANUMERIC);
+    format!("/localapi/v0/whois?addr={encoded}")
+}
+
 async fn whois(
     path: &SocketPath,
     address: SocketAddr,
@@ -65,10 +73,9 @@ async fn whois(
         #[serde(rename = "Node")]
         node: TailnetIdentity,
     }
-    let addr = SocketAddr::new(address.ip().to_canonical(), address.port());
     let socket = UnixStream::connect(path).await?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(socket)).await?;
-    let request = Request::get(format!("/localapi/v0/whois?addr={addr}"))
+    let request = Request::get(whois_query(address))
         .header("Host", "local-tailscaled.sock")
         .body(Empty::<HyperBytes>::new())?;
     let lookup = async {
@@ -138,7 +145,14 @@ pub async fn accept(mut stream: TcpStream, path: &SocketPath) -> Result<TcpStrea
     };
     let bytes = serde_json::to_vec(&decision).map_err(closed)?;
     let mut writer = FramedWrite::new(&mut stream, JsonCodec::<()>::new());
-    writer.send(Bytes::from(bytes)).await.map_err(closed)?;
+    match timeout(DEADLINE, writer.send(Bytes::from(bytes))).await {
+        Ok(result) => result.map_err(closed)?,
+        Err(_) => {
+            return Err(Error::Closed(
+                "timed out sending the tailnet admission decision".into(),
+            ));
+        }
+    }
     drop(writer);
     result.map_err(Error::Refused)?;
     Ok(stream)
@@ -157,13 +171,19 @@ pub(crate) async fn dial(
     ),
     Error,
 > {
+    let connect_error = |source: Box<dyn std::error::Error + Send + Sync>| Error::Connect {
+        endpoint: addr.authority().to_owned(),
+        source,
+    };
     let stream = timeout(DEADLINE, TcpStream::connect(addr.authority()))
         .await
-        .map_err(closed)?
-        .map_err(|source| Error::Connect {
-            endpoint: addr.authority().to_owned(),
-            source: Box::new(source),
-        })?;
+        .map_err(|_elapsed| {
+            connect_error(Box::new(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tailnet connect timed out",
+            )))
+        })?
+        .map_err(|source| connect_error(Box::new(source)))?;
     configure(&stream).map_err(closed)?;
     admission(&stream, addr.localapi())
         .await
@@ -185,13 +205,38 @@ pub(crate) async fn dial(
         }
     })
     .await
-    .map_err(closed)?
-    .map_err(closed)?;
+    .map_err(|_elapsed| Error::Closed("tailnet admission decision timed out".into()))??;
     match decision {
         Decision::Accepted => Ok((
             reader.map_decoder(|_codec| JsonCodec::<WireMessage>::new()),
             write,
         )),
         Decision::Refused(reason) => Err(Error::Refused(reason)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv6Addr};
+
+    use percent_encoding::percent_decode_str;
+
+    use super::*;
+
+    #[test]
+    fn ipv6_whois_request_uri_is_valid_and_round_trips_the_address() {
+        let address = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x1234, 0, 0, 0, 0, 0, 1)),
+            7650,
+        );
+        let query = whois_query(address);
+        let uri = hyper::Uri::try_from(query).expect("valid whois request URI");
+        assert_eq!(uri.path(), "/localapi/v0/whois");
+        let encoded = uri.query().expect("query");
+        assert_eq!(encoded, "addr=%5Bfd7a%3A1234%3A%3A1%5D%3A7650");
+        let decoded = percent_decode_str(encoded)
+            .decode_utf8()
+            .expect("encoded address is UTF-8");
+        assert_eq!(decoded.as_ref(), "addr=[fd7a:1234::1]:7650");
     }
 }

@@ -28,6 +28,7 @@ pub enum TurnCompletion {
         error: String,
     },
     Cancelled,
+    Interrupted,
 }
 
 /// A turn input with validated attachments that are stored only if the turn
@@ -133,6 +134,7 @@ impl Store {
             TurnCompletion::Completed => (TurnStatus::Completed, None),
             TurnCompletion::Failed { error } => (TurnStatus::Failed, Some(error.as_str())),
             TurnCompletion::Cancelled => (TurnStatus::Cancelled, None),
+            TurnCompletion::Interrupted => (TurnStatus::Interrupted, None),
         };
         let usage_json = usage.map(serde_json::to_string).transpose()?;
         let ended_at = now_ms();
@@ -172,6 +174,27 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+
+    /// Marks one thread's stale running turn interrupted when a dead actor is
+    /// replaced.
+    /// # Errors
+    /// Returns [`StoreError`] on database or decoding failure.
+    pub async fn interrupt_running_turn(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<TurnSummary>, StoreError> {
+        let Some(started) = self.running_turn(thread_id).await? else {
+            return Ok(None);
+        };
+        match self
+            .finish_turn(started.summary.id, TurnCompletion::Interrupted, None)
+            .await
+        {
+            Ok(summary) => Ok(Some(summary)),
+            Err(StoreError::NoTurn(_) | StoreError::Invalid(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The running turn of a thread, if one is persisted.

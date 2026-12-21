@@ -1,24 +1,23 @@
 //! Turns ACP traffic into [`HarnessEvent`]s in the order the harness sent it.
+mod questions;
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
 };
 
 use agent_client_protocol::{
-    JsonRpcResponse,
     schema::MaybeUndefined,
     v1::{
         ConnectionTo, Responder,
         schema::{
             CancelNotification, CompactionId, CompactionStatus, CompactionUpdate, ContentChunk,
-            CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
-            ElicitationMode, Notice, PromptResponse, RequestPermissionRequest,
-            RequestPermissionResponse, SessionConfigOption, SessionId, SessionUpdate, ToolCall,
-            ToolCallId, UsageUpdate,
+            CreateElicitationRequest, CreateElicitationResponse, Notice, PromptResponse,
+            RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionId,
+            SessionUpdate, ToolCall, ToolCallId, UsageUpdate,
         },
     },
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     DeltaKind, EntryId, HarnessOption, NoticeLevel, RequestId, SlashCommand, ToolStatus, Usage,
@@ -30,8 +29,8 @@ use crate::{
         Block, CancelTarget, Compacting, Text as _, ToViz, Tokens, ToolProjection, ToolReport,
         Tracked,
     },
-    question::{Form, Permission},
-    turn::{CancelMode, Gate, Inbox, TurnEnd, WeakInbox},
+    question::Permission,
+    turn::{CancelMode, Gate, Inbox, TurnEnd},
 };
 /// The stream of everything a session reports; bounded and FIFO.
 pub type Events = mpsc::Receiver<HarnessEvent>;
@@ -97,6 +96,10 @@ pub enum HarnessEvent {
     ReconcileFailed {
         message: String,
     },
+    /// The first prompt for this session was actually queued to the harness.
+    PromptDispatched {
+        session_id: String,
+    },
     /// The safe `session/cancel` notification was actually sent.
     CancelSent,
 }
@@ -135,6 +138,7 @@ pub enum Inbound {
     Resolved(RequestId),
     TurnDone(Result<PromptResponse, agent_client_protocol::Error>),
     ReconcileFailed(String),
+    PromptDispatched(String),
     Notice(NoticeLevel, String),
     Exited(String),
 }
@@ -162,6 +166,7 @@ pub struct Adapter {
     usage: Usage,
     baseline: Option<Tokens>,
     turn_cancel: Option<CancellationToken>,
+    question_cancel: Option<CancellationToken>,
     open_questions: Vec<RequestId>,
     done: bool,
 }
@@ -186,6 +191,7 @@ impl Adapter {
             usage: Usage::default(),
             baseline: None,
             turn_cancel: None,
+            question_cancel: None,
             open_questions: Vec::new(),
             done: false,
         };
@@ -307,6 +313,7 @@ impl Adapter {
             Inbound::Elicitation(request, responder) => self.elicitation(request, responder),
             Inbound::TurnStarted => {
                 self.turn_cancel = Some(CancellationToken::new());
+                self.question_cancel = Some(CancellationToken::new());
                 self.open_tools.clear();
                 self.cancel = CancelState::Idle;
             }
@@ -315,6 +322,9 @@ impl Adapter {
             Inbound::Resolved(id) => self.open_questions.retain(|open| open != &id),
             Inbound::TurnDone(result) => self.turn_done(result),
             Inbound::ReconcileFailed(message) => self.reconcile_failed(message),
+            Inbound::PromptDispatched(session_id) => {
+                self.emit(HarnessEvent::PromptDispatched { session_id });
+            }
             Inbound::Notice(level, message) => self.emit(HarnessEvent::Notice { level, message }),
             Inbound::Exited(message) => {
                 self.exited(message);
@@ -333,8 +343,8 @@ impl Adapter {
     }
 
     fn withdraw_questions(&mut self) {
-        if let Some(turn) = &self.turn_cancel {
-            turn.cancel();
+        if let Some(questions) = self.question_cancel.take() {
+            questions.cancel();
         }
         for id in std::mem::take(&mut self.open_questions) {
             self.emit(HarnessEvent::Withdrawn(id));
@@ -626,98 +636,10 @@ impl Adapter {
             .or_else(|| tracked.map(|tracked| tracked.tool.title().to_owned()))
             .unwrap_or_else(|| "this action".to_owned());
         let permission = Permission::new(request.options);
-        if self.active_turn().is_some() {
+        if self.turn_active() {
             let _entry = self.ingest_tool(ToolReport::Update(tool_call), Some(&title));
         }
         Self::respond(responder, permission.response());
-    }
-
-    fn elicitation(
-        &mut self,
-        request: CreateElicitationRequest,
-        responder: Responder<CreateElicitationResponse>,
-    ) {
-        let ElicitationMode::Form(form) = request.mode else {
-            let declined = CreateElicitationResponse::new(ElicitationAction::Decline);
-            Self::respond(responder, declined);
-            return;
-        };
-        let form = Form::new(form.requested_schema);
-        let (pending, answer) = PendingQuestion::form(form, request.message);
-        self.ask(pending, answer, responder, Form::cancelled);
-    }
-
-    /// A cancellation token for the running, uncancelled turn, if any.
-    fn active_turn(&self) -> Option<CancellationToken> {
-        self.turn_cancel
-            .as_ref()
-            .filter(|token| !token.is_cancelled())
-            .cloned()
-    }
-
-    fn ask<T: JsonRpcResponse + Send + 'static>(
-        &mut self,
-        pending: PendingQuestion,
-        answer: oneshot::Receiver<T>,
-        responder: Responder<T>,
-        cancelled: fn() -> T,
-    ) {
-        let Some(turn) = self.active_turn() else {
-            let reason = if !matches!(self.stage, Stage::Ready(_)) {
-                "before the session was open"
-            } else if self
-                .turn_cancel
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                "after the turn was cancelled"
-            } else {
-                "outside a running turn"
-            };
-            let message = format!(
-                "the harness asked \"{}\" {reason}; the question was cancelled",
-                pending.question().message()
-            );
-            self.emit(HarnessEvent::Notice {
-                level: NoticeLevel::Warning,
-                message,
-            });
-            Self::respond(responder, cancelled());
-            return;
-        };
-        let id = pending.question().id().clone();
-        self.emit(HarnessEvent::Question(pending));
-        if self.done {
-            Self::respond(responder, cancelled());
-            return;
-        }
-        self.open_questions.push(id.clone());
-        let inbox = WeakInbox {
-            tx: self.inbox.clone(),
-            overload: self.overload.clone(),
-        };
-        let harness = responder.cancellation();
-        tokio::spawn(async move {
-            let response = tokio::select! {
-                biased;
-                () = harness.cancelled() => {
-                    inbox.send(Inbound::Withdrawn(id.clone()));
-                    cancelled()
-                }
-                () = turn.cancelled() => cancelled(),
-                answer = answer => {
-                    inbox.send(Inbound::Resolved(id.clone()));
-                    answer.unwrap_or_else(|_dropped| cancelled())
-                }
-            };
-            Self::respond(responder, response);
-        });
-    }
-
-    fn respond<T: JsonRpcResponse>(responder: Responder<T>, response: T) {
-        if let Err(error) = responder.respond(response) {
-            tracing::debug!(%error, "could not answer the harness");
-        }
     }
 
     fn turn_done(&mut self, result: Result<PromptResponse, agent_client_protocol::Error>) {
@@ -778,6 +700,7 @@ impl Adapter {
             return;
         }
         self.turn_cancel = None;
+        self.question_cancel = None;
         self.gate.finish();
         if self
             .events

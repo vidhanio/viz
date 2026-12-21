@@ -1765,6 +1765,7 @@ async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
         .status()
         .expect("kill harness");
     assert!(status.success());
+    fs::write(&gate, "go").expect("release home commit");
     let steer_response = tokio::time::timeout(Duration::from_secs(10), steer_wait)
         .await
         .expect("pending steer waiter woke after harness exit")
@@ -1772,13 +1773,14 @@ async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
         .expect("steer wait rpc");
     assert!(
         matches!(
-            steer_response,
+            &steer_response,
             Response::Wait {
                 outcome: WaitOutcome::Completed {
-                    status: viz_protocol::TurnOutcome::Cancelled,
+                    status: viz_protocol::TurnOutcome::Completed,
+                    answer: Some(answer),
                     ..
                 }
-            }
+            } if answer.ends_with("pending settlement")
         ),
         "pending steer outcome after exit: {steer_response:?}"
     );
@@ -1799,7 +1801,6 @@ async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
         ),
         "thread waiter outcome after exit: {wait_response:?}"
     );
-    fs::write(&gate, "go").expect("release home commit");
     server.shutdown().await;
 }
 

@@ -6,6 +6,7 @@ use agent_client_protocol_schema::v1::{
     Error, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionId, SessionUpdate, ToolCall,
     ToolCallStatus, ToolCallUpdateFields, ToolKind,
 };
+use serde_json::json;
 
 use crate::{
     rpc::{Connection, PollOutcome},
@@ -231,6 +232,83 @@ pub fn report_steer_form_tool(
     let cancels = conn.count_cancels_until_quiet(session, Duration::from_millis(100))?;
     write_cancel_count(gate, cancels)?;
     send_prose(conn, session, "steer cancelled after form tool")?;
+    Ok(())
+}
+
+/// Opens Tool A, then authorizes Tool B via `session/request_permission`
+/// after the client arms a tool-safe cancel, and only completes Tool B after
+/// its own gate.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered fixture scenario drives refusal, permission authorization, and completion gates"
+)]
+pub fn report_steer_permission_tool(
+    conn: &mut Connection,
+    session: &SessionId,
+    gate: &str,
+) -> Result<(), Error> {
+    send_tool_call(
+        conn,
+        session,
+        ToolCall::new("steer-a", "Tool A")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::InProgress),
+    )?;
+    write_marker(&format!("{gate}.a_open"))?;
+    let early = format!("{gate}.early_cancel");
+    if !wait_file_or_cancel(conn, session, &format!("{gate}.start_b"), &early)? {
+        send_prose(conn, session, "early cancel")?;
+        return Ok(());
+    }
+    let tool_call = agent_client_protocol_schema::v1::ToolCallUpdate::new(
+        "steer-b",
+        ToolCallUpdateFields::new()
+            .title("Tool B")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::InProgress)
+            .raw_input(json!({"command": "echo b"})),
+    );
+    let outcome = crate::forms::permission_outcome(
+        conn,
+        session,
+        "steer-permission-b",
+        crate::forms::allow_once_options(),
+        tool_call,
+    )?;
+    if outcome.cancelled {
+        write_marker(&early)?;
+        send_prose(conn, session, "early cancel")?;
+        return Ok(());
+    }
+    write_marker(&format!("{gate}.b_authorized"))?;
+    if !wait_file_or_cancel(conn, session, &format!("{gate}.a_done"), &early)? {
+        send_prose(conn, session, "early cancel")?;
+        return Ok(());
+    }
+    send_tool_update(
+        conn,
+        session,
+        "steer-a",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .content(vec![text_content("a done")]),
+    )?;
+    write_marker(&format!("{gate}.a_completed"))?;
+    if !wait_file_or_cancel(conn, session, &format!("{gate}.b_done"), &early)? {
+        send_prose(conn, session, "early cancel")?;
+        return Ok(());
+    }
+    send_tool_update(
+        conn,
+        session,
+        "steer-b",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .content(vec![text_content("b done")]),
+    )?;
+    let cancels = conn.count_cancels_until_quiet(session, Duration::from_millis(100))?;
+    write_cancel_count(gate, cancels)?;
+    send_prose(conn, session, "steer cancelled after permission tool")?;
     Ok(())
 }
 

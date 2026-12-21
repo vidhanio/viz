@@ -7,10 +7,7 @@ use viz_protocol::{
     HarnessOption, Knowledge, OptionChoice, OptionKind, OptionValue, ThreadSettings,
 };
 
-use super::{
-    HarnessEntry, ResolvedSettings, SettingsError, is_reserved_option, is_reserved_option_id,
-    model_option,
-};
+use super::{HarnessEntry, ResolvedSettings, SettingsError};
 
 /// What a targeted discovery probe must learn for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +42,7 @@ pub fn resolve_entry(
 ) -> Result<Resolution, SettingsError> {
     let mut effective = desired.clone().or(defaults);
     let info = &entry.info;
-    let model_option = model_option(&info.options);
+    let model_option = HarnessOption::find_model_option(&info.options);
     let advertised_model = entry
         .default_model
         .clone()
@@ -133,7 +130,7 @@ fn populate_option_defaults(
     effective: &mut BTreeMap<String, OptionValue>,
 ) {
     for option in options {
-        if is_reserved_option(option) || effective.contains_key(&option.id) {
+        if option.is_reserved() || effective.contains_key(&option.id) {
             continue;
         }
         let value = match &option.kind {
@@ -153,14 +150,7 @@ fn needs_default_thinking_discovery(info: &viz_protocol::HarnessInfo, model: &st
 
 fn default_thinking(entry: &HarnessEntry, model: Option<&str>) -> Option<String> {
     let model = model?;
-    let value = entry.model_default_thinking.get(model)?.clone();
-    match entry.info.model_thinking.get(model) {
-        Some(Knowledge::Known(choices)) if !choices.iter().any(|choice| choice.value == value) => {
-            None
-        }
-        Some(Knowledge::Unsupported) => None,
-        _ => Some(value),
-    }
+    entry.valid_default_thinking(model).map(str::to_owned)
 }
 
 fn validate_select_offer(
@@ -194,7 +184,7 @@ fn validate_options(
 ) -> Result<(), SettingsError> {
     for (id, value) in desired {
         let field = format!("options.{id}");
-        if is_reserved_option_id(id) {
+        if HarnessOption::is_reserved_id(id) {
             return Err(invalid(field, RESERVED_OPTION_REASON, Vec::new()));
         }
         let Some(option) = options.iter().find(|option| &option.id == id) else {
@@ -203,12 +193,12 @@ fn validate_options(
                 format!("harness does not offer option {id:?}"),
                 options
                     .iter()
-                    .filter(|option| !is_reserved_option(option))
+                    .filter(|option| !option.is_reserved())
                     .map(|option| option.id.clone())
                     .collect(),
             ));
         };
-        if is_reserved_option(option) {
+        if option.is_reserved() {
             return Err(invalid(field, RESERVED_OPTION_REASON, Vec::new()));
         }
         match (&option.kind, value) {

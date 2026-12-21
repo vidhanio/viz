@@ -13,7 +13,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::{HarnessConfig, ProcessTracker, ThinkingProbe};
 use viz_protocol::{
     Event, HarnessCapabilities, HarnessInfo, HarnessOption, HarnessProbeState, Knowledge,
-    OptionCategory, OptionChoice, OptionKind, RpcError, SlashCommand, ThreadSettings,
+    OptionChoice, OptionKind, RpcError, SlashCommand, ThreadSettings,
 };
 
 mod probe;
@@ -24,10 +24,6 @@ mod resolve;
     reason = "brief synchronous catalog state locks; never held across await"
 )]
 type SyncMutex<T> = std::sync::Mutex<T>;
-
-const MODEL_IDS: &[&str] = &["model"];
-const MODE_IDS: &[&str] = &["mode"];
-const THINKING_IDS: &[&str] = &["thought_level", "reasoning_effort", "effort", "thinking"];
 
 /// Timings that bound startup probing, admission waits, and late-update
 /// collection.
@@ -242,6 +238,42 @@ struct HarnessEntry {
     epoch: u64,
 }
 
+impl HarnessEntry {
+    /// The cached advertised default thinking value when it is still valid for
+    /// the model's current thinking knowledge.
+    pub(super) fn valid_default_thinking(&self, model: &str) -> Option<&str> {
+        let value = self.model_default_thinking.get(model)?;
+        match self.info.model_thinking.get(model) {
+            Some(Knowledge::Known(choices))
+                if !choices.iter().any(|choice| choice.value == *value) =>
+            {
+                None
+            }
+            Some(Knowledge::Unsupported) => None,
+            Some(Knowledge::Known(_) | Knowledge::Unknown) | None => Some(value),
+        }
+    }
+}
+
+fn prune_model_default_thinking(entry: &mut HarnessEntry) {
+    let model_thinking = &entry.info.model_thinking;
+    entry
+        .model_default_thinking
+        .retain(|model, value| match model_thinking.get(model) {
+            Some(Knowledge::Known(choices)) => choices.iter().any(|choice| &choice.value == value),
+            Some(Knowledge::Unsupported) => false,
+            Some(Knowledge::Unknown) | None => true,
+        });
+}
+
+async fn wait_probe(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() || rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 type ProbeDone = watch::Receiver<bool>;
 type RefreshResult = Option<Vec<HarnessInfo>>;
 type RefreshDone = watch::Receiver<RefreshResult>;
@@ -396,7 +428,6 @@ impl HarnessCatalog {
         };
         let mut changed = false;
         slot.state.send_modify(|entry| {
-            entry.epoch = entry.epoch.saturating_add(1);
             let next = HarnessProbeState::Stale { message };
             changed = entry.info.probe_state != next;
             entry.info.probe_state = next;
@@ -404,6 +435,26 @@ impl HarnessCatalog {
         if changed {
             self.emit_changed();
         }
+        let catalog = self.clone();
+        let harness_id = harness_id.to_owned();
+        let slot = Arc::clone(slot);
+        self.inner.tasks.spawn(async move {
+            let existing = slot
+                .probe
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(Clone::clone));
+            if let Some(mut rx) = existing {
+                wait_probe(&mut rx).await;
+                if !matches!(
+                    slot.state.borrow().info.probe_state,
+                    HarnessProbeState::Stale { .. }
+                ) {
+                    return;
+                }
+            }
+            let _probed = catalog.ensure_probe(&harness_id).await;
+        });
     }
 
     fn apply_model_thinking(
@@ -442,6 +493,7 @@ impl HarnessCatalog {
                 }
                 changed = true;
             }
+            prune_model_default_thinking(entry);
         });
         if changed {
             self.emit_changed();
@@ -461,42 +513,8 @@ impl HarnessCatalog {
     }
 }
 
-fn model_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    category_or_id(options, &OptionCategory::Model, MODEL_IDS)
-}
-
-fn thinking_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    category_or_id(options, &OptionCategory::ThoughtLevel, THINKING_IDS)
-}
-
-fn category_or_id<'a>(
-    options: &'a [HarnessOption],
-    category: &OptionCategory,
-    ids: &[&str],
-) -> Option<&'a HarnessOption> {
-    options
-        .iter()
-        .find(|option| option.category.as_ref() == Some(category))
-        .or_else(|| {
-            options
-                .iter()
-                .find(|option| option.category.is_none() && ids.contains(&option.id.as_str()))
-        })
-}
-
-fn is_reserved_option_id(id: &str) -> bool {
-    MODEL_IDS.contains(&id) || THINKING_IDS.contains(&id) || MODE_IDS.contains(&id)
-}
-
-fn is_reserved_option(option: &HarnessOption) -> bool {
-    matches!(
-        option.category,
-        Some(OptionCategory::Model | OptionCategory::ThoughtLevel | OptionCategory::Mode)
-    ) || is_reserved_option_id(&option.id)
-}
-
 fn offered_models(options: &[HarnessOption]) -> Vec<String> {
-    model_option(options).map_or_else(Vec::new, |option| match &option.kind {
+    HarnessOption::find_model_option(options).map_or_else(Vec::new, |option| match &option.kind {
         OptionKind::Select { choices, .. } => {
             choices.iter().map(|choice| choice.value.clone()).collect()
         }
@@ -548,9 +566,7 @@ fn observe_live_entry(
             let knowledge = thinking_from_options(options);
             let _previous = entry.info.model_thinking.insert(model, knowledge);
         }
-        if entry.info.options.is_empty()
-            || matches!(entry.info.probe_state, HarnessProbeState::Unprobed)
-        {
+        if entry.info.options.is_empty() {
             entry.info.options = options.to_vec();
         }
         if matches!(
@@ -560,6 +576,7 @@ fn observe_live_entry(
             entry.info.probe_state = HarnessProbeState::Ready;
             entry.has_ready = true;
         }
+        prune_model_default_thinking(entry);
     }
     if let Some(commands) = commands {
         entry.info.commands = commands.to_vec();
@@ -568,7 +585,7 @@ fn observe_live_entry(
 }
 
 fn default_model_from_options(options: &[HarnessOption]) -> Option<String> {
-    let option = model_option(options)?;
+    let option = HarnessOption::find_model_option(options)?;
     match &option.kind {
         OptionKind::Select { value, .. } => Some(value.clone()),
         OptionKind::Boolean { .. } => None,
@@ -576,7 +593,7 @@ fn default_model_from_options(options: &[HarnessOption]) -> Option<String> {
 }
 
 fn thinking_from_options(options: &[HarnessOption]) -> Knowledge<Vec<OptionChoice>> {
-    match thinking_option(options).map(|option| &option.kind) {
+    match HarnessOption::find_thinking_option(options).map(|option| &option.kind) {
         Some(OptionKind::Select { choices, .. }) => Knowledge::Known(choices.clone()),
         Some(OptionKind::Boolean { .. }) | None => Knowledge::Unsupported,
     }

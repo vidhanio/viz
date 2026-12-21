@@ -60,8 +60,8 @@ pub struct SessionSetup {
 pub struct PromptInput {
     pub text: String,
     pub attachments: Vec<Attachment>,
-    /// The thread's settings, applied to the session before the prompt is
-    /// sent; unset fields take the harness's configured defaults.
+    /// The catalog-resolved thread settings, applied to the session before
+    /// the prompt is sent.
     pub settings: ThreadSettings,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,8 +108,6 @@ pub struct Session {
     /// Text the first prompt of a fresh session leads with.
     preamble: Option<String>,
     preamble_consumed: Arc<AtomicBool>,
-    /// The harness's configured settings, under each prompt's own.
-    defaults: ThreadSettings,
     /// Cancelled by [`Session::cancel`], so a prompt still waiting on its
     /// settings is never sent.
     turn: CancellationToken,
@@ -371,7 +369,7 @@ impl Session {
                 inbox,
                 reported,
             };
-            Self::start(link, harness, setup, gate, guard).await
+            Self::start(link, setup, gate, guard).await
         };
         match opened.await {
             Ok(session) => Ok((session, events)),
@@ -387,7 +385,6 @@ impl Session {
 
     async fn start(
         link: Link,
-        harness: &HarnessConfig,
         setup: SessionSetup,
         gate: Gate,
         stop: DropGuard,
@@ -424,7 +421,6 @@ impl Session {
             accepts,
             preamble,
             preamble_consumed: Arc::new(AtomicBool::new(false)),
-            defaults: harness.settings.clone(),
             turn: CancellationToken::new(),
             gate,
             _stop: stop,
@@ -469,9 +465,8 @@ impl Session {
         let PromptInput {
             text: prompt_text,
             attachments,
-            settings: input_settings,
+            settings,
         } = input;
-        let settings = input_settings.or(&self.defaults);
         self.link.inbox.send(Inbound::TurnStarted);
         self.turn = CancellationToken::new();
         let preamble = if self.preamble_consumed.load(Ordering::Acquire) {
@@ -488,6 +483,8 @@ impl Session {
                 if turn.is_cancelled() {
                     let cancelled = PromptResponse::new(StopReason::Cancelled);
                     link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
+                } else if matches!(error, crate::ReconcileError::TransportClosed) {
+                    return;
                 } else {
                     link.inbox.send(Inbound::ReconcileFailed(error.to_string()));
                 }
@@ -512,13 +509,15 @@ impl Session {
                         .map(|attachment| attachment.block(&accepts)),
                 )
                 .collect();
+            let dispatched_session_id = session_id.0.to_string();
             let request = PromptRequest::new(session_id, blocks);
             if turn.is_cancelled() {
                 let cancelled = PromptResponse::new(StopReason::Cancelled);
                 link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
-            } else {
+            } else if link.send_prompt(request) {
                 consumed.store(true, Ordering::Release);
-                link.send_prompt(request);
+                link.inbox
+                    .send(Inbound::PromptDispatched(dispatched_session_id));
             }
         });
         Ok(())

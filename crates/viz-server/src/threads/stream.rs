@@ -98,6 +98,10 @@ impl Actor {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one dispatch handles every harness event in protocol order"
+    )]
     pub(super) async fn handle_event(&mut self, event: HarnessEvent) {
         match event {
             HarnessEvent::Delta { entry, kind, chunk } => self.on_delta(entry, kind, chunk).await,
@@ -154,7 +158,18 @@ impl Actor {
             HarnessEvent::ReconcileFailed { message } => {
                 self.on_reconcile_failed(message);
             }
+            HarnessEvent::PromptDispatched { session_id } => {
+                self.on_prompt_dispatched(session_id).await;
+            }
         }
+    }
+
+    async fn on_prompt_dispatched(&mut self, session_id: String) {
+        let settings = self.active_turn().map(|turn| turn.settings().clone());
+        if let Some(settings) = settings {
+            self.execution.record_applied_settings(settings);
+        }
+        self.persist_session(session_id).await;
     }
 
     fn observe_live(&self, options: Option<&[HarnessOption]>, commands: Option<&[SlashCommand]>) {

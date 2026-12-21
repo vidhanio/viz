@@ -47,6 +47,9 @@ pub enum ReconcileError {
         /// Requested specialized option identifier.
         option: String,
     },
+    /// The harness connection closed while settings were being reconciled.
+    #[error("the harness connection closed while applying settings")]
+    TransportClosed,
 }
 
 /// A harness session operation failed.

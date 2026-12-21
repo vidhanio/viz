@@ -296,9 +296,12 @@ impl Server {
                     }
                 };
                 let _connection = match accepted {
-                    Accepted::Local(stream) => {
-                        tasks.spawn(serve_connection(stream, Arc::clone(&rpc), cancel.clone()))
-                    }
+                    Accepted::Local(stream) => tasks.spawn(serve_connection(
+                        stream,
+                        Arc::clone(&rpc),
+                        cancel.clone(),
+                        tasks.clone(),
+                    )),
                     Accepted::Tailnet(stream, peer, localapi) => {
                         tasks.spawn(serve_tailnet_connection(
                             stream,
@@ -306,6 +309,7 @@ impl Server {
                             localapi,
                             Arc::clone(&rpc),
                             cancel.clone(),
+                            tasks.clone(),
                         ))
                     }
                 };
@@ -373,19 +377,24 @@ async fn accept_next(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the accept loop hands the tailnet connection its peer, admission socket, RPC, cancellation, and task tracking"
+)]
 async fn serve_tailnet_connection(
     stream: TcpStream,
     peer: SocketAddr,
     localapi: SocketPath,
     rpc: Arc<Rpc>,
     cancel: CancellationToken,
+    tasks: TaskTracker,
 ) {
     let admitted = tokio::select! {
         () = cancel.cancelled() => return,
         admitted = viz_rpc::tailnet::accept(stream, &localapi) => admitted,
     };
     match admitted {
-        Ok(stream) => serve_connection(stream, rpc, cancel).await,
+        Ok(stream) => serve_connection(stream, rpc, cancel, tasks).await,
         Err(error) => tracing::debug!(%error, %peer, "tailnet connection refused"),
     }
 }

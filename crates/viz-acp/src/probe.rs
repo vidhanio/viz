@@ -27,8 +27,7 @@ use tokio_util::{
     sync::CancellationToken,
 };
 use viz_protocol::{
-    HarnessCapabilities, HarnessOption, Knowledge, OptionCategory, OptionChoice, OptionKind,
-    SlashCommand,
+    HarnessCapabilities, HarnessOption, Knowledge, OptionChoice, OptionKind, SlashCommand,
 };
 
 use crate::{
@@ -41,8 +40,6 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 const QUIET_GRACE: Duration = Duration::from_millis(150);
-const MODEL_IDS: &[&str] = &["model"];
-const THINKING_IDS: &[&str] = &["thought_level", "reasoning_effort", "effort", "thinking"];
 
 /// What one successful startup probe learned about a harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,28 +406,14 @@ fn set_initial_options(probe: &ProbeProcess, options: Vec<SessionConfigOption>) 
 }
 
 fn default_model(options: &[HarnessOption]) -> Option<String> {
-    options.iter().find_map(|option| {
-        let is_model = option.category == Some(OptionCategory::Model)
-            || (option.category.is_none() && MODEL_IDS.contains(&option.id.as_str()));
-        if !is_model {
-            return None;
-        }
-        match &option.kind {
-            OptionKind::Select { value, .. } => Some(value.clone()),
-            OptionKind::Boolean { .. } => None,
-        }
-    })
-}
-
-fn thinking_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    options.iter().find(|option| {
-        option.category == Some(OptionCategory::ThoughtLevel)
-            || (option.category.is_none() && THINKING_IDS.contains(&option.id.as_str()))
+    HarnessOption::find_model_option(options).and_then(|option| match &option.kind {
+        OptionKind::Select { value, .. } => Some(value.clone()),
+        OptionKind::Boolean { .. } => None,
     })
 }
 
 fn thinking_knowledge(options: &[HarnessOption]) -> Knowledge<Vec<OptionChoice>> {
-    let Some(option) = thinking_option(options) else {
+    let Some(option) = HarnessOption::find_thinking_option(options) else {
         return Knowledge::Unsupported;
     };
     match &option.kind {
@@ -440,7 +423,7 @@ fn thinking_knowledge(options: &[HarnessOption]) -> Knowledge<Vec<OptionChoice>>
 }
 
 fn thinking_default(options: &[HarnessOption]) -> Option<String> {
-    let option = thinking_option(options)?;
+    let option = HarnessOption::find_thinking_option(options)?;
     match &option.kind {
         OptionKind::Select { value, .. } => Some(value.clone()),
         OptionKind::Boolean { .. } => None,
@@ -448,15 +431,27 @@ fn thinking_default(options: &[HarnessOption]) -> Option<String> {
 }
 
 fn model_selection(options: &[SessionConfigOption]) -> Option<(String, String)> {
-    let option = options.iter().find(|option| {
-        option.category.as_ref()
-            == Some(&agent_client_protocol::v1::schema::SessionConfigOptionCategory::Model)
-            || (option.category.is_none() && MODEL_IDS.contains(&option.id.0.as_ref()))
-    })?;
+    let option = crate::settings::model_option(options)?;
     let SessionConfigKind::Select(select) = &option.kind else {
         return None;
     };
     Some((option.id.0.to_string(), select.current_value.0.to_string()))
+}
+
+fn record_model_switch(probe: &ProbeProcess, options: Vec<SessionConfigOption>) {
+    let _previous = probe.options_tx.send_replace(Some(options));
+}
+
+fn confirm_active_model(
+    options: &[SessionConfigOption],
+    target: &str,
+) -> Result<(), Option<String>> {
+    let active = model_selection(options).map(|(_, value)| value);
+    if active.as_deref() == Some(target) {
+        Ok(())
+    } else {
+        Err(active)
+    }
 }
 
 fn cancelled_probe() -> ProbeError {
@@ -509,19 +504,47 @@ pub async fn probe_harness(
     let config = config.clone();
     let cwd = cwd.to_path_buf();
     let tracker = tracker.clone();
-    let cancel = cancel.clone();
-    let task = tracker.clone().spawn(async move {
-        let probe = match open_with_cancel(&config, &cwd, &tracker, &cancel).await {
+    run_tracked_probe(tracker.clone(), cancel, move |cancel| async move {
+        let mut probe = match open_with_cancel(&config, &cwd, &tracker, &cancel).await {
             Ok(probe) => probe,
             Err(error) => return Err(error),
         };
-        let mut probe = probe;
         let result = probe_harness_inner(&mut probe, &cwd, settle_window, &cancel).await;
         probe.shutdown().await;
         result
+    })
+    .await?
+}
+
+async fn run_tracked_probe<T, F, Fut>(
+    tracker: ProcessTracker,
+    cancel: &CancellationToken,
+    run: F,
+) -> Result<T, ProbeError>
+where
+    T: Send + 'static,
+    F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send,
+{
+    let local = CancellationToken::new();
+    let _drop_guard = local.clone().drop_guard();
+    let task_cancel = local.clone();
+    let lifecycle_cancel = local.clone();
+    let parent = cancel.clone();
+    let task = tracker.clone().spawn(async move {
+        let lifecycle = run(lifecycle_cancel);
+        tokio::pin!(lifecycle);
+        tokio::select! {
+            biased;
+            () = parent.cancelled() => {
+                task_cancel.cancel();
+                lifecycle.await
+            }
+            result = &mut lifecycle => result,
+        }
     });
     match task.await {
-        Ok(result) => result,
+        Ok(result) => Ok(result),
         Err(error) => Err(ProbeError::Unavailable(format!(
             "probe task failed: {error}"
         ))),
@@ -585,13 +608,24 @@ async fn restore_model(
         option_id,
         SessionConfigOptionValue::value_id(original.to_owned()),
     );
-    match tokio::time::timeout(RESTORE_TIMEOUT, probe.call(request)).await {
-        Ok(Ok(_response)) => Ok(()),
-        Ok(Err(error)) => Err(format!(
-            "harness rejected restoring the original model {original:?}: {error}"
-        )),
-        Err(_) => Err(format!(
-            "timed out restoring the original model {original:?}"
+    let response = match tokio::time::timeout(RESTORE_TIMEOUT, probe.call(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            return Err(format!(
+                "harness rejected restoring the original model {original:?}: {error}"
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "timed out restoring the original model {original:?}"
+            ));
+        }
+    };
+    record_model_switch(probe, response.config_options.clone());
+    match confirm_active_model(&response.config_options, original) {
+        Ok(()) => Ok(()),
+        Err(active) => Err(format!(
+            "harness did not confirm restoring the original model {original:?} (active: {active:?})"
         )),
     }
 }
@@ -625,8 +659,7 @@ pub async fn probe_model_thinking(
     let cwd = cwd.to_path_buf();
     let tracker = tracker.clone();
     let model = model.to_owned();
-    let cancel = cancel.clone();
-    let task = tracker.clone().spawn(async move {
+    run_tracked_probe(tracker.clone(), cancel, move |cancel| async move {
         let mut probe = match open_with_cancel(&config, &cwd, &tracker, &cancel).await {
             Ok(probe) => probe,
             Err(error) => return Err(error),
@@ -658,13 +691,8 @@ pub async fn probe_model_thinking(
         }
         probe.shutdown().await;
         result
-    });
-    match task.await {
-        Ok(result) => result,
-        Err(error) => Err(ProbeError::Unavailable(format!(
-            "probe task failed: {error}"
-        ))),
-    }
+    })
+    .await?
 }
 
 #[expect(
@@ -714,7 +742,7 @@ async fn discover_model_thinking(
             probe.call_timed(request, "session/set_config_option(model)"),
         )
         .await??;
-        let _previous = probe.options_tx.send_replace(Some(switched.config_options));
+        record_model_switch(probe, switched.config_options);
     }
     cancellable(cancel, probe.settle(settle_window)).await?;
     let raw_options = probe
@@ -722,12 +750,11 @@ async fn discover_model_thinking(
         .borrow_and_update()
         .clone()
         .unwrap_or_default();
-    let active_model = model_selection(&raw_options).map(|(_, value)| value);
-    if active_model.as_deref() != Some(model) {
-        return Err(ProbeError::Retryable(format!(
-            "harness did not activate model {model:?} (active: {active_model:?})"
-        )));
-    }
+    confirm_active_model(&raw_options, model).map_err(|active| {
+        ProbeError::Retryable(format!(
+            "harness did not activate model {model:?} (active: {active:?})"
+        ))
+    })?;
     let options: Vec<HarnessOption> = raw_options.iter().map(ToViz::to_viz).collect();
     Ok(ThinkingProbe {
         knowledge: thinking_knowledge(&options),

@@ -200,12 +200,9 @@ impl Actor {
     }
 
     pub(super) async fn settle_idle(&mut self) {
-        if matches!(self.execution, Execution::Halted(_)) {
-            return;
-        }
         self.emit_live(None, None);
         self.resolve_idle_waiters().await;
-        self.sync_idle_registration().await;
+        self.sync_idle_registration();
     }
 
     pub(super) async fn resolve_idle_waiters(&mut self) {
@@ -223,7 +220,7 @@ impl Actor {
         self.idle_deadline = None;
     }
 
-    pub(super) async fn sync_idle_registration(&mut self) {
+    pub(super) fn sync_idle_registration(&mut self) {
         let (harness_id, generation) = match &self.execution {
             Execution::Warm(Warm {
                 harness,
@@ -232,14 +229,13 @@ impl Actor {
             }) => (harness.harness_id.clone(), harness.generation),
             Execution::Cold
             | Execution::Opening(_)
-            | Execution::Configuring(_)
             | Execution::Running(_)
             | Execution::Cancelling(_)
             | Execution::Steering(_)
+            | Execution::Pending(_)
             | Execution::Warm(Warm {
                 pending: Some(_), ..
-            })
-            | Execution::Halted(_) => {
+            }) => {
                 self.clear_idle_registration();
                 return;
             }
@@ -252,7 +248,7 @@ impl Actor {
         if self.pending_child.is_none()
             && (self.archived || timeout.is_zero() || self.settings.max_idle_harnesses == 0)
         {
-            self.drop_idle_harness().await;
+            self.drop_idle_harness();
             return;
         }
         if self.settle_barrier.is_some() || self.pending_child.is_some() {
@@ -266,7 +262,7 @@ impl Actor {
             self.idle_budget
                 .register(self.thread_id.clone(), generation, self.eviction_tx.clone())
         else {
-            self.drop_idle_harness().await;
+            self.drop_idle_harness();
             return;
         };
         if let Execution::Warm(warm) = &mut self.execution {
@@ -275,14 +271,14 @@ impl Actor {
         self.idle_deadline = Instant::now().checked_add(timeout);
     }
 
-    pub(super) async fn on_evict_idle(&mut self, ticket: IdleTicket) {
+    pub(super) fn on_evict_idle(&mut self, ticket: IdleTicket) {
         let matches = matches!(&self.execution, Execution::Warm(warm) if warm.evictable_by(ticket));
         if matches {
-            self.drop_idle_harness().await;
+            self.drop_idle_harness();
         }
     }
 
-    pub(super) async fn drop_idle_harness(&mut self) {
+    pub(super) fn drop_idle_harness(&mut self) {
         let had_harness = matches!(self.execution, Execution::Warm(_));
         let pending = match std::mem::replace(&mut self.execution, Execution::Cold) {
             Execution::Warm(Warm {
@@ -296,18 +292,16 @@ impl Actor {
             }
             other @ (Execution::Cold
             | Execution::Opening(_)
-            | Execution::Configuring(_)
             | Execution::Running(_)
             | Execution::Cancelling(_)
             | Execution::Steering(_)
-            | Execution::Halted(_)) => {
+            | Execution::Pending(_)) => {
                 self.execution = other;
                 None
             }
         };
-        let discarded_pending = pending.is_some();
         if let Some(pending) = pending {
-            self.discard_pending_steer(&pending);
+            self.execution = Execution::Pending(pending);
         }
         let had_metadata = !self.options.is_empty() || !self.slash_commands.is_empty();
         self.options.clear();
@@ -315,9 +309,6 @@ impl Actor {
         self.idle_deadline = None;
         if had_harness || had_metadata {
             self.emit_live(Some(Vec::new()), Some(Vec::new()));
-        }
-        if discarded_pending {
-            Box::pin(self.settle_idle()).await;
         }
     }
 }

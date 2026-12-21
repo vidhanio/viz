@@ -863,7 +863,7 @@ fn hung_peer_does_not_block_unrelated_local_spawn() -> Result<()> {
         "hung peer stderr: {stderr}"
     );
     ensure!(
-        total < Duration::from_secs(10),
+        total < Duration::from_secs(30),
         "hung peer spawn was not bounded: {total:?}"
     );
     Ok(())

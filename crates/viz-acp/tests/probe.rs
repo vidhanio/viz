@@ -288,3 +288,98 @@ async fn cancelling_targeted_discovery_still_restores_the_model_and_cleans_up() 
         "cancelled probe process {raw} was not reaped: {result:?}"
     );
 }
+
+#[tokio::test]
+async fn probe_model_thinking_verifies_the_restored_active_model() {
+    let cwd = TempDir::new().expect("probe cwd");
+    let log = cwd.path().join("models.log");
+    let marker = cwd.path().join("ignore-model-switch-once");
+    let log_path = log.to_string_lossy().into_owned();
+    let marker_path = marker.to_string_lossy().into_owned();
+    let config = fixture(&[
+        ("VIZ_MOCK_ACP_MODEL_LOG", &log_path),
+        ("VIZ_MOCK_ACP_IGNORE_MODEL_SWITCH_ONCE", &marker_path),
+    ]);
+    let tracker = ProcessTracker::new();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let config = config.clone();
+        let cwd_path = cwd.path().to_path_buf();
+        let tracker = tracker.clone();
+        let cancel = cancel.clone();
+        async move {
+            probe_model_thinking(
+                &config,
+                &cwd_path,
+                &tracker,
+                "deep",
+                Duration::from_millis(400),
+                &cancel,
+            )
+            .await
+        }
+    });
+    wait_until(PATIENCE, "the discovery model switch", || {
+        model_log(&log).iter().any(|line| line == "deep")
+    })
+    .await;
+    fs::write(&marker, "").expect("arm ignored restore");
+    let error = tokio::time::timeout(PATIENCE, task)
+        .await
+        .expect("probe before timeout")
+        .expect("join probe")
+        .expect_err("an ignored restore must fail the probe");
+    assert!(
+        matches!(&error, ProbeError::Unavailable(message) if message.contains("did not confirm restoring")),
+        "{error:?}"
+    );
+    assert_eq!(
+        model_log(&log),
+        ["deep", "echo"],
+        "the probe attempted restoration and checked the active model"
+    );
+    assert!(!marker.exists(), "the restore marker was consumed");
+    tracker.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn dropping_a_probe_future_cancels_and_reaps_the_probe_process() {
+    let cwd = TempDir::new().expect("probe cwd");
+    let gate = cwd.path().join("open-gate");
+    let pid_file = cwd.path().join("probe.pid");
+    let gate_path = gate.to_string_lossy().into_owned();
+    let pid_path = pid_file.to_string_lossy().into_owned();
+    let config = fixture(&[
+        ("VIZ_MOCK_ACP_NEW_SESSION_GATE", &gate_path),
+        ("VIZ_MOCK_ACP_PID_FILE", &pid_path),
+    ]);
+    let tracker = ProcessTracker::new();
+    let cancel = CancellationToken::new();
+    let mut probe = Some(Box::pin(probe_harness(
+        &config,
+        cwd.path(),
+        &tracker,
+        SETTLE,
+        &cancel,
+    )));
+    tokio::select! {
+        result = probe.as_mut().expect("probe future") => {
+            panic!("probe finished while its new session gate was closed: {result:?}");
+        }
+        () = wait_until(PATIENCE, "the gated probe process", || pid_file.exists()) => {}
+    }
+    drop(probe.take());
+    tracker.shutdown(Duration::from_secs(3)).await;
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .expect("probe pid file")
+        .trim()
+        .parse()
+        .expect("probe pid");
+    let raw = i32::try_from(pid).expect("pid fits i32");
+    let pid = rustix::process::Pid::from_raw(raw).expect("nonzero pid");
+    let result = rustix::process::test_kill_process(pid);
+    assert!(
+        matches!(result, Err(rustix::io::Errno::SRCH)),
+        "dropped probe process {raw} was not reaped: {result:?}"
+    );
+}
