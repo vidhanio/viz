@@ -33,7 +33,7 @@ use viz_protocol::{
 use crate::{
     bots::{Bots, TypingGuard},
     store::{
-        ChildLink, Enqueued, MAX_PAGE_SIZE, StartedTurn, Store, StoreError, StoredThread,
+        ChildLink, Enqueued, MAX_PAGE_SIZE, NewTurn, StartedTurn, Store, StoreError, StoredThread,
         ThreadPatch, TurnCompletion, TurnWait,
     },
     worktrees::ManagedWorktrees,
@@ -81,15 +81,6 @@ pub struct ThreadsConfig {
     /// The daemon's config file when one was chosen explicitly, passed to
     /// harnesses as `$VIZ_CONFIG` so their `viz` commands reach this daemon.
     pub config_path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TurnInput {
-    pub prompt: Prompt,
-    pub origin: TurnOrigin,
-    pub reply_to: Option<String>,
-    /// Client-chosen identifier that makes a resend return the same turn.
-    pub turn_id: Option<TurnId>,
 }
 
 /// Terminal turn outcome of a child subagent, recorded in its parent's
@@ -258,7 +249,8 @@ impl Threads {
         threads
     }
 
-    /// Stores attachments and sends one prompt to a local thread.
+    /// Validates attachments and sends one prompt to a local thread; they are
+    /// stored together with the turn only if it is created.
     ///
     /// # Errors
     /// Returns [`ThreadsError`] when the thread is missing or the send fails.
@@ -278,21 +270,14 @@ impl Threads {
             .get_thread(thread_id.clone())
             .await?
             .ok_or_else(|| StoreError::NoThread(thread_id.clone()))?;
-        let prepared = Store::validate_attachments(&attachments)?;
-        let references = self
-            .store
-            .put_attachments(thread_id.clone(), &prepared)
-            .await?;
-        let input = TurnInput {
-            prompt: Prompt {
-                text,
-                attachments: references,
-            },
+        let turn = NewTurn {
+            text,
+            attachments: Store::validate_attachments(&attachments)?,
             origin,
             reply_to: None,
             turn_id,
         };
-        self.send(thread_id, input).await
+        self.send(thread_id, turn).await
     }
 
     /// Builds a child summary from local actor state and the durable
@@ -333,8 +318,8 @@ impl Threads {
         })
     }
 
-    pub async fn send(&self, thread_id: ThreadId, input: TurnInput) -> ThreadResult<TurnSummary> {
-        self.command(thread_id, |reply| Command::Send { input, reply })
+    pub async fn send(&self, thread_id: ThreadId, turn: NewTurn) -> ThreadResult<TurnSummary> {
+        self.command(thread_id, |reply| Command::Send { turn, reply })
             .await
     }
 
@@ -639,7 +624,7 @@ impl Registry {
 
 enum Command {
     Send {
-        input: TurnInput,
+        turn: NewTurn,
         reply: Reply<TurnSummary>,
     },
     WaitTurn {
@@ -880,7 +865,7 @@ impl Actor {
 
     async fn handle_command(&mut self, command: Command) -> ControlFlow<()> {
         match command {
-            Command::Send { input, reply } => deliver(reply, self.on_send(input).await),
+            Command::Send { turn, reply } => deliver(reply, self.on_send(turn).await),
             Command::WaitTurn { turn_id, reply } => self.on_wait_turn(turn_id, reply).await,
             Command::ReserveSpawn { key, reply } => {
                 deliver(reply, self.on_reserve_spawn(key).await);
@@ -923,18 +908,11 @@ impl Actor {
         ControlFlow::Continue(())
     }
 
-    async fn on_send(&mut self, input: TurnInput) -> ThreadResult<TurnSummary> {
+    async fn on_send(&mut self, turn: NewTurn) -> ThreadResult<TurnSummary> {
         self.ensure_running()?;
-        let id = self.thread_id.clone();
         let enqueued = self
             .store
-            .enqueue_turn(
-                id,
-                input.prompt,
-                input.origin,
-                input.reply_to.as_deref(),
-                input.turn_id,
-            )
+            .enqueue_turn(self.thread_id.clone(), turn)
             .await?;
         match enqueued {
             Enqueued::Created(queued) => self.after_enqueue(queued).await,

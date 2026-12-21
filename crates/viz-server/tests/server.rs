@@ -357,7 +357,7 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
             default: true,
             options: Vec::new(),
             commands: Vec::new(),
-            probe_state: HarnessProbeState::Ready,
+            probe_state: HarnessProbeState::Unprobed,
             capabilities: HarnessCapabilities::default(),
             model_thinking: BTreeMap::new(),
         }]

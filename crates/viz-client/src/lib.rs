@@ -12,6 +12,7 @@ pub mod completion;
 pub mod config;
 pub mod draft;
 mod error;
+mod link;
 pub mod presentation;
 pub mod question;
 pub mod theme;
@@ -23,7 +24,10 @@ pub use viz_protocol as protocol;
 pub use viz_rpc::{Endpoint, SocketPath};
 
 pub use crate::{
-    client::{ClientOptions, ClientState, ConnectionStatus, Notice, SentDraft, WorkspaceClient},
+    client::{
+        ClientOptions, ClientState, ConnectionStatus, Notice, PromptSubmission, SentDraft,
+        WorkspaceClient,
+    },
     completion::{
         MentionItem, MentionKind, MentionSources, MentionToken, mention_token, rank_mentions,
         short_thread_id,

@@ -36,6 +36,7 @@ use viz_config::{Component, StateRoot};
 
 use crate::{
     images::{self, ImageNeed, ImageOrigin, Images},
+    submission::{SendOutcome, Submission},
     terminal::{self, Guard},
     text,
     theme::Theme,
@@ -124,11 +125,6 @@ enum Redraw {
     Diff,
 }
 
-#[derive(Debug)]
-enum SendOutcome {
-    Accepted { clear_error: Option<String> },
-    Failed(String),
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MentionKey {
     thread_id: Option<ThreadId>,
@@ -162,7 +158,7 @@ struct Runtime {
     connected: bool,
     loading_older: Option<ThreadId>,
     image_requested: HashSet<String>,
-    send_inflight: bool,
+    submission: Submission,
     question: QuestionLifecycle,
     notice_expiry: Option<Instant>,
     suspend: Box<dyn FnMut() -> io::Result<()> + Send>,
@@ -288,7 +284,7 @@ impl Runtime {
             connected: false,
             loading_older: None,
             image_requested: HashSet::new(),
-            send_inflight: false,
+            submission: Submission::Idle,
             question: QuestionLifecycle::Idle,
             notice_expiry: None,
             suspend,
@@ -764,7 +760,7 @@ impl Runtime {
     }
 
     async fn submit(&mut self) {
-        if self.send_inflight {
+        if self.submission.is_in_flight() {
             self.notice("send already in progress");
             return;
         }
@@ -797,13 +793,10 @@ impl Runtime {
             return;
         }
         let queued = self.is_thread_busy(&thread_id);
-        self.send_inflight = true;
+        let submission = self.submission.begin(thread_id.clone(), text.clone());
         let (client, drafts) = (self.client.clone(), self.draft.shared());
         self.spawn(async move {
-            let outcome = match client
-                .send_draft(&drafts, thread_id.clone(), text.clone(), Vec::new())
-                .await
-            {
+            let outcome = match client.send_draft(&drafts, submission).await {
                 Ok(sent) => SendOutcome::Accepted {
                     clear_error: sent
                         .clear_error
@@ -1031,7 +1024,7 @@ impl Runtime {
                 }
             }
             TaskResult::Sent(thread_id, text, queued, outcome) => {
-                self.send_inflight = false;
+                self.submission.finish(&outcome);
                 match outcome {
                     SendOutcome::Accepted { clear_error } => {
                         if self.draft.active() == Some(&thread_id)

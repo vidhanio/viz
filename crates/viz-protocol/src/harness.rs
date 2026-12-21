@@ -22,15 +22,30 @@ pub struct HarnessInfo {
     /// ACP capabilities advertised by the harness.
     #[serde(default)]
     pub capabilities: HarnessCapabilities,
-    /// Known thinking choices keyed by model value.
+    /// What is known about each model's thinking choices, keyed by model
+    /// value. Models never discovered are absent.
     #[serde(default)]
-    pub model_thinking: BTreeMap<String, Vec<OptionChoice>>,
+    pub model_thinking: BTreeMap<String, Knowledge<Vec<OptionChoice>>>,
+}
+
+/// What the daemon knows about one catalog fact.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "snake_case")]
+pub enum Knowledge<T> {
+    /// Discovered from the harness.
+    Known(T),
+    /// Not discovered yet; it may still exist.
+    Unknown,
+    /// The harness reported it does not offer this.
+    Unsupported,
 }
 
 /// Catalog probe state of one configured harness.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HarnessProbeState {
+    /// The harness has not been probed; only its configuration is known.
+    Unprobed,
     /// The harness is being probed.
     Probing,
     /// The latest probe succeeded.

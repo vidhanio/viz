@@ -12,10 +12,10 @@ use serenity::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_config::{ExposeSecret as _, SecretString};
-use viz_protocol::{Prompt, ThreadId, TurnOrigin};
+use viz_protocol::{ThreadId, TurnOrigin};
 
 use super::{Error, config::DiscordDecl};
-use crate::threads::{Threads, TurnInput};
+use crate::{store::NewTurn, threads::Threads};
 
 pub const DISCORD_MESSAGE_CHARS: usize = 2000;
 const NO_REPLY: &str = "NO_REPLY";
@@ -174,11 +174,9 @@ impl EventHandler for Handler {
             return;
         }
         let reply_to = new_message.channel_id.to_string();
-        let input = TurnInput {
-            prompt: Prompt {
-                text: new_message.content,
-                attachments: Vec::new(),
-            },
+        let input = NewTurn {
+            text: new_message.content,
+            attachments: Vec::new(),
             origin: TurnOrigin::Discord,
             reply_to: Some(reply_to),
             turn_id: None,

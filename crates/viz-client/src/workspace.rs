@@ -300,6 +300,16 @@ impl ThreadView {
         groups
     }
 
+    /// Takes a workspace summary's metadata (title, settings, flags) while
+    /// keeping the view's live status, which only this view's own revisioned
+    /// events and baseline own.
+    fn adopt_summary(&mut self, summary: &ThreadSummary) {
+        let detail = Arc::make_mut(&mut self.detail);
+        let status = detail.summary.status;
+        detail.summary.clone_from(summary);
+        detail.summary.status = status;
+    }
+
     pub(crate) fn update_detail(&mut self, detail: ThreadDetail) {
         self.detail = Arc::new(detail);
         self.merge_live_turns();
@@ -505,13 +515,16 @@ impl Workspace {
         }
     }
 
-    /// Inserts or replaces one thread summary in place, also refreshing the
-    /// loaded view's detail summary.
+    /// Inserts or replaces one thread summary in place.
+    ///
+    /// Workspace summaries (this list, which drives the sidebar) are owned by
+    /// snapshots, thread baselines, and `ThreadSummaryUpserted`; a loaded
+    /// view's live status is owned by its baseline and `ThreadEvent::Live`.
+    /// Workspace and thread events travel on independent streams with no
+    /// relative order, so neither ever overwrites the other's status.
     pub(crate) fn upsert_summary(&mut self, summary: ThreadSummary) {
         if let Some(view) = self.threads.get_mut(&summary.id) {
-            Arc::make_mut(&mut Arc::make_mut(view).detail)
-                .summary
-                .clone_from(&summary);
+            Arc::make_mut(view).adopt_summary(&summary);
         }
         let Some(snapshot) = &mut self.snapshot else {
             return;
@@ -613,14 +626,23 @@ impl Workspace {
             else {
                 return false;
             };
-            let view = Arc::make_mut(view);
-            Arc::make_mut(&mut view.detail).summary.clone_from(summary);
+            Arc::make_mut(view).adopt_summary(summary);
             true
         });
         self.snapshot = Some(snapshot);
     }
 
+    /// Installs a thread view from a fresh subscription baseline, reconciling
+    /// its workspace summary with the baseline's live detail.
     pub(crate) fn insert_thread(&mut self, id: ThreadId, view: ThreadView) {
+        let summary = view.detail.summary.clone();
+        if let Some(snapshot) = &mut self.snapshot {
+            let threads = &mut Arc::make_mut(snapshot).threads;
+            match threads.iter_mut().find(|existing| existing.id == id) {
+                Some(existing) => *existing = summary,
+                None => threads.push(summary),
+            }
+        }
         self.threads.insert(id, Arc::new(view));
     }
 
@@ -656,8 +678,8 @@ impl Workspace {
         }
     }
 
-    /// Applies one subscribed thread event to its loaded view. A live update
-    /// also refreshes the thread's status in the snapshot.
+    /// Applies one subscribed thread event to its loaded view only; see
+    /// [`Self::upsert_summary`] for why it never touches workspace summaries.
     pub(crate) fn apply_thread_event(
         &mut self,
         thread_id: &ThreadId,
@@ -668,24 +690,7 @@ impl Workspace {
         let Some(view) = self.threads.get_mut(thread_id) else {
             return ThreadSync::Ignored;
         };
-        let live_status = match &change {
-            ThreadEvent::Live { state, .. } => Some(state.status()),
-            ThreadEvent::EntryUpserted { .. }
-            | ThreadEvent::TurnUpserted { .. }
-            | ThreadEvent::StreamDelta { .. }
-            | ThreadEvent::Notice { .. } => None,
-        };
-        let applied = Arc::make_mut(view).apply_event(subscription, revision, change);
-        if let (ThreadSync::Applied, Some(status), Some(snapshot)) =
-            (applied, live_status, &mut self.snapshot)
-            && let Some(summary) = Arc::make_mut(snapshot)
-                .threads
-                .iter_mut()
-                .find(|summary| &summary.id == thread_id)
-        {
-            summary.status = status;
-        }
-        applied
+        Arc::make_mut(view).apply_event(subscription, revision, change)
     }
 
     pub(crate) fn clear_overlays(&mut self) {

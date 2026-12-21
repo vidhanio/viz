@@ -13,8 +13,8 @@ use std::{fs, time::Duration};
 use common::{Daemon, call, echo_harness, entries, launch, rpc_err, wait_turn};
 use tokio::sync::broadcast;
 use viz_protocol::{
-    EntryData, ErrorCode, Event, HarnessPresence, HarnessProbeState, Request, ThreadEvent,
-    ThreadId, ThreadStatus, ThreadSummary, TurnId, TurnOutcome, WaitOutcome, methods,
+    EntryData, ErrorCode, Event, HarnessPresence, Request, ThreadEvent, ThreadId, ThreadStatus,
+    ThreadSummary, TurnId, TurnOutcome, WaitOutcome, methods,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -147,21 +147,18 @@ async fn presence_tracks_the_harness_session_on_detail_and_live_events() {
 
     let turn = common::send(&client, &thread, "hello").await;
     wait_turn(&client, &thread, &turn, 20_000).await;
-    let mut presences = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if let Event::Thread {
-            change: ThreadEvent::Live { presence, .. },
+    next_matching(&mut events, |event| match event {
+        Event::Thread {
+            change:
+                ThreadEvent::Live {
+                    presence: HarnessPresence::Ready,
+                    ..
+                },
             ..
-        } = event
-        {
-            presences.push(presence);
-        }
-    }
-    assert_eq!(
-        presences.last(),
-        Some(&HarnessPresence::Ready),
-        "{presences:?}"
-    );
+        } => Some(()),
+        _ => None,
+    })
+    .await;
     assert_eq!(
         common::thread_detail(&client, &thread).await.presence,
         HarnessPresence::Ready
@@ -170,24 +167,11 @@ async fn presence_tracks_the_harness_session_on_detail_and_live_events() {
 }
 
 #[tokio::test]
-async fn harnesses_refresh_returns_and_broadcasts_the_catalog() {
+async fn harnesses_refresh_reports_unavailable() {
     let daemon = Daemon::new(&echo_harness(""));
     let (server, client) = daemon.start().await;
-    let mut events = client.subscribe_events().expect("events");
-    let harnesses = call(&client, methods::HarnessesRefresh).await;
-    assert_eq!(
-        harnesses
-            .iter()
-            .map(|harness| (harness.id.as_str(), &harness.probe_state))
-            .collect::<Vec<_>>(),
-        vec![("echo", &HarnessProbeState::Ready)]
-    );
-    let broadcast = next_matching(&mut events, |event| match event {
-        Event::HarnessesChanged { harnesses } => Some(harnesses),
-        _ => None,
-    })
-    .await;
-    assert_eq!(broadcast, harnesses);
+    let error = rpc_err(&client, methods::HarnessesRefresh.into()).await;
+    assert_eq!(error.code, ErrorCode::Unavailable, "{error}");
     server.shutdown().await;
 }
 

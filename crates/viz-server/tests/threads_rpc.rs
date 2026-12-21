@@ -636,23 +636,40 @@ async fn subscribe_enqueues_its_baseline_before_forwarding_events() {
         }),
     };
     write_frame(&mut raw, &subscribe).await;
-    let baseline = read_frame(&mut raw).await;
-    assert!(
-        matches!(
-            baseline,
-            WireMessage::Response {
-                id: 7,
-                result: Ok(Response::ThreadSubscribed { .. })
-            }
-        ),
-        "first frame was not the subscription baseline: {baseline:?}"
-    );
+    let baseline_frame = read_frame(&mut raw).await;
+    let WireMessage::Response {
+        id: 7,
+        result: Ok(Response::ThreadSubscribed(baseline)),
+    } = baseline_frame
+    else {
+        panic!("first frame was not the subscription baseline: {baseline_frame:?}");
+    };
 
     fs::write(&gate, "go").expect("release held turn");
-    let next = read_frame(&mut raw).await;
+    let event = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let frame = read_frame(&mut raw).await;
+            if let WireMessage::Event {
+                event:
+                    Event::Thread {
+                        subscription_id,
+                        thread_id,
+                        change,
+                        ..
+                    },
+            } = frame
+                && subscription_id == baseline.subscription_id
+                && thread_id == launched.summary.id
+            {
+                return change;
+            }
+        }
+    })
+    .await
+    .expect("matching thread event after baseline before timeout");
     assert!(
-        !matches!(next, WireMessage::Response { .. }),
-        "unexpected extra response: {next:?}"
+        !matches!(event, ThreadEvent::Notice { .. }),
+        "expected a state event, got notice: {event:?}"
     );
     server.shutdown().await;
 }
@@ -1037,7 +1054,7 @@ async fn thread_lag_skips_revisions_without_closing() {
         },
     )
     .await;
-    read_until_response(&mut raw, 1).await;
+    let baseline = baseline(read_response(&mut raw, 1).await);
     // Wait for every batch to finish so the harness event queue never holds
     // more than one batch; only the unread subscription can fall behind.
     for _ in 0..BATCHES {
@@ -1088,7 +1105,7 @@ async fn thread_lag_skips_revisions_without_closing() {
         },
     )
     .await;
-    let mut last_revision = None;
+    let mut last_revision = Some(baseline.revision);
     let mut gaps = 0;
     let mut answered = false;
     loop {
@@ -1103,8 +1120,14 @@ async fn thread_lag_skips_revisions_without_closing() {
         };
         match frame {
             WireMessage::Event {
-                event: Event::Thread { revision, .. },
+                event:
+                    Event::Thread {
+                        subscription_id,
+                        revision,
+                        ..
+                    },
             } => {
+                assert_eq!(subscription_id, baseline.subscription_id);
                 if let Some(last) = last_revision
                     && revision != last + 1
                 {
@@ -1114,13 +1137,22 @@ async fn thread_lag_skips_revisions_without_closing() {
                 last_revision = Some(revision);
             }
             WireMessage::Response { id: 2, result } => {
-                result.expect("thread.get after lag");
+                let Response::Thread(detail) = result.expect("thread.get after lag") else {
+                    panic!("expected thread detail");
+                };
+                assert_eq!(detail.summary.status, ThreadStatus::Idle);
+                assert!(detail.running_turn.is_none());
+                assert_eq!(detail.queued_turns.len(), 0);
                 answered = true;
             }
             _ => {}
         }
     }
     assert!(gaps > 0, "the unread subscriber lagged");
+    assert!(
+        last_revision.is_some_and(|revision| revision > baseline.revision),
+        "events advanced past the subscription baseline"
+    );
     server.shutdown().await;
 }
 

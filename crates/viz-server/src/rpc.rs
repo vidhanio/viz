@@ -129,13 +129,9 @@ impl Rpc {
                 .await
                 .map(|subscriptions| Response::Subscriptions { subscriptions })
                 .map_err(subscriptions_error),
-            Request::HarnessesRefresh(methods::HarnessesRefresh) => {
-                let harnesses = self.harnesses.clone();
-                self.threads.publish(Event::HarnessesChanged {
-                    harnesses: harnesses.clone(),
-                });
-                Ok(Response::Harnesses { harnesses })
-            }
+            Request::HarnessesRefresh(methods::HarnessesRefresh) => Err(RpcError::unavailable(
+                "harness catalog probing is not yet implemented",
+            )),
             Request::ThreadLaunch(methods::ThreadLaunch {
                 cwd,
                 parent,

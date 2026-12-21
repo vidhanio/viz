@@ -1,11 +1,13 @@
 //! Typed-method wire contract: flat `{"method": ...}` JSON, `Method::decode`,
 //! and the protocol-3 sync/catalog types.
 
+use std::collections::BTreeMap;
+
 use serde_json::json;
 use uuid::Uuid;
 use viz_protocol::{
-    DeltaKind, EntryData, EntryId, HarnessCapabilities, HarnessInfo, HarnessPresence,
-    HarnessProbeState, Method, PlanEntry, PlanPriority, PlanStatus, Request, Response,
+    DeltaKind, DirectMethod, EntryData, EntryId, HarnessCapabilities, HarnessInfo, HarnessPresence,
+    HarnessProbeState, Knowledge, Method, PlanEntry, PlanPriority, PlanStatus, Request, Response,
     StreamOverlay, SubscriptionId, ThreadId, TurnId, UnexpectedResponse, WaitOutcome, methods,
 };
 
@@ -135,11 +137,25 @@ fn stream_overlay_and_plan_entries_have_readable_json() {
 }
 
 #[test]
+fn direct_methods_are_available_independently_of_connection_management() {
+    fn assert_direct<M: DirectMethod>() {}
+    assert_direct::<methods::WorkspaceSnapshot>();
+    assert_direct::<methods::ThreadGet>();
+    assert_direct::<methods::ThreadSend>();
+    assert_direct::<methods::ThreadWait>();
+    assert_direct::<methods::HarnessesRefresh>();
+}
+
+#[test]
 fn harness_catalog_types_default_cleanly() {
     assert_eq!(HarnessPresence::default(), HarnessPresence::Closed);
     assert_eq!(
         serde_json::to_value(HarnessPresence::Opening).expect("encode presence"),
         json!("opening")
+    );
+    assert_eq!(
+        serde_json::to_value(HarnessProbeState::Unprobed).expect("encode unprobed"),
+        json!({ "state": "unprobed" })
     );
     assert_eq!(
         serde_json::to_value(HarnessProbeState::NeedsAuth {
@@ -155,11 +171,11 @@ fn harness_catalog_types_default_cleanly() {
         "default": true,
         "options": [],
         "commands": [],
-        "probe_state": { "state": "ready" },
+        "probe_state": { "state": "unprobed" },
         "capabilities": { "images": true },
     }))
     .expect("decode harness info with partial capabilities");
-    assert_eq!(info.probe_state, HarnessProbeState::Ready);
+    assert_eq!(info.probe_state, HarnessProbeState::Unprobed);
     assert_eq!(
         info.capabilities,
         HarnessCapabilities {
@@ -168,4 +184,58 @@ fn harness_catalog_types_default_cleanly() {
         }
     );
     assert!(info.model_thinking.is_empty());
+}
+
+#[test]
+fn harness_model_thinking_uses_knowledge_states() {
+    let info: HarnessInfo = serde_json::from_value(json!({
+        "id": "echo",
+        "name": "Echo",
+        "default": true,
+        "options": [],
+        "commands": [],
+        "probe_state": { "state": "unprobed" },
+        "model_thinking": {
+            "echo": { "state": "known", "value": [
+                { "value": "high", "name": "High", "description": null, "group": null }
+            ] },
+            "unknown": { "state": "unknown" },
+            "text": { "state": "unsupported" }
+        }
+    }))
+    .expect("decode harness info with knowledge states");
+    let expected_choice = viz_protocol::OptionChoice {
+        value: "high".into(),
+        name: "High".into(),
+        description: None,
+        group: None,
+    };
+    assert_eq!(
+        info.model_thinking,
+        BTreeMap::from([
+            (
+                "echo".into(),
+                Knowledge::Known(vec![expected_choice.clone()]),
+            ),
+            ("unknown".into(), Knowledge::Unknown),
+            ("text".into(), Knowledge::Unsupported),
+        ])
+    );
+    assert_eq!(
+        serde_json::to_value(Knowledge::Known(vec![expected_choice])).expect("encode knowledge"),
+        json!({
+            "state": "known",
+            "value": [{ "value": "high", "name": "High", "description": null, "group": null }],
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(Knowledge::<Vec<viz_protocol::OptionChoice>>::Unknown)
+            .expect("encode unknown"),
+        json!({ "state": "unknown" })
+    );
+    assert_eq!(
+        serde_json::to_value(Knowledge::<Vec<viz_protocol::OptionChoice>>::Unsupported)
+            .expect("encode unsupported"),
+        json!({ "state": "unsupported" })
+    );
 }

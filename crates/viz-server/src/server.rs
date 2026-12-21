@@ -1,7 +1,7 @@
 //! Daemon lifecycle: configuration, listeners, and graceful shutdown.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs::{self, DirBuilder, File, Permissions},
     io::{self, ErrorKind},
     net::SocketAddr,
@@ -12,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use futures_util::StreamExt as _;
+use futures_util::{
+    StreamExt as _,
+    stream::{Repeat, Zip, repeat},
+};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -177,7 +180,7 @@ impl Server {
                 default: harnesses.default.as_deref() == Some(id.as_str()),
                 options: Vec::new(),
                 commands: Vec::new(),
-                probe_state: HarnessProbeState::Ready,
+                probe_state: HarnessProbeState::Unprobed,
                 capabilities: HarnessCapabilities::default(),
                 model_thinking: BTreeMap::new(),
             })
@@ -424,27 +427,29 @@ enum Admission {
     Wait,
 }
 
-/// This connection's thread subscriptions: each actor's event stream and the
-/// subscription identifier its forwarded events carry.
+/// One subscription's actor events, each paired with the subscription id it
+/// is forwarded under. The id lives and dies with its stream.
+type Feed = Zip<Repeat<SubscriptionId>, BroadcastStream<Revisioned>>;
+
+/// This connection's thread subscriptions, at most one per thread.
 #[derive(Default)]
 struct ThreadFeeds {
-    streams: StreamMap<ThreadId, BroadcastStream<Revisioned>>,
-    ids: HashMap<ThreadId, SubscriptionId>,
+    streams: StreamMap<ThreadId, Feed>,
 }
 
 impl ThreadFeeds {
+    /// Subscribes to `events` under `id`, replacing any earlier subscription
+    /// to the same thread.
     fn insert(
         &mut self,
         thread_id: ThreadId,
         id: SubscriptionId,
         events: BroadcastStream<Revisioned>,
     ) {
-        self.ids.insert(thread_id.clone(), id);
-        self.streams.insert(thread_id, events);
+        self.streams.insert(thread_id, repeat(id).zip(events));
     }
 
     fn remove(&mut self, thread_id: &ThreadId) {
-        self.ids.remove(thread_id);
         self.streams.remove(thread_id);
     }
 
@@ -457,12 +462,9 @@ impl ThreadFeeds {
     /// event carries the revision gap and the client resubscribes that thread.
     async fn next(&mut self) -> Option<Event> {
         loop {
-            let (thread_id, received) = self.streams.next().await?;
+            let (thread_id, (subscription_id, received)) = self.streams.next().await?;
             match received {
                 Ok(Revisioned { revision, change }) => {
-                    let Some(subscription_id) = self.ids.get(&thread_id).cloned() else {
-                        continue;
-                    };
                     return Some(Event::Thread {
                         subscription_id,
                         revision,

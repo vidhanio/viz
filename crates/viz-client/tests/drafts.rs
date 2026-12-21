@@ -7,7 +7,7 @@ use std::time::Duration;
 use support::{ServerData, TestServer, fast_options, sample_thread, sample_turn};
 use tokio::sync::{mpsc, watch};
 use viz_client::{
-    Drafts, WorkspaceClient,
+    Drafts, PromptSubmission, WorkspaceClient,
     protocol::{Request, RpcError, ThreadId, TurnId, TurnStatus, methods},
 };
 use viz_config::StateRoot;
@@ -117,7 +117,7 @@ async fn send_draft_failure_preserves_and_success_clears() {
     drafts.set(&thread.id, "fix bug").await.expect("set draft");
 
     let error = client
-        .send_draft(&drafts, thread.id.clone(), "fix bug", Vec::new())
+        .send_draft(&drafts, PromptSubmission::new(thread.id.clone(), "fix bug"))
         .await
         .expect_err("send fails");
     assert!(matches!(error, viz_client::Error::Rpc(_)));
@@ -133,7 +133,7 @@ async fn send_draft_failure_preserves_and_success_clears() {
     success.send_result = Ok(turn.clone());
     server.update(success);
     let sent = client
-        .send_draft(&drafts, thread.id.clone(), "fix bug", Vec::new())
+        .send_draft(&drafts, PromptSubmission::new(thread.id.clone(), "fix bug"))
         .await
         .expect("send succeeds");
     assert_eq!(sent.turn, turn);
@@ -169,7 +169,10 @@ async fn send_draft_keeps_newer_edit_during_pending_send() {
     let drafts = Drafts::open(directory.path().join("drafts"));
     drafts.set(&thread.id, "original").await.expect("set draft");
 
-    let send_future = client.send_draft(&drafts, thread.id.clone(), "original", Vec::new());
+    let send_future = client.send_draft(
+        &drafts,
+        PromptSubmission::new(thread.id.clone(), "original"),
+    );
     let edit_future = async {
         wait_thread_send(&mut log_rx).await;
         drafts.set(&thread.id, "edited").await.expect("edit draft");
@@ -205,7 +208,10 @@ async fn captured_text_is_sent_and_only_matching_draft_is_cleared() {
     drafts.set(&thread.id, "newer").await.expect("set draft");
 
     let sent = client
-        .send_draft(&drafts, thread.id.clone(), "captured", Vec::new())
+        .send_draft(
+            &drafts,
+            PromptSubmission::new(thread.id.clone(), "captured"),
+        )
         .await
         .expect("send succeeds");
     assert!(sent.clear_error.is_none());
@@ -265,7 +271,10 @@ async fn send_draft_surfaces_clear_error_after_acceptance() {
     drafts.set(&thread.id, "original").await.expect("set draft");
     let path = drafts.path(&thread.id);
 
-    let send_future = client.send_draft(&drafts, thread.id.clone(), "original", Vec::new());
+    let send_future = client.send_draft(
+        &drafts,
+        PromptSubmission::new(thread.id.clone(), "original"),
+    );
     let sabotage = async {
         wait_thread_send(&mut log_rx).await;
         std::fs::remove_file(&path).expect("remove draft file");

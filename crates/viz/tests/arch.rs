@@ -384,11 +384,10 @@ const SOURCE_FILE_LINE_CAP: usize = 800;
 /// to the file's current line count; lower it as files are split and remove the
 /// entry once the file is at or below the cap.
 const RATCHET_CEILINGS: &[(&str, usize)] = &[
-    ("crates/viz-server/src/store.rs", 2192),
-    ("crates/viz-server/src/threads.rs", 1947),
+    ("crates/viz-server/src/store.rs", 2103),
+    ("crates/viz-server/src/threads.rs", 1925),
     ("crates/viz-tui/src/ui.rs", 1640),
-    ("crates/viz-tui/src/runtime.rs", 1384),
-    ("crates/viz-client/src/client.rs", 808),
+    ("crates/viz-tui/src/runtime.rs", 1377),
     ("crates/viz-acp/src/adapter.rs", 863),
 ];
 
@@ -461,6 +460,7 @@ fn clients_use_typed_rpc_calls() {
     for krate in ["viz", "viz-client", "viz-tui"] {
         collect_rust_files(&root.join("crates").join(krate).join("src"), &mut files);
     }
+    files.push(root.join("crates/viz-server/src/agents.rs"));
 
     let mut violations = Vec::new();
     for path in files {

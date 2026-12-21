@@ -11,6 +11,7 @@ mod images;
 mod markdown;
 mod question;
 mod runtime;
+mod submission;
 mod terminal;
 mod text;
 mod theme;

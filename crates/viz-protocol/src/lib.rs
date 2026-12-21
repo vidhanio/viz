@@ -26,12 +26,12 @@ pub use crate::{
     handshake::{Hello, PROTOCOL_VERSION, Refusal},
     harness::{
         HarnessCapabilities, HarnessInfo, HarnessOption, HarnessPresence, HarnessProbeState,
-        OptionCategory, OptionChoice, OptionKind, OptionValue, SlashCommand,
+        Knowledge, OptionCategory, OptionChoice, OptionKind, OptionValue, SlashCommand,
     },
     ids::{EntryId, IdError, RequestId, SubscriptionId, ThreadId, TimerId, TurnId},
     methods::Request,
     question::{Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption},
-    rpc::{ErrorCode, Method, Response, RpcError, UnexpectedResponse, WireMessage},
+    rpc::{DirectMethod, ErrorCode, Method, Response, RpcError, UnexpectedResponse, WireMessage},
     thread::{
         ChildSummary, Patch, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadLiveState,
         ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary, WaitOutcome, WorktreeMode,

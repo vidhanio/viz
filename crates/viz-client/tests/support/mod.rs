@@ -95,6 +95,7 @@ pub struct ServerData {
     pub page_size: usize,
     pub files: Vec<FileEntry>,
     pub send_result: Result<TurnSummary, RpcError>,
+    pub subscribe_gate: Option<watch::Receiver<bool>>,
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
     pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
     pub send_gate: Option<watch::Receiver<bool>>,
@@ -115,6 +116,7 @@ impl ServerData {
             page_size: 100,
             files: Vec::new(),
             send_result: Err(RpcError::unavailable("no send configured")),
+            subscribe_gate: None,
             subscribe_errors: BTreeMap::new(),
             subscribe_events: BTreeMap::new(),
             send_gate: None,
@@ -482,6 +484,7 @@ async fn reply(
             },
         ),
         Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread_id }) => {
+            wait_gate(data.subscribe_gate.as_ref()).await;
             if let Some(error) = data.subscribe_errors.get(&thread_id) {
                 Err(error.clone())
             } else if let Some(thread) = data.threads.get(&thread_id) {

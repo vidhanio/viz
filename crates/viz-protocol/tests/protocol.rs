@@ -10,10 +10,10 @@ use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind, Entry,
     EntryCursor, EntryData, EntryId, EntryPage, ErrorCode, Event, FileContent, FileEntry,
     FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessInfo,
-    HarnessOption, HarnessPresence, HarnessProbeState, Hello, IdError, NoticeLevel, OptionCategory,
-    OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question,
-    QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request, RequestId,
-    Response, RpcError, SearchHit, SlashCommand, StreamOverlay, SubscriptionId,
+    HarnessOption, HarnessPresence, HarnessProbeState, Hello, IdError, Knowledge, NoticeLevel,
+    OptionCategory, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt,
+    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request,
+    RequestId, Response, RpcError, SearchHit, SlashCommand, StreamOverlay, SubscriptionId,
     SubscriptionProvider, SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail,
     ThreadEvent, ThreadId, ThreadLiveState, ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary,
     Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
@@ -124,12 +124,12 @@ fn sample_harness() -> HarnessInfo {
         },
         model_thinking: BTreeMap::from([(
             "opus".into(),
-            vec![OptionChoice {
+            Knowledge::Known(vec![OptionChoice {
                 value: "high".into(),
                 name: "High".into(),
                 description: None,
                 group: None,
-            }],
+            }]),
         )]),
     }
 }

@@ -112,11 +112,10 @@ fn thread_lifecycle_and_json_shapes() -> Result<()> {
         .find(|harness| harness["id"] == "echo")
         .context("echo harness")?;
     ensure_eq(&echo["default"], &json!(true), "echo default")?;
-    let refreshed = sandbox.json(&["harness", "list", "--refresh"])?;
     ensure_eq(
-        &refreshed[0]["probe_state"],
-        &json!({ "state": "ready" }),
-        "refreshed echo probe state",
+        &echo["probe_state"],
+        &json!({ "state": "unprobed" }),
+        "echo probe state",
     )?;
 
     ensure_eq(&sandbox.json(&["remind", "list"])?, &json!([]), "reminders")?;

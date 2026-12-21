@@ -8,23 +8,31 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttachmentData, AttachmentInput, ChildSummary, EntryCursor, EntryPage, FileContent, FileEntry,
-    GitBranch, GitTarget, GitWorktree, HarnessInfo, Method, Patch, RequestId, Response, SearchHit,
-    SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadId, ThreadRef,
-    ThreadSettings, Timer, TimerId, TurnId, TurnSummary, UnexpectedResponse, WaitOutcome,
-    WorktreeMode,
+    AttachmentData, AttachmentInput, ChildSummary, DirectMethod, EntryCursor, EntryPage,
+    FileContent, FileEntry, GitBranch, GitTarget, GitWorktree, HarnessInfo, Method, Patch,
+    RequestId, Response, SearchHit, SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail,
+    ThreadId, ThreadRef, ThreadSettings, Timer, TimerId, TurnId, TurnSummary, UnexpectedResponse,
+    WaitOutcome, WorktreeMode,
 };
 
 /// Defines each method's params struct, wires it into [`Request`], and
 /// implements [`Method`] by matching the one [`Response`] variant that
 /// answers it.
 ///
+/// Every method also implements [`DirectMethod`] unless it is marked
+/// `@connection` (connection-managed: only the connection owner sends it).
+///
 /// ```text
 /// /// Docs.
 /// "wire.name" => Name { field: Type, .. } -> Output { Response::Variant(x) => x };
 /// "wire.name" => Unit -> Output { Response::Ok => () };
+/// @connection "wire.name" => Name { .. } -> Output { .. };
 /// ```
 macro_rules! methods {
+    (@direct $name:ident) => {
+        impl DirectMethod for $name {}
+    };
+    (@direct $name:ident connection) => {};
     (@params $(#[doc = $doc:literal])* $name:ident) => {
         $(#[doc = $doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +50,7 @@ macro_rules! methods {
     (
         $(
             $(#[doc = $doc:literal])*
-            $wire:literal => $name:ident
+            $(@$managed:ident)? $wire:literal => $name:ident
             $({
                 $( $(#[$field_meta:meta])* $field:ident : $field_ty:ty ),* $(,)?
             })?
@@ -51,6 +59,7 @@ macro_rules! methods {
     ) => {
         $(
             methods!(@params $(#[doc = $doc])* $name $({ $( $(#[$field_meta])* $field: $field_ty ),* })?);
+            methods!(@direct $name $($managed)?);
 
             impl From<$name> for Request {
                 fn from(params: $name) -> Self {
@@ -96,7 +105,7 @@ macro_rules! methods {
 
 methods! {
     /// Negotiate protocol version and read environment metadata.
-    "hello" => Hello {
+    @connection "hello" => Hello {
         /// Protocol version spoken by the client.
         protocol_version: u32,
     } -> crate::Hello { Response::Hello(hello) => hello };
@@ -259,13 +268,13 @@ methods! {
 
     /// Subscribe this connection to revisioned live events for a thread,
     /// returning the baseline they apply to.
-    "thread.subscribe" => ThreadSubscribe {
+    @connection "thread.subscribe" => ThreadSubscribe {
         /// Target thread identifier.
         id: ThreadId,
     } -> ThreadBaseline { Response::ThreadSubscribed(baseline) => baseline };
 
     /// Unsubscribe this connection from live events for a thread.
-    "thread.unsubscribe" => ThreadUnsubscribe {
+    @connection "thread.unsubscribe" => ThreadUnsubscribe {
         /// Target thread identifier.
         id: ThreadId,
     } -> () { Response::Ok => () };

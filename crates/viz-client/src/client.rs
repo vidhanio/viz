@@ -2,12 +2,12 @@
 
 use std::{sync::Arc, time::Duration};
 
-use backon::{ExponentialBuilder, Retryable as _};
+use backon::ExponentialBuilder;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AttachmentInput, ErrorCode, Event, FileEntry, Hello, Method, NoticeLevel, SubscriptionUsage,
-    ThreadEvent, ThreadId, TurnId, TurnSummary, WorkspaceSnapshot, methods,
+    AttachmentInput, DirectMethod, ErrorCode, Event, FileEntry, Hello, Method, NoticeLevel,
+    SubscriptionUsage, ThreadEvent, ThreadId, TurnId, TurnSummary, methods,
 };
 use viz_rpc::{Client, Endpoint};
 
@@ -15,6 +15,7 @@ use crate::{
     completion::{MentionItem, MentionSources, rank_mentions},
     draft::{Drafts, DraftsError},
     error::{Error, Result},
+    link::{Link, LinkEvent, run_connector},
     workspace::{ThreadSync, ThreadView, Workspace, older_cursor},
 };
 
@@ -34,6 +35,30 @@ pub struct Notice {
 pub struct SentDraft {
     pub turn: TurnSummary,
     pub clear_error: Option<DraftsError>,
+}
+
+/// One prompt submission to a thread. Create it once per prompt and resend
+/// the same value to retry: its `turn_id` makes the daemon return the turn it
+/// already created instead of running the prompt twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSubmission {
+    pub thread_id: ThreadId,
+    pub turn_id: TurnId,
+    pub text: String,
+    pub attachments: Vec<AttachmentInput>,
+}
+
+impl PromptSubmission {
+    /// A new submission of `text` without attachments under a fresh turn id.
+    #[must_use]
+    pub fn new(thread_id: ThreadId, text: impl Into<String>) -> Self {
+        Self {
+            thread_id,
+            turn_id: TurnId::new(),
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
 }
 
 /// Connection lifecycle of one environment's background task.
@@ -102,12 +127,7 @@ enum Command {
     OpenThread(ThreadId, Reply<()>),
     CloseThread(ThreadId, Reply<()>),
     LoadOlder(ThreadId, Reply<bool>),
-    Send {
-        id: ThreadId,
-        text: String,
-        attachments: Vec<AttachmentInput>,
-        reply: Reply<TurnSummary>,
-    },
+    Send(PromptSubmission, Reply<TurnSummary>),
 }
 
 impl WorkspaceClient {
@@ -142,6 +162,7 @@ impl WorkspaceClient {
             page_size: options.page_size.max(1),
             workspace: Workspace::default(),
             connection: ConnectionStatus::Connecting,
+            server_instance_id: None,
             live: None,
         };
         tokio::spawn(task.run());
@@ -210,11 +231,13 @@ impl WorkspaceClient {
 
     /// Sends one typed RPC directly over a cloned live connection. Fails fast
     /// with [`Error::NotConnected`] while disconnected. Plain RPCs run
-    /// concurrently with the state task and streaming events.
+    /// concurrently with the state task and streaming events. Only
+    /// [`DirectMethod`]s are allowed: the handshake and thread subscriptions
+    /// belong to the connection task (see [`Self::open_thread`]).
     ///
     /// # Errors
     /// Returns transport, server, or connection-state errors.
-    pub async fn call<M: Method>(&self, params: M) -> Result<M::Output> {
+    pub async fn call<M: DirectMethod>(&self, params: M) -> Result<M::Output> {
         let client = { self.inner.live.borrow().clone() }.ok_or(Error::NotConnected)?;
         Ok(client.call(params).await?)
     }
@@ -247,29 +270,18 @@ impl WorkspaceClient {
             .await
     }
 
-    /// Sends a prompt to a thread under a fresh client-chosen turn ID, so a
-    /// retried send never duplicates the turn, and updates its live view from
-    /// the reply.
+    /// Sends a prompt submission and updates the thread's live view from the
+    /// reply. Retrying the same [`PromptSubmission`] never duplicates the turn.
     /// # Errors
     /// Returns transport, server, or connection-state errors.
-    pub async fn send(
-        &self,
-        id: ThreadId,
-        text: impl Into<String>,
-        attachments: Vec<AttachmentInput>,
-    ) -> Result<TurnSummary> {
-        let text = text.into();
-        self.send_command(|reply| Command::Send {
-            id,
-            text,
-            attachments,
-            reply,
-        })
-        .await
+    pub async fn send(&self, submission: PromptSubmission) -> Result<TurnSummary> {
+        self.send_command(|reply| Command::Send(submission, reply))
+            .await
     }
 
-    /// Submits captured draft `text`; clears the matching draft file only
-    /// after `thread.send` succeeds and only if the file still equals `text`.
+    /// Sends a submission of captured draft text (see [`Self::send`]); clears
+    /// the matching draft file only after `thread.send` succeeds and only if
+    /// the file still equals the submitted text.
     /// Clear failures are reported separately from send failures, so an
     /// accepted prompt is never retried as if it failed.
     ///
@@ -279,14 +291,10 @@ impl WorkspaceClient {
     pub async fn send_draft(
         &self,
         drafts: &Drafts,
-        id: ThreadId,
-        text: impl Into<String>,
-        attachments: Vec<AttachmentInput>,
+        submission: PromptSubmission,
     ) -> Result<SentDraft> {
-        let submitted = text.into();
-        let turn = self
-            .send(id.clone(), submitted.clone(), attachments)
-            .await?;
+        let (id, submitted) = (submission.thread_id.clone(), submission.text.clone());
+        let turn = self.send(submission).await?;
         let clear_error = drafts.clear_if_matches(&id, &submitted).await.err();
         Ok(SentDraft { turn, clear_error })
     }
@@ -354,90 +362,6 @@ impl WorkspaceClient {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-enum ConnectError {
-    #[error("cancelled")]
-    Cancelled,
-    #[error(transparent)]
-    Rpc(#[from] viz_rpc::Error),
-    #[error("event stream unavailable")]
-    NoEvents,
-}
-
-#[derive(Debug)]
-struct Link {
-    client: Client,
-    events: broadcast::Receiver<Event>,
-    snapshot: WorkspaceSnapshot,
-}
-
-impl Link {
-    async fn dial(endpoint: &Endpoint) -> std::result::Result<Self, ConnectError> {
-        let client = Client::connect(endpoint).await?;
-        let events = client.subscribe_events().ok_or(ConnectError::NoEvents)?;
-        let snapshot = client.call(methods::WorkspaceSnapshot).await?;
-        Ok(Self {
-            client,
-            events,
-            snapshot,
-        })
-    }
-}
-
-#[derive(Debug)]
-enum LinkEvent {
-    Retrying { error: String, retry_in: Duration },
-    Connected(Link),
-    Disconnected { reason: String },
-}
-
-async fn run_connector(
-    endpoint: Endpoint,
-    reconnect: ExponentialBuilder,
-    cancel: CancellationToken,
-    links: mpsc::UnboundedSender<LinkEvent>,
-) {
-    loop {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let attempt = || async {
-            tokio::select! {
-                () = cancel.cancelled() => Err(ConnectError::Cancelled),
-                result = Link::dial(&endpoint) => result,
-            }
-        };
-        let notify_links = links.clone();
-        let result = attempt
-            .retry(reconnect)
-            .when(|error| !matches!(error, ConnectError::Cancelled))
-            .notify(move |error, retry_in| {
-                let _sent = notify_links.send(LinkEvent::Retrying {
-                    error: error.to_string(),
-                    retry_in,
-                });
-            })
-            .await;
-        let Ok(link) = result else { return };
-        let client = link.client.clone();
-        if links.send(LinkEvent::Connected(link)).is_err() {
-            return;
-        }
-        tokio::select! {
-            () = cancel.cancelled() => {
-                client.close();
-                return;
-            }
-            () = client.closed() => {
-                let reason = client
-                    .close_reason()
-                    .map_or_else(|| "connection closed".into(), |reason| reason.to_string());
-                let _sent = links.send(LinkEvent::Disconnected { reason });
-            }
-        }
-    }
-}
-
 #[derive(Debug)]
 struct Live {
     client: Client,
@@ -461,6 +385,9 @@ struct ConnectionTask {
     page_size: u32,
     workspace: Workspace,
     connection: ConnectionStatus,
+    /// Instance id of the daemon last connected to, kept across reconnects
+    /// so a changed id reveals a daemon restart.
+    server_instance_id: Option<String>,
     live: Option<Live>,
 }
 
@@ -525,10 +452,11 @@ impl ConnectionTask {
             snapshot,
         } = link;
         let hello = client.hello().clone();
-        if let ConnectionStatus::Connected { hello: previous } = &self.connection
-            && previous.server_instance_id != hello.server_instance_id
-        {
-            tracing::debug!(environment = %hello.environment, "server restarted");
+        let previous = self
+            .server_instance_id
+            .replace(hello.server_instance_id.clone());
+        if previous.is_some_and(|previous| previous != hello.server_instance_id) {
+            tracing::info!(environment = %hello.environment, "daemon restarted");
         }
         self.drop_live();
         self.live = Some(Live { client, events });
@@ -565,13 +493,8 @@ impl ConnectionTask {
                 let result = self.load_older(&id).await;
                 let _sent = reply.send(result);
             }
-            Command::Send {
-                id,
-                text,
-                attachments,
-                reply,
-            } => {
-                let result = self.send(id, text, attachments).await;
+            Command::Send(submission, reply) => {
+                let result = self.send(submission).await;
                 let _sent = reply.send(result);
             }
         }
@@ -669,17 +592,12 @@ impl ConnectionTask {
         Ok(has_more)
     }
 
-    async fn send(
-        &mut self,
-        id: ThreadId,
-        text: String,
-        attachments: Vec<AttachmentInput>,
-    ) -> Result<TurnSummary> {
+    async fn send(&mut self, submission: PromptSubmission) -> Result<TurnSummary> {
         let request = methods::ThreadSend {
-            id,
-            text,
-            attachments,
-            turn_id: Some(TurnId::new()),
+            id: submission.thread_id,
+            text: submission.text,
+            attachments: submission.attachments,
+            turn_id: Some(submission.turn_id),
         };
         let turn = self.live_call(request).await?;
         if self.workspace.apply_turn(turn.clone()) {
@@ -767,27 +685,28 @@ impl ConnectionTask {
     }
 
     /// Fallback after lost workspace events: refetch the snapshot and the
-    /// open threads' details.
+    /// open threads' details. A failed refetch reconnects, which reinstalls
+    /// everything, rather than staying connected with partial state.
     async fn refresh_workspace(&mut self) {
-        match self.live_call(methods::WorkspaceSnapshot).await {
-            Ok(snapshot) => self.workspace.replace_snapshot(snapshot),
-            Err(error) => {
-                tracing::debug!(%error, "refreshing workspace snapshot failed");
-                return;
-            }
+        if let Err(error) = self.refetch_workspace().await {
+            tracing::debug!(%error, "refreshing invalidated workspace failed");
+            self.reconnecting(format!("refreshing workspace: {error}"), None);
+            return;
         }
-        let ids = self.workspace.loaded_thread_ids();
-        for id in ids {
+        self.publish();
+    }
+
+    async fn refetch_workspace(&mut self) -> Result<()> {
+        let snapshot = self.live_call(methods::WorkspaceSnapshot).await?;
+        self.workspace.replace_snapshot(snapshot);
+        for id in self.workspace.loaded_thread_ids() {
             match self.live_call(methods::ThreadGet { id: id.clone() }).await {
                 Ok(detail) => self.workspace.update_detail(&id, detail),
                 Err(error) if is_not_found(&error) => self.workspace.unload_thread(&id),
-                Err(error) => {
-                    tracing::debug!(%error, %id, "refreshing open thread detail failed");
-                    break;
-                }
+                Err(error) => return Err(error),
             }
         }
-        self.publish();
+        Ok(())
     }
 }
 

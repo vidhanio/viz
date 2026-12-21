@@ -13,13 +13,13 @@ use std::{collections::BTreeMap, fs, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{
-    Daemon, completed_answer, completed_answer_from, echo_harness, entries, launch, rpc_err,
+    Daemon, call, completed_answer, completed_answer_from, echo_harness, entries, launch, rpc_err,
     rpc_ok, send, send_turn, send_with, thread_detail, wait_turn, wait_until,
 };
 use viz_protocol::{
     AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, OptionValue, Patch,
     Request, Response, SearchHit, ThreadId, ThreadSettings, ThreadStatus, ToolCall, ToolKind,
-    ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode, methods,
+    ToolStatus, TurnId, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode, methods,
 };
 
 fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
@@ -211,6 +211,159 @@ async fn attachments_round_trip_and_cap_boundary() {
 fn sha256_digest(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
     hex::encode(Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn concurrent_retries_with_attachments_store_one_turn_and_attachment() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let turn_id = TurnId::new();
+    let request = || {
+        Request::ThreadSend(methods::ThreadSend {
+            id: thread.clone(),
+            text: "NO_REPLY".to_owned(),
+            attachments: vec![attachment("note.txt", "text/plain", b"concurrent")],
+            turn_id: Some(turn_id.clone()),
+        })
+    };
+    let (first, second) = tokio::join!(rpc_ok(&client, request()), rpc_ok(&client, request()));
+    let first = match first {
+        Response::Turn(turn) => turn,
+        other => panic!("expected turn, got {other:?}"),
+    };
+    let second = match second {
+        Response::Turn(turn) => turn,
+        other => panic!("expected turn, got {other:?}"),
+    };
+    assert_eq!(first.id, turn_id);
+    assert_eq!(second.id, turn_id);
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &turn_id, 20_000).await),
+        "NO_REPLY"
+    );
+    let prompts = entries(&client, &thread)
+        .await
+        .into_iter()
+        .filter(|entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "NO_REPLY"))
+        .count();
+    assert_eq!(prompts, 1, "concurrent retries created one prompt");
+    let stored = get_attachment(&client, &thread, &sha256_digest(b"concurrent")).await;
+    assert_eq!(stored.name, "note.txt");
+    assert_eq!(stored.data_base64, STANDARD.encode(b"concurrent"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_with_different_attachments_reuses_turn_without_storing_blob() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let turn_id = TurnId::new();
+    let first = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "NO_REPLY".to_owned(),
+            attachments: vec![attachment("first.txt", "text/plain", b"first")],
+            turn_id: Some(turn_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(first.id, turn_id);
+    let retried = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "NO_REPLY".to_owned(),
+            attachments: vec![attachment("second.txt", "text/plain", b"second")],
+            turn_id: Some(turn_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(retried.id, turn_id, "retry returns the existing turn");
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &turn_id, 20_000).await),
+        "NO_REPLY"
+    );
+    let entries = entries(&client, &thread).await;
+    let prompt = entries
+        .iter()
+        .find(|entry| matches!(&entry.data, EntryData::Prompt { .. }))
+        .expect("prompt entry");
+    assert!(matches!(
+        &prompt.data,
+        EntryData::Prompt { attachments, .. }
+            if attachments.len() == 1
+                && attachments[0].name == "first.txt"
+                && attachments[0].digest == sha256_digest(b"first")
+    ));
+    let stored = get_attachment(&client, &thread, &sha256_digest(b"first")).await;
+    assert_eq!(stored.data_base64, STANDARD.encode(b"first"));
+    let missing = rpc_err(
+        &client,
+        Request::AttachmentGet(methods::AttachmentGet {
+            thread_id: thread.clone(),
+            digest: sha256_digest(b"second"),
+        }),
+    )
+    .await;
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_thread_turn_id_conflict_with_attachments_stores_nothing() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread_a = launch(&client, &work).await;
+    let thread_b = launch(&client, &work).await;
+    let turn_id = TurnId::new();
+    let first = call(
+        &client,
+        methods::ThreadSend {
+            id: thread_a.clone(),
+            text: "alpha".to_owned(),
+            attachments: vec![attachment("alpha.txt", "text/plain", b"alpha")],
+            turn_id: Some(turn_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(first.id, turn_id);
+    let conflict = rpc_err(
+        &client,
+        Request::ThreadSend(methods::ThreadSend {
+            id: thread_b.clone(),
+            text: "beta".to_owned(),
+            attachments: vec![attachment("beta.txt", "text/plain", b"beta")],
+            turn_id: Some(turn_id.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(conflict.code, ErrorCode::Conflict, "{conflict}");
+    let missing = rpc_err(
+        &client,
+        Request::AttachmentGet(methods::AttachmentGet {
+            thread_id: thread_b.clone(),
+            digest: sha256_digest(b"beta"),
+        }),
+    )
+    .await;
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    assert_eq!(entries(&client, &thread_b).await.len(), 0);
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread_a, &turn_id, 20_000).await),
+        "echo: alpha"
+    );
+    let stored = get_attachment(&client, &thread_a, &sha256_digest(b"alpha")).await;
+    assert_eq!(stored.data_base64, STANDARD.encode(b"alpha"));
+    server.shutdown().await;
 }
 
 #[tokio::test]

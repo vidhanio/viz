@@ -17,6 +17,10 @@ use std::{
     convert::Infallible,
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -83,6 +87,7 @@ pub struct ProxyEvent {
 pub struct ProxySpec {
     pub subscribe_failures: usize,
     pub answer_failures: usize,
+    pub drop_send_ack: Arc<AtomicBool>,
     pub subscribe_gate: Option<watch::Receiver<bool>>,
     pub launch_gate: Option<watch::Receiver<bool>>,
     pub stop_gate: Option<watch::Receiver<bool>>,
@@ -199,6 +204,7 @@ async fn relay(
     let mut pending: HashMap<u64, watch::Receiver<bool>> = HashMap::new();
     let mut filebrowse_held = false;
     let mut snapshot_held = false;
+    let mut drop_response_id = None;
     loop {
         tokio::select! {
             client_frame = client_rx.recv() => {
@@ -234,7 +240,12 @@ async fn relay(
                         } else {
                             let _ignored = client_out_tx.send(failure);
                         }
-                    }                    _ => {
+                    }
+                    ProxyMethod::Send if spec.drop_send_ack.swap(false, Ordering::SeqCst) => {
+                        drop_response_id = Some(id);
+                        let _ignored = server_out_tx.send(payload);
+                    }
+                    _ => {
                         let gate = match method {
                             ProxyMethod::Subscribe => spec.subscribe_gate.clone(),
                             ProxyMethod::Launch => spec.launch_gate.clone(),
@@ -259,6 +270,14 @@ async fn relay(
             }
             server_frame = server_rx.recv() => {
                 let Some(payload) = server_frame else { break };
+                if drop_response_id.is_some_and(|dropped| {
+                    serde_json::from_slice::<WireMessage>(&payload)
+                        .is_ok_and(|message| {
+                            matches!(message, WireMessage::Response { id, .. } if id == dropped)
+                        })
+                }) {
+                    break;
+                }
                 let response_id = serde_json::from_slice::<WireMessage>(&payload)
                     .ok()
                     .and_then(|message| match message {

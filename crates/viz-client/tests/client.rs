@@ -11,7 +11,7 @@ use support::{
 };
 use tokio::sync::{mpsc, watch};
 use viz_client::{
-    ConnectionStatus, WorkspaceClient,
+    ConnectionStatus, PromptSubmission, WorkspaceClient,
     protocol::{
         DeltaKind, Entry, EntryData, EntryId, Event, HarnessPresence, NoticeLevel, Question,
         Request, RpcError, SlashCommand, SubscriptionProvider, SubscriptionUsage, ThreadEvent,
@@ -42,6 +42,13 @@ async fn wait_request(
     receiver: &mut mpsc::UnboundedReceiver<Request>,
     matches: impl Fn(&Request) -> bool,
 ) {
+    let _request = wait_request_matching(receiver, matches).await;
+}
+
+async fn wait_request_matching(
+    receiver: &mut mpsc::UnboundedReceiver<Request>,
+    matches: impl Fn(&Request) -> bool,
+) -> Request {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let request = tokio::time::timeout_at(deadline, receiver.recv())
@@ -49,7 +56,7 @@ async fn wait_request(
             .expect("request before timeout")
             .expect("server log open");
         if matches(&request) {
-            return;
+            return request;
         }
     }
 }
@@ -616,7 +623,8 @@ async fn thread_live_applies_question_options_and_commands() {
             .workspace
             .thread_summary(&thread_id)
             .map(|summary| summary.status),
-        Some(ThreadStatus::WaitingQuestion)
+        Some(ThreadStatus::Idle),
+        "thread live events never overwrite the sidebar summary"
     );
     control
         .push_thread(
@@ -645,6 +653,96 @@ async fn thread_live_applies_question_options_and_commands() {
     );
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers out-of-order summary/live events and closing the view"
+)]
+async fn stale_live_event_does_not_overwrite_summary_after_close() {
+    let thread_id = ThreadId::new();
+    let mut thread = sample_thread(thread_id.clone(), "Working");
+    thread.status = ThreadStatus::Working;
+    let mut data = ServerData::new(thread);
+    data.thread_mut(&thread_id).detail.summary.status = ThreadStatus::Working;
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+
+    let mut idle = sample_thread(thread_id.clone(), "Working");
+    idle.status = ThreadStatus::Idle;
+    control
+        .push(Event::ThreadSummaryUpserted(idle.clone()))
+        .await;
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.status == ThreadStatus::Idle)
+    })
+    .await;
+    assert_eq!(
+        state
+            .workspace
+            .thread(&thread_id)
+            .map(|view| view.detail().summary.status),
+        Some(ThreadStatus::Working),
+        "summary ownership leaves the loaded view's live status untouched"
+    );
+
+    control
+        .push_thread(
+            &thread_id,
+            ThreadEvent::Live {
+                state: ThreadLiveState::Working,
+                presence: HarnessPresence::Opening,
+                available_options: None,
+                commands: None,
+            },
+        )
+        .await;
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some_and(|view| {
+            view.detail().summary.status == ThreadStatus::Working
+                && view.detail().presence == HarnessPresence::Opening
+        })
+    })
+    .await;
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| summary.status),
+        Some(ThreadStatus::Idle),
+        "an older live event never rewrites the workspace summary"
+    );
+
+    client
+        .close_thread(thread_id.clone())
+        .await
+        .expect("close thread");
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_none()
+    })
+    .await;
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| summary.status),
+        Some(ThreadStatus::Idle),
+        "the sidebar summary keeps its workspace-owned status after close"
+    );
+}
+
 const fn is_refetch(request: &Request) -> bool {
     matches!(
         request,
@@ -663,6 +761,27 @@ async fn targeted_workspace_events_apply_in_place_without_refetch() {
     let thread_id = ThreadId::new();
     let thread = sample_thread(thread_id.clone(), "Before");
     let mut data = ServerData::new(thread);
+    let question = Question::Form {
+        id: viz_client::protocol::RequestId::new(),
+        message: "Approve?".into(),
+        fields: Vec::new(),
+    };
+    let live_options = sample_harness().options;
+    let live_commands = vec![SlashCommand {
+        name: "plan".into(),
+        description: Some("Plan work".into()),
+    }];
+    let running = sample_turn(&thread_id, TurnId::new(), 1, TurnStatus::Running, "run");
+    let queued = sample_turn(&thread_id, TurnId::new(), 2, TurnStatus::Queued, "queued");
+    let mut detail = sample_detail(sample_thread(thread_id.clone(), "Before"));
+    detail.summary.status = ThreadStatus::WaitingQuestion;
+    detail.available_options = live_options.clone();
+    detail.commands = live_commands.clone();
+    detail.pending_question = Some(question.clone());
+    detail.running_turn = Some(running.clone());
+    detail.queued_turns = vec![queued.clone()];
+    detail.presence = HarnessPresence::Opening;
+    data.thread_mut(&thread_id).detail = detail;
     let (log_tx, mut log_rx) = mpsc::unbounded_channel();
     data.log = Some(log_tx);
     let mut server = TestServer::start(data);
@@ -677,6 +796,21 @@ async fn targeted_workspace_events_apply_in_place_without_refetch() {
         state.workspace.thread(&thread_id).is_some()
     })
     .await;
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.status == ThreadStatus::WaitingQuestion)
+    })
+    .await;
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| summary.status),
+        Some(ThreadStatus::WaitingQuestion),
+        "the baseline reconciles the workspace summary"
+    );
     let _ = drain_requests(&mut log_rx);
 
     let mut renamed = sample_thread(thread_id.clone(), "Renamed");
@@ -714,9 +848,19 @@ async fn targeted_workspace_events_apply_in_place_without_refetch() {
             .workspace
             .thread(&thread_id)
             .map(|view| view.detail().summary.clone()),
-        Some(renamed),
-        "the loaded view's summary updates in place"
+        Some(viz_client::protocol::ThreadSummary {
+            status: ThreadStatus::WaitingQuestion,
+            ..renamed.clone()
+        }),
+        "the loaded view keeps its live status while updating metadata in place"
     );
+    let live = state.workspace.thread(&thread_id).expect("view");
+    assert_eq!(live.detail().available_options, live_options);
+    assert_eq!(live.detail().commands, live_commands);
+    assert_eq!(live.detail().pending_question.as_ref(), Some(&question));
+    assert_eq!(live.detail().running_turn.as_ref(), Some(&running));
+    assert_eq!(live.detail().queued_turns, vec![queued]);
+    assert_eq!(live.detail().presence, HarnessPresence::Opening);
 
     control
         .push(Event::ThreadRemoved {
@@ -868,27 +1012,94 @@ async fn thread_events_filter_by_subscription_and_resubscribe_on_gap() {
     let _ = drain_requests(&mut log_rx);
 
     // A skipped revision resubscribes just this thread onto the new baseline.
+    // Old-subscription events queued behind the gap are ignored without
+    // triggering another resubscribe.
     let mut recovered = data;
     recovered.set_page(&thread_id, entries.clone(), Vec::new());
     recovered.thread_mut(&thread_id).revision = 40;
+    let (subscribe_gate_tx, subscribe_gate_rx) = watch::channel(false);
+    recovered.subscribe_gate = Some(subscribe_gate_rx);
     server.update(recovered);
     control.push_thread_at(&thread_id, at(4), upsert(5)).await;
+    let resubscribe = wait_request_matching(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    assert!(matches!(resubscribe, Request::ThreadSubscribe(_)));
+    let mut stale_first = entries[0].clone();
+    stale_first.data = EntryData::Text {
+        text: "stale old".into(),
+    };
+    let mut stale_second = entries[1].clone();
+    stale_second.data = EntryData::Text {
+        text: "stale old two".into(),
+    };
+    control
+        .push_thread_at(
+            &thread_id,
+            at(5),
+            ThreadEvent::EntryUpserted { entry: stale_first },
+        )
+        .await;
+    control
+        .push_thread_at(
+            &thread_id,
+            at(6),
+            ThreadEvent::EntryUpserted {
+                entry: stale_second,
+            },
+        )
+        .await;
+    let _sent = subscribe_gate_tx.send(true);
     let state = wait_for(&client, |state| seqs(state).len() == 6).await;
     assert_eq!(seqs(&state), vec![1, 2, 3, 4, 5, 6]);
+    let resubscribed = control.sync_point(&thread_id);
+    assert_ne!(resubscribed.subscription_id, baseline.subscription_id);
+    assert_eq!(resubscribed.revision, 40);
+    let seventh = text_entry(7, &thread_id, &turn_id, "entry 7");
+    control
+        .push_thread_at(
+            &thread_id,
+            support::SyncPoint {
+                subscription_id: resubscribed.subscription_id,
+                revision: 41,
+            },
+            ThreadEvent::EntryUpserted { entry: seventh },
+        )
+        .await;
+    let other_entry = sample_entry(
+        1,
+        EntryId::new(),
+        other_id.clone(),
+        None,
+        EntryData::Text {
+            text: "other new".into(),
+        },
+    );
+    control
+        .push_thread(&other_id, ThreadEvent::EntryUpserted { entry: other_entry })
+        .await;
+    let state = wait_for(&client, |state| {
+        seqs(state) == vec![1, 2, 3, 4, 5, 6, 7]
+            && state
+                .workspace
+                .thread(&other_id)
+                .is_some_and(|view| view.entries().len() == 1)
+    })
+    .await;
+    let view = state.workspace.thread(&thread_id).expect("view");
+    assert_eq!(view.entries()[0].data, entries[0].data);
     let refetches: Vec<_> = drain_requests(&mut log_rx)
         .into_iter()
         .filter(is_refetch)
         .collect();
-    assert_eq!(
-        refetches,
-        vec![Request::ThreadSubscribe(methods::ThreadSubscribe {
-            id: thread_id.clone(),
-        })]
+    assert!(
+        refetches.is_empty(),
+        "old-subscription events must not resubscribe again: {refetches:?}"
     );
-    let resubscribed = control.sync_point(&thread_id);
-    assert_ne!(resubscribed.subscription_id, baseline.subscription_id);
-    assert_eq!(resubscribed.revision, 40);
-    assert!(state.workspace.thread(&other_id).is_some());
 }
 
 #[tokio::test]
@@ -1155,7 +1366,7 @@ async fn lagged_events_drop_connection_and_refetch() {
     let send_thread = thread_id.clone();
     let send_task = tokio::spawn(async move {
         send_client
-            .send(send_thread, "blocking command", Vec::new())
+            .send(PromptSubmission::new(send_thread, "blocking command"))
             .await
     });
     wait_request(&mut log_rx, |request| {

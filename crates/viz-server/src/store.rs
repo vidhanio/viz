@@ -12,22 +12,23 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest as _, Sha256};
 use sqlx::{
     SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use viz_protocol::{
-    AttachmentData, AttachmentInput, AttachmentRef, Entry, EntryCursor, EntryData, EntryId,
-    EntryPage, MAX_ATTACHMENT_BYTES, Patch, Prompt, SearchHit, ThreadId, ThreadRef, ThreadSettings,
-    ThreadStatus, ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
-    TurnSummary, Usage, WaitOutcome,
+    AttachmentData, AttachmentRef, Entry, EntryCursor, EntryData, EntryId, EntryPage, Patch,
+    Prompt, SearchHit, ThreadId, ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary, Timer,
+    TimerId, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome,
 };
 
+mod attachments;
 mod text;
 
-use self::text::{
-    excerpt, remember_attachments, search_terms, search_text, searchable_text, seed_line,
+pub use self::attachments::StoredAttachment;
+use self::{
+    attachments::put_attachments_conn,
+    text::{excerpt, remember_attachments, search_terms, search_text, searchable_text, seed_line},
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,15 +156,6 @@ pub struct ThreadUpdate {
     pub harness_changed: bool,
 }
 
-/// Validated raw attachment contents, before or after storage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredAttachment {
-    pub digest: String,
-    pub name: String,
-    pub mime: String,
-    pub data: Vec<u8>,
-}
-
 /// A running turn claimed by [`Store::start_next_turn`], including its
 /// persisted Discord routing target.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,6 +219,18 @@ pub enum ThreadCreated {
     },
     Existing(StoredThread),
     ExistingChild(ChildLink),
+}
+
+/// A turn to enqueue with [`Store::enqueue_turn`]: its prompt text with
+/// validated attachments that are stored only if the turn is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTurn {
+    pub text: String,
+    pub attachments: Vec<StoredAttachment>,
+    pub origin: TurnOrigin,
+    pub reply_to: Option<String>,
+    /// Client-chosen identifier that makes a resend return the same turn.
+    pub turn_id: Option<TurnId>,
 }
 
 /// Result of [`Store::enqueue_turn`].
@@ -608,26 +612,19 @@ impl Store {
         Ok(stored)
     }
 
-    /// Queues a turn with an optional client-chosen identifier. Resending an
-    /// identifier already used on the same thread returns that turn instead of
-    /// queueing a duplicate.
+    /// Queues a turn and stores its attachments in one transaction. Resending
+    /// a `turn_id` already used on the same thread returns that turn without
+    /// writing anything, so a retry never duplicates the turn or its blobs.
     /// # Errors
     /// Returns [`StoreError::Conflict`] when `turn_id` belongs to another
     /// thread, or another [`StoreError`] on database or encoding failure.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "enqueueing carries the thread, prompt, origin, routing, and identity"
-    )]
     pub async fn enqueue_turn(
         &self,
         thread_id: ThreadId,
-        prompt: Prompt,
-        origin: TurnOrigin,
-        reply_to: Option<&str>,
-        turn_id: Option<TurnId>,
+        turn: NewTurn,
     ) -> Result<Enqueued, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(turn_id) = &turn_id {
+        if let Some(turn_id) = &turn.turn_id {
             let existing = sqlx::query_as!(
                 TurnRow,
                 "SELECT * FROM turns WHERE id = ?",
@@ -646,7 +643,22 @@ impl Store {
                 return Ok(Enqueued::Existing(summary));
             }
         }
-        let summary = insert_turn(&mut tx, thread_id, prompt, origin, reply_to, turn_id).await?;
+        let attachments =
+            put_attachments_conn(&mut tx, thread_id.clone(), &turn.attachments).await?;
+        let prompt = Prompt {
+            text: turn.text,
+            attachments,
+        };
+        let reply_to = turn.reply_to.as_deref();
+        let summary = insert_turn(
+            &mut tx,
+            thread_id,
+            prompt,
+            turn.origin,
+            reply_to,
+            turn.turn_id,
+        )
+        .await?;
         tx.commit().await?;
         Ok(Enqueued::Created(summary))
     }
@@ -1104,52 +1116,6 @@ impl Store {
         rows.into_iter().map(SearchRow::into_hit).collect()
     }
 
-    /// Decodes and validates an attachment batch before any thread exists.
-    /// # Errors
-    /// Returns [`StoreError::Invalid`] when a payload is invalid base64 or
-    /// exceeds [`MAX_ATTACHMENT_BYTES`].
-    pub fn validate_attachments(
-        inputs: &[AttachmentInput],
-    ) -> Result<Vec<StoredAttachment>, StoreError> {
-        inputs
-            .iter()
-            .map(|input| {
-                if input.data_base64.len() > max_attachment_encoded_bytes() {
-                    return Err(attachment_too_large());
-                }
-                let bytes = STANDARD.decode(&input.data_base64).map_err(|error| {
-                    StoreError::Invalid(format!("invalid attachment base64: {error}"))
-                })?;
-                let size = u64::try_from(bytes.len())
-                    .map_err(|_error| StoreError::Invalid("attachment size overflow".to_owned()))?;
-                if size > MAX_ATTACHMENT_BYTES {
-                    return Err(attachment_too_large());
-                }
-                Ok(StoredAttachment {
-                    digest: hex::encode(Sha256::digest(&bytes)),
-                    name: input.name.clone(),
-                    mime: input.mime.clone(),
-                    data: bytes,
-                })
-            })
-            .collect()
-    }
-
-    /// Stores a validated attachment batch for a thread and returns their
-    /// content references. The first metadata stored for a digest wins.
-    /// # Errors
-    /// Returns [`StoreError`] on database failure.
-    pub async fn put_attachments(
-        &self,
-        thread_id: ThreadId,
-        attachments: &[StoredAttachment],
-    ) -> Result<Vec<AttachmentRef>, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let references = put_attachments_conn(&mut tx, thread_id, attachments).await?;
-        tx.commit().await?;
-        Ok(references)
-    }
-
     /// Reads a stored attachment payload for a thread.
     /// # Errors
     /// Returns [`StoreError`] on database failure.
@@ -1414,44 +1380,6 @@ impl Store {
         .await?;
         row.map(ChildRow::into_link).transpose()
     }
-}
-
-async fn put_attachments_conn(
-    conn: &mut SqliteConnection,
-    thread_id: ThreadId,
-    attachments: &[StoredAttachment],
-) -> Result<Vec<AttachmentRef>, StoreError> {
-    let mut references = Vec::with_capacity(attachments.len());
-    for attachment in attachments {
-        let _ = sqlx::query!(
-            "INSERT OR IGNORE INTO attachments (thread_id, digest, mime, name, data)
-             VALUES (?, ?, ?, ?, ?)",
-            thread_id.as_str(),
-            &attachment.digest,
-            &attachment.mime,
-            &attachment.name,
-            &attachment.data
-        )
-        .execute(&mut *conn)
-        .await?;
-        let row = sqlx::query_as!(
-            AttachmentRefRow,
-            "SELECT mime, name, length(data) AS \"size!: i64\" FROM attachments
-             WHERE thread_id = ? AND digest = ?",
-            thread_id.as_str(),
-            &attachment.digest
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        references.push(AttachmentRef {
-            digest: attachment.digest.clone(),
-            name: row.name,
-            mime: row.mime,
-            size: u64::try_from(row.size)
-                .map_err(|_error| StoreError::Corrupt("attachment size is negative".to_owned()))?,
-        });
-    }
-    Ok(references)
 }
 
 async fn copy_fork_entries(
@@ -1860,16 +1788,6 @@ async fn fetch_child(
     .map_err(StoreError::from)
 }
 
-fn attachment_too_large() -> StoreError {
-    StoreError::Invalid(format!(
-        "attachment exceeds {MAX_ATTACHMENT_BYTES}-byte limit"
-    ))
-}
-
-fn max_attachment_encoded_bytes() -> usize {
-    usize::try_from(MAX_ATTACHMENT_BYTES).map_or(usize::MAX, |bytes| bytes.div_ceil(3) * 4)
-}
-
 #[derive(Debug)]
 struct ThreadRow {
     id: String,
@@ -2051,13 +1969,6 @@ struct AttachmentRow {
     mime: String,
     name: String,
     data: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct AttachmentRefRow {
-    mime: String,
-    name: String,
-    size: i64,
 }
 
 #[derive(Debug)]
