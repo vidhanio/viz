@@ -96,6 +96,12 @@ impl Actor {
                 }
                 Wake::Timer => self.handle_deadline().await,
             }
+            if self.settle_barrier.is_none()
+                && self.execution.is_idle()
+                && self.pending_child.is_some()
+            {
+                self.maybe_start_child_wakeup().await;
+            }
             self.publish_summary().await;
         }
     }
@@ -617,7 +623,7 @@ impl Actor {
                 None
             }
         };
-        self.start_claimed_with_harness(started, settings, harness, true)
+        self.start_claimed_with_harness(started, settings, harness, PromptExitPolicy::Reopen)
             .await;
     }
 
@@ -626,7 +632,7 @@ impl Actor {
         started: StartedTurn,
         settings: ThreadSettings,
         harness: Option<ReadyHarness>,
-        allow_reopen: bool,
+        policy: PromptExitPolicy,
     ) {
         self.forget_discarded(&started.summary.id);
         self.idle_deadline = None;
@@ -667,11 +673,6 @@ impl Actor {
             return;
         }
         if let Some(harness) = harness {
-            let policy = if allow_reopen {
-                PromptExitPolicy::Reopen
-            } else {
-                PromptExitPolicy::Cancel
-            };
             self.launch_on_ready(turn, harness, policy).await;
         } else {
             self.start_opening_with_turn(turn).await;
@@ -688,6 +689,8 @@ impl Actor {
         if harness.session.is_closed() || harness.events.is_closed() {
             self.discard_pending_steer(&pending);
             drop(harness);
+            self.options.clear();
+            self.slash_commands.clear();
             self.execution = Execution::Cold;
             self.settle_idle().await;
             Box::pin(self.maybe_start_child_wakeup()).await;
@@ -715,7 +718,7 @@ impl Actor {
                     started,
                     stored.summary.settings,
                     Some(harness),
-                    false,
+                    PromptExitPolicy::Cancel,
                 )
                 .await;
             }
@@ -725,7 +728,7 @@ impl Actor {
                         started,
                         stored.summary.settings,
                         Some(harness),
-                        false,
+                        PromptExitPolicy::Cancel,
                     )
                     .await;
                 } else {

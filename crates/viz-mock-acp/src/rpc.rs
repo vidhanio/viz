@@ -123,8 +123,10 @@ impl Connection {
         if self.reader.buffer().is_empty() {
             let stdin = io::stdin();
             let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-            let tv_nsec = i64::try_from(timeout.as_nanos().min(999_999_999)).unwrap_or(999_999_999);
-            let timespec = Timespec { tv_sec: 0, tv_nsec };
+            let timespec = Timespec {
+                tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(timeout.subsec_nanos()),
+            };
             loop {
                 match poll(&mut fds, Some(&timespec)) {
                     Ok(0) => return Ok(Polled::Timeout),
