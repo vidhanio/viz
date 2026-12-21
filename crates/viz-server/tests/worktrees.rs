@@ -1,5 +1,5 @@
 //! Managed worktrees and thread forking over the real RPC transport and
-//! `echo_acp.py` fixture, using temporary Git repositories.
+//! `viz-mock-acp` fixture, using temporary Git repositories.
 
 use std::{
     collections::BTreeMap,
@@ -15,11 +15,6 @@ use viz_protocol::{
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::Server;
-
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../viz/tests/fixtures/echo_acp.py"
-);
 
 struct Sandbox {
     dir: TempDir,
@@ -38,12 +33,13 @@ impl Sandbox {
             config: root.join("config.toml"),
             dir,
         };
+        let harness = viz_testkit::mock_acp_harness("echo", "Echo fixture", &[])
+            .to_toml()
+            .expect("serialize echo harness");
         let text = format!(
-            "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n\n\
-             [server.harnesses.echo]\ncommand = \"env\"\nargs = [\"python3\", {:?}]\n",
+            "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n\n{harness}",
             sandbox.socket.to_str().expect("UTF-8 socket"),
             sandbox.state.to_str().expect("UTF-8 state"),
-            FIXTURE,
         );
         fs::write(&sandbox.config, text).expect("write config");
         sandbox

@@ -34,6 +34,7 @@ rustix = { workspace = true, features = ["process"] }
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+viz-testkit.workspace = true
 
 [lints]
 workspace = true

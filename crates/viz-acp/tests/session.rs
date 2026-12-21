@@ -1,4 +1,4 @@
-//! Sessions against the real `echo_acp.py` fixture harness.
+//! Sessions against the real `viz-mock-acp` fixture harness.
 
 use std::{
     collections::BTreeMap,
@@ -17,11 +17,6 @@ use viz_protocol::{
     QuestionAnswer, ThreadSettings, ToolKind, ToolStatus,
 };
 
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../viz/tests/fixtures/echo_acp.py"
-);
-
 /// How long any one event may take.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -30,8 +25,10 @@ fn fixture(vars: &[&str]) -> HarnessConfig {
     let args = vars
         .iter()
         .copied()
-        .chain(["python3", FIXTURE])
         .map(str::to_owned)
+        .chain([viz_testkit::mock_acp_binary()
+            .to_string_lossy()
+            .into_owned()])
         .collect();
     HarnessConfig {
         name: None,
@@ -914,7 +911,8 @@ async fn a_question_the_harness_withdraws_is_reported() {
 
 #[tokio::test]
 async fn questions_asked_while_opening_are_cancelled() {
-    let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_ASK_ON_OPEN=1"]), |_setup| {}).await;
+    let mut harnessed =
+        Harnessed::open(&fixture(&["VIZ_MOCK_ACP_ASK_ON_OPEN=1"]), |_setup| {}).await;
 
     let events = harnessed.turn("open-question").await;
     assert_eq!(text(&events), "echo: open-question=cancel");
@@ -930,7 +928,7 @@ async fn questions_asked_while_opening_are_cancelled() {
 #[tokio::test]
 async fn questions_asked_while_replaying_are_cancelled() {
     let mut harnessed = Harnessed::open(
-        &fixture(&["ECHO_ACP_RESUME=load", "ECHO_ACP_ASK_ON_LOAD=1"]),
+        &fixture(&["VIZ_MOCK_ACP_RESUME=load", "VIZ_MOCK_ACP_ASK_ON_LOAD=1"]),
         |setup| {
             setup.resume = Some("echo-earlier".to_owned());
         },
@@ -1003,12 +1001,15 @@ async fn an_unrestorable_session_starts_fresh_with_the_seed_once() {
     assert_eq!(text(&harnessed.turn("again").await), "echo: again");
 }
 
-/// Opens `echo-earlier` with `ECHO_ACP_RESUME=<mode>` and a seed.
+/// Opens `echo-earlier` with `VIZ_MOCK_ACP_RESUME=<mode>` and a seed.
 async fn restored(mode: &str) -> (Harnessed, Vec<HarnessEvent>) {
-    let mut harnessed = Harnessed::open(&fixture(&[&format!("ECHO_ACP_RESUME={mode}")]), |setup| {
-        setup.resume = Some("echo-earlier".to_owned());
-        setup.seed = Some("user: earlier transcript".to_owned());
-    })
+    let mut harnessed = Harnessed::open(
+        &fixture(&[&format!("VIZ_MOCK_ACP_RESUME={mode}")]),
+        |setup| {
+            setup.resume = Some("echo-earlier".to_owned());
+            setup.seed = Some("user: earlier transcript".to_owned());
+        },
+    )
     .await;
     assert_eq!(harnessed.session.id(), "echo-earlier");
     let events = harnessed.turn("restored-by").await;
@@ -1048,9 +1049,9 @@ async fn reports_right_after_a_load_are_live() {
 async fn options_reported_during_replay_survive_a_load_without_options() {
     let mut harnessed = Harnessed::open(
         &fixture(&[
-            "ECHO_ACP_RESUME=load",
-            "ECHO_ACP_LOAD_LIVE_OPTIONS=1",
-            "ECHO_ACP_LOAD_NO_OPTIONS=1",
+            "VIZ_MOCK_ACP_RESUME=load",
+            "VIZ_MOCK_ACP_LOAD_LIVE_OPTIONS=1",
+            "VIZ_MOCK_ACP_LOAD_NO_OPTIONS=1",
         ]),
         |setup| {
             setup.resume = Some("echo-earlier".to_owned());
@@ -1227,7 +1228,8 @@ async fn generic_mode_option_cannot_override_full_access() {
 
 #[tokio::test]
 async fn full_access_selects_a_legacy_session_mode_without_a_mode_option() {
-    let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_LEGACY_MODES=1"]), |_setup| {}).await;
+    let mut harnessed =
+        Harnessed::open(&fixture(&["VIZ_MOCK_ACP_LEGACY_MODES=1"]), |_setup| {}).await;
     assert_eq!(
         text(&harnessed.turn("settings").await),
         "echo: mode=bypassPermissions model=echo thinking=-"

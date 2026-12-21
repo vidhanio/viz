@@ -24,11 +24,13 @@ use viz_protocol::{
 use viz_rpc::Client;
 use viz_server::Server;
 
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../viz/tests/fixtures/echo_acp.py"
-);
 const SENTINEL: &str = "DO-NOT-LEAK-BEARER-SENTINEL";
+
+fn harness_toml(id: &str) -> String {
+    viz_testkit::mock_acp_harness(id, "Echo fixture", &[])
+        .to_toml()
+        .expect("serialize echo harness")
+}
 
 struct Daemon {
     _dir: TempDir,
@@ -196,10 +198,7 @@ fn wait_for_file(path: &Path) {
     reason = "one mid-turn settings and harness-switch workflow reads in order"
 )]
 async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait() {
-    let extra = format!(
-        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
-         [server.harnesses.other]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n"
-    );
+    let extra = format!("{}{}", harness_toml("echo"), harness_toml("other"));
     let daemon = Daemon::new(&extra);
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
@@ -317,9 +316,9 @@ async fn idle_waits_do_not_retain_the_harness() {
     let dir = tempfile::tempdir().expect("temp");
     let resume = secret_file(&dir.path().join("resume"), "load");
     let extra = format!(
-        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
-         [server.harnesses.echo.env]\n{}\n",
-        secret_entry("ECHO_ACP_RESUME", &resume)
+        "{}[server.harnesses.echo.env]\n{}\n",
+        harness_toml("echo"),
+        secret_entry("VIZ_MOCK_ACP_RESUME", &resume)
     );
     let daemon = Daemon::new(&extra);
     let work = daemon.root.join("work");
@@ -424,7 +423,7 @@ async fn idle_waits_do_not_retain_the_harness() {
 
 #[tokio::test]
 async fn oversized_subscribe_baseline_does_not_start_forwarding() {
-    let extra = format!("[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n");
+    let extra = harness_toml("echo");
     let daemon = Daemon::new(&extra);
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
@@ -489,9 +488,9 @@ async fn oversized_subscribe_baseline_does_not_start_forwarding() {
 )]
 async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
     let extra = format!(
-        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
-         [bots.one]\nharness = \"echo\"\n\
-         [bots.two]\nharness = \"echo\"\n"
+        "{}[bots.one]\nharness = \"echo\"\n\
+         [bots.two]\nharness = \"echo\"\n",
+        harness_toml("echo"),
     );
     let daemon = Daemon::new(&extra);
     let (server, client) = daemon.start().await;
@@ -718,8 +717,8 @@ async fn prompt_present(client: &Client, id: &ThreadId, text: &str) -> bool {
 )]
 async fn canceled_keyed_spawn_releases_reservation_for_retry() {
     let extra = format!(
-        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
-         [bots.keeper]\nharness = \"echo\"\n"
+        "{}[bots.keeper]\nharness = \"echo\"\n",
+        harness_toml("echo"),
     );
     let daemon = Daemon::new(&extra);
     let work = daemon.root.join("work");
@@ -899,9 +898,9 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
 )]
 async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
     let extra = format!(
-        "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [{FIXTURE:?}]\n\
-         [bots.alpha]\nharness = \"echo\"\n\
-         [bots.beta]\nharness = \"echo\"\n"
+        "{}[bots.alpha]\nharness = \"echo\"\n\
+         [bots.beta]\nharness = \"echo\"\n",
+        harness_toml("echo"),
     );
     let daemon = Daemon::new(&extra);
     let work = daemon.root.join("work");

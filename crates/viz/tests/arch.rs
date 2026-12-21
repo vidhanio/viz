@@ -106,6 +106,7 @@ fn crate_dependency_dag_matches_architecture() {
         // Dev-only sandbox library and lifecycle CLI stay on the leaf crates.
         ("viz-testkit", &["viz-config"]),
         ("viz-dev", &["viz-testkit", "viz-config"]),
+        ("viz-mock-acp", &[]),
     ];
     for (crate_name, allowed) in rules {
         let actual = dependencies.internal(crate_name);
@@ -144,8 +145,8 @@ fn crate_dependency_dag_matches_architecture() {
                 "{package} must not depend on sqlx; only viz-server owns SQLite"
             );
         }
-        if !matches!(package.as_str(), "viz-testkit" | "viz-dev") {
-            for dev_only in ["viz-testkit", "viz-dev"] {
+        if !matches!(package.as_str(), "viz-testkit" | "viz-dev" | "viz-mock-acp") {
+            for dev_only in ["viz-testkit", "viz-dev", "viz-mock-acp"] {
                 assert!(
                     !deps.contains(dev_only),
                     "{package} must not have a normal dependency on dev-only crate {dev_only}; use [dev-dependencies] only"

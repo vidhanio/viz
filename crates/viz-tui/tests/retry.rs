@@ -26,7 +26,7 @@ async fn dropped_acknowledgement_retries_same_turn_once() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log_path = dir.path().join("prompts.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let mut daemon = TestDaemon::start(&[("ECHO_ACP_PROMPT_LOG", &log_text)]).await;
+    let mut daemon = TestDaemon::start(&[("VIZ_MOCK_ACP_PROMPT_LOG", &log_text)]).await;
     let thread = daemon.launch(&daemon.work.clone(), "Retry", None).await;
     let proxy = Proxy::start(
         daemon.socket.clone(),

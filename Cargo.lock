@@ -4156,6 +4156,7 @@ dependencies = [
  "tracing",
  "viz-config",
  "viz-protocol",
+ "viz-testkit",
 ]
 
 [[package]]
@@ -4213,6 +4214,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "viz-mock-acp"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol-schema",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4317,6 +4327,7 @@ dependencies = [
  "viz-client",
  "viz-config",
  "viz-server",
+ "viz-testkit",
 ]
 
 [[package]]

@@ -79,7 +79,7 @@ impl Daemon {
 }
 
 pub fn echo_harness(env: &str) -> String {
-    let mut text = viz_testkit::echo_harness("echo", "Echo fixture", &[])
+    let mut text = viz_testkit::mock_acp_harness("echo", "Echo fixture", &[])
         .to_toml()
         .expect("serialize echo harness");
     text.push_str(env);

@@ -1,4 +1,5 @@
-//! Thread actor behavior over the real RPC transport and `echo_acp.py` fixture.
+//! Thread actor behavior over the real RPC transport and `viz-mock-acp`
+//! fixture.
 
 use std::{
     collections::BTreeMap,
@@ -20,10 +21,6 @@ use viz_protocol::{
 use viz_rpc::{Client, Error as RpcClientError, decode_message, encode_message};
 use viz_server::Server;
 
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../viz/tests/fixtures/echo_acp.py"
-);
 const PATIENCE: Duration = Duration::from_secs(20);
 
 struct Sandbox {
@@ -44,12 +41,13 @@ impl Sandbox {
             dir,
         };
         let text = if with_harness {
+            let harness = viz_testkit::mock_acp_harness("echo", "Echo fixture", &[])
+                .to_toml()
+                .expect("serialize echo harness");
             format!(
-                "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n\n\
-                 [server.harnesses.echo]\ncommand = \"env\"\nargs = [\"python3\", {:?}]\n",
+                "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n\n{harness}",
                 sandbox.socket.to_str().expect("UTF-8 socket"),
                 sandbox.state.to_str().expect("UTF-8 state"),
-                FIXTURE,
             )
         } else {
             format!(

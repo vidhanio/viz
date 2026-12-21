@@ -32,7 +32,7 @@ Every test must earn its context cost:
 
 1. **Synchronous colocated unit tests** (`#[cfg(test)]` or sibling `tests.rs`) for pure internal logic (state transitions, parsers, validation, Markdown table wrap, Discord formatting) — **no `#[tokio::test]`, no I/O, and no mocks**.
 2. **Crate integration & property tests** (`crates/<lib>/tests/`, `proptest`) against public APIs for codecs, invariants, and projections.
-3. **E2E black-box & UI tests** (`crates/viz/tests/e2e/`, TUI `TestBackend` + `insta` scenes + focused PTY smoke tests, Rune `headless_runtime` + `--snap`) driving the real `viz` binary/daemon and `echo_acp.py`. **Do not mock external services** (e.g. Discord).
+3. **E2E black-box & UI tests** (`crates/viz/tests/e2e/`, TUI `TestBackend` + `insta` scenes + focused PTY smoke tests, Rune `headless_runtime` + `--snap`) driving the real `viz` binary/daemon and the dev-only `viz-mock-acp` fixture. **Do not mock external services** (e.g. Discord).
 
 ## Guides & References
 

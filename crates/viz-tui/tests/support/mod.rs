@@ -50,10 +50,6 @@ use viz_client::{
 use viz_server::Server;
 use viz_tui::TuiError;
 
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../viz/tests/fixtures/echo_acp.py"
-);
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -402,7 +398,7 @@ impl TestDaemon {
         let socket = root.join("run/rpc.sock");
         let state = root.join("state");
         let config = root.join("config.toml");
-        let fixture = Path::new(FIXTURE).canonicalize().expect("fixture path");
+        let binary = viz_testkit::mock_acp_binary();
         let mut args = Self::coverage_env()
             .into_iter()
             .chain(
@@ -413,8 +409,7 @@ impl TestDaemon {
                 serde_json::to_string(&format!("{key}={value}")).expect("toml string")
             })
             .collect::<Vec<_>>();
-        args.push("\"python3\"".to_owned());
-        args.push(dump_path(&fixture));
+        args.push(dump_path(&binary));
         let text = format!(
             "[server]\nenvironment = \"test\"\nsocket = {}\nstate_dir = {}\n\n\
              [server.harnesses.echo]\nname = \"Echo fixture\"\ncommand = \"env\"\nargs = [{}]\n",

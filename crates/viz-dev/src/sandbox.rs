@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use viz_config::MAX_UNIX_SOCKET_PATH;
 use viz_testkit::{
     DaemonProcess, HarnessConfig, ProcessIdentity, SandboxConfig, SandboxDir, current_uid,
-    echo_harness, stop_process,
+    mock_acp_harness, stop_process,
 };
 
 use crate::real::load_real_harnesses;
@@ -558,7 +558,7 @@ fn build_config(
     for (id, config) in real_harnesses {
         builder = builder.harness_config(id.clone(), config.clone());
     }
-    builder = builder.harness(echo_harness("echo", "Echo fixture", &[]));
+    builder = builder.harness(mock_acp_harness("echo", "Echo fixture", &[]));
     for (name, socket) in peers {
         let endpoint = format!(
             "unix:{}",

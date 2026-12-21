@@ -45,6 +45,7 @@ viz-config.workspace = true
 insta.workspace = true
 serde_json.workspace = true
 viz-server.workspace = true
+viz-testkit.workspace = true
 
 [lints]
 workspace = true

@@ -21,11 +21,11 @@ use viz_protocol::{
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{ServeError, Server};
 
-const ECHO_HARNESS: &str = concat!(
-    "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [\"",
-    env!("CARGO_MANIFEST_DIR"),
-    "/../viz/tests/fixtures/echo_acp.py\"]\n\n"
-);
+fn echo_harness() -> String {
+    viz_testkit::mock_acp_harness("echo", "Echo fixture", &[])
+        .to_toml()
+        .expect("serialize echo harness")
+}
 
 struct Sandbox {
     dir: TempDir,
@@ -52,7 +52,7 @@ impl Sandbox {
             config: root.join("config.toml"),
             dir,
         };
-        sandbox.configure("", ECHO_HARNESS);
+        sandbox.configure("", &echo_harness());
         sandbox
     }
 
@@ -753,7 +753,10 @@ async fn file_handlers_read_browse_and_confine_paths() {
 )]
 async fn attachment_search_and_timer_handlers() {
     let sandbox = Sandbox::new();
-    sandbox.configure("", &format!("{ECHO_HARNESS}[bots.keeper]\n[bots.other]\n"));
+    sandbox.configure(
+        "",
+        &format!("{}\n[bots.keeper]\n[bots.other]\n", echo_harness()),
+    );
     let work = sandbox.root().join("work");
     fs::create_dir_all(&work).expect("create work directory");
     let (server, client) = sandbox.start().await;

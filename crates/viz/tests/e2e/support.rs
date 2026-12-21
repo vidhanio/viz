@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
-use viz_testkit::{DaemonProcess, SandboxConfig, SandboxDir, echo_harness};
+use viz_testkit::{DaemonProcess, SandboxConfig, SandboxDir, mock_acp_harness};
 
 pub struct Sandbox {
     dir: SandboxDir,
@@ -54,7 +54,7 @@ impl Sandbox {
         let socket = dir.default_socket()?;
         let work = dir.work_dir();
         SandboxConfig::builder(environment, &dir)
-            .harness(echo_harness("echo", "Echo fixture", &[]))
+            .harness(mock_acp_harness("echo", "Echo fixture", &[]))
             .build()
             .write(&config)?;
         Ok(Self {
@@ -69,7 +69,7 @@ impl Sandbox {
     /// A `[server.harnesses.<id>]` table running the echo fixture with
     /// `fixture_args`, for configs that declare more than the default `echo`.
     pub fn fixture_harness(id: &str, name: &str, fixture_args: &[&str]) -> Result<String> {
-        echo_harness(id, name, fixture_args).to_toml()
+        mock_acp_harness(id, name, fixture_args).to_toml()
     }
 
     fn spawn_daemon(&mut self) -> Result<()> {

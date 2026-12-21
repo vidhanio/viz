@@ -44,6 +44,15 @@ db-check:
     cargo sqlx prepare --check --workspace -- --all-targets
 
 [private]
+build-mock-acp:
+    cargo build --quiet --package viz-mock-acp --bin viz-mock-acp
+
+[private]
+run-test *flags:
+    just build-mock-acp
+    {{ nextest }} {{ if flags == "" { "--workspace" } else { flags } }}
+
+[private]
 run-clippy *flags:
     cargo clippy {{ if flags == "" { "--workspace" } else { flags } }} --all-targets --no-deps -- -D warnings
     {{ if flags == "" { "cargo clippy --locked -p viz --no-default-features --all-targets --no-deps -- -D warnings" } else { "true" } }}
@@ -53,10 +62,6 @@ run-clippy *flags:
 [private]
 run-arch *flags:
     {{ nextest }} -p viz --no-default-features --test arch {{ flags }}
-
-[private]
-run-test *flags:
-    {{ nextest }} {{ if flags == "" { "--workspace" } else { flags } }}
 
 # Format the tree with treefmt, e.g. `just fmt --fail-on-change`
 fmt *flags:
@@ -73,6 +78,7 @@ test *flags: (run-test flags)
 
 # Run headless E2E `e2e` tests, e.g. `just smoke prompt_history`
 smoke *flags:
+    just build-mock-acp
     {{ nextest }} -p viz --no-default-features --test e2e {{ flags }}
 
 # Full verification gate (treefmt, clippy, unused deps, arch, tests)
@@ -85,6 +91,7 @@ verify *flags:
 # Run LLVM source-based coverage via cargo-llvm-cov, e.g. `just cov --summary-only` or `just cov -p viz-protocol`
 cov *flags:
     mkdir -p target/llvm-cov
+    cargo build --quiet --package viz-mock-acp --bin viz-mock-acp --target-dir target/llvm-cov-target
     cargo llvm-cov nextest --ignore-filename-regex '/nix/store/' {{ if flags =~ '(^| )(-p|--package)( |$)' { flags } else { "--workspace " + flags } }}
 
 # Generate an HTML coverage report under `target/llvm-cov/html/index.html`
@@ -98,10 +105,12 @@ cov-lcov *flags: (cov "--lcov" "--output-path" "target/llvm-cov/lcov.info" flags
 # Run workspace-wide coverage driven solely by the black-box E2E suite
 cov-smoke *flags:
     mkdir -p target/llvm-cov
+    cargo build --quiet --package viz-mock-acp --bin viz-mock-acp --target-dir target/llvm-cov-target
     cargo llvm-cov nextest --workspace --ignore-filename-regex '/nix/store/' -E 'package(viz) & binary(e2e)' {{ flags }}
 
 # Manage isolated dev sandboxes, e.g. `just dev up --name smoke`
 dev *args:
+    just build-mock-acp
     cargo build --quiet --package viz --bin viz
     cargo run --quiet --package viz-dev --bin viz-dev -- {{ args }}
 

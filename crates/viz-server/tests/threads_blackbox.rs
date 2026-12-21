@@ -214,7 +214,7 @@ async fn seeds_exclude_thoughts_tools_and_current_turn() {
     );
     let env = format!(
         "[server.harnesses.echo.env]\n{}",
-        common::harness_env(&[("ECHO_ACP_PROMPT_LOG", &log_secret)])
+        common::harness_env(&[("VIZ_MOCK_ACP_PROMPT_LOG", &log_secret)])
     );
     let relay = echo_harness("").replace("[server.harnesses.echo]", "[server.harnesses.relay]");
     let relay_env = env.replace(
@@ -289,7 +289,7 @@ async fn durable_prompt_entry_failure_prevents_submission() {
     );
     let env = format!(
         "[server.harnesses.echo.env]\n{}",
-        common::harness_env(&[("ECHO_ACP_PROMPT_LOG", &log_secret)])
+        common::harness_env(&[("VIZ_MOCK_ACP_PROMPT_LOG", &log_secret)])
     );
     let daemon = Daemon::new(&format!("{}{env}", echo_harness("")));
     let work = daemon.root.join("work");
