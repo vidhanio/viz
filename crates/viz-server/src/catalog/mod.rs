@@ -26,6 +26,7 @@ mod resolve;
 type SyncMutex<T> = std::sync::Mutex<T>;
 
 const MODEL_IDS: &[&str] = &["model"];
+const MODE_IDS: &[&str] = &["mode"];
 const THINKING_IDS: &[&str] = &["thought_level", "reasoning_effort", "effort", "thinking"];
 
 /// Timings that bound startup probing, admission waits, and late-update
@@ -113,6 +114,14 @@ pub enum SettingsError {
         /// Harness that is still being discovered.
         harness: String,
     },
+    /// A targeted capability probe did not confirm what it was asked to
+    /// discover; retrying may succeed.
+    Retryable {
+        /// Harness whose capability probe could not confirm its result.
+        harness: String,
+        /// Why the probe result cannot be used.
+        message: String,
+    },
     /// The harness could not be started or probed.
     Unavailable {
         /// Unavailable harness identifier.
@@ -135,7 +144,10 @@ impl SettingsError {
     pub fn field(&self) -> Option<&str> {
         match self {
             Self::Invalid { field, .. } => Some(field),
-            Self::Discovering { .. } | Self::Unavailable { .. } | Self::NeedsAuth { .. } => None,
+            Self::Discovering { .. }
+            | Self::Retryable { .. }
+            | Self::Unavailable { .. }
+            | Self::NeedsAuth { .. } => None,
         }
     }
 
@@ -145,7 +157,9 @@ impl SettingsError {
         match self {
             Self::Invalid { reason, .. } => reason,
             Self::Discovering { .. } => "",
-            Self::Unavailable { message, .. } | Self::NeedsAuth { message, .. } => message,
+            Self::Retryable { message, .. }
+            | Self::Unavailable { message, .. }
+            | Self::NeedsAuth { message, .. } => message,
         }
     }
 
@@ -154,14 +168,17 @@ impl SettingsError {
     pub fn offered(&self) -> &[String] {
         match self {
             Self::Invalid { offered, .. } => offered,
-            Self::Discovering { .. } | Self::Unavailable { .. } | Self::NeedsAuth { .. } => &[],
+            Self::Discovering { .. }
+            | Self::Retryable { .. }
+            | Self::Unavailable { .. }
+            | Self::NeedsAuth { .. } => &[],
         }
     }
 
     /// Whether a caller can retry this failure once the catalog changes.
     #[must_use]
     pub const fn retryable(&self) -> bool {
-        matches!(self, Self::Discovering { .. })
+        matches!(self, Self::Discovering { .. } | Self::Retryable { .. })
     }
 }
 
@@ -183,6 +200,9 @@ impl std::fmt::Display for SettingsError {
                 f,
                 "harness {harness} is still discovering capabilities; retry shortly"
             ),
+            Self::Retryable { harness, message } => {
+                write!(f, "harness {harness}: {message}; retry shortly")
+            }
             Self::Unavailable { harness, message } => {
                 write!(f, "harness {harness} is unavailable: {message}")
             }
@@ -199,6 +219,7 @@ impl From<SettingsError> for RpcError {
         match error {
             SettingsError::Invalid { .. } => Self::invalid_input(message),
             SettingsError::Discovering { .. }
+            | SettingsError::Retryable { .. }
             | SettingsError::Unavailable { .. }
             | SettingsError::NeedsAuth { .. } => Self::unavailable(message),
         }
@@ -213,6 +234,9 @@ struct HarnessEntry {
     info: HarnessInfo,
     default_model: Option<String>,
     has_ready: bool,
+    /// Monotonic version bumped by refresh results and invalidations so stale
+    /// async observations cannot overwrite newer catalog state.
+    epoch: u64,
 }
 
 type ProbeDone = watch::Receiver<bool>;
@@ -298,6 +322,7 @@ impl HarnessCatalog {
                 info,
                 default_model: None,
                 has_ready: false,
+                epoch: 0,
             };
             let (state, _) = watch::channel(entry);
             harnesses.insert(
@@ -337,8 +362,11 @@ impl HarnessCatalog {
             .collect()
     }
 
-    /// Caches settings observed from a live session and promotes an
-    /// `Unprobed`/`Probing` harness to `Ready`.
+    /// Caches settings observed from a live session. Options observed from a
+    /// single warm session never replace the global catalog options wholesale;
+    /// they only merge that model's thinking knowledge and commands, and seed
+    /// options when the catalog has none yet. Only an observed options update
+    /// may promote a probing harness to `Ready`.
     pub fn observe_live(
         &self,
         harness_id: &str,
@@ -348,30 +376,11 @@ impl HarnessCatalog {
         let Some(slot) = self.inner.harnesses.get(harness_id) else {
             return;
         };
-        let current = slot.state.borrow().clone();
-        let mut next = current.clone();
-        if let Some(options) = options {
-            next.info.options = options.to_vec();
-            if let Some(model) = default_model_from_options(options) {
-                if next.default_model.is_none() {
-                    next.default_model = Some(model.clone());
-                }
-                let knowledge = thinking_from_options(options);
-                let _previous = next.info.model_thinking.insert(model, knowledge);
-            }
-        }
-        if let Some(commands) = commands {
-            next.info.commands = commands.to_vec();
-        }
-        if matches!(
-            next.info.probe_state,
-            HarnessProbeState::Probing | HarnessProbeState::Unprobed
-        ) {
-            next.info.probe_state = HarnessProbeState::Ready;
-            next.has_ready = true;
-        }
-        if next != current {
-            let _ = slot.state.send_replace(next);
+        let mut changed = false;
+        slot.state.send_modify(|entry| {
+            changed = observe_live_entry(entry, options, commands);
+        });
+        if changed {
             self.emit_changed();
         }
     }
@@ -381,11 +390,14 @@ impl HarnessCatalog {
         let Some(slot) = self.inner.harnesses.get(harness_id) else {
             return;
         };
-        let current = slot.state.borrow().clone();
-        let mut next = current.clone();
-        next.info.probe_state = HarnessProbeState::Stale { message };
-        if next != current {
-            let _ = slot.state.send_replace(next);
+        let mut changed = false;
+        slot.state.send_modify(|entry| {
+            entry.epoch = entry.epoch.saturating_add(1);
+            let next = HarnessProbeState::Stale { message };
+            changed = entry.info.probe_state != next;
+            entry.info.probe_state = next;
+        });
+        if changed {
             self.emit_changed();
         }
     }
@@ -395,15 +407,27 @@ impl HarnessCatalog {
         harness_id: &str,
         model: &str,
         knowledge: Knowledge<Vec<OptionChoice>>,
+        epoch: u64,
     ) {
         let Some(slot) = self.inner.harnesses.get(harness_id) else {
             return;
         };
-        let current = slot.state.borrow().clone();
-        let mut next = current;
-        let _previous = next.info.model_thinking.insert(model.to_owned(), knowledge);
-        let _ = slot.state.send_replace(next);
-        self.emit_changed();
+        let mut changed = false;
+        slot.state.send_modify(|entry| {
+            if entry.epoch != epoch {
+                return;
+            }
+            if entry.info.model_thinking.get(model) != Some(&knowledge) {
+                let _previous = entry
+                    .info
+                    .model_thinking
+                    .insert(model.to_owned(), knowledge);
+                changed = true;
+            }
+        });
+        if changed {
+            self.emit_changed();
+        }
     }
 
     fn emit_changed(&self) {
@@ -440,6 +464,74 @@ fn category_or_id<'a>(
                 .iter()
                 .find(|option| option.category.is_none() && ids.contains(&option.id.as_str()))
         })
+}
+
+fn is_reserved_option_id(id: &str) -> bool {
+    MODEL_IDS.contains(&id) || THINKING_IDS.contains(&id) || MODE_IDS.contains(&id)
+}
+
+fn is_reserved_option(option: &HarnessOption) -> bool {
+    matches!(
+        option.category,
+        Some(OptionCategory::Model | OptionCategory::ThoughtLevel | OptionCategory::Mode)
+    ) || is_reserved_option_id(&option.id)
+}
+
+fn offered_models(options: &[HarnessOption]) -> Vec<String> {
+    model_option(options).map_or_else(Vec::new, |option| match &option.kind {
+        OptionKind::Select { choices, .. } => {
+            choices.iter().map(|choice| choice.value.clone()).collect()
+        }
+        OptionKind::Boolean { .. } => Vec::new(),
+    })
+}
+
+fn merge_model_thinking(
+    previous: &BTreeMap<String, Knowledge<Vec<OptionChoice>>>,
+    fresh: BTreeMap<String, Knowledge<Vec<OptionChoice>>>,
+    offered: &[String],
+) -> BTreeMap<String, Knowledge<Vec<OptionChoice>>> {
+    let mut merged = BTreeMap::new();
+    for (model, knowledge) in previous {
+        if offered.iter().any(|value| value == model) {
+            let _previous = merged.insert(model.clone(), knowledge.clone());
+        }
+    }
+    merged.extend(fresh);
+    merged
+}
+
+fn observe_live_entry(
+    entry: &mut HarnessEntry,
+    options: Option<&[HarnessOption]>,
+    commands: Option<&[SlashCommand]>,
+) -> bool {
+    let before = entry.clone();
+    if let Some(options) = options {
+        if let Some(model) = default_model_from_options(options) {
+            if entry.default_model.is_none() {
+                entry.default_model = Some(model.clone());
+            }
+            let knowledge = thinking_from_options(options);
+            let _previous = entry.info.model_thinking.insert(model, knowledge);
+        }
+        if entry.info.options.is_empty()
+            || matches!(entry.info.probe_state, HarnessProbeState::Unprobed)
+        {
+            entry.info.options = options.to_vec();
+        }
+        if matches!(
+            entry.info.probe_state,
+            HarnessProbeState::Probing | HarnessProbeState::Unprobed
+        ) {
+            entry.info.probe_state = HarnessProbeState::Ready;
+            entry.has_ready = true;
+        }
+    }
+    if let Some(commands) = commands {
+        entry.info.commands = commands.to_vec();
+    }
+    *entry != before
 }
 
 fn default_model_from_options(options: &[HarnessOption]) -> Option<String> {
@@ -549,5 +641,95 @@ mod tests {
             thinking_from_options(&[fallback[0].clone()]),
             Knowledge::Unsupported
         );
+    }
+
+    fn make_entry(state: HarnessProbeState) -> HarnessEntry {
+        HarnessEntry {
+            info: HarnessInfo {
+                id: "echo".to_owned(),
+                name: "Echo".to_owned(),
+                default: true,
+                options: Vec::new(),
+                commands: Vec::new(),
+                probe_state: state,
+                capabilities: HarnessCapabilities::default(),
+                model_thinking: BTreeMap::new(),
+            },
+            default_model: None,
+            has_ready: false,
+            epoch: 0,
+        }
+    }
+
+    #[test]
+    fn commands_only_live_observation_never_promotes_a_probing_harness() {
+        let mut entry = make_entry(HarnessProbeState::Probing);
+        let commands = vec![SlashCommand {
+            name: "compact".to_owned(),
+            description: None,
+        }];
+        assert!(observe_live_entry(&mut entry, None, Some(&commands)));
+        assert_eq!(entry.info.probe_state, HarnessProbeState::Probing);
+        assert_eq!(entry.info.options, Vec::new());
+        assert_eq!(entry.info.commands, commands);
+    }
+
+    #[test]
+    fn live_options_merge_model_thinking_without_replacing_global_options() {
+        let mut entry = make_entry(HarnessProbeState::Probing);
+        let global = options();
+        entry.info.options = global.clone();
+        entry.default_model = Some("echo".to_owned());
+        let mut live = options();
+        for option in &mut live {
+            if option.id == "model" {
+                option.kind = OptionKind::Select {
+                    value: "deep".to_owned(),
+                    choices: vec![OptionChoice {
+                        value: "echo".to_owned(),
+                        name: "Echo".to_owned(),
+                        description: None,
+                        group: None,
+                    }],
+                };
+            }
+        }
+        assert!(observe_live_entry(&mut entry, Some(&live), None));
+        assert_eq!(entry.info.probe_state, HarnessProbeState::Ready);
+        assert_eq!(entry.info.options, global, "global options stay intact");
+        assert_eq!(entry.default_model.as_deref(), Some("echo"));
+        assert!(matches!(
+            entry.info.model_thinking.get("deep"),
+            Some(Knowledge::Known(_))
+        ));
+
+        let mut fresh = make_entry(HarnessProbeState::Unprobed);
+        assert!(observe_live_entry(&mut fresh, Some(&live), None));
+        assert_eq!(fresh.info.options, live, "empty options are seeded");
+        assert_eq!(fresh.info.probe_state, HarnessProbeState::Ready);
+    }
+
+    #[test]
+    fn refresh_merge_preserves_offered_models_and_drops_removed_ones() {
+        let choice = |value: &str| OptionChoice {
+            value: value.to_owned(),
+            name: value.to_owned(),
+            description: None,
+            group: None,
+        };
+        let previous = BTreeMap::from([
+            ("echo".to_owned(), Knowledge::Unsupported),
+            (
+                "deep".to_owned(),
+                Knowledge::Known(vec![choice("low"), choice("high")]),
+            ),
+            ("gone".to_owned(), Knowledge::Unsupported),
+        ]);
+        let fresh = BTreeMap::from([("echo".to_owned(), Knowledge::Unsupported)]);
+        let merged =
+            merge_model_thinking(&previous, fresh, &["echo".to_owned(), "deep".to_owned()]);
+        assert_eq!(merged.get("echo"), Some(&Knowledge::Unsupported));
+        assert!(matches!(merged.get("deep"), Some(Knowledge::Known(_))));
+        assert!(!merged.contains_key("gone"));
     }
 }

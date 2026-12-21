@@ -48,7 +48,7 @@ impl Daemon {
         let state = root.join("state");
         let config = root.join("config.toml");
         let text = format!(
-            "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n{extra}",
+            "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\nprobe_settle_ms = 20\n{extra}",
             socket.to_str().expect("socket UTF-8"),
             state.to_str().expect("state UTF-8"),
         );

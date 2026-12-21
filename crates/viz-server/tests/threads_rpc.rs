@@ -45,13 +45,13 @@ impl Sandbox {
                 .to_toml()
                 .expect("serialize echo harness");
             format!(
-                "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n\n{harness}",
+                "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\nprobe_settle_ms = 20\n\n{harness}",
                 sandbox.socket.to_str().expect("UTF-8 socket"),
                 sandbox.state.to_str().expect("UTF-8 state"),
             )
         } else {
             format!(
-                "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n",
+                "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\nprobe_settle_ms = 20\n",
                 sandbox.socket.to_str().expect("UTF-8 socket"),
                 sandbox.state.to_str().expect("UTF-8 state"),
             )

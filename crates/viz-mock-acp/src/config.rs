@@ -29,6 +29,11 @@ const DELETE_LOG_ENV: &str = "VIZ_MOCK_ACP_DELETE_LOG";
 const MODEL_LOG_ENV: &str = "VIZ_MOCK_ACP_MODEL_LOG";
 const REJECT_LIVE_MODEL_ENV: &str = "VIZ_MOCK_ACP_REJECT_LIVE_MODEL";
 const REJECT_LIVE_OPTION_ENV: &str = "VIZ_MOCK_ACP_REJECT_LIVE_OPTION";
+const IGNORE_LIVE_OPTION_ENV: &str = "VIZ_MOCK_ACP_IGNORE_LIVE_OPTION";
+const NEW_SESSION_GATE_ENV: &str = "VIZ_MOCK_ACP_NEW_SESSION_GATE";
+const IGNORE_MODEL_SWITCH_ONCE_ENV: &str = "VIZ_MOCK_ACP_IGNORE_MODEL_SWITCH_ONCE";
+const NO_ACCESS_MODE_ENV: &str = "VIZ_MOCK_ACP_NO_ACCESS_MODE";
+const SPEED_RESETS_MODEL_ENV: &str = "VIZ_MOCK_ACP_SPEED_RESETS_MODEL";
 
 /// How earlier `echo-*` sessions can be restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +111,16 @@ pub struct MockConfig {
     pub reject_live_model: Option<String>,
     /// Reject this option id on live sessions only.
     pub reject_live_option: Option<String>,
+    /// Accept but ignore changes to this option id on live sessions only.
+    pub ignore_live_option: Option<String>,
+    /// Write `<gate>.started`, wait for `gate`, then finish `session/new`.
+    pub new_session_gate: Option<PathBuf>,
+    /// Ignore the next probe model switch and delete this marker file.
+    pub ignore_model_switch_once: Option<PathBuf>,
+    /// Advertise no native access mode, config option, or legacy modes.
+    pub no_access_mode: bool,
+    /// Changing `speed` silently resets the model to `echo`.
+    pub speed_resets_model: bool,
 }
 
 impl MockConfig {
@@ -156,6 +171,11 @@ impl MockConfig {
             model_log: path(MODEL_LOG_ENV),
             reject_live_model: text(REJECT_LIVE_MODEL_ENV).filter(|value| !value.is_empty()),
             reject_live_option: text(REJECT_LIVE_OPTION_ENV).filter(|value| !value.is_empty()),
+            ignore_live_option: text(IGNORE_LIVE_OPTION_ENV).filter(|value| !value.is_empty()),
+            new_session_gate: path(NEW_SESSION_GATE_ENV),
+            ignore_model_switch_once: path(IGNORE_MODEL_SWITCH_ONCE_ENV),
+            no_access_mode: flag(NO_ACCESS_MODE_ENV),
+            speed_resets_model: flag(SPEED_RESETS_MODEL_ENV),
         }
     }
 }

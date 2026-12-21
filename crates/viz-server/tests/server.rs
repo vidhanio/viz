@@ -12,11 +12,11 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
-    AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent, FileEntry,
-    FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessProbeState,
-    Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError, SearchHit,
-    SendOutcome, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer, TurnSummary,
-    WaitOutcome, WorkspaceSnapshot, methods,
+    AttachmentData, AttachmentInput, EntryCursor, ErrorCode, FileContent, FileEntry, FileEntryKind,
+    GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessProbeState, Hello, OptionValue,
+    PROTOCOL_VERSION, Patch, Request, Response, RpcError, SearchHit, SendOutcome, ThreadDeleted,
+    ThreadDetail, ThreadId, ThreadSettings, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
+    methods,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{ServeError, Server};
@@ -36,7 +36,7 @@ struct Sandbox {
 
 fn config_text(socket: &Path, state: &Path, top_level: &str, extra: &str) -> String {
     format!(
-        "{top_level}\n[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n{extra}",
+        "{top_level}\n[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\nprobe_settle_ms = 20\n{extra}",
         socket.to_str().expect("UTF-8 socket path"),
         state.to_str().expect("UTF-8 state path"),
     )
@@ -299,13 +299,11 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
     )
     .await
     .snapshot();
-    let bot_thread_id = snapshot
-        .bots
-        .iter()
-        .find(|bot| bot.handle == "sample")
-        .expect("sample bot")
-        .home_thread
-        .clone();
+    assert!(
+        snapshot.bots.is_empty(),
+        "a bot whose new home cannot be validated is skipped: {:?}",
+        snapshot.bots
+    );
 
     let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
     assert_eq!(
@@ -364,16 +362,7 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
         echo.probe_state
     );
     assert_eq!(echo.capabilities, HarnessCapabilities::default());
-    assert_eq!(
-        snapshot.bots,
-        vec![BotInfo {
-            handle: "sample".to_owned(),
-            name: "sample".to_owned(),
-            home_thread: bot_thread_id,
-            avatar: None,
-            discord_connected: false,
-        }]
-    );
+    assert!(snapshot.threads.is_empty(), "no unvalidated bot home row");
     let error = rpc_err(
         &client,
         Request::ThreadWait(methods::ThreadWait {

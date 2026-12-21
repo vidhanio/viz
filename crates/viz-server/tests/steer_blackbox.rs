@@ -1046,3 +1046,144 @@ async fn discarded_pending_steer_turn_id_can_be_retried_and_wait_turn_sees_succe
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn pending_steer_admission_failure_is_visible_and_recovers() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let needs_auth = common::secret_file(&daemon.root.join("needs-auth.secret"), "0");
+    let env = format!(
+        "[server.harnesses.echo.env]\n{}",
+        common::harness_env(&[("VIZ_MOCK_ACP_NEEDS_AUTH", &needs_auth)])
+    );
+    daemon.write_config(&format!("{}{env}", echo_harness("")));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = subscribe_thread(&client, &thread).await;
+
+    let gate = daemon.root.join("steer-admission-gate");
+    let gate_text = gate.display().to_string();
+    let first = send_turn(
+        &client,
+        &thread,
+        &format!("steer-tool {gate_text}"),
+        Vec::new(),
+    )
+    .await;
+    wait_for_tool_event(&mut events, &thread, "Steer tool", ToolStatus::Running).await;
+
+    let steer_id = TurnId::new();
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "pending admission".to_owned(),
+            attachments: Vec::new(),
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+
+    fs::write(&needs_auth, "1").expect("require auth");
+    rpc_ok(
+        &client,
+        Request::HarnessesRefresh(methods::HarnessesRefresh),
+    )
+    .await;
+    fs::write(&gate, "go").expect("release tool");
+    let active = wait_turn(&client, &thread, &first.id, 20_000).await;
+    assert!(
+        matches!(
+            active,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "active turn cancels at the steer boundary: {active:?}"
+    );
+    let pending = wait_turn(&client, &thread, &steer_id, 20_000).await;
+    assert!(
+        matches!(
+            &pending,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Failed,
+                error: Some(message),
+                ..
+            } if message.contains("authentication")
+        ),
+        "pending steer admission failure is a visible failure: {pending:?}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut noticed = false;
+    while !noticed {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("notice before timeout")
+            .expect("event stream open");
+        if let Event::Thread {
+            thread_id,
+            change:
+                ThreadEvent::Notice {
+                    level: viz_protocol::NoticeLevel::Error,
+                    message,
+                },
+            ..
+        } = event
+            && thread_id == thread
+            && message.contains("could not start steer turn")
+            && message.contains("authentication")
+        {
+            noticed = true;
+        }
+    }
+    assert!(
+        entries(&client, &thread)
+            .await
+            .iter()
+            .all(|entry| !matches!(
+                &entry.data,
+                EntryData::Prompt { text, .. } if text == "pending admission"
+            )),
+        "failed pending steer persisted no prompt"
+    );
+    let database = daemon.state.join("test/viz.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+        .await
+        .expect("open raw database");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box test verifies the failed pending steer created no durable turn row"
+    )]
+    let count: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM turns WHERE id = ?")
+        .bind(steer_id.as_str())
+        .fetch_one(&pool)
+        .await
+        .expect("count turns");
+    pool.close().await;
+    assert_eq!(count, 0, "claim-time admission failure creates no turn row");
+    let detail = thread_detail(&client, &thread).await;
+    assert_eq!(detail.summary.status, ThreadStatus::Idle);
+    assert!(detail.running_turn.is_none());
+
+    fs::write(&needs_auth, "0").expect("allow auth");
+    rpc_ok(
+        &client,
+        Request::HarnessesRefresh(methods::HarnessesRefresh),
+    )
+    .await;
+    let next = send_turn(&client, &thread, "recovered", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &next.id, 20_000).await),
+        "echo: recovered",
+        "a subsequent valid send succeeds after admission failure"
+    );
+    server.shutdown().await;
+}

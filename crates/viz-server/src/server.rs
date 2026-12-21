@@ -99,6 +99,7 @@ impl Server {
     pub async fn start(config: Option<&Path>) -> Result<Self, ServeError> {
         let mut file = ConfigFile::load(config)?;
         let mut settings: ServerSettings = file.section(Component::Server)?;
+        settings.validate_harness_ids()?;
         let config_path = file
             .explicit_path()
             .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
@@ -168,6 +169,7 @@ impl Server {
         let cleanup_tasks = tasks.clone();
         let cleanup_processes = processes.clone();
         let started: Result<Self, ServeError> = async move {
+            catalog.wait_for_startup(timing.boot_grace).await;
             let store = Store::open(state_dir.join("viz.sqlite")).await?;
             let interrupted = store.mark_running_interrupted().await?;
             if interrupted > 0 {
@@ -228,7 +230,6 @@ impl Server {
                 worktrees,
                 subscriptions,
             ));
-            catalog.wait_for_startup(timing.boot_grace).await;
             let server = Self {
                 cancel,
                 tasks,

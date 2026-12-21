@@ -40,10 +40,11 @@ pub enum ReconcileError {
         /// Requested value.
         value: String,
     },
-    /// A mode option was requested through the generic options map.
-    #[error("{option}: mode options cannot be set as generic options")]
-    ForbiddenMode {
-        /// Requested mode option identifier.
+    /// A model, thinking, or mode option was requested through the generic
+    /// options map.
+    #[error("{option}: model, thinking, and mode options cannot be set as generic options")]
+    ForbiddenOption {
+        /// Requested specialized option identifier.
         option: String,
     },
 }

@@ -54,6 +54,7 @@ impl Sandbox {
         let socket = dir.default_socket()?;
         let work = dir.work_dir();
         SandboxConfig::builder(environment, &dir)
+            .probe_settle_ms(20)
             .harness(mock_acp_harness("echo", "Echo fixture", &[]))
             .build()
             .write(&config)?;

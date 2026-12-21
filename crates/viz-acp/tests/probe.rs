@@ -1,12 +1,19 @@
 //! Bounded ACP probe coverage against the real `viz-mock-acp` fixture.
 
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use viz_acp::{HarnessConfig, ProbeError, ProcessTracker, probe_harness, probe_model_thinking};
 use viz_protocol::{HarnessCapabilities, Knowledge, OptionCategory, OptionKind, ThreadSettings};
 
 const PATIENCE: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_millis(20);
 
 fn fixture(vars: &[(&str, &str)]) -> HarnessConfig {
     let args = vars
@@ -39,6 +46,17 @@ fn model_log(path: &Path) -> Vec<String> {
     )
 }
 
+async fn wait_until(timeout: Duration, what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if check() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn probe_harness_captures_capabilities_options_and_delete() {
     let cwd = TempDir::new().expect("probe cwd");
@@ -49,9 +67,10 @@ async fn probe_harness_captures_capabilities_options_and_delete() {
         ("VIZ_MOCK_ACP_DELETE_LOG", &delete_path),
     ]);
     let tracker = ProcessTracker::new();
+    let cancel = CancellationToken::new();
     let snapshot = tokio::time::timeout(
         PATIENCE,
-        probe_harness(&config, cwd.path(), &tracker, Duration::from_millis(50)),
+        probe_harness(&config, cwd.path(), &tracker, SETTLE, &cancel),
     )
     .await
     .expect("probe before timeout")
@@ -86,16 +105,57 @@ async fn probe_harness_captures_capabilities_options_and_delete() {
 }
 
 #[tokio::test]
+async fn probe_harness_honors_the_configured_settle_window_for_late_updates() {
+    let cwd = TempDir::new().expect("probe cwd");
+    let config = fixture(&[("VIZ_MOCK_ACP_LATE_OPTIONS_MS", "200")]);
+    let tracker = ProcessTracker::new();
+    let cancel = CancellationToken::new();
+    let snapshot = tokio::time::timeout(
+        PATIENCE,
+        probe_harness(
+            &config,
+            cwd.path(),
+            &tracker,
+            Duration::from_millis(600),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("probe before timeout")
+    .expect("probe succeeds");
+    let speed = snapshot
+        .options
+        .iter()
+        .find(|option| option.id == "speed")
+        .expect("speed option");
+    assert!(
+        matches!(&speed.kind, OptionKind::Select { value, .. } if value == "fast"),
+        "a late update after 200ms is captured inside a 600ms window: {:?}",
+        speed.kind
+    );
+    assert!(
+        snapshot
+            .commands
+            .iter()
+            .any(|command| command.name == "late-command"),
+        "late commands are captured too: {:?}",
+        snapshot.commands
+    );
+    tracker.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
 async fn probe_model_thinking_restores_the_original_model_on_success_and_error() {
     let cwd = TempDir::new().expect("probe cwd");
     let log = cwd.path().join("models.log");
     let log_path = log.to_string_lossy().into_owned();
     let config = fixture(&[("VIZ_MOCK_ACP_MODEL_LOG", &log_path)]);
     let tracker = ProcessTracker::new();
+    let cancel = CancellationToken::new();
 
     let knowledge = tokio::time::timeout(
         PATIENCE,
-        probe_model_thinking(&config, cwd.path(), &tracker, "deep"),
+        probe_model_thinking(&config, cwd.path(), &tracker, "deep", SETTLE, &cancel),
     )
     .await
     .expect("probe before timeout")
@@ -114,7 +174,7 @@ async fn probe_model_thinking_restores_the_original_model_on_success_and_error()
     fs::remove_file(&log).expect("reset model log");
     let error = tokio::time::timeout(
         PATIENCE,
-        probe_model_thinking(&config, cwd.path(), &tracker, "nope"),
+        probe_model_thinking(&config, cwd.path(), &tracker, "nope", SETTLE, &cancel),
     )
     .await
     .expect("probe before timeout")
@@ -129,4 +189,101 @@ async fn probe_model_thinking_restores_the_original_model_on_success_and_error()
         "the probe still attempts to restore the original model after a switch error"
     );
     tracker.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn probe_model_thinking_rejects_an_ignored_model_switch() {
+    let cwd = TempDir::new().expect("probe cwd");
+    let log = cwd.path().join("models.log");
+    let log_path = log.to_string_lossy().into_owned();
+    let ignore_once = cwd.path().join("ignore-model-switch");
+    let ignore_path = ignore_once.to_string_lossy().into_owned();
+    fs::write(&ignore_once, "").expect("arm ignore marker");
+    let config = fixture(&[
+        ("VIZ_MOCK_ACP_MODEL_LOG", &log_path),
+        ("VIZ_MOCK_ACP_IGNORE_MODEL_SWITCH_ONCE", &ignore_path),
+    ]);
+    let tracker = ProcessTracker::new();
+    let cancel = CancellationToken::new();
+    let error = tokio::time::timeout(
+        PATIENCE,
+        probe_model_thinking(&config, cwd.path(), &tracker, "deep", SETTLE, &cancel),
+    )
+    .await
+    .expect("probe before timeout")
+    .expect_err("an ignored switch must not return thinking choices");
+    assert!(
+        matches!(error, ProbeError::Retryable(_)),
+        "an ignored switch is a retryable discovery error: {error:?}"
+    );
+    assert!(!ignore_once.exists(), "the one-shot marker was consumed");
+    assert_eq!(
+        model_log(&log),
+        ["deep", "echo"],
+        "the probe still attempts restoration after an ignored switch"
+    );
+    tracker.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn cancelling_targeted_discovery_still_restores_the_model_and_cleans_up() {
+    let cwd = TempDir::new().expect("probe cwd");
+    let log = cwd.path().join("models.log");
+    let log_path = log.to_string_lossy().into_owned();
+    let delete_log = cwd.path().join("delete.log");
+    let delete_path = delete_log.to_string_lossy().into_owned();
+    let pid_file = cwd.path().join("probe.pid");
+    let pid_path = pid_file.to_string_lossy().into_owned();
+    let config = fixture(&[
+        ("VIZ_MOCK_ACP_MODEL_LOG", &log_path),
+        ("VIZ_MOCK_ACP_DELETE_SESSION", "1"),
+        ("VIZ_MOCK_ACP_DELETE_LOG", &delete_path),
+        ("VIZ_MOCK_ACP_PID_FILE", &pid_path),
+    ]);
+    let tracker = ProcessTracker::new();
+    let cancel = CancellationToken::new();
+    let mut probe = Some(Box::pin(probe_model_thinking(
+        &config,
+        cwd.path(),
+        &tracker,
+        "deep",
+        Duration::from_secs(1),
+        &cancel,
+    )));
+    tokio::select! {
+        result = probe.as_mut().expect("probe future") => {
+            panic!("probe finished before cancellation: {result:?}");
+        }
+        () = wait_until(PATIENCE, "the model switch request", || {
+            model_log(&log).iter().any(|line| line == "deep")
+        }) => {}
+    }
+    cancel.cancel();
+    drop(probe.take());
+    wait_until(PATIENCE, "forced model restoration", || {
+        model_log(&log).iter().any(|line| line == "echo")
+    })
+    .await;
+    wait_until(PATIENCE, "session/delete after cancellation", || {
+        fs::read_to_string(&delete_log).is_ok_and(|text| text.trim().starts_with("echo-"))
+    })
+    .await;
+    tracker.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(
+        model_log(&log),
+        ["deep", "echo"],
+        "cancellation still forces restoration of the original model"
+    );
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .expect("probe pid file")
+        .trim()
+        .parse()
+        .expect("probe pid");
+    let raw = i32::try_from(pid).expect("pid fits i32");
+    let pid = rustix::process::Pid::from_raw(raw).expect("nonzero pid");
+    let result = rustix::process::test_kill_process(pid);
+    assert!(
+        matches!(result, Err(rustix::io::Errno::SRCH)),
+        "cancelled probe process {raw} was not reaped: {result:?}"
+    );
 }

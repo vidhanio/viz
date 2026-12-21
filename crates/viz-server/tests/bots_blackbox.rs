@@ -813,3 +813,66 @@ async fn child_finish_while_parent_busy_defers_wakeup_without_steering() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn unavailable_new_bot_home_creates_no_directory_or_thread_row() {
+    let extra = format!(
+        "{}[server.harnesses.missing]\nname = \"Missing fixture\"\n\
+         command = \"/nonexistent/viz-missing-bot-harness\"\n\n\
+         [bots.ghost]\nharness = \"missing\"\n",
+        echo_harness("")
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let snapshot = match rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    {
+        Response::WorkspaceSnapshot(snapshot) => snapshot,
+        other => panic!("expected snapshot: {other:?}"),
+    };
+    assert!(
+        snapshot.bots.iter().all(|bot| bot.handle != "ghost"),
+        "unavailable bot was skipped: {:?}",
+        snapshot.bots
+    );
+    assert!(
+        snapshot
+            .threads
+            .iter()
+            .all(|thread| thread.bot.as_deref() != Some("ghost")),
+        "no unvalidated bot home thread row was created"
+    );
+    let home = daemon.state.join("bots/ghost");
+    assert!(
+        !home.exists(),
+        "no unvalidated bot home directory was created at {}",
+        home.display()
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn existing_bot_home_is_kept_when_declaration_is_unavailable() {
+    let initial = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
+    let daemon = Daemon::new(&initial);
+    let (server, client) = daemon.start().await;
+    let keeper = home_thread(&client, "keeper").await;
+    server.shutdown().await;
+
+    daemon.write_config(&format!(
+        "{}[server.harnesses.missing]\nname = \"Missing fixture\"\n\
+         command = \"/nonexistent/viz-missing-bot-harness\"\n\n\
+         [bots.keeper]\nharness = \"missing\"\n",
+        echo_harness("")
+    ));
+    let (server, client) = daemon.start().await;
+    assert_eq!(
+        home_thread(&client, "keeper").await,
+        keeper,
+        "existing bot home is kept without validating creation-only declaration defaults"
+    );
+    server.shutdown().await;
+}

@@ -11,11 +11,24 @@ use viz_protocol::{
 
 use super::{
     HarnessCatalog, HarnessEntry, RefreshDone, RefreshResult, ResolvedSettings, SettingsError,
-    Slot, ThinkingSender,
+    Slot, ThinkingSender, merge_model_thinking, offered_models,
     resolve::{Resolution, invalid, resolve_entry, validate_thinking_knowledge},
 };
 
 const PROBE_CONCURRENCY: usize = 2;
+
+fn probe_error_state(error: ProbeError, has_ready: bool) -> (HarnessProbeState, bool) {
+    match error {
+        ProbeError::NeedsAuth(message) => (HarnessProbeState::NeedsAuth { message }, has_ready),
+        ProbeError::Retryable(message) | ProbeError::Unavailable(message) => {
+            if has_ready {
+                (HarnessProbeState::Stale { message }, true)
+            } else {
+                (HarnessProbeState::Unavailable { message }, false)
+            }
+        }
+    }
+}
 
 impl HarnessCatalog {
     /// Starts concurrent initial probes for every configured harness and
@@ -147,12 +160,13 @@ impl HarnessCatalog {
             result
         };
         if let Some(tx) = spawn {
+            let epoch = slot.state.borrow().epoch;
             Self::mark_probing(&slot);
             let catalog = self.clone();
             let id = id.to_owned();
             let slot = Arc::clone(&slot);
             self.inner.tasks.spawn(async move {
-                catalog.run_probe_task(id, slot, tx).await;
+                catalog.run_probe_task(id, slot, tx, epoch).await;
             });
         }
         loop {
@@ -166,30 +180,28 @@ impl HarnessCatalog {
     }
 
     fn mark_probing(slot: &Arc<Slot>) {
-        let current = slot.state.borrow().clone();
-        if matches!(current.info.probe_state, HarnessProbeState::Probing) {
-            return;
-        }
-        let mut next = current;
-        next.info.probe_state = HarnessProbeState::Probing;
-        let _sent = slot.state.send_replace(next);
+        slot.state.send_modify(|entry| {
+            if !matches!(entry.info.probe_state, HarnessProbeState::Probing) {
+                entry.info.probe_state = HarnessProbeState::Probing;
+            }
+        });
     }
 
-    async fn run_probe_task(&self, id: String, slot: Arc<Slot>, done: watch::Sender<bool>) {
+    async fn run_probe_task(
+        &self,
+        id: String,
+        slot: Arc<Slot>,
+        done: watch::Sender<bool>,
+        epoch: u64,
+    ) {
         let config = slot.config.clone();
         let cwd = self.inner.probe_root.join(&id);
         let settle = self.inner.timing.probe_settle;
         let processes = self.inner.processes.clone();
         let cancel = self.inner.cancel.clone();
-        let probe = viz_acp::probe_harness(&config, &cwd, &processes, settle);
-        let result = tokio::select! {
-            () = cancel.cancelled() => Err(ProbeError::Unavailable(
-                "server is shutting down".to_owned(),
-            )),
-            result = probe => result,
-        };
+        let result = viz_acp::probe_harness(&config, &cwd, &processes, settle, &cancel).await;
         if !cancel.is_cancelled() {
-            self.apply_probe_result(&slot, result);
+            self.apply_probe_result(&slot, result, epoch);
         }
         let _sent = done.send(true);
         {
@@ -205,44 +217,42 @@ impl HarnessCatalog {
         &self,
         slot: &Arc<Slot>,
         result: Result<viz_acp::ProbeSnapshot, ProbeError>,
+        epoch: u64,
     ) {
-        let current = slot.state.borrow().clone();
-        let mut next = current.clone();
-        match result {
-            Ok(snapshot) => {
-                next.info.capabilities = snapshot.capabilities;
-                next.info.options = snapshot.options;
-                next.info.commands = snapshot.commands;
-                next.info.model_thinking = snapshot.model_thinking;
-                next.info.probe_state = HarnessProbeState::Ready;
-                next.default_model = snapshot.default_model;
-                next.has_ready = true;
+        let mut changed = false;
+        slot.state.send_modify(|entry| {
+            if entry.epoch != epoch {
+                return;
             }
-            Err(error) => {
-                let (state, retain) = match error {
-                    ProbeError::NeedsAuth(message) => {
-                        (HarnessProbeState::NeedsAuth { message }, current.has_ready)
+            let before = entry.clone();
+            match result {
+                Ok(snapshot) => {
+                    let offered = offered_models(&snapshot.options);
+                    let previous = std::mem::take(&mut entry.info.model_thinking);
+                    entry.info.model_thinking =
+                        merge_model_thinking(&previous, snapshot.model_thinking, &offered);
+                    entry.info.capabilities = snapshot.capabilities;
+                    entry.info.options = snapshot.options;
+                    entry.info.commands = snapshot.commands;
+                    entry.info.probe_state = HarnessProbeState::Ready;
+                    entry.default_model = snapshot.default_model;
+                    entry.has_ready = true;
+                }
+                Err(error) => {
+                    let (state, retain) = probe_error_state(error, entry.has_ready);
+                    entry.info.probe_state = state;
+                    if !retain {
+                        entry.info.options.clear();
+                        entry.info.commands.clear();
+                        entry.info.capabilities = HarnessCapabilities::default();
+                        entry.info.model_thinking.clear();
+                        entry.default_model = None;
                     }
-                    ProbeError::Unavailable(message) => {
-                        if current.has_ready {
-                            (HarnessProbeState::Stale { message }, true)
-                        } else {
-                            (HarnessProbeState::Unavailable { message }, false)
-                        }
-                    }
-                };
-                next.info.probe_state = state;
-                if !retain {
-                    next.info.options.clear();
-                    next.info.commands.clear();
-                    next.info.capabilities = HarnessCapabilities::default();
-                    next.info.model_thinking.clear();
-                    next.default_model = None;
                 }
             }
-        }
-        let changed = next != current;
-        let _sent = slot.state.send_replace(next);
+            entry.epoch = entry.epoch.saturating_add(1);
+            changed = *entry != before;
+        });
         if changed {
             self.emit_changed();
         }
@@ -262,13 +272,8 @@ impl HarnessCatalog {
         let cwd = self.inner.probe_root.join(harness_id);
         let processes = self.inner.processes.clone();
         let cancel = self.inner.cancel.clone();
-        let probe = viz_acp::probe_model_thinking(&config, &cwd, &processes, model);
-        tokio::select! {
-            () = cancel.cancelled() => Err(ProbeError::Unavailable(
-                "server is shutting down".to_owned(),
-            )),
-            result = probe => result,
-        }
+        let settle = self.inner.timing.probe_settle;
+        viz_acp::probe_model_thinking(&config, &cwd, &processes, model, settle, &cancel).await
     }
 }
 
@@ -305,22 +310,28 @@ impl HarnessCatalog {
         match resolve_entry(&harness_id, &defaults, &entry, desired)? {
             Resolution::Admitted(resolved) => Ok(resolved),
             Resolution::NeedsDiscovery {
-                harness_id,
-                model,
-                effective,
+                harness_id, model, ..
             } => {
                 let knowledge = self.discover_thinking(&harness_id, &model).await?;
-                let thinking =
-                    effective
-                        .thinking
-                        .as_deref()
-                        .ok_or_else(|| SettingsError::Unavailable {
-                            harness: harness_id.clone(),
-                            message: "thinking discovery requested without a thinking level"
-                                .to_owned(),
+                let current = self.wait_ready(&harness_id, slot).await?;
+                match resolve_entry(&harness_id, &defaults, &current, desired)? {
+                    Resolution::Admitted(resolved) => Ok(resolved),
+                    Resolution::NeedsDiscovery {
+                        harness_id,
+                        model,
+                        effective,
+                    } => {
+                        let thinking = effective.thinking.as_deref().ok_or_else(|| {
+                            SettingsError::Unavailable {
+                                harness: harness_id.clone(),
+                                message: "thinking discovery requested without a thinking level"
+                                    .to_owned(),
+                            }
                         })?;
-                validate_thinking_knowledge(&harness_id, &model, thinking, &knowledge)?;
-                Ok(ResolvedSettings::new(harness_id, effective))
+                        validate_thinking_knowledge(&harness_id, &model, thinking, &knowledge)?;
+                        Ok(ResolvedSettings::new(harness_id, effective))
+                    }
+                }
             }
         }
     }
@@ -441,6 +452,10 @@ impl HarnessCatalog {
                         harness: harness_id.to_owned(),
                         message,
                     }),
+                    Err(ProbeError::Retryable(message)) => Err(SettingsError::Retryable {
+                        harness: harness_id.to_owned(),
+                        message,
+                    }),
                     Err(ProbeError::Unavailable(message)) => Err(SettingsError::Unavailable {
                         harness: harness_id.to_owned(),
                         message,
@@ -463,16 +478,23 @@ impl HarnessCatalog {
         model: String,
         key: (String, String),
     ) {
+        let epoch = self
+            .inner
+            .harnesses
+            .get(&harness_id)
+            .map_or(0, |slot| slot.state.borrow().epoch);
         let result = self.probe_model_thinking(&harness_id, &model).await;
         if let Ok(knowledge) = &result {
-            self.apply_model_thinking(&harness_id, &model, knowledge.clone());
+            self.apply_model_thinking(&harness_id, &model, knowledge.clone(), epoch);
+        }
+        {
+            let mut thinking = self
+                .inner
+                .thinking
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _removed = thinking.remove(&key);
         }
         let _sent = tx.send(Some(result));
-        let mut thinking = self
-            .inner
-            .thinking
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _removed = thinking.remove(&key);
     }
 }

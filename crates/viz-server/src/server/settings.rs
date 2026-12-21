@@ -58,6 +58,36 @@ pub(super) struct ServerSettings {
     pub(super) default_harness: Option<String>,
 }
 
+impl ServerSettings {
+    pub(super) fn validate_harness_ids(&self) -> Result<(), ServeError> {
+        for id in self.harnesses.keys() {
+            validate_harness_id(id)?;
+        }
+        if let Some(default) = &self.default_harness {
+            validate_harness_id(default)?;
+        }
+        Ok(())
+    }
+}
+
+/// Harness identifiers become a component of `$STATE/probe/<id>/`, so they
+/// must be a safe single path component.
+fn validate_harness_id(id: &str) -> Result<(), ServeError> {
+    let safe = !id.is_empty()
+        && id != "."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+        && !id.contains('\0');
+    if safe {
+        Ok(())
+    } else {
+        Err(ServeError::Refused(format!(
+            "invalid harness ID {id:?}: expected a safe path component"
+        )))
+    }
+}
+
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
@@ -104,5 +134,20 @@ impl EnvironmentId {
 
     pub(super) fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_harness_id;
+
+    #[test]
+    fn harness_ids_cannot_escape_the_probe_directory() {
+        for valid in ["echo", "claude-code", "codex_2", "a.b"] {
+            assert!(validate_harness_id(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", "/", "\\", "..", "../escape", "a/b", "a\\b", ".", "a..b"] {
+            assert!(validate_harness_id(invalid).is_err(), "{invalid:?}");
+        }
     }
 }

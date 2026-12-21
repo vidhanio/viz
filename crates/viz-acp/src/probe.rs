@@ -1,6 +1,6 @@
 //! Bounded ACP harness probes used to build and extend the harness catalog.
 
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs, future::Future, path::Path, time::Duration};
 
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, JsonRpcRequest,
@@ -39,6 +39,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 const QUIET_GRACE: Duration = Duration::from_millis(150);
 const MODEL_IDS: &[&str] = &["model"];
 const THINKING_IDS: &[&str] = &["thought_level", "reasoning_effort", "effort", "thinking"];
@@ -65,6 +66,9 @@ pub enum ProbeError {
     /// The harness requires authentication before it can open a session.
     #[error("harness requires authentication: {0}")]
     NeedsAuth(String),
+    /// A targeted probe transition was not applied; retrying may succeed.
+    #[error("{0}")]
+    Retryable(String),
     /// The harness could not be started or did not complete the probe.
     #[error("{0}")]
     Unavailable(String),
@@ -223,27 +227,33 @@ impl ProbeProcess {
 
     async fn settle(&mut self, settle_window: Duration) {
         // Treat facts already captured before settling as seen so only a
-        // fresh update extends the quiet window.
+        // fresh update extends the follow-up grace. The configured window is
+        // always honored in full; late updates may extend it by one bounded
+        // grace period so trailing updates are never cut off.
         let _ = self.options_rx.borrow_and_update();
         let _ = self.commands_rx.borrow_and_update();
-        let deadline = Instant::now() + settle_window;
-        let quiet = QUIET_GRACE.min(settle_window);
+        let start = Instant::now();
+        let hard_deadline = start + settle_window;
+        let mut deadline = hard_deadline;
+        let follow_up = QUIET_GRACE.min(settle_window);
+        let max_deadline = hard_deadline + follow_up;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let wait = remaining.min(quiet);
             let changed = tokio::select! {
                 changed = self.options_rx.changed() => changed.is_ok(),
                 changed = self.commands_rx.changed() => changed.is_ok(),
-                () = tokio::time::sleep(wait) => false,
+                () = tokio::time::sleep(remaining) => false,
             };
             if !changed {
                 break;
             }
             let _ = self.options_rx.borrow_and_update();
             let _ = self.commands_rx.borrow_and_update();
+            let now = Instant::now();
+            deadline = deadline.max((now + follow_up).min(max_deadline));
         }
     }
 
@@ -425,8 +435,41 @@ fn model_selection(options: &[SessionConfigOption]) -> Option<(String, String)> 
     Some((option.id.0.to_string(), select.current_value.0.to_string()))
 }
 
+fn cancelled_probe() -> ProbeError {
+    ProbeError::Unavailable("the probe was cancelled".to_owned())
+}
+
+async fn cancellable<T>(
+    cancel: &CancellationToken,
+    future: impl Future<Output = T>,
+) -> Result<T, ProbeError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancelled_probe()),
+        value = future => Ok(value),
+    }
+}
+
+async fn open_with_cancel(
+    config: &HarnessConfig,
+    cwd: &Path,
+    tracker: &ProcessTracker,
+    cancel: &CancellationToken,
+) -> Result<ProbeProcess, ProbeError> {
+    let open = open_probe(config, cwd, tracker);
+    tokio::pin!(open);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancelled_probe()),
+        result = &mut open => result,
+    }
+}
+
 /// Probes one harness and returns its capabilities, options, commands,
 /// default model, and default model thinking knowledge.
+///
+/// The probe runs inside a tracked task: cancelling `cancel` stops discovery
+/// cleanly while still deleting the probe session and draining teardown.
 ///
 /// # Errors
 ///
@@ -437,28 +480,48 @@ pub async fn probe_harness(
     cwd: &Path,
     tracker: &ProcessTracker,
     settle_window: Duration,
+    cancel: &CancellationToken,
 ) -> Result<ProbeSnapshot, ProbeError> {
-    let mut probe = open_probe(config, cwd, tracker).await?;
-    let result = probe_harness_inner(&mut probe, cwd, settle_window).await;
-    probe.shutdown().await;
-    result
+    let config = config.clone();
+    let cwd = cwd.to_path_buf();
+    let tracker = tracker.clone();
+    let cancel = cancel.clone();
+    let task = tracker.clone().spawn(async move {
+        let probe = match open_with_cancel(&config, &cwd, &tracker, &cancel).await {
+            Ok(probe) => probe,
+            Err(error) => return Err(error),
+        };
+        let mut probe = probe;
+        let result = probe_harness_inner(&mut probe, &cwd, settle_window, &cancel).await;
+        probe.shutdown().await;
+        result
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(error) => Err(ProbeError::Unavailable(format!(
+            "probe task failed: {error}"
+        ))),
+    }
 }
 
 async fn probe_harness_inner(
     probe: &mut ProbeProcess,
     cwd: &Path,
     settle_window: Duration,
+    cancel: &CancellationToken,
 ) -> Result<ProbeSnapshot, ProbeError> {
-    let (_, capabilities) = initialize(probe).await?;
+    let (_, capabilities) = cancellable(cancel, initialize(probe)).await??;
     probe.delete_session = capabilities.delete_session;
-    let response = probe
-        .call_timed(NewSessionRequest::new(cwd), "session/new")
-        .await?;
+    let response = cancellable(
+        cancel,
+        probe.call_timed(NewSessionRequest::new(cwd), "session/new"),
+    )
+    .await??;
     probe.session_id = Some(response.session_id);
     if let Some(options) = response.config_options {
         set_initial_options(probe, options);
     }
-    probe.settle(settle_window).await;
+    cancellable(cancel, probe.settle(settle_window)).await?;
     let raw_options = probe
         .options_rx
         .borrow_and_update()
@@ -481,74 +544,161 @@ async fn probe_harness_inner(
     })
 }
 
+async fn restore_model(
+    probe: &ProbeProcess,
+    option_id: String,
+    original: &str,
+) -> Result<(), String> {
+    let Some(session_id) = probe.session_id.clone() else {
+        return Ok(());
+    };
+    let request = SetSessionConfigOptionRequest::new(
+        session_id,
+        option_id,
+        SessionConfigOptionValue::value_id(original.to_owned()),
+    );
+    match tokio::time::timeout(RESTORE_TIMEOUT, probe.call(request)).await {
+        Ok(Ok(_response)) => Ok(()),
+        Ok(Err(error)) => Err(format!(
+            "harness rejected restoring the original model {original:?}: {error}"
+        )),
+        Err(_) => Err(format!(
+            "timed out restoring the original model {original:?}"
+        )),
+    }
+}
+
 /// Discovers the thinking choices of `model` by switching a probe session to
-/// it, then always attempts to restore the original model before closing.
+/// it, then always restores the original model before closing.
+///
+/// The lifecycle runs in a tracked task: cancelling `cancel` interrupts
+/// discovery and settle, but restoration, `session/delete`, and teardown
+/// still run bounded before the task finishes.
 ///
 /// # Errors
 ///
-/// Returns [`ProbeError::NeedsAuth`] when the harness requires sign-in and
+/// Returns [`ProbeError::NeedsAuth`] when the harness requires sign-in,
+/// [`ProbeError::Retryable`] when the harness did not activate `model`, and
 /// [`ProbeError::Unavailable`] when it cannot start or complete the probe.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a probe identifies its harness config, directory, process tracker, model, settle window, and cancellation token"
+)]
 pub async fn probe_model_thinking(
     config: &HarnessConfig,
     cwd: &Path,
     tracker: &ProcessTracker,
     model: &str,
+    settle_window: Duration,
+    cancel: &CancellationToken,
 ) -> Result<Knowledge<Vec<OptionChoice>>, ProbeError> {
-    let mut probe = open_probe(config, cwd, tracker).await?;
-    let mut restore: Option<(String, String)> = None;
-    let result = async {
-        let (_, capabilities) = initialize(&probe).await?;
-        probe.delete_session = capabilities.delete_session;
-        let response = probe
-            .call_timed(NewSessionRequest::new(cwd), "session/new")
-            .await?;
-        probe.session_id = Some(response.session_id.clone());
-        if let Some(options) = response.config_options {
-            probe.options_tx.send_replace(Some(options));
-        }
-        let (model_option_id, original_model) = {
-            let options = probe.options_rx.borrow().clone().unwrap_or_default();
-            model_selection(&options).ok_or_else(|| {
-                ProbeError::Unavailable("harness does not offer model selection".to_owned())
-            })?
+    let config = config.clone();
+    let cwd = cwd.to_path_buf();
+    let tracker = tracker.clone();
+    let model = model.to_owned();
+    let cancel = cancel.clone();
+    let task = tracker.clone().spawn(async move {
+        let mut probe = match open_with_cancel(&config, &cwd, &tracker, &cancel).await {
+            Ok(probe) => probe,
+            Err(error) => return Err(error),
         };
-        if original_model != model {
-            restore = Some((model_option_id.clone(), original_model));
-            let request = SetSessionConfigOptionRequest::new(
-                response.session_id.clone(),
-                model_option_id,
-                SessionConfigOptionValue::value_id(model.to_owned()),
-            );
-            let switched = probe
-                .call_timed(request, "session/set_config_option(model)")
-                .await?;
-            probe.options_tx.send_replace(Some(switched.config_options));
+        let mut restore: Option<(String, String)> = None;
+        let mut result = discover_model_thinking(
+            &mut probe,
+            &cwd,
+            &model,
+            settle_window,
+            &cancel,
+            &mut restore,
+        )
+        .await;
+        if let Some((option_id, original)) = restore {
+            match restore_model(&probe, option_id, &original).await {
+                Ok(()) => {}
+                Err(message) => {
+                    tracing::warn!(
+                        %model,
+                        %message,
+                        "could not restore the probe session's original model"
+                    );
+                    if result.is_ok() {
+                        result = Err(ProbeError::Unavailable(message));
+                    }
+                }
+            }
         }
-        probe.settle(Duration::from_millis(150)).await;
-        let raw_options = probe
+        probe.shutdown().await;
+        result
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(error) => Err(ProbeError::Unavailable(format!(
+            "probe task failed: {error}"
+        ))),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "discovery threads the live probe, model, timing, cancellation, and restoration state"
+)]
+async fn discover_model_thinking(
+    probe: &mut ProbeProcess,
+    cwd: &Path,
+    model: &str,
+    settle_window: Duration,
+    cancel: &CancellationToken,
+    restore: &mut Option<(String, String)>,
+) -> Result<Knowledge<Vec<OptionChoice>>, ProbeError> {
+    let (_, capabilities) = cancellable(cancel, initialize(probe)).await??;
+    probe.delete_session = capabilities.delete_session;
+    let response = cancellable(
+        cancel,
+        probe.call_timed(NewSessionRequest::new(cwd), "session/new"),
+    )
+    .await??;
+    let session_id = response.session_id;
+    probe.session_id = Some(session_id.clone());
+    if let Some(options) = response.config_options {
+        set_initial_options(probe, options);
+    }
+    cancellable(cancel, probe.settle(settle_window)).await?;
+    let (model_option_id, original_model) = {
+        let options = probe
             .options_rx
             .borrow_and_update()
             .clone()
             .unwrap_or_default();
-        let options: Vec<HarnessOption> = raw_options.iter().map(ToViz::to_viz).collect();
-        Ok(thinking_knowledge(&options))
-    }
-    .await;
-    if let Some((option_id, original)) = restore
-        && let Some(session_id) = probe.session_id.clone()
-    {
+        model_selection(&options).ok_or_else(|| {
+            ProbeError::Unavailable("harness does not offer model selection".to_owned())
+        })?
+    };
+    if original_model != model {
+        *restore = Some((model_option_id.clone(), original_model));
         let request = SetSessionConfigOptionRequest::new(
             session_id,
-            option_id,
-            SessionConfigOptionValue::value_id(original),
+            model_option_id,
+            SessionConfigOptionValue::value_id(model.to_owned()),
         );
-        if tokio::time::timeout(REQUEST_TIMEOUT, probe.call(request))
-            .await
-            .is_err()
-        {
-            tracing::debug!(%model, "timed out restoring the probe session's original model");
-        }
+        let switched = cancellable(
+            cancel,
+            probe.call_timed(request, "session/set_config_option(model)"),
+        )
+        .await??;
+        let _previous = probe.options_tx.send_replace(Some(switched.config_options));
     }
-    probe.shutdown().await;
-    result
+    cancellable(cancel, probe.settle(settle_window)).await?;
+    let raw_options = probe
+        .options_rx
+        .borrow_and_update()
+        .clone()
+        .unwrap_or_default();
+    let active_model = model_selection(&raw_options).map(|(_, value)| value);
+    if active_model.as_deref() != Some(model) {
+        return Err(ProbeError::Retryable(format!(
+            "harness did not activate model {model:?} (active: {active_model:?})"
+        )));
+    }
+    let options: Vec<HarnessOption> = raw_options.iter().map(ToViz::to_viz).collect();
+    Ok(thinking_knowledge(&options))
 }

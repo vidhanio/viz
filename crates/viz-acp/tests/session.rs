@@ -243,6 +243,19 @@ fn selected<'a>(options: &'a [HarnessOption], id: &str) -> Option<&'a str> {
         })
 }
 
+fn selected_bool(options: &[HarnessOption], id: &str) -> Option<bool> {
+    options
+        .iter()
+        .find(|option| option.id == id)
+        .and_then(|option| {
+            if let OptionKind::Boolean { value } = &option.kind {
+                Some(*value)
+            } else {
+                None
+            }
+        })
+}
+
 type TurnUsage = (Option<u64>, Option<u64>, Option<u64>);
 
 fn turn_usage(events: &[HarnessEvent]) -> TurnUsage {
@@ -1187,7 +1200,10 @@ async fn settings_are_reconciled_before_each_prompt() {
 
     let thread = ThreadSettings {
         thinking: Some("high".to_owned()),
-        options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
+        options: BTreeMap::from([
+            ("speed".to_owned(), OptionValue::Select("fast".to_owned())),
+            ("verbose".to_owned(), OptionValue::Boolean(true)),
+        ]),
         ..ThreadSettings::default()
     };
     let events = harnessed.turn_with("settings", thread).await;
@@ -1197,6 +1213,7 @@ async fn settings_are_reconciled_before_each_prompt() {
     );
     let options = last_options(&events);
     assert_eq!(selected(options, "speed"), Some("fast"));
+    assert_eq!(selected_bool(options, "verbose"), Some(true));
     assert_eq!(selected(options, "mode"), Some("full-access"));
 
     let echo = ThreadSettings {
@@ -1259,6 +1276,117 @@ async fn full_access_selects_a_legacy_session_mode_without_a_mode_option() {
     assert_eq!(
         text(&harnessed.turn("settings").await),
         "echo: mode=bypassPermissions model=echo thinking=-"
+    );
+}
+
+async fn live_harness(vars: &[&str]) -> Harnessed {
+    Harnessed::open(&fixture(vars), |setup| {
+        setup.system_prompt = Some("test system prompt".to_owned());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn rejected_full_access_selection_fails_the_turn() {
+    let mut harnessed = live_harness(&["VIZ_MOCK_ACP_REJECT_LIVE_OPTION=mode"]).await;
+    let events = harnessed.turn("settings").await;
+    assert!(
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message }
+                if message.contains("full-access")
+                    && message.contains("rejected")
+                    && message.contains("mode")
+        ),
+        "{events:#?}"
+    );
+    assert_eq!(text(&events), "", "no prompt runs without full access");
+}
+
+#[tokio::test]
+async fn ignored_full_access_selection_fails_the_turn() {
+    let mut harnessed = live_harness(&["VIZ_MOCK_ACP_IGNORE_LIVE_OPTION=mode"]).await;
+    let events = harnessed.turn("settings").await;
+    assert!(
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message }
+                if message.contains("full-access") && message.contains("did not confirm")
+        ),
+        "{events:#?}"
+    );
+    assert_eq!(
+        text(&events),
+        "",
+        "an unconfirmed mode never sends a prompt"
+    );
+}
+
+#[tokio::test]
+async fn harness_without_a_native_access_mode_still_succeeds() {
+    let mut harnessed = live_harness(&["VIZ_MOCK_ACP_NO_ACCESS_MODE=1"]).await;
+    let events = harnessed.turn("settings").await;
+    assert_eq!(text(&events), "echo: mode=ask model=echo thinking=-");
+    assert!(
+        notices(&events)
+            .iter()
+            .any(|notice| notice.contains("no full-access mode")),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn conflicting_generic_special_options_are_rejected_before_the_prompt() {
+    for option_id in [
+        "model",
+        "thinking",
+        "thought_level",
+        "reasoning_effort",
+        "effort",
+    ] {
+        let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
+        let thread = ThreadSettings {
+            model: Some("deep".to_owned()),
+            options: BTreeMap::from([(
+                option_id.to_owned(),
+                OptionValue::Select("echo".to_owned()),
+            )]),
+            ..ThreadSettings::default()
+        };
+        let events = harnessed.turn_with("settings", thread).await;
+        assert!(
+            matches!(
+                end(&events),
+                TurnEnd::Failed { message }
+                    if message.contains(option_id) && message.contains("generic options")
+            ),
+            "{option_id}: {events:#?}"
+        );
+        assert_eq!(text(&events), "", "{option_id} never reached the harness");
+    }
+}
+
+#[tokio::test]
+async fn a_later_mutation_cannot_silently_invalidate_an_earlier_setting() {
+    let mut harnessed = live_harness(&["VIZ_MOCK_ACP_SPEED_RESETS_MODEL=1"]).await;
+    let thread = ThreadSettings {
+        model: Some("deep".to_owned()),
+        options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
+        ..ThreadSettings::default()
+    };
+    let events = harnessed.turn_with("settings", thread).await;
+    assert!(
+        matches!(
+            end(&events),
+            TurnEnd::Failed { message }
+                if message.contains("model") && message.contains("did not confirm")
+        ),
+        "{events:#?}"
+    );
+    assert_eq!(
+        text(&events),
+        "",
+        "no prompt runs on silently reset settings"
     );
 }
 

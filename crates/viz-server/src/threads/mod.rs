@@ -29,6 +29,7 @@ mod idle;
 mod launch;
 mod registry;
 mod settle;
+mod steer;
 mod stream;
 mod waiters;
 

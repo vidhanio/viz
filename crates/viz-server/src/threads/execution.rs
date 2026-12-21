@@ -16,7 +16,7 @@ use super::{
     idle::{SessionGeneration, Warm},
     prepare_input, seed,
     stream::Block,
-    waiters::cancelled_outcome,
+    waiters::{cancelled_outcome, failed_outcome},
 };
 use crate::{
     catalog::ResolvedSettings,
@@ -731,6 +731,13 @@ impl Actor {
     pub(super) fn discard_pending_steer(&mut self, pending: &PendingSteer) {
         let turn_id = pending.turn_id.clone();
         let outcome = cancelled_outcome();
+        self.waiters.resolve_turn(&turn_id, &outcome);
+        self.remember_discarded(turn_id, outcome);
+    }
+
+    pub(super) fn fail_pending_steer(&mut self, pending: &PendingSteer, message: String) {
+        let turn_id = pending.turn_id.clone();
+        let outcome = failed_outcome(message);
         self.waiters.resolve_turn(&turn_id, &outcome);
         self.remember_discarded(turn_id, outcome);
     }

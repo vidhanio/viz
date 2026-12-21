@@ -99,38 +99,44 @@ impl Bots {
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         let root = ConfigRoot::resolve(explicit)?;
-        for (handle, declaration) in declarations.iter() {
-            match catalog
-                .resolve(declaration.harness.as_deref(), &declaration.settings)
-                .await
-            {
-                Ok(_resolved) => {}
-                Err(error @ SettingsError::Invalid { .. }) => {
-                    return Err(Error::bot(handle, error.to_string()));
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        bot = handle,
-                        %error,
-                        "bot harness is not ready; bot turns may fail until it is"
-                    );
-                }
-            }
-        }
         let existing = store.list_threads().await?;
         let (replies, events) = mpsc::channel(DELIVERY_CAPACITY);
         let mut by_handle = BTreeMap::new();
+        let mut active_handles = BTreeSet::new();
         for (handle, declaration) in declarations.iter() {
             let home = BotHome::new(state, handle);
-            home.prepare()
-                .await
-                .map_err(io_error(handle, "creating home directory"))?;
-            let thread = match existing
+            let thread = if let Some(summary) = existing
                 .iter()
                 .find(|summary| summary.bot.as_deref() == Some(handle))
             {
-                Some(summary) => summary.id.clone(),
-                None => create_home_thread(&store, handle, declaration, &home).await?,
+                // Existing homes keep their stored settings intact; turn
+                // claim validates them instead of creation-time defaults.
+                home.prepare()
+                    .await
+                    .map_err(io_error(handle, "creating home directory"))?;
+                summary.id.clone()
+            } else {
+                match catalog
+                    .resolve(declaration.harness.as_deref(), &declaration.settings)
+                    .await
+                {
+                    Ok(_resolved) => {}
+                    Err(error @ SettingsError::Invalid { .. }) => {
+                        return Err(Error::bot(handle, error.to_string()));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            bot = handle,
+                            %error,
+                            "skipping bot home creation: harness is not ready"
+                        );
+                        continue;
+                    }
+                }
+                home.prepare()
+                    .await
+                    .map_err(io_error(handle, "creating home directory"))?;
+                create_home_thread(&store, handle, declaration, &home).await?
             };
             let instructions = match &declaration.instructions {
                 Some(Instructions::Text(text)) => Some(text.clone()),
@@ -146,6 +152,7 @@ impl Bots {
                 .map(|settings| discord::Bridge::new(handle, settings))
                 .transpose()?
                 .flatten();
+            active_handles.insert(handle.to_owned());
             by_handle.insert(
                 handle.to_owned(),
                 Bot {
@@ -167,7 +174,7 @@ impl Bots {
             replies,
             timer_origin: tokio::time::Instant::now(),
         };
-        sync_schedules(&bots.store, &declarations, now_ms()).await?;
+        sync_schedules(&bots.store, &declarations, &active_handles, now_ms()).await?;
         Ok((bots, events))
     }
 
@@ -631,11 +638,15 @@ fn schedule_error(
 async fn sync_schedules(
     store: &Store,
     declarations: &Declarations,
+    active_handles: &BTreeSet<String>,
     now_ms: i64,
 ) -> Result<(), Error> {
     let mut desired = BTreeSet::new();
     let mut timers = Vec::new();
     for (handle, declaration) in declarations.iter() {
+        if !active_handles.contains(handle) {
+            continue;
+        }
         for schedule in &declaration.schedule {
             if schedule.name.trim().is_empty() {
                 return Err(Error::bot(handle, "schedule name must not be empty"));

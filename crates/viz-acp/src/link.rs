@@ -11,14 +11,15 @@ use agent_client_protocol::{
     },
 };
 use tokio::sync::{oneshot, watch};
-use viz_protocol::{NoticeLevel, ThreadSettings};
+use viz_protocol::{NoticeLevel, OptionValue, ThreadSettings};
 
 use crate::{
     ReconcileError,
     adapter::Inbound,
     settings::{
-        Selection, boolean_request, boolean_value, full_access_selection, has_full_access_mode,
-        is_mode_id, is_mode_option, model_option, select_details, select_request, thinking_option,
+        Selection, boolean_request, boolean_value, full_access_active, full_access_selection,
+        has_full_access_mode, is_reserved_option, is_reserved_option_id, model_option,
+        select_details, select_request, thinking_option,
     },
     turn::Inbox,
 };
@@ -103,15 +104,16 @@ impl Link {
 
     /// Applies `settings` to session `id`: model, thinking, custom options,
     /// then full access last. Every requested value must exist, be accepted,
-    /// and be reported active by the refreshed options; anything else fails
-    /// the turn before a prompt is sent. Full access is enforced after custom
-    /// options and can only be overridden by the harness itself, never by a
-    /// generic option.
+    /// and hold in the final reported options; anything else fails the turn
+    /// before a prompt is sent. Full access is enforced after custom options
+    /// and can only be overridden by the harness itself, never by a generic
+    /// option.
     pub async fn reconcile(
         &self,
         id: &SessionId,
         settings: &ThreadSettings,
     ) -> Result<(), ReconcileError> {
+        self.reject_reserved_options(settings)?;
         if let Some(model) = settings.model.as_deref() {
             self.reconcile_select(id, "model", model, model_option)
                 .await?;
@@ -123,20 +125,123 @@ impl Link {
         for (option_id, value) in &settings.options {
             self.reconcile_option(id, option_id, value).await?;
         }
+        self.reconcile_full_access(id).await?;
+        self.verify_reconciled(settings)
+    }
+
+    fn reject_reserved_options(&self, settings: &ThreadSettings) -> Result<(), ReconcileError> {
+        let options = self.reported.latest().unwrap_or_default();
+        for option_id in settings.options.keys() {
+            if is_reserved_option_id(option_id)
+                || options
+                    .iter()
+                    .any(|option| option.id.0.as_ref() == option_id && is_reserved_option(option))
+            {
+                return Err(ReconcileError::ForbiddenOption {
+                    option: option_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_full_access(&self, id: &SessionId) -> Result<(), ReconcileError> {
         let options = self.reported.latest().unwrap_or_default();
         let modes = self.reported.modes.borrow().clone();
-        if let Some(selection) = full_access_selection(id, &options, modes.as_ref())
-            && let Err(error) = self.apply(selection).await
+        let Some(selection) = full_access_selection(id, &options, modes.as_ref()) else {
+            if !has_full_access_mode(&options, modes.as_ref()) {
+                self.inbox.send(Inbound::Notice(
+                    NoticeLevel::Warning,
+                    "harness offers no full-access mode".to_owned(),
+                ));
+            }
+            return Ok(());
+        };
+        let (target, mode_option) = match &selection {
+            Selection::Option(request) => (
+                request
+                    .value
+                    .as_value_id()
+                    .map(|value| value.0.to_string())
+                    .unwrap_or_default(),
+                Some(request.config_id.0.to_string()),
+            ),
+            Selection::Mode(request) => (request.mode_id.0.to_string(), None),
+        };
+        self.apply(selection)
+            .await
+            .map_err(|error| ReconcileError::Rejected {
+                field: "full-access".to_owned(),
+                value: target.clone(),
+                message: error.to_string(),
+            })?;
+        let confirmed = mode_option.as_deref().map_or_else(
+            || {
+                let modes = self.reported.modes.borrow().clone();
+                modes.is_some_and(|modes| modes.current_mode_id.0.as_ref() == target)
+            },
+            |option_id| {
+                let refreshed = self.reported.latest().unwrap_or_default();
+                refreshed
+                    .iter()
+                    .find(|option| option.id.0.as_ref() == option_id)
+                    .and_then(select_details)
+                    .is_some_and(|(active, _)| active == target)
+            },
+        );
+        if confirmed {
+            Ok(())
+        } else {
+            Err(ReconcileError::Unconfirmed {
+                field: "full-access".to_owned(),
+                value: target,
+            })
+        }
+    }
+
+    fn verify_reconciled(&self, settings: &ThreadSettings) -> Result<(), ReconcileError> {
+        let options = self.reported.latest().unwrap_or_default();
+        if let Some(model) = settings.model.as_deref() {
+            let active = model_option(&options)
+                .and_then(select_details)
+                .map(|(value, _)| value);
+            confirm_value("model", model, active.as_deref())?;
+        }
+        if let Some(thinking) = settings.thinking.as_deref() {
+            let active = thinking_option(&options)
+                .and_then(select_details)
+                .map(|(value, _)| value);
+            confirm_value("thinking", thinking, active.as_deref())?;
+        }
+        for (option_id, desired) in &settings.options {
+            let field = format!("option {option_id:?}");
+            let active = options
+                .iter()
+                .find(|option| option.id.0.as_ref() == option_id);
+            let confirmed = match (active, desired) {
+                (Some(option), OptionValue::Select(value)) => {
+                    select_details(option).is_some_and(|(current, _)| current == *value)
+                }
+                (Some(option), OptionValue::Boolean(value)) => {
+                    boolean_value(option) == Some(*value)
+                }
+                (None, _) => false,
+            };
+            if !confirmed {
+                return Err(ReconcileError::Unconfirmed {
+                    field,
+                    value: option_text(desired),
+                });
+            }
+        }
+        let modes = self.reported.modes.borrow().clone();
+        if has_full_access_mode(&options, modes.as_ref())
+            && !full_access_active(&options, modes.as_ref())
         {
-            self.inbox.send(Inbound::Notice(
-                NoticeLevel::Warning,
-                format!("could not select the full-access mode: {error}"),
-            ));
-        } else if !has_full_access_mode(&options, modes.as_ref()) {
-            self.inbox.send(Inbound::Notice(
-                NoticeLevel::Warning,
-                "harness offers no full-access mode".to_owned(),
-            ));
+            return Err(ReconcileError::Unconfirmed {
+                field: "full-access".to_owned(),
+                value: "full-access".to_owned(),
+            });
         }
         Ok(())
     }
@@ -181,14 +286,7 @@ impl Link {
         let active = find(&refreshed)
             .and_then(select_details)
             .map(|(value, _)| value);
-        if active.as_deref() == Some(value) {
-            Ok(())
-        } else {
-            Err(ReconcileError::Unconfirmed {
-                field: field.to_owned(),
-                value: value.to_owned(),
-            })
-        }
+        confirm_value(field, value, active.as_deref())
     }
 
     #[expect(
@@ -199,10 +297,10 @@ impl Link {
         &self,
         id: &SessionId,
         option_id: &str,
-        desired: &viz_protocol::OptionValue,
+        desired: &OptionValue,
     ) -> Result<(), ReconcileError> {
-        if is_mode_id(option_id) {
-            return Err(ReconcileError::ForbiddenMode {
+        if is_reserved_option_id(option_id) {
+            return Err(ReconcileError::ForbiddenOption {
                 option: option_id.to_owned(),
             });
         }
@@ -217,13 +315,13 @@ impl Link {
                 reason: "harness does not offer this option".to_owned(),
             });
         };
-        if is_mode_option(option) {
-            return Err(ReconcileError::ForbiddenMode {
+        if is_reserved_option(option) {
+            return Err(ReconcileError::ForbiddenOption {
                 option: option_id.to_owned(),
             });
         }
         match desired {
-            viz_protocol::OptionValue::Select(value) => {
+            OptionValue::Select(value) => {
                 let Some((current, choices)) = select_details(option) else {
                     return Err(ReconcileError::Unsupported {
                         field,
@@ -263,7 +361,7 @@ impl Link {
                     })
                 }
             }
-            viz_protocol::OptionValue::Boolean(value) => {
+            OptionValue::Boolean(value) => {
                 let Some(current) = boolean_value(option) else {
                     return Err(ReconcileError::Unsupported {
                         field,
@@ -368,5 +466,23 @@ impl Link {
                 inbox.send(Inbound::Options(response.config_options.clone()));
             }
         }
+    }
+}
+
+fn option_text(value: &OptionValue) -> String {
+    match value {
+        OptionValue::Select(value) => value.clone(),
+        OptionValue::Boolean(value) => value.to_string(),
+    }
+}
+
+fn confirm_value(field: &str, value: &str, active: Option<&str>) -> Result<(), ReconcileError> {
+    if active == Some(value) {
+        Ok(())
+    } else {
+        Err(ReconcileError::Unconfirmed {
+            field: field.to_owned(),
+            value: value.to_owned(),
+        })
     }
 }

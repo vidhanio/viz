@@ -69,6 +69,25 @@ pub fn is_mode_option(option: &SessionConfigOption) -> bool {
         || is_mode_id(option.id.0.as_ref())
 }
 
+/// Whether `id` names a specialized model, thinking, or mode option that
+/// cannot be set through the generic options map.
+pub fn is_reserved_option_id(id: &str) -> bool {
+    MODEL_IDS.contains(&id) || THINKING_IDS.contains(&id) || MODE_IDS.contains(&id)
+}
+
+/// Whether `option` is a model, thinking, or mode option by category or
+/// fallback identifier and therefore cannot be set generically.
+pub fn is_reserved_option(option: &SessionConfigOption) -> bool {
+    matches!(
+        option.category,
+        Some(
+            SessionConfigOptionCategory::Model
+                | SessionConfigOptionCategory::ThoughtLevel
+                | SessionConfigOptionCategory::Mode
+        )
+    ) || is_reserved_option_id(option.id.0.as_ref())
+}
+
 /// The selected value and available choices of a select option.
 pub fn select_details(option: &SessionConfigOption) -> Option<(String, Vec<String>)> {
     let SessionConfigKind::Select(select) = &option.kind else {
@@ -186,6 +205,35 @@ pub fn has_full_access_mode(
             .available_modes
             .iter()
             .any(|mode| FULL_ACCESS_MODE_IDS.contains(&mode.id.0.as_ref()))
+    })
+}
+
+/// Whether a native full-access option or session mode is currently selected.
+pub fn full_access_active(
+    options: &[SessionConfigOption],
+    modes: Option<&SessionModeState>,
+) -> bool {
+    let selected_option = options
+        .iter()
+        .filter(|option| is_mode_option(option))
+        .any(|option| {
+            let SessionConfigKind::Select(select) = &option.kind else {
+                return false;
+            };
+            FULL_ACCESS_MODE_IDS.contains(&select.current_value.0.as_ref())
+                && choices(&select.options)
+                    .iter()
+                    .any(|choice| FULL_ACCESS_MODE_IDS.contains(&choice.value.0.as_ref()))
+        });
+    if selected_option {
+        return true;
+    }
+    modes.is_some_and(|modes| {
+        FULL_ACCESS_MODE_IDS.contains(&modes.current_mode_id.0.as_ref())
+            && modes
+                .available_modes
+                .iter()
+                .any(|mode| FULL_ACCESS_MODE_IDS.contains(&mode.id.0.as_ref()))
     })
 }
 

@@ -78,6 +78,14 @@ pub(super) const fn cancelled_outcome() -> WaitOutcome {
     }
 }
 
+pub(super) const fn failed_outcome(message: String) -> WaitOutcome {
+    WaitOutcome::Completed {
+        status: TurnOutcome::Failed,
+        answer: None,
+        error: Some(message),
+    }
+}
+
 pub(super) fn deliver<T>(sender: oneshot::Sender<T>, value: T) {
     if sender.send(value).is_err() {
         tracing::trace!("requester went away before receiving its reply");
@@ -344,15 +352,17 @@ impl Actor {
                 ));
             }
         }
-        let target_harness = patch.harness.clone().apply(current.summary.harness.clone());
-        let target_settings = patch
-            .settings
-            .clone()
-            .unwrap_or_else(|| current.summary.settings.clone());
-        self.settings
-            .catalog
-            .resolve(target_harness.as_deref(), &target_settings)
-            .await?;
+        if !matches!(patch.harness, Patch::Unchanged) || patch.settings.is_some() {
+            let target_harness = patch.harness.clone().apply(current.summary.harness.clone());
+            let target_settings = patch
+                .settings
+                .clone()
+                .unwrap_or_else(|| current.summary.settings.clone());
+            self.settings
+                .catalog
+                .resolve(target_harness.as_deref(), &target_settings)
+                .await?;
+        }
         let updated = self
             .store
             .update_thread(self.thread_id.clone(), patch)

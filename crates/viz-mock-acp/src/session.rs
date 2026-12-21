@@ -70,6 +70,7 @@ pub struct Server {
     model: String,
     effort: String,
     speed: String,
+    verbose: bool,
     mode: String,
     additional_dirs: Vec<PathBuf>,
     system_prompt: String,
@@ -95,6 +96,7 @@ impl Server {
             model: "echo".to_owned(),
             effort: "high".to_owned(),
             speed: "standard".to_owned(),
+            verbose: false,
             mode: mode.to_owned(),
             additional_dirs: Vec::new(),
             system_prompt: String::new(),
@@ -212,7 +214,7 @@ impl Server {
 
     fn config_options(&self) -> Vec<SessionConfigOption> {
         let mut options = Vec::new();
-        if !self.config.legacy_modes {
+        if !self.config.legacy_modes && !self.config.no_access_mode {
             options.push(
                 SessionConfigOption::select(
                     "mode",
@@ -251,6 +253,11 @@ impl Server {
             )
             .category(SessionConfigOptionCategory::Speed),
         );
+        options.push(SessionConfigOption::boolean(
+            "verbose",
+            "Verbose",
+            self.verbose,
+        ));
         if self.model == "deep" {
             options.push(
                 SessionConfigOption::select(
@@ -269,7 +276,7 @@ impl Server {
     }
 
     fn session_modes(&self) -> Option<SessionModeState> {
-        self.config.legacy_modes.then(|| {
+        (self.config.legacy_modes && !self.config.no_access_mode).then(|| {
             SessionModeState::new(
                 self.mode.clone(),
                 vec![
@@ -310,6 +317,14 @@ impl Server {
         }
         if self.config.needs_auth {
             return Err(Error::auth_required());
+        }
+        if let Some(gate) = &self.config.new_session_gate {
+            let started = format!("{}.started", gate.display());
+            fs::write(&started, "")
+                .map_err(|error| Error::new(-32603, format!("write open gate: {error}")))?;
+            while !gate.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         if request.system_prompt.is_some()
             && let Some(gate) = &self.config.crash_on_open
@@ -443,7 +458,8 @@ impl Server {
         {
             append_line(path, value.as_deref().unwrap_or_default())?;
         }
-        if self.live_sessions.contains(&request.session_id) {
+        let live = self.live_sessions.contains(&request.session_id);
+        if live {
             if request.config_id.0.as_ref() == "model"
                 && self
                     .config
@@ -470,6 +486,17 @@ impl Server {
                     format!("live session rejected option {}", request.config_id.0),
                 ));
             }
+            if self
+                .config
+                .ignore_live_option
+                .as_deref()
+                .is_some_and(|ignore| request.config_id.0.as_ref() == ignore)
+            {
+                return handled(
+                    SetSessionConfigOptionResponse::new(self.config_options()),
+                    Vec::new(),
+                );
+            }
         }
         if let Some(gate) = &self.config.config_gate {
             let started = format!("{}.started", gate.display());
@@ -478,6 +505,17 @@ impl Server {
             while !gate.exists() {
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+        if request.config_id.0.as_ref() == "model"
+            && !live
+            && let Some(marker) = &self.config.ignore_model_switch_once
+            && marker.exists()
+        {
+            let _removed = fs::remove_file(marker);
+            return handled(
+                SetSessionConfigOptionResponse::new(self.config_options()),
+                Vec::new(),
+            );
         }
         match request.config_id.0.as_ref() {
             "model" => {
@@ -499,6 +537,15 @@ impl Server {
                 if let Some(value) = value {
                     self.speed = value;
                 }
+                if self.config.speed_resets_model {
+                    "echo".clone_into(&mut self.model);
+                    "high".clone_into(&mut self.effort);
+                }
+            }
+            "verbose" => {
+                if let Some(value) = request.value.as_bool() {
+                    self.verbose = value;
+                }
             }
             "mode" if !self.config.legacy_modes => {
                 if let Some(value) = value {
@@ -514,7 +561,7 @@ impl Server {
     }
 
     fn set_mode(&mut self, request: &SetSessionModeRequest) -> Result<Handled, Error> {
-        if !self.config.legacy_modes {
+        if !self.config.legacy_modes || self.config.no_access_mode {
             return Err(Error::new(
                 -32601,
                 "unsupported ACP method: session/set_mode",
@@ -713,82 +760,5 @@ fn handled<T: Serialize>(response: T, after: Vec<AfterResponse>) -> Result<Handl
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_options_include_mode_model_speed_and_no_effort() {
-        let server = Server::new(MockConfig::default());
-        let options = server.config_options();
-        let ids = options
-            .iter()
-            .map(|option| option.id.0.as_ref())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, vec!["mode", "model", "speed"]);
-        assert!(
-            options
-                .iter()
-                .any(|option| option.category == Some(SessionConfigOptionCategory::Mode))
-        );
-        assert_eq!(server.settings_reply(), "mode=ask model=echo thinking=-");
-        assert_eq!(server.configured_reply(), "echo");
-    }
-
-    #[test]
-    fn deep_model_advertises_effort_and_summaries_follow_state() {
-        let mut server = Server::new(MockConfig::default());
-        server.model = "deep".to_owned();
-        server.effort = "low".to_owned();
-        let options = server.config_options();
-        let effort = options
-            .iter()
-            .find(|option| option.id.0.as_ref() == "effort")
-            .expect("effort option");
-        assert_eq!(
-            effort.category,
-            Some(SessionConfigOptionCategory::ThoughtLevel)
-        );
-        assert_eq!(server.settings_reply(), "mode=ask model=deep thinking=low");
-        assert_eq!(server.configured_reply(), "deep/low");
-    }
-
-    #[test]
-    fn legacy_modes_replace_the_mode_config_option() {
-        let config = MockConfig {
-            legacy_modes: true,
-            ..MockConfig::default()
-        };
-        let server = Server::new(config);
-        assert!(
-            server
-                .config_options()
-                .iter()
-                .all(|option| option.id.0.as_ref() != "mode")
-        );
-        let modes = server.session_modes().expect("legacy modes");
-        assert_eq!(modes.current_mode_id.0.as_ref(), "default");
-        assert_eq!(modes.available_modes.len(), 3);
-    }
-
-    #[test]
-    fn context_split_preserves_the_seed_prefix() {
-        let (seed, prompt) = split_context("earlier\n</context>\n\nnext");
-        assert_eq!(seed, "earlier\n</context>\n\n");
-        assert_eq!(prompt, "next");
-        let (seed, prompt) = split_context("plain");
-        assert_eq!(seed, "");
-        assert_eq!(prompt, "plain");
-    }
-
-    #[test]
-    fn option_values_use_wire_text() {
-        assert_eq!(
-            option_value_text(&SessionConfigOptionValue::value_id("deep")),
-            Some("deep".to_owned())
-        );
-        assert_eq!(
-            option_value_text(&SessionConfigOptionValue::boolean(true)),
-            Some("true".to_owned())
-        );
-    }
-}
+#[path = "session_tests.rs"]
+mod tests;
