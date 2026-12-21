@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Daemon, call, completed_answer_from, echo_harness, rpc_err, send_turn, wait_turn};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha384};
 use sqlx::{
     Row as _, SqlitePool,
     migrate::Migrator,
@@ -26,10 +26,11 @@ use viz_protocol::{
     methods,
 };
 
-const TAGGED_OPTIONS: &str = r#"{"thought_level":{"select":"high"},"mode":{"select":"plan"},"model":{"select":"echo"},"speed":{"select":"fast"},"verbose":{"boolean":true}}"#;
-const PLAIN_OPTIONS: &str = r#"{"effort":"low","mode":"plan","model":"echo","speed":{"select":"fast"},"verbose":{"boolean":true}}"#;
+const TAGGED_OPTIONS: &str = r#"{"thought_level":{"select":"high"},"mode":{"select":"plan"},"model":{"select":"deep"},"speed":{"select":"fast"},"verbose":{"boolean":true}}"#;
+const PLAIN_OPTIONS: &str = r#"{"effort":"low","mode":"plan","model":"deep","speed":{"select":"fast"},"verbose":{"boolean":true}}"#;
 const THINKING_OPTIONS: &str = r#"{"thinking":{"select":"medium"},"reasoning_effort":{"select":"low"},"fast":{"boolean":true},"mode":"full-access"}"#;
 const CASCADE_OPTIONS: &str = r#"{"reasoning_effort":{"select":"high"},"mode":{"select":"plan"},"model":{"select":"deep"},"speed":{"select":"fast"}}"#;
+const ORIGIN_MAIN_0001_SHA384: &str = "0ed5c90e2311bd1278c4eed8ba3f213e5ded77d6696ea12e85e5275a8e3757972491b6cd85eab4ea623246a41eb1b328";
 
 struct LegacyFixture {
     thread_tagged: ThreadId,
@@ -52,6 +53,15 @@ struct LegacyFixture {
     digest: String,
     cascade_digest: String,
     work: String,
+}
+
+struct PromotionCase {
+    id: ThreadId,
+    old_model: Option<&'static str>,
+    options: &'static str,
+    expected_model: Option<&'static str>,
+    expected_thinking: Option<&'static str>,
+    expected_options: &'static str,
 }
 
 struct MigratedThread {
@@ -127,13 +137,13 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-async fn connect(path: &Path) -> SqlitePool {
+async fn connect_with_foreign_keys(path: &Path, foreign_keys: bool) -> SqlitePool {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true)
+        .foreign_keys(foreign_keys)
         .busy_timeout(Duration::from_secs(5));
     SqlitePoolOptions::new()
         .max_connections(1)
@@ -142,8 +152,11 @@ async fn connect(path: &Path) -> SqlitePool {
         .expect("connect to test SQLite database")
 }
 
-async fn prepare_legacy_database(path: &Path, work_dir: &Path) -> LegacyFixture {
-    let pool = connect(path).await;
+async fn connect(path: &Path) -> SqlitePool {
+    connect_with_foreign_keys(path, true).await
+}
+
+async fn apply_legacy_0001_schema(pool: &SqlitePool) {
     let migration_dir = tempdir().expect("create legacy migration directory");
     fs::write(
         migration_dir.path().join("0001_schema.sql"),
@@ -153,10 +166,15 @@ async fn prepare_legacy_database(path: &Path, work_dir: &Path) -> LegacyFixture 
     let migrator = Migrator::new(migration_dir.path())
         .await
         .expect("resolve legacy 0001 migration");
-    migrator.run(&pool).await.expect("apply legacy 0001 schema");
+    migrator.run(pool).await.expect("apply legacy 0001 schema");
+    drop(migration_dir);
+}
+
+async fn prepare_legacy_database(path: &Path, work_dir: &Path) -> LegacyFixture {
+    let pool = connect(path).await;
+    apply_legacy_0001_schema(&pool).await;
     let fixture = seed_legacy_rows(&pool, work_dir).await;
     pool.close().await;
-    drop(migration_dir);
     fixture
 }
 
@@ -1214,4 +1232,278 @@ async fn migrates_origin_main_database_losslessly() {
     server.shutdown().await;
 
     assert_migrated_database(&database, &fixture, &first_turn.id, &second_turn.id).await;
+}
+
+#[test]
+fn origin_main_0001_schema_checksum_is_pinned() {
+    let checksum = hex::encode(Sha384::digest(include_bytes!(
+        "../migrations/0001_schema.sql"
+    )));
+    assert_eq!(
+        checksum, ORIGIN_MAIN_0001_SHA384,
+        "0001_schema.sql must remain byte-identical to origin/main"
+    );
+}
+
+#[tokio::test]
+async fn promotes_legacy_model_and_skips_blank_option_candidates() {
+    let dir = tempdir().expect("create migration test directory");
+    let database = dir.path().join("legacy.sqlite");
+    let pool = connect_with_foreign_keys(&database, false).await;
+    apply_legacy_0001_schema(&pool).await;
+
+    let cases = vec![
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: None,
+            options: r#"{"model":{"select":"deep"}}"#,
+            expected_model: Some("deep"),
+            expected_thinking: None,
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: Some("base"),
+            options: r#"{"model":{"select":"override"}}"#,
+            expected_model: Some("override"),
+            expected_thinking: None,
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: Some("base"),
+            options: r#"{"model":""}"#,
+            expected_model: Some("base"),
+            expected_thinking: None,
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: Some("base"),
+            options: r#"{"model":" \t\n "}"#,
+            expected_model: Some("base"),
+            expected_thinking: None,
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: None,
+            options: r#"{"model":"PlainModel"}"#,
+            expected_model: Some("PlainModel"),
+            expected_thinking: None,
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: Some("BaseModel"),
+            options: r#"{"model":{"select":"   "},"thinking":"","effort":"high"}"#,
+            expected_model: Some("BaseModel"),
+            expected_thinking: Some("high"),
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: None,
+            options: r#"{"thinking":"","effort":"high"}"#,
+            expected_model: None,
+            expected_thinking: Some("high"),
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: None,
+            options: r#"{"thinking":{"boolean":true},"effort":{"select":"medium"}}"#,
+            expected_model: None,
+            expected_thinking: Some("medium"),
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: None,
+            options: r#"{"thinking":null,"thought_level":"low"}"#,
+            expected_model: None,
+            expected_thinking: Some("low"),
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: None,
+            options: r#"{"thinking":"  ","reasoning_effort":"HighCase"}"#,
+            expected_model: None,
+            expected_thinking: Some("HighCase"),
+            expected_options: "{}",
+        },
+        PromotionCase {
+            id: ThreadId::new(),
+            old_model: Some("fallback"),
+            options: r#"{"model":{"boolean":true},"thinking":42,"mode":{"select":"plan"},"speed":{"select":"fast"}}"#,
+            expected_model: Some("fallback"),
+            expected_thinking: None,
+            expected_options: r#"{"speed":{"select":"fast"}}"#,
+        },
+    ];
+
+    for case in &cases {
+        sqlx::query(
+            "INSERT INTO threads
+             (id, title, repo, cwd, worktree, harness, model, options_json, permissions,
+              session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)
+             VALUES (?, ?, '/repo', '/cwd', NULL, 'echo', ?, ?, 'ask',
+                     NULL, NULL, NULL, NULL, 0, 0, 1, 1)",
+        )
+        .bind(case.id.as_str())
+        .bind(case.id.as_str())
+        .bind(case.old_model)
+        .bind(case.options)
+        .execute(&pool)
+        .await
+        .expect("insert promotion case thread");
+    }
+
+    let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let migrator = Migrator::new(migrations_dir.as_path())
+        .await
+        .expect("resolve workspace migrations");
+    migrator.run(&pool).await.expect("apply migration 0002");
+
+    for case in &cases {
+        let row = load_thread(&pool, &case.id)
+            .await
+            .expect("load migrated promotion case");
+        assert_eq!(
+            row.model.as_deref(),
+            case.expected_model,
+            "model for {}",
+            case.options
+        );
+        assert_eq!(
+            row.thinking.as_deref(),
+            case.expected_thinking,
+            "thinking for {}",
+            case.options
+        );
+        assert_eq!(
+            row.options_json, case.expected_options,
+            "options_json for {}",
+            case.options
+        );
+    }
+    let violations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+        .fetch_one(&pool)
+        .await
+        .expect("check foreign keys after option migration");
+    assert_eq!(violations, 0);
+    let versions: Vec<i64> = sqlx::query("SELECT version FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(&pool)
+        .await
+        .expect("read migration versions")
+        .iter()
+        .map(|row| row.get("version"))
+        .collect();
+    assert_eq!(versions, vec![1_i64, 2]);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn failed_0002_migration_rolls_back_atomically() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir_all(&work).expect("create work directory");
+    let database = daemon.state.join("test/viz.sqlite");
+    fs::create_dir_all(database.parent().expect("database parent"))
+        .expect("create state directory");
+    let fixture = prepare_legacy_database(&database, &work).await;
+
+    let pool = connect_with_foreign_keys(&database, false).await;
+    let missing_thread = ThreadId::new();
+    sqlx::query(
+        "INSERT INTO attachments (thread_id, digest, mime, name, data)
+         VALUES (?, 'dangling', 'application/octet-stream', 'orphan.bin', x'00')",
+    )
+    .bind(missing_thread.as_str())
+    .execute(&pool)
+    .await
+    .expect("insert dangling legacy attachment");
+    pool.close().await;
+
+    let error = viz_server::Server::start(Some(&daemon.config))
+        .await
+        .expect_err("dangling foreign key must fail migration 0002");
+    let message = error.to_string();
+    assert!(message.contains("applying SQLite migrations"), "{message}");
+
+    let pool = connect(&database).await;
+    let versions: Vec<i64> = sqlx::query("SELECT version FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(&pool)
+        .await
+        .expect("read rollback migration versions")
+        .iter()
+        .map(|row| row.get("version"))
+        .collect();
+    assert_eq!(versions, vec![1_i64], "version 2 must not be recorded");
+
+    let columns = sqlx::query("SELECT name FROM pragma_table_info('threads')")
+        .fetch_all(&pool)
+        .await
+        .expect("inspect rolled-back threads columns");
+    let names: Vec<String> = columns.iter().map(|row| row.get("name")).collect();
+    assert!(names.iter().any(|name| name == "permissions"));
+    assert!(!names.iter().any(|name| name == "thinking"));
+
+    let scratch_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name IN ('threads_new', 'turns_new')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count scratch rebuilt tables");
+    assert_eq!(scratch_tables, 0);
+    let turns_queue: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'turns_queue'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count rolled-back turns_queue index");
+    assert_eq!(turns_queue, 1);
+
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM turns WHERE id = ? AND status = 'queued' AND ended_at IS NULL",
+    )
+    .bind(fixture.turn_queued.as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("read rolled-back queued turn");
+    assert_eq!(queued, 1);
+    let tagged =
+        sqlx::query("SELECT title, model, options_json, permissions FROM threads WHERE id = ?")
+            .bind(fixture.thread_tagged.as_str())
+            .fetch_one(&pool)
+            .await
+            .expect("read rolled-back tagged thread");
+    assert_eq!(tagged.get::<String, _>("title"), "Tagged legacy thread");
+    assert_eq!(
+        tagged.get::<Option<String>, _>("model").as_deref(),
+        Some("deep")
+    );
+    assert_eq!(tagged.get::<String, _>("options_json"), TAGGED_OPTIONS);
+    assert_eq!(tagged.get::<String, _>("permissions"), "allow");
+
+    let turns_sequence: i64 =
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'turns'")
+            .fetch_one(&pool)
+            .await
+            .expect("read rolled-back turns sequence");
+    assert_eq!(turns_sequence, 11);
+    let entries_sequence: i64 =
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'entries'")
+            .fetch_one(&pool)
+            .await
+            .expect("read rolled-back entries sequence");
+    assert_eq!(entries_sequence, 20);
+    let attachments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments")
+        .fetch_one(&pool)
+        .await
+        .expect("count rolled-back attachments");
+    assert_eq!(attachments, 3);
+    pool.close().await;
 }

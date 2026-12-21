@@ -111,6 +111,7 @@ impl Store {
     /// Returns [`StoreError`] if the database cannot be opened or migrated.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        Self::migrate(path).await?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -126,13 +127,51 @@ impl Store {
                 path: path.to_owned(),
                 source,
             })?;
-        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+        Ok(Self { pool })
+    }
+
+    /// Applies migrations on a dedicated single connection with foreign key
+    /// enforcement disabled, before the runtime pool opens with enforcement
+    /// enabled.
+    async fn migrate(path: &Path) -> Result<(), StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(false)
+            .busy_timeout(BUSY_TIMEOUT);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(|source| StoreError::Open {
+                path: path.to_owned(),
+                source,
+            })?;
+        let result = Self::apply_migrations(path, &pool).await;
+        pool.close().await;
+        result
+    }
+
+    async fn apply_migrations(path: &Path, pool: &SqlitePool) -> Result<(), StoreError> {
+        if let Err(error) = sqlx::migrate!("./migrations").run(pool).await {
             if StoreError::is_schema_mismatch(&error) {
                 return Err(StoreError::schema_mismatch(path));
             }
             return Err(StoreError::Migrate(error));
         }
-        Ok(Self { pool })
+        // `PRAGMA foreign_key_check` must report no violations after migrating.
+        let violations: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM pragma_foreign_key_check")
+            .fetch_one(pool)
+            .await?;
+        if violations != 0 {
+            return Err(StoreError::Corrupt(format!(
+                "database at {} has {violations} foreign key violation(s) after migration",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 }
 

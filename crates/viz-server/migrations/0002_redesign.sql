@@ -1,14 +1,10 @@
--- no-transaction
 -- 0002: upgrade deployed origin/main databases to the redesigned schema.
 --
--- SQLx wraps migrations in a transaction unless the first line is
--- `-- no-transaction`. SQLite silently ignores `PRAGMA foreign_keys = OFF`
--- inside a transaction, so foreign keys are disabled before BEGIN, the tables
--- are rebuilt, and referential integrity is re-checked before COMMIT.
-
-PRAGMA foreign_keys = OFF;
-
-BEGIN IMMEDIATE;
+-- SQLx runs this migration and its `_sqlx_migrations` bookkeeping together in
+-- one SQLite transaction. `Store::open` runs migrations on a dedicated single
+-- connection with foreign key enforcement disabled so rebuilding referenced
+-- tables cannot fire cascades. Any failed statement or foreign key guard rolls
+-- back the schema, data, and version-2 bookkeeping row atomically.
 
 -- Preserve the AUTOINCREMENT high-water mark for `turns` across its rebuild.
 CREATE TEMP TABLE migration_sequence (
@@ -51,7 +47,39 @@ SELECT
     cwd,
     worktree,
     harness,
-    model,
+    -- A legacy generic `model` option was applied after `threads.model` by the
+    -- old session, so a non-blank valid option value takes precedence.
+    COALESCE(
+        CASE
+            WHEN json_valid(options_json) AND json_type(options_json) = 'object' THEN (
+                SELECT CASE
+                    WHEN entry.type = 'text' THEN entry.value
+                    ELSE json_extract(entry.value, '$.select')
+                END
+                FROM json_each(options_json) AS entry
+                WHERE entry.key = 'model'
+                  AND (
+                      (
+                          entry.type = 'text'
+                          AND length(trim(
+                              entry.value,
+                              char(9) || char(10) || char(11) || char(12) || char(13) || ' '
+                          )) > 0
+                      )
+                      OR (
+                          entry.type = 'object'
+                          AND json_type(entry.value, '$.select') = 'text'
+                          AND length(trim(
+                              json_extract(entry.value, '$.select'),
+                              char(9) || char(10) || char(11) || char(12) || char(13) || ' '
+                          )) > 0
+                      )
+                  )
+                LIMIT 1
+            )
+        END,
+        model
+    ),
     CASE
         WHEN json_valid(options_json) AND json_type(options_json) = 'object' THEN (
             SELECT CASE
@@ -61,8 +89,21 @@ SELECT
             FROM json_each(options_json) AS entry
             WHERE entry.key IN ('thinking', 'thought_level', 'reasoning_effort', 'effort')
               AND (
-                  entry.type = 'text'
-                  OR (entry.type = 'object' AND json_type(entry.value, '$.select') = 'text')
+                  (
+                      entry.type = 'text'
+                      AND length(trim(
+                          entry.value,
+                          char(9) || char(10) || char(11) || char(12) || char(13) || ' '
+                      )) > 0
+                  )
+                  OR (
+                      entry.type = 'object'
+                      AND json_type(entry.value, '$.select') = 'text'
+                      AND length(trim(
+                          json_extract(entry.value, '$.select'),
+                          char(9) || char(10) || char(11) || char(12) || char(13) || ' '
+                      )) > 0
+                  )
               )
             ORDER BY CASE entry.key
                 WHEN 'thinking' THEN 1
@@ -149,7 +190,7 @@ FROM migration_sequence
 WHERE name = 'turns'
   AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'turns');
 
--- Abort before COMMIT if a rebuild left any dangling foreign key.
+-- Abort before SQLx commits if a rebuild left any dangling foreign key.
 CREATE TEMP TABLE migration_fk_check (
     ok INTEGER NOT NULL CHECK (ok = 1)
 ) STRICT;
@@ -162,9 +203,3 @@ END;
 
 DROP TABLE migration_fk_check;
 DROP TABLE migration_sequence;
-
-COMMIT;
-
-PRAGMA foreign_keys = ON;
-
-PRAGMA foreign_key_check;
