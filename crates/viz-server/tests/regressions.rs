@@ -195,6 +195,18 @@ fn wait_for_file(path: &Path) {
     }
 }
 
+async fn wait_for_file_async(path: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "file did not appear: {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -1032,8 +1044,8 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
             "stalled alpha home delayed beta child completion"
         );
         assert!(
-            !task_result_present(&client, &alpha).await,
-            "alpha wakeup must remain blocked until its commit finishes"
+            !wakeup_prompt_present(&client, &alpha).await,
+            "alpha child wakeup must remain blocked until its commit finishes"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1041,7 +1053,7 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
     fs::write(&gate, "go").expect("release alpha commit");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if task_result_present(&client, &alpha).await {
+        if wakeup_prompt_present(&client, &alpha).await {
             break;
         }
         assert!(
@@ -1068,6 +1080,25 @@ async fn task_result_present(client: &Client, id: &ThreadId) -> bool {
         matches!(
             &entry.data,
             EntryData::TaskResult { child, .. } if !child.thread_id.as_str().is_empty()
+        )
+    })
+}
+
+async fn wakeup_prompt_present(client: &Client, id: &ThreadId) -> bool {
+    let Ok(Response::Entries(viz_protocol::EntryPage { entries, .. })) = client
+        .call_raw(Request::ThreadEntries(methods::ThreadEntries {
+            id: id.clone(),
+            cursor: EntryCursor::Latest,
+            limit: Some(50),
+        }))
+        .await
+    else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            EntryData::Prompt { text, .. } if text.starts_with("Subagent ")
         )
     })
 }
@@ -1376,5 +1407,394 @@ async fn usage_redaction_last_good_and_provider_classifications() {
         "null account: {:?}",
         codex.status
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one overlapping parent, child, and new-send workflow reads in order"
+)]
+async fn overlapping_child_parent_completion_and_new_send_do_not_deadlock() {
+    let extra = format!(
+        "{}[bots.keeper]\nharness = \"echo\"\n",
+        harness_toml("echo"),
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    else {
+        panic!("expected snapshot");
+    };
+    let home = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "keeper")
+        .expect("keeper")
+        .home_thread
+        .clone();
+    let parent_gate = daemon.root.join("overlap-parent");
+    let child_gate = daemon.root.join("overlap-child");
+    let parent_prompt = format!("hold {}", parent_gate.display());
+    let parent_turn = send(&client, &home, &parent_prompt).await;
+    wait_for_file_async(&PathBuf::from(format!("{}.started", parent_gate.display()))).await;
+    let Response::Child(child) = rpc_ok(
+        &client,
+        Request::AgentSpawn(methods::AgentSpawn {
+            parent_id: home.clone(),
+            prompt: format!("hold {}", child_gate.display()),
+            title: Some("Overlap Child".to_owned()),
+            env: None,
+            worktree: viz_protocol::WorktreeMode::Inherit,
+            harness: Some("echo".to_owned()),
+            settings: ThreadSettings::default(),
+            dedup_key: None,
+        }),
+    )
+    .await
+    else {
+        panic!("expected child");
+    };
+    wait_for_file_async(&PathBuf::from(format!("{}.started", child_gate.display()))).await;
+
+    fs::write(&parent_gate, "go").expect("release parent");
+    fs::write(&child_gate, "go").expect("release child");
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.call_raw(Request::ThreadSend(methods::ThreadSend {
+            id: home.clone(),
+            text: "overlap send".to_owned(),
+            attachments: Vec::<AttachmentInput>::new(),
+            turn_id: None,
+        })),
+    )
+    .await
+    .expect("new send did not deadlock")
+    .expect("new send response");
+    let Response::Send(outcome) = response else {
+        panic!("expected send response: {response:?}");
+    };
+    let new_turn = match outcome {
+        SendOutcome::Started(turn) => turn.id,
+        SendOutcome::Steering { turn_id } => turn_id,
+    };
+    let parent_outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.call_raw(Request::ThreadWaitTurn(methods::ThreadWaitTurn {
+            id: home.clone(),
+            turn_id: parent_turn,
+            timeout_ms: Some(20_000),
+        })),
+    )
+    .await
+    .expect("parent wait did not deadlock")
+    .expect("parent wait response");
+    let Response::Wait {
+        outcome: parent_outcome,
+    } = parent_outcome
+    else {
+        panic!("expected parent wait: {parent_outcome:?}");
+    };
+    assert!(
+        matches!(
+            parent_outcome,
+            WaitOutcome::Completed {
+                status: viz_protocol::TurnOutcome::Completed | viz_protocol::TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "parent outcome: {parent_outcome:?}"
+    );
+    let child_outcome = rpc_ok(
+        &client,
+        Request::ThreadWait(methods::ThreadWait {
+            id: child.child.thread_id,
+            timeout_ms: Some(20_000),
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            child_outcome,
+            Response::Wait {
+                outcome: WaitOutcome::Completed {
+                    status: viz_protocol::TurnOutcome::Completed,
+                    ..
+                }
+            }
+        ),
+        "child outcome: {child_outcome:?}"
+    );
+    let Response::Wait {
+        outcome: new_outcome,
+    } = rpc_ok(
+        &client,
+        Request::ThreadWaitTurn(methods::ThreadWaitTurn {
+            id: home.clone(),
+            turn_id: new_turn,
+            timeout_ms: Some(20_000),
+        }),
+    )
+    .await
+    else {
+        panic!("expected new turn wait");
+    };
+    assert!(
+        matches!(
+            new_outcome,
+            WaitOutcome::Completed {
+                status: viz_protocol::TurnOutcome::Completed,
+                answer: Some(ref answer),
+                ..
+            } if answer.ends_with("overlap send")
+        ),
+        "new turn outcome: {new_outcome:?}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let entries = match rpc_ok(
+            &client,
+            Request::ThreadEntries(methods::ThreadEntries {
+                id: home.clone(),
+                cursor: EntryCursor::Latest,
+                limit: Some(100),
+            }),
+        )
+        .await
+        {
+            Response::Entries(page) => page.entries,
+            other => panic!("expected entries: {other:?}"),
+        };
+        if entries.iter().any(|entry| {
+            matches!(
+                &entry.data,
+                EntryData::Text { text } if text.contains("Overlap Child")
+            )
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "child wakeup never completed on the bot home"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one controlled settlement window exercises wait, update, and harness exit"
+)]
+async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
+    let extra = format!(
+        "{}[bots.keeper]\nharness = \"echo\"\n",
+        harness_toml("echo"),
+    );
+    let daemon = Daemon::new(&extra);
+    let (server, client) = daemon.start().await;
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    else {
+        panic!("expected snapshot");
+    };
+    let home = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "keeper")
+        .expect("keeper")
+        .home_thread
+        .clone();
+    let initial = completed_answer(&client, &home, "session-id").await;
+    let session = session_id(&initial);
+    let pid: u32 = session
+        .strip_prefix("echo-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|pid| pid.parse().ok())
+        .expect("harness pid in session id");
+    let home_path = daemon.state.join("bots/keeper");
+    for args in [
+        vec![
+            "init".to_owned(),
+            "--quiet".to_owned(),
+            "--initial-branch=main".to_owned(),
+        ],
+        vec![
+            "config".to_owned(),
+            "user.name".to_owned(),
+            "Test".to_owned(),
+        ],
+        vec![
+            "config".to_owned(),
+            "user.email".to_owned(),
+            "test@example.com".to_owned(),
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&home_path)
+            .args(&args)
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {args:?}");
+    }
+    let gate = daemon.root.join("settlement-gate");
+    let started = daemon.root.join("settlement-started");
+    let filter = daemon.root.join("settlement-filter.sh");
+    fs::write(
+        &filter,
+        format!(
+            "#!/bin/sh\ntouch {started:?}\nwhile [ ! -f {gate:?} ]; \
+             do sleep 0.01; done\ncat\n"
+        ),
+    )
+    .expect("filter");
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&home_path)
+        .args(["config", "filter.stall.clean"])
+        .arg(&filter)
+        .status()
+        .expect("git config");
+    assert!(status.success());
+    fs::write(home_path.join(".gitattributes"), "MEMORY.md filter=stall\n").expect("gitattributes");
+
+    let hold = daemon.root.join("settlement-hold");
+    let parent_turn = send(&client, &home, &format!("hold {}", hold.display())).await;
+    wait_for_file_async(&PathBuf::from(format!("{}.started", hold.display()))).await;
+    fs::write(home_path.join("MEMORY.md"), "settlement memory\n").expect("memory write");
+    let steer_id = TurnId::new();
+    let pending = rpc_ok(
+        &client,
+        Request::ThreadSend(methods::ThreadSend {
+            id: home.clone(),
+            text: "pending settlement".to_owned(),
+            attachments: Vec::new(),
+            turn_id: Some(steer_id.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        pending,
+        Response::Send(SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        })
+    );
+    fs::write(&hold, "go").expect("release hold");
+    let Response::Wait {
+        outcome: parent_outcome,
+    } = rpc_ok(
+        &client,
+        Request::ThreadWaitTurn(methods::ThreadWaitTurn {
+            id: home.clone(),
+            turn_id: parent_turn,
+            timeout_ms: Some(20_000),
+        }),
+    )
+    .await
+    else {
+        panic!("expected parent turn wait");
+    };
+    assert!(matches!(
+        parent_outcome,
+        WaitOutcome::Completed {
+            status: viz_protocol::TurnOutcome::Completed,
+            ..
+        }
+    ));
+    wait_for_file_async(&started).await;
+
+    let wait_client = client.clone();
+    let wait_home = home.clone();
+    let mut thread_wait = tokio::spawn(async move {
+        wait_client
+            .call_raw(Request::ThreadWait(methods::ThreadWait {
+                id: wait_home,
+                timeout_ms: Some(20_000),
+            }))
+            .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut thread_wait)
+            .await
+            .is_err(),
+        "thread.wait must stay pending while a deferred steer is settling"
+    );
+    let denied = rpc_err(
+        &client,
+        Request::ThreadUpdate(methods::ThreadUpdate {
+            id: home.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Set("other".to_owned()),
+            settings: None,
+        }),
+    )
+    .await;
+    assert_eq!(denied.code, ErrorCode::Conflict, "{denied}");
+
+    let steer_client = client.clone();
+    let steer_home = home.clone();
+    let steer_turn = steer_id.clone();
+    let steer_wait = tokio::spawn(async move {
+        steer_client
+            .call_raw(Request::ThreadWaitTurn(methods::ThreadWaitTurn {
+                id: steer_home,
+                turn_id: steer_turn,
+                timeout_ms: Some(20_000),
+            }))
+            .await
+    });
+    let status = std::process::Command::new("kill")
+        .arg("-9")
+        .arg(pid.to_string())
+        .status()
+        .expect("kill harness");
+    assert!(status.success());
+    let steer_response = tokio::time::timeout(Duration::from_secs(10), steer_wait)
+        .await
+        .expect("pending steer waiter woke after harness exit")
+        .expect("join steer waiter")
+        .expect("steer wait rpc");
+    assert!(
+        matches!(
+            steer_response,
+            Response::Wait {
+                outcome: WaitOutcome::Completed {
+                    status: viz_protocol::TurnOutcome::Cancelled,
+                    ..
+                }
+            }
+        ),
+        "pending steer outcome after exit: {steer_response:?}"
+    );
+    let wait_response = tokio::time::timeout(Duration::from_secs(10), thread_wait)
+        .await
+        .expect("thread waiter woke after harness exit")
+        .expect("join thread waiter")
+        .expect("thread wait rpc");
+    assert!(
+        matches!(
+            wait_response,
+            Response::Wait {
+                outcome: WaitOutcome::Completed {
+                    status: viz_protocol::TurnOutcome::Completed,
+                    ..
+                }
+            }
+        ),
+        "thread waiter outcome after exit: {wait_response:?}"
+    );
+    fs::write(&gate, "go").expect("release home commit");
     server.shutdown().await;
 }

@@ -42,9 +42,6 @@ enum BotWork {
         turn_id: TurnId,
         settled: Option<tokio::sync::oneshot::Sender<()>>,
     },
-    ChildFinished {
-        result: ChildFinished,
-    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -297,6 +294,7 @@ impl Bots {
     /// Runs the timer loop and one asynchronous Discord delivery consumer.
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "the daemon hands the bot runtime its threads handle, delivery channel, bus, and task tracking"
     )]
     pub async fn run(
@@ -336,19 +334,24 @@ impl Bots {
             workers.insert(bot.thread.clone(), sender);
             let bots = self.clone();
             let greeting = handle.clone();
-            let home = bot.thread.clone();
-            let worker_threads = threads.clone();
             let worker_shutdown = shutdown.clone();
             tasks.spawn(async move {
-                bots.worker(greeting, home, worker_threads, receiver, worker_shutdown)
-                    .await;
+                bots.worker(greeting, receiver, worker_shutdown).await;
             });
         }
         let subscriber = self.clone();
         let subscriber_shutdown = shutdown.clone();
+        let subscriber_threads = threads.clone();
+        let subscriber_tasks = tasks.clone();
         tasks.spawn(async move {
             subscriber
-                .consume_bus(lifecycle, workers, subscriber_shutdown)
+                .consume_bus(
+                    lifecycle,
+                    workers,
+                    subscriber_threads,
+                    subscriber_tasks,
+                    subscriber_shutdown,
+                )
                 .await;
         });
         let mut ticks =
@@ -365,6 +368,7 @@ impl Bots {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "one bus loop handles typing, Discord replies, home commits, and subagent wakeups in order"
     )]
@@ -372,6 +376,8 @@ impl Bots {
         self,
         mut events: mpsc::UnboundedReceiver<ThreadLifecycleEvent>,
         workers: BTreeMap<ThreadId, mpsc::UnboundedSender<BotWork>>,
+        threads: Threads,
+        tasks: TaskTracker,
         shutdown: CancellationToken,
     ) {
         let mut typing: std::collections::HashMap<(ThreadId, TurnId), TypingGuard> =
@@ -412,7 +418,7 @@ impl Bots {
                                 Err(mpsc::error::SendError(BotWork::TurnEnded {
                                     settled, ..
                                 })) => settled,
-                                Ok(()) | Err(_) => None,
+                                Ok(()) => None,
                             }
                         }
                         None => settled,
@@ -430,19 +436,17 @@ impl Bots {
                     answer,
                     error,
                 }) => match self.store.child_link(child_thread_id).await {
-                    Ok(Some(link)) => {
-                        if let Some(worker) = workers.get(&link.parent_id) {
-                            let result = ChildFinished {
-                                child: link.child,
-                                title: link.title,
-                                outcome,
-                                answer,
-                                error,
-                            };
-                            let _sent = worker.send(BotWork::ChildFinished { result });
-                        }
+                    Ok(Some(link)) if workers.contains_key(&link.parent_id) => {
+                        let result = ChildFinished {
+                            child: link.child,
+                            title: link.title,
+                            outcome,
+                            answer,
+                            error,
+                        };
+                        tasks.spawn(record_child_task(threads.clone(), link.parent_id, result));
                     }
-                    Ok(None) => {}
+                    Ok(Some(_) | None) => {}
                     Err(error) => {
                         tracing::warn!(%error, "resolving subagent link for wakeup");
                     }
@@ -452,15 +456,9 @@ impl Bots {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the per-bot worker carries its handle, home thread, and shared runtime handles"
-    )]
     async fn worker(
         self,
         handle: String,
-        home: ThreadId,
-        threads: Threads,
         mut work: mpsc::UnboundedReceiver<BotWork>,
         shutdown: CancellationToken,
     ) {
@@ -481,11 +479,6 @@ impl Bots {
                         && !shutdown.is_cancelled()
                     {
                         tracing::warn!(%error, bot = %handle, "committing bot home");
-                    }
-                }
-                BotWork::ChildFinished { result } => {
-                    if let Err(error) = threads.record_task_result(home.clone(), result).await {
-                        tracing::warn!(%error, bot = %handle, "recording subagent task result");
                     }
                 }
             }
@@ -545,6 +538,12 @@ impl Bots {
                 tracing::warn!(%error, bot = %reply.handle, "delivering Discord answer");
             }
         }
+    }
+}
+
+async fn record_child_task(threads: Threads, parent_id: ThreadId, result: ChildFinished) {
+    if let Err(error) = threads.record_task_result(parent_id.clone(), result).await {
+        tracing::warn!(%error, thread = %parent_id, "recording subagent task result");
     }
 }
 

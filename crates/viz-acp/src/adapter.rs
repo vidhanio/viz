@@ -38,6 +38,9 @@ pub type Events = mpsc::Receiver<HarnessEvent>;
 const EVENT_BUDGET: usize = 64;
 const TERMINAL_EVENTS: usize = 2;
 const INBOX_BUDGET: usize = 128;
+/// Coalesces immediately consecutive wire tool updates before arming a
+/// tool-safe cancel, so `Tool A completed -> Tool B started` stays safe.
+const TOOL_IDLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(25);
 const UNFINISHED: &str = "The turn ended before this finished.";
 const OVERLOAD: &str =
     "the session stopped because its event reader fell behind; reopen the session and retry";
@@ -83,6 +86,8 @@ pub enum HarnessEvent {
     TurnDone {
         end: TurnEnd,
         usage: Usage,
+        /// Whether the harness session is already closed/gone.
+        session_closed: bool,
     },
     /// The harness is gone; an interrupted turn already ended as failed.
     Exited {
@@ -195,9 +200,7 @@ impl Adapter {
             if self.cancel != CancelState::Armed || !self.open_tools.is_empty() {
                 idle_check = None;
             } else if idle_check.is_none() {
-                idle_check = Some(Box::pin(tokio::time::sleep(
-                    std::time::Duration::from_millis(25),
-                )));
+                idle_check = Some(Box::pin(tokio::time::sleep(TOOL_IDLE_DEBOUNCE)));
             }
             let message = tokio::select! {
                 biased;
@@ -252,6 +255,7 @@ impl Adapter {
                     message: message.clone(),
                 },
                 usage: self.usage_now(None),
+                session_closed: true,
             });
         }
         self.force_send(HarnessEvent::Exited { message });
@@ -361,14 +365,21 @@ impl Adapter {
             return;
         }
         self.cancel = CancelState::Sent;
-        if let Some(target) = &self.cancel_target
-            && let Err(error) = target
+        let sent = self.cancel_target.as_ref().is_some_and(|target| {
+            match target
                 .connection
                 .send_notification(CancelNotification::new(target.session_id.clone()))
-        {
-            tracing::debug!(%error, "sending session/cancel failed");
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::debug!(%error, "sending session/cancel failed");
+                    false
+                }
+            }
+        });
+        if sent {
+            self.emit(HarnessEvent::CancelSent);
         }
-        self.emit(HarnessEvent::CancelSent);
     }
 
     fn settle_unfinished(&mut self) {
@@ -751,7 +762,11 @@ impl Adapter {
         self.gate.finish();
         if self
             .events
-            .try_send(HarnessEvent::TurnDone { end, usage })
+            .try_send(HarnessEvent::TurnDone {
+                end,
+                usage,
+                session_closed: false,
+            })
             .is_err()
         {
             self.done = true;

@@ -1364,61 +1364,50 @@ async fn entryless_turns_have_deterministic_disjoint_page_ownership() {
     assert_eq!(empty_entries, Vec::<Entry>::new());
     assert_eq!(empty_turns, Vec::<TurnSummary>::new());
 
-    let (after_first_entries, _, after_first_turns) =
-        page(&client, &thread, EntryCursor::After { seq: 0 }, 2).await;
+    let mut cursor = 0;
+    let mut forward_entries = Vec::new();
+    let mut forward_turns = Vec::new();
+    let mut forward_pages = Vec::new();
+    loop {
+        let (page_entries, has_more, page_turns) =
+            page(&client, &thread, EntryCursor::After { seq: cursor }, 2).await;
+        for entry in &page_entries {
+            forward_entries.push(entry.seq);
+        }
+        for turn in &page_turns {
+            forward_turns.push(turn.id.clone());
+        }
+        let page_trailing = page_turns.iter().any(|turn| turn.id == trailing);
+        forward_pages.push(page_trailing);
+        if !has_more {
+            break;
+        }
+        cursor = page_entries
+            .last()
+            .expect("non-final forward page has entries")
+            .seq;
+    }
     assert_eq!(
-        after_first_entries
-            .iter()
-            .map(|entry| entry.seq)
-            .collect::<Vec<_>>(),
-        vec![first_seq, first_seq + 1]
+        forward_entries,
+        vec![first_seq, first_seq + 1, second_seq, second_seq + 1],
+        "forward paging reads every entry once"
     );
     assert_eq!(
-        after_first_turns
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<Vec<_>>(),
-        vec![leading.clone(), first.id.clone()]
-    );
-    let (after_second_entries, _, after_second_turns) = page(
-        &client,
-        &thread,
-        EntryCursor::After { seq: first_seq + 1 },
-        2,
-    )
-    .await;
-    assert_eq!(
-        after_second_entries
-            .iter()
-            .map(|entry| entry.seq)
-            .collect::<Vec<_>>(),
-        vec![second_seq, second_seq + 1]
+        forward_turns,
+        vec![
+            leading.clone(),
+            first.id.clone(),
+            failed.clone(),
+            cancelled.clone(),
+            second.id.clone(),
+            trailing.clone()
+        ],
+        "forward traversal from After(0) includes every entryless turn without duplicates"
     );
     assert_eq!(
-        after_second_turns
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<Vec<_>>(),
-        vec![failed.clone(), cancelled.clone(), second.id.clone()],
-        "after page owns mid-entryless turns before its bearing turn"
-    );
-    let (past_entries, _, past_turns) = page(
-        &client,
-        &thread,
-        EntryCursor::After {
-            seq: second_seq + 1,
-        },
-        2,
-    )
-    .await;
-    assert_eq!(past_entries, Vec::<Entry>::new());
-    assert_eq!(
-        past_turns
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<Vec<_>>(),
-        vec![trailing.clone()],
-        "only after-cursor past the last entry returns trailing entryless turns"
+        forward_pages,
+        vec![false, true],
+        "only the final forward page owns trailing entryless turns"
     );
 
     let empty_thread = launch(&client, &work).await;

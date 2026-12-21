@@ -137,6 +137,10 @@ impl Threads {
             ));
         }
         let attachments = Store::validate_attachments(&attachments)?;
+        let reservation = match &turn_id {
+            Some(turn_id) => Some(self.pending_turn_ids.reserve(turn_id)?),
+            None => None,
+        };
         if let Some(turn_id) = &turn_id
             && let Some(existing) = self.store.turn(turn_id).await?
             && existing.thread_id != thread.id
@@ -146,10 +150,6 @@ impl Threads {
             ))
             .into());
         }
-        let reservation = match &turn_id {
-            Some(turn_id) => Some(self.pending_turn_ids.reserve(turn_id)?),
-            None => None,
-        };
         let origin = if thread.parent.is_some() {
             TurnOrigin::Agent
         } else {

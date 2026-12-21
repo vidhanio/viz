@@ -954,3 +954,95 @@ async fn cross_thread_pending_turn_id_conflicts_and_late_store_conflict_does_not
     assert_eq!(detail.summary.status, ThreadStatus::Idle);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn discarded_pending_steer_turn_id_can_be_retried_and_wait_turn_sees_success() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = subscribe_thread(&client, &thread).await;
+    let gate = daemon.root.join("discard-retry");
+    let gate_text = gate.display().to_string();
+    let first = send_turn(
+        &client,
+        &thread,
+        &format!("steer-tool {gate_text}"),
+        Vec::new(),
+    )
+    .await;
+    wait_for_tool_event(&mut events, &thread, "Steer tool", ToolStatus::Running).await;
+
+    let steer_id = TurnId::new();
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "discarded steer".to_owned(),
+            attachments: Vec::new(),
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+    rpc_ok(
+        &client,
+        Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
+    )
+    .await;
+    let discarded = wait_turn(&client, &thread, &steer_id, 20_000).await;
+    assert!(
+        matches!(
+            discarded,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "stop discards pending turn id: {discarded:?}"
+    );
+    let active = wait_turn(&client, &thread, &first.id, 20_000).await;
+    assert!(matches!(
+        active,
+        WaitOutcome::Completed {
+            status: TurnOutcome::Cancelled,
+            ..
+        }
+    ));
+
+    let retried = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "retried steer".to_owned(),
+            attachments: Vec::new(),
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    let SendOutcome::Started(started) = retried else {
+        panic!("expected retried turn to start, got {retried:?}");
+    };
+    assert_eq!(started.id, steer_id);
+    let outcome = wait_turn(&client, &thread, &steer_id, 20_000).await;
+    let answer = completed_answer_from(outcome);
+    assert!(answer.ends_with("retried steer"), "{answer}");
+    let again = wait_turn(&client, &thread, &steer_id, 20_000).await;
+    assert!(
+        matches!(
+            again,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "wait_turn sees the durable successful retry, not the old discarded entry: {again:?}"
+    );
+    server.shutdown().await;
+}

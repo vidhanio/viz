@@ -138,8 +138,13 @@ impl Actor {
             HarnessEvent::Notice { level, message } => {
                 self.emit(ThreadEvent::Notice { level, message });
             }
-            HarnessEvent::TurnDone { end, usage } => {
-                self.complete_turn(end, Some(&usage)).await;
+            HarnessEvent::TurnDone {
+                end,
+                usage,
+                session_closed,
+            } => {
+                self.complete_turn_with(end, Some(&usage), session_closed)
+                    .await;
             }
             HarnessEvent::Exited { message } => self.harness_gone(message).await,
         }

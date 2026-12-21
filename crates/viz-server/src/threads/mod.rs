@@ -4,7 +4,7 @@
 //! turn, pending steer, questions, waiters, and broadcast.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -227,6 +227,9 @@ impl Drop for TurnIdReservation {
     }
 }
 
+/// Recent discarded pending-steer turn ids remembered for `wait_turn`.
+const DISCARDED_TURN_CAP: usize = 64;
+
 /// Per-thread actor state owned by the actor task.
 struct Actor {
     thread_id: ThreadId,
@@ -243,7 +246,7 @@ struct Actor {
     pending_turn_ids: PendingTurnIds,
     settle_barrier: Option<oneshot::Receiver<()>>,
     pending_child: Option<Vec<String>>,
-    discarded_turns: BTreeMap<TurnId, WaitOutcome>,
+    discarded_turns: VecDeque<(TurnId, WaitOutcome)>,
     reserved_spawns: BTreeMap<String, oneshot::Sender<()>>,
     idle_deadline: Option<Instant>,
     last_turn: Option<TurnOutcome>,

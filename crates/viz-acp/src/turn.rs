@@ -106,6 +106,10 @@ impl Gate {
     pub(crate) fn close(&self) -> bool {
         self.0.swap(Self::EXITED, Ordering::AcqRel) == Self::RUNNING
     }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::EXITED
+    }
 }
 
 impl Default for Gate {

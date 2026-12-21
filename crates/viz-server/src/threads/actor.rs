@@ -15,13 +15,13 @@ use super::{
     ThreadResult, ThreadsError,
     events::turn_started,
     execution::{
-        ActiveTurn, Execution, PendingSteer, ReadyHarness, SteerActive, SteerCancel, Steering,
-        SteeringStage, Warm,
+        ActiveTurn, Execution, PendingSteer, PromptExitPolicy, ReadyHarness, SteerActive,
+        SteerCancel, Steering, SteeringStage, Warm,
     },
     registry::Command,
     waiters::{cancelled_outcome, deliver},
 };
-use crate::store::{NewTurn, StartedTurn, StoreError, StoredThread, ThreadPatch, TurnStart};
+use crate::store::{NewTurn, StartedTurn, StoreError, StoredThread, TurnStart};
 
 pub(super) enum Wake {
     Command(Option<Command>),
@@ -129,7 +129,7 @@ impl Actor {
         if self.idle_deadline.is_some_and(|due| now >= due) {
             self.idle_deadline = None;
             if matches!(self.execution, Execution::Warm(_)) {
-                self.drop_idle_harness();
+                self.drop_idle_harness().await;
             }
         }
     }
@@ -312,32 +312,6 @@ impl Actor {
         })
     }
 
-    async fn update(&mut self, patch: ThreadPatch) -> ThreadResult<StoredThread> {
-        let updated = self
-            .store
-            .update_thread(self.thread_id.clone(), patch)
-            .await
-            .map_err(|error| match error {
-                StoreError::Invalid(message) | StoreError::Conflict(message) => {
-                    ThreadsError::Conflict(message)
-                }
-                other @ (StoreError::Open { .. }
-                | StoreError::Migrate(_)
-                | StoreError::SchemaMismatch { .. }
-                | StoreError::Database(_)
-                | StoreError::Json(_)
-                | StoreError::Corrupt(_)
-                | StoreError::NoThread(_)
-                | StoreError::NoTurn(_)) => other.into(),
-            })?;
-        if updated.harness_changed {
-            self.drop_idle_harness();
-        }
-        self.session_id.clone_from(&updated.thread.session_id);
-        self.workspace_changed();
-        Ok(updated.thread)
-    }
-
     async fn relocate(&mut self, cwd: String, repo: String) -> ThreadResult<StoredThread> {
         let current = self.thread().await?;
         if current.summary.bot.is_some() {
@@ -351,7 +325,7 @@ impl Actor {
         let id = self.thread_id.clone();
         let updated = self.store.move_thread(id, &cwd, &repo).await?;
         if updated.summary.cwd != current.summary.cwd || updated.session_id != current.session_id {
-            self.drop_idle_harness();
+            self.drop_idle_harness().await;
         }
         self.session_id.clone_from(&updated.session_id);
         self.workspace_changed();
@@ -513,22 +487,25 @@ impl Actor {
                     turn_id: turn_id.clone(),
                 });
             }
-            if let Some(existing) = self.store.turn(turn_id).await? {
-                if existing.thread_id != self.thread_id {
-                    return Err(ThreadsError::Conflict(format!(
-                        "turn {turn_id} belongs to another thread"
-                    )));
-                }
-                return Ok(SendOutcome::Started(existing));
+        }
+        let turn_id = requested.clone().unwrap_or_default();
+        let reservation = self.pending_turn_ids.reserve(&turn_id)?;
+        if let Some(requested_id) = &requested
+            && let Some(existing) = self.store.turn(requested_id).await?
+        {
+            if existing.thread_id != self.thread_id {
+                return Err(ThreadsError::Conflict(format!(
+                    "turn {requested_id} belongs to another thread"
+                )));
             }
+            return Ok(SendOutcome::Started(existing));
         }
         if self.execution.pending_steer().is_some() {
             return Err(ThreadsError::Conflict(
                 "a steer is already pending for this thread".to_owned(),
             ));
         }
-        let turn_id = requested.unwrap_or_default();
-        let reservation = self.pending_turn_ids.reserve(&turn_id)?;
+        self.forget_discarded(&turn_id);
         let pending = PendingSteer {
             turn_id,
             text: turn.text,
@@ -640,7 +617,7 @@ impl Actor {
                 None
             }
         };
-        self.start_claimed_with_harness(started, settings, harness)
+        self.start_claimed_with_harness(started, settings, harness, true)
             .await;
     }
 
@@ -649,7 +626,9 @@ impl Actor {
         started: StartedTurn,
         settings: ThreadSettings,
         harness: Option<ReadyHarness>,
+        allow_reopen: bool,
     ) {
+        self.forget_discarded(&started.summary.id);
         self.idle_deadline = None;
         self.emit_turn(started.summary.clone());
         self.bus.publish(turn_started(
@@ -688,7 +667,12 @@ impl Actor {
             return;
         }
         if let Some(harness) = harness {
-            self.launch_on_ready(turn, harness, true).await;
+            let policy = if allow_reopen {
+                PromptExitPolicy::Reopen
+            } else {
+                PromptExitPolicy::Cancel
+            };
+            self.launch_on_ready(turn, harness, policy).await;
         } else {
             self.start_opening_with_turn(turn).await;
         }
@@ -701,6 +685,14 @@ impl Actor {
         reason = "pending steer start commits the turn and handles stale, conflict, and failure paths"
     )]
     pub(super) async fn start_pending(&mut self, pending: PendingSteer, harness: ReadyHarness) {
+        if harness.session.is_closed() || harness.events.is_closed() {
+            self.discard_pending_steer(&pending);
+            drop(harness);
+            self.execution = Execution::Cold;
+            self.settle_idle().await;
+            Box::pin(self.maybe_start_child_wakeup()).await;
+            return;
+        }
         let stored = match self.thread().await {
             Ok(stored) => stored,
             Err(error) => {
@@ -719,8 +711,13 @@ impl Actor {
         drop(reservation);
         match started {
             Ok(TurnStart::Created(started)) => {
-                self.start_claimed_with_harness(started, stored.summary.settings, Some(harness))
-                    .await;
+                self.start_claimed_with_harness(
+                    started,
+                    stored.summary.settings,
+                    Some(harness),
+                    false,
+                )
+                .await;
             }
             Ok(TurnStart::Existing(started)) => {
                 if started.summary.status == TurnStatus::Running {
@@ -728,6 +725,7 @@ impl Actor {
                         started,
                         stored.summary.settings,
                         Some(harness),
+                        false,
                     )
                     .await;
                 } else {

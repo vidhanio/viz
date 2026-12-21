@@ -598,6 +598,13 @@ impl Session {
         &self.id.0
     }
 
+    /// Returns whether the harness session has exited and cannot accept
+    /// prompts.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.gate.is_closed()
+    }
+
     /// Starts a turn; its events end with exactly one
     /// [`TurnDone`](crate::HarnessEvent::TurnDone).
     ///

@@ -5,6 +5,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use agent_client_protocol_schema::v1::{
@@ -197,8 +198,8 @@ pub fn run(
         }
         Scenario::WaitCancelCount(gate) => {
             tools::send_prose(conn, session, "waiting")?;
-            let _ = conn.wait_cancel(session)?;
-            fs::write(format!("{gate}.cancels"), "1\n")
+            let count = conn.count_cancels_until_quiet(session, Duration::from_millis(100))?;
+            fs::write(format!("{gate}.cancels"), format!("{count}\n"))
                 .map_err(|error| Error::new(-32603, format!("write cancel count: {error}")))?;
             Ok(PromptOutcome::cancelled())
         }

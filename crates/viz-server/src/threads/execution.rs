@@ -17,6 +17,12 @@ use super::{
 };
 use crate::store::{NewTurn, StartedTurn, StoreError, StoredAttachment, TurnCompletion};
 
+pub(super) enum PromptExitPolicy {
+    Reopen,
+    Fail,
+    Cancel,
+}
+
 pub(super) type Opened = Result<(Session, Events, PromptInput), String>;
 pub(super) type OpenFuture = Pin<Box<dyn Future<Output = Opened> + Send>>;
 
@@ -327,13 +333,13 @@ impl Actor {
         &mut self,
         turn: ActiveTurn,
         harness: ReadyHarness,
-        allow_reopen: bool,
+        policy: PromptExitPolicy,
     ) {
         let prompt = turn.started.summary.prompt.clone();
         let settings = turn.settings.clone();
         match prepare_input(self.store.clone(), self.thread_id.clone(), prompt, settings).await {
             Ok(input) => {
-                self.submit_ready(turn, harness, input, allow_reopen).await;
+                self.submit_ready(turn, harness, input, policy).await;
             }
             Err(message) => {
                 self.close_for_start_failure(turn, Some(harness), TurnEnd::Failed { message })
@@ -342,12 +348,16 @@ impl Actor {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one prompt start handles cancellation, configuration, and prompt failure policy"
+    )]
     async fn submit_ready(
         &mut self,
         turn: ActiveTurn,
         harness: ReadyHarness,
         input: PromptInput,
-        allow_reopen: bool,
+        policy: PromptExitPolicy,
     ) {
         if self.cancel.is_cancelled() {
             self.close_for_start_failure(turn, Some(harness), TurnEnd::Cancelled)
@@ -379,7 +389,7 @@ impl Actor {
                 self.execution = Execution::Running(Running { turn, harness });
                 self.persist_session(session_id).await;
             }
-            Err(AcpError::Exited) if allow_reopen => {
+            Err(AcpError::Exited) => {
                 let execution = std::mem::replace(&mut self.execution, Execution::Cold);
                 let Execution::Configuring(Configuring { turn, harness }) = execution else {
                     return;
@@ -387,7 +397,26 @@ impl Actor {
                 drop(harness);
                 self.options.clear();
                 self.slash_commands.clear();
-                self.start_opening_with_turn(turn).await;
+                match policy {
+                    PromptExitPolicy::Reopen => self.start_opening_with_turn(turn).await,
+                    PromptExitPolicy::Fail => {
+                        self.finish_turn_parts(
+                            turn,
+                            None,
+                            None,
+                            TurnEnd::Failed {
+                                message: AcpError::Exited.to_string(),
+                            },
+                            None,
+                            true,
+                        )
+                        .await;
+                    }
+                    PromptExitPolicy::Cancel => {
+                        self.finish_turn_parts(turn, None, None, TurnEnd::Cancelled, None, true)
+                            .await;
+                    }
+                }
             }
             Err(error) => self.fail_running(error.to_string()).await,
         }
@@ -460,13 +489,22 @@ impl Actor {
         self.emit_live(Some(Vec::new()), Some(Vec::new()));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one handler continues opening, submits a prompt, or starts a pending steer on the new session"
+    )]
     pub(super) async fn handle_opened(&mut self, result: Opened) {
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
             Execution::Opening(opening) => match result {
                 Ok((session, events, input)) => {
-                    self.submit_ready(opening.turn, ReadyHarness { session, events }, input, false)
-                        .await;
+                    self.submit_ready(
+                        opening.turn,
+                        ReadyHarness { session, events },
+                        input,
+                        PromptExitPolicy::Fail,
+                    )
+                    .await;
                 }
                 Err(message) => {
                     self.finish_turn_parts(
@@ -546,10 +584,6 @@ impl Actor {
     pub(super) async fn durable_failure(&mut self, error: StoreError) {
         self.fail_running(format!("could not persist transcript: {error}"))
             .await;
-    }
-
-    pub(super) async fn complete_turn(&mut self, end: TurnEnd, usage: Option<&Usage>) {
-        self.complete_turn_with(end, usage, false).await;
     }
 
     pub(super) async fn complete_turn_with(
@@ -712,7 +746,7 @@ impl Actor {
         let turn_id = pending.turn_id.clone();
         let outcome = cancelled_outcome();
         self.waiters.resolve_turn(&turn_id, &outcome);
-        let _previous = self.discarded_turns.insert(turn_id, outcome);
+        self.remember_discarded(turn_id, outcome);
     }
 
     pub(super) fn resolve_discarded(
@@ -721,6 +755,28 @@ impl Actor {
         outcome: viz_protocol::WaitOutcome,
     ) {
         self.waiters.resolve_turn(&turn_id, &outcome);
-        let _previous = self.discarded_turns.insert(turn_id, outcome);
+        self.remember_discarded(turn_id, outcome);
+    }
+
+    pub(super) fn remember_discarded(
+        &mut self,
+        turn_id: TurnId,
+        outcome: viz_protocol::WaitOutcome,
+    ) {
+        self.forget_discarded(&turn_id);
+        if self.discarded_turns.len() == super::DISCARDED_TURN_CAP {
+            let _evicted = self.discarded_turns.pop_front();
+        }
+        self.discarded_turns.push_back((turn_id, outcome));
+    }
+
+    pub(super) fn forget_discarded(&mut self, turn_id: &TurnId) {
+        self.discarded_turns.retain(|(id, _)| id != turn_id);
+    }
+
+    pub(super) fn discarded_outcome(&self, turn_id: &TurnId) -> Option<viz_protocol::WaitOutcome> {
+        self.discarded_turns
+            .iter()
+            .find_map(|(id, outcome)| (id == turn_id).then(|| outcome.clone()))
     }
 }

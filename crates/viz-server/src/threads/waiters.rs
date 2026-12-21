@@ -5,7 +5,7 @@ use std::{future::Future, time::Duration};
 use tokio::{sync::oneshot, time::Instant};
 use viz_acp::{CancelMode, InvalidAnswer, PendingQuestion, TurnEnd};
 use viz_protocol::{
-    NoticeLevel, QuestionAnswer, RequestId, ThreadEvent, TurnId, TurnOutcome, WaitOutcome,
+    NoticeLevel, Patch, QuestionAnswer, RequestId, ThreadEvent, TurnId, TurnOutcome, WaitOutcome,
 };
 
 use super::{
@@ -14,7 +14,7 @@ use super::{
         ActiveTurn, Cancelling, Execution, Halted, ReadyHarness, SteerCancel, Steering, Warm,
     },
 };
-use crate::store::{StoreError, TurnWait};
+use crate::store::{StoreError, StoredThread, ThreadPatch, TurnWait};
 
 /// Pending `thread.wait` and `thread.wait_turn` callers.
 #[derive(Debug, Default)]
@@ -115,17 +115,19 @@ impl Actor {
             self.waiters.push_turn(turn_id, reply);
             return;
         }
-        if let Some(outcome) = self.discarded_turns.get(&turn_id) {
-            deliver(reply, Ok(outcome.clone()));
-            return;
-        }
         match self
             .store
             .turn_wait(self.thread_id.clone(), turn_id.clone())
             .await
         {
             Ok(TurnWait::Finished(outcome)) => deliver(reply, Ok(outcome)),
-            Ok(TurnWait::Missing) => deliver(reply, Err(StoreError::NoTurn(turn_id).into())),
+            Ok(TurnWait::Missing) => {
+                if let Some(outcome) = self.discarded_outcome(&turn_id) {
+                    deliver(reply, Ok(outcome));
+                } else {
+                    deliver(reply, Err(StoreError::NoTurn(turn_id).into()));
+                }
+            }
             Ok(TurnWait::Active) => self.waiters.push_turn(turn_id, reply),
             Err(error) => deliver(reply, Err(error.into())),
         }
@@ -263,7 +265,7 @@ impl Actor {
             deliver(reply, Ok(WaitOutcome::WaitingQuestion { question }));
             return;
         }
-        if self.active_turn().is_some() {
+        if self.execution.is_busy() {
             self.waiters.push_thread(reply);
             return;
         }
@@ -316,7 +318,7 @@ impl Actor {
             .then(|| Instant::now() + self.settings.idle_timeout);
     }
 
-    pub(super) fn drop_idle_harness(&mut self) {
+    pub(super) async fn drop_idle_harness(&mut self) {
         let had_harness = matches!(self.execution, Execution::Warm(_));
         let pending = match std::mem::replace(&mut self.execution, Execution::Cold) {
             Execution::Warm(Warm { harness, pending }) => {
@@ -334,6 +336,7 @@ impl Actor {
                 None
             }
         };
+        let discarded_pending = pending.is_some();
         if let Some(pending) = pending {
             self.discard_pending_steer(&pending);
         }
@@ -344,6 +347,9 @@ impl Actor {
         if had_harness || had_metadata {
             self.emit_live(Some(Vec::new()), Some(Vec::new()));
         }
+        if discarded_pending {
+            self.settle_idle().await;
+        }
     }
 
     pub(super) async fn harness_gone(&mut self, message: String) {
@@ -351,7 +357,7 @@ impl Actor {
             self.complete_turn_with(TurnEnd::Failed { message }, None, true)
                 .await;
         } else {
-            self.drop_idle_harness();
+            self.drop_idle_harness().await;
         }
     }
 
@@ -372,5 +378,44 @@ impl Actor {
             level: NoticeLevel::Error,
             message,
         });
+    }
+
+    pub(super) async fn update(&mut self, patch: ThreadPatch) -> ThreadResult<StoredThread> {
+        if self.execution.is_busy() && !matches!(&patch.harness, Patch::Unchanged) {
+            let current = self.thread().await?;
+            let changes = match &patch.harness {
+                Patch::Unchanged => false,
+                Patch::Clear => current.summary.harness.is_some(),
+                Patch::Set(value) => current.summary.harness.as_deref() != Some(value.as_str()),
+            };
+            if changes {
+                return Err(ThreadsError::Conflict(
+                    "cannot switch harness while the thread is active".to_owned(),
+                ));
+            }
+        }
+        let updated = self
+            .store
+            .update_thread(self.thread_id.clone(), patch)
+            .await
+            .map_err(|error| match error {
+                StoreError::Invalid(message) | StoreError::Conflict(message) => {
+                    ThreadsError::Conflict(message)
+                }
+                other @ (StoreError::Open { .. }
+                | StoreError::Migrate(_)
+                | StoreError::SchemaMismatch { .. }
+                | StoreError::Database(_)
+                | StoreError::Json(_)
+                | StoreError::Corrupt(_)
+                | StoreError::NoThread(_)
+                | StoreError::NoTurn(_)) => other.into(),
+            })?;
+        if updated.harness_changed {
+            self.drop_idle_harness().await;
+        }
+        self.session_id.clone_from(&updated.thread.session_id);
+        self.workspace_changed();
+        Ok(updated.thread)
     }
 }

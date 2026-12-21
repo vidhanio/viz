@@ -410,6 +410,32 @@ impl Connection {
             }
         }
     }
+
+    /// Counts `session/cancel` notifications until stdin is quiet for
+    /// `quiet`, so duplicate cancels are observable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when stdin fails or carries invalid JSON.
+    pub fn count_cancels_until_quiet(
+        &mut self,
+        session: &SessionId,
+        quiet: Duration,
+    ) -> Result<u64, Error> {
+        let mut count = 0;
+        loop {
+            let wait = if count == 0 {
+                Duration::from_secs(5)
+            } else {
+                quiet
+            };
+            match self.poll_message(wait, session)? {
+                PollOutcome::Cancelled => count += 1,
+                PollOutcome::Timeout | PollOutcome::Eof => return Ok(count),
+                PollOutcome::Message => {}
+            }
+        }
+    }
 }
 
 /// Returns whether `notification` cancels operations for `session`.

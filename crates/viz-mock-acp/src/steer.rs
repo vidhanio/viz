@@ -54,8 +54,8 @@ pub fn report_steer_tool(
             .status(ToolCallStatus::Completed)
             .content(vec![text_content("done")]),
     )?;
-    let _cancelled = conn.wait_cancel(session)?;
-    write_cancel_count(gate, 1)?;
+    let cancels = conn.count_cancels_until_quiet(session, Duration::from_millis(100))?;
+    write_cancel_count(gate, cancels)?;
     send_prose(conn, session, "steer cancelled after tool")?;
     Ok(())
 }
@@ -135,8 +135,8 @@ pub fn report_steer_tools(
             .status(ToolCallStatus::Completed)
             .content(vec![text_content("b done")]),
     )?;
-    let _cancelled = conn.wait_cancel(session)?;
-    write_cancel_count(gate, 1)?;
+    let cancels = conn.count_cancels_until_quiet(session, Duration::from_millis(100))?;
+    write_cancel_count(gate, cancels)?;
     send_prose(conn, session, "steer cancelled after tools")?;
     Ok(())
 }
@@ -187,8 +187,8 @@ pub fn report_steer_consecutive(
             .status(ToolCallStatus::Completed)
             .content(vec![text_content("b done")]),
     )?;
-    let _cancelled = conn.wait_cancel(session)?;
-    write_cancel_count(gate, 1)?;
+    let cancels = conn.count_cancels_until_quiet(session, Duration::from_millis(100))?;
+    write_cancel_count(gate, cancels)?;
     send_prose(conn, session, "steer cancelled after consecutive tools")?;
     Ok(())
 }
@@ -228,8 +228,8 @@ pub fn report_steer_form_tool(
             .status(ToolCallStatus::Completed)
             .content(vec![text_content("form tool done")]),
     )?;
-    let _cancelled = conn.wait_cancel(session)?;
-    write_cancel_count(gate, 1)?;
+    let cancels = conn.count_cancels_until_quiet(session, Duration::from_millis(100))?;
+    write_cancel_count(gate, cancels)?;
     send_prose(conn, session, "steer cancelled after form tool")?;
     Ok(())
 }

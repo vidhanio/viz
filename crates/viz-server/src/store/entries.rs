@@ -75,7 +75,7 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         let (entries, has_more) = page_entries(rows, cursor, limit)?;
-        let turns = fetch_turns_for(&mut tx, &thread_id, cursor, &entries).await?;
+        let turns = fetch_turns_for(&mut tx, &thread_id, cursor, &entries, has_more).await?;
         tx.commit().await?;
         Ok(EntryPage {
             entries,
@@ -261,6 +261,7 @@ async fn fetch_turns_for(
     thread_id: &ThreadId,
     cursor: EntryCursor,
     entries: &[Entry],
+    has_more: bool,
 ) -> Result<Vec<viz_protocol::TurnSummary>, StoreError> {
     let max_entry_seq: Option<i64> = sqlx::query_scalar!(
         "SELECT MAX(seq) AS \"seq?: i64\" FROM entries WHERE thread_id = ?",
@@ -345,7 +346,7 @@ async fn fetch_turns_for(
     let include_trailing = match cursor {
         EntryCursor::Latest => true,
         EntryCursor::Before { .. } => false,
-        EntryCursor::After { seq } => max_entry_seq.is_some_and(|max| seq >= max),
+        EntryCursor::After { seq } => !has_more || max_entry_seq.is_some_and(|max| seq >= max),
     };
     if include_trailing {
         rows.extend(trailing_turns(conn, thread_id).await?);

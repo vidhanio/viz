@@ -1,6 +1,6 @@
 //! Thread actor registry: lazily spawns and addresses per-thread actors.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -155,7 +155,7 @@ impl Registry {
             pending_turn_ids: self.pending_turn_ids.clone(),
             settle_barrier: None,
             pending_child: None,
-            discarded_turns: BTreeMap::new(),
+            discarded_turns: VecDeque::new(),
             reserved_spawns: BTreeMap::new(),
             idle_deadline: None,
             last_turn: (stored.summary.status == ThreadStatus::Error)
