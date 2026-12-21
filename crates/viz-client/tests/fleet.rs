@@ -791,3 +791,47 @@ async fn shutdown_resolves_outstanding_calls() {
     let _error = result.expect_err("outstanding call must fail after shutdown");
     let _sent = wait_gate_tx.send(true);
 }
+
+#[tokio::test]
+async fn dropping_last_fleet_handle_closes_connections() {
+    let thread_id = ThreadId::new();
+    let data = ServerData::new(sample_thread(thread_id, "Drop"));
+    let server = TestServer::start(data);
+    let local_env = EnvId::local();
+    let fleet = FleetClient::connect(
+        vec![ConfiguredEndpoint {
+            id: local_env.clone(),
+            endpoint: server.endpoint(),
+            local: true,
+        }],
+        local_env.clone(),
+        fast_options(),
+    );
+    wait_fleet(&fleet, |state| {
+        state.env(&local_env).is_some_and(EnvState::is_connected)
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.active_connection_count() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "connection was not accepted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(fleet);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.active_connection_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropping the last fleet handle did not close its connections"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        server.active_connection_count(),
+        0,
+        "dropped fleet handle must not reconnect"
+    );
+}

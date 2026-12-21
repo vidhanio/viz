@@ -117,6 +117,7 @@ pub struct ServerData {
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
     pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
     pub thread_get_errors: BTreeMap<ThreadId, RpcError>,
+    pub thread_get_gate: Option<watch::Receiver<bool>>,
     pub send_gate: Option<watch::Receiver<bool>>,
     pub entries_gate: Option<watch::Receiver<bool>>,
     pub snapshot_gate: Option<watch::Receiver<bool>>,
@@ -143,6 +144,7 @@ impl ServerData {
             subscribe_errors: BTreeMap::new(),
             subscribe_events: BTreeMap::new(),
             thread_get_errors: BTreeMap::new(),
+            thread_get_gate: None,
             send_gate: None,
             entries_gate: None,
             snapshot_gate: None,
@@ -423,6 +425,16 @@ impl TestServer {
             .expect("accept loop alive")
     }
 
+    #[must_use]
+    pub fn active_connection_count(&self) -> usize {
+        self.connections
+            .lock()
+            .expect("connections lock")
+            .iter()
+            .filter(|close| close.receiver_count() > 0)
+            .count()
+    }
+
     /// Stops accepting and closes every active connection while keeping the
     /// socket path available for [`Self::restart`].
     pub async fn stop(&mut self) {
@@ -570,6 +582,7 @@ async fn reply(
             harnesses: data.snapshot.harnesses.clone(),
         }),
         Request::ThreadGet(methods::ThreadGet { id: thread_id }) => {
+            wait_gate(data.thread_get_gate.as_ref()).await;
             if let Some(error) = data.thread_get_errors.get(&thread_id) {
                 Err(error.clone())
             } else {

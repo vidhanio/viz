@@ -9,14 +9,19 @@ use support::{
     ServerData, TestServer, fast_options, sample_detail, sample_entry, sample_harness,
     sample_snapshot, sample_thread, sample_turn, wait_for,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, watch},
+};
 use viz_client::{
-    ConnectionStatus, PromptSubmission, WorkspaceClient,
+    ConnectionStatus, Endpoint, PromptSubmission, SocketPath, WorkspaceClient,
     protocol::{
-        DeltaKind, Entry, EntryData, EntryId, Event, HarnessPresence, NoticeLevel, Question,
-        Request, RpcError, SendOutcome, SlashCommand, SubscriptionProvider, SubscriptionUsage,
-        ThreadEvent, ThreadId, ThreadLiveState, ThreadStatus, TurnId, TurnStatus, Usage,
-        UsageStatus, UsageWindow, UsageWindowKind, WaitOutcome, methods,
+        DeltaKind, Entry, EntryData, EntryId, Event, HarnessPresence, Hello, NoticeLevel,
+        PROTOCOL_VERSION, Question, Request, Response, RpcError, SendOutcome, SlashCommand,
+        SubscriptionProvider, SubscriptionUsage, ThreadEvent, ThreadId, ThreadLiveState,
+        ThreadStatus, TurnId, TurnStatus, Usage, UsageStatus, UsageWindow, UsageWindowKind,
+        WaitOutcome, WireMessage, methods,
     },
 };
 
@@ -2839,9 +2844,241 @@ async fn failed_subscribe_propagates_error_to_all_waiters() {
     let client = WorkspaceClient::connect(server.endpoint(), fast_options());
     client.wait_connected().await.expect("connect");
     let _control = server.next_connection().await;
+    let first = client.open_thread(thread_id.clone());
+    let second = client.open_thread(thread_id.clone());
+    let releaser = async {
+        wait_request(&mut log_rx, |request| {
+            matches!(
+                request,
+                Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
+            )
+        })
+        .await;
+        let _sent = gate_tx.send(true);
+    };
+    let (first_result, second_result, ()) = tokio::join!(first, second, releaser);
+    for error in [
+        first_result.expect_err("first waiter fails"),
+        second_result.expect_err("second waiter fails"),
+    ] {
+        let viz_client::Error::Rpc(viz_rpc::Error::Rpc(rpc)) = error else {
+            panic!("expected server RPC error, got {error:?}");
+        };
+        assert_eq!(rpc.code, viz_client::protocol::ErrorCode::Unavailable);
+        assert_eq!(rpc.message, "catalog unavailable");
+    }
+    let remaining = drain_requests(&mut log_rx);
+    assert!(
+        !remaining
+            .iter()
+            .any(|request| matches!(request, Request::ThreadSubscribe(_))),
+        "expected exactly one ThreadSubscribe RPC: {remaining:?}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers a gated snapshot, intervening mutations, and stale discard"
+)]
+async fn stale_workspace_snapshot_after_mutations_is_discarded_and_refetched() {
+    let first_id = ThreadId::new();
+    let second_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(first_id.clone(), "First"));
+    data.add_thread(sample_thread(second_id.clone(), "Second"));
+    data.snapshot
+        .threads
+        .retain(|summary| summary.id != second_id);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(first_id.clone())
+        .await
+        .expect("open first");
+    wait_for(&client, |state| state.workspace.thread(&first_id).is_some()).await;
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = server.snapshot_data();
+    gated.snapshot_gate = Some(gate_rx);
+    server.update(gated);
+    let _ = drain_requests(&mut log_rx);
+    control.push(Event::WorkspaceInvalidated).await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot)
+        )
+    })
+    .await;
+
+    control
+        .push(Event::ThreadSummaryUpserted(sample_thread(
+            second_id.clone(),
+            "Second",
+        )))
+        .await;
+    wait_for(&client, |state| {
+        state.workspace.thread_summary(&second_id).is_some()
+    })
+    .await;
+    client
+        .open_thread(second_id.clone())
+        .await
+        .expect("open second");
+    wait_for(&client, |state| {
+        state.workspace.thread(&second_id).is_some()
+    })
+    .await;
+
+    let mut updated = server.snapshot_data();
+    updated.snapshot = sample_snapshot(
+        vec![
+            sample_thread(first_id.clone(), "First refreshed"),
+            sample_thread(second_id.clone(), "Second"),
+        ],
+        Vec::new(),
+    );
+    server.update(updated);
+    let _sent = gate_tx.send(true);
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot)
+        )
+    })
+    .await;
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&first_id)
+            .is_some_and(|summary| summary.title == "First refreshed")
+    })
+    .await;
+    assert!(
+        state.workspace.thread(&second_id).is_some(),
+        "stale snapshot must not wipe the reopened thread"
+    );
+    assert!(state.workspace.thread_summary(&second_id).is_some());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers a gated ThreadGet, live events, and stale detail discard"
+)]
+async fn background_detail_refresh_discards_older_result_after_live_events() {
+    let thread_id = ThreadId::new();
+    let turn_id = TurnId::new();
+    let running = sample_turn(&thread_id, turn_id.clone(), 1, TurnStatus::Running, "work");
+    let thread = sample_thread(thread_id.clone(), "Detail");
+    let mut detail = sample_detail(thread.clone());
+    detail.running_turn = Some(running.clone());
+    let mut data = ServerData::new(thread);
+    data.thread_mut(&thread_id).detail = detail;
+    data.set_page(&thread_id, Vec::new(), vec![running.clone()]);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some_and(|view| {
+            view.detail()
+                .running_turn
+                .as_ref()
+                .is_some_and(|turn| turn.id == turn_id)
+        })
+    })
+    .await;
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = server.snapshot_data();
+    gated.thread_get_gate = Some(gate_rx);
+    server.update(gated);
+    let _ = drain_requests(&mut log_rx);
+    control.push(Event::WorkspaceInvalidated).await;
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadGet(methods::ThreadGet { id }) if id == &thread_id
+        )
+    })
+    .await;
+    let mut completed = running.clone();
+    completed.status = TurnStatus::Completed;
+    completed.ended_at = Some(1_700_000_010_000);
+    control
+        .push_thread(&thread_id, ThreadEvent::TurnUpserted { turn: completed })
+        .await;
+    control
+        .push_thread(
+            &thread_id,
+            ThreadEvent::Live {
+                state: ThreadLiveState::Idle,
+                presence: HarnessPresence::Ready,
+                available_options: None,
+                commands: None,
+            },
+        )
+        .await;
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some_and(|view| {
+            view.detail().summary.status == ThreadStatus::Idle
+                && view.detail().running_turn.is_none()
+                && view
+                    .turns()
+                    .iter()
+                    .any(|turn| turn.id == turn_id && turn.status == TurnStatus::Completed)
+        })
+    })
+    .await;
+    let thread_rev = state
+        .workspace
+        .thread(&thread_id)
+        .expect("view")
+        .thread_rev();
+    let _sent = gate_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let state = client.snapshot();
+    let view = state.workspace.thread(&thread_id).expect("view");
+    assert_eq!(view.thread_rev(), thread_rev);
+    assert!(view.detail().running_turn.is_none());
+    assert_eq!(view.detail().summary.status, ThreadStatus::Idle);
+    assert_eq!(
+        view.turns()
+            .iter()
+            .find(|turn| turn.id == turn_id)
+            .map(|turn| turn.status),
+        Some(TurnStatus::Completed)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario buffers a summary on S1, cancels it, and reopens S2 with summary B"
+)]
+async fn pending_summary_is_scoped_to_cancelled_attempt() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Base"));
+    let (gate_tx, gate_rx) = watch::channel(false);
+    data.push_subscribe_gate(gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
     let first_client = client.clone();
     let first_thread = thread_id.clone();
-    let first = tokio::spawn(async move { first_client.open_thread(first_thread).await });
+    let first_open = tokio::spawn(async move { first_client.open_thread(first_thread).await });
     wait_request(&mut log_rx, |request| {
         matches!(
             request,
@@ -2849,23 +3086,168 @@ async fn failed_subscribe_propagates_error_to_all_waiters() {
         )
     })
     .await;
-    let second_client = client.clone();
-    let second_thread = thread_id.clone();
-    let second = tokio::spawn(async move { second_client.open_thread(second_thread).await });
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
+    control
+        .push(Event::ThreadSummaryUpserted(sample_thread(
+            thread_id.clone(),
+            "A",
+        )))
+        .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.title == "A")
+    })
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.close_thread(thread_id.clone()),
+    )
+    .await
+    .expect("close returns while subscribe pending")
+    .expect("close ok");
+    let first_result = tokio::time::timeout(Duration::from_secs(2), first_open)
+        .await
+        .expect("first open resolves")
+        .expect("first join");
+    assert!(matches!(
+        first_result,
+        Err(viz_client::Error::ThreadNotOpen(_))
+    ));
+    assert!(client.snapshot().workspace.thread(&thread_id).is_none());
+
     let _sent = gate_tx.send(true);
-    for task in [first, second] {
-        let error = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("open resolves")
-            .expect("join")
-            .expect_err("subscribe fails");
-        let viz_client::Error::Rpc(viz_rpc::Error::Rpc(rpc)) = error else {
-            panic!("expected server RPC error, got {error:?}");
-        };
-        assert_eq!(rpc.code, viz_client::protocol::ErrorCode::Unavailable);
-        assert_eq!(rpc.message, "catalog unavailable");
-    }
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id }) if id == &thread_id
+        )
+    })
+    .await;
+    let mut summary_b = sample_thread(thread_id.clone(), "B");
+    summary_b.settings.model = Some("deep".into());
+    let mut updated = server.snapshot_data();
+    updated.snapshot.threads = vec![summary_b.clone()];
+    updated.thread_mut(&thread_id).detail = sample_detail(summary_b.clone());
+    server.update(updated);
+    control
+        .push(Event::ThreadSummaryUpserted(summary_b.clone()))
+        .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.title == "B")
+    })
+    .await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("reopen thread");
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let view = state.workspace.thread(&thread_id).expect("view");
+    assert_eq!(view.detail().summary.title, "B");
+    assert_eq!(view.detail().summary.settings, summary_b.settings);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one raw-socket scenario verifies client event lag reconnects and refetches"
+)]
+#[expect(
+    clippy::excessive_nesting,
+    clippy::wildcard_enum_match_arm,
+    reason = "the raw test server loop mirrors the wire protocol directly"
+)]
+async fn lagged_events_drop_connection_and_refetch() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let socket_path = directory.path().join("lag.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind lag socket");
+    let thread_id = ThreadId::new();
+    let server_thread = thread_id.clone();
+    let server_task = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept lag client");
+            while let Some(message) = read_wire(&mut stream).await {
+                let WireMessage::Request { id, request } = message else {
+                    continue;
+                };
+                let is_snapshot = matches!(request, Request::WorkspaceSnapshot(_));
+                let result = match request {
+                    Request::Hello(_) => Ok(Response::Hello(Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        environment: "lag".into(),
+                        version: "0.5.0".into(),
+                        server_instance_id: "lag-instance".into(),
+                    })),
+                    Request::WorkspaceSnapshot(_) => {
+                        let title = if attempt == 0 { "Before" } else { "After" };
+                        Ok(Response::WorkspaceSnapshot(sample_snapshot(
+                            vec![sample_thread(server_thread.clone(), title)],
+                            Vec::new(),
+                        )))
+                    }
+                    other => Err(RpcError::invalid_input(format!(
+                        "unexpected request: {other:?}"
+                    ))),
+                };
+                write_wire(&mut stream, &WireMessage::Response { id, result }).await;
+                if is_snapshot && attempt == 0 {
+                    let mut burst = Vec::new();
+                    for _ in 0..1100 {
+                        let payload = serde_json::to_vec(&WireMessage::Event {
+                            event: Event::ThreadRemoved {
+                                id: ThreadId::new(),
+                            },
+                        })
+                        .expect("encode burst event");
+                        let length = u32::try_from(payload.len()).expect("burst frame length");
+                        burst.extend_from_slice(&length.to_be_bytes());
+                        burst.extend_from_slice(&payload);
+                    }
+                    stream.write_all(&burst).await.expect("write burst");
+                }
+            }
+        }
+    });
+    let endpoint = Endpoint::Unix(SocketPath::new(socket_path).expect("lag socket path"));
+    let client = WorkspaceClient::connect(endpoint, fast_options());
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.title == "After")
+    })
+    .await;
+    assert!(matches!(
+        state.connection,
+        ConnectionStatus::Connected { .. }
+    ));
+    server_task.abort();
+}
+
+async fn read_wire(stream: &mut UnixStream) -> Option<WireMessage> {
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length).await.ok()?;
+    let length = usize::try_from(u32::from_be_bytes(length)).expect("frame length");
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload).await.ok()?;
+    Some(serde_json::from_slice(&payload).expect("decode wire message"))
+}
+
+async fn write_wire(stream: &mut UnixStream, message: &WireMessage) {
+    let payload = serde_json::to_vec(message).expect("encode wire message");
+    let length = u32::try_from(payload.len()).expect("frame length");
+    stream
+        .write_all(&length.to_be_bytes())
+        .await
+        .expect("write frame length");
+    stream
+        .write_all(&payload)
+        .await
+        .expect("write frame payload");
 }

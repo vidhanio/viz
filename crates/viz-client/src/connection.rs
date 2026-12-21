@@ -7,7 +7,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     EntryCursor, EntryPage, ErrorCode, Event, NoticeLevel, SubscriptionId, ThreadBaseline,
-    ThreadDetail, ThreadEvent, ThreadId, ThreadSummary, TurnSummary, WorkspaceSnapshot, methods,
+    ThreadDetail, ThreadEvent, ThreadId, ThreadSummary, TurnSummary, WorkspaceSnapshot,
 };
 use viz_rpc::Client;
 
@@ -18,6 +18,7 @@ use crate::{
     workspace::{ThreadSync, ThreadView, Workspace},
 };
 
+mod refresh;
 mod subscriptions;
 
 pub type Reply<T> = oneshot::Sender<Result<T>>;
@@ -68,6 +69,7 @@ struct PendingSubscribe {
     origin: SubscribeOrigin,
     waiters: Vec<Reply<()>>,
     buffer: Vec<BufferedThreadEvent>,
+    latest_summary: Option<ThreadSummary>,
 }
 
 enum WireOp {
@@ -102,12 +104,14 @@ enum RpcEvent {
     },
     WorkspaceSnapshot {
         generation: u64,
+        start_workspace_rev: u64,
         result: std::result::Result<WorkspaceSnapshot, viz_rpc::Error>,
     },
     ThreadDetail {
         generation: u64,
         id: ThreadId,
         subscription_id: SubscriptionId,
+        start_thread_rev: u64,
         result: Box<std::result::Result<ThreadDetail, viz_rpc::Error>>,
     },
 }
@@ -138,7 +142,6 @@ pub struct ConnectionTask {
     generation: u64,
     next_attempt_id: u64,
     subs: BTreeMap<ThreadId, ThreadSubState>,
-    pending_summaries: BTreeMap<ThreadId, ThreadSummary>,
     refreshing_workspace: bool,
     workspace_refresh_dirty: bool,
 }
@@ -173,7 +176,6 @@ impl ConnectionTask {
             generation: 0,
             next_attempt_id: 0,
             subs: BTreeMap::new(),
-            pending_summaries: BTreeMap::new(),
             refreshing_workspace: false,
             workspace_refresh_dirty: false,
         }
@@ -223,7 +225,6 @@ impl ConnectionTask {
         self.workspace.clear_overlays();
         self.refreshing_workspace = false;
         self.workspace_refresh_dirty = false;
-        self.pending_summaries.clear();
         let subs = std::mem::take(&mut self.subs);
         for (_, state) in subs {
             if let Some(pending) = state.pending {
@@ -331,15 +332,26 @@ impl ConnectionTask {
                 id,
                 result,
             } => self.handle_unsubscribed(generation, id, &result),
-            RpcEvent::WorkspaceSnapshot { generation, result } => {
-                self.handle_workspace_snapshot(generation, result);
+            RpcEvent::WorkspaceSnapshot {
+                generation,
+                start_workspace_rev,
+                result,
+            } => {
+                self.handle_workspace_snapshot(generation, start_workspace_rev, result);
             }
             RpcEvent::ThreadDetail {
                 generation,
                 id,
                 subscription_id,
+                start_thread_rev,
                 result,
-            } => self.handle_thread_detail(generation, &id, &subscription_id, result),
+            } => self.handle_thread_detail(
+                generation,
+                &id,
+                &subscription_id,
+                start_thread_rev,
+                result,
+            ),
         }
     }
 
@@ -397,7 +409,7 @@ impl ConnectionTask {
             Ok(baseline) => {
                 let view = ThreadView::from_baseline(baseline);
                 self.workspace.insert_thread(id.clone(), view);
-                if let Some(summary) = self.pending_summaries.remove(&id) {
+                if let Some(summary) = pending.latest_summary.clone() {
                     self.workspace.upsert_summary(summary);
                 }
                 if let Some(state) = self.subs.get_mut(&id) {
@@ -432,7 +444,6 @@ impl ConnectionTask {
                 match pending.origin {
                     SubscribeOrigin::Open => {
                         self.workspace.unload_thread(&id);
-                        self.pending_summaries.remove(&id);
                         self.publish();
                         let error = Error::from(error);
                         for waiter in pending.waiters {
@@ -445,7 +456,6 @@ impl ConnectionTask {
                     SubscribeOrigin::Recovery => {
                         if is_rpc {
                             self.workspace.unload_thread(&id);
-                            self.pending_summaries.remove(&id);
                             self.publish();
                             self.note_recovery_failure(&id, &error, not_found);
                         }
@@ -564,12 +574,12 @@ impl ConnectionTask {
     fn apply_event(&mut self, event: Event) {
         match event {
             Event::ThreadSummaryUpserted(summary) => {
-                let track = self.subs.get(&summary.id).is_some_and(|state| {
-                    state.pending.is_some() || matches!(state.wire, Some(WireOp::Subscribe { .. }))
-                });
-                if track {
-                    self.pending_summaries
-                        .insert(summary.id.clone(), summary.clone());
+                if let Some(pending) = self
+                    .subs
+                    .get_mut(&summary.id)
+                    .and_then(|state| state.pending.as_mut())
+                {
+                    pending.latest_summary = Some(summary.clone());
                 }
                 self.workspace.upsert_summary(summary);
             }
@@ -583,7 +593,6 @@ impl ConnectionTask {
                         let _sent = waiter.send(Err(Error::ThreadNotOpen(id.clone())));
                     }
                 }
-                self.pending_summaries.remove(&id);
                 self.workspace.remove_thread(&id);
                 let cleanup = self
                     .subs
@@ -630,120 +639,6 @@ impl ConnectionTask {
             }
         }
         self.publish();
-    }
-
-    fn request_workspace_refresh(&mut self) {
-        if self.live.is_none() {
-            return;
-        }
-        if self.refreshing_workspace {
-            self.workspace_refresh_dirty = true;
-            return;
-        }
-        let Some(client) = self.live.as_ref().map(|live| live.client.clone()) else {
-            return;
-        };
-        self.refreshing_workspace = true;
-        let generation = self.generation;
-        let rpc_tx = self.rpc_tx.clone();
-        tokio::spawn(async move {
-            let result = client.call(methods::WorkspaceSnapshot).await;
-            let _sent = rpc_tx.send(RpcEvent::WorkspaceSnapshot { generation, result });
-        });
-    }
-
-    fn handle_workspace_snapshot(
-        &mut self,
-        generation: u64,
-        result: std::result::Result<WorkspaceSnapshot, viz_rpc::Error>,
-    ) {
-        if generation != self.generation {
-            return;
-        }
-        if self.live.is_none() {
-            self.refreshing_workspace = false;
-            return;
-        }
-        self.refreshing_workspace = false;
-        match result {
-            Ok(snapshot) => {
-                self.workspace.replace_snapshot(snapshot);
-                self.publish();
-                self.spawn_thread_detail_refreshes();
-                if self.workspace_refresh_dirty {
-                    self.workspace_refresh_dirty = false;
-                    self.request_workspace_refresh();
-                }
-            }
-            Err(error) => {
-                tracing::debug!(%error, "refreshing invalidated workspace failed");
-                self.reconnecting(format!("refreshing workspace: {error}"), None);
-            }
-        }
-    }
-
-    fn spawn_thread_detail_refreshes(&self) {
-        let Some(client) = self.live.as_ref().map(|live| live.client.clone()) else {
-            return;
-        };
-        let generation = self.generation;
-        let rpc_tx = self.rpc_tx.clone();
-        let mut targets = Vec::new();
-        for id in self.workspace.loaded_thread_ids() {
-            if let Some(view) = self.workspace.thread(&id) {
-                targets.push((id, view.subscription_id().clone()));
-            }
-        }
-        for (id, subscription_id) in targets {
-            let client = client.clone();
-            let rpc_tx = rpc_tx.clone();
-            tokio::spawn(async move {
-                let result = client.call(methods::ThreadGet { id: id.clone() }).await;
-                let _sent = rpc_tx.send(RpcEvent::ThreadDetail {
-                    generation,
-                    id,
-                    subscription_id,
-                    result: Box::new(result),
-                });
-            });
-        }
-    }
-
-    fn handle_thread_detail(
-        &mut self,
-        generation: u64,
-        id: &ThreadId,
-        subscription_id: &SubscriptionId,
-        result: Box<std::result::Result<ThreadDetail, viz_rpc::Error>>,
-    ) {
-        if generation != self.generation {
-            return;
-        }
-        let matches = self
-            .workspace
-            .thread(id)
-            .is_some_and(|view| view.subscription_id() == subscription_id);
-        if !matches {
-            return;
-        }
-        match *result {
-            Ok(detail) => {
-                self.workspace.update_detail(id, detail);
-                self.publish();
-            }
-            Err(error) => {
-                if matches!(
-                    &error,
-                    viz_rpc::Error::Rpc(rpc) if rpc.code == ErrorCode::NotFound
-                ) {
-                    self.workspace.unload_thread(id);
-                    self.pending_summaries.remove(id);
-                    self.publish();
-                } else {
-                    tracing::debug!(%error, %id, "refreshing thread detail failed");
-                }
-            }
-        }
     }
 }
 

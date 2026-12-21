@@ -62,6 +62,7 @@ impl ConnectionTask {
             origin: SubscribeOrigin::Open,
             waiters: vec![reply],
             buffer: Vec::new(),
+            latest_summary: None,
         });
         let can_start = state.wire.is_none();
         if can_start {
@@ -129,6 +130,7 @@ impl ConnectionTask {
             origin: SubscribeOrigin::Recovery,
             waiters: Vec::new(),
             buffer: Vec::new(),
+            latest_summary: None,
         });
         let can_start = state.wire.is_none();
         if can_start {
