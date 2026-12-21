@@ -14,8 +14,8 @@ use std::{
 };
 
 use viz_protocol::{
-    AttachmentInput, Entry, EntryCursor, EntryData, Request, Response, RpcError, ThreadDetail,
-    ThreadId, TurnId, WaitOutcome,
+    AttachmentInput, Entry, EntryCursor, EntryData, Method, Request, Response, RpcError,
+    ThreadDetail, ThreadId, TurnId, WaitOutcome, methods,
 };
 use viz_rpc::Client;
 use viz_server::Server;
@@ -71,7 +71,8 @@ impl Daemon {
     }
 
     pub async fn connect(&self) -> Client {
-        Client::connect_unix(&self.socket)
+        let socket = viz_rpc::SocketPath::new(self.socket.clone()).expect("socket path");
+        Client::connect(&viz_rpc::Endpoint::Unix(socket))
             .await
             .expect("connect client")
     }
@@ -106,25 +107,34 @@ pub fn harness_env(entries: &[(&str, &Path)]) -> String {
     out
 }
 
+/// Sends one typed RPC and panics on any failure.
+pub async fn call<M: Method + std::fmt::Debug>(client: &Client, params: M) -> M::Output {
+    let label = format!("{params:?}");
+    client
+        .call(params)
+        .await
+        .unwrap_or_else(|error| panic!("RPC failed for {label}: {error:?}"))
+}
+
 pub async fn rpc_ok(client: &Client, request: Request) -> Response {
     let label = format!("{request:?}");
     client
-        .call(request)
+        .call_raw(request)
         .await
         .unwrap_or_else(|error| panic!("RPC failed for {label}: {error:?}"))
 }
 
 pub async fn rpc_err(client: &Client, request: Request) -> RpcError {
     let label = format!("{request:?}");
-    match client.call(request).await {
+    match client.call_raw(request).await {
         Ok(response) => panic!("RPC unexpectedly succeeded for {label}: {response:?}"),
         Err(viz_rpc::Error::Rpc(error)) => error,
         Err(error) => panic!("unexpected transport error for {label}: {error:?}"),
     }
 }
 
-pub fn launch_request(cwd: &Path, prompt: Option<&str>) -> Request {
-    Request::ThreadLaunch {
+pub fn launch_params(cwd: &Path, prompt: Option<&str>) -> methods::ThreadLaunch {
+    methods::ThreadLaunch {
         cwd: cwd.to_string_lossy().into_owned(),
         parent: None,
         thread_id: None,
@@ -138,19 +148,16 @@ pub fn launch_request(cwd: &Path, prompt: Option<&str>) -> Request {
     }
 }
 
+pub fn launch_request(cwd: &Path, prompt: Option<&str>) -> Request {
+    launch_params(cwd, prompt).into()
+}
+
 pub async fn thread_detail(client: &Client, id: &ThreadId) -> ThreadDetail {
-    match rpc_ok(client, Request::ThreadGet { id: id.clone() }).await {
-        Response::Thread(detail) => *detail,
-        other => panic!("expected thread detail: {other:?}"),
-    }
+    call(client, methods::ThreadGet { id: id.clone() }).await
 }
 
 pub async fn launch(client: &Client, cwd: &Path) -> ThreadId {
-    let response = rpc_ok(client, launch_request(cwd, None)).await;
-    let Response::Thread(detail) = response else {
-        panic!("expected thread detail, got {response:?}");
-    };
-    detail.summary.id
+    call(client, launch_params(cwd, None)).await.summary.id
 }
 
 pub async fn send_turn(
@@ -159,19 +166,16 @@ pub async fn send_turn(
     text: &str,
     attachments: Vec<AttachmentInput>,
 ) -> viz_protocol::TurnSummary {
-    let response = rpc_ok(
+    call(
         client,
-        Request::ThreadSend {
+        methods::ThreadSend {
             id: id.clone(),
             text: text.to_owned(),
             attachments,
+            turn_id: None,
         },
     )
-    .await;
-    let Response::Turn(turn) = response else {
-        panic!("expected turn, got {response:?}");
-    };
-    turn
+    .await
 }
 
 pub async fn send(client: &Client, id: &ThreadId, text: &str) -> TurnId {
@@ -193,34 +197,26 @@ pub async fn wait_turn(
     turn_id: &TurnId,
     timeout_ms: u64,
 ) -> WaitOutcome {
-    let response = rpc_ok(
+    call(
         client,
-        Request::ThreadWaitTurn {
+        methods::ThreadWaitTurn {
             id: id.clone(),
             turn_id: turn_id.clone(),
             timeout_ms: Some(timeout_ms),
         },
     )
-    .await;
-    let Response::Wait { outcome } = response else {
-        panic!("expected wait, got {response:?}");
-    };
-    outcome
+    .await
 }
 
 pub async fn wait_thread(client: &Client, id: &ThreadId, timeout_ms: u64) -> WaitOutcome {
-    let response = rpc_ok(
+    call(
         client,
-        Request::ThreadWait {
+        methods::ThreadWait {
             id: id.clone(),
             timeout_ms: Some(timeout_ms),
         },
     )
-    .await;
-    let Response::Wait { outcome } = response else {
-        panic!("expected wait, got {response:?}");
-    };
-    outcome
+    .await
 }
 
 pub fn completed_answer_from(outcome: WaitOutcome) -> String {
@@ -240,19 +236,16 @@ pub async fn completed_answer(client: &Client, id: &ThreadId, text: &str) -> Str
 }
 
 pub async fn entries(client: &Client, id: &ThreadId) -> Vec<Entry> {
-    let response = rpc_ok(
+    call(
         client,
-        Request::ThreadEntries {
+        methods::ThreadEntries {
             id: id.clone(),
             cursor: EntryCursor::Latest,
             limit: Some(200),
         },
     )
-    .await;
-    let Response::Entries { entries, .. } = response else {
-        panic!("expected entries, got {response:?}");
-    };
-    entries
+    .await
+    .entries
 }
 
 pub async fn prompt_present(client: &Client, id: &ThreadId, text: &str) -> bool {

@@ -1,11 +1,11 @@
 use clap::Args;
 use clap_complete::ArgValueCompleter;
-use viz_protocol::{Request, Response, ThreadId};
+use viz_protocol::{ThreadId, methods};
 
 use crate::{
     completers::Value as CompletionValue,
     context::Context,
-    error::{Error, Exit, Result},
+    error::{Exit, Result},
 };
 #[derive(Debug, Args)]
 pub struct SearchArgs {
@@ -21,16 +21,13 @@ pub struct SearchArgs {
 }
 impl SearchArgs {
     pub async fn run(self, context: &Context) -> Result<Exit> {
-        let response = context
-            .request(Request::Search {
+        let hits = context
+            .call(methods::Search {
                 query: self.query.join(" "),
                 thread_id: self.thread,
                 limit: Some(self.limit),
             })
             .await?;
-        let Response::SearchHits { hits } = response else {
-            return Err(Error::unexpected("search", &response));
-        };
         context.print(hits.as_slice())?;
         Ok(Exit::Success)
     }

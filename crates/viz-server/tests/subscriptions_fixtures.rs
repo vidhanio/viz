@@ -31,7 +31,9 @@ use tokio::{
     sync::{mpsc::UnboundedReceiver, watch},
     task::JoinHandle,
 };
-use viz_protocol::{Request, Response, SubscriptionProvider, SubscriptionUsage, UsageStatus};
+use viz_protocol::{
+    Request, Response, SubscriptionProvider, SubscriptionUsage, UsageStatus, methods,
+};
 use viz_rpc::Client;
 
 const SENTINEL: &str = "DO-NOT-LEAK-BEARER-SENTINEL";
@@ -173,7 +175,12 @@ impl HttpFixture {
 }
 
 async fn refresh(client: &Client) -> Vec<SubscriptionUsage> {
-    match rpc_ok(client, Request::SubscriptionsRefresh).await {
+    match rpc_ok(
+        client,
+        Request::SubscriptionsRefresh(methods::SubscriptionsRefresh),
+    )
+    .await
+    {
         Response::Subscriptions { subscriptions } => subscriptions,
         other => panic!("expected subscriptions: {other:?}"),
     }
@@ -184,14 +191,17 @@ async fn queue_refresh(
     barrier: &viz_protocol::ThreadId,
 ) -> JoinHandle<Result<Response, viz_rpc::Error>> {
     let refresh_client = client.clone();
-    let task =
-        tokio::spawn(async move { refresh_client.call(Request::SubscriptionsRefresh).await });
+    let task = tokio::spawn(async move {
+        refresh_client
+            .call_raw(Request::SubscriptionsRefresh(methods::SubscriptionsRefresh))
+            .await
+    });
     tokio::task::yield_now().await;
     let subscribed = rpc_ok(
         client,
-        Request::ThreadSubscribe {
+        Request::ThreadSubscribe(methods::ThreadSubscribe {
             id: barrier.clone(),
-        },
+        }),
     )
     .await;
     assert!(matches!(subscribed, Response::ThreadSubscribed { .. }));
@@ -670,7 +680,7 @@ async fn refresh_coalesces_slow_probe_and_acknowledges_during_backoff() {
     fs::create_dir(&work).expect("work");
     let barrier = match rpc_ok(
         &client,
-        Request::ThreadLaunch {
+        Request::ThreadLaunch(methods::ThreadLaunch {
             cwd: work.to_string_lossy().into_owned(),
             parent: None,
             thread_id: None,
@@ -681,7 +691,7 @@ async fn refresh_coalesces_slow_probe_and_acknowledges_during_backoff() {
             settings: viz_protocol::ThreadSettings::default(),
             prompt: None,
             attachments: Vec::new(),
-        },
+        }),
     )
     .await
     {

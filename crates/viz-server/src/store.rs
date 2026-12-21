@@ -19,9 +19,15 @@ use sqlx::{
 };
 use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, Entry, EntryCursor, EntryData, EntryId,
-    MAX_ATTACHMENT_BYTES, Patch, Prompt, SearchHit, ThreadId, ThreadRef, ThreadSettings,
+    EntryPage, MAX_ATTACHMENT_BYTES, Patch, Prompt, SearchHit, ThreadId, ThreadRef, ThreadSettings,
     ThreadStatus, ThreadSummary, Timer, TimerId, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
     TurnSummary, Usage, WaitOutcome,
+};
+
+mod text;
+
+use self::text::{
+    excerpt, remember_attachments, search_terms, search_text, searchable_text, seed_line,
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -149,14 +155,6 @@ pub struct ThreadUpdate {
     pub harness_changed: bool,
 }
 
-/// One page of transcript entries and the turn summaries they reference.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EntryPage {
-    pub entries: Vec<Entry>,
-    pub turns: Vec<TurnSummary>,
-    pub has_more: bool,
-}
-
 /// Validated raw attachment contents, before or after storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAttachment {
@@ -229,6 +227,15 @@ pub enum ThreadCreated {
     },
     Existing(StoredThread),
     ExistingChild(ChildLink),
+}
+
+/// Result of [`Store::enqueue_turn`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Enqueued {
+    /// A new queued turn was inserted.
+    Created(TurnSummary),
+    /// The requested turn identifier already existed on this thread.
+    Existing(TurnSummary),
 }
 
 /// Current state when waiting for one specific turn.
@@ -601,20 +608,47 @@ impl Store {
         Ok(stored)
     }
 
-    /// Queues a turn with an optional preallocated identifier.
+    /// Queues a turn with an optional client-chosen identifier. Resending an
+    /// identifier already used on the same thread returns that turn instead of
+    /// queueing a duplicate.
     /// # Errors
-    /// Returns [`StoreError`] on database or encoding failure.
+    /// Returns [`StoreError::Conflict`] when `turn_id` belongs to another
+    /// thread, or another [`StoreError`] on database or encoding failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "enqueueing carries the thread, prompt, origin, routing, and identity"
+    )]
     pub async fn enqueue_turn(
         &self,
         thread_id: ThreadId,
         prompt: Prompt,
         origin: TurnOrigin,
         reply_to: Option<&str>,
-    ) -> Result<TurnSummary, StoreError> {
+        turn_id: Option<TurnId>,
+    ) -> Result<Enqueued, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let summary = insert_turn(&mut tx, thread_id, prompt, origin, reply_to, None).await?;
+        if let Some(turn_id) = &turn_id {
+            let existing = sqlx::query_as!(
+                TurnRow,
+                "SELECT * FROM turns WHERE id = ?",
+                turn_id.as_str()
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = existing {
+                let summary = row.into_summary()?;
+                if summary.thread_id != thread_id {
+                    return Err(StoreError::Conflict(format!(
+                        "turn {turn_id} belongs to another thread"
+                    )));
+                }
+                tx.commit().await?;
+                return Ok(Enqueued::Existing(summary));
+            }
+        }
+        let summary = insert_turn(&mut tx, thread_id, prompt, origin, reply_to, turn_id).await?;
         tx.commit().await?;
-        Ok(summary)
+        Ok(Enqueued::Created(summary))
     }
 
     /// Starts the oldest queued turn of `thread_id` when no turn is running.
@@ -2147,97 +2181,6 @@ fn enum_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
 fn enum_from_sql<T: DeserializeOwned>(value: &str) -> Result<T, StoreError> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(|error| StoreError::Corrupt(format!("invalid stored enum {value:?}: {error}")))
-}
-
-fn remember_attachments(data: &EntryData, into: &mut Vec<String>) {
-    let EntryData::Prompt { attachments, .. } = data else {
-        return;
-    };
-    for attachment in attachments {
-        if !into.contains(&attachment.digest) {
-            into.push(attachment.digest.clone());
-        }
-    }
-}
-
-fn seed_line(data: &EntryData) -> Option<String> {
-    match data {
-        EntryData::Prompt { text, .. } => Some(format!("user: {text}")),
-        EntryData::Text { text } => Some(format!("assistant: {text}")),
-        EntryData::Compaction { summary } => Some(format!("compaction: {summary}")),
-        EntryData::Error { message } => Some(format!("error: {message}")),
-        EntryData::TaskResult {
-            title,
-            status,
-            summary,
-            ..
-        } => Some(format!("task {title} ({status:?}): {summary}")),
-        EntryData::Thought { .. } | EntryData::Tool(_) => None,
-    }
-}
-
-fn searchable_text(data: &EntryData) -> String {
-    match data {
-        EntryData::Prompt { text, .. } | EntryData::Text { text } | EntryData::Thought { text } => {
-            text.clone()
-        }
-        EntryData::Tool(call) => {
-            let fields = [
-                Some(call.title.as_str()),
-                call.command.as_deref(),
-                call.path.as_deref(),
-                call.output.as_deref(),
-            ];
-            let diff = call.diff.as_ref().map(|diff| {
-                [
-                    diff.path.as_str(),
-                    diff.old_text.as_str(),
-                    diff.new_text.as_str(),
-                ]
-            });
-            fields
-                .into_iter()
-                .flatten()
-                .chain(diff.into_iter().flatten())
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        EntryData::Error { message } => message.clone(),
-        EntryData::Compaction { summary } => summary.clone(),
-        EntryData::TaskResult { title, summary, .. } => format!("{title}\n{summary}"),
-    }
-}
-
-fn search_text(data: &EntryData) -> Option<String> {
-    let sanitized = searchable_text(data).replace(['\0', '\u{1}', '\u{2}'], " ");
-    (!sanitized.trim().is_empty()).then_some(sanitized)
-}
-
-fn search_terms(query: &str) -> Vec<String> {
-    query
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// Bounded best-effort excerpt of an entry's searchable text.
-///
-/// Contentless FTS5 tables cannot return matched text via `snippet()`, so this
-/// flattens control characters and keeps a leading window without re-tokenizing
-/// the query. Matches past the window intentionally keep the leading excerpt.
-fn excerpt(text: &str) -> String {
-    const MAX_CHARS: usize = 160;
-    let flattened: String = text
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    let mut excerpt: String = flattened.chars().take(MAX_CHARS).collect();
-    if flattened.chars().nth(MAX_CHARS).is_some() {
-        excerpt.push('…');
-    }
-    excerpt
 }
 
 fn now_ms() -> i64 {

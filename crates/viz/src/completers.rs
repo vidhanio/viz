@@ -10,7 +10,7 @@ use std::{
 use clap_complete::{CompletionCandidate, engine::ValueCompleter};
 use serde::Deserialize;
 use viz_config::{Component, Endpoint, Environment};
-use viz_protocol::{PROTOCOL_VERSION, Request, Response};
+use viz_protocol::methods;
 
 /// How long completion waits for the local daemon before returning nothing.
 const DAEMON_TIMEOUT: Duration = Duration::from_millis(300);
@@ -77,9 +77,9 @@ impl Value {
         let Ok(endpoint) = Endpoint::resolve(None, config) else {
             return Vec::new();
         };
-        let Endpoint::Unix(socket) = endpoint else {
+        if !matches!(endpoint, Endpoint::Unix(_)) {
             return Vec::new();
-        };
+        }
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -87,7 +87,7 @@ impl Value {
             return Vec::new();
         };
         let threads = runtime.block_on(async {
-            tokio::time::timeout(DAEMON_TIMEOUT, Self::fetch_threads(socket.as_path()))
+            tokio::time::timeout(DAEMON_TIMEOUT, Self::fetch_threads(&endpoint))
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -99,25 +99,9 @@ impl Value {
             .collect()
     }
 
-    async fn fetch_threads(socket: &Path) -> Result<Vec<ThreadCandidate>, viz_rpc::Error> {
-        let client = viz_rpc::Client::connect_unix(socket).await?;
-        let response = client
-            .call(Request::Hello {
-                protocol_version: PROTOCOL_VERSION,
-            })
-            .await?;
-        let Response::Hello(hello) = response else {
-            return Err(viz_rpc::Error::Protocol("unexpected hello reply".into()));
-        };
-        if hello.protocol_version != PROTOCOL_VERSION {
-            return Err(viz_rpc::Error::Protocol("protocol version mismatch".into()));
-        }
-        let response = client.call(Request::WorkspaceSnapshot).await?;
-        let Response::WorkspaceSnapshot(snapshot) = response else {
-            return Err(viz_rpc::Error::Protocol(
-                "unexpected workspace snapshot reply".into(),
-            ));
-        };
+    async fn fetch_threads(endpoint: &Endpoint) -> Result<Vec<ThreadCandidate>, viz_rpc::Error> {
+        let client = viz_rpc::Client::connect(endpoint).await?;
+        let snapshot = client.call(methods::WorkspaceSnapshot).await?;
         Ok(snapshot
             .threads
             .into_iter()

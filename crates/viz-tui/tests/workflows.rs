@@ -16,26 +16,23 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use support::{ProxyMethod, ProxySpec, TestDaemon, TuiHarness, gate};
 use tokio::time::{sleep, timeout};
-use viz_client::protocol::ThreadId;
+use viz_client::protocol::{ThreadId, methods};
 use viz_tui::TuiError;
 
-fn prompt_texts(response: viz_client::protocol::Response) -> Vec<String> {
-    match response {
-        viz_client::protocol::Response::Entries { entries, .. } => entries
-            .into_iter()
-            .filter_map(|entry| match entry.data {
-                viz_client::protocol::EntryData::Prompt { text, .. } => Some(text),
-                _ => None,
-            })
-            .collect(),
-        other => panic!("unexpected entries response: {other:?}"),
-    }
+fn prompt_texts(page: viz_client::protocol::EntryPage) -> Vec<String> {
+    page.entries
+        .into_iter()
+        .filter_map(|entry| match entry.data {
+            viz_client::protocol::EntryData::Prompt { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn thread_prompts(daemon: &TestDaemon, id: &ThreadId) -> Vec<String> {
     let response = daemon
         .client
-        .request(viz_client::protocol::Request::ThreadEntries {
+        .call(methods::ThreadEntries {
             id: id.clone(),
             cursor: viz_client::protocol::EntryCursor::Latest,
             limit: Some(100),
@@ -78,19 +75,14 @@ async fn wait_history_page(daemon: &TestDaemon, id: &ThreadId) {
         loop {
             let response = daemon
                 .client
-                .request(viz_client::protocol::Request::ThreadEntries {
+                .call(methods::ThreadEntries {
                     id: id.clone(),
                     cursor: viz_client::protocol::EntryCursor::Latest,
                     limit: Some(200),
                 })
                 .await
                 .expect("entries");
-            if let viz_client::protocol::Response::Entries {
-                entries, has_more, ..
-            } = response
-                && entries.len() == 200
-                && has_more
-            {
+            if response.entries.len() == 200 && response.has_more {
                 return;
             }
             sleep(Duration::from_millis(20)).await;
@@ -383,16 +375,11 @@ async fn failed_detach_flush_preserves_edit() -> Result<(), TuiError> {
     fs::set_permissions(&drafts, fs::Permissions::from_mode(0o500)).expect("read-only drafts");
     app.type_text("unsaved");
     app.wait_frame(|frame| frame.raw.contains("unsaved")).await;
-    let response = app
-        .daemon
+    app.daemon
         .client
-        .request(viz_client::protocol::Request::ThreadDelete { id: id.clone() })
+        .call(methods::ThreadDelete { id: id.clone() })
         .await
         .expect("delete thread");
-    assert!(matches!(
-        response,
-        viz_client::protocol::Response::ThreadDeleted(_)
-    ));
     sleep(Duration::from_millis(200)).await;
     app.wait_quiet().await;
     let frame = app.last.as_ref().expect("frame");
@@ -734,19 +721,14 @@ async fn older_history_load_anchors_visible_entry() -> Result<(), TuiError> {
         loop {
             let response = daemon
                 .client
-                .request(viz_client::protocol::Request::ThreadEntries {
+                .call(methods::ThreadEntries {
                     id: id.clone(),
                     cursor: viz_client::protocol::EntryCursor::Latest,
                     limit: Some(200),
                 })
                 .await
                 .expect("entries");
-            if let viz_client::protocol::Response::Entries {
-                entries, has_more, ..
-            } = response
-                && entries.len() == 200
-                && has_more
-            {
+            if response.entries.len() == 200 && response.has_more {
                 return;
             }
             sleep(Duration::from_millis(20)).await;

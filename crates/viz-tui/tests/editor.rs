@@ -12,29 +12,26 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyModifiers};
 use support::{TestDaemon, TuiHarness};
 use tokio::time::{sleep, timeout};
-use viz_client::protocol::{EntryCursor, EntryData, Request, Response, ThreadId};
+use viz_client::protocol::{EntryCursor, EntryData, ThreadId, methods};
 use viz_tui::TuiError;
 
 async fn prompt_texts(daemon: &TestDaemon, id: &ThreadId) -> Vec<String> {
-    let response = daemon
+    let page = daemon
         .client
-        .request(Request::ThreadEntries {
+        .call(methods::ThreadEntries {
             id: id.clone(),
             cursor: EntryCursor::Latest,
             limit: Some(100),
         })
         .await
         .expect("thread entries");
-    match response {
-        Response::Entries { entries, .. } => entries
-            .into_iter()
-            .filter_map(|entry| match entry.data {
-                EntryData::Prompt { text, .. } => Some(text),
-                _ => None,
-            })
-            .collect(),
-        other => panic!("unexpected entries response: {other:?}"),
-    }
+    page.entries
+        .into_iter()
+        .filter_map(|entry| match entry.data {
+            EntryData::Prompt { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn wait_prompts(daemon: &TestDaemon, id: &ThreadId, count: usize) -> Vec<String> {

@@ -4,8 +4,7 @@ use std::{fs, path::PathBuf, time::Duration};
 
 use tempfile::TempDir;
 use tokio::sync::broadcast;
-use viz_protocol::{Event, Request, Response};
-use viz_rpc::Client;
+use viz_protocol::{Event, Request, Response, methods};
 use viz_server::Server;
 
 struct Sandbox {
@@ -55,12 +54,15 @@ async fn server_snapshot_and_refresh_event_without_providers() {
     let server = Server::start(Some(&sandbox.config))
         .await
         .expect("start server");
-    let client = Client::connect_unix(&sandbox.socket)
+    let client = viz_rpc::RawClient::connect_unix(&sandbox.socket)
         .await
-        .expect("connect client");
+        .expect("connect client")
+        .negotiate()
+        .await
+        .expect("negotiate hello");
     let mut events = client.subscribe_events().expect("event stream");
     let Response::WorkspaceSnapshot(snapshot) = client
-        .call(Request::WorkspaceSnapshot)
+        .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
         .await
         .expect("workspace snapshot")
     else {
@@ -68,7 +70,7 @@ async fn server_snapshot_and_refresh_event_without_providers() {
     };
     assert_eq!(snapshot.subscriptions, Vec::new());
     let response = client
-        .call(Request::SubscriptionsRefresh)
+        .call_raw(Request::SubscriptionsRefresh(methods::SubscriptionsRefresh))
         .await
         .expect("refresh subscriptions");
     let Response::Subscriptions { subscriptions } = response else {
@@ -77,7 +79,7 @@ async fn server_snapshot_and_refresh_event_without_providers() {
     assert_eq!(subscriptions, Vec::new());
     assert_eq!(next_subscriptions(&mut events).await, Vec::new());
     let first = client
-        .call(Request::SubscriptionsRefresh)
+        .call_raw(Request::SubscriptionsRefresh(methods::SubscriptionsRefresh))
         .await
         .expect("second refresh subscriptions");
     let Response::Subscriptions { subscriptions } = first else {
@@ -87,8 +89,8 @@ async fn server_snapshot_and_refresh_event_without_providers() {
     assert_eq!(next_subscriptions(&mut events).await, Vec::new());
     let (left, right) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
-            client.call(Request::SubscriptionsRefresh),
-            client.call(Request::SubscriptionsRefresh),
+            client.call_raw(Request::SubscriptionsRefresh(methods::SubscriptionsRefresh)),
+            client.call_raw(Request::SubscriptionsRefresh(methods::SubscriptionsRefresh)),
         )
     })
     .await

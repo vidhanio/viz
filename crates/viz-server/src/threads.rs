@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
     ops::ControlFlow,
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::Arc,
     time::Duration,
@@ -23,22 +23,25 @@ use viz_acp::{
     PendingQuestion, PromptInput, Session, SessionSetup, TurnEnd,
 };
 use viz_config::{CONFIG_ENV, THREAD_ENV};
-use viz_git::Repository;
 use viz_protocol::{
-    ChildSummary, DeltaKind, Entry, EntryCursor, EntryData, EntryId, Event, HarnessOption,
-    NoticeLevel, Prompt, QuestionAnswer, RequestId, RpcError, SlashCommand, ThreadDetail, ThreadId,
-    ThreadLiveState, ThreadRef, ThreadStatus, Timer, TurnId, TurnOrigin, TurnOutcome, TurnStatus,
-    TurnSummary, Usage, WaitOutcome,
+    ChildSummary, DeltaKind, Entry, EntryCursor, EntryData, EntryId, EntryPage, Event,
+    HarnessOption, HarnessPresence, NoticeLevel, Prompt, QuestionAnswer, RequestId, SlashCommand,
+    StreamOverlay, ThreadDetail, ThreadEvent, ThreadId, ThreadLiveState, ThreadRef, ThreadStatus,
+    Timer, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, WaitOutcome,
 };
 
 use crate::{
     bots::{Bots, TypingGuard},
     store::{
-        ChildLink, CreateKind, EntryPage, MAX_PAGE_SIZE, NewThread, StartedTurn, Store, StoreError,
-        StoredThread, ThreadCreate, ThreadCreated, ThreadPatch, TurnCompletion, TurnWait,
+        ChildLink, Enqueued, MAX_PAGE_SIZE, StartedTurn, Store, StoreError, StoredThread,
+        ThreadPatch, TurnCompletion, TurnWait,
     },
-    worktrees::{CreatedWorktree, ManagedWorktrees},
+    worktrees::ManagedWorktrees,
 };
+
+mod launch;
+
+pub use self::launch::{Launch, LaunchTarget, Launched};
 
 const COMMAND_CAPACITY: usize = 64;
 const EVENT_CAPACITY: usize = 512;
@@ -80,51 +83,13 @@ pub struct ThreadsConfig {
     pub config_path: Option<PathBuf>,
 }
 
-/// What kind of thread creation the shared launch path should perform.
-#[derive(Debug, Clone)]
-pub enum LaunchTarget {
-    Thread,
-    Child {
-        dedup_key: Option<String>,
-    },
-    Fork {
-        source: ThreadId,
-        up_to_seq: Option<i64>,
-    },
-}
-
-/// One validated request for the shared atomic thread creation path.
-#[derive(Debug, Clone)]
-pub struct Launch {
-    pub thread: NewThread,
-    pub worktree_branch: Option<String>,
-    pub prompt: Option<String>,
-    pub attachments: Vec<viz_protocol::AttachmentInput>,
-    pub turn_id: Option<TurnId>,
-    pub target: LaunchTarget,
-}
-
-/// Result of the shared thread creation path.
-pub enum Launched {
-    Thread(Box<StoredThread>),
-    Child(ChildLink),
-}
-
-enum ManagedReference {
-    Allowed,
-    Forbidden,
-}
-
-struct PreparedThread {
-    thread: NewThread,
-    created: Option<CreatedWorktree>,
-}
-
 #[derive(Debug, Clone)]
 pub struct TurnInput {
     pub prompt: Prompt,
     pub origin: TurnOrigin,
     pub reply_to: Option<String>,
+    /// Client-chosen identifier that makes a resend return the same turn.
+    pub turn_id: Option<TurnId>,
 }
 
 /// Terminal turn outcome of a child subagent, recorded in its parent's
@@ -180,12 +145,22 @@ pub enum SpawnAdmission {
     Reserved(SpawnToken),
 }
 
+/// One thread event and the actor revision it produced.
+#[derive(Debug, Clone)]
+pub struct Revisioned {
+    pub revision: u64,
+    pub change: ThreadEvent,
+}
+
+/// A subscription baseline taken in one actor step, and the receiver for
+/// every event after `revision`.
 #[derive(Debug)]
 pub struct Subscription {
     pub detail: ThreadDetail,
     pub page: EntryPage,
-    pub prefix: Option<Event>,
-    pub events: broadcast::Receiver<Event>,
+    pub overlay: Option<StreamOverlay>,
+    pub revision: u64,
+    pub events: broadcast::Receiver<Revisioned>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -283,187 +258,21 @@ impl Threads {
         threads
     }
 
-    async fn prepare_thread(
-        &self,
-        mut thread: NewThread,
-        worktree_branch: Option<String>,
-        managed_reference: ManagedReference,
-    ) -> Result<PreparedThread, RpcError> {
-        let raw = thread.cwd.clone();
-        let path = Path::new(&raw);
-        if !path.is_absolute() {
-            return Err(RpcError::invalid_input(
-                "working directory must be an absolute path",
-            ));
-        }
-        crate::files::require_directory(path).await?;
-        let path = tokio::fs::canonicalize(path)
-            .await
-            .map_err(|error| crate::files::path_error("resolving", path, &error))?;
-        let cwd = path.to_string_lossy().into_owned();
-        if worktree_branch.is_none()
-            && self.settings.worktrees.contains(&path)
-            && matches!(managed_reference, ManagedReference::Forbidden)
-        {
-            return Err(RpcError::invalid_input(
-                "managed worktrees must be created with worktree_branch",
-            ));
-        }
-        let created = if let Some(branch) = worktree_branch {
-            let created = self.settings.worktrees.create(&cwd, &branch).await?;
-            let worktree = tokio::fs::canonicalize(&created.path)
-                .await
-                .map_err(|error| crate::files::path_error("resolving", &created.path, &error))?;
-            let repository =
-                tokio::fs::canonicalize(&created.repository)
-                    .await
-                    .map_err(|error| {
-                        crate::files::path_error("resolving", &created.repository, &error)
-                    })?;
-            thread.cwd = worktree.to_string_lossy().into_owned();
-            thread.repo = repository.to_string_lossy().into_owned();
-            thread.worktree = Some(thread.cwd.clone());
-            Some(created)
-        } else {
-            thread.repo = Repository::main_root(&path)
-                .await
-                .map_err(crate::rpc::git_error)?
-                .map_or_else(
-                    || cwd.clone(),
-                    |root| {
-                        std::fs::canonicalize(&root)
-                            .unwrap_or(root)
-                            .to_string_lossy()
-                            .into_owned()
-                    },
-                );
-            thread.cwd = cwd;
-            None
-        };
-        Ok(PreparedThread { thread, created })
-    }
-
-    /// Creates a thread, attachments, optional initial queued turn, child
-    /// link, or fork transcript through one atomic Store transaction.
-    ///
-    /// # Errors
-    /// Returns an RPC error when validation, worktree creation, or storage
-    /// fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one creation path validates, prepares, commits, and starts the initial turn"
-    )]
-    pub async fn create(&self, launch: Launch) -> Result<Launched, RpcError> {
-        let Launch {
-            thread,
-            worktree_branch,
-            prompt,
-            attachments,
-            turn_id,
-            target,
-        } = launch;
-        if prompt.is_none() && !attachments.is_empty() {
-            return Err(RpcError::invalid_input(
-                "attachments require an initial prompt",
-            ));
-        }
-        let attachments = Store::validate_attachments(&attachments)?;
-        let origin = if thread.parent.is_some() {
-            TurnOrigin::Agent
-        } else {
-            TurnOrigin::User
-        };
-        let is_child = matches!(target, LaunchTarget::Child { .. });
-        let is_thread = matches!(target, LaunchTarget::Thread);
-        let existing = is_thread && self.store.get_thread(thread.id.clone()).await?.is_some();
-        let prepared = if existing {
-            PreparedThread {
-                thread,
-                created: None,
-            }
-        } else {
-            let managed_reference = if is_thread && thread.parent.is_none() {
-                ManagedReference::Forbidden
-            } else {
-                ManagedReference::Allowed
-            };
-            self.prepare_thread(thread, worktree_branch, managed_reference)
-                .await?
-        };
-        let kind = match target {
-            LaunchTarget::Thread => CreateKind::Thread,
-            LaunchTarget::Child { dedup_key } => CreateKind::Child { dedup_key },
-            LaunchTarget::Fork { source, up_to_seq } => CreateKind::Fork { source, up_to_seq },
-        };
-        let created = self
-            .store
-            .create_thread(ThreadCreate {
-                thread: prepared.thread,
-                attachments,
-                prompt: prompt.clone(),
-                turn_id,
-                origin,
-                kind,
-            })
-            .await;
-        match created {
-            Err(error) => {
-                discard_created(prepared.created.as_ref()).await;
-                Err(error.into())
-            }
-            Ok(ThreadCreated::Created { thread, child }) => {
-                if self.workspace.send(Event::ThreadsChanged).is_err() {
-                    tracing::trace!("workspace event dropped: no subscribers");
-                }
-                if prompt.is_some() {
-                    let id = child.as_ref().map_or_else(
-                        || thread.summary.id.clone(),
-                        |link| link.child.thread_id.clone(),
-                    );
-                    if let Err(error) = self.drain(id.clone()).await {
-                        tracing::warn!(%error, thread = %id, "starting initial turn");
-                    }
-                }
-                if is_child {
-                    let child = child.ok_or_else(|| {
-                        RpcError::internal("child creation returned no child link")
-                    })?;
-                    Ok(Launched::Child(child))
-                } else {
-                    Ok(Launched::Thread(Box::new(thread)))
-                }
-            }
-            Ok(ThreadCreated::Existing(thread)) => {
-                discard_created(prepared.created.as_ref()).await;
-                if prompt.is_some()
-                    && let Err(error) = self.drain(thread.summary.id.clone()).await
-                {
-                    tracing::warn!(%error, thread = %thread.summary.id, "draining retried launch");
-                }
-                Ok(Launched::Thread(Box::new(thread)))
-            }
-            Ok(ThreadCreated::ExistingChild(link)) => {
-                discard_created(prepared.created.as_ref()).await;
-                if prompt.is_some()
-                    && let Err(error) = self.drain(link.child.thread_id.clone()).await
-                {
-                    tracing::warn!(%error, thread = %link.child.thread_id, "draining retried child");
-                }
-                Ok(Launched::Child(link))
-            }
-        }
-    }
-
     /// Stores attachments and sends one prompt to a local thread.
     ///
     /// # Errors
     /// Returns [`ThreadsError`] when the thread is missing or the send fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a prompt carries its thread, text, attachments, origin, and identity"
+    )]
     pub async fn send_prompt(
         &self,
         thread_id: ThreadId,
         text: String,
         attachments: Vec<viz_protocol::AttachmentInput>,
         origin: TurnOrigin,
+        turn_id: Option<TurnId>,
     ) -> ThreadResult<TurnSummary> {
         self.store
             .get_thread(thread_id.clone())
@@ -481,6 +290,7 @@ impl Threads {
             },
             origin,
             reply_to: None,
+            turn_id,
         };
         self.send(thread_id, input).await
     }
@@ -685,6 +495,13 @@ impl Threads {
         self.workspace.subscribe()
     }
 
+    /// Pushes one workspace event to every connection.
+    pub fn publish(&self, event: Event) {
+        if self.workspace.send(event).is_err() {
+            tracing::trace!("workspace event dropped: no subscribers");
+        }
+    }
+
     pub(crate) fn workspace_sender(&self) -> broadcast::Sender<Event> {
         self.workspace.clone()
     }
@@ -786,6 +603,8 @@ impl Registry {
             workspace: self.workspace.clone(),
             commands: command_rx,
             events,
+            revision: 0,
+            summary_changed: false,
             harness: Harness::Closed,
             running: None,
             questions: BTreeMap::new(),
@@ -907,7 +726,12 @@ struct Actor {
     child: bool,
     workspace: broadcast::Sender<Event>,
     commands: mpsc::Receiver<Command>,
-    events: broadcast::Sender<Event>,
+    events: broadcast::Sender<Revisioned>,
+    /// Revision of the latest emitted thread event; consecutive per actor.
+    revision: u64,
+    /// Whether this step changed the thread's summary, published once when
+    /// the step ends.
+    summary_changed: bool,
     harness: Harness,
     running: Option<Running>,
     questions: BTreeMap<RequestId, PendingQuestion>,
@@ -971,6 +795,7 @@ impl Actor {
                 }
                 Wake::Timer => self.handle_deadline().await,
             }
+            self.publish_summary().await;
         }
     }
 
@@ -1101,11 +926,20 @@ impl Actor {
     async fn on_send(&mut self, input: TurnInput) -> ThreadResult<TurnSummary> {
         self.ensure_running()?;
         let id = self.thread_id.clone();
-        let queued = self
+        let enqueued = self
             .store
-            .enqueue_turn(id, input.prompt, input.origin, input.reply_to.as_deref())
+            .enqueue_turn(
+                id,
+                input.prompt,
+                input.origin,
+                input.reply_to.as_deref(),
+                input.turn_id,
+            )
             .await?;
-        self.after_enqueue(queued).await
+        match enqueued {
+            Enqueued::Created(queued) => self.after_enqueue(queued).await,
+            Enqueued::Existing(turn) => Ok(turn),
+        }
     }
 
     fn ensure_running(&self) -> ThreadResult<()> {
@@ -1166,7 +1000,7 @@ impl Actor {
                 wakeup,
             )
             .await?;
-        self.emit(Event::EntryUpserted { entry });
+        self.emit(ThreadEvent::EntryUpserted { entry });
         let _turn = self.after_enqueue(turn).await?;
         Ok(true)
     }
@@ -1321,27 +1155,32 @@ impl Actor {
             pending_question,
             running_turn,
             queued_turns,
+            presence: self.presence(),
         })
     }
 
+    /// Takes a baseline and subscribes in one actor step, so the receiver
+    /// yields exactly the events after `revision`. Streamed text already sent
+    /// to earlier subscribers rides along as the baseline's overlay.
     async fn on_observe(&mut self) -> ThreadResult<Subscription> {
         let events = self.events.subscribe();
+        let revision = self.revision;
         let detail = self.thread_detail().await?;
         let page = self
             .store
             .read_entries(self.thread_id.clone(), EntryCursor::Latest, MAX_PAGE_SIZE)
             .await?;
         let block = self.block.as_ref().filter(|block| block.sent > 0);
-        let prefix = block.map(|block| Event::StreamDelta {
-            thread_id: self.thread_id.clone(),
+        let overlay = block.map(|block| StreamOverlay {
             entry_id: block.entry.clone(),
             kind: block.kind,
-            chunk: block.text[..block.sent].to_owned(),
+            text: block.text[..block.sent].to_owned(),
         });
         Ok(Subscription {
             detail,
             page,
-            prefix,
+            overlay,
+            revision,
             events,
         })
     }
@@ -1403,7 +1242,8 @@ impl Actor {
         }
         let deleted = self.store.delete_thread(self.thread_id.clone()).await?;
         if deleted {
-            self.send_workspace(Event::ThreadDeleted {
+            self.summary_changed = false;
+            self.send_workspace(Event::ThreadRemoved {
                 id: self.thread_id.clone(),
             });
         }
@@ -1485,7 +1325,7 @@ impl Actor {
             )
             .await;
         match prompt {
-            Ok(entry) => self.emit(Event::EntryUpserted { entry }),
+            Ok(entry) => self.emit(ThreadEvent::EntryUpserted { entry }),
             Err(error) => {
                 self.fail_running(format!("could not persist prompt entry: {error}"))
                     .await;
@@ -1576,6 +1416,7 @@ impl Actor {
             }
         });
         self.harness = Harness::Opening(future);
+        self.emit_live(None, None);
         Ok(())
     }
 
@@ -1620,11 +1461,8 @@ impl Actor {
             .set_session_id(self.thread_id.clone(), Some(&session_id))
             .await
         {
-            Ok(()) => {
-                self.session_id = Some(session_id);
-                self.workspace_changed();
-            }
-            Err(error) => self.emit(Event::Notice {
+            Ok(()) => self.session_id = Some(session_id),
+            Err(error) => self.emit(ThreadEvent::Notice {
                 level: NoticeLevel::Error,
                 message: format!("could not persist session id: {error}"),
             }),
@@ -1641,6 +1479,7 @@ impl Actor {
             }
         };
         self.harness = Harness::Ready { session, events };
+        self.emit_live(None, None);
         if !self.submit_prompt(input, false).await {
             self.advance().await;
         }
@@ -1741,7 +1580,7 @@ impl Actor {
         self.block = None;
         self.stream_due = None;
         self.fail_waiters(&message);
-        self.emit(Event::Notice {
+        self.emit(ThreadEvent::Notice {
             level: NoticeLevel::Error,
             message,
         });
@@ -1812,7 +1651,7 @@ impl Actor {
                 self.durable(entry, EntryData::Error { message }).await;
             }
             HarnessEvent::Notice { level, message } => {
-                self.emit(Event::Notice { level, message });
+                self.emit(ThreadEvent::Notice { level, message });
             }
             HarnessEvent::TurnDone { end, usage } => {
                 self.complete_turn(end, Some(&usage)).await;
@@ -1853,7 +1692,7 @@ impl Actor {
             return self.durable_failure(error).await;
         }
         match self.persist_entry(entry_id, data).await {
-            Ok(entry) => self.emit(Event::EntryUpserted { entry }),
+            Ok(entry) => self.emit(ThreadEvent::EntryUpserted { entry }),
             Err(error) => self.durable_failure(error).await,
         }
     }
@@ -1899,7 +1738,7 @@ impl Actor {
             DeltaKind::ToolOutput => return Ok(()),
         };
         let entry = self.persist_entry(block.entry, data).await?;
-        self.emit(Event::EntryUpserted { entry });
+        self.emit(ThreadEvent::EntryUpserted { entry });
         Ok(())
     }
 
@@ -1914,13 +1753,11 @@ impl Actor {
         let chunk = block.text[block.sent..].to_owned();
         block.sent = block.text.len();
         let (entry_id, kind) = (block.entry.clone(), block.kind);
-        let event = Event::StreamDelta {
-            thread_id: self.thread_id.clone(),
+        self.emit(ThreadEvent::StreamDelta {
             entry_id,
             kind,
             chunk,
-        };
-        self.emit(event);
+        });
     }
 
     fn on_question(&mut self, pending: PendingQuestion) {
@@ -1936,10 +1773,6 @@ impl Actor {
         self.resolve_waiters(&Ok(WaitOutcome::WaitingQuestion { question }));
     }
 
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "&mut keeps the actor future Send without making opening futures Sync"
-    )]
     async fn on_title(&mut self, title: &str) {
         if !title.is_empty()
             && self
@@ -1966,6 +1799,14 @@ impl Actor {
         ThreadLiveState::Idle
     }
 
+    const fn presence(&self) -> HarnessPresence {
+        match &self.harness {
+            Harness::Closed => HarnessPresence::Closed,
+            Harness::Opening(_) => HarnessPresence::Opening,
+            Harness::Ready { .. } => HarnessPresence::Ready,
+        }
+    }
+
     fn emit_live(
         &mut self,
         available_options: Option<Vec<HarnessOption>>,
@@ -1976,29 +1817,54 @@ impl Actor {
         if status != self.status {
             self.status = status;
             let _previous = self.status_tx.send_replace(status);
-            self.send_workspace(Event::ThreadsChanged);
+            self.workspace_changed();
         }
-        let event = Event::ThreadLive {
-            thread_id: self.thread_id.clone(),
+        self.emit(ThreadEvent::Live {
             state,
+            presence: self.presence(),
             available_options,
             commands,
+        });
+    }
+
+    fn emit_turn(&mut self, turn: TurnSummary) {
+        self.emit(ThreadEvent::TurnUpserted { turn });
+    }
+
+    /// Emits one thread event under the next consecutive revision.
+    fn emit(&mut self, change: ThreadEvent) {
+        self.revision += 1;
+        let event = Revisioned {
+            revision: self.revision,
+            change,
         };
-        self.emit(event);
-    }
-
-    fn emit_turn(&self, turn: TurnSummary) {
-        self.emit(Event::TurnUpserted(turn));
-    }
-
-    fn emit(&self, event: Event) {
         if self.events.send(event).is_err() {
             tracing::trace!(thread = %self.thread_id, "no thread subscribers");
         }
     }
 
-    fn workspace_changed(&self) {
-        self.send_workspace(Event::ThreadsChanged);
+    /// Marks the thread summary changed; [`Self::publish_summary`] sends it
+    /// once at the end of the actor step.
+    const fn workspace_changed(&mut self) {
+        self.summary_changed = true;
+    }
+
+    async fn publish_summary(&mut self) {
+        if !std::mem::take(&mut self.summary_changed) {
+            return;
+        }
+        match self.store.get_thread(self.thread_id.clone()).await {
+            Ok(Some(stored)) => {
+                let mut summary = stored.summary;
+                summary.status = self.status;
+                self.send_workspace(Event::ThreadSummaryUpserted(summary));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, thread = %self.thread_id, "reading thread summary");
+                self.send_workspace(Event::WorkspaceInvalidated);
+            }
+        }
     }
 }
 /// A turn's prompt with its attachments and the thread's settings as they
@@ -2064,12 +1930,6 @@ fn busy_conflict() -> ThreadsError {
 fn deliver<T>(sender: oneshot::Sender<T>, value: T) {
     if sender.send(value).is_err() {
         tracing::trace!("requester went away before receiving its reply");
-    }
-}
-
-async fn discard_created(created: Option<&CreatedWorktree>) {
-    if let Some(created) = created {
-        created.discard().await;
     }
 }
 

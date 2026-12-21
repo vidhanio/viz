@@ -18,11 +18,12 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_rpc::{
-    Client, Connection, Endpoint, Error, JsonCodec, MAX_FRAME_BYTES, SocketPath, encode_message,
+    Client, Connection, Endpoint, Error, JsonCodec, MAX_FRAME_BYTES, RawClient, SocketPath,
+    encode_message,
     protocol::{
-        DeltaKind, EntryId, ErrorCode, Event, FileContent, Hello, NoticeLevel, PROTOCOL_VERSION,
-        Request, Response, RpcError, ThreadDetail, ThreadId, ThreadStatus, ThreadSummary,
-        WireMessage,
+        DeltaKind, EntryId, ErrorCode, Event, FileContent, HarnessPresence, Hello,
+        PROTOCOL_VERSION, Request, Response, RpcError, SubscriptionId, ThreadBaseline,
+        ThreadDetail, ThreadEvent, ThreadId, ThreadStatus, ThreadSummary, WireMessage, methods,
     },
 };
 
@@ -40,20 +41,21 @@ fn hello(version: u32, environment: &str) -> Response {
         protocol_version: version,
         environment: environment.into(),
         version: version.to_string(),
+        server_instance_id: format!("instance-{environment}"),
     })
 }
 
 fn hello_for_request(request: &Request) -> Response {
-    if let Request::Hello { protocol_version } = request {
+    if let Request::Hello(methods::Hello { protocol_version }) = request {
         hello(*protocol_version, &format!("env-{protocol_version}"))
     } else {
         Response::Ok
     }
 }
 
-async fn call_hello(client: Client, version: u32) -> Result<String, Error> {
+async fn call_hello(client: RawClient, version: u32) -> Result<String, Error> {
     let reply = client
-        .call(Request::Hello {
+        .call_raw(methods::Hello {
             protocol_version: version,
         })
         .await?;
@@ -112,9 +114,8 @@ async fn frame_eof_truncation_and_size_limit() {
 #[tokio::test]
 async fn admission_transition_preserves_buffered_event() -> Result<(), Box<dyn std::error::Error>> {
     let event = WireMessage::Event {
-        event: Event::Notice {
-            level: NoticeLevel::Info,
-            message: "admitted".into(),
+        event: Event::ThreadRemoved {
+            id: ThreadId::new(),
         },
     };
     let mut wire = Vec::new();
@@ -157,14 +158,14 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
 
         while let Some(incoming) = requests.recv().await {
             match incoming.request {
-                Request::Hello { protocol_version } => {
+                Request::Hello(methods::Hello { protocol_version }) => {
                     assert_eq!(protocol_version, PROTOCOL_VERSION);
                     responder
                         .ok(incoming.id, hello(PROTOCOL_VERSION, "local"))
                         .await
                         .expect("reply hello");
                 }
-                Request::ThreadSubscribe { id } => {
+                Request::ThreadSubscribe(methods::ThreadSubscribe { id }) => {
                     let detail = ThreadDetail {
                         summary: ThreadSummary {
                             id: id.clone(),
@@ -186,37 +187,43 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
                         pending_question: None,
                         running_turn: None,
                         queued_turns: Vec::new(),
+                        presence: HarnessPresence::Closed,
                     };
+                    let subscription_id = SubscriptionId::new();
                     responder
                         .ok(
                             incoming.id,
-                            Response::ThreadSubscribed {
+                            Response::ThreadSubscribed(ThreadBaseline {
+                                subscription_id: subscription_id.clone(),
+                                revision: 0,
                                 detail: Box::new(detail),
                                 entries: Vec::new(),
                                 turns: Vec::new(),
+                                overlay: None,
                                 has_more: false,
-                            },
+                            }),
                         )
                         .await
                         .expect("reply subscribe");
                     events
-                        .send(Event::StreamDelta {
+                        .send(Event::Thread {
+                            subscription_id,
+                            revision: 1,
                             thread_id: id,
-                            entry_id: EntryId::new(),
-                            kind: DeltaKind::Text,
-                            chunk: "streaming chunk".into(),
+                            change: ThreadEvent::StreamDelta {
+                                entry_id: EntryId::new(),
+                                kind: DeltaKind::Text,
+                                chunk: "streaming chunk".into(),
+                            },
                         })
                         .await
                         .expect("push delta");
                     events
-                        .send(Event::Notice {
-                            level: NoticeLevel::Info,
-                            message: "subscribed".into(),
-                        })
+                        .send(Event::WorkspaceInvalidated)
                         .await
-                        .expect("push notice");
+                        .expect("push invalidation");
                 }
-                Request::ThreadDelete { .. } => {
+                Request::ThreadDelete(methods::ThreadDelete { .. }) => {
                     responder
                         .err(incoming.id, RpcError::not_found("missing thread"))
                         .await
@@ -232,56 +239,45 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
     let mut sub_one = client.subscribe_events().expect("connected");
     let mut sub_two = client.subscribe_events().expect("connected");
 
-    let hello = client
-        .call(Request::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        })
-        .await?;
-    assert!(matches!(hello, Response::Hello(info) if info.environment == "local"));
+    assert_eq!(client.hello().environment, "local");
+    assert_eq!(client.hello().server_instance_id, "instance-local");
 
     let thread_id = ThreadId::new();
-    let subscribed = client
-        .call(Request::ThreadSubscribe {
+    let baseline = client
+        .call(methods::ThreadSubscribe {
             id: thread_id.clone(),
         })
         .await?;
-    let Response::ThreadSubscribed {
-        detail,
-        entries,
-        turns,
-        has_more,
-    } = subscribed
-    else {
-        panic!("unexpected subscribe response: {subscribed:?}");
-    };
-    assert_eq!(detail.summary.id, thread_id);
-    assert_eq!(entries.len(), 0);
-    assert_eq!(turns.len(), 0);
-    assert!(!has_more);
+    assert_eq!(baseline.detail.summary.id, thread_id);
+    assert_eq!(baseline.revision, 0);
+    assert_eq!(baseline.entries.len(), 0);
+    assert_eq!(baseline.turns.len(), 0);
+    assert!(baseline.overlay.is_none());
+    assert!(!baseline.has_more);
 
     for sub in [&mut sub_one, &mut sub_two] {
         let first = time::timeout(Duration::from_secs(2), sub.recv()).await??;
         assert!(matches!(
             first,
-            Event::StreamDelta {
+            Event::Thread {
+                ref subscription_id,
+                revision: 1,
                 thread_id: ref got,
-                kind: DeltaKind::Text,
-                ref chunk,
-                ..
-            } if got == &thread_id && chunk == "streaming chunk"
+                change: ThreadEvent::StreamDelta {
+                    kind: DeltaKind::Text,
+                    ref chunk,
+                    ..
+                },
+            } if subscription_id == &baseline.subscription_id
+                && got == &thread_id
+                && chunk == "streaming chunk"
         ));
         let second = time::timeout(Duration::from_secs(2), sub.recv()).await??;
-        assert_eq!(
-            second,
-            Event::Notice {
-                level: NoticeLevel::Info,
-                message: "subscribed".into(),
-            }
-        );
+        assert_eq!(second, Event::WorkspaceInvalidated);
     }
 
     let err = client
-        .call(Request::ThreadDelete { id: thread_id })
+        .call(methods::ThreadDelete { id: thread_id })
         .await
         .expect_err("rpc error");
     assert!(matches!(
@@ -317,7 +313,7 @@ async fn concurrent_requests_correlate_out_of_order() -> Result<(), Box<dyn std:
         }
     });
 
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let (first, second) =
         tokio::join!(call_hello(client.clone(), 1), call_hello(client.clone(), 2));
     assert_eq!(first?, "env-1", "caller 1 must receive its own reply");
@@ -347,13 +343,13 @@ async fn dropped_call_ignores_late_reply() -> Result<(), Box<dyn std::error::Err
             .await;
     });
 
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let dropped_client = client.clone();
     let dropped = tokio::spawn(async move {
         dropped_client
-            .call(Request::Hello {
+            .call_raw(Request::Hello(methods::Hello {
                 protocol_version: 1,
-            })
+            }))
             .await
     });
     first_seen_rx.await?;
@@ -372,7 +368,7 @@ async fn dropped_call_ignores_late_reply() -> Result<(), Box<dyn std::error::Err
 async fn event_receivers_close_on_disconnect_while_client_clone_lives()
 -> Result<(), Box<dyn std::error::Error>> {
     let (client_io, server_io) = tokio::io::duplex(4096);
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let clone = client.clone();
     let mut events = client.subscribe_events().expect("connected");
     drop(server_io);
@@ -391,7 +387,7 @@ async fn event_receivers_close_on_disconnect_while_client_clone_lives()
     assert!(client.is_closed());
     assert!(clone.is_closed());
     let error = clone
-        .call(Request::WorkspaceSnapshot)
+        .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
         .await
         .expect_err("closed connection");
     assert!(matches!(error, Error::Closed(_)));
@@ -410,7 +406,7 @@ async fn full_request_queue_still_delivers_queued_response()
     writer
         .send(encode_message(&WireMessage::Request {
             id: 1,
-            request: Request::WorkspaceSnapshot,
+            request: Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
         })?)
         .await?;
     let first = connection.requests.recv().await.expect("first request");
@@ -418,7 +414,7 @@ async fn full_request_queue_still_delivers_queued_response()
         writer
             .send(encode_message(&WireMessage::Request {
                 id,
-                request: Request::WorkspaceSnapshot,
+                request: Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
             })?)
             .await?;
     }
@@ -454,18 +450,21 @@ async fn oversized_request_fails_only_its_caller() -> Result<(), Box<dyn std::er
         let _sent = responder.ok(first.id, Response::Ok).await;
     });
 
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let pending_client = client.clone();
-    let pending =
-        tokio::spawn(async move { pending_client.call(Request::WorkspaceSnapshot).await });
+    let pending = tokio::spawn(async move {
+        pending_client
+            .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
+            .await
+    });
     first_seen_rx.await?;
-    let oversized = Request::Search {
+    let oversized = Request::Search(methods::Search {
         query: "x".repeat(MAX_FRAME_BYTES + 1),
         thread_id: None,
         limit: None,
-    };
+    });
     let error = client
-        .call(oversized)
+        .call_raw(oversized)
         .await
         .expect_err("oversized request must fail locally");
     assert!(matches!(error, Error::Protocol(_)));
@@ -497,9 +496,9 @@ async fn oversized_response_returns_rpc_error_without_disconnect()
             .await;
     });
 
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let error = client
-        .call(Request::WorkspaceSnapshot)
+        .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
         .await
         .expect_err("oversized response becomes an RPC error");
     let Error::Rpc(rpc) = error else {
@@ -519,9 +518,13 @@ async fn oversized_response_returns_rpc_error_without_disconnect()
 async fn writer_failure_tears_down_connection() -> Result<(), Box<dyn std::error::Error>> {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let mut connection = connection(FailWrites(server_io));
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let call_client = client.clone();
-    let call = tokio::spawn(async move { call_client.call(Request::WorkspaceSnapshot).await });
+    let call = tokio::spawn(async move {
+        call_client
+            .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
+            .await
+    });
 
     let incoming = connection.requests.recv().await.expect("request");
     connection
@@ -645,16 +648,20 @@ async fn partial_response_survives_concurrent_call() -> Result<(), Box<dyn std::
             .expect("write second body");
     });
 
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let first_client = client.clone();
-    let first = tokio::spawn(async move { first_client.call(Request::WorkspaceSnapshot).await });
+    let first = tokio::spawn(async move {
+        first_client
+            .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
+            .await
+    });
     partial_rx.await?;
     time::sleep(Duration::from_millis(50)).await;
 
     let second = client
-        .call(Request::Hello {
+        .call_raw(Request::Hello(methods::Hello {
             protocol_version: PROTOCOL_VERSION,
-        })
+        }))
         .await?;
     assert_eq!(second, Response::Ok);
     let first_reply = first.await??;
@@ -677,9 +684,13 @@ async fn disconnect_fails_inflight_and_future_calls() -> Result<(), Box<dyn std:
         drop(remote_write);
     });
 
-    let client = Client::from_stream(client_io);
+    let client = RawClient::from_stream(client_io);
     let call_client = client.clone();
-    let inflight = tokio::spawn(async move { call_client.call(Request::WorkspaceSnapshot).await });
+    let inflight = tokio::spawn(async move {
+        call_client
+            .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
+            .await
+    });
 
     got_request_rx.await?;
     server.await?;
@@ -693,7 +704,7 @@ async fn disconnect_fails_inflight_and_future_calls() -> Result<(), Box<dyn std:
     assert!(client.is_closed());
 
     let follow_up = client
-        .call(Request::WorkspaceSnapshot)
+        .call_raw(Request::WorkspaceSnapshot(methods::WorkspaceSnapshot))
         .await
         .expect_err("follow-up call must fail after close");
     assert!(matches!(follow_up, Error::Closed(_)));

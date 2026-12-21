@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
-use viz_protocol::{Request, Response, ThreadId, ThreadSettings, WorktreeMode};
+use viz_protocol::{ThreadId, ThreadSettings, WorktreeMode, methods};
 
 use crate::{
     completers::Value as CompletionValue,
@@ -57,8 +57,8 @@ impl AgentCommand {
         } else {
             WorktreeMode::Inherit
         };
-        let response = context
-            .request(Request::AgentSpawn {
+        let child = context
+            .call(methods::AgentSpawn {
                 parent_id: Context::calling_thread(args.parent, "--parent")?,
                 prompt,
                 title: args.title,
@@ -69,48 +69,36 @@ impl AgentCommand {
                 dedup_key: args.key,
             })
             .await?;
-        let Response::Child(child) = response else {
-            return Err(Error::unexpected("agent.spawn", &response));
-        };
         context.print(&child)?;
         Ok(Exit::Success)
     }
 
     async fn list(context: &Context, args: ListArgs) -> Result<Exit> {
-        let response = context
-            .request(Request::AgentList {
+        let children = context
+            .call(methods::AgentList {
                 parent_id: Context::calling_thread(args.parent, "--parent")?,
             })
             .await?;
-        let Response::Children { children } = response else {
-            return Err(Error::unexpected("agent.list", &response));
-        };
         context.print(children.as_slice())?;
         Ok(Exit::Success)
     }
 
     async fn show(context: &Context, child: ThreadId) -> Result<Exit> {
-        let response = context
-            .request(Request::AgentShow {
+        let child = context
+            .call(methods::AgentShow {
                 child: context.child_ref(child),
             })
             .await?;
-        let Response::Child(child) = response else {
-            return Err(Error::unexpected("agent.show", &response));
-        };
         context.print(&child)?;
         Ok(Exit::Success)
     }
 
     async fn wait(context: &Context, args: WaitArgs) -> Result<Exit> {
         context
-            .wait(
-                Request::AgentWait {
-                    child: context.child_ref(args.child),
-                    timeout_ms: args.timeout.map(|seconds| seconds.saturating_mul(1000)),
-                },
-                "agent.wait",
-            )
+            .wait(methods::AgentWait {
+                child: context.child_ref(args.child),
+                timeout_ms: args.timeout.map(|seconds| seconds.saturating_mul(1000)),
+            })
             .await
     }
 
@@ -119,43 +107,36 @@ impl AgentCommand {
         if text.trim().is_empty() {
             return Err(Error::InvalidInput("subagent prompt is empty".into()));
         }
-        let response = context
-            .request(Request::AgentSend {
+        let turn = context
+            .call(methods::AgentSend {
                 child: context.child_ref(args.child),
                 text,
                 attachments: Vec::new(),
             })
             .await?;
-        let Response::Turn(turn) = response else {
-            return Err(Error::unexpected("agent.send", &response));
-        };
         context.print(&turn)?;
         Ok(Exit::Success)
     }
 
     async fn answer(context: &Context, args: AnswerCmdArgs) -> Result<Exit> {
         let (request_id, answer) = args.answer.resolve()?;
-        let response = context
-            .request(Request::AgentAnswer {
-                child: context.child_ref(args.child),
-                request_id: request_id.clone(),
-                answer,
-            })
-            .await?;
-        context.expect_ok("agent.answer", &response, |out| {
-            writeln!(out, "answered {request_id}")
-        })
+        let request = methods::AgentAnswer {
+            child: context.child_ref(args.child),
+            request_id: request_id.clone(),
+            answer,
+        };
+        context
+            .acknowledge(request, |out| writeln!(out, "answered {request_id}"))
+            .await
     }
 
     async fn cancel(context: &Context, child: ThreadId) -> Result<Exit> {
-        let response = context
-            .request(Request::AgentCancel {
-                child: context.child_ref(child.clone()),
-            })
-            .await?;
-        context.expect_ok("agent.cancel", &response, |out| {
-            writeln!(out, "cancelled {child}")
-        })
+        let request = methods::AgentCancel {
+            child: context.child_ref(child.clone()),
+        };
+        context
+            .acknowledge(request, |out| writeln!(out, "cancelled {child}"))
+            .await
     }
 }
 #[derive(Debug, Args)]

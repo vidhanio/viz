@@ -6,9 +6,7 @@ use std::{
 
 use viz_client::ClientConfig;
 use viz_config::{Channel, Component, Environment, THREAD_ENV};
-use viz_protocol::{
-    Hello, PROTOCOL_VERSION, Request, Response, ThreadId, ThreadRef, WorkspaceSnapshot,
-};
+use viz_protocol::{EntryPage, Method, ThreadId, ThreadRef, WaitOutcome, methods};
 
 use crate::{
     error::{Error, Exit, Result},
@@ -17,7 +15,6 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Context {
     client: viz_rpc::Client,
-    hello: Hello,
     output: Output,
     remote: bool,
 }
@@ -39,23 +36,8 @@ impl Context {
 
     async fn open(endpoint: viz_client::Endpoint, remote: bool, output: Output) -> Result<Self> {
         let client = viz_rpc::Client::connect(&endpoint).await?;
-        let response = client
-            .call(Request::Hello {
-                protocol_version: PROTOCOL_VERSION,
-            })
-            .await?;
-        let Response::Hello(hello) = response else {
-            return Err(Error::unexpected("hello", &response));
-        };
-        if hello.protocol_version != PROTOCOL_VERSION {
-            return Err(Error::InvalidInput(format!(
-                "server speaks protocol {}, expected {PROTOCOL_VERSION}",
-                hello.protocol_version
-            )));
-        }
         Ok(Self {
             client,
-            hello,
             output,
             remote,
         })
@@ -109,36 +91,29 @@ impl Context {
         })
     }
 
-    pub async fn request(&self, request: Request) -> Result<Response> {
-        Ok(self.client.call(request).await?)
+    /// Sends one typed RPC to the connected daemon.
+    pub async fn call<M: Method>(&self, params: M) -> Result<M::Output> {
+        Ok(self.client.call(params).await?)
     }
 
-    pub async fn snapshot(&self) -> Result<WorkspaceSnapshot> {
-        let response = self.request(Request::WorkspaceSnapshot).await?;
-        let Response::WorkspaceSnapshot(snapshot) = response else {
-            return Err(Error::unexpected("workspace.snapshot", &response));
-        };
-        Ok(snapshot)
+    pub async fn snapshot(&self) -> Result<viz_protocol::WorkspaceSnapshot> {
+        self.call(methods::WorkspaceSnapshot).await
     }
 
-    pub async fn wait(&self, request: Request, method: &'static str) -> Result<Exit> {
-        let response = self.request(request).await?;
-        let Response::Wait { outcome } = response else {
-            return Err(Error::unexpected(method, &response));
-        };
+    /// Runs a wait method, prints its outcome, and maps it to an exit status.
+    pub async fn wait<M: Method<Output = WaitOutcome>>(&self, params: M) -> Result<Exit> {
+        let outcome = self.call(params).await?;
         self.output.print(&outcome)?;
         Ok(Exit::wait(&outcome))
     }
 
-    pub fn expect_ok(
+    /// Runs a method without output, then acknowledges it with `line`.
+    pub async fn acknowledge<M: Method<Output = ()>>(
         &self,
-        method: &'static str,
-        response: &Response,
+        params: M,
         line: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
     ) -> Result<Exit> {
-        if !matches!(response, Response::Ok) {
-            return Err(Error::unexpected(method, response));
-        }
+        self.call(params).await?;
         self.output.ok(line)?;
         Ok(Exit::Success)
     }
@@ -151,11 +126,8 @@ impl Context {
         self.output.ok(line)
     }
 
-    pub fn print_entries(&self, response: &Response) -> Result<()> {
-        let Response::Entries { entries, .. } = response else {
-            return Err(Error::unexpected("thread.entries", response));
-        };
-        self.output.entries(response, entries)
+    pub fn print_page(&self, page: &EntryPage) -> Result<()> {
+        self.output.entries(page)
     }
 
     #[must_use]
@@ -166,7 +138,7 @@ impl Context {
     #[must_use]
     pub fn child_ref(&self, thread: ThreadId) -> ThreadRef {
         ThreadRef {
-            env: self.hello.environment.clone(),
+            env: self.client.hello().environment.clone(),
             thread_id: thread,
         }
     }

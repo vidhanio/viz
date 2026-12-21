@@ -1,4 +1,9 @@
-//! Concurrent RPC client over a single Unix or tailnet JSON stream.
+//! Concurrent RPC client over a single Unix, tailnet, or in-memory JSON stream.
+//!
+//! [`Client`] is the negotiated connection every caller uses: it completes the
+//! `hello` handshake, checks [`PROTOCOL_VERSION`], and decodes typed
+//! [`Method`] results. [`RawClient`] is the unnegotiated transport underneath,
+//! for low-level framing tests.
 
 use std::{
     collections::HashMap,
@@ -19,7 +24,9 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_config::{Endpoint, TailnetAddr};
-use viz_protocol::{Event, Request, Response, WireMessage};
+use viz_protocol::{
+    Event, Hello, Method, PROTOCOL_VERSION, Request, Response, WireMessage, methods,
+};
 
 use crate::{
     Error, Result,
@@ -30,11 +37,92 @@ use crate::{
 const CALL_QUEUE_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
-/// Client for one viz server connection.
+/// Negotiated client for one viz server connection.
 ///
 /// Cheap to clone; dropping the final clone shuts down the background tasks.
 #[derive(Debug, Clone)]
 pub struct Client {
+    raw: RawClient,
+    hello: Arc<Hello>,
+}
+
+impl Client {
+    /// Connects to a configured [`Endpoint`] (local socket, Unix path, or
+    /// tailnet peer) and negotiates the protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Connect`] or [`Error::Refused`] if the connection
+    /// cannot be established, or a negotiation error from
+    /// [`RawClient::negotiate`].
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        RawClient::connect(endpoint).await?.negotiate().await
+    }
+
+    /// The server's handshake reply.
+    #[must_use]
+    pub fn hello(&self) -> &Hello {
+        &self.hello
+    }
+
+    /// Sends one typed RPC and decodes its output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] if the server replies with an RPC error,
+    /// [`Error::Unexpected`] if it answers with another method's response, or
+    /// a transport error from [`RawClient::call_raw`].
+    pub async fn call<M: Method>(&self, params: M) -> Result<M::Output> {
+        let response = self.raw.call_raw(params).await?;
+        Ok(M::decode(response)?)
+    }
+
+    /// Sends an untyped request and returns the raw response; for wire-level
+    /// tests only.
+    ///
+    /// # Errors
+    ///
+    /// See [`RawClient::call_raw`].
+    pub async fn call_raw(&self, request: impl Into<Request>) -> Result<Response> {
+        self.raw.call_raw(request).await
+    }
+
+    /// Subscribes to asynchronous [`Event`] messages pushed by the server.
+    ///
+    /// Returns `None` once the connection has closed.
+    #[must_use]
+    pub fn subscribe_events(&self) -> Option<broadcast::Receiver<Event>> {
+        self.raw.subscribe_events()
+    }
+
+    /// Returns whether the underlying connection has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.raw.is_closed()
+    }
+
+    /// Returns the close reason once the connection has terminated.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<Arc<str>> {
+        self.raw.close_reason()
+    }
+
+    /// Waits until the underlying connection closes.
+    pub async fn closed(&self) {
+        self.raw.closed().await;
+    }
+
+    /// Explicitly closes the connection and fails all in-flight calls.
+    pub fn close(&self) {
+        self.raw.close();
+    }
+}
+
+/// Unnegotiated client for one viz server connection.
+///
+/// Cheap to clone; dropping the final clone shuts down the background tasks.
+#[derive(Debug, Clone)]
+pub struct RawClient {
     inner: Arc<ClientInner>,
 }
 
@@ -80,9 +168,9 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
-impl Client {
+impl RawClient {
     /// Connects to a configured [`Endpoint`] (local socket, Unix path, or
-    /// tailnet peer).
+    /// tailnet peer) without negotiating.
     ///
     /// # Errors
     ///
@@ -187,6 +275,31 @@ impl Client {
         }
     }
 
+    /// Completes the `hello` handshake and checks that the server speaks
+    /// [`PROTOCOL_VERSION`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::VersionMismatch`] when the server speaks another
+    /// protocol version, or any error from [`Self::call_raw`].
+    pub async fn negotiate(self) -> Result<Client> {
+        let response = self
+            .call_raw(methods::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            })
+            .await?;
+        let hello = methods::Hello::decode(response)?;
+        if hello.protocol_version != PROTOCOL_VERSION {
+            return Err(Error::VersionMismatch {
+                server: hello.protocol_version,
+            });
+        }
+        Ok(Client {
+            raw: self,
+            hello: Arc::new(hello),
+        })
+    }
+
     /// Sends an RPC request and awaits its correlated response.
     ///
     /// Message encoding and size checks happen before the request reaches the
@@ -198,7 +311,8 @@ impl Client {
     /// [`Error::Protocol`] if the request cannot be encoded within the frame
     /// limit, or [`Error::Closed`] if the connection terminates before a reply
     /// arrives.
-    pub async fn call(&self, request: Request) -> Result<Response> {
+    pub async fn call_raw(&self, request: impl Into<Request>) -> Result<Response> {
+        let request = request.into();
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = encode_message(&WireMessage::Request { id, request })?;
         let (reply_tx, reply_rx) = oneshot::channel();

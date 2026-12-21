@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{ArgGroup, Args, Subcommand};
-use viz_protocol::{Request, Response, TimerId};
+use viz_protocol::{TimerId, methods};
 
 use crate::{
     context::Context,
@@ -38,8 +38,8 @@ impl RemindCommand {
             Some(bot) => bot,
             None => Self::calling_bot(context).await?,
         };
-        let response = context
-            .request(Request::BotRemind {
+        let timer = context
+            .call(methods::BotRemind {
                 bot,
                 due_at,
                 recurrence: args.recurrence,
@@ -47,9 +47,6 @@ impl RemindCommand {
                 reply_to: args.reply_to,
             })
             .await?;
-        let Response::Timer(timer) = response else {
-            return Err(Error::unexpected("bot.remind", &response));
-        };
         context.print(&timer)?;
         Ok(Exit::Success)
     }
@@ -57,12 +54,9 @@ impl RemindCommand {
     /// The bot whose home thread runs this command (`$VIZ_THREAD`).
     async fn calling_bot(context: &Context) -> Result<String> {
         let thread = Context::calling_thread(None, "--bot")?;
-        let response = context
-            .request(Request::ThreadGet { id: thread.clone() })
+        let detail = context
+            .call(methods::ThreadGet { id: thread.clone() })
             .await?;
-        let Response::Thread(detail) = response else {
-            return Err(Error::unexpected("thread.get", &response));
-        };
         detail.summary.bot.ok_or_else(|| {
             Error::InvalidInput(format!(
                 "thread {thread} is not a bot's home thread; pass --bot"
@@ -71,23 +65,19 @@ impl RemindCommand {
     }
 
     async fn list(context: &Context, args: ListArgs) -> Result<Exit> {
-        let response = context
-            .request(Request::BotReminders { bot: args.bot })
+        let timers = context
+            .call(methods::BotReminders { bot: args.bot })
             .await?;
-        let Response::Timers { timers } = response else {
-            return Err(Error::unexpected("bot.reminders", &response));
-        };
         context.print(timers.as_slice())?;
         Ok(Exit::Success)
     }
 
     async fn cancel(context: &Context, id: TimerId) -> Result<Exit> {
-        let response = context
-            .request(Request::BotCancelReminder { id: id.clone() })
-            .await?;
-        context.expect_ok("bot.cancel_reminder", &response, |out| {
-            writeln!(out, "cancelled {id}")
-        })
+        context
+            .acknowledge(methods::BotCancelReminder { id: id.clone() }, |out| {
+                writeln!(out, "cancelled {id}")
+            })
+            .await
     }
 }
 #[derive(Debug, Args)]

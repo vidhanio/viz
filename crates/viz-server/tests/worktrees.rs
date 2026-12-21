@@ -11,7 +11,7 @@ use std::{
 use tempfile::TempDir;
 use viz_protocol::{
     AttachmentInput, ErrorCode, OptionValue, Patch, Request, Response, ThreadDeleted, ThreadDetail,
-    ThreadSettings, WaitOutcome, WorktreeMode,
+    ThreadSettings, WaitOutcome, WorktreeMode, methods,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::Server;
@@ -57,9 +57,12 @@ impl Sandbox {
         let server = Server::start(Some(&self.config))
             .await
             .expect("start server");
-        let client = Client::connect_unix(&self.socket)
+        let client = viz_rpc::RawClient::connect_unix(&self.socket)
             .await
-            .expect("connect client");
+            .expect("connect client")
+            .negotiate()
+            .await
+            .expect("negotiate hello");
         (server, client)
     }
 
@@ -96,14 +99,14 @@ fn deleted(response: Response) -> ThreadDeleted {
 
 #[expect(clippy::panic, reason = "test helper reports an unexpected RPC error")]
 async fn rpc_err(client: &Client, request: Request) -> viz_protocol::RpcError {
-    match client.call(request).await {
+    match client.call_raw(request).await {
         Err(RpcClientError::Rpc(error)) => error,
         other => panic!("expected RPC error, got {other:?}"),
     }
 }
 
 async fn rpc_ok(client: &Client, request: Request) -> Response {
-    client.call(request).await.expect("RPC succeeds")
+    client.call_raw(request).await.expect("RPC succeeds")
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -137,7 +140,7 @@ fn init_repo(dir: &Path) {
 }
 
 fn launch_worktree(cwd: &Path, branch: &str, title: &str) -> Request {
-    Request::ThreadLaunch {
+    Request::ThreadLaunch(methods::ThreadLaunch {
         thread_id: None,
         turn_id: None,
         cwd: cwd.to_string_lossy().into_owned(),
@@ -148,11 +151,11 @@ fn launch_worktree(cwd: &Path, branch: &str, title: &str) -> Request {
         settings: ThreadSettings::default(),
         prompt: None,
         attachments: Vec::new(),
-    }
+    })
 }
 
 fn launch(cwd: &Path, title: &str) -> Request {
-    Request::ThreadLaunch {
+    Request::ThreadLaunch(methods::ThreadLaunch {
         thread_id: None,
         turn_id: None,
         cwd: cwd.to_string_lossy().into_owned(),
@@ -163,7 +166,7 @@ fn launch(cwd: &Path, title: &str) -> Request {
         settings: ThreadSettings::default(),
         prompt: None,
         attachments: Vec::new(),
-    }
+    })
 }
 
 #[expect(
@@ -211,7 +214,11 @@ async fn worktree_launch_uses_main_repo_and_managed_path() {
 
     let normal = thread(rpc_ok(&client, launch(&repo, "Main")).await);
     assert_eq!(normal.summary.repo, launched.summary.repo);
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected workspace snapshot");
     };
@@ -240,11 +247,11 @@ async fn worktree_launch_uses_main_repo_and_managed_path() {
     assert_eq!(error.code, ErrorCode::Conflict);
     let Response::GitWorktrees { worktrees } = rpc_ok(
         &client,
-        Request::GitWorktrees {
+        Request::GitWorktrees(methods::GitWorktrees {
             target: viz_protocol::GitTarget::Path {
                 path: repo.to_string_lossy().into_owned(),
             },
-        },
+        }),
     )
     .await
     else {
@@ -281,9 +288,9 @@ async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
     let outcome = deleted(
         rpc_ok(
             &client,
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: clean.summary.id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -306,9 +313,9 @@ async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
     let outcome = deleted(
         rpc_ok(
             &client,
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: dirty.summary.id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -329,9 +336,9 @@ async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
     );
     let error = rpc_err(
         &client,
-        Request::ThreadGet {
+        Request::ThreadGet(methods::ThreadGet {
             id: dirty.summary.id,
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::NotFound);
@@ -342,9 +349,9 @@ async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
     let outcome = deleted(
         rpc_ok(
             &client,
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: modified.summary.id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -388,9 +395,9 @@ async fn deletion_keeps_untracked_worktree_when_status_hides_untracked() {
     let outcome = deleted(
         rpc_ok(
             &client,
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: hidden.summary.id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -434,9 +441,9 @@ async fn startup_sweep_removes_only_empty_orphan_directories() {
     let outcome = deleted(
         rpc_ok(
             &client,
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: dirty.summary.id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -516,7 +523,7 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     let source = thread(
         rpc_ok(
             &client,
-            Request::ThreadLaunch {
+            Request::ThreadLaunch(methods::ThreadLaunch {
                 thread_id: None,
                 turn_id: None,
                 cwd: work.to_string_lossy().into_owned(),
@@ -527,7 +534,7 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
                 settings: ThreadSettings::default(),
                 prompt: None,
                 attachments: Vec::new(),
-            },
+            }),
         )
         .await,
     );
@@ -540,14 +547,14 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     let updated = thread(
         rpc_ok(
             &client,
-            Request::ThreadUpdate {
+            Request::ThreadUpdate(methods::ThreadUpdate {
                 id: source_id.clone(),
                 title: None,
                 archived: None,
                 unread: None,
                 harness: Patch::Unchanged,
                 settings: Some(settings.clone()),
-            },
+            }),
         )
         .await,
     );
@@ -555,20 +562,21 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
 
     rpc_ok(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: source_id.clone(),
             text: "hello".to_owned(),
             attachments: Vec::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await;
     let outcome = wait_outcome(
         rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: source_id.clone(),
                 timeout_ms: Some(10_000),
-            },
+            }),
         )
         .await,
     );
@@ -580,12 +588,12 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     let forked = thread(
         rpc_ok(
             &client,
-            Request::ThreadFork {
+            Request::ThreadFork(methods::ThreadFork {
                 id: source_id.clone(),
                 up_to_seq: None,
                 title: Some("Fork".to_owned()),
                 worktree_branch: None,
-            },
+            }),
         )
         .await,
     );
@@ -596,13 +604,13 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     assert_eq!(forked.summary.harness, source.summary.harness);
     assert_eq!(forked.summary.settings, settings, "a fork copies settings");
 
-    let Response::Entries { entries, .. } = rpc_ok(
+    let Response::Entries(viz_protocol::EntryPage { entries, .. }) = rpc_ok(
         &client,
-        Request::ThreadEntries {
+        Request::ThreadEntries(methods::ThreadEntries {
             id: forked.summary.id.clone(),
             cursor: viz_protocol::EntryCursor::Latest,
             limit: Some(50),
-        },
+        }),
     )
     .await
     else {
@@ -620,11 +628,11 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     );
     let Response::SearchHits { hits } = rpc_ok(
         &client,
-        Request::Search {
+        Request::Search(methods::Search {
             query: "hello".to_owned(),
             thread_id: Some(forked.summary.id.clone()),
             limit: Some(10),
-        },
+        }),
     )
     .await
     else {
@@ -637,20 +645,21 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
 
     rpc_ok(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: forked.summary.id.clone(),
             text: "continue".to_owned(),
             attachments: Vec::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await;
     let outcome = wait_outcome(
         rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: forked.summary.id.clone(),
                 timeout_ms: Some(10_000),
-            },
+            }),
         )
         .await,
     );
@@ -672,13 +681,13 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
         "fork prompt must follow the seed: {answer}"
     );
 
-    let Response::Entries { entries, .. } = rpc_ok(
+    let Response::Entries(viz_protocol::EntryPage { entries, .. }) = rpc_ok(
         &client,
-        Request::ThreadEntries {
+        Request::ThreadEntries(methods::ThreadEntries {
             id: source_id.clone(),
             cursor: viz_protocol::EntryCursor::Latest,
             limit: Some(50),
-        },
+        }),
     )
     .await
     else {
@@ -692,23 +701,23 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     let partial = thread(
         rpc_ok(
             &client,
-            Request::ThreadFork {
+            Request::ThreadFork(methods::ThreadFork {
                 id: source_id,
                 up_to_seq: Some(prompt_seq),
                 title: None,
                 worktree_branch: None,
-            },
+            }),
         )
         .await,
     );
     assert_eq!(partial.summary.title, "Source");
-    let Response::Entries { entries, .. } = rpc_ok(
+    let Response::Entries(viz_protocol::EntryPage { entries, .. }) = rpc_ok(
         &client,
-        Request::ThreadEntries {
+        Request::ThreadEntries(methods::ThreadEntries {
             id: partial.summary.id,
             cursor: viz_protocol::EntryCursor::Latest,
             limit: Some(50),
-        },
+        }),
     )
     .await
     else {
@@ -740,12 +749,12 @@ async fn fork_with_worktree_branch_creates_an_isolated_worktree() {
     let forked = thread(
         rpc_ok(
             &client,
-            Request::ThreadFork {
+            Request::ThreadFork(methods::ThreadFork {
                 id: source.summary.id.clone(),
                 up_to_seq: None,
                 title: Some("Fork".to_owned()),
                 worktree_branch: Some("fork/work".to_owned()),
-            },
+            }),
         )
         .await,
     );
@@ -784,19 +793,19 @@ async fn moving_an_owned_worktree_thread_is_rejected() {
     fs::create_dir(&outside).expect("create outside directory");
     let error = rpc_err(
         &client,
-        Request::ThreadMove {
+        Request::ThreadMove(methods::ThreadMove {
             id: owned.summary.id.clone(),
             cwd: outside.to_string_lossy().into_owned(),
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::Conflict);
     let shown = thread(
         rpc_ok(
             &client,
-            Request::ThreadGet {
+            Request::ThreadGet(methods::ThreadGet {
                 id: owned.summary.id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -808,9 +817,9 @@ async fn moving_an_owned_worktree_thread_is_rejected() {
     let outcome = deleted(
         rpc_ok(
             &client,
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: owned.summary.id,
-            },
+            }),
         )
         .await,
     );
@@ -839,7 +848,7 @@ async fn fork_copies_referenced_attachments_and_survives_source_delete() {
     let source_id = source.summary.id.clone();
     rpc_ok(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: source_id.clone(),
             text: "see attached".to_owned(),
             attachments: vec![AttachmentInput {
@@ -847,16 +856,17 @@ async fn fork_copies_referenced_attachments_and_survives_source_delete() {
                 mime: "text/plain".to_owned(),
                 data_base64: "aGk=".to_owned(),
             }],
-        },
+            turn_id: None,
+        }),
     )
     .await;
     let outcome = wait_outcome(
         rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: source_id.clone(),
                 timeout_ms: Some(10_000),
-            },
+            }),
         )
         .await,
     );
@@ -864,13 +874,13 @@ async fn fork_copies_referenced_attachments_and_survives_source_delete() {
         matches!(outcome, WaitOutcome::Completed { .. }),
         "{outcome:?}"
     );
-    let Response::Entries { entries, .. } = rpc_ok(
+    let Response::Entries(viz_protocol::EntryPage { entries, .. }) = rpc_ok(
         &client,
-        Request::ThreadEntries {
+        Request::ThreadEntries(methods::ThreadEntries {
             id: source_id.clone(),
             cursor: viz_protocol::EntryCursor::Latest,
             limit: Some(50),
-        },
+        }),
     )
     .await
     else {
@@ -888,23 +898,27 @@ async fn fork_copies_referenced_attachments_and_survives_source_delete() {
     let forked = thread(
         rpc_ok(
             &client,
-            Request::ThreadFork {
+            Request::ThreadFork(methods::ThreadFork {
                 id: source_id.clone(),
                 up_to_seq: None,
                 title: Some("Fork".to_owned()),
                 worktree_branch: None,
-            },
+            }),
         )
         .await,
     );
-    rpc_ok(&client, Request::ThreadDelete { id: source_id }).await;
-    let Response::Entries { entries, .. } = rpc_ok(
+    rpc_ok(
         &client,
-        Request::ThreadEntries {
+        Request::ThreadDelete(methods::ThreadDelete { id: source_id }),
+    )
+    .await;
+    let Response::Entries(viz_protocol::EntryPage { entries, .. }) = rpc_ok(
+        &client,
+        Request::ThreadEntries(methods::ThreadEntries {
             id: forked.summary.id.clone(),
             cursor: viz_protocol::EntryCursor::Latest,
             limit: Some(50),
-        },
+        }),
     )
     .await
     else {
@@ -920,10 +934,10 @@ async fn fork_copies_referenced_attachments_and_survives_source_delete() {
     );
     let Response::Attachment(data) = rpc_ok(
         &client,
-        Request::AttachmentGet {
+        Request::AttachmentGet(methods::AttachmentGet {
             thread_id: forked.summary.id.clone(),
             digest,
-        },
+        }),
     )
     .await
     else {
@@ -954,12 +968,12 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
     let forked = thread(
         rpc_ok(
             &client,
-            Request::ThreadFork {
+            Request::ThreadFork(methods::ThreadFork {
                 id: owner.summary.id.clone(),
                 up_to_seq: None,
                 title: Some("Fork".to_owned()),
                 worktree_branch: None,
-            },
+            }),
         )
         .await,
     );
@@ -967,7 +981,7 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
     assert_eq!(forked.summary.worktree, None, "fork must not own checkout");
     let Response::Child(child) = rpc_ok(
         &client,
-        Request::AgentSpawn {
+        Request::AgentSpawn(methods::AgentSpawn {
             parent_id: owner.summary.id.clone(),
             prompt: "inherit worktree".to_owned(),
             title: Some("Child".to_owned()),
@@ -976,7 +990,7 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
             harness: Some("echo".to_owned()),
             settings: ThreadSettings::default(),
             dedup_key: None,
-        },
+        }),
     )
     .await
     else {
@@ -986,9 +1000,9 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
     let child_detail = thread(
         rpc_ok(
             &client,
-            Request::ThreadGet {
+            Request::ThreadGet(methods::ThreadGet {
                 id: child_id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -997,10 +1011,10 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
     let outcome = wait_outcome(
         rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: child_id.clone(),
                 timeout_ms: Some(10_000),
-            },
+            }),
         )
         .await,
     );
@@ -1011,9 +1025,9 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
 
     let Response::ThreadDeleted(deleted) = rpc_ok(
         &client,
-        Request::ThreadDelete {
+        Request::ThreadDelete(methods::ThreadDelete {
             id: owner.summary.id.clone(),
-        },
+        }),
     )
     .await
     else {
@@ -1026,9 +1040,9 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
     assert!(worktree.join("README.md").is_file());
     let Response::ThreadDeleted(deleted) = rpc_ok(
         &client,
-        Request::ThreadDelete {
+        Request::ThreadDelete(methods::ThreadDelete {
             id: forked.summary.id.clone(),
-        },
+        }),
     )
     .await
     else {
@@ -1039,8 +1053,11 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
         "inherited fork does not own the checkout: {deleted:?}"
     );
     assert!(worktree.join("README.md").is_file());
-    let Response::ThreadDeleted(deleted) =
-        rpc_ok(&client, Request::ThreadDelete { id: child_id }).await
+    let Response::ThreadDeleted(deleted) = rpc_ok(
+        &client,
+        Request::ThreadDelete(methods::ThreadDelete { id: child_id }),
+    )
+    .await
     else {
         panic!("expected delete response");
     };
@@ -1085,10 +1102,10 @@ async fn launch_and_move_through_symlinks_persist_canonical_paths() {
     let moved = thread(
         rpc_ok(
             &client,
-            Request::ThreadMove {
+            Request::ThreadMove(methods::ThreadMove {
                 id: launched.summary.id,
                 cwd: target_link.to_string_lossy().into_owned(),
-            },
+            }),
         )
         .await,
     );
@@ -1116,10 +1133,10 @@ async fn plain_launch_and_move_cannot_acquire_a_managed_worktree() {
     let normal = thread(rpc_ok(&client, launch(&repo, "Normal")).await);
     let error = rpc_err(
         &client,
-        Request::ThreadMove {
+        Request::ThreadMove(methods::ThreadMove {
             id: normal.summary.id,
             cwd: worktree.to_string_lossy().into_owned(),
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::Conflict);

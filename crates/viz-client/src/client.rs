@@ -6,17 +6,16 @@ use backon::{ExponentialBuilder, Retryable as _};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AttachmentInput, Entry, EntryCursor, ErrorCode, Event, FileEntry, Hello, NoticeLevel,
-    PROTOCOL_VERSION, Request, Response, SubscriptionUsage, ThreadDetail, ThreadId, TurnSummary,
-    WorkspaceSnapshot,
+    AttachmentInput, ErrorCode, Event, FileEntry, Hello, Method, NoticeLevel, SubscriptionUsage,
+    ThreadEvent, ThreadId, TurnId, TurnSummary, WorkspaceSnapshot, methods,
 };
 use viz_rpc::{Client, Endpoint};
 
 use crate::{
     completion::{MentionItem, MentionSources, rank_mentions},
     draft::{Drafts, DraftsError},
-    error::{Error, Result, unexpected},
-    workspace::{ThreadView, Workspace, older_cursor},
+    error::{Error, Result},
+    workspace::{ThreadSync, ThreadView, Workspace, older_cursor},
 };
 
 const NOTICE_CAPACITY: usize = 64;
@@ -205,26 +204,19 @@ impl WorkspaceClient {
     ///
     /// # Errors
     /// Returns transport, server, or connection-state errors.
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "unexpected responses are reported as protocol errors"
-    )]
     pub async fn refresh_subscriptions(&self) -> Result<Vec<SubscriptionUsage>> {
-        match self.request(Request::SubscriptionsRefresh).await? {
-            Response::Subscriptions { subscriptions } => Ok(subscriptions),
-            other => Err(unexpected("subscriptions.refresh", &other)),
-        }
+        self.call(methods::SubscriptionsRefresh).await
     }
 
-    /// Sends an ordinary protocol RPC directly over a cloned live connection.
-    /// Fails fast with [`Error::NotConnected`] while disconnected. Plain RPCs
-    /// run concurrently with the state task and streaming events.
+    /// Sends one typed RPC directly over a cloned live connection. Fails fast
+    /// with [`Error::NotConnected`] while disconnected. Plain RPCs run
+    /// concurrently with the state task and streaming events.
     ///
     /// # Errors
     /// Returns transport, server, or connection-state errors.
-    pub async fn request(&self, request: Request) -> Result<Response> {
+    pub async fn call<M: Method>(&self, params: M) -> Result<M::Output> {
         let client = { self.inner.live.borrow().clone() }.ok_or(Error::NotConnected)?;
-        client.call(request).await.map_err(Error::Rpc)
+        Ok(client.call(params).await?)
     }
 
     /// Opens or reopens a thread: subscribes and installs the returned detail
@@ -255,7 +247,9 @@ impl WorkspaceClient {
             .await
     }
 
-    /// Sends a prompt to a thread, updating its live view from the reply.
+    /// Sends a prompt to a thread under a fresh client-chosen turn ID, so a
+    /// retried send never duplicates the turn, and updates its live view from
+    /// the reply.
     /// # Errors
     /// Returns transport, server, or connection-state errors.
     pub async fn send(
@@ -301,8 +295,7 @@ impl WorkspaceClient {
     /// # Errors
     /// Returns transport, server, or connection-state errors.
     pub async fn stop(&self, id: ThreadId) -> Result<()> {
-        let response = self.request(Request::ThreadStop { id }).await?;
-        expect_ok("thread.stop", response)
+        self.call(methods::ThreadStop { id }).await
     }
 
     /// Ranked unified `@` completions for `query`. Threads, bots, and models
@@ -337,13 +330,12 @@ impl WorkspaceClient {
         let path = query
             .rsplit_once('/')
             .and_then(|(directory, _)| (!directory.is_empty()).then(|| directory.to_owned()));
-        let request = Request::FileBrowse {
+        let request = methods::FileBrowse {
             root: root.to_owned(),
             path,
         };
-        match self.request(request).await {
-            Ok(Response::Files { entries }) => Ok(entries),
-            Ok(other) => Err(unexpected("file.browse", &other)),
+        match self.call(request).await {
+            Ok(entries) => Ok(entries),
             Err(Error::Rpc(viz_rpc::Error::Rpc(_))) => Ok(Vec::new()),
             Err(error) => Err(error),
         }
@@ -362,76 +354,31 @@ impl WorkspaceClient {
     }
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "unexpected responses are reported as protocol errors"
-)]
-fn expect_ok(method: &'static str, response: Response) -> Result<()> {
-    match response {
-        Response::Ok => Ok(()),
-        other => Err(unexpected(method, &other)),
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 enum ConnectError {
     #[error("cancelled")]
     Cancelled,
     #[error(transparent)]
     Rpc(#[from] viz_rpc::Error),
-    #[error("{0}")]
-    Handshake(String),
+    #[error("event stream unavailable")]
+    NoEvents,
 }
 
 #[derive(Debug)]
 struct Link {
     client: Client,
     events: broadcast::Receiver<Event>,
-    hello: Hello,
     snapshot: WorkspaceSnapshot,
 }
 
 impl Link {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "unexpected responses are reported as protocol errors"
-    )]
     async fn dial(endpoint: &Endpoint) -> std::result::Result<Self, ConnectError> {
         let client = Client::connect(endpoint).await?;
-        let Some(events) = client.subscribe_events() else {
-            return Err(ConnectError::Handshake("event stream unavailable".into()));
-        };
-        let hello = match client
-            .call(Request::Hello {
-                protocol_version: PROTOCOL_VERSION,
-            })
-            .await?
-        {
-            Response::Hello(hello) => hello,
-            other => {
-                return Err(ConnectError::Handshake(format!(
-                    "unexpected hello response: {other:?}"
-                )));
-            }
-        };
-        if hello.protocol_version != PROTOCOL_VERSION {
-            return Err(ConnectError::Handshake(format!(
-                "server protocol version {} is unsupported (expected {PROTOCOL_VERSION})",
-                hello.protocol_version
-            )));
-        }
-        let snapshot = match client.call(Request::WorkspaceSnapshot).await? {
-            Response::WorkspaceSnapshot(snapshot) => snapshot,
-            other => {
-                return Err(ConnectError::Handshake(format!(
-                    "unexpected workspace.snapshot response: {other:?}"
-                )));
-            }
-        };
+        let events = client.subscribe_events().ok_or(ConnectError::NoEvents)?;
+        let snapshot = client.call(methods::WorkspaceSnapshot).await?;
         Ok(Self {
             client,
             events,
-            hello,
             snapshot,
         })
     }
@@ -575,9 +522,14 @@ impl ConnectionTask {
         let Link {
             client,
             events,
-            hello,
             snapshot,
         } = link;
+        let hello = client.hello().clone();
+        if let ConnectionStatus::Connected { hello: previous } = &self.connection
+            && previous.server_instance_id != hello.server_instance_id
+        {
+            tracing::debug!(environment = %hello.environment, "server restarted");
+        }
         self.drop_live();
         self.live = Some(Live { client, events });
         self.workspace.replace_snapshot(snapshot);
@@ -625,11 +577,11 @@ impl ConnectionTask {
         }
     }
 
-    async fn live_call(&self, request: Request) -> Result<Response> {
+    async fn live_call<M: Method>(&self, params: M) -> Result<M::Output> {
         let Some(live) = &self.live else {
             return Err(Error::NotConnected);
         };
-        live.client.call(request).await.map_err(Error::Rpc)
+        Ok(live.client.call(params).await?)
     }
 
     async fn open_thread(&mut self, id: ThreadId) -> Result<()> {
@@ -656,12 +608,9 @@ impl ConnectionTask {
     async fn close_thread(&mut self, id: &ThreadId) -> Result<()> {
         self.workspace.unload_thread(id);
         if self.live.is_some() {
-            let request = Request::ThreadUnsubscribe { id: id.clone() };
+            let request = methods::ThreadUnsubscribe { id: id.clone() };
             match self.live_call(request).await {
-                Ok(Response::Ok) => self.drain_buffered_events().await,
-                Ok(other) => {
-                    tracing::debug!(?other, "unexpected thread.unsubscribe response");
-                }
+                Ok(()) => self.drain_buffered_events().await,
                 Err(error) => {
                     tracing::debug!(%error, %id, "unsubscribing closed thread");
                 }
@@ -707,90 +656,56 @@ impl ConnectionTask {
             };
             cursor
         };
-        let (entries, turns, has_more) = self.fetch_entries(id, cursor, self.page_size).await?;
-        self.workspace.prepend_page(id, entries, turns, has_more);
+        let page = self
+            .live_call(methods::ThreadEntries {
+                id: id.clone(),
+                cursor,
+                limit: Some(self.page_size),
+            })
+            .await?;
+        let has_more = page.has_more;
+        self.workspace.prepend_page(id, page);
         self.publish();
         Ok(has_more)
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "unexpected responses are reported as protocol errors"
-    )]
     async fn send(
         &mut self,
         id: ThreadId,
         text: String,
         attachments: Vec<AttachmentInput>,
     ) -> Result<TurnSummary> {
-        let request = Request::ThreadSend {
-            id: id.clone(),
+        let request = methods::ThreadSend {
+            id,
             text,
             attachments,
+            turn_id: Some(TurnId::new()),
         };
-        let response = self.live_call(request).await?;
-        let turn = match response {
-            Response::Turn(turn) => turn,
-            other => return Err(unexpected("thread.send", &other)),
-        };
+        let turn = self.live_call(request).await?;
         if self.workspace.apply_turn(turn.clone()) {
             self.publish();
         }
         Ok(turn)
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "unexpected responses are reported as protocol errors"
-    )]
     async fn subscribe_view(&self, id: &ThreadId) -> Result<ThreadView> {
-        let request = Request::ThreadSubscribe { id: id.clone() };
-        match self.live_call(request).await? {
-            Response::ThreadSubscribed {
-                detail,
-                entries,
-                turns,
-                has_more,
-            } => Ok(ThreadView::from_parts(*detail, entries, turns, has_more)),
-            other => Err(unexpected("thread.subscribe", &other)),
-        }
+        let baseline = self
+            .live_call(methods::ThreadSubscribe { id: id.clone() })
+            .await?;
+        Ok(ThreadView::from_baseline(baseline))
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "unexpected responses are reported as protocol errors"
-    )]
-    async fn fetch_thread(&self, id: &ThreadId) -> Result<ThreadDetail> {
-        let request = Request::ThreadGet { id: id.clone() };
-        match self.live_call(request).await? {
-            Response::Thread(detail) => Ok(*detail),
-            other => Err(unexpected("thread.get", &other)),
+    /// Replaces one thread's view with a fresh subscription baseline after
+    /// its event stream skipped revisions; other threads are untouched.
+    async fn resubscribe(&mut self, id: ThreadId) {
+        match self.subscribe_view(&id).await {
+            Ok(view) => self.workspace.insert_thread(id, view),
+            Err(error) => {
+                tracing::debug!(%error, %id, "resubscribing thread failed");
+                self.workspace.unload_thread(&id);
+            }
         }
-    }
-
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "unexpected responses are reported as protocol errors"
-    )]
-    async fn fetch_entries(
-        &self,
-        id: &ThreadId,
-        cursor: EntryCursor,
-        limit: u32,
-    ) -> Result<(Vec<Entry>, Vec<TurnSummary>, bool)> {
-        let request = Request::ThreadEntries {
-            id: id.clone(),
-            cursor,
-            limit: Some(limit),
-        };
-        match self.live_call(request).await? {
-            Response::Entries {
-                entries,
-                turns,
-                has_more,
-            } => Ok((entries, turns, has_more)),
-            other => Err(unexpected("thread.entries", &other)),
-        }
+        self.publish();
     }
 
     async fn handle_event(
@@ -811,57 +726,51 @@ impl ConnectionTask {
 
     async fn apply_event(&mut self, event: Event) {
         match event {
-            Event::ThreadsChanged => self.refresh_workspace().await,
-            Event::ThreadDeleted { id } => {
-                self.workspace.remove_thread(&id);
-                self.publish();
-            }
-            Event::EntryUpserted { entry } => {
-                if self.workspace.upsert_entry(entry) {
-                    self.publish();
-                }
-            }
-            Event::TurnUpserted(turn) => {
-                if self.workspace.apply_turn(turn) {
-                    self.publish();
-                }
-            }
-            Event::StreamDelta {
-                thread_id,
-                entry_id,
-                kind,
-                chunk,
-            } => {
-                if self
-                    .workspace
-                    .push_delta(&thread_id, entry_id, kind, &chunk)
-                {
-                    self.publish();
-                }
-            }
-            Event::ThreadLive {
-                thread_id,
-                state,
-                available_options,
-                commands,
-            } => {
-                self.workspace
-                    .apply_live(&thread_id, state, available_options, commands);
-                self.publish();
-            }
-            Event::Notice { level, message } => {
-                let _sent = self.notices.send(Notice { level, message });
-            }
+            Event::ThreadSummaryUpserted(summary) => self.workspace.upsert_summary(summary),
+            Event::ThreadRemoved { id } => self.workspace.remove_thread(&id),
+            Event::HarnessesChanged { harnesses } => self.workspace.apply_harnesses(harnesses),
             Event::SubscriptionsChanged { subscriptions } => {
                 self.workspace.apply_subscriptions(subscriptions);
-                self.publish();
+            }
+            Event::WorkspaceInvalidated => return self.refresh_workspace().await,
+            Event::Thread {
+                subscription_id,
+                revision,
+                thread_id,
+                change,
+            } => {
+                let notice = if let ThreadEvent::Notice { level, message } = &change {
+                    Some(Notice {
+                        level: *level,
+                        message: message.clone(),
+                    })
+                } else {
+                    None
+                };
+                match self.workspace.apply_thread_event(
+                    &thread_id,
+                    &subscription_id,
+                    revision,
+                    change,
+                ) {
+                    ThreadSync::Applied => {
+                        if let Some(notice) = notice {
+                            let _sent = self.notices.send(notice);
+                        }
+                    }
+                    ThreadSync::Ignored => return,
+                    ThreadSync::Gap => return self.resubscribe(thread_id).await,
+                }
             }
         }
+        self.publish();
     }
 
+    /// Fallback after lost workspace events: refetch the snapshot and the
+    /// open threads' details.
     async fn refresh_workspace(&mut self) {
-        match self.sync_snapshot().await {
-            Ok(()) => {}
+        match self.live_call(methods::WorkspaceSnapshot).await {
+            Ok(snapshot) => self.workspace.replace_snapshot(snapshot),
             Err(error) => {
                 tracing::debug!(%error, "refreshing workspace snapshot failed");
                 return;
@@ -869,7 +778,7 @@ impl ConnectionTask {
         }
         let ids = self.workspace.loaded_thread_ids();
         for id in ids {
-            match self.fetch_thread(&id).await {
+            match self.live_call(methods::ThreadGet { id: id.clone() }).await {
                 Ok(detail) => self.workspace.update_detail(&id, detail),
                 Err(error) if is_not_found(&error) => self.workspace.unload_thread(&id),
                 Err(error) => {
@@ -879,20 +788,6 @@ impl ConnectionTask {
             }
         }
         self.publish();
-    }
-
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "unexpected responses are reported as protocol errors"
-    )]
-    async fn sync_snapshot(&mut self) -> Result<()> {
-        match self.live_call(Request::WorkspaceSnapshot).await? {
-            Response::WorkspaceSnapshot(snapshot) => {
-                self.workspace.replace_snapshot(snapshot);
-                Ok(())
-            }
-            other => Err(unexpected("workspace.snapshot", &other)),
-        }
     }
 }
 

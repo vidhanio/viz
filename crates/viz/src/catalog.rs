@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 use clap::Subcommand;
 use serde::Serialize;
 use viz_config::{Component, Environment};
+use viz_protocol::methods;
 
 use crate::{
     context::Context,
@@ -12,14 +13,22 @@ use crate::{
 #[derive(Debug, Subcommand)]
 pub enum HarnessCommand {
     /// List configured harnesses and their options.
-    List,
+    List {
+        /// Re-probe the harness catalog before printing.
+        #[arg(long)]
+        refresh: bool,
+    },
 }
 impl HarnessCommand {
     pub async fn run(self, context: &Context) -> Result<Exit> {
         match self {
-            Self::List => {
-                let snapshot = context.snapshot().await?;
-                context.print(snapshot.harnesses.as_slice())?;
+            Self::List { refresh } => {
+                let harnesses = if refresh {
+                    context.call(methods::HarnessesRefresh).await?
+                } else {
+                    context.snapshot().await?.harnesses
+                };
+                context.print(harnesses.as_slice())?;
                 Ok(Exit::Success)
             }
         }

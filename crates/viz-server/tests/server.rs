@@ -13,9 +13,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
     AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent, FileEntry,
-    FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessInfo, Hello, OptionValue,
-    PROTOCOL_VERSION, Patch, Request, Response, RpcError, SearchHit, ThreadDeleted, ThreadDetail,
-    ThreadId, ThreadSettings, Timer, TurnId, TurnSummary, WaitOutcome, WorkspaceSnapshot,
+    FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessInfo,
+    HarnessProbeState, Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
+    SearchHit, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer, TurnId, TurnSummary,
+    WaitOutcome, WorkspaceSnapshot, methods,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{ServeError, Server};
@@ -71,9 +72,12 @@ impl Sandbox {
         let server = Server::start(Some(&self.config))
             .await
             .expect("start server");
-        let client = Client::connect_unix(&self.socket)
+        let client = viz_rpc::RawClient::connect_unix(&self.socket)
             .await
-            .expect("connect client");
+            .expect("connect client")
+            .negotiate()
+            .await
+            .expect("negotiate hello");
         (server, client)
     }
 }
@@ -129,14 +133,14 @@ impl ResponseExt for Response {
 
 #[expect(clippy::panic, reason = "test helper asserts the RPC error variant")]
 async fn rpc_err(client: &Client, request: Request) -> RpcError {
-    match client.call(request).await {
+    match client.call_raw(request).await {
         Err(RpcClientError::Rpc(error)) => error,
         other => panic!("expected RPC error, got {other:?}"),
     }
 }
 
 async fn rpc_ok(client: &Client, request: Request) -> Response {
-    client.call(request).await.expect("RPC succeeds")
+    client.call_raw(request).await.expect("RPC succeeds")
 }
 
 async fn expect_code(client: &Client, request: Request, code: ErrorCode) {
@@ -144,9 +148,12 @@ async fn expect_code(client: &Client, request: Request, code: ErrorCode) {
 }
 
 async fn detail(client: &Client, id: &ThreadId) -> ThreadDetail {
-    rpc_ok(client, Request::ThreadGet { id: id.clone() })
-        .await
-        .thread_detail()
+    rpc_ok(
+        client,
+        Request::ThreadGet(methods::ThreadGet { id: id.clone() }),
+    )
+    .await
+    .thread_detail()
 }
 
 fn assert_refused(error: &ServeError, needle: &str) {
@@ -155,7 +162,7 @@ fn assert_refused(error: &ServeError, needle: &str) {
 }
 
 fn launch_request(cwd: &Path, title: &str, prompt: Option<&str>) -> Request {
-    Request::ThreadLaunch {
+    Request::ThreadLaunch(methods::ThreadLaunch {
         cwd: cwd.to_string_lossy().into_owned(),
         parent: None,
         thread_id: None,
@@ -166,7 +173,7 @@ fn launch_request(cwd: &Path, title: &str, prompt: Option<&str>) -> Request {
         settings: ThreadSettings::default(),
         prompt: prompt.map(str::to_owned),
         attachments: Vec::new(),
-    }
+    })
 }
 
 async fn launch_id(client: &Client, cwd: &Path, title: &str, prompt: Option<&str>) -> ThreadId {
@@ -181,10 +188,10 @@ async fn launch_id(client: &Client, cwd: &Path, title: &str, prompt: Option<&str
 async fn wait_completed(client: &Client, id: &ThreadId) -> String {
     let response = rpc_ok(
         client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: id.clone(),
             timeout_ms: Some(10_000),
-        },
+        }),
     )
     .await;
     let Response::Wait { outcome } = response else {
@@ -210,11 +217,12 @@ async fn send_prompt(
 ) -> TurnSummary {
     let response = rpc_ok(
         client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: id.clone(),
             text: text.to_owned(),
             attachments,
-        },
+            turn_id: None,
+        }),
     )
     .await;
     let Response::Turn(turn) = response else {
@@ -246,17 +254,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn thread_move(id: &ThreadId, cwd: &Path) -> Request {
-    Request::ThreadMove {
+    Request::ThreadMove(methods::ThreadMove {
         id: id.clone(),
         cwd: cwd.to_string_lossy().into_owned(),
-    }
+    })
 }
 
 fn cancel_queued(id: &ThreadId, turn_id: &TurnId) -> Request {
-    Request::ThreadCancelQueued {
+    Request::ThreadCancelQueued(methods::ThreadCancelQueued {
         id: id.clone(),
         turn_id: turn_id.clone(),
-    }
+    })
 }
 
 fn git_path(path: &Path) -> GitTarget {
@@ -266,18 +274,18 @@ fn git_path(path: &Path) -> GitTarget {
 }
 
 fn file_read(root: &Path, path: &str, max_bytes: Option<u64>) -> Request {
-    Request::FileRead {
+    Request::FileRead(methods::FileRead {
         root: root.to_string_lossy().into_owned(),
         path: path.to_owned(),
         max_bytes,
-    }
+    })
 }
 
 fn file_browse(root: &Path, path: Option<&str>) -> Request {
-    Request::FileBrowse {
+    Request::FileBrowse(methods::FileBrowse {
         root: root.to_string_lossy().into_owned(),
         path: path.map(str::to_owned),
-    }
+    })
 }
 
 #[tokio::test]
@@ -292,7 +300,12 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
         "[server.harnesses.echo]\ncommand = \"echo-acp\"\n\n[bots.sample]\n",
     );
     let (server, client) = sandbox.start().await;
-    let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
+    let snapshot = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    .snapshot();
     let bot_thread_id = snapshot
         .bots
         .iter()
@@ -311,17 +324,17 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
     );
     expect_code(
         &client,
-        Request::Hello {
+        Request::Hello(methods::Hello {
             protocol_version: PROTOCOL_VERSION + 1,
-        },
+        }),
         ErrorCode::InvalidInput,
     )
     .await;
     let hello = rpc_ok(
         &client,
-        Request::Hello {
+        Request::Hello(methods::Hello {
             protocol_version: PROTOCOL_VERSION,
-        },
+        }),
     )
     .await
     .hello();
@@ -329,7 +342,12 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
         (hello.environment.as_str(), hello.protocol_version),
         ("test", PROTOCOL_VERSION)
     );
-    let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
+    let snapshot = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    .snapshot();
     assert_eq!(snapshot.pinned_repos, vec!["/srv/pinned"]);
     assert_eq!(
         snapshot.harnesses,
@@ -339,6 +357,9 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
             default: true,
             options: Vec::new(),
             commands: Vec::new(),
+            probe_state: HarnessProbeState::Ready,
+            capabilities: HarnessCapabilities::default(),
+            model_thinking: BTreeMap::new(),
         }]
     );
     assert_eq!(
@@ -353,10 +374,10 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
     );
     let error = rpc_err(
         &client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: ThreadId::new(),
             timeout_ms: None,
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::NotFound);
@@ -378,7 +399,7 @@ async fn thread_update_move_cancel_queued_and_delete() {
     let thread_id = launch_id(&client, &work, "Original", None).await;
     let updated = rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread_id.clone(),
             title: Some("Renamed".to_owned()),
             archived: Some(true),
@@ -389,7 +410,7 @@ async fn thread_update_move_cancel_queued_and_delete() {
                 options: BTreeMap::from([("thinking".to_owned(), OptionValue::Boolean(true))]),
                 ..ThreadSettings::default()
             }),
-        },
+        }),
     )
     .await
     .thread_detail();
@@ -414,10 +435,10 @@ async fn thread_update_move_cancel_queued_and_delete() {
     assert_eq!(moved_detail.summary.repo, moved.to_string_lossy());
     expect_code(
         &client,
-        Request::ThreadMove {
+        Request::ThreadMove(methods::ThreadMove {
             id: thread_id.clone(),
             cwd: "relative".to_owned(),
-        },
+        }),
         ErrorCode::InvalidInput,
     )
     .await;
@@ -441,14 +462,14 @@ async fn thread_update_move_cancel_queued_and_delete() {
     let second = send_prompt(&client, &thread_id, "queued", Vec::new()).await;
     expect_code(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread_id.clone(),
             title: None,
             archived: None,
             unread: None,
             harness: Patch::Set("other".to_owned()),
             settings: None,
-        },
+        }),
         ErrorCode::Conflict,
     )
     .await;
@@ -461,17 +482,17 @@ async fn thread_update_move_cancel_queued_and_delete() {
     assert_eq!(detail.running_turn.expect("running turn").id, first.id);
     rpc_ok(
         &client,
-        Request::ThreadStop {
+        Request::ThreadStop(methods::ThreadStop {
             id: thread_id.clone(),
-        },
+        }),
     )
     .await;
     let Response::Wait { outcome } = rpc_ok(
         &client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: thread_id.clone(),
             timeout_ms: Some(10_000),
-        },
+        }),
     )
     .await
     else {
@@ -493,18 +514,18 @@ async fn thread_update_move_cancel_queued_and_delete() {
     assert_eq!(
         rpc_ok(
             &client,
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: thread_id.clone(),
-            },
+            }),
         )
         .await,
         Response::ThreadDeleted(ThreadDeleted::NoWorktree)
     );
     expect_code(
         &client,
-        Request::ThreadGet {
+        Request::ThreadGet(methods::ThreadGet {
             id: thread_id.clone(),
-        },
+        }),
         ErrorCode::NotFound,
     )
     .await;
@@ -518,7 +539,12 @@ async fn configured_bot_home_cannot_move_or_delete() {
     let work = sandbox.root().join("work");
     fs::create_dir(&work).expect("create work directory");
     let (server, client) = sandbox.start().await;
-    let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
+    let snapshot = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    .snapshot();
     let home = snapshot
         .bots
         .iter()
@@ -529,11 +555,16 @@ async fn configured_bot_home_cannot_move_or_delete() {
     expect_code(&client, thread_move(&home, &work), ErrorCode::Conflict).await;
     expect_code(
         &client,
-        Request::ThreadDelete { id: home.clone() },
+        Request::ThreadDelete(methods::ThreadDelete { id: home.clone() }),
         ErrorCode::Conflict,
     )
     .await;
-    let snapshot = rpc_ok(&client, Request::WorkspaceSnapshot).await.snapshot();
+    let snapshot = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    .snapshot();
     assert!(
         snapshot
             .bots
@@ -542,13 +573,13 @@ async fn configured_bot_home_cannot_move_or_delete() {
     );
     let timer = rpc_ok(
         &client,
-        Request::BotRemind {
+        Request::BotRemind(methods::BotRemind {
             bot: "keeper".to_owned(),
             due_at: 1_700_000_000_000,
             recurrence: None,
             prompt: "Check home.".to_owned(),
             reply_to: Some("123456789012345678".to_owned()),
-        },
+        }),
     )
     .await
     .timer();
@@ -574,9 +605,9 @@ async fn git_handlers_read_repository_state() {
         .into_owned();
     let branches = rpc_ok(
         &client,
-        Request::GitBranches {
+        Request::GitBranches(methods::GitBranches {
             target: git_path(&repo),
-        },
+        }),
     )
     .await
     .git_branches();
@@ -592,9 +623,9 @@ async fn git_handlers_read_repository_state() {
     );
     let worktrees = rpc_ok(
         &client,
-        Request::GitWorktrees {
+        Request::GitWorktrees(methods::GitWorktrees {
             target: git_path(&repo),
-        },
+        }),
     )
     .await
     .git_worktrees();
@@ -610,9 +641,9 @@ async fn git_handlers_read_repository_state() {
     fs::create_dir_all(&plain).expect("create plain directory");
     expect_code(
         &client,
-        Request::GitBranches {
+        Request::GitBranches(methods::GitBranches {
             target: git_path(&plain),
-        },
+        }),
         ErrorCode::InvalidInput,
     )
     .await;
@@ -737,13 +768,13 @@ async fn attachment_search_and_timer_handlers() {
     };
     let _ = send_prompt(&client, &thread_a, "see attached", vec![input]).await;
     let _ = wait_completed(&client, &thread_a).await;
-    let Response::Entries { entries, .. } = rpc_ok(
+    let Response::Entries(viz_protocol::EntryPage { entries, .. }) = rpc_ok(
         &client,
-        Request::ThreadEntries {
+        Request::ThreadEntries(methods::ThreadEntries {
             id: thread_a.clone(),
             cursor: EntryCursor::Latest,
             limit: Some(50),
-        },
+        }),
     )
     .await
     else {
@@ -760,10 +791,10 @@ async fn attachment_search_and_timer_handlers() {
         .expect("attachment digest");
     let data = rpc_ok(
         &client,
-        Request::AttachmentGet {
+        Request::AttachmentGet(methods::AttachmentGet {
             thread_id: thread_a.clone(),
             digest: digest.clone(),
-        },
+        }),
     )
     .await
     .attachment();
@@ -771,20 +802,20 @@ async fn attachment_search_and_timer_handlers() {
     assert_eq!(data.data_base64, STANDARD.encode(b"hello attachment"));
     expect_code(
         &client,
-        Request::AttachmentGet {
+        Request::AttachmentGet(methods::AttachmentGet {
             thread_id: thread_a.clone(),
             digest: "missing".to_owned(),
-        },
+        }),
         ErrorCode::NotFound,
     )
     .await;
     let hits = rpc_ok(
         &client,
-        Request::Search {
+        Request::Search(methods::Search {
             query: "quick".to_owned(),
             thread_id: None,
             limit: None,
-        },
+        }),
     )
     .await
     .search_hits();
@@ -797,14 +828,15 @@ async fn attachment_search_and_timer_handlers() {
             .any(|hit| hit.thread_id == thread_b && hit.thread_title == "Beta")
     );
 
-    let remind =
-        |bot: &str, due_at: i64, prompt: &str, recurrence: Option<&str>| Request::BotRemind {
+    let remind = |bot: &str, due_at: i64, prompt: &str, recurrence: Option<&str>| {
+        Request::BotRemind(methods::BotRemind {
             bot: bot.to_owned(),
             due_at,
             recurrence: recurrence.map(str::to_owned),
             prompt: prompt.to_owned(),
             reply_to: None,
-        };
+        })
+    };
     expect_code(
         &client,
         remind("ghost", 100, "ghost", None),
@@ -819,13 +851,13 @@ async fn attachment_search_and_timer_handlers() {
     .await;
     expect_code(
         &client,
-        Request::BotRemind {
+        Request::BotRemind(methods::BotRemind {
             bot: "keeper".to_owned(),
             due_at: 100,
             recurrence: None,
             prompt: "bad target".to_owned(),
             reply_to: Some("0".to_owned()),
-        },
+        }),
         ErrorCode::InvalidInput,
     )
     .await;
@@ -838,9 +870,12 @@ async fn attachment_search_and_timer_handlers() {
     let _other = rpc_ok(&client, remind("other", 150, "third", Some("0 9 * * *")))
         .await
         .timer();
-    let timers = rpc_ok(&client, Request::BotReminders { bot: None })
-        .await
-        .timers();
+    let timers = rpc_ok(
+        &client,
+        Request::BotReminders(methods::BotReminders { bot: None }),
+    )
+    .await
+    .timers();
     assert_eq!(
         timers
             .iter()
@@ -851,16 +886,16 @@ async fn attachment_search_and_timer_handlers() {
     assert_eq!(
         rpc_ok(
             &client,
-            Request::BotCancelReminder {
+            Request::BotCancelReminder(methods::BotCancelReminder {
                 id: first.id.clone()
-            }
+            })
         )
         .await,
         Response::Ok
     );
     expect_code(
         &client,
-        Request::BotCancelReminder { id: first.id },
+        Request::BotCancelReminder(methods::BotCancelReminder { id: first.id }),
         ErrorCode::NotFound,
     )
     .await;
@@ -911,7 +946,11 @@ async fn second_daemon_same_state_fails_and_preserves_running_turn() {
             .id,
         running.id
     );
-    rpc_ok(&client, Request::ThreadStop { id: thread_id }).await;
+    rpc_ok(
+        &client,
+        Request::ThreadStop(methods::ThreadStop { id: thread_id }),
+    )
+    .await;
     server.shutdown().await;
 }
 
@@ -952,9 +991,9 @@ async fn socket_lifecycle_rejects_unsafe_dirs_and_active_sockets() {
     assert_eq!(
         rpc_ok(
             &client,
-            Request::Hello {
+            Request::Hello(methods::Hello {
                 protocol_version: PROTOCOL_VERSION,
-            },
+            }),
         )
         .await
         .hello()

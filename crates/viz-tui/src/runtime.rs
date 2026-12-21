@@ -28,8 +28,8 @@ use viz_client::{
     ClientConfig, ClientOptions, ClientState, ConnectionStatus, DraftSlot, Drafts, DraftsError,
     Endpoint, MentionItem, Notice, ThreadView, WorkspaceClient,
     protocol::{
-        AttachmentInput, EntryData, EntryId, NoticeLevel, Question, QuestionAnswer, Request,
-        RequestId, Response, ThreadId, ThreadStatus,
+        AttachmentInput, EntryData, EntryId, NoticeLevel, Question, QuestionAnswer, RequestId,
+        ThreadId, ThreadStatus, methods,
     },
 };
 use viz_config::{Component, StateRoot};
@@ -856,7 +856,7 @@ impl Runtime {
         self.launching = Some(kind);
         let client = self.client.clone();
         self.spawn(async move {
-            let request = Request::ThreadLaunch {
+            let request = methods::ThreadLaunch {
                 cwd,
                 parent: None,
                 thread_id: None,
@@ -868,11 +868,11 @@ impl Runtime {
                 prompt: prompt.filter(|prompt| !prompt.trim().is_empty()),
                 attachments: Vec::<AttachmentInput>::new(),
             };
-            let result = match client.request(request).await {
-                Ok(Response::Thread(detail)) => Ok(detail.summary.id.clone()),
-                Ok(other) => Err(format!("unexpected launch response: {other:?}")),
-                Err(error) => Err(error.to_string()),
-            };
+            let result = client
+                .call(request)
+                .await
+                .map(|detail| detail.summary.id)
+                .map_err(|error| error.to_string());
             TaskResult::Launched(result)
         });
     }
@@ -970,15 +970,14 @@ impl Runtime {
         };
         let client = self.client.clone();
         self.spawn(async move {
-            let request = Request::QuestionAnswer {
+            let request = methods::QuestionAnswer {
                 thread_id: thread_id.clone(),
                 request_id: request_id.clone(),
                 answer,
             };
             let result = client
-                .request(request)
+                .call(request)
                 .await
-                .map(|_| ())
                 .map_err(|error| error.to_string());
             TaskResult::Answered(thread_id, request_id, result)
         });
@@ -1315,30 +1314,23 @@ fn tool_line_uri(view: &ThreadView, entry: &EntryId, line: usize) -> Option<Stri
         .filter(|text| images::parse_data_uri(text).is_some())
         .cloned()
 }
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "only attachment responses carry image bytes"
-)]
 async fn fetch_attachment(
     client: &WorkspaceClient,
     thread_id: ThreadId,
     digest: String,
 ) -> Result<DynamicImage, String> {
-    let response = client
-        .request(Request::AttachmentGet { thread_id, digest })
+    let data = client
+        .call(methods::AttachmentGet { thread_id, digest })
         .await
         .map_err(|error| error.to_string())?;
-    match response {
-        Response::Attachment(data) => tokio::task::spawn_blocking(move || {
-            let bytes = STANDARD
-                .decode(data.data_base64)
-                .map_err(|error| error.to_string())?;
-            image::load_from_memory(&bytes).map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())?,
-        other => Err(format!("unexpected attachment response: {other:?}")),
-    }
+    tokio::task::spawn_blocking(move || {
+        let bytes = STANDARD
+            .decode(data.data_base64)
+            .map_err(|error| error.to_string())?;
+        image::load_from_memory(&bytes).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 fn first_active_thread(workspace: &viz_client::Workspace) -> Option<ThreadId> {
     workspace

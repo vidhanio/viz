@@ -8,7 +8,7 @@ use support::{ServerData, TestServer, fast_options, sample_thread, sample_turn};
 use tokio::sync::{mpsc, watch};
 use viz_client::{
     Drafts, WorkspaceClient,
-    protocol::{Request, RpcError, ThreadId, TurnId, TurnStatus},
+    protocol::{Request, RpcError, ThreadId, TurnId, TurnStatus, methods},
 };
 use viz_config::StateRoot;
 
@@ -19,7 +19,7 @@ async fn wait_thread_send(receiver: &mut mpsc::UnboundedReceiver<Request>) {
             .await
             .expect("request before timeout")
             .expect("server log open");
-        if matches!(request, Request::ThreadSend { .. }) {
+        if matches!(request, Request::ThreadSend(methods::ThreadSend { .. })) {
             return;
         }
     }
@@ -28,7 +28,7 @@ async fn wait_thread_send(receiver: &mut mpsc::UnboundedReceiver<Request>) {
 fn sent_texts(requests: &mut mpsc::UnboundedReceiver<Request>) -> Vec<String> {
     let mut texts = Vec::new();
     while let Ok(request) = requests.try_recv() {
-        if let Request::ThreadSend { text, .. } = request {
+        if let Request::ThreadSend(methods::ThreadSend { text, .. }) = request {
             texts.push(text);
         }
     }

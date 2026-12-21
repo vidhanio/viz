@@ -3,8 +3,9 @@ use std::io::{self, Write as _};
 use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
-    ChildSummary, Entry, EntryData, HarnessInfo, Question, Response, SearchHit, SubscriptionUsage,
-    ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, UsageStatus, WaitOutcome,
+    ChildSummary, Entry, EntryData, EntryPage, HarnessInfo, PlanStatus, Question, SearchHit,
+    SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, UsageStatus,
+    WaitOutcome,
 };
 
 use crate::error::Result;
@@ -41,18 +42,18 @@ impl Output {
 
     pub fn ok(self, line: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> Result<()> {
         if self.json {
-            Self::write_json(&Response::Ok)
+            Self::write_json(&serde_json::json!({ "kind": "ok" }))
         } else {
             line(&mut io::stdout().lock())?;
             Ok(())
         }
     }
 
-    pub fn entries(self, response: &Response, entries: &[Entry]) -> Result<()> {
+    pub fn entries(self, page: &EntryPage) -> Result<()> {
         if self.json {
-            Self::write_json(response)
+            Self::write_json(page)
         } else {
-            entries.write_text(&mut io::stdout().lock())?;
+            page.entries.write_text(&mut io::stdout().lock())?;
             Ok(())
         }
     }
@@ -179,6 +180,18 @@ impl Text for EntryData {
             } => {
                 writeln!(out, "[subagent {title} {}] {summary}", status.wire_name())
             }
+            Self::Plan { entries } => {
+                writeln!(out, "[plan]")?;
+                for entry in entries {
+                    let mark = match entry.status {
+                        PlanStatus::Pending => ' ',
+                        PlanStatus::InProgress => '~',
+                        PlanStatus::Completed => 'x',
+                    };
+                    writeln!(out, "  [{mark}] {}", entry.content)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -289,5 +302,34 @@ fn reset_label(resets_at: i64) -> String {
         format!("in {hours}h {mins}m")
     } else {
         format!("in {mins}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{EntryData, PlanEntry, PlanPriority, PlanStatus};
+
+    use super::Text as _;
+
+    #[test]
+    fn plan_entries_render_as_a_checklist() {
+        let step = |content: &str, status| PlanEntry {
+            content: content.into(),
+            priority: PlanPriority::Medium,
+            status,
+        };
+        let plan = EntryData::Plan {
+            entries: vec![
+                step("read the spec", PlanStatus::Completed),
+                step("write the code", PlanStatus::InProgress),
+                step("ship it", PlanStatus::Pending),
+            ],
+        };
+        let mut out = Vec::new();
+        plan.write_text(&mut out).expect("render plan");
+        assert_eq!(
+            String::from_utf8(out).expect("UTF-8"),
+            "[plan]\n  [x] read the spec\n  [~] write the code\n  [ ] ship it\n"
+        );
     }
 }

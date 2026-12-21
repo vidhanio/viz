@@ -985,31 +985,39 @@ fn proxy_connection(
     strip_first: &AtomicBool,
 ) -> io::Result<()> {
     let mut peer = UnixStream::connect(target)?;
-    let mut request = read_frame(&mut client)?;
-    let value: Value = serde_json::from_slice(&request)?;
-    let method = value["request"]["method"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if method == "thread.launch" && strip_first.swap(false, Ordering::AcqRel) {
-        let mut value = value;
-        value["request"]["prompt"] = Value::Null;
-        value["request"]["turn_id"] = Value::Null;
-        request = serde_json::to_vec(&value)?;
-    }
-    write_frame(&mut peer, &request)?;
-    let response = loop {
-        let frame = read_frame(&mut peer)?;
-        let value: Value = serde_json::from_slice(&frame)?;
-        if value["type"] == "response" {
-            break frame;
+    // Peer calls negotiate `hello` before their one real request, so relay
+    // requests sequentially until the caller hangs up.
+    loop {
+        let mut request = match read_frame(&mut client) {
+            Ok(request) => request,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let value: Value = serde_json::from_slice(&request)?;
+        let method = value["request"]["method"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if method == "thread.launch" && strip_first.swap(false, Ordering::AcqRel) {
+            let mut value = value;
+            value["request"]["prompt"] = Value::Null;
+            value["request"]["turn_id"] = Value::Null;
+            request = serde_json::to_vec(&value)?;
         }
-        write_frame(&mut client, &frame)?;
-    };
-    if method == "thread.launch" && drop_first.swap(false, Ordering::AcqRel) {
-        return Ok(());
+        write_frame(&mut peer, &request)?;
+        let response = loop {
+            let frame = read_frame(&mut peer)?;
+            let value: Value = serde_json::from_slice(&frame)?;
+            if value["type"] == "response" {
+                break frame;
+            }
+            write_frame(&mut client, &frame)?;
+        };
+        if method == "thread.launch" && drop_first.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        write_frame(&mut client, &response)?;
     }
-    write_frame(&mut client, &response)
 }
 
 fn read_frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {

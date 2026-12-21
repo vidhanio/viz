@@ -21,6 +21,7 @@ use common::{
 };
 use viz_protocol::{
     EntryData, ErrorCode, Request, Response, ThreadId, Timer, TimerId, TurnOutcome, WaitOutcome,
+    methods,
 };
 
 fn now_ms() -> i64 {
@@ -34,7 +35,12 @@ fn now_ms() -> i64 {
 }
 
 async fn home_thread(client: &viz_rpc::Client, handle: &str) -> ThreadId {
-    match rpc_ok(client, Request::WorkspaceSnapshot).await {
+    match rpc_ok(
+        client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    {
         Response::WorkspaceSnapshot(snapshot) => snapshot
             .bots
             .iter()
@@ -49,9 +55,9 @@ async fn home_thread(client: &viz_rpc::Client, handle: &str) -> ThreadId {
 async fn timers(client: &viz_rpc::Client, bot: Option<&str>) -> Vec<Timer> {
     match rpc_ok(
         client,
-        Request::BotReminders {
+        Request::BotReminders(methods::BotReminders {
             bot: bot.map(str::to_owned),
-        },
+        }),
     )
     .await
     {
@@ -63,13 +69,13 @@ async fn timers(client: &viz_rpc::Client, bot: Option<&str>) -> Vec<Timer> {
 async fn remind(client: &viz_rpc::Client, timer: &Timer) -> Timer {
     let response = rpc_ok(
         client,
-        Request::BotRemind {
+        Request::BotRemind(methods::BotRemind {
             bot: timer.bot.clone(),
             due_at: timer.due_at,
             recurrence: timer.recurrence.clone(),
             prompt: timer.prompt.clone(),
             reply_to: timer.reply_to.clone(),
-        },
+        }),
     )
     .await;
     let Response::Timer(created) = response else {
@@ -149,9 +155,9 @@ async fn timers_fire_overdue_recur_skip_stale_and_cancel() {
     .await;
     rpc_ok(
         &client,
-        Request::BotCancelReminder {
+        Request::BotCancelReminder(methods::BotCancelReminder {
             id: cancelled.id.clone(),
-        },
+        }),
     )
     .await;
 
@@ -207,7 +213,11 @@ async fn timers_fire_overdue_recur_skip_stale_and_cancel() {
     );
     assert!(!entry_present(&client, &one, "stale recurring").await);
 
-    rpc_ok(&client, Request::BotCancelReminder { id: late.id }).await;
+    rpc_ok(
+        &client,
+        Request::BotCancelReminder(methods::BotCancelReminder { id: late.id }),
+    )
+    .await;
     assert_eq!(timers(&client, Some("two")).await, Vec::new());
     busy.abort();
     server.shutdown().await;
@@ -237,7 +247,12 @@ async fn bot_schedule_sync_is_idempotent_and_uncancellable() {
     let before = now_ms();
     let server = daemon.start_server().await;
     let client = daemon.connect().await;
-    let snapshot = match rpc_ok(&client, Request::WorkspaceSnapshot).await {
+    let snapshot = match rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    {
         Response::WorkspaceSnapshot(snapshot) => snapshot,
         other => panic!("expected snapshot: {other:?}"),
     };
@@ -269,9 +284,9 @@ async fn bot_schedule_sync_is_idempotent_and_uncancellable() {
     let schedule_id = schedule.id.clone();
     let error = rpc_err(
         &client,
-        Request::BotCancelReminder {
+        Request::BotCancelReminder(methods::BotCancelReminder {
             id: schedule_id.clone(),
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::InvalidInput);
@@ -288,7 +303,12 @@ async fn bot_schedule_sync_is_idempotent_and_uncancellable() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, schedule_id);
     assert_eq!(listed[0].prompt, "Check in again.");
-    let snapshot = match rpc_ok(&client, Request::WorkspaceSnapshot).await {
+    let snapshot = match rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    {
         Response::WorkspaceSnapshot(snapshot) => snapshot,
         other => panic!("expected snapshot: {other:?}"),
     };
@@ -341,41 +361,41 @@ async fn reminder_validation_and_timer_listing() {
     let daemon = Daemon::new(&extra);
     let (server, client) = daemon.start().await;
     let bad = [
-        Request::BotRemind {
+        Request::BotRemind(methods::BotRemind {
             bot: "missing".to_owned(),
             due_at: now_ms() + 1000,
             recurrence: None,
             prompt: "x".to_owned(),
             reply_to: None,
-        },
-        Request::BotRemind {
+        }),
+        Request::BotRemind(methods::BotRemind {
             bot: "keeper".to_owned(),
             due_at: now_ms() + 1000,
             recurrence: Some("0 0 * * * *".to_owned()),
             prompt: "x".to_owned(),
             reply_to: None,
-        },
-        Request::BotRemind {
+        }),
+        Request::BotRemind(methods::BotRemind {
             bot: "keeper".to_owned(),
             due_at: now_ms() + 1000,
             recurrence: Some("not cron".to_owned()),
             prompt: "x".to_owned(),
             reply_to: None,
-        },
-        Request::BotRemind {
+        }),
+        Request::BotRemind(methods::BotRemind {
             bot: "keeper".to_owned(),
             due_at: now_ms() + 1000,
             recurrence: None,
             prompt: "x".to_owned(),
             reply_to: Some("0".to_owned()),
-        },
-        Request::BotRemind {
+        }),
+        Request::BotRemind(methods::BotRemind {
             bot: "keeper".to_owned(),
             due_at: now_ms() + 1000,
             recurrence: None,
             prompt: "x".to_owned(),
             reply_to: Some("not-a-channel".to_owned()),
-        },
+        }),
     ];
     for request in bad {
         let error = rpc_err(&client, request).await;
@@ -434,12 +454,16 @@ async fn reminder_validation_and_timer_listing() {
     assert_eq!(keeper[1].reply_to.as_deref(), Some("123456789012345678"));
     rpc_ok(
         &client,
-        Request::BotCancelReminder {
+        Request::BotCancelReminder(methods::BotCancelReminder {
             id: second.id.clone(),
-        },
+        }),
     )
     .await;
-    let missing = rpc_err(&client, Request::BotCancelReminder { id: TimerId::new() }).await;
+    let missing = rpc_err(
+        &client,
+        Request::BotCancelReminder(methods::BotCancelReminder { id: TimerId::new() }),
+    )
+    .await;
     assert_eq!(missing.code, ErrorCode::NotFound);
     server.shutdown().await;
 }

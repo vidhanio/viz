@@ -1,7 +1,7 @@
 //! Daemon lifecycle: configuration, listeners, and graceful shutdown.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, DirBuilder, File, Permissions},
     io::{self, ErrorKind},
     net::SocketAddr,
@@ -22,11 +22,17 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-use tokio_stream::{StreamMap, wrappers::BroadcastStream};
+use tokio_stream::{
+    StreamMap,
+    wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::HarnessConfig;
 use viz_config::{Component, ConfigFile, SocketPath, StateRoot, Tailnet, default_socket};
-use viz_protocol::{Event, HarnessInfo, Request, Response, RpcError};
+use viz_protocol::{
+    Event, HarnessCapabilities, HarnessInfo, HarnessProbeState, Request, Response, RpcError,
+    SubscriptionId, ThreadBaseline, ThreadId, methods,
+};
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
 use crate::{
@@ -36,7 +42,8 @@ use crate::{
     store::{Store, StoreError},
     subscriptions::Subscriptions,
     threads::{
-        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Threads, ThreadsConfig, ThreadsError,
+        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Revisioned, Subscription, Threads,
+        ThreadsConfig, ThreadsError,
     },
     worktrees::ManagedWorktrees,
 };
@@ -170,6 +177,9 @@ impl Server {
                 default: harnesses.default.as_deref() == Some(id.as_str()),
                 options: Vec::new(),
                 commands: Vec::new(),
+                probe_state: HarnessProbeState::Ready,
+                capabilities: HarnessCapabilities::default(),
+                model_thinking: BTreeMap::new(),
             })
             .collect();
         let store = Store::open(state_dir.join("viz.sqlite")).await?;
@@ -218,6 +228,7 @@ impl Server {
         let rpc = Arc::new(Rpc::new(
             store,
             environment.0,
+            uuid::Uuid::now_v7().to_string(),
             pinned_repos,
             threads.clone(),
             harness_catalog,
@@ -395,7 +406,7 @@ where
         responder,
         events,
         workspace: BroadcastStream::new(rpc.workspace_events()),
-        threads: StreamMap::new(),
+        threads: ThreadFeeds::default(),
         inflight: JoinSet::new(),
         waits: JoinSet::new(),
     };
@@ -413,12 +424,66 @@ enum Admission {
     Wait,
 }
 
+/// This connection's thread subscriptions: each actor's event stream and the
+/// subscription identifier its forwarded events carry.
+#[derive(Default)]
+struct ThreadFeeds {
+    streams: StreamMap<ThreadId, BroadcastStream<Revisioned>>,
+    ids: HashMap<ThreadId, SubscriptionId>,
+}
+
+impl ThreadFeeds {
+    fn insert(
+        &mut self,
+        thread_id: ThreadId,
+        id: SubscriptionId,
+        events: BroadcastStream<Revisioned>,
+    ) {
+        self.ids.insert(thread_id.clone(), id);
+        self.streams.insert(thread_id, events);
+    }
+
+    fn remove(&mut self, thread_id: &ThreadId) {
+        self.ids.remove(thread_id);
+        self.streams.remove(thread_id);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
+    /// The next subscribed thread event tagged with its subscription. A lagged
+    /// receiver resumes at the oldest event still buffered, so the very next
+    /// event carries the revision gap and the client resubscribes that thread.
+    async fn next(&mut self) -> Option<Event> {
+        loop {
+            let (thread_id, received) = self.streams.next().await?;
+            match received {
+                Ok(Revisioned { revision, change }) => {
+                    let Some(subscription_id) = self.ids.get(&thread_id).cloned() else {
+                        continue;
+                    };
+                    return Some(Event::Thread {
+                        subscription_id,
+                        revision,
+                        thread_id,
+                        change,
+                    });
+                }
+                Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, %thread_id, "thread subscriber lagged");
+                }
+            }
+        }
+    }
+}
+
 struct ConnectionOwner {
     requests: mpsc::Receiver<IncomingRequest>,
     responder: Responder,
     events: EventSender,
     workspace: BroadcastStream<Event>,
-    threads: StreamMap<viz_protocol::ThreadId, BroadcastStream<Event>>,
+    threads: ThreadFeeds,
     inflight: JoinSet<()>,
     waits: JoinSet<()>,
 }
@@ -434,28 +499,21 @@ impl ConnectionOwner {
                         return;
                     }
                 }
-                Some((_, received)) = self.threads.next(), if !self.threads.is_empty() => {
-                    match received {
-                        Ok(event) => if self.events.send(event).await.is_err() {
-                            return;
-                        },
-                        Err(_lagged) => return,
+                Some(event) = self.threads.next(), if !self.threads.is_empty() => {
+                    if self.events.send(event).await.is_err() {
+                        return;
                     }
                 }
-                received = self.workspace.next() => match received {
-                    Some(Ok(event)) => if self.events.send(event).await.is_err() {
+                received = self.workspace.next() => {
+                    let event = match received {
+                        Some(Ok(event)) => event,
+                        Some(Err(_lagged)) => Event::WorkspaceInvalidated,
+                        None => return,
+                    };
+                    if self.events.send(event).await.is_err() {
                         return;
-                    },
-                    Some(Err(_lagged)) => if self
-                        .events
-                        .send(Event::ThreadsChanged)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    },
-                    None => return,
-                },
+                    }
+                }
                 Some(result) = self.inflight.join_next(), if !self.inflight.is_empty() => {
                     if result.is_err() {
                         tracing::warn!("ordinary RPC task failed");
@@ -477,12 +535,12 @@ impl ConnectionOwner {
     async fn handle(&mut self, incoming: IncomingRequest, rpc: Arc<Rpc>) -> ControlFlow<()> {
         let IncomingRequest { id, request } = incoming;
         match request {
-            Request::ThreadSubscribe { id: thread_id } => {
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread_id }) => {
                 if self.subscribe(id, thread_id, &rpc).await.is_err() {
                     return ControlFlow::Break(());
                 }
             }
-            Request::ThreadUnsubscribe { id: thread_id } => {
+            Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id: thread_id }) => {
                 self.threads.remove(&thread_id);
                 if self.responder.reply(id, Ok(Response::Ok)).await.is_err() {
                     return ControlFlow::Break(());
@@ -491,9 +549,7 @@ impl ConnectionOwner {
             request => {
                 let budget = if matches!(
                     &request,
-                    Request::ThreadWait { .. }
-                        | Request::ThreadWaitTurn { .. }
-                        | Request::AgentWait { .. }
+                    Request::ThreadWait(_) | Request::ThreadWaitTurn(_) | Request::AgentWait(_)
                 ) {
                     Admission::Wait
                 } else {
@@ -548,7 +604,7 @@ impl ConnectionOwner {
     async fn subscribe(
         &mut self,
         request_id: u64,
-        thread_id: viz_protocol::ThreadId,
+        thread_id: ThreadId,
         rpc: &Rpc,
     ) -> Result<(), ()> {
         self.threads.remove(&thread_id);
@@ -562,30 +618,32 @@ impl ConnectionOwner {
                     .map_err(|_closed| ());
             }
         };
-        let crate::threads::Subscription {
+        let Subscription {
             detail,
             page,
-            prefix,
+            overlay,
+            revision,
             events,
         } = subscription;
-        let baseline = Response::ThreadSubscribed {
+        let subscription_id = SubscriptionId::new();
+        let baseline = Response::ThreadSubscribed(ThreadBaseline {
+            subscription_id: subscription_id.clone(),
+            revision,
             detail: Box::new(detail),
             entries: page.entries,
             turns: page.turns,
+            overlay,
             has_more: page.has_more,
-        };
+        });
         let sent = self
             .responder
             .reply_checked(request_id, Ok(baseline))
             .await
             .map_err(|_closed| ())?;
-        if !sent {
-            return Ok(());
+        if sent {
+            self.threads
+                .insert(thread_id, subscription_id, BroadcastStream::new(events));
         }
-        if let Some(prefix) = prefix {
-            self.events.send(prefix).await.map_err(|_closed| ())?;
-        }
-        self.threads.insert(thread_id, BroadcastStream::new(events));
         Ok(())
     }
 }

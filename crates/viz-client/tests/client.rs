@@ -13,9 +13,10 @@ use tokio::sync::{mpsc, watch};
 use viz_client::{
     ConnectionStatus, WorkspaceClient,
     protocol::{
-        DeltaKind, Entry, EntryData, EntryId, Event, NoticeLevel, Question, Request, RpcError,
-        SlashCommand, SubscriptionProvider, SubscriptionUsage, ThreadId, ThreadLiveState,
-        ThreadStatus, TurnId, TurnStatus, Usage, UsageStatus, UsageWindow, UsageWindowKind,
+        DeltaKind, Entry, EntryData, EntryId, Event, HarnessPresence, NoticeLevel, Question,
+        Request, RpcError, SlashCommand, SubscriptionProvider, SubscriptionUsage, ThreadEvent,
+        ThreadId, ThreadLiveState, ThreadStatus, TurnId, TurnStatus, Usage, UsageStatus,
+        UsageWindow, UsageWindowKind, WaitOutcome, methods,
     },
 };
 
@@ -110,18 +111,17 @@ async fn open_thread_installs_subscribe_baseline() {
     let requests = drain_requests(&mut log_rx);
     assert!(requests.iter().any(|request| matches!(
         request,
-        Request::ThreadSubscribe { id } if id == &thread_id
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
     )));
     assert!(
         !requests
             .iter()
-            .any(|request| matches!(request, Request::ThreadGet { .. }))
+            .any(|request| matches!(request, Request::ThreadGet(methods::ThreadGet { .. })))
     );
-    assert!(
-        !requests
-            .iter()
-            .any(|request| matches!(request, Request::ThreadEntries { .. }))
-    );
+    assert!(!requests.iter().any(|request| matches!(
+        request,
+        Request::ThreadEntries(methods::ThreadEntries { .. })
+    )));
 }
 
 #[tokio::test]
@@ -136,7 +136,7 @@ async fn events_after_subscribe_apply_to_baseline() {
     data.set_page(&thread_id, vec![first], vec![turn]);
     data.subscribe_events.insert(
         thread_id.clone(),
-        vec![Event::EntryUpserted {
+        vec![ThreadEvent::EntryUpserted {
             entry: second.clone(),
         }],
     );
@@ -199,12 +199,14 @@ async fn stream_delta_updates_overlay_without_cloning_transcript() {
         .as_ptr();
     let live_id = EntryId::new();
     control
-        .push(Event::StreamDelta {
-            thread_id: thread_id.clone(),
-            entry_id: live_id.clone(),
-            kind: DeltaKind::Text,
-            chunk: "hi".into(),
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id.clone(),
+                kind: DeltaKind::Text,
+                chunk: "hi".into(),
+            },
+        )
         .await;
     let state = wait_for(&client, |state| {
         state
@@ -231,7 +233,9 @@ async fn stream_delta_updates_overlay_without_cloning_transcript() {
             text: "hi durable".into(),
         },
     );
-    control.push(Event::EntryUpserted { entry: durable }).await;
+    control
+        .push_thread(&thread_id, ThreadEvent::EntryUpserted { entry: durable })
+        .await;
     let state = wait_for(&client, |state| {
         state
             .workspace
@@ -295,12 +299,14 @@ async fn upsert_below_loaded_range_clears_overlay_but_keeps_cursor() {
         assert!(view.has_more_older());
     }
     control
-        .push(Event::StreamDelta {
-            thread_id: thread_id.clone(),
-            entry_id: old_id.clone(),
-            kind: DeltaKind::Text,
-            chunk: "old".into(),
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: old_id.clone(),
+                kind: DeltaKind::Text,
+                chunk: "old".into(),
+            },
+        )
         .await;
     wait_for(&client, |state| {
         state
@@ -314,7 +320,7 @@ async fn upsert_below_loaded_range_clears_overlay_but_keeps_cursor() {
         text: "ignored stale upsert".into(),
     };
     control
-        .push(Event::EntryUpserted { entry: superseded })
+        .push_thread(&thread_id, ThreadEvent::EntryUpserted { entry: superseded })
         .await;
     let state = wait_for(&client, |state| {
         state
@@ -398,7 +404,7 @@ async fn close_thread_unloads_view_and_unsubscribes() {
     let requests = drain_requests(&mut log_rx);
     assert!(requests.iter().any(|request| matches!(
         request,
-        Request::ThreadUnsubscribe { id } if id == &thread_id
+        Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id }) if id == &thread_id
     )));
 }
 
@@ -444,20 +450,25 @@ async fn thread_live_and_turn_upsert_report_completion() {
     );
     let live_id = EntryId::new();
     control
-        .push(Event::StreamDelta {
-            thread_id: thread_id.clone(),
-            entry_id: live_id,
-            kind: DeltaKind::Text,
-            chunk: "partial".into(),
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id,
+                kind: DeltaKind::Text,
+                chunk: "partial".into(),
+            },
+        )
         .await;
     control
-        .push(Event::ThreadLive {
-            thread_id: thread_id.clone(),
-            state: ThreadLiveState::Idle,
-            available_options: None,
-            commands: None,
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::Live {
+                state: ThreadLiveState::Idle,
+                presence: HarnessPresence::Ready,
+                available_options: None,
+                commands: None,
+            },
+        )
         .await;
     let state = wait_for(&client, |state| {
         state.workspace.thread(&thread_id).is_some_and(|view| {
@@ -491,7 +502,14 @@ async fn thread_live_and_turn_upsert_report_completion() {
     completed.status = TurnStatus::Completed;
     completed.usage = Some(usage.clone());
     completed.ended_at = Some(1_700_000_001_000);
-    control.push(Event::TurnUpserted(completed.clone())).await;
+    control
+        .push_thread(
+            &thread_id,
+            ThreadEvent::TurnUpserted {
+                turn: completed.clone(),
+            },
+        )
+        .await;
     let state = wait_for(&client, |state| {
         state.workspace.thread(&thread_id).is_some_and(|view| {
             view.turns()
@@ -520,10 +538,13 @@ async fn thread_live_and_turn_upsert_report_completion() {
         Some(&usage)
     );
     control
-        .push(Event::Notice {
-            level: NoticeLevel::Warning,
-            message: "heads up".into(),
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::Notice {
+                level: NoticeLevel::Warning,
+                message: "heads up".into(),
+            },
+        )
         .await;
     let notice = tokio::time::timeout(Duration::from_secs(2), notices.recv())
         .await
@@ -565,14 +586,17 @@ async fn thread_live_applies_question_options_and_commands() {
         description: Some("Plan work".into()),
     }];
     control
-        .push(Event::ThreadLive {
-            thread_id: thread_id.clone(),
-            state: ThreadLiveState::WaitingQuestion {
-                question: question.clone(),
+        .push_thread(
+            &thread_id,
+            ThreadEvent::Live {
+                state: ThreadLiveState::WaitingQuestion {
+                    question: question.clone(),
+                },
+                presence: HarnessPresence::Ready,
+                available_options: Some(options.clone()),
+                commands: Some(commands.clone()),
             },
-            available_options: Some(options.clone()),
-            commands: Some(commands.clone()),
-        })
+        )
         .await;
     let state = wait_for(&client, |state| {
         state
@@ -595,12 +619,15 @@ async fn thread_live_applies_question_options_and_commands() {
         Some(ThreadStatus::WaitingQuestion)
     );
     control
-        .push(Event::ThreadLive {
-            thread_id: thread_id.clone(),
-            state: ThreadLiveState::Idle,
-            available_options: None,
-            commands: None,
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::Live {
+                state: ThreadLiveState::Idle,
+                presence: HarnessPresence::Ready,
+                available_options: None,
+                commands: None,
+            },
+        )
         .await;
     let state = wait_for(&client, |state| {
         state.workspace.thread(&thread_id).is_some_and(|view| {
@@ -618,17 +645,115 @@ async fn thread_live_applies_question_options_and_commands() {
     );
 }
 
+const fn is_refetch(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot)
+            | Request::ThreadGet(_)
+            | Request::ThreadSubscribe(_)
+    )
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one scenario covers snapshot refresh, detail refresh, and deletion"
+    reason = "one scenario covers summary upserts, harness changes, and removals"
 )]
-async fn threads_changed_and_deleted_update_workspace() {
+async fn targeted_workspace_events_apply_in_place_without_refetch() {
     let thread_id = ThreadId::new();
     let thread = sample_thread(thread_id.clone(), "Before");
     let mut data = ServerData::new(thread);
-    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
     data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let _ = drain_requests(&mut log_rx);
+
+    let mut renamed = sample_thread(thread_id.clone(), "Renamed");
+    renamed.status = ThreadStatus::Working;
+    control
+        .push(Event::ThreadSummaryUpserted(renamed.clone()))
+        .await;
+    let third_id = ThreadId::new();
+    control
+        .push(Event::ThreadSummaryUpserted(sample_thread(
+            third_id.clone(),
+            "Third",
+        )))
+        .await;
+    let mut harness = sample_harness();
+    harness.name = "Echo v2".into();
+    control
+        .push(Event::HarnessesChanged {
+            harnesses: vec![harness.clone()],
+        })
+        .await;
+    let state = wait_for(&client, |state| {
+        state.workspace.thread_summary(&third_id).is_some()
+            && state
+                .workspace
+                .harnesses()
+                .first()
+                .map(|info| info.name.as_str())
+                == Some("Echo v2")
+    })
+    .await;
+    assert_eq!(state.workspace.thread_summary(&thread_id), Some(&renamed));
+    assert_eq!(
+        state
+            .workspace
+            .thread(&thread_id)
+            .map(|view| view.detail().summary.clone()),
+        Some(renamed),
+        "the loaded view's summary updates in place"
+    );
+
+    control
+        .push(Event::ThreadRemoved {
+            id: third_id.clone(),
+        })
+        .await;
+    let state = wait_for(&client, |state| {
+        state.workspace.thread_summary(&third_id).is_none()
+    })
+    .await;
+    assert!(state.workspace.thread(&thread_id).is_some());
+    control
+        .push(Event::ThreadRemoved {
+            id: thread_id.clone(),
+        })
+        .await;
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_none()
+            && state.workspace.thread_summary(&thread_id).is_none()
+    })
+    .await;
+    assert!(state.workspace.snapshot().is_some());
+    let refetches: Vec<_> = drain_requests(&mut log_rx)
+        .into_iter()
+        .filter(is_refetch)
+        .collect();
+    assert!(
+        refetches.is_empty(),
+        "targeted events must not refetch: {refetches:?}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_invalidated_refetches_snapshot_and_loaded_details() {
+    let thread_id = ThreadId::new();
+    let thread = sample_thread(thread_id.clone(), "Before");
+    let data = ServerData::new(thread);
     let mut server = TestServer::start(data.clone());
     let client = WorkspaceClient::connect(server.endpoint(), fast_options());
     client.wait_connected().await.expect("connect");
@@ -643,57 +768,172 @@ async fn threads_changed_and_deleted_update_workspace() {
     .await;
 
     let third_id = ThreadId::new();
-    let third = sample_thread(third_id.clone(), "Third");
-    let mut renamed = sample_thread(thread_id.clone(), "Renamed");
-    renamed.status = ThreadStatus::Working;
+    let renamed = sample_thread(thread_id.clone(), "Renamed");
     let mut detail = sample_detail(renamed.clone());
     detail.commands = vec![SlashCommand {
         name: "review".into(),
         description: None,
     }];
-    let mut updated = data.clone();
-    updated.snapshot = sample_snapshot(vec![renamed, third], Vec::new());
+    let mut updated = data;
+    updated.snapshot = sample_snapshot(
+        vec![renamed, sample_thread(third_id.clone(), "Third")],
+        Vec::new(),
+    );
     updated.thread_mut(&thread_id).detail = detail.clone();
-    updated.add_thread(sample_thread(third_id.clone(), "Third"));
     server.update(updated);
-    control.push(Event::ThreadsChanged).await;
+    control.push(Event::WorkspaceInvalidated).await;
 
     let state = wait_for(&client, |state| {
-        state
-            .workspace
-            .thread_summary(&thread_id)
-            .is_some_and(|summary| summary.title == "Renamed")
+        state.workspace.thread_summary(&third_id).is_some()
+            && state
+                .workspace
+                .thread(&thread_id)
+                .is_some_and(|view| view.detail().commands == detail.commands)
     })
     .await;
-    assert!(state.workspace.thread_summary(&third_id).is_some());
     assert_eq!(
         state
             .workspace
-            .thread(&thread_id)
-            .map(|view| view.detail().commands.clone()),
-        Some(detail.commands)
+            .thread_summary(&thread_id)
+            .map(|summary| summary.title.as_str()),
+        Some("Renamed")
     );
-    control
-        .push(Event::ThreadDeleted {
-            id: third_id.clone(),
-        })
-        .await;
-    let state = wait_for(&client, |state| {
-        state.workspace.thread_summary(&third_id).is_none()
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers stale, foreign, in-order, and gapped revisions"
+)]
+async fn thread_events_filter_by_subscription_and_resubscribe_on_gap() {
+    let thread_id = ThreadId::new();
+    let other_id = ThreadId::new();
+    let turn_id = TurnId::new();
+    let entries: Vec<Entry> = (1..=6)
+        .map(|seq| text_entry(seq, &thread_id, &turn_id, &format!("entry {seq}")))
+        .collect();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Synced"));
+    data.add_thread(sample_thread(other_id.clone(), "Other"));
+    data.set_page(&thread_id, vec![entries[0].clone()], Vec::new());
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data.clone());
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    for id in [&thread_id, &other_id] {
+        client.open_thread(id.clone()).await.expect("open thread");
+    }
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some() && state.workspace.thread(&other_id).is_some()
     })
     .await;
-    assert!(state.workspace.thread(&thread_id).is_some());
+    let baseline = control.sync_point(&thread_id);
+    let at = |revision| support::SyncPoint {
+        subscription_id: baseline.subscription_id.clone(),
+        revision,
+    };
+    let upsert = |index: usize| ThreadEvent::EntryUpserted {
+        entry: entries[index].clone(),
+    };
+    let seqs = |state: &viz_client::ClientState| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .map(|view| {
+                view.entries()
+                    .iter()
+                    .map(|entry| entry.seq)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    control.push_thread_at(&thread_id, at(1), upsert(1)).await;
+    // A replayed revision and a foreign subscription are both ignored.
+    control.push_thread_at(&thread_id, at(1), upsert(2)).await;
     control
-        .push(Event::ThreadDeleted {
+        .push_thread_at(
+            &thread_id,
+            support::SyncPoint {
+                subscription_id: viz_client::protocol::SubscriptionId::new(),
+                revision: 2,
+            },
+            upsert(3),
+        )
+        .await;
+    control.push_thread_at(&thread_id, at(2), upsert(4)).await;
+    let state = wait_for(&client, |state| seqs(state).len() == 3).await;
+    assert_eq!(seqs(&state), vec![1, 2, 5]);
+    let _ = drain_requests(&mut log_rx);
+
+    // A skipped revision resubscribes just this thread onto the new baseline.
+    let mut recovered = data;
+    recovered.set_page(&thread_id, entries.clone(), Vec::new());
+    recovered.thread_mut(&thread_id).revision = 40;
+    server.update(recovered);
+    control.push_thread_at(&thread_id, at(4), upsert(5)).await;
+    let state = wait_for(&client, |state| seqs(state).len() == 6).await;
+    assert_eq!(seqs(&state), vec![1, 2, 3, 4, 5, 6]);
+    let refetches: Vec<_> = drain_requests(&mut log_rx)
+        .into_iter()
+        .filter(is_refetch)
+        .collect();
+    assert_eq!(
+        refetches,
+        vec![Request::ThreadSubscribe(methods::ThreadSubscribe {
             id: thread_id.clone(),
-        })
+        })]
+    );
+    let resubscribed = control.sync_point(&thread_id);
+    assert_ne!(resubscribed.subscription_id, baseline.subscription_id);
+    assert_eq!(resubscribed.revision, 40);
+    assert!(state.workspace.thread(&other_id).is_some());
+}
+
+#[tokio::test]
+async fn subscribe_baseline_installs_inline_overlay() {
+    let thread_id = ThreadId::new();
+    let live_id = EntryId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Overlay"));
+    data.thread_mut(&thread_id).overlay = Some(viz_client::protocol::StreamOverlay {
+        entry_id: live_id.clone(),
+        kind: DeltaKind::Text,
+        text: "partial".into(),
+    });
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    let overlay_text = |state: &viz_client::ClientState| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .and_then(|view| view.overlay().get(&live_id))
+            .map(|entry| entry.text(DeltaKind::Text).to_owned())
+    };
+    let state = wait_for(&client, |state| overlay_text(state).is_some()).await;
+    assert_eq!(overlay_text(&state).as_deref(), Some("partial"));
+
+    control
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id.clone(),
+                kind: DeltaKind::Text,
+                chunk: " more".into(),
+            },
+        )
         .await;
     let state = wait_for(&client, |state| {
-        state.workspace.thread(&thread_id).is_none()
-            && state.workspace.thread_summary(&thread_id).is_none()
+        overlay_text(state).as_deref() == Some("partial more")
     })
     .await;
-    assert!(state.workspace.snapshot().is_some());
+    assert_eq!(overlay_text(&state).as_deref(), Some("partial more"));
 }
 
 #[tokio::test]
@@ -735,12 +975,14 @@ async fn reconnect_refetches_snapshot_and_resubscribes_open_threads() {
     .await;
     let live_id = EntryId::new();
     first_control
-        .push(Event::StreamDelta {
-            thread_id: thread_id.clone(),
-            entry_id: live_id,
-            kind: DeltaKind::Text,
-            chunk: "partial".into(),
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id,
+                kind: DeltaKind::Text,
+                chunk: "partial".into(),
+            },
+        )
         .await;
     wait_for(&client, |state| {
         state
@@ -790,12 +1032,12 @@ async fn reconnect_refetches_snapshot_and_resubscribes_open_threads() {
     let requests = drain_requests(&mut log_rx);
     assert!(requests.iter().any(|request| matches!(
         request,
-        Request::ThreadSubscribe { id } if id == &thread_id
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &thread_id
     )));
     assert!(
         !requests
             .iter()
-            .any(|request| matches!(request, Request::ThreadGet { .. }))
+            .any(|request| matches!(request, Request::ThreadGet(methods::ThreadGet { .. })))
     );
 }
 
@@ -917,7 +1159,7 @@ async fn lagged_events_drop_connection_and_refetch() {
             .await
     });
     wait_request(&mut log_rx, |request| {
-        matches!(request, Request::ThreadSend { .. })
+        matches!(request, Request::ThreadSend(methods::ThreadSend { .. }))
     })
     .await;
 
@@ -940,12 +1182,14 @@ async fn lagged_events_drop_connection_and_refetch() {
     server.update(recovered);
     for _ in 0..1100 {
         control
-            .push(Event::StreamDelta {
-                thread_id: thread_id.clone(),
-                entry_id: EntryId::new(),
-                kind: DeltaKind::Text,
-                chunk: "x".into(),
-            })
+            .push_thread(
+                &thread_id,
+                ThreadEvent::StreamDelta {
+                    entry_id: EntryId::new(),
+                    kind: DeltaKind::Text,
+                    chunk: "x".into(),
+                },
+            )
             .await;
     }
     let _sent = send_gate_tx.send(true);
@@ -990,24 +1234,26 @@ async fn pending_rpc_does_not_block_streaming_or_stop() {
     let wait_thread = thread_id.clone();
     let wait_task = tokio::spawn(async move {
         wait_client
-            .request(Request::ThreadWait {
+            .call(methods::ThreadWait {
                 id: wait_thread,
                 timeout_ms: None,
             })
             .await
     });
     wait_request(&mut log_rx, |request| {
-        matches!(request, Request::ThreadWait { .. })
+        matches!(request, Request::ThreadWait(methods::ThreadWait { .. }))
     })
     .await;
     let live_id = EntryId::new();
     control
-        .push(Event::StreamDelta {
-            thread_id: thread_id.clone(),
-            entry_id: live_id.clone(),
-            kind: DeltaKind::Text,
-            chunk: "streaming".into(),
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id.clone(),
+                kind: DeltaKind::Text,
+                chunk: "streaming".into(),
+            },
+        )
         .await;
     wait_for(&client, |state| {
         state
@@ -1021,11 +1267,8 @@ async fn pending_rpc_does_not_block_streaming_or_stop() {
         .await
         .expect("stop while rpc pending");
     let _sent = wait_gate_tx.send(true);
-    let response = wait_task.await.expect("wait task").expect("wait response");
-    assert!(matches!(
-        response,
-        viz_client::protocol::Response::Wait { .. }
-    ));
+    let outcome = wait_task.await.expect("wait task").expect("wait response");
+    assert_eq!(outcome, WaitOutcome::Timeout);
 }
 
 #[tokio::test]
@@ -1137,12 +1380,14 @@ async fn cancelling_queued_turn_preserves_running_overlay() {
     .await;
     let live_id = EntryId::new();
     control
-        .push(Event::StreamDelta {
-            thread_id: thread_id.clone(),
-            entry_id: live_id.clone(),
-            kind: DeltaKind::Text,
-            chunk: "live".into(),
-        })
+        .push_thread(
+            &thread_id,
+            ThreadEvent::StreamDelta {
+                entry_id: live_id.clone(),
+                kind: DeltaKind::Text,
+                chunk: "live".into(),
+            },
+        )
         .await;
     wait_for(&client, |state| {
         state
@@ -1154,7 +1399,9 @@ async fn cancelling_queued_turn_preserves_running_overlay() {
     let mut cancelled = queued;
     cancelled.status = TurnStatus::Cancelled;
     cancelled.ended_at = Some(1_700_000_002_000);
-    control.push(Event::TurnUpserted(cancelled)).await;
+    control
+        .push_thread(&thread_id, ThreadEvent::TurnUpserted { turn: cancelled })
+        .await;
     let state = wait_for(&client, |state| {
         state
             .workspace
@@ -1185,7 +1432,9 @@ async fn cancelling_queued_turn_preserves_running_overlay() {
     let mut done = running;
     done.status = TurnStatus::Completed;
     done.ended_at = Some(1_700_000_002_000);
-    control.push(Event::TurnUpserted(done)).await;
+    control
+        .push_thread(&thread_id, ThreadEvent::TurnUpserted { turn: done })
+        .await;
     wait_for(&client, |state| {
         state
             .workspace
@@ -1261,21 +1510,23 @@ async fn rapid_close_reopen_discards_buffered_events_before_baseline() {
     let close_task = tokio::spawn(async move { close_client.close_thread(close_id).await });
     wait_request(
         &mut log_rx,
-        |request| matches!(request, Request::ThreadUnsubscribe { id } if id == &closing_id),
+        |request| matches!(request, Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id }) if id == &closing_id),
     )
     .await;
     let old_live = EntryId::new();
     control
-        .push(Event::StreamDelta {
-            thread_id: closing_id.clone(),
-            entry_id: old_live,
-            kind: DeltaKind::Text,
-            chunk: "stale".into(),
-        })
+        .push_thread(
+            &closing_id,
+            ThreadEvent::StreamDelta {
+                entry_id: old_live,
+                kind: DeltaKind::Text,
+                chunk: "stale".into(),
+            },
+        )
         .await;
     let other_new = text_entry(2, &other_id, &other_turn, "other update");
     control
-        .push(Event::EntryUpserted { entry: other_new })
+        .push_thread(&other_id, ThreadEvent::EntryUpserted { entry: other_new })
         .await;
     let _sent = unsubscribe_tx.send(true);
     close_task.await.expect("close task").expect("close ok");
@@ -1308,7 +1559,7 @@ async fn rapid_close_reopen_discards_buffered_events_before_baseline() {
     let requests = drain_requests(&mut log_rx);
     assert!(!requests.iter().any(|request| matches!(
         request,
-        Request::ThreadSubscribe { id } if id == &closing_id
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &closing_id
     )));
 }
 

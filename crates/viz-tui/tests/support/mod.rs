@@ -40,8 +40,7 @@ use tokio::{
 use viz_client::{
     ClientOptions, Endpoint, SocketPath, WorkspaceClient,
     protocol::{
-        AttachmentInput, ErrorCode, Request, Response, RpcError, ThreadDetail, ThreadId,
-        WireMessage,
+        AttachmentInput, ErrorCode, Request, RpcError, ThreadDetail, ThreadId, WireMessage, methods,
     },
 };
 use viz_server::Server;
@@ -291,15 +290,15 @@ async fn relay(
 impl ProxyMethod {
     const fn of(request: &Request) -> Self {
         match request {
-            Request::ThreadSubscribe { .. } => Self::Subscribe,
-            Request::ThreadUnsubscribe { .. } => Self::Unsubscribe,
-            Request::ThreadLaunch { .. } => Self::Launch,
-            Request::ThreadStop { .. } => Self::Stop,
-            Request::ThreadSend { .. } => Self::Send,
-            Request::QuestionAnswer { .. } => Self::Answer,
-            Request::ThreadEntries { .. } => Self::Entries,
-            Request::FileBrowse { .. } => Self::FileBrowse,
-            Request::WorkspaceSnapshot => Self::Snapshot,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { .. }) => Self::Subscribe,
+            Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { .. }) => Self::Unsubscribe,
+            Request::ThreadLaunch(methods::ThreadLaunch { .. }) => Self::Launch,
+            Request::ThreadStop(methods::ThreadStop { .. }) => Self::Stop,
+            Request::ThreadSend(methods::ThreadSend { .. }) => Self::Send,
+            Request::QuestionAnswer(methods::QuestionAnswer { .. }) => Self::Answer,
+            Request::ThreadEntries(methods::ThreadEntries { .. }) => Self::Entries,
+            Request::FileBrowse(methods::FileBrowse { .. }) => Self::FileBrowse,
+            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot) => Self::Snapshot,
             _ => Self::Other,
         }
     }
@@ -446,7 +445,7 @@ impl TestDaemon {
     }
 
     pub async fn launch(&self, cwd: &Path, title: &str, prompt: Option<&str>) -> ThreadId {
-        let request = Request::ThreadLaunch {
+        let request = methods::ThreadLaunch {
             cwd: cwd.to_string_lossy().into_owned(),
             parent: None,
             thread_id: None,
@@ -458,22 +457,19 @@ impl TestDaemon {
             prompt: prompt.map(ToOwned::to_owned),
             attachments: Vec::<AttachmentInput>::new(),
         };
-        match self.client.request(request).await.expect("launch thread") {
-            Response::Thread(detail) => detail.summary.id,
-            other => panic!("unexpected launch response: {other:?}"),
-        }
+        self.client
+            .call(request)
+            .await
+            .expect("launch thread")
+            .summary
+            .id
     }
 
     pub async fn thread(&self, id: &ThreadId) -> ThreadDetail {
-        match self
-            .client
-            .request(Request::ThreadGet { id: id.clone() })
+        self.client
+            .call(methods::ThreadGet { id: id.clone() })
             .await
             .expect("thread get")
-        {
-            Response::Thread(detail) => *detail,
-            other => panic!("unexpected thread response: {other:?}"),
-        }
     }
 
     pub async fn wait_thread<F>(&self, id: &ThreadId, label: &str, condition: F) -> ThreadDetail

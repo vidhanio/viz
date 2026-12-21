@@ -1,6 +1,6 @@
 use std::{io, process::ExitCode};
 
-use viz_protocol::{ErrorCode, Response, TurnOutcome, WaitOutcome};
+use viz_protocol::{ErrorCode, TurnOutcome, WaitOutcome};
 pub const EXIT_STATUS: &str = "\
 Exit status:
   0   success; a waited run completed
@@ -69,11 +69,6 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("starting Tokio runtime")]
     Runtime(#[source] io::Error),
-    #[error("unexpected {method} response: {detail}")]
-    UnexpectedResponse {
-        method: &'static str,
-        detail: String,
-    },
     #[error("{0}")]
     InvalidInput(String),
     #[error("nothing to send")]
@@ -82,14 +77,6 @@ pub enum Error {
     Tui(String),
 }
 impl Error {
-    #[must_use]
-    pub fn unexpected(method: &'static str, response: &Response) -> Self {
-        Self::UnexpectedResponse {
-            method,
-            detail: format!("{response:?}"),
-        }
-    }
-
     #[must_use]
     pub const fn exit(&self) -> Exit {
         let Self::Client(error) = self else {
@@ -105,9 +92,11 @@ impl Error {
             viz_rpc::Error::Connect { .. }
             | viz_rpc::Error::Refused(_)
             | viz_rpc::Error::Closed(_) => Exit::Unreachable,
-            viz_rpc::Error::Protocol(_) | viz_rpc::Error::Io(_) | viz_rpc::Error::Full(_) => {
-                Exit::Failure
-            }
+            viz_rpc::Error::Protocol(_)
+            | viz_rpc::Error::Unexpected(_)
+            | viz_rpc::Error::VersionMismatch { .. }
+            | viz_rpc::Error::Io(_)
+            | viz_rpc::Error::Full(_) => Exit::Failure,
         }
     }
 }

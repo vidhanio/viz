@@ -384,12 +384,11 @@ const SOURCE_FILE_LINE_CAP: usize = 800;
 /// to the file's current line count; lower it as files are split and remove the
 /// entry once the file is at or below the cap.
 const RATCHET_CEILINGS: &[(&str, usize)] = &[
-    ("crates/viz-server/src/store.rs", 2249),
-    ("crates/viz-server/src/threads.rs", 2087),
+    ("crates/viz-server/src/store.rs", 2192),
+    ("crates/viz-server/src/threads.rs", 1947),
     ("crates/viz-tui/src/ui.rs", 1640),
-    ("crates/viz-tui/src/runtime.rs", 1392),
-    ("crates/viz-protocol/src/types.rs", 1080),
-    ("crates/viz-client/src/client.rs", 913),
+    ("crates/viz-tui/src/runtime.rs", 1384),
+    ("crates/viz-client/src/client.rs", 808),
     ("crates/viz-acp/src/adapter.rs", 863),
 ];
 
@@ -449,6 +448,41 @@ fn source_files_stay_under_size_cap() {
     assert!(
         violations.is_empty(),
         "Source file size ratchet violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Client crates decode responses through `Method::decode` (`Client::call`),
+/// never by matching `Response::` variants or sending untyped requests.
+#[test]
+fn clients_use_typed_rpc_calls() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    for krate in ["viz", "viz-client", "viz-tui"] {
+        collect_rust_files(&root.join("crates").join(krate).join("src"), &mut files);
+    }
+
+    let mut violations = Vec::new();
+    for path in files {
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if ["Response::", "call_raw("]
+                .iter()
+                .any(|needle| line.contains(needle))
+            {
+                let rel = path.strip_prefix(&root).unwrap_or(&path);
+                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "untyped RPC response handling in a client crate (use `Client::call::<M>`):\n{}",
         violations.join("\n")
     );
 }

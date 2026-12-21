@@ -1,19 +1,14 @@
-//! JSON wire envelope, typed RPC requests and responses, errors, and push
-//! events.
+//! JSON wire envelope, RPC responses and errors, and the typed [`Method`]
+//! contract that decodes a [`Response`] for one request.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ids::{EntryId, RequestId, ThreadId, TimerId, TurnId},
-    types::{
-        AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
-        FileEntry, GitBranch, GitTarget, GitWorktree, HarnessOption, Hello, NoticeLevel, Patch,
-        QuestionAnswer, SearchHit, SlashCommand, SubscriptionUsage, ThreadDeleted, ThreadDetail,
-        ThreadLiveState, ThreadRef, ThreadSettings, Timer, TurnSummary, WaitOutcome,
-        WorkspaceSnapshot, WorktreeMode,
-    },
+    AttachmentData, ChildSummary, EntryPage, Event, FileContent, FileEntry, GitBranch, GitWorktree,
+    HarnessInfo, Hello, Request, SearchHit, SubscriptionUsage, ThreadBaseline, ThreadDeleted,
+    ThreadDetail, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
 };
 
 /// Single frame envelope exchanged over `[u32 big-endian len][UTF-8 JSON]`.
@@ -137,337 +132,6 @@ impl RpcError {
     }
 }
 
-/// Typed client-to-server RPC request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "method")]
-pub enum Request {
-    /// Negotiate protocol version and read environment metadata.
-    #[serde(rename = "hello")]
-    Hello {
-        /// Protocol version spoken by the client.
-        protocol_version: u32,
-    },
-    /// Fetch the full workspace snapshot (threads, pinned repositories,
-    /// harnesses, bots, subscriptions).
-    #[serde(rename = "workspace.snapshot")]
-    WorkspaceSnapshot,
-    /// Force a fresh probe of subscription usage limits.
-    #[serde(rename = "subscriptions.refresh")]
-    SubscriptionsRefresh,
-    /// Create a new thread and optionally submit an initial prompt.
-    ///
-    /// A peer creating a remote child supplies the explicit `cwd` chosen for
-    /// the destination machine and a `parent` reference so the destination can
-    /// record `parent_env`/`parent_id`.
-    #[serde(rename = "thread.launch")]
-    ThreadLaunch {
-        /// Explicit working directory on the target environment.
-        cwd: String,
-        /// Optional parent thread reference when this is a subagent child.
-        parent: Option<ThreadRef>,
-        /// Optional preallocated thread identifier for idempotent launches.
-        thread_id: Option<ThreadId>,
-        /// Optional preallocated identifier for the initial prompt turn.
-        turn_id: Option<TurnId>,
-        /// Optional initial title.
-        title: Option<String>,
-        /// Optional branch name to create an isolated managed worktree.
-        worktree_branch: Option<String>,
-        /// Optional harness identifier.
-        harness: Option<String>,
-        /// Initial desired harness settings.
-        #[serde(default)]
-        settings: ThreadSettings,
-        /// Optional initial prompt to send immediately.
-        prompt: Option<String>,
-        /// Attachments for the initial prompt.
-        attachments: Vec<AttachmentInput>,
-    },
-    /// Read full live details for a thread.
-    #[serde(rename = "thread.get")]
-    ThreadGet {
-        /// Target thread identifier.
-        id: ThreadId,
-    },
-    /// Read a page of transcript entries for a thread.
-    ///
-    /// Entries are ordered ascending by sequence number. `Latest` returns the
-    /// newest page; `Before` pages backwards; `After` pages forwards.
-    #[serde(rename = "thread.entries")]
-    ThreadEntries {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Page cursor.
-        cursor: EntryCursor,
-        /// Maximum number of entries to return.
-        limit: Option<u32>,
-    },
-    /// Queue a prompt for a thread, starting a turn when it is idle.
-    #[serde(rename = "thread.send")]
-    ThreadSend {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Prompt text.
-        text: String,
-        /// Inline base64 attachments.
-        attachments: Vec<AttachmentInput>,
-    },
-    /// Stop the currently running turn in a thread.
-    #[serde(rename = "thread.stop")]
-    ThreadStop {
-        /// Target thread identifier.
-        id: ThreadId,
-    },
-    /// Update thread metadata or desired harness settings.
-    #[serde(rename = "thread.update")]
-    ThreadUpdate {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Updated display title.
-        title: Option<String>,
-        /// Updated archive flag.
-        archived: Option<bool>,
-        /// Updated unread flag.
-        unread: Option<bool>,
-        /// Patch for the selected harness identifier.
-        #[serde(default)]
-        harness: Patch<String>,
-        /// Replacement for the thread's desired settings when present;
-        /// accepted at any time and applied from the next turn.
-        settings: Option<ThreadSettings>,
-    },
-    /// Move a thread to a new working directory.
-    #[serde(rename = "thread.move")]
-    ThreadMove {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// New working directory path.
-        cwd: String,
-    },
-    /// Fork a thread's transcript up to an optional entry sequence.
-    #[serde(rename = "thread.fork")]
-    ThreadFork {
-        /// Source thread identifier.
-        id: ThreadId,
-        /// Copy entries up to and including this sequence number (all if
-        /// `None`).
-        up_to_seq: Option<i64>,
-        /// Optional title for the forked thread.
-        title: Option<String>,
-        /// Optional branch name to create an isolated managed worktree for the
-        /// forked thread.
-        worktree_branch: Option<String>,
-    },
-    /// Permanently delete a thread and its attachments.
-    #[serde(rename = "thread.delete")]
-    ThreadDelete {
-        /// Target thread identifier.
-        id: ThreadId,
-    },
-    /// Block until a thread settles or asks a question.
-    #[serde(rename = "thread.wait")]
-    ThreadWait {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Optional wait timeout in milliseconds.
-        timeout_ms: Option<u64>,
-    },
-    /// Block until one turn reaches a terminal state; questions do not end
-    /// this wait.
-    #[serde(rename = "thread.wait_turn")]
-    ThreadWaitTurn {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Turn whose terminal outcome is awaited.
-        turn_id: TurnId,
-        /// Optional wait timeout in milliseconds.
-        timeout_ms: Option<u64>,
-    },
-    /// Remove a queued turn before it starts executing.
-    #[serde(rename = "thread.cancel_queued")]
-    ThreadCancelQueued {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Queued turn identifier.
-        turn_id: TurnId,
-    },
-    /// Subscribe this connection to live entries and stream deltas for a
-    /// thread, returning the current detail and latest entries page.
-    #[serde(rename = "thread.subscribe")]
-    ThreadSubscribe {
-        /// Target thread identifier.
-        id: ThreadId,
-    },
-    /// Unsubscribe this connection from live events for a thread.
-    #[serde(rename = "thread.unsubscribe")]
-    ThreadUnsubscribe {
-        /// Target thread identifier.
-        id: ThreadId,
-    },
-    /// Answer a pending interactive ACP question on a thread.
-    #[serde(rename = "question.answer")]
-    QuestionAnswer {
-        /// Thread owning the pending question.
-        thread_id: ThreadId,
-        /// Pending question identifier.
-        request_id: RequestId,
-        /// User or agent answer payload.
-        answer: QuestionAnswer,
-    },
-    /// Spawn a child subagent thread locally or on a peer environment.
-    ///
-    /// This operation is routed to the daemon owning the parent thread. It
-    /// resolves the destination environment and selects the destination
-    /// working directory, then creates the child there through that peer's
-    /// `thread.launch` with an explicit `cwd` and `parent` reference.
-    #[serde(rename = "agent.spawn")]
-    AgentSpawn {
-        /// Local parent thread identifier.
-        parent_id: ThreadId,
-        /// Task prompt for the subagent.
-        prompt: String,
-        /// Optional subagent title.
-        title: Option<String>,
-        /// Optional target environment (`None` runs locally).
-        env: Option<String>,
-        /// Whether to inherit the working tree or create an isolated worktree.
-        worktree: WorktreeMode,
-        /// Optional harness identifier.
-        harness: Option<String>,
-        /// Desired harness settings for the subagent.
-        #[serde(default)]
-        settings: ThreadSettings,
-        /// Optional idempotency key unique per parent thread.
-        dedup_key: Option<String>,
-    },
-    /// List subagents spawned by a parent thread.
-    #[serde(rename = "agent.list")]
-    AgentList {
-        /// Local parent thread identifier.
-        parent_id: ThreadId,
-    },
-    /// Show detailed status for one subagent.
-    #[serde(rename = "agent.show")]
-    AgentShow {
-        /// Subagent thread reference.
-        child: ThreadRef,
-    },
-    /// Build a child summary from a thread local to this environment.
-    #[serde(rename = "agent.show_local")]
-    AgentShowLocal {
-        /// Local child thread identifier.
-        thread_id: ThreadId,
-    },
-    /// Send a follow-up prompt to an existing subagent.
-    #[serde(rename = "agent.send")]
-    AgentSend {
-        /// Subagent thread reference.
-        child: ThreadRef,
-        /// Follow-up prompt text.
-        text: String,
-        /// Inline base64 attachments.
-        attachments: Vec<AttachmentInput>,
-    },
-    /// Wait until a subagent finishes or blocks on a question.
-    #[serde(rename = "agent.wait")]
-    AgentWait {
-        /// Subagent thread reference.
-        child: ThreadRef,
-        /// Optional wait timeout in milliseconds.
-        timeout_ms: Option<u64>,
-    },
-    /// Answer a pending question raised by a subagent.
-    #[serde(rename = "agent.answer")]
-    AgentAnswer {
-        /// Subagent thread reference.
-        child: ThreadRef,
-        /// Pending question identifier.
-        request_id: RequestId,
-        /// Answer payload.
-        answer: QuestionAnswer,
-    },
-    /// Cancel a running subagent turn.
-    #[serde(rename = "agent.cancel")]
-    AgentCancel {
-        /// Subagent thread reference.
-        child: ThreadRef,
-    },
-    /// List local and remote-tracking branches for a Git repository.
-    #[serde(rename = "git.branches")]
-    GitBranches {
-        /// Target checkout.
-        target: GitTarget,
-    },
-    /// List worktrees for a Git repository.
-    #[serde(rename = "git.worktrees")]
-    GitWorktrees {
-        /// Target checkout.
-        target: GitTarget,
-    },
-    /// Read a UTF-8 file relative to a root directory.
-    #[serde(rename = "file.read")]
-    FileRead {
-        /// Base directory path.
-        root: String,
-        /// Relative file path inside `root`.
-        path: String,
-        /// Optional maximum byte cap before truncation.
-        max_bytes: Option<u64>,
-    },
-    /// List entries in a directory relative to a root directory.
-    #[serde(rename = "file.browse")]
-    FileBrowse {
-        /// Base directory path.
-        root: String,
-        /// Optional subdirectory relative to `root`.
-        path: Option<String>,
-    },
-    /// Download a stored thread attachment by digest.
-    #[serde(rename = "attachment.get")]
-    AttachmentGet {
-        /// Owning thread identifier.
-        thread_id: ThreadId,
-        /// Content digest of the attachment.
-        digest: String,
-    },
-    /// Full-text search across transcript entries.
-    #[serde(rename = "search")]
-    Search {
-        /// FTS5 query string.
-        query: String,
-        /// Optional thread filter.
-        thread_id: Option<ThreadId>,
-        /// Maximum number of hits to return.
-        limit: Option<u32>,
-    },
-    /// Schedule a one-shot reminder or recurring timer for a bot.
-    #[serde(rename = "bot.remind")]
-    BotRemind {
-        /// Bot handle.
-        bot: String,
-        /// Trigger time as a Unix timestamp in milliseconds.
-        due_at: i64,
-        /// Optional 5-field cron expression for recurring timers.
-        recurrence: Option<String>,
-        /// Prompt delivered when the timer fires.
-        prompt: String,
-        /// Optional Discord channel identifier for routing replies.
-        reply_to: Option<String>,
-    },
-    /// List scheduled reminders and timers.
-    #[serde(rename = "bot.reminders")]
-    BotReminders {
-        /// Optional bot handle filter (`None` lists all bots).
-        bot: Option<String>,
-    },
-    /// Cancel a scheduled reminder or timer.
-    #[serde(rename = "bot.cancel_reminder")]
-    BotCancelReminder {
-        /// Timer identifier to remove.
-        id: TimerId,
-    },
-}
-
 /// Typed server-to-client RPC response matching [`Request`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -483,36 +147,22 @@ pub enum Response {
         /// Latest subscription usage limits.
         subscriptions: Vec<SubscriptionUsage>,
     },
+    /// Reply to [`Request::HarnessesRefresh`].
+    Harnesses {
+        /// Current harness catalog.
+        harnesses: Vec<HarnessInfo>,
+    },
     /// Reply to thread creation, fetch, update, move, or fork.
     Thread(Box<ThreadDetail>),
     /// Reply to [`Request::ThreadDelete`].
     ThreadDeleted(ThreadDeleted),
     /// Reply to [`Request::ThreadEntries`].
-    Entries {
-        /// Transcript entries ordered ascending by sequence number.
-        entries: Vec<Entry>,
-        /// Summaries for turns referenced by `entries`.
-        turns: Vec<TurnSummary>,
-        /// Whether additional entries exist beyond `limit` in the paging
-        /// direction.
-        has_more: bool,
-    },
+    Entries(EntryPage),
     /// Reply to [`Request::ThreadSubscribe`].
     ///
-    /// Carries the thread detail and latest entry page from the same actor
-    /// step that registered the subscription. Events for later changes follow
-    /// this response on the connection, so applying them to the installed
-    /// baseline is ordered and requires no separate detail or entries fetch.
-    ThreadSubscribed {
-        /// Current full live thread details.
-        detail: Box<ThreadDetail>,
-        /// Latest transcript entries ordered ascending by sequence number.
-        entries: Vec<Entry>,
-        /// Summaries for turns referenced by `entries`.
-        turns: Vec<TurnSummary>,
-        /// Whether older entries exist before `entries`.
-        has_more: bool,
-    },
+    /// Events for later changes follow this response on the connection,
+    /// tagged with the baseline's subscription and consecutive revisions.
+    ThreadSubscribed(ThreadBaseline),
     /// Reply to [`Request::ThreadSend`] or [`Request::AgentSend`].
     Turn(TurnSummary),
     /// Reply to [`Request::ThreadWait`] or [`Request::AgentWait`].
@@ -560,57 +210,41 @@ pub enum Response {
     },
 }
 
-/// Asynchronous push event sent by the server over an active connection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum Event {
-    /// Workspace thread summaries or pinned repositories changed; clients
-    /// refresh the snapshot as needed.
-    ThreadsChanged,
-    /// A thread was permanently deleted.
-    ThreadDeleted {
-        /// Deleted thread identifier.
-        id: ThreadId,
-    },
-    /// A durable transcript entry was inserted or updated in place.
-    EntryUpserted {
-        /// Inserted or updated entry.
-        entry: Entry,
-    },
-    /// A turn summary was created or changed (enqueue, start, or finish).
-    TurnUpserted(TurnSummary),
-    /// Ephemeral coalesced streaming output chunk (not persisted to SQLite).
-    StreamDelta {
-        /// Owning thread identifier.
-        thread_id: ThreadId,
-        /// Entry currently being streamed.
-        entry_id: EntryId,
-        /// Output stream channel.
-        kind: DeltaKind,
-        /// Appended text chunk.
-        chunk: String,
-    },
-    /// Live in-memory state update for a subscribed thread.
-    ThreadLive {
-        /// Target thread identifier.
-        thread_id: ThreadId,
-        /// Current live state, carrying the pending question when blocked.
-        state: ThreadLiveState,
-        /// Updated harness options when reported by the session.
-        available_options: Option<Vec<HarnessOption>>,
-        /// Updated slash commands when reported by the session.
-        commands: Option<Vec<SlashCommand>>,
-    },
-    /// Out-of-band server notice surfaced to the user.
-    Notice {
-        /// Severity level.
-        level: NoticeLevel,
-        /// Human-readable message.
-        message: String,
-    },
-    /// Subscription usage limits changed; replaces the previous list.
-    SubscriptionsChanged {
-        /// Complete current subscription usage list.
-        subscriptions: Vec<SubscriptionUsage>,
-    },
+/// A [`Response`] variant that does not answer the request it was decoded for.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("unexpected {method} response: {response:?}")]
+pub struct UnexpectedResponse {
+    /// Wire name of the request that was answered.
+    pub method: &'static str,
+    /// The response that could not be decoded.
+    pub response: Box<Response>,
+}
+
+impl UnexpectedResponse {
+    /// Records `response` as an unexpected reply to `method`.
+    #[must_use]
+    pub fn new(method: &'static str, response: Response) -> Self {
+        Self {
+            method,
+            response: Box::new(response),
+        }
+    }
+}
+
+/// Typed parameters of one RPC method and the [`Response`] decoding of its
+/// result.
+///
+/// Every method is defined once in [`crate::methods`], which wires its params
+/// struct to a [`Request`] variant and its output to a [`Response`] variant.
+pub trait Method: Into<Request> {
+    /// Wire method name, such as `"thread.get"`.
+    const NAME: &'static str;
+    /// Decoded successful result.
+    type Output;
+
+    /// Decodes the server's reply to this method.
+    ///
+    /// # Errors
+    /// Returns [`UnexpectedResponse`] when `response` answers another method.
+    fn decode(response: Response) -> Result<Self::Output, UnexpectedResponse>;
 }

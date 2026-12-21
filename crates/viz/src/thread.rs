@@ -6,7 +6,7 @@ use std::{
 use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
 use viz_protocol::{
-    EntryCursor, Patch, QuestionAnswer, Request, RequestId, Response, ThreadId, ThreadSettings,
+    EntryCursor, Patch, QuestionAnswer, RequestId, ThreadId, ThreadSettings, methods,
 };
 
 use crate::{
@@ -71,8 +71,8 @@ impl ThreadCommand {
     async fn launch(context: &Context, args: LaunchArgs) -> Result<Exit> {
         let cwd = context.resolve_path(args.cwd.as_deref())?;
         let prompt = args.prompt_text();
-        let response = context
-            .request(Request::ThreadLaunch {
+        let detail = context
+            .call(methods::ThreadLaunch {
                 thread_id: None,
                 turn_id: None,
                 cwd,
@@ -85,10 +85,7 @@ impl ThreadCommand {
                 attachments: Vec::new(),
             })
             .await?;
-        let Response::Thread(detail) = response else {
-            return Err(Error::unexpected("thread.launch", &response));
-        };
-        context.print(detail.as_ref())?;
+        context.print(&detail)?;
         Ok(Exit::Success)
     }
 
@@ -105,79 +102,65 @@ impl ThreadCommand {
     }
 
     async fn show(context: &Context, thread: ThreadId) -> Result<Exit> {
-        let response = context
-            .request(Request::ThreadGet { id: thread.clone() })
-            .await?;
-        let Response::Thread(detail) = response else {
-            return Err(Error::unexpected("thread.get", &response));
-        };
-        context.print(detail.as_ref())?;
+        let detail = context.call(methods::ThreadGet { id: thread }).await?;
+        context.print(&detail)?;
         Ok(Exit::Success)
     }
 
     async fn read(context: &Context, args: ReadArgs) -> Result<Exit> {
-        let response = context
-            .request(Request::ThreadEntries {
+        let page = context
+            .call(methods::ThreadEntries {
                 id: args.thread,
                 cursor: EntryCursor::Latest,
                 limit: Some(args.limit),
             })
             .await?;
-        context.print_entries(&response)?;
+        context.print_page(&page)?;
         Ok(Exit::Success)
     }
 
     async fn send(context: &Context, args: SendArgs) -> Result<Exit> {
         let text = args.text()?;
-        let response = context
-            .request(Request::ThreadSend {
+        let turn = context
+            .call(methods::ThreadSend {
                 id: args.thread,
                 text,
                 attachments: Vec::new(),
+                turn_id: None,
             })
             .await?;
-        let Response::Turn(turn) = response else {
-            return Err(Error::unexpected("thread.send", &response));
-        };
         context.print(&turn)?;
         Ok(Exit::Success)
     }
 
     async fn wait(context: &Context, args: WaitArgs) -> Result<Exit> {
         context
-            .wait(
-                Request::ThreadWait {
-                    id: args.thread,
-                    timeout_ms: args.timeout.map(|seconds| seconds.saturating_mul(1000)),
-                },
-                "thread.wait",
-            )
+            .wait(methods::ThreadWait {
+                id: args.thread,
+                timeout_ms: args.timeout.map(|seconds| seconds.saturating_mul(1000)),
+            })
             .await
     }
 
     async fn stop(context: &Context, thread: ThreadId) -> Result<Exit> {
-        let response = context
-            .request(Request::ThreadStop { id: thread.clone() })
-            .await?;
-        context.expect_ok("thread.stop", &response, |out| {
-            writeln!(out, "stop requested {thread}")
-        })
+        context
+            .acknowledge(methods::ThreadStop { id: thread.clone() }, |out| {
+                writeln!(out, "stop requested {thread}")
+            })
+            .await
     }
 
     async fn set(context: &Context, args: SetArgs) -> Result<Exit> {
         if args.settings.is_empty() {
             return Err(Error::InvalidInput("no setting given to change".into()));
         }
-        let response = context
-            .request(Request::ThreadGet {
+        let detail = context
+            .call(methods::ThreadGet {
                 id: args.thread.clone(),
             })
             .await?;
-        let Response::Thread(detail) = response else {
-            return Err(Error::unexpected("thread.get", &response));
-        };
-        let response = context
-            .request(Request::ThreadUpdate {
+        let detail = context
+            .call(methods::ThreadUpdate {
                 id: args.thread,
                 title: None,
                 archived: None,
@@ -186,41 +169,35 @@ impl ThreadCommand {
                 settings: Some(args.settings.apply(detail.summary.settings)),
             })
             .await?;
-        let Response::Thread(detail) = response else {
-            return Err(Error::unexpected("thread.update", &response));
-        };
-        context.print(detail.as_ref())?;
+        context.print(&detail)?;
         Ok(Exit::Success)
     }
 
     async fn fork(context: &Context, args: ForkArgs) -> Result<Exit> {
-        let response = context
-            .request(Request::ThreadFork {
+        let detail = context
+            .call(methods::ThreadFork {
                 id: args.thread,
                 up_to_seq: args.up_to_seq,
                 title: args.title,
                 worktree_branch: args.worktree_branch,
             })
             .await?;
-        let Response::Thread(detail) = response else {
-            return Err(Error::unexpected("thread.fork", &response));
-        };
-        context.print(detail.as_ref())?;
+        context.print(&detail)?;
         Ok(Exit::Success)
     }
 
     async fn answer(context: &Context, thread: ThreadId, args: &AnswerArgs) -> Result<Exit> {
         let (request_id, answer) = args.resolve()?;
-        let response = context
-            .request(Request::QuestionAnswer {
-                thread_id: thread.clone(),
-                request_id: request_id.clone(),
-                answer,
+        let request = methods::QuestionAnswer {
+            thread_id: thread.clone(),
+            request_id: request_id.clone(),
+            answer,
+        };
+        context
+            .acknowledge(request, |out| {
+                writeln!(out, "answered {request_id} on {thread}")
             })
-            .await?;
-        context.expect_ok("question.answer", &response, |out| {
-            writeln!(out, "answered {request_id} on {thread}")
-        })
+            .await
     }
 }
 #[derive(Debug, Args)]

@@ -12,9 +12,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 use viz_config::{Component, Endpoint, Environment};
 use viz_protocol::{
-    AttachmentInput, ChildSummary, QuestionAnswer, Request, RequestId, Response, RpcError,
-    ThreadId, ThreadRef, ThreadSettings, ThreadStatus, TurnId, TurnOrigin, TurnSummary,
-    WaitOutcome, WorktreeMode,
+    AttachmentInput, ChildSummary, Method, QuestionAnswer, RequestId, RpcError, ThreadId,
+    ThreadRef, ThreadSettings, ThreadStatus, TurnId, TurnOrigin, TurnSummary, WaitOutcome,
+    WorktreeMode, methods,
 };
 use viz_rpc::Client;
 
@@ -188,10 +188,6 @@ impl Agents {
         self.link_summary(link).await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "peer launch builds the request, adds the link, and starts its watcher"
-    )]
     async fn spawn_peer(
         &self,
         env: String,
@@ -201,7 +197,7 @@ impl Agents {
         let title = subagent_title(spawn.title.as_deref(), &spawn.prompt);
         let (child_id, turn_id) = spawn_ids(&spawn);
         let watch = self.bots.is_home(&spawn.parent_id);
-        let request = Request::ThreadLaunch {
+        let request = methods::ThreadLaunch {
             cwd: parent.summary.cwd.clone(),
             parent: Some(ThreadRef {
                 env: self.environment.clone(),
@@ -216,12 +212,9 @@ impl Agents {
             prompt: Some(spawn.prompt),
             attachments: Vec::new(),
         };
-        let response = self
-            .peer_request(&env, request, Some(PEER_OPERATION_TIMEOUT))
+        let detail = self
+            .peer_call(&env, request, Some(PEER_OPERATION_TIMEOUT))
             .await?;
-        let Response::Thread(detail) = response else {
-            return Err(unexpected(&env, "thread.launch", &response));
-        };
         if detail.summary.id != child_id {
             return Err(RpcError::internal(format!(
                 "environment {env} launched thread {} instead of {child_id}",
@@ -325,7 +318,7 @@ impl Agents {
         match self.resolve(child).await? {
             Target::Local { child_id, .. } => Ok(self
                 .threads
-                .send_prompt(child_id, text, attachments, TurnOrigin::Agent)
+                .send_prompt(child_id, text, attachments, TurnOrigin::Agent, None)
                 .await?),
             Target::Peer {
                 env,
@@ -335,17 +328,15 @@ impl Agents {
                 let watch = link
                     .as_ref()
                     .is_some_and(|link| self.bots.is_home(&link.parent_id));
-                let request = Request::ThreadSend {
+                let request = methods::ThreadSend {
                     id: child_id,
                     text,
                     attachments,
+                    turn_id: None,
                 };
-                let response = self
-                    .peer_request(&env, request, Some(PEER_OPERATION_TIMEOUT))
+                let turn = self
+                    .peer_call(&env, request, Some(PEER_OPERATION_TIMEOUT))
                     .await?;
-                let Response::Turn(turn) = response else {
-                    return Err(unexpected(&env, "thread.send", &response));
-                };
                 if watch && let Some(link) = link {
                     self.start_watch(link, turn.id.clone());
                 }
@@ -364,13 +355,12 @@ impl Agents {
             Target::Peer { env, child_id, .. } => {
                 let timeout_ms =
                     timeout.map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
-                let request = Request::ThreadWait {
+                let request = methods::ThreadWait {
                     id: child_id,
                     timeout_ms,
                 };
-                match self.peer_request(&env, request, timeout).await {
-                    Ok(Response::Wait { outcome }) => Ok(outcome),
-                    Ok(response) => Err(unexpected(&env, "thread.wait", &response)),
+                match self.peer_call(&env, request, timeout).await {
+                    Ok(outcome) => Ok(outcome),
                     Err(error) if error.code == viz_protocol::ErrorCode::Timeout => {
                         Ok(WaitOutcome::Timeout)
                     }
@@ -398,15 +388,13 @@ impl Agents {
                 Ok(())
             }
             Target::Peer { env, child_id, .. } => {
-                let request = Request::QuestionAnswer {
+                let request = methods::QuestionAnswer {
                     thread_id: child_id,
                     request_id,
                     answer,
                 };
-                let response = self
-                    .peer_request(&env, request, Some(PEER_OPERATION_TIMEOUT))
-                    .await?;
-                expect_ok(&env, "question.answer", &response)
+                self.peer_call(&env, request, Some(PEER_OPERATION_TIMEOUT))
+                    .await
             }
         }
     }
@@ -422,11 +410,9 @@ impl Agents {
                 Ok(())
             }
             Target::Peer { env, child_id, .. } => {
-                let request = Request::ThreadStop { id: child_id };
-                let response = self
-                    .peer_request(&env, request, Some(PEER_OPERATION_TIMEOUT))
-                    .await?;
-                expect_ok(&env, "thread.stop", &response)
+                let request = methods::ThreadStop { id: child_id };
+                self.peer_call(&env, request, Some(PEER_OPERATION_TIMEOUT))
+                    .await
             }
         }
     }
@@ -483,17 +469,12 @@ impl Agents {
     }
 
     async fn peer_summary(&self, env: &str, thread_id: ThreadId) -> Result<ChildSummary> {
-        let response = self
-            .peer_request(
-                env,
-                Request::AgentShowLocal { thread_id },
-                Some(PEER_OPERATION_TIMEOUT),
-            )
-            .await?;
-        let Response::Child(summary) = response else {
-            return Err(unexpected(env, "agent.show_local", &response));
-        };
-        Ok(summary)
+        self.peer_call(
+            env,
+            methods::AgentShowLocal { thread_id },
+            Some(PEER_OPERATION_TIMEOUT),
+        )
+        .await
     }
 
     fn start_watch(&self, link: ChildLink, turn_id: TurnId) {
@@ -506,22 +487,22 @@ impl Agents {
     }
 
     async fn watch_turn(&self, link: ChildLink, turn_id: TurnId) -> Result<()> {
-        let request = Request::ThreadWaitTurn {
+        let request = methods::ThreadWaitTurn {
             id: link.child.thread_id.clone(),
             turn_id,
             timeout_ms: None,
         };
-        let response = self.peer_request(&link.child.env, request, None).await?;
-        let Response::Wait {
-            outcome:
-                WaitOutcome::Completed {
-                    status,
-                    answer,
-                    error,
-                },
-        } = response
+        let outcome = self.peer_call(&link.child.env, request, None).await?;
+        let WaitOutcome::Completed {
+            status,
+            answer,
+            error,
+        } = outcome
         else {
-            return Err(unexpected(&link.child.env, "thread.wait_turn", &response));
+            return Err(RpcError::internal(format!(
+                "environment {} ended an untimed turn wait without a terminal outcome",
+                link.child.env
+            )));
         };
         let _recorded = self
             .threads
@@ -539,12 +520,13 @@ impl Agents {
         Ok(())
     }
 
-    async fn peer_request(
+    /// Calls one typed method on a peer over a fresh negotiated connection.
+    async fn peer_call<M: Method>(
         &self,
         env: &str,
-        request: Request,
+        params: M,
         deadline: Option<Duration>,
-    ) -> Result<Response> {
+    ) -> Result<M::Output> {
         let endpoint = self
             .endpoints
             .get(env)
@@ -555,7 +537,7 @@ impl Agents {
                     .await
                     .map_err(|error| peer_error(env, &error))?;
                 client
-                    .call(request)
+                    .call(params)
                     .await
                     .map_err(|error| peer_error(env, &error))
             };
@@ -580,25 +562,20 @@ impl Agents {
 }
 
 fn peer_error(env: &str, error: &viz_rpc::Error) -> RpcError {
-    if let viz_rpc::Error::Rpc(error) = error {
-        error.clone()
-    } else {
-        RpcError::unavailable(format!("environment {env} is unreachable: {error}"))
+    match error {
+        viz_rpc::Error::Rpc(error) => error.clone(),
+        viz_rpc::Error::Unexpected(_) | viz_rpc::Error::VersionMismatch { .. } => {
+            RpcError::internal(format!("environment {env}: {error}"))
+        }
+        viz_rpc::Error::Connect { .. }
+        | viz_rpc::Error::Refused(_)
+        | viz_rpc::Error::Protocol(_)
+        | viz_rpc::Error::Closed(_)
+        | viz_rpc::Error::Full(_)
+        | viz_rpc::Error::Io(_) => {
+            RpcError::unavailable(format!("environment {env} is unreachable: {error}"))
+        }
     }
-}
-
-fn expect_ok(env: &str, method: &str, response: &Response) -> Result<()> {
-    if matches!(response, Response::Ok) {
-        Ok(())
-    } else {
-        Err(unexpected(env, method, response))
-    }
-}
-
-fn unexpected(env: &str, method: &str, response: &Response) -> RpcError {
-    RpcError::internal(format!(
-        "environment {env} returned unexpected response to {method}: {response:?}"
-    ))
 }
 
 fn spawn_ids(spawn: &Spawn) -> (ThreadId, TurnId) {

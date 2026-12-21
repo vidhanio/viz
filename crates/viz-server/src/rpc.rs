@@ -8,8 +8,8 @@ use std::{
 use tokio::sync::broadcast;
 use viz_git::Repository;
 use viz_protocol::{
-    EntryCursor, GitBranch, GitTarget, GitWorktree, HarnessInfo, Hello, PROTOCOL_VERSION, Request,
-    Response, RpcError, ThreadId, Timer, TimerId, WorkspaceSnapshot,
+    EntryCursor, Event, GitBranch, GitTarget, GitWorktree, HarnessInfo, Hello, PROTOCOL_VERSION,
+    Request, Response, RpcError, ThreadId, Timer, TimerId, TurnOrigin, WorkspaceSnapshot, methods,
 };
 use viz_rpc::{IncomingRequest, Responder};
 
@@ -33,6 +33,8 @@ const DEFAULT_SEARCH_LIMIT: u32 = 50;
 pub struct Rpc {
     store: Store,
     environment: String,
+    /// Ephemeral identifier of this server process, returned in `hello`.
+    server_instance_id: String,
     pinned_repos: Vec<String>,
     threads: Threads,
     harnesses: Vec<HarnessInfo>,
@@ -52,6 +54,7 @@ impl Rpc {
     pub const fn new(
         store: Store,
         environment: String,
+        server_instance_id: String,
         pinned_repos: Vec<String>,
         threads: Threads,
         harnesses: Vec<HarnessInfo>,
@@ -63,6 +66,7 @@ impl Rpc {
         Self {
             store,
             environment,
+            server_instance_id,
             pinned_repos,
             threads,
             harnesses,
@@ -75,7 +79,7 @@ impl Rpc {
 
     /// Workspace events every connection forwards to its client.
     #[must_use]
-    pub fn workspace_events(&self) -> broadcast::Receiver<viz_protocol::Event> {
+    pub fn workspace_events(&self) -> broadcast::Receiver<Event> {
         self.threads.workspace_events()
     }
 
@@ -103,7 +107,7 @@ impl Rpc {
     )]
     async fn dispatch(&self, request: Request) -> Result<Response, RpcError> {
         match request {
-            Request::Hello { protocol_version } => {
+            Request::Hello(methods::Hello { protocol_version }) => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(RpcError::invalid_input(format!(
                         "unsupported protocol version {protocol_version}"
@@ -113,16 +117,26 @@ impl Rpc {
                     protocol_version: PROTOCOL_VERSION,
                     environment: self.environment.clone(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
+                    server_instance_id: self.server_instance_id.clone(),
                 }))
             }
-            Request::WorkspaceSnapshot => self.workspace_snapshot().await,
-            Request::SubscriptionsRefresh => self
+            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot) => {
+                self.workspace_snapshot().await
+            }
+            Request::SubscriptionsRefresh(methods::SubscriptionsRefresh) => self
                 .subscriptions
                 .refresh()
                 .await
                 .map(|subscriptions| Response::Subscriptions { subscriptions })
                 .map_err(subscriptions_error),
-            Request::ThreadLaunch {
+            Request::HarnessesRefresh(methods::HarnessesRefresh) => {
+                let harnesses = self.harnesses.clone();
+                self.threads.publish(Event::HarnessesChanged {
+                    harnesses: harnesses.clone(),
+                });
+                Ok(Response::Harnesses { harnesses })
+            }
+            Request::ThreadLaunch(methods::ThreadLaunch {
                 cwd,
                 parent,
                 thread_id,
@@ -133,7 +147,7 @@ impl Rpc {
                 settings,
                 prompt,
                 attachments,
-            } => {
+            }) => {
                 let mut thread = NewThread::new(cwd, "");
                 if let Some(id) = thread_id {
                     thread.id = id;
@@ -156,31 +170,32 @@ impl Rpc {
                 self.thread_detail(launched_thread(launched)?.summary.id)
                     .await
             }
-            Request::ThreadGet { id } => self.thread_detail(id).await,
-            Request::ThreadEntries { id, cursor, limit } => {
+            Request::ThreadGet(methods::ThreadGet { id }) => self.thread_detail(id).await,
+            Request::ThreadEntries(methods::ThreadEntries { id, cursor, limit }) => {
                 self.thread_entries(id, cursor, limit).await
             }
-            Request::ThreadSend {
+            Request::ThreadSend(methods::ThreadSend {
                 id,
                 text,
                 attachments,
-            } => Ok(Response::Turn(
+                turn_id,
+            }) => Ok(Response::Turn(
                 self.threads
-                    .send_prompt(id, text, attachments, viz_protocol::TurnOrigin::User)
+                    .send_prompt(id, text, attachments, TurnOrigin::User, turn_id)
                     .await?,
             )),
-            Request::ThreadStop { id } => {
+            Request::ThreadStop(methods::ThreadStop { id }) => {
                 self.threads.stop(id).await?;
                 Ok(Response::Ok)
             }
-            Request::ThreadUpdate {
+            Request::ThreadUpdate(methods::ThreadUpdate {
                 id,
                 title,
                 archived,
                 unread,
                 harness,
                 settings,
-            } => {
+            }) => {
                 let patch = ThreadPatch {
                     title,
                     archived,
@@ -191,13 +206,13 @@ impl Rpc {
                 self.threads.update(id.clone(), patch).await?;
                 self.thread_detail(id).await
             }
-            Request::ThreadMove { id, cwd } => self.thread_move(id, cwd).await,
-            Request::ThreadFork {
+            Request::ThreadMove(methods::ThreadMove { id, cwd }) => self.thread_move(id, cwd).await,
+            Request::ThreadFork(methods::ThreadFork {
                 id,
                 up_to_seq,
                 title,
                 worktree_branch,
-            } => {
+            }) => {
                 let source = self.require_thread(&id).await?;
                 let mut thread = NewThread::new(source.summary.cwd.clone(), source.summary.repo);
                 thread.title = title.unwrap_or_else(|| source.summary.title.clone());
@@ -220,7 +235,7 @@ impl Rpc {
                 self.thread_detail(launched_thread(launched)?.summary.id)
                     .await
             }
-            Request::ThreadDelete { id } => {
+            Request::ThreadDelete(methods::ThreadDelete { id }) => {
                 let stored = self.require_thread(&id).await?;
                 if !self.threads.delete_thread(id.clone()).await? {
                     return Err(RpcError::not_found(format!("no thread {id}")));
@@ -232,40 +247,40 @@ impl Rpc {
                     .await;
                 Ok(Response::ThreadDeleted(outcome))
             }
-            Request::ThreadWait { id, timeout_ms } => {
+            Request::ThreadWait(methods::ThreadWait { id, timeout_ms }) => {
                 let timeout = timeout_ms.map(Duration::from_millis);
                 Ok(Response::Wait {
                     outcome: self.threads.wait(id, timeout).await?,
                 })
             }
-            Request::ThreadWaitTurn {
+            Request::ThreadWaitTurn(methods::ThreadWaitTurn {
                 id,
                 turn_id,
                 timeout_ms,
-            } => {
+            }) => {
                 let timeout = timeout_ms.map(Duration::from_millis);
                 Ok(Response::Wait {
                     outcome: self.threads.wait_turn(id, turn_id, timeout).await?,
                 })
             }
-            Request::ThreadCancelQueued { id, turn_id } => {
+            Request::ThreadCancelQueued(methods::ThreadCancelQueued { id, turn_id }) => {
                 self.threads.cancel_queued(id, turn_id).await?;
                 Ok(Response::Ok)
             }
-            Request::ThreadSubscribe { .. } | Request::ThreadUnsubscribe { .. } => Err(
-                RpcError::internal("thread subscription was not handled by the connection"),
-            ),
-            Request::QuestionAnswer {
+            Request::ThreadSubscribe(_) | Request::ThreadUnsubscribe(_) => Err(RpcError::internal(
+                "thread subscription was not handled by the connection",
+            )),
+            Request::QuestionAnswer(methods::QuestionAnswer {
                 thread_id,
                 request_id,
                 answer,
-            } => {
+            }) => {
                 self.threads
                     .answer_question(thread_id, request_id, answer)
                     .await?;
                 Ok(Response::Ok)
             }
-            Request::AgentSpawn {
+            Request::AgentSpawn(methods::AgentSpawn {
                 parent_id,
                 prompt,
                 title,
@@ -274,7 +289,7 @@ impl Rpc {
                 harness,
                 settings,
                 dedup_key,
-            } => self
+            }) => self
                 .agents
                 .spawn(agents::Spawn {
                     parent_id,
@@ -288,56 +303,64 @@ impl Rpc {
                 })
                 .await
                 .map(Response::Child),
-            Request::AgentList { parent_id } => self
+            Request::AgentList(methods::AgentList { parent_id }) => self
                 .agents
                 .list(parent_id)
                 .await
                 .map(|children| Response::Children { children }),
-            Request::AgentShow { child } => self.agents.show(child).await.map(Response::Child),
-            Request::AgentShowLocal { thread_id } => Ok(Response::Child(
+            Request::AgentShow(methods::AgentShow { child }) => {
+                self.agents.show(child).await.map(Response::Child)
+            }
+            Request::AgentShowLocal(methods::AgentShowLocal { thread_id }) => Ok(Response::Child(
                 self.threads
                     .child_summary(thread_id, &self.environment)
                     .await?,
             )),
-            Request::AgentSend {
+            Request::AgentSend(methods::AgentSend {
                 child,
                 text,
                 attachments,
-            } => self
+            }) => self
                 .agents
                 .send(child, text, attachments)
                 .await
                 .map(Response::Turn),
-            Request::AgentWait { child, timeout_ms } => self
+            Request::AgentWait(methods::AgentWait { child, timeout_ms }) => self
                 .agents
                 .wait(child, timeout_ms.map(Duration::from_millis))
                 .await
                 .map(|outcome| Response::Wait { outcome }),
-            Request::AgentAnswer {
+            Request::AgentAnswer(methods::AgentAnswer {
                 child,
                 request_id,
                 answer,
-            } => self
+            }) => self
                 .agents
                 .answer(child, request_id, answer)
                 .await
                 .map(|()| Response::Ok),
-            Request::AgentCancel { child } => {
+            Request::AgentCancel(methods::AgentCancel { child }) => {
                 self.agents.cancel(child).await.map(|()| Response::Ok)
             }
-            Request::GitBranches { target } => self.git_branches(target).await,
-            Request::GitWorktrees { target } => self.git_worktrees(target).await,
-            Request::FileRead {
+            Request::GitBranches(methods::GitBranches { target }) => {
+                self.git_branches(target).await
+            }
+            Request::GitWorktrees(methods::GitWorktrees { target }) => {
+                self.git_worktrees(target).await
+            }
+            Request::FileRead(methods::FileRead {
                 root,
                 path,
                 max_bytes,
-            } => files::read(&root, &path, max_bytes)
+            }) => files::read(&root, &path, max_bytes)
                 .await
                 .map(Response::FileContent),
-            Request::FileBrowse { root, path } => files::browse(&root, path.as_deref())
-                .await
-                .map(|entries| Response::Files { entries }),
-            Request::AttachmentGet { thread_id, digest } => self
+            Request::FileBrowse(methods::FileBrowse { root, path }) => {
+                files::browse(&root, path.as_deref())
+                    .await
+                    .map(|entries| Response::Files { entries })
+            }
+            Request::AttachmentGet(methods::AttachmentGet { thread_id, digest }) => self
                 .store
                 .get_attachment(thread_id.clone(), &digest)
                 .await?
@@ -345,23 +368,23 @@ impl Rpc {
                 .ok_or_else(|| {
                     RpcError::not_found(format!("no attachment {digest} for thread {thread_id}"))
                 }),
-            Request::Search {
+            Request::Search(methods::Search {
                 query,
                 thread_id,
                 limit,
-            } => Ok(Response::SearchHits {
+            }) => Ok(Response::SearchHits {
                 hits: self
                     .store
                     .search(&query, thread_id, limit.unwrap_or(DEFAULT_SEARCH_LIMIT))
                     .await?,
             }),
-            Request::BotRemind {
+            Request::BotRemind(methods::BotRemind {
                 bot,
                 due_at,
                 recurrence,
                 prompt,
                 reply_to,
-            } => {
+            }) => {
                 self.bots
                     .validate_reminder(&bot, recurrence.as_deref(), reply_to.as_deref())
                     .map_err(|error| RpcError::invalid_input(error.to_string()))?;
@@ -378,10 +401,10 @@ impl Rpc {
                     .await?;
                 Ok(Response::Timer(timer))
             }
-            Request::BotReminders { bot } => Ok(Response::Timers {
+            Request::BotReminders(methods::BotReminders { bot }) => Ok(Response::Timers {
                 timers: self.store.list_timers(bot.as_deref()).await?,
             }),
-            Request::BotCancelReminder { id } => {
+            Request::BotCancelReminder(methods::BotCancelReminder { id }) => {
                 if self
                     .bots
                     .cancel_reminder(id.clone())
@@ -433,11 +456,7 @@ impl Rpc {
             .store
             .read_entries(id, cursor, limit.unwrap_or(DEFAULT_ENTRY_LIMIT))
             .await?;
-        Ok(Response::Entries {
-            entries: page.entries,
-            turns: page.turns,
-            has_more: page.has_more,
-        })
+        Ok(Response::Entries(page))
     }
 
     async fn thread_move(&self, id: ThreadId, cwd: String) -> Result<Response, RpcError> {

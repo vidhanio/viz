@@ -181,6 +181,7 @@ impl EventHandler for Handler {
             },
             origin: TurnOrigin::Discord,
             reply_to: Some(reply_to),
+            turn_id: None,
         };
         if let Err(error) = self
             .target

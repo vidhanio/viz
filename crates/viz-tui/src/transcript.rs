@@ -5,8 +5,8 @@ use ratatui::{
 use viz_client::{
     DiffKind, OverlayEntry, SubagentView, ThreadView, ToolView, TurnGroup,
     protocol::{
-        AttachmentRef, DeltaKind, Entry, EntryData, EntryId, ThreadRef, ToolCall, ToolStatus,
-        TurnOutcome,
+        AttachmentRef, DeltaKind, Entry, EntryData, EntryId, PlanEntry, PlanStatus, ThreadRef,
+        ToolCall, ToolStatus, TurnOutcome,
     },
 };
 
@@ -222,6 +222,32 @@ impl Builder<'_> {
             } => {
                 self.task_result(child, title, *status, summary, id);
             }
+            EntryData::Plan { entries } => self.plan(entries, id.as_ref()),
+        }
+    }
+
+    /// A plan checklist: one row per step, marked by its progress.
+    fn plan(&mut self, entries: &[PlanEntry], entry: Option<&EntryId>) {
+        let roles = &self.theme.roles;
+        let (faint, text, accent, success) = (roles.faint, roles.text, roles.accent, roles.success);
+        self.note("plan".to_owned(), entry.cloned());
+        for step in entries {
+            let (ch, color) = match step.status {
+                PlanStatus::Pending => ('○', faint),
+                PlanStatus::InProgress => ('◐', accent),
+                PlanStatus::Completed => ('●', success),
+            };
+            let style = if step.status == PlanStatus::Completed {
+                self.fg(faint)
+            } else {
+                self.fg(text)
+            };
+            self.wrapped(
+                vec![Span::new(step.content.clone(), style)],
+                WrapMode::Preserve,
+                Some(self.marker(ch, color)),
+                entry.cloned(),
+            );
         }
     }
 

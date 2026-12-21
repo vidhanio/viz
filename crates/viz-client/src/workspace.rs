@@ -6,8 +6,9 @@ use std::{
 };
 
 use viz_protocol::{
-    BotInfo, DeltaKind, Entry, EntryCursor, EntryData, EntryId, HarnessInfo, HarnessOption,
-    SlashCommand, SubscriptionUsage, ThreadDetail, ThreadId, ThreadLiveState, ThreadStatus,
+    BotInfo, DeltaKind, Entry, EntryCursor, EntryData, EntryId, EntryPage, HarnessInfo,
+    HarnessOption, HarnessPresence, SlashCommand, SubscriptionId, SubscriptionUsage,
+    ThreadBaseline, ThreadDetail, ThreadEvent, ThreadId, ThreadLiveState, ThreadStatus,
     ThreadSummary, ToolCall, TurnStatus, TurnSummary, WorkspaceSnapshot,
 };
 
@@ -94,35 +95,104 @@ struct Transcript {
     has_more_older: bool,
 }
 
+/// Where a loaded thread's view stands in its subscription's event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncCursor {
+    subscription: SubscriptionId,
+    revision: u64,
+}
+
+/// What applying one subscribed thread event did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadSync {
+    /// The event was the next revision and is applied.
+    Applied,
+    /// The event belongs to another subscription, repeats an applied
+    /// revision, or names a thread that is not loaded.
+    Ignored,
+    /// Revisions were skipped; the thread needs a fresh baseline.
+    Gap,
+}
+
 /// A loaded thread: its live detail, committed transcript, and stream overlay.
 #[derive(Debug, Clone)]
 pub struct ThreadView {
     detail: Arc<ThreadDetail>,
     transcript: Arc<Transcript>,
     overlay: StreamOverlay,
+    sync: SyncCursor,
 }
 
 impl ThreadView {
-    pub(crate) fn from_parts(
-        detail: ThreadDetail,
-        entries: Vec<Entry>,
-        turns: Vec<TurnSummary>,
-        has_more_older: bool,
-    ) -> Self {
+    /// Installs a `thread.subscribe` baseline, including any in-flight
+    /// streamed text.
+    pub(crate) fn from_baseline(baseline: ThreadBaseline) -> Self {
+        let ThreadBaseline {
+            subscription_id,
+            revision,
+            detail,
+            entries,
+            turns,
+            overlay,
+            has_more,
+        } = baseline;
         let mut view = Self {
-            detail: Arc::new(detail),
+            detail: Arc::from(detail),
             transcript: Arc::new(Transcript {
                 entries,
                 turns: Vec::new(),
-                has_more_older,
+                has_more_older: has_more,
             }),
             overlay: StreamOverlay::default(),
+            sync: SyncCursor {
+                subscription: subscription_id,
+                revision,
+            },
         };
         for turn in turns {
             view.merge_turn(turn);
         }
         view.merge_live_turns();
+        if let Some(streamed) = overlay {
+            view.overlay
+                .push(streamed.entry_id, streamed.kind, &streamed.text);
+        }
         view
+    }
+
+    /// Applies one subscribed event if it is this view's next revision.
+    fn apply_event(
+        &mut self,
+        subscription: &SubscriptionId,
+        revision: u64,
+        change: ThreadEvent,
+    ) -> ThreadSync {
+        if *subscription != self.sync.subscription || revision <= self.sync.revision {
+            return ThreadSync::Ignored;
+        }
+        if revision != self.sync.revision + 1 {
+            return ThreadSync::Gap;
+        }
+        self.sync.revision = revision;
+        match change {
+            ThreadEvent::EntryUpserted { entry } => {
+                self.upsert_entry(entry);
+            }
+            ThreadEvent::TurnUpserted { turn } => self.apply_turn(turn),
+            ThreadEvent::StreamDelta {
+                entry_id,
+                kind,
+                chunk,
+            } => self.overlay.push(entry_id, kind, &chunk),
+            ThreadEvent::Live {
+                state,
+                presence,
+                available_options,
+                commands,
+            } => self.apply_live(state, presence, available_options, commands),
+            ThreadEvent::Notice { .. } => {}
+        }
+        ThreadSync::Applied
     }
 
     /// Full live thread detail.
@@ -165,7 +235,8 @@ impl ThreadView {
             | EntryData::Tool(_)
             | EntryData::Error { .. }
             | EntryData::Compaction { .. }
-            | EntryData::TaskResult { .. } => return String::new(),
+            | EntryData::TaskResult { .. }
+            | EntryData::Plan { .. } => return String::new(),
         };
         let mut text = base.to_owned();
         if let Some(overlay) = self.overlay.get(&entry.id) {
@@ -271,19 +342,19 @@ impl ThreadView {
         }
     }
 
-    pub(crate) fn prepend_page(
-        &mut self,
-        mut entries: Vec<Entry>,
-        turns: Vec<TurnSummary>,
-        has_more_older: bool,
-    ) {
+    pub(crate) fn prepend_page(&mut self, page: EntryPage) {
+        let EntryPage {
+            mut entries,
+            turns,
+            has_more,
+        } = page;
         let transcript = Arc::make_mut(&mut self.transcript);
         entries.append(&mut transcript.entries);
         transcript.entries = entries;
         for turn in turns {
             merge_turn_in(transcript, turn);
         }
-        transcript.has_more_older = has_more_older;
+        transcript.has_more_older = has_more;
     }
 
     pub(crate) fn upsert_entry(&mut self, entry: Entry) -> bool {
@@ -312,8 +383,30 @@ impl ThreadView {
         true
     }
 
-    pub(crate) fn push_delta(&mut self, entry_id: EntryId, kind: DeltaKind, chunk: &str) {
-        self.overlay.push(entry_id, kind, chunk);
+    fn apply_live(
+        &mut self,
+        state: ThreadLiveState,
+        presence: HarnessPresence,
+        available_options: Option<Vec<HarnessOption>>,
+        commands: Option<Vec<SlashCommand>>,
+    ) {
+        let status = state.status();
+        let detail = Arc::make_mut(&mut self.detail);
+        detail.summary.status = status;
+        detail.presence = presence;
+        detail.pending_question = match state {
+            ThreadLiveState::WaitingQuestion { question } => Some(question),
+            ThreadLiveState::Idle | ThreadLiveState::Working | ThreadLiveState::Error => None,
+        };
+        if let Some(options) = available_options {
+            detail.available_options = options;
+        }
+        if let Some(commands) = commands {
+            detail.commands = commands;
+        }
+        if matches!(status, ThreadStatus::Idle | ThreadStatus::Error) {
+            self.overlay.clear();
+        }
     }
 
     fn merge_live_turns(&mut self) {
@@ -403,6 +496,33 @@ impl Workspace {
     pub(crate) fn apply_subscriptions(&mut self, subscriptions: Vec<SubscriptionUsage>) {
         if let Some(snapshot) = &mut self.snapshot {
             Arc::make_mut(snapshot).subscriptions = subscriptions;
+        }
+    }
+
+    pub(crate) fn apply_harnesses(&mut self, harnesses: Vec<HarnessInfo>) {
+        if let Some(snapshot) = &mut self.snapshot {
+            Arc::make_mut(snapshot).harnesses = harnesses;
+        }
+    }
+
+    /// Inserts or replaces one thread summary in place, also refreshing the
+    /// loaded view's detail summary.
+    pub(crate) fn upsert_summary(&mut self, summary: ThreadSummary) {
+        if let Some(view) = self.threads.get_mut(&summary.id) {
+            Arc::make_mut(&mut Arc::make_mut(view).detail)
+                .summary
+                .clone_from(&summary);
+        }
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        let threads = &mut Arc::make_mut(snapshot).threads;
+        match threads
+            .iter_mut()
+            .find(|existing| existing.id == summary.id)
+        {
+            Some(existing) => *existing = summary,
+            None => threads.push(summary),
         }
     }
 
@@ -530,78 +650,42 @@ impl Workspace {
         true
     }
 
-    pub(crate) fn upsert_entry(&mut self, entry: Entry) -> bool {
-        let thread_id = entry.thread_id.clone();
-        let Some(view) = self.threads.get_mut(&thread_id) else {
-            return false;
-        };
-        Arc::make_mut(view).upsert_entry(entry)
-    }
-
-    pub(crate) fn push_delta(
-        &mut self,
-        thread_id: &ThreadId,
-        entry_id: EntryId,
-        kind: DeltaKind,
-        chunk: &str,
-    ) -> bool {
-        let Some(view) = self.threads.get_mut(thread_id) else {
-            return false;
-        };
-        Arc::make_mut(view).push_delta(entry_id, kind, chunk);
-        true
-    }
-
-    pub(crate) fn prepend_page(
-        &mut self,
-        id: &ThreadId,
-        entries: Vec<Entry>,
-        turns: Vec<TurnSummary>,
-        has_more_older: bool,
-    ) {
+    pub(crate) fn prepend_page(&mut self, id: &ThreadId, page: EntryPage) {
         if let Some(view) = self.threads.get_mut(id) {
-            Arc::make_mut(view).prepend_page(entries, turns, has_more_older);
+            Arc::make_mut(view).prepend_page(page);
         }
     }
 
-    pub(crate) fn apply_live(
+    /// Applies one subscribed thread event to its loaded view. A live update
+    /// also refreshes the thread's status in the snapshot.
+    pub(crate) fn apply_thread_event(
         &mut self,
         thread_id: &ThreadId,
-        state: ThreadLiveState,
-        available_options: Option<Vec<HarnessOption>>,
-        commands: Option<Vec<SlashCommand>>,
-    ) {
-        let status = state.status();
-        let pending_question = match state {
-            ThreadLiveState::WaitingQuestion { question } => Some(question),
-            ThreadLiveState::Idle | ThreadLiveState::Working | ThreadLiveState::Error => None,
+        subscription: &SubscriptionId,
+        revision: u64,
+        change: ThreadEvent,
+    ) -> ThreadSync {
+        let Some(view) = self.threads.get_mut(thread_id) else {
+            return ThreadSync::Ignored;
         };
-        if let Some(snapshot) = &mut self.snapshot {
-            let snapshot = Arc::make_mut(snapshot);
-            if let Some(summary) = snapshot
+        let live_status = match &change {
+            ThreadEvent::Live { state, .. } => Some(state.status()),
+            ThreadEvent::EntryUpserted { .. }
+            | ThreadEvent::TurnUpserted { .. }
+            | ThreadEvent::StreamDelta { .. }
+            | ThreadEvent::Notice { .. } => None,
+        };
+        let applied = Arc::make_mut(view).apply_event(subscription, revision, change);
+        if let (ThreadSync::Applied, Some(status), Some(snapshot)) =
+            (applied, live_status, &mut self.snapshot)
+            && let Some(summary) = Arc::make_mut(snapshot)
                 .threads
                 .iter_mut()
                 .find(|summary| &summary.id == thread_id)
-            {
-                summary.status = status;
-            }
+        {
+            summary.status = status;
         }
-        let Some(view) = self.threads.get_mut(thread_id) else {
-            return;
-        };
-        let view = Arc::make_mut(view);
-        let detail = Arc::make_mut(&mut view.detail);
-        detail.summary.status = status;
-        detail.pending_question = pending_question;
-        if let Some(options) = available_options {
-            detail.available_options = options;
-        }
-        if let Some(commands) = commands {
-            detail.commands = commands;
-        }
-        if matches!(status, ThreadStatus::Idle | ThreadStatus::Error) {
-            view.overlay.clear();
-        }
+        applied
     }
 
     pub(crate) fn clear_overlays(&mut self) {

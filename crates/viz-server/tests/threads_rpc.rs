@@ -13,8 +13,9 @@ use tokio::{
     net::UnixStream,
 };
 use viz_protocol::{
-    AttachmentInput, ErrorCode, Event, Question, QuestionAnswer, Request, Response, RpcError,
-    ThreadDetail, ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome, WireMessage,
+    AttachmentInput, DeltaKind, ErrorCode, Event, Question, QuestionAnswer, Request, Response,
+    RpcError, ThreadBaseline, ThreadDetail, ThreadEvent, ThreadStatus, TurnOutcome, TurnStatus,
+    WaitOutcome, WireMessage, methods,
 };
 use viz_rpc::{Client, Error as RpcClientError, decode_message, encode_message};
 use viz_server::Server;
@@ -75,15 +76,21 @@ impl Sandbox {
         let server = Server::start(Some(&self.config))
             .await
             .expect("start server");
-        let client = Client::connect_unix(&self.socket)
+        (server, self.connect().await)
+    }
+
+    async fn connect(&self) -> Client {
+        viz_rpc::RawClient::connect_unix(&self.socket)
             .await
-            .expect("connect client");
-        (server, client)
+            .expect("connect client")
+            .negotiate()
+            .await
+            .expect("negotiate hello")
     }
 }
 
 async fn rpc_ok(client: &Client, request: Request) -> Response {
-    client.call(request).await.expect("RPC succeeds")
+    client.call_raw(request).await.expect("RPC succeeds")
 }
 
 #[expect(
@@ -105,12 +112,9 @@ fn thread(response: Response) -> ThreadDetail {
 )]
 fn subscribed(response: Response) -> (ThreadDetail, Vec<viz_protocol::Entry>, bool) {
     match response {
-        Response::ThreadSubscribed {
-            detail,
-            entries,
-            has_more,
-            ..
-        } => (*detail, entries, has_more),
+        Response::ThreadSubscribed(baseline) => {
+            (*baseline.detail, baseline.entries, baseline.has_more)
+        }
         other => panic!("expected thread subscription, got {other:?}"),
     }
 }
@@ -129,14 +133,14 @@ fn wait_outcome(response: Response) -> WaitOutcome {
 
 #[expect(clippy::panic, reason = "test helper reports an unexpected RPC error")]
 async fn rpc_err(client: &Client, request: Request) -> RpcError {
-    match client.call(request).await {
+    match client.call_raw(request).await {
         Err(RpcClientError::Rpc(error)) => error,
         other => panic!("expected RPC error, got {other:?}"),
     }
 }
 
 fn launch(cwd: &Path, prompt: &str) -> Request {
-    Request::ThreadLaunch {
+    Request::ThreadLaunch(methods::ThreadLaunch {
         thread_id: None,
         turn_id: None,
         cwd: cwd.to_string_lossy().into_owned(),
@@ -147,7 +151,7 @@ fn launch(cwd: &Path, prompt: &str) -> Request {
         settings: viz_protocol::ThreadSettings::default(),
         prompt: Some(prompt.to_owned()),
         attachments: Vec::new(),
-    }
+    })
 }
 
 #[tokio::test]
@@ -162,7 +166,11 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     fs::create_dir(&work).expect("create work directory");
     let (server, client) = sandbox.start().await;
 
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -179,17 +187,21 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let outcome = wait_outcome(
         rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: thread_id.clone(),
                 timeout_ms: Some(10_000),
-            },
+            }),
         )
         .await,
     );
     let WaitOutcome::WaitingQuestion { question } = outcome else {
         panic!("expected pending question, got {outcome:?}");
     };
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -204,9 +216,9 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let detail = thread(
         rpc_ok(
             &client,
-            Request::ThreadGet {
+            Request::ThreadGet(methods::ThreadGet {
                 id: thread_id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -214,23 +226,23 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let Question::Form { id, .. } = question;
     rpc_ok(
         &client,
-        Request::QuestionAnswer {
+        Request::QuestionAnswer(methods::QuestionAnswer {
             thread_id: thread_id.clone(),
             request_id: id,
             answer: QuestionAnswer::Accept {
                 fields: BTreeMap::from([("color".to_owned(), serde_json::json!("red"))]),
             },
-        },
+        }),
     )
     .await;
     assert_eq!(
         wait_outcome(
             rpc_ok(
                 &client,
-                Request::ThreadWait {
+                Request::ThreadWait(methods::ThreadWait {
                     id: thread_id.clone(),
                     timeout_ms: Some(10_000),
-                },
+                }),
             )
             .await,
         ),
@@ -244,9 +256,9 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let (baseline, _, _) = subscribed(
         rpc_ok(
             &client,
-            Request::ThreadSubscribe {
+            Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
-            },
+            }),
         )
         .await,
     );
@@ -256,11 +268,12 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let mut events = client.subscribe_events().expect("event stream");
     let turn = match rpc_ok(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: thread_id.clone(),
             text: "mixed".to_owned(),
             attachments: Vec::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await
     {
@@ -274,7 +287,10 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
             .await
             .expect("event before timeout")
             .expect("event stream open");
-        if let Event::TurnUpserted(turn) = &event
+        if let Event::Thread {
+            change: ThreadEvent::TurnUpserted { turn },
+            ..
+        } = &event
             && turn.id == turn_id
             && turn.status == TurnStatus::Completed
         {
@@ -285,7 +301,7 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let updated = thread(
         rpc_ok(
             &client,
-            Request::ThreadUpdate {
+            Request::ThreadUpdate(methods::ThreadUpdate {
                 id: thread_id.clone(),
                 title: Some("Renamed".to_owned()),
                 archived: None,
@@ -295,7 +311,7 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
                     model: Some("deep".to_owned()),
                     ..viz_protocol::ThreadSettings::default()
                 }),
-            },
+            }),
         )
         .await,
     );
@@ -308,29 +324,33 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     let moved = thread(
         rpc_ok(
             &client,
-            Request::ThreadMove {
+            Request::ThreadMove(methods::ThreadMove {
                 id: thread_id.clone(),
                 cwd: moved_text.clone(),
-            },
+            }),
         )
         .await,
     );
     assert_eq!(moved.summary.cwd, moved_text);
     rpc_ok(
         &client,
-        Request::ThreadStop {
+        Request::ThreadStop(methods::ThreadStop {
             id: thread_id.clone(),
-        },
+        }),
     )
     .await;
     rpc_ok(
         &client,
-        Request::ThreadDelete {
+        Request::ThreadDelete(methods::ThreadDelete {
             id: thread_id.clone(),
-        },
+        }),
     )
     .await;
-    let error = rpc_err(&client, Request::ThreadGet { id: thread_id }).await;
+    let error = rpc_err(
+        &client,
+        Request::ThreadGet(methods::ThreadGet { id: thread_id }),
+    )
+    .await;
     assert_eq!(error.code, ErrorCode::NotFound);
     server.shutdown().await;
 }
@@ -348,7 +368,11 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
     let work = sandbox.root().join("work");
     fs::create_dir(&work).expect("create work directory");
     let (server, client) = sandbox.start().await;
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -401,11 +425,12 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
 
     rpc_ok(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: home.clone(),
             text: "remember blocked".to_owned(),
             attachments: Vec::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await;
     tokio::time::timeout(PATIENCE, async {
@@ -418,7 +443,10 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
 
     let snapshot = tokio::time::timeout(
         Duration::from_secs(2),
-        rpc_ok(&client, Request::WorkspaceSnapshot),
+        rpc_ok(
+            &client,
+            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+        ),
     )
     .await
     .expect("snapshot is not blocked by the home commit");
@@ -444,9 +472,9 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
         Duration::from_secs(2),
         rpc_ok(
             &client,
-            Request::ThreadStop {
+            Request::ThreadStop(methods::ThreadStop {
                 id: unrelated.summary.id,
-            },
+            }),
         ),
     )
     .await
@@ -461,7 +489,7 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
             &mut saturated,
             &WireMessage::Request {
                 id,
-                request: Request::ThreadGet { id: home.clone() },
+                request: Request::ThreadGet(methods::ThreadGet { id: home.clone() }),
             },
         )
         .await;
@@ -527,10 +555,10 @@ async fn saturated_waits_reject_excess_and_still_stop() {
             &mut raw,
             &WireMessage::Request {
                 id,
-                request: Request::ThreadWait {
+                request: Request::ThreadWait(methods::ThreadWait {
                     id: thread_id.clone(),
                     timeout_ms: None,
-                },
+                }),
             },
         )
         .await;
@@ -539,10 +567,10 @@ async fn saturated_waits_reject_excess_and_still_stop() {
         &mut raw,
         &WireMessage::Request {
             id: 257,
-            request: Request::ThreadWait {
+            request: Request::ThreadWait(methods::ThreadWait {
                 id: thread_id.clone(),
                 timeout_ms: None,
-            },
+            }),
         },
     )
     .await;
@@ -550,9 +578,9 @@ async fn saturated_waits_reject_excess_and_still_stop() {
         &mut raw,
         &WireMessage::Request {
             id: 258,
-            request: Request::ThreadStop {
+            request: Request::ThreadStop(methods::ThreadStop {
                 id: thread_id.clone(),
-            },
+            }),
         },
     )
     .await;
@@ -603,9 +631,9 @@ async fn subscribe_enqueues_its_baseline_before_forwarding_events() {
         .expect("raw connection");
     let subscribe = WireMessage::Request {
         id: 7,
-        request: Request::ThreadSubscribe {
+        request: Request::ThreadSubscribe(methods::ThreadSubscribe {
             id: launched.summary.id.clone(),
-        },
+        }),
     };
     write_frame(&mut raw, &subscribe).await;
     let baseline = read_frame(&mut raw).await;
@@ -649,7 +677,7 @@ async fn invalid_launch_attachment_leaves_no_thread() {
     ];
     let error = rpc_err(
         &client,
-        Request::ThreadLaunch {
+        Request::ThreadLaunch(methods::ThreadLaunch {
             thread_id: None,
             turn_id: None,
             cwd: work.to_string_lossy().into_owned(),
@@ -660,11 +688,15 @@ async fn invalid_launch_attachment_leaves_no_thread() {
             settings: viz_protocol::ThreadSettings::default(),
             prompt: Some("hello".to_owned()),
             attachments,
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::InvalidInput);
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -683,10 +715,10 @@ async fn failed_thread_stays_error_after_restart_and_materialization() {
     let WaitOutcome::Completed { status, .. } = wait_outcome(
         rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: thread_id.clone(),
                 timeout_ms: Some(10_000),
-            },
+            }),
         )
         .await,
     ) else {
@@ -698,9 +730,7 @@ async fn failed_thread_stays_error_after_restart_and_materialization() {
     let server = Server::start(Some(&sandbox.config))
         .await
         .expect("restart server");
-    let client = Client::connect_unix(&sandbox.socket)
-        .await
-        .expect("reconnect client");
+    let client = sandbox.connect().await;
     let status = |snapshot: viz_protocol::WorkspaceSnapshot| {
         snapshot
             .threads
@@ -708,7 +738,11 @@ async fn failed_thread_stays_error_after_restart_and_materialization() {
             .find(|thread| thread.id == thread_id)
             .map(|thread| thread.status)
     };
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -716,14 +750,18 @@ async fn failed_thread_stays_error_after_restart_and_materialization() {
     let detail = thread(
         rpc_ok(
             &client,
-            Request::ThreadGet {
+            Request::ThreadGet(methods::ThreadGet {
                 id: thread_id.clone(),
-            },
+            }),
         )
         .await,
     );
     assert_eq!(detail.summary.status, ThreadStatus::Error);
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -767,67 +805,90 @@ async fn resubscribe_during_streaming_has_no_stale_delta() {
         &mut raw,
         &WireMessage::Request {
             id: 1,
-            request: Request::ThreadSubscribe {
+            request: Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
-            },
+            }),
         },
     )
     .await;
-    read_until_response(&mut raw, 1).await;
-    loop {
-        let frame = tokio::time::timeout(PATIENCE, read_frame(&mut raw))
-            .await
-            .expect("old stream delta before timeout");
-        if let WireMessage::Event {
-            event: Event::StreamDelta { chunk, .. },
-        } = frame
-            && chunk.contains("before")
-        {
-            break;
+    let first = baseline(read_response(&mut raw, 1).await);
+    // The gate opens right after the harness writes its first chunk, so the
+    // actor may inline it in the baseline or forward it as the next delta —
+    // never both.
+    if let Some(overlay) = &first.overlay {
+        assert_eq!(overlay.kind, DeltaKind::Text);
+        assert_eq!(overlay.text, "before ");
+    } else {
+        loop {
+            let frame = tokio::time::timeout(PATIENCE, read_frame(&mut raw))
+                .await
+                .expect("first stream delta before timeout");
+            if let WireMessage::Event {
+                event:
+                    Event::Thread {
+                        change: ThreadEvent::StreamDelta { chunk, .. },
+                        ..
+                    },
+            } = frame
+            {
+                assert_eq!(chunk, "before ");
+                break;
+            }
         }
     }
     write_frame(
         &mut raw,
         &WireMessage::Request {
             id: 2,
-            request: Request::ThreadSubscribe {
+            request: Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
-            },
+            }),
         },
     )
     .await;
-    read_until_response(&mut raw, 2).await;
+    let second = baseline(read_response(&mut raw, 2).await);
+    assert_ne!(second.subscription_id, first.subscription_id);
+    assert!(second.revision >= first.revision);
+    assert_eq!(
+        second.overlay.map(|overlay| overlay.text).as_deref(),
+        Some("before ")
+    );
     fs::write(format!("{}-0", gate.display()), "go").expect("release first gate");
     fs::write(format!("{}-1", gate.display()), "go").expect("release second gate");
 
-    let mut before_deltas = 0;
+    let mut last_revision = second.revision;
     loop {
         let frame = tokio::time::timeout(PATIENCE, read_frame(&mut raw))
             .await
             .expect("frame before timeout");
-        match frame {
-            WireMessage::Event {
-                event:
-                    Event::StreamDelta {
-                        thread_id: id,
-                        chunk,
-                        ..
-                    },
-            } if id == thread_id => {
-                if chunk == "before " {
-                    before_deltas += 1;
-                }
-            }
-            WireMessage::Event {
-                event: Event::TurnUpserted(turn),
-            } if turn.thread_id == thread_id && turn.status == TurnStatus::Completed => break,
+        let WireMessage::Event {
+            event:
+                Event::Thread {
+                    subscription_id,
+                    revision,
+                    thread_id: id,
+                    change,
+                },
+        } = frame
+        else {
+            continue;
+        };
+        assert_eq!(id, thread_id);
+        assert_eq!(
+            subscription_id, second.subscription_id,
+            "event tagged with the replaced subscription"
+        );
+        assert_eq!(revision, last_revision + 1, "revisions are contiguous");
+        last_revision = revision;
+        match change {
+            ThreadEvent::StreamDelta { chunk, .. } => assert_ne!(
+                chunk, "before ",
+                "replacement baseline replayed a stale stream delta"
+            ),
+            ThreadEvent::TurnUpserted { turn } if turn.status == TurnStatus::Completed => break,
             _ => {}
         }
     }
-    assert_eq!(
-        before_deltas, 1,
-        "replacement baseline replayed a stale stream delta"
-    );
     server.shutdown().await;
 }
 
@@ -844,7 +905,7 @@ async fn unsubscribe_ack_stops_thread_events() {
     let launched = thread(
         rpc_ok(
             &client,
-            Request::ThreadLaunch {
+            Request::ThreadLaunch(methods::ThreadLaunch {
                 thread_id: None,
                 turn_id: None,
                 cwd: work.to_string_lossy().into_owned(),
@@ -855,7 +916,7 @@ async fn unsubscribe_ack_stops_thread_events() {
                 settings: viz_protocol::ThreadSettings::default(),
                 prompt: None,
                 attachments: Vec::new(),
-            },
+            }),
         )
         .await,
     );
@@ -868,9 +929,9 @@ async fn unsubscribe_ack_stops_thread_events() {
         &mut raw,
         &WireMessage::Request {
             id: 1,
-            request: Request::ThreadSubscribe {
+            request: Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
-            },
+            }),
         },
     )
     .await;
@@ -878,9 +939,9 @@ async fn unsubscribe_ack_stops_thread_events() {
         &mut raw,
         &WireMessage::Request {
             id: 2,
-            request: Request::ThreadUnsubscribe {
+            request: Request::ThreadUnsubscribe(methods::ThreadUnsubscribe {
                 id: thread_id.clone(),
-            },
+            }),
         },
     )
     .await;
@@ -888,19 +949,20 @@ async fn unsubscribe_ack_stops_thread_events() {
 
     rpc_ok(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: thread_id.clone(),
             text: "mixed".to_owned(),
             attachments: Vec::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await;
     rpc_ok(
         &client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: thread_id.clone(),
             timeout_ms: Some(10_000),
-        },
+        }),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -913,13 +975,7 @@ async fn unsubscribe_ack_stops_thread_events() {
         };
         if let WireMessage::Event { event } = frame {
             assert!(
-                !matches!(
-                    event,
-                    Event::ThreadLive { .. }
-                        | Event::TurnUpserted(_)
-                        | Event::EntryUpserted { .. }
-                        | Event::StreamDelta { .. }
-                ),
+                !matches!(event, Event::Thread { .. }),
                 "thread event after unsubscribe acknowledgement: {event:?}"
             );
         }
@@ -933,8 +989,12 @@ fn shrink_receive_buffer(stream: &UnixStream) {
 }
 
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one lag workflow reads in order")]
-async fn thread_lag_closes_the_connection() {
+#[expect(
+    clippy::too_many_lines,
+    clippy::wildcard_enum_match_arm,
+    reason = "one lag workflow reads in order and skips unrelated frames"
+)]
+async fn thread_lag_skips_revisions_without_closing() {
     const BATCHES: usize = 40;
     const ENTRIES_PER_BATCH: usize = 30;
     let sandbox = Sandbox::new(true);
@@ -944,7 +1004,7 @@ async fn thread_lag_closes_the_connection() {
     let launched = thread(
         rpc_ok(
             &client,
-            Request::ThreadLaunch {
+            Request::ThreadLaunch(methods::ThreadLaunch {
                 thread_id: None,
                 turn_id: None,
                 cwd: work.to_string_lossy().into_owned(),
@@ -955,7 +1015,7 @@ async fn thread_lag_closes_the_connection() {
                 settings: viz_protocol::ThreadSettings::default(),
                 prompt: None,
                 attachments: Vec::new(),
-            },
+            }),
         )
         .await,
     );
@@ -971,9 +1031,9 @@ async fn thread_lag_closes_the_connection() {
         &mut raw,
         &WireMessage::Request {
             id: 1,
-            request: Request::ThreadSubscribe {
+            request: Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
-            },
+            }),
         },
     )
     .await;
@@ -983,21 +1043,22 @@ async fn thread_lag_closes_the_connection() {
     for _ in 0..BATCHES {
         rpc_ok(
             &client,
-            Request::ThreadSend {
+            Request::ThreadSend(methods::ThreadSend {
                 id: thread_id.clone(),
                 text: format!("entries {ENTRIES_PER_BATCH} 32"),
                 attachments: Vec::new(),
-            },
+                turn_id: None,
+            }),
         )
         .await;
         let outcome = tokio::time::timeout(
             Duration::from_secs(180),
             rpc_ok(
                 &client,
-                Request::ThreadWait {
+                Request::ThreadWait(methods::ThreadWait {
                     id: thread_id.clone(),
                     timeout_ms: Some(120_000),
-                },
+                }),
             ),
         )
         .await
@@ -1015,18 +1076,51 @@ async fn thread_lag_closes_the_connection() {
         );
     }
 
-    let mut buffer = [0_u8; 8192];
-    let closed = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            match raw.read(&mut buffer).await {
-                Ok(0) | Err(_) => return true,
-                Ok(_) => {}
+    // The lagged subscriber skips the dropped revisions; the client sees the
+    // gap and resubscribes that one thread, so the connection stays open.
+    write_frame(
+        &mut raw,
+        &WireMessage::Request {
+            id: 2,
+            request: Request::ThreadGet(methods::ThreadGet {
+                id: thread_id.clone(),
+            }),
+        },
+    )
+    .await;
+    let mut last_revision = None;
+    let mut gaps = 0;
+    let mut answered = false;
+    loop {
+        let patience = if answered {
+            Duration::from_secs(1)
+        } else {
+            PATIENCE
+        };
+        let Ok(frame) = tokio::time::timeout(patience, read_frame(&mut raw)).await else {
+            assert!(answered, "lagged connection stays open and answers");
+            break;
+        };
+        match frame {
+            WireMessage::Event {
+                event: Event::Thread { revision, .. },
+            } => {
+                if let Some(last) = last_revision
+                    && revision != last + 1
+                {
+                    assert!(revision > last, "revisions never go backwards");
+                    gaps += 1;
+                }
+                last_revision = Some(revision);
             }
+            WireMessage::Response { id: 2, result } => {
+                result.expect("thread.get after lag");
+                answered = true;
+            }
+            _ => {}
         }
-    })
-    .await
-    .expect("lagged connection closes");
-    assert!(closed);
+    }
+    assert!(gaps > 0, "the unread subscriber lagged");
     server.shutdown().await;
 }
 
@@ -1036,24 +1130,21 @@ async fn oversized_thread_event_closes_the_connection() {
     let work = sandbox.root().join("work");
     fs::create_dir(&work).expect("create work directory");
     let (server, client) = sandbox.start().await;
-    let launched = thread(
-        rpc_ok(
-            &client,
-            Request::ThreadLaunch {
-                thread_id: None,
-                turn_id: None,
-                cwd: work.to_string_lossy().into_owned(),
-                parent: None,
-                title: None,
-                worktree_branch: None,
-                harness: Some("echo".to_owned()),
-                settings: viz_protocol::ThreadSettings::default(),
-                prompt: None,
-                attachments: Vec::new(),
-            },
-        )
-        .await,
-    );
+    let launched = client
+        .call(methods::ThreadLaunch {
+            thread_id: None,
+            turn_id: None,
+            cwd: work.to_string_lossy().into_owned(),
+            parent: None,
+            title: None,
+            worktree_branch: None,
+            harness: Some("echo".to_owned()),
+            settings: viz_protocol::ThreadSettings::default(),
+            prompt: None,
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("launch thread");
     let thread_id = launched.summary.id;
     let mut raw = UnixStream::connect(&sandbox.socket)
         .await
@@ -1062,20 +1153,21 @@ async fn oversized_thread_event_closes_the_connection() {
         &mut raw,
         &WireMessage::Request {
             id: 1,
-            request: Request::ThreadSubscribe {
+            request: Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
-            },
+            }),
         },
     )
     .await;
     read_until_response(&mut raw, 1).await;
     rpc_ok(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: thread_id,
             text: "churn 1 34000000".to_owned(),
             attachments: Vec::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1093,6 +1185,31 @@ async fn oversized_thread_event_closes_the_connection() {
     .expect("oversized connection closes");
     assert!(closed);
     server.shutdown().await;
+}
+
+async fn read_response(stream: &mut UnixStream, expected: u64) -> Response {
+    loop {
+        let frame = tokio::time::timeout(PATIENCE, read_frame(stream))
+            .await
+            .expect("response before timeout");
+        if let WireMessage::Response { id, result } = frame
+            && id == expected
+        {
+            return result.expect("RPC succeeds");
+        }
+    }
+}
+
+#[expect(
+    clippy::panic,
+    clippy::wildcard_enum_match_arm,
+    reason = "test helper extracts the expected wire variant"
+)]
+fn baseline(response: Response) -> ThreadBaseline {
+    match response {
+        Response::ThreadSubscribed(baseline) => baseline,
+        other => panic!("expected thread subscription, got {other:?}"),
+    }
 }
 
 async fn read_until_response(stream: &mut UnixStream, expected: u64) {

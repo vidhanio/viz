@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use viz_protocol::{
     AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, OptionValue, Patch, Request,
     Response, RpcError, SubscriptionProvider, SubscriptionUsage, ThreadId, ThreadSettings, TurnId,
-    UsageStatus, WaitOutcome,
+    UsageStatus, WaitOutcome, methods,
 };
 use viz_rpc::Client;
 use viz_server::Server;
@@ -64,9 +64,12 @@ impl Daemon {
         let server = Server::start(Some(&self.config))
             .await
             .expect("start server");
-        let client = Client::connect_unix(&self.socket)
+        let client = viz_rpc::RawClient::connect_unix(&self.socket)
             .await
-            .expect("connect client");
+            .expect("connect client")
+            .negotiate()
+            .await
+            .expect("negotiate hello");
         (server, client)
     }
 }
@@ -86,13 +89,13 @@ fn secret_entry(name: &str, path: &Path) -> String {
 async fn rpc_ok(client: &Client, request: Request) -> Response {
     let label = format!("{request:?}");
     client
-        .call(request)
+        .call_raw(request)
         .await
         .unwrap_or_else(|error| panic!("RPC failed for {label}: {error:?}"))
 }
 
 async fn rpc_err(client: &Client, request: Request) -> RpcError {
-    match client.call(request).await {
+    match client.call_raw(request).await {
         Ok(response) => panic!("RPC unexpectedly succeeded: {response:?}"),
         Err(viz_rpc::Error::Rpc(error)) => error,
         Err(error) => panic!("unexpected transport error: {error:?}"),
@@ -100,7 +103,7 @@ async fn rpc_err(client: &Client, request: Request) -> RpcError {
 }
 
 fn launch_request(cwd: &Path) -> Request {
-    Request::ThreadLaunch {
+    Request::ThreadLaunch(methods::ThreadLaunch {
         cwd: cwd.to_string_lossy().into_owned(),
         parent: None,
         thread_id: None,
@@ -111,7 +114,7 @@ fn launch_request(cwd: &Path) -> Request {
         settings: ThreadSettings::default(),
         prompt: None,
         attachments: Vec::new(),
-    }
+    })
 }
 
 async fn launch(client: &Client, cwd: &Path) -> ThreadId {
@@ -125,11 +128,12 @@ async fn launch(client: &Client, cwd: &Path) -> ThreadId {
 async fn send(client: &Client, id: &ThreadId, text: &str) -> TurnId {
     let response = rpc_ok(
         client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: id.clone(),
             text: text.to_owned(),
             attachments: Vec::<AttachmentInput>::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await;
     let Response::Turn(turn) = response else {
@@ -141,10 +145,10 @@ async fn send(client: &Client, id: &ThreadId, text: &str) -> TurnId {
 async fn wait_outcome(client: &Client, id: &ThreadId) -> WaitOutcome {
     let response = rpc_ok(
         client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: id.clone(),
             timeout_ms: Some(20_000),
-        },
+        }),
     )
     .await;
     let Response::Wait { outcome } = response else {
@@ -214,14 +218,14 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
     };
     let updated = match rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: None,
             archived: None,
             unread: None,
             harness: Patch::Unchanged,
             settings: Some(settings.clone()),
-        },
+        }),
     )
     .await
     {
@@ -232,14 +236,14 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
 
     let error = rpc_err(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: None,
             archived: None,
             unread: None,
             harness: Patch::Set("other".to_owned()),
             settings: None,
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::Conflict);
@@ -248,11 +252,11 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
     fs::write(&gate, "go").expect("release gate");
     let response = rpc_ok(
         &client,
-        Request::ThreadWaitTurn {
+        Request::ThreadWaitTurn(methods::ThreadWaitTurn {
             id: thread.clone(),
             turn_id: queued,
             timeout_ms: Some(20_000),
-        },
+        }),
     )
     .await;
     let Response::Wait {
@@ -276,14 +280,14 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
 
     match rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: None,
             archived: None,
             unread: None,
             harness: Patch::Set("other".to_owned()),
             settings: None,
-        },
+        }),
     )
     .await
     {
@@ -333,10 +337,10 @@ async fn idle_waits_do_not_retain_the_harness() {
     for _ in 0..4 {
         let response = rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: thread.clone(),
                 timeout_ms: None,
-            },
+            }),
         )
         .await;
         let Response::Wait { outcome } = response else {
@@ -351,8 +355,11 @@ async fn idle_waits_do_not_retain_the_harness() {
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
-        let Response::Thread(detail) =
-            rpc_ok(&client, Request::ThreadGet { id: thread.clone() }).await
+        let Response::Thread(detail) = rpc_ok(
+            &client,
+            Request::ThreadGet(methods::ThreadGet { id: thread.clone() }),
+        )
+        .await
         else {
             panic!("expected detail");
         };
@@ -369,10 +376,10 @@ async fn idle_waits_do_not_retain_the_harness() {
     let _turn = send(&client, &thread, "restored-by").await;
     let restored = match rpc_ok(
         &client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: thread.clone(),
             timeout_ms: None,
-        },
+        }),
     )
     .await
     {
@@ -393,10 +400,10 @@ async fn idle_waits_do_not_retain_the_harness() {
     let _turn = send(&client, &thread, "session-id").await;
     let after = match rpc_ok(
         &client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: thread.clone(),
             timeout_ms: None,
-        },
+        }),
     )
     .await
     {
@@ -428,8 +435,11 @@ async fn oversized_subscribe_baseline_does_not_start_forwarding() {
     let _turn = send(&client, &thread, "churn 210 180000").await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let Response::Thread(detail) =
-            rpc_ok(&client, Request::ThreadGet { id: thread.clone() }).await
+        let Response::Thread(detail) = rpc_ok(
+            &client,
+            Request::ThreadGet(methods::ThreadGet { id: thread.clone() }),
+        )
+        .await
         else {
             panic!("expected detail");
         };
@@ -443,7 +453,11 @@ async fn oversized_subscribe_baseline_does_not_start_forwarding() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut events = client.subscribe_events().expect("events");
-    let error = rpc_err(&client, Request::ThreadSubscribe { id: thread.clone() }).await;
+    let error = rpc_err(
+        &client,
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread.clone() }),
+    )
+    .await;
     assert_eq!(error.code, ErrorCode::Internal);
     assert!(
         error.message.contains("response could not be sent"),
@@ -461,7 +475,7 @@ async fn oversized_subscribe_baseline_does_not_start_forwarding() {
         };
         let event = event.expect("event stream");
         assert!(
-            matches!(event, Event::ThreadsChanged),
+            !matches!(event, Event::Thread { .. }),
             "thread event forwarded after oversized baseline: {event:?}"
         );
     }
@@ -481,7 +495,11 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
     );
     let daemon = Daemon::new(&extra);
     let (server, client) = daemon.start().await;
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -512,12 +530,14 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
             .as_millis(),
     )
     .expect("timestamp");
-    let remind = |bot: &str, due_at: i64, prompt: &str| Request::BotRemind {
-        bot: bot.to_owned(),
-        due_at,
-        recurrence: None,
-        prompt: prompt.to_owned(),
-        reply_to: None,
+    let remind = |bot: &str, due_at: i64, prompt: &str| {
+        Request::BotRemind(methods::BotRemind {
+            bot: bot.to_owned(),
+            due_at,
+            recurrence: None,
+            prompt: prompt.to_owned(),
+            reply_to: None,
+        })
     };
     let Response::Timer(failing) = rpc_ok(&client, remind("one", now_ms - 3_000, "retry me")).await
     else {
@@ -530,9 +550,9 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
     };
     rpc_ok(
         &client,
-        Request::BotCancelReminder {
+        Request::BotCancelReminder(methods::BotCancelReminder {
             id: canceled.id.clone(),
-        },
+        }),
     )
     .await;
     let Response::Timer(trigger) =
@@ -541,7 +561,11 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         panic!("expected timer");
     };
 
-    let _ = rpc_ok(&client, Request::ThreadGet { id: one.clone() }).await;
+    let _ = rpc_ok(
+        &client,
+        Request::ThreadGet(methods::ThreadGet { id: one.clone() }),
+    )
+    .await;
     let db = daemon.state.join("test/viz.sqlite");
     let mut conn = {
         use sqlx::Connection as _;
@@ -570,7 +594,11 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         .expect("hide home")
         .rows_affected();
     assert_eq!(hidden_rows, 1, "hidden home row");
-    let error = rpc_err(&client, Request::ThreadGet { id: one.clone() }).await;
+    let error = rpc_err(
+        &client,
+        Request::ThreadGet(methods::ThreadGet { id: one.clone() }),
+    )
+    .await;
     assert_eq!(
         error.code,
         ErrorCode::NotFound,
@@ -590,9 +618,9 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
     for _ in 0..500 {
         let Response::Timers { timers: current } = rpc_ok(
             &client,
-            Request::BotReminders {
+            Request::BotReminders(methods::BotReminders {
                 bot: Some("one".to_owned()),
-            },
+            }),
         )
         .await
         else {
@@ -606,8 +634,11 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
         tokio::task::yield_now().await;
     }
     if !timers.iter().any(|timer| timer.id == failing.id) {
-        let Response::Timers { timers: all } =
-            rpc_ok(&client, Request::BotReminders { bot: None }).await
+        let Response::Timers { timers: all } = rpc_ok(
+            &client,
+            Request::BotReminders(methods::BotReminders { bot: None }),
+        )
+        .await
         else {
             panic!("expected all timers");
         };
@@ -645,9 +676,9 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
     assert!(saw_retry, "failed timer was not retried after rollback");
     let Response::Timers { timers } = rpc_ok(
         &client,
-        Request::BotReminders {
+        Request::BotReminders(methods::BotReminders {
             bot: Some("one".to_owned()),
-        },
+        }),
     )
     .await
     else {
@@ -665,12 +696,12 @@ async fn timers_fire_cancel_and_retry_after_failed_enqueue() {
 }
 
 async fn prompt_present(client: &Client, id: &ThreadId, text: &str) -> bool {
-    let Ok(Response::Entries { entries, .. }) = client
-        .call(Request::ThreadEntries {
+    let Ok(Response::Entries(viz_protocol::EntryPage { entries, .. })) = client
+        .call_raw(Request::ThreadEntries(methods::ThreadEntries {
             id: id.clone(),
             cursor: EntryCursor::Latest,
             limit: Some(50),
-        })
+        }))
         .await
     else {
         return false;
@@ -694,7 +725,11 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
     let (server, client) = daemon.start().await;
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -765,11 +800,14 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
     let first_socket = daemon.socket.clone();
     let parent_for_first = home.clone();
     let first = tokio::spawn(async move {
-        let first_client = Client::connect_unix(&first_socket)
+        let first_client = viz_rpc::RawClient::connect_unix(&first_socket)
             .await
-            .expect("first connect");
+            .expect("first connect")
+            .negotiate()
+            .await
+            .expect("negotiate hello");
         let _first_result = first_client
-            .call(Request::AgentSpawn {
+            .call_raw(Request::AgentSpawn(methods::AgentSpawn {
                 parent_id: parent_for_first,
                 prompt: "retry task".to_owned(),
                 title: Some("Retried".to_owned()),
@@ -778,7 +816,7 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
                 harness: None,
                 settings: ThreadSettings::default(),
                 dedup_key: Some("cancel-key".to_owned()),
-            })
+            }))
             .await;
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -788,11 +826,14 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
     let retry_socket = daemon.socket.clone();
     let parent_for_retry = home.clone();
     let retry = tokio::spawn(async move {
-        let retry_client = Client::connect_unix(&retry_socket)
+        let retry_client = viz_rpc::RawClient::connect_unix(&retry_socket)
             .await
-            .expect("retry connect");
+            .expect("retry connect")
+            .negotiate()
+            .await
+            .expect("negotiate hello");
         retry_client
-            .call(Request::AgentSpawn {
+            .call_raw(Request::AgentSpawn(methods::AgentSpawn {
                 parent_id: parent_for_retry,
                 prompt: "retry task".to_owned(),
                 title: Some("Retried".to_owned()),
@@ -801,7 +842,7 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
                 harness: None,
                 settings: ThreadSettings::default(),
                 dedup_key: Some("cancel-key".to_owned()),
-            })
+            }))
             .await
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -817,10 +858,10 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
     let child_id = child.child.thread_id;
     let Response::Wait { outcome } = rpc_ok(
         &client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: child_id.clone(),
             timeout_ms: Some(20_000),
-        },
+        }),
     )
     .await
     else {
@@ -838,9 +879,9 @@ async fn canceled_keyed_spawn_releases_reservation_for_retry() {
     );
     let Response::Children { children } = rpc_ok(
         &client,
-        Request::AgentList {
+        Request::AgentList(methods::AgentList {
             parent_id: home.clone(),
-        },
+        }),
     )
     .await
     else {
@@ -866,7 +907,11 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };
@@ -942,15 +987,17 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let child = |parent: ThreadId, prompt: &'static str| Request::AgentSpawn {
-        parent_id: parent,
-        prompt: prompt.to_owned(),
-        title: Some(prompt.to_owned()),
-        env: None,
-        worktree: viz_protocol::WorktreeMode::Inherit,
-        harness: Some("echo".to_owned()),
-        settings: ThreadSettings::default(),
-        dedup_key: None,
+    let child = |parent: ThreadId, prompt: &'static str| {
+        Request::AgentSpawn(methods::AgentSpawn {
+            parent_id: parent,
+            prompt: prompt.to_owned(),
+            title: Some(prompt.to_owned()),
+            env: None,
+            worktree: viz_protocol::WorktreeMode::Inherit,
+            harness: Some("echo".to_owned()),
+            settings: ThreadSettings::default(),
+            dedup_key: None,
+        })
     };
     for (parent, prompt) in [(&alpha, "alpha child"), (&beta, "beta child")] {
         let Response::Child(child) = rpc_ok(&client, child(parent.clone(), prompt)).await else {
@@ -958,10 +1005,10 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
         };
         let Response::Wait { outcome } = rpc_ok(
             &client,
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: child.child.thread_id,
                 timeout_ms: Some(10_000),
-            },
+            }),
         )
         .await
         else {
@@ -1005,12 +1052,12 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
 }
 
 async fn task_result_present(client: &Client, id: &ThreadId) -> bool {
-    let Ok(Response::Entries { entries, .. }) = client
-        .call(Request::ThreadEntries {
+    let Ok(Response::Entries(viz_protocol::EntryPage { entries, .. })) = client
+        .call_raw(Request::ThreadEntries(methods::ThreadEntries {
             id: id.clone(),
             cursor: EntryCursor::Latest,
             limit: Some(50),
-        })
+        }))
         .await
     else {
         return false;
@@ -1034,7 +1081,12 @@ fn find_usage(
 }
 
 async fn refresh(client: &Client) -> Vec<SubscriptionUsage> {
-    match rpc_ok(client, Request::SubscriptionsRefresh).await {
+    match rpc_ok(
+        client,
+        Request::SubscriptionsRefresh(methods::SubscriptionsRefresh),
+    )
+    .await
+    {
         Response::Subscriptions { subscriptions } => subscriptions,
         other => panic!("expected subscriptions: {other:?}"),
     }
@@ -1250,7 +1302,11 @@ async fn usage_redaction_last_good_and_provider_classifications() {
         !serialized.contains(SENTINEL),
         "sentinel leaked: {serialized}"
     );
-    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(&client, Request::WorkspaceSnapshot).await
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
     else {
         panic!("expected snapshot");
     };

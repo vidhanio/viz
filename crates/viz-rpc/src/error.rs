@@ -2,7 +2,7 @@
 
 use std::{io, sync::Arc};
 
-use viz_protocol::{Refusal, RpcError};
+use viz_protocol::{PROTOCOL_VERSION, Refusal, RpcError, UnexpectedResponse};
 
 /// Result alias using [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -25,6 +25,15 @@ pub enum Error {
     /// The server returned a structured RPC error.
     #[error(transparent)]
     Rpc(#[from] RpcError),
+    /// The server answered a request with another method's response.
+    #[error(transparent)]
+    Unexpected(#[from] UnexpectedResponse),
+    /// The server speaks a different protocol version.
+    #[error("server speaks protocol {server}, expected {PROTOCOL_VERSION}")]
+    VersionMismatch {
+        /// Protocol version reported by the server.
+        server: u32,
+    },
     /// Frame exceeded limits or contained malformed JSON / unexpected wire
     /// messages.
     #[error("protocol error: {0}")]

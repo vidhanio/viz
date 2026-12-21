@@ -16,10 +16,12 @@ use tokio::{
 use viz_client::{
     ClientOptions, ClientState, Endpoint, ExponentialBuilder, SocketPath, WorkspaceClient,
     protocol::{
-        BotInfo, Entry, EntryCursor, EntryData, EntryId, Event, FileEntry, HarnessInfo,
-        HarnessOption, Hello, OptionCategory, OptionChoice, OptionKind, PROTOCOL_VERSION, Prompt,
-        Request, Response, RpcError, ThreadDetail, ThreadId, ThreadStatus, ThreadSummary, TurnId,
-        TurnOrigin, TurnStatus, TurnSummary, WaitOutcome, WorkspaceSnapshot,
+        BotInfo, Entry, EntryCursor, EntryData, EntryId, EntryPage, Event, FileEntry,
+        HarnessCapabilities, HarnessInfo, HarnessOption, HarnessPresence, HarnessProbeState, Hello,
+        OptionCategory, OptionChoice, OptionKind, PROTOCOL_VERSION, Prompt, Request, Response,
+        RpcError, StreamOverlay, SubscriptionId, ThreadBaseline, ThreadDetail, ThreadEvent,
+        ThreadId, ThreadStatus, ThreadSummary, TurnId, TurnOrigin, TurnStatus, TurnSummary,
+        WaitOutcome, WorkspaceSnapshot, methods,
     },
 };
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
@@ -30,6 +32,10 @@ pub struct ThreadData {
     pub detail: ThreadDetail,
     pub entries: Vec<Entry>,
     pub turns: Vec<TurnSummary>,
+    /// In-flight stream inlined into each subscribe baseline.
+    pub overlay: Option<StreamOverlay>,
+    /// Actor revision reported by each subscribe baseline.
+    pub revision: u64,
 }
 
 impl ThreadData {
@@ -38,7 +44,46 @@ impl ThreadData {
             detail: sample_detail(summary),
             entries: Vec::new(),
             turns: Vec::new(),
+            overlay: None,
+            revision: 0,
         }
+    }
+}
+
+/// The subscription a connection minted for one thread, and the revision of
+/// the last thread event it pushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPoint {
+    pub subscription_id: SubscriptionId,
+    pub revision: u64,
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "a brief synchronous lock shared by one test connection and its control handle; never held across .await"
+)]
+type Subscriptions = Arc<std::sync::Mutex<BTreeMap<ThreadId, SyncPoint>>>;
+
+/// Tags `change` with the thread's subscription and its next revision.
+fn next_thread_event(
+    subscriptions: &Subscriptions,
+    thread_id: &ThreadId,
+    change: ThreadEvent,
+) -> Event {
+    let point = subscriptions
+        .lock()
+        .expect("subscriptions lock")
+        .get_mut(thread_id)
+        .map(|point| {
+            point.revision += 1;
+            point.clone()
+        })
+        .expect("thread is subscribed on this connection");
+    Event::Thread {
+        subscription_id: point.subscription_id,
+        revision: point.revision,
+        thread_id: thread_id.clone(),
+        change,
     }
 }
 
@@ -51,7 +96,7 @@ pub struct ServerData {
     pub files: Vec<FileEntry>,
     pub send_result: Result<TurnSummary, RpcError>,
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
-    pub subscribe_events: BTreeMap<ThreadId, Vec<Event>>,
+    pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
     pub send_gate: Option<watch::Receiver<bool>>,
     pub wait_gate: Option<watch::Receiver<bool>>,
     pub unsubscribe_gate: Option<watch::Receiver<bool>>,
@@ -134,6 +179,9 @@ pub fn sample_harness() -> HarnessInfo {
             },
         }],
         commands: Vec::new(),
+        probe_state: HarnessProbeState::Ready,
+        capabilities: HarnessCapabilities::default(),
+        model_thinking: BTreeMap::new(),
     }
 }
 
@@ -176,6 +224,7 @@ pub const fn sample_detail(summary: ThreadSummary) -> ThreadDetail {
         pending_question: None,
         running_turn: None,
         queued_turns: Vec::new(),
+        presence: HarnessPresence::Ready,
     }
 }
 
@@ -234,11 +283,46 @@ pub const fn sample_entry(
 pub struct ConnectionControl {
     events: EventSender,
     close: oneshot::Sender<()>,
+    subscriptions: Subscriptions,
 }
 
 impl ConnectionControl {
+    /// Pushes a workspace-level event.
     pub async fn push(&self, event: Event) {
         self.events.send(event).await.expect("push event");
+    }
+
+    /// Pushes `change` on the thread's current subscription at the next
+    /// revision, like a thread actor would.
+    pub async fn push_thread(&self, thread_id: &ThreadId, change: ThreadEvent) {
+        let event = next_thread_event(&self.subscriptions, thread_id, change);
+        self.push(event).await;
+    }
+
+    /// Pushes `change` tagged with an explicit subscription and revision.
+    pub async fn push_thread_at(
+        &self,
+        thread_id: &ThreadId,
+        point: SyncPoint,
+        change: ThreadEvent,
+    ) {
+        self.push(Event::Thread {
+            subscription_id: point.subscription_id,
+            revision: point.revision,
+            thread_id: thread_id.clone(),
+            change,
+        })
+        .await;
+    }
+
+    /// The thread's current subscription on this connection.
+    pub fn sync_point(&self, thread_id: &ThreadId) -> SyncPoint {
+        self.subscriptions
+            .lock()
+            .expect("subscriptions lock")
+            .get(thread_id)
+            .cloned()
+            .expect("thread is subscribed on this connection")
     }
 
     pub fn disconnect(self) {
@@ -312,10 +396,12 @@ async fn serve_connection(
     tokio::spawn(driver);
     let (mut requests, responder, events) = connection.into_parts();
     let (close_tx, mut close_rx) = oneshot::channel();
+    let subscriptions = Subscriptions::default();
     if ready_tx
         .send(ConnectionControl {
             events: events.clone(),
             close: close_tx,
+            subscriptions: Arc::clone(&subscriptions),
         })
         .is_err()
     {
@@ -333,8 +419,9 @@ async fn serve_connection(
                 }
                 let responder = responder.clone();
                 let events = events.clone();
+                let subscriptions = Arc::clone(&subscriptions);
                 handlers.spawn(async move {
-                    reply(incoming, data, responder, events).await;
+                    reply(incoming, data, responder, events, subscriptions).await;
                 });
             }
             Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
@@ -356,28 +443,36 @@ async fn reply(
     data: ServerData,
     responder: Responder,
     events: EventSender,
+    subscriptions: Subscriptions,
 ) {
     let id = incoming.id;
     let mut follow = Vec::new();
     let result = match incoming.request {
-        Request::Hello { .. } => Ok(Response::Hello(Hello {
+        Request::Hello(methods::Hello { .. }) => Ok(Response::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
             environment: "test".into(),
             version: "0.5.0".into(),
+            server_instance_id: "test-instance".into(),
         })),
-        Request::WorkspaceSnapshot => Ok(Response::WorkspaceSnapshot(data.snapshot.clone())),
-        Request::SubscriptionsRefresh => Ok(Response::Subscriptions {
-            subscriptions: data.snapshot.subscriptions.clone(),
-        }),
-        Request::ThreadGet { id: thread_id } => data.threads.get(&thread_id).map_or_else(
-            || Err(RpcError::not_found("missing thread")),
-            |thread| Ok(Response::Thread(Box::new(thread.detail.clone()))),
-        ),
-        Request::ThreadEntries {
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot) => {
+            Ok(Response::WorkspaceSnapshot(data.snapshot.clone()))
+        }
+        Request::SubscriptionsRefresh(methods::SubscriptionsRefresh) => {
+            Ok(Response::Subscriptions {
+                subscriptions: data.snapshot.subscriptions.clone(),
+            })
+        }
+        Request::ThreadGet(methods::ThreadGet { id: thread_id }) => {
+            data.threads.get(&thread_id).map_or_else(
+                || Err(RpcError::not_found("missing thread")),
+                |thread| Ok(Response::Thread(Box::new(thread.detail.clone()))),
+            )
+        }
+        Request::ThreadEntries(methods::ThreadEntries {
             id: thread_id,
             cursor,
             limit,
-        } => data.threads.get(&thread_id).map_or_else(
+        }) => data.threads.get(&thread_id).map_or_else(
             || Err(RpcError::not_found("missing thread")),
             |thread| {
                 let limit = limit.map_or(data.page_size, |limit| {
@@ -386,36 +481,47 @@ async fn reply(
                 Ok(page_response(thread, cursor, limit))
             },
         ),
-        Request::ThreadSubscribe { id: thread_id } => {
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread_id }) => {
             if let Some(error) = data.subscribe_errors.get(&thread_id) {
                 Err(error.clone())
             } else if let Some(thread) = data.threads.get(&thread_id) {
+                let point = SyncPoint {
+                    subscription_id: SubscriptionId::new(),
+                    revision: thread.revision,
+                };
+                subscriptions
+                    .lock()
+                    .expect("subscriptions lock")
+                    .insert(thread_id.clone(), point.clone());
                 follow = data
                     .subscribe_events
                     .get(&thread_id)
                     .cloned()
-                    .unwrap_or_default();
-                Ok(subscribed_response(thread, data.page_size))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|change| (thread_id.clone(), change))
+                    .collect();
+                Ok(subscribed_response(thread, point, data.page_size))
             } else {
                 Err(RpcError::not_found("missing thread"))
             }
         }
-        Request::ThreadUnsubscribe { .. } => {
+        Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { .. }) => {
             wait_gate(data.unsubscribe_gate.as_ref()).await;
             Ok(Response::Ok)
         }
-        Request::ThreadStop { .. } => Ok(Response::Ok),
-        Request::ThreadSend { .. } => {
+        Request::ThreadStop(methods::ThreadStop { .. }) => Ok(Response::Ok),
+        Request::ThreadSend(methods::ThreadSend { .. }) => {
             wait_gate(data.send_gate.as_ref()).await;
             data.send_result.clone().map(Response::Turn)
         }
-        Request::ThreadWait { .. } => {
+        Request::ThreadWait(methods::ThreadWait { .. }) => {
             wait_gate(data.wait_gate.as_ref()).await;
             Ok(Response::Wait {
                 outcome: WaitOutcome::Timeout,
             })
         }
-        Request::FileBrowse { .. } => Ok(Response::Files {
+        Request::FileBrowse(methods::FileBrowse { .. }) => Ok(Response::Files {
             entries: data.files.clone(),
         }),
         other => Err(RpcError::invalid_input(format!(
@@ -425,7 +531,8 @@ async fn reply(
     if responder.reply(id, result).await.is_err() {
         return;
     }
-    for event in follow {
+    for (thread_id, change) in follow {
+        let event = next_thread_event(&subscriptions, &thread_id, change);
         if events.send(event).await.is_err() {
             break;
         }
@@ -443,23 +550,26 @@ async fn wait_gate(gate: Option<&watch::Receiver<bool>>) {
     let _waited = gate.wait_for(|ready| *ready).await;
 }
 
-fn subscribed_response(thread: &ThreadData, page_size: usize) -> Response {
+fn subscribed_response(thread: &ThreadData, point: SyncPoint, page_size: usize) -> Response {
     let (slice, has_more) = slice_page(&thread.entries, EntryCursor::Latest, page_size);
-    Response::ThreadSubscribed {
+    Response::ThreadSubscribed(ThreadBaseline {
+        subscription_id: point.subscription_id,
+        revision: point.revision,
         detail: Box::new(thread.detail.clone()),
         entries: slice.to_vec(),
         turns: referenced_turns(&thread.turns, slice),
+        overlay: thread.overlay.clone(),
         has_more,
-    }
+    })
 }
 
 fn page_response(thread: &ThreadData, cursor: EntryCursor, limit: usize) -> Response {
     let (slice, has_more) = slice_page(&thread.entries, cursor, limit);
-    Response::Entries {
+    Response::Entries(EntryPage {
         entries: slice.to_vec(),
         turns: referenced_turns(&thread.turns, slice),
         has_more,
-    }
+    })
 }
 
 fn slice_page(entries: &[Entry], cursor: EntryCursor, limit: usize) -> (&[Entry], bool) {

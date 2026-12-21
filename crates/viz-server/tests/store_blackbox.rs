@@ -19,7 +19,7 @@ use common::{
 use viz_protocol::{
     AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, OptionValue, Patch,
     Request, Response, SearchHit, ThreadId, ThreadSettings, ThreadStatus, ToolCall, ToolKind,
-    ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode,
+    ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode, methods,
 };
 
 fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
@@ -33,10 +33,10 @@ fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
 async fn get_attachment(client: &viz_rpc::Client, id: &ThreadId, digest: &str) -> AttachmentData {
     match rpc_ok(
         client,
-        Request::AttachmentGet {
+        Request::AttachmentGet(methods::AttachmentGet {
             thread_id: id.clone(),
             digest: digest.to_owned(),
-        },
+        }),
     )
     .await
     {
@@ -56,11 +56,11 @@ async fn search_scoped(
 ) -> Vec<SearchHit> {
     match rpc_ok(
         client,
-        Request::Search {
+        Request::Search(methods::Search {
             query: query.to_owned(),
             thread_id,
             limit: Some(50),
-        },
+        }),
     )
     .await
     {
@@ -77,19 +77,19 @@ async fn page(
 ) -> (Vec<Entry>, bool, Vec<TurnSummary>) {
     match rpc_ok(
         client,
-        Request::ThreadEntries {
+        Request::ThreadEntries(methods::ThreadEntries {
             id: id.clone(),
             cursor,
             limit: Some(limit),
-        },
+        }),
     )
     .await
     {
-        Response::Entries {
+        Response::Entries(viz_protocol::EntryPage {
             entries,
             turns,
             has_more,
-        } => (entries, has_more, turns),
+        }) => (entries, has_more, turns),
         other => panic!("expected entries: {other:?}"),
     }
 }
@@ -136,7 +136,7 @@ async fn attachments_round_trip_and_cap_boundary() {
 
     let error = rpc_err(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: thread.clone(),
             text: "NO_REPLY".to_owned(),
             attachments: vec![AttachmentInput {
@@ -144,7 +144,8 @@ async fn attachments_round_trip_and_cap_boundary() {
                 mime: "text/plain".to_owned(),
                 data_base64: "not base64!".to_owned(),
             }],
-        },
+            turn_id: None,
+        }),
     )
     .await;
     assert!(matches!(
@@ -156,7 +157,7 @@ async fn attachments_round_trip_and_cap_boundary() {
     let max_encoded = cap.div_ceil(3) * 4;
     let oversized = rpc_err(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: thread.clone(),
             text: "NO_REPLY".to_owned(),
             attachments: vec![AttachmentInput {
@@ -164,7 +165,8 @@ async fn attachments_round_trip_and_cap_boundary() {
                 mime: "application/octet-stream".to_owned(),
                 data_base64: "A".repeat(max_encoded + 1),
             }],
-        },
+            turn_id: None,
+        }),
     )
     .await;
     assert!(matches!(
@@ -175,7 +177,7 @@ async fn attachments_round_trip_and_cap_boundary() {
 
     let over = rpc_err(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: thread.clone(),
             text: "NO_REPLY".to_owned(),
             attachments: vec![attachment(
@@ -183,7 +185,8 @@ async fn attachments_round_trip_and_cap_boundary() {
                 "application/octet-stream",
                 &vec![b'a'; cap + 1],
             )],
-        },
+            turn_id: None,
+        }),
     )
     .await;
     assert!(matches!(
@@ -224,7 +227,7 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
     );
 
     let candidate = ThreadId::new();
-    let request = Request::ThreadLaunch {
+    let request = Request::ThreadLaunch(methods::ThreadLaunch {
         cwd: work.to_string_lossy().into_owned(),
         parent: None,
         thread_id: Some(candidate.clone()),
@@ -235,21 +238,21 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
         settings: ThreadSettings::default(),
         prompt: Some("rollback".to_owned()),
         attachments: vec![attachment("note.txt", "text/plain", b"hello")],
-    };
+    });
     let error = rpc_err(&client, request).await;
     assert_eq!(error.code, ErrorCode::Internal);
     let missing = rpc_err(
         &client,
-        Request::ThreadGet {
+        Request::ThreadGet(methods::ThreadGet {
             id: candidate.clone(),
-        },
+        }),
     )
     .await;
     assert_eq!(missing.code, ErrorCode::NotFound);
 
     let retry = rpc_ok(
         &client,
-        Request::ThreadLaunch {
+        Request::ThreadLaunch(methods::ThreadLaunch {
             cwd: work.to_string_lossy().into_owned(),
             parent: None,
             thread_id: Some(candidate.clone()),
@@ -260,7 +263,7 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
             settings: ThreadSettings::default(),
             prompt: Some("ok".to_owned()),
             attachments: Vec::new(),
-        },
+        }),
     )
     .await;
     let Response::Thread(detail) = retry else {
@@ -276,7 +279,7 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
     let invalid_candidate = ThreadId::new();
     let error = rpc_err(
         &client,
-        Request::ThreadLaunch {
+        Request::ThreadLaunch(methods::ThreadLaunch {
             cwd: work.to_string_lossy().into_owned(),
             parent: None,
             thread_id: Some(invalid_candidate.clone()),
@@ -291,15 +294,15 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
                 mime: "text/plain".to_owned(),
                 data_base64: "not base64!".to_owned(),
             }],
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::InvalidInput);
     let missing = rpc_err(
         &client,
-        Request::ThreadGet {
+        Request::ThreadGet(methods::ThreadGet {
             id: invalid_candidate,
-        },
+        }),
     )
     .await;
     assert_eq!(missing.code, ErrorCode::NotFound);
@@ -313,15 +316,17 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
     fs::create_dir(&work).expect("work");
     let (server, client) = daemon.start().await;
     let parent = launch(&client, &work).await;
-    let request = |index: usize| Request::AgentSpawn {
-        parent_id: parent.clone(),
-        prompt: format!("winner task {index}"),
-        title: Some("Winner".to_owned()),
-        env: None,
-        worktree: WorktreeMode::Inherit,
-        harness: Some("echo".to_owned()),
-        settings: ThreadSettings::default(),
-        dedup_key: Some("race-key".to_owned()),
+    let request = |index: usize| {
+        Request::AgentSpawn(methods::AgentSpawn {
+            parent_id: parent.clone(),
+            prompt: format!("winner task {index}"),
+            title: Some("Winner".to_owned()),
+            env: None,
+            worktree: WorktreeMode::Inherit,
+            harness: Some("echo".to_owned()),
+            settings: ThreadSettings::default(),
+            dedup_key: Some("race-key".to_owned()),
+        })
     };
     let database = daemon.state.join("test/viz.sqlite");
     let mut lock = {
@@ -341,8 +346,8 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
     };
     let left_client = daemon.connect().await;
     let right_client = daemon.connect().await;
-    let left = left_client.call(request(1));
-    let right = right_client.call(request(2));
+    let left = left_client.call_raw(request(1));
+    let right = right_client.call_raw(request(2));
     tokio::pin!(left, right);
     let conflict = |result: Result<Response, viz_rpc::Error>| match result {
         Err(viz_rpc::Error::Rpc(error)) => assert_eq!(error.code, ErrorCode::Conflict),
@@ -378,9 +383,9 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
     let child = winner.child.thread_id;
     let response = match rpc_ok(
         &client,
-        Request::AgentList {
+        Request::AgentList(methods::AgentList {
             parent_id: parent.clone(),
-        },
+        }),
     )
     .await
     {
@@ -409,9 +414,9 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
     assert_eq!(duplicate.child.thread_id, child);
     let response = match rpc_ok(
         &client,
-        Request::AgentList {
+        Request::AgentList(methods::AgentList {
             parent_id: parent.clone(),
-        },
+        }),
     )
     .await
     {
@@ -426,10 +431,10 @@ async fn concurrent_keyed_spawn_returns_single_winner() {
 async fn wait_outcome_thread(client: &viz_rpc::Client, id: &ThreadId) -> WaitOutcome {
     match rpc_ok(
         client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: id.clone(),
             timeout_ms: Some(20_000),
-        },
+        }),
     )
     .await
     {
@@ -460,7 +465,7 @@ async fn deleting_thread_cascades_entries_attachments_children_and_search() {
     assert_ne!(search(&client, "cascade").await.len(), 0);
     let Response::Child(child) = rpc_ok(
         &client,
-        Request::AgentSpawn {
+        Request::AgentSpawn(methods::AgentSpawn {
             parent_id: parent.clone(),
             prompt: "child task".to_owned(),
             title: Some("Child".to_owned()),
@@ -469,7 +474,7 @@ async fn deleting_thread_cascades_entries_attachments_children_and_search() {
             harness: Some("echo".to_owned()),
             settings: ThreadSettings::default(),
             dedup_key: None,
-        },
+        }),
     )
     .await
     else {
@@ -478,26 +483,32 @@ async fn deleting_thread_cascades_entries_attachments_children_and_search() {
     let child_id = child.child.thread_id;
     let _ = completed_answer_from(wait_outcome_thread(&client, &child_id).await);
 
-    let Response::ThreadDeleted(outcome) =
-        rpc_ok(&client, Request::ThreadDelete { id: parent.clone() }).await
+    let Response::ThreadDeleted(outcome) = rpc_ok(
+        &client,
+        Request::ThreadDelete(methods::ThreadDelete { id: parent.clone() }),
+    )
+    .await
     else {
         panic!("expected delete outcome");
     };
     assert_eq!(outcome, viz_protocol::ThreadDeleted::NoWorktree);
     assert_eq!(
-        rpc_err(&client, Request::ThreadGet { id: parent.clone() })
-            .await
-            .code,
+        rpc_err(
+            &client,
+            Request::ThreadGet(methods::ThreadGet { id: parent.clone() })
+        )
+        .await
+        .code,
         ErrorCode::NotFound
     );
     assert_eq!(
         rpc_err(
             &client,
-            Request::ThreadEntries {
+            Request::ThreadEntries(methods::ThreadEntries {
                 id: parent.clone(),
                 cursor: EntryCursor::Latest,
                 limit: Some(10),
-            }
+            })
         )
         .await
         .code,
@@ -506,10 +517,10 @@ async fn deleting_thread_cascades_entries_attachments_children_and_search() {
     assert_eq!(
         rpc_err(
             &client,
-            Request::AttachmentGet {
+            Request::AttachmentGet(methods::AttachmentGet {
                 thread_id: parent.clone(),
                 digest,
-            }
+            })
         )
         .await
         .code,
@@ -518,9 +529,9 @@ async fn deleting_thread_cascades_entries_attachments_children_and_search() {
     assert_eq!(
         rpc_err(
             &client,
-            Request::AgentList {
+            Request::AgentList(methods::AgentList {
                 parent_id: parent.clone(),
-            }
+            })
         )
         .await
         .code,
@@ -530,9 +541,12 @@ async fn deleting_thread_cascades_entries_attachments_children_and_search() {
     let orphan = thread_detail(&client, &child_id).await;
     assert_eq!(orphan.summary.id, child_id);
     assert!(matches!(
-        rpc_err(&client, Request::AgentList { parent_id: parent })
-            .await
-            .code,
+        rpc_err(
+            &client,
+            Request::AgentList(methods::AgentList { parent_id: parent })
+        )
+        .await
+        .code,
         ErrorCode::NotFound
     ));
     server.shutdown().await;
@@ -550,20 +564,20 @@ async fn cross_thread_turns_are_rejected() {
     let turn_b = send_turn(&client, &thread_b, "beta", Vec::new()).await;
     let wait_error = rpc_err(
         &client,
-        Request::ThreadWaitTurn {
+        Request::ThreadWaitTurn(methods::ThreadWaitTurn {
             id: thread_b.clone(),
             turn_id: turn_a.id.clone(),
             timeout_ms: Some(5_000),
-        },
+        }),
     )
     .await;
     assert_eq!(wait_error.code, ErrorCode::NotFound);
     let cancel_error = rpc_err(
         &client,
-        Request::ThreadCancelQueued {
+        Request::ThreadCancelQueued(methods::ThreadCancelQueued {
             id: thread_b.clone(),
             turn_id: turn_a.id.clone(),
-        },
+        }),
     )
     .await;
     assert_eq!(cancel_error.code, ErrorCode::NotFound);
@@ -642,10 +656,10 @@ async fn fifo_queue_single_running_and_queued_cancellation() {
     );
     rpc_ok(
         &client,
-        Request::ThreadCancelQueued {
+        Request::ThreadCancelQueued(methods::ThreadCancelQueued {
             id: thread.clone(),
             turn_id: third.id.clone(),
-        },
+        }),
     )
     .await;
     let detail = thread_detail(&client, &thread).await;
@@ -735,7 +749,11 @@ async fn fts_delete_keeps_ranking_and_cleans_index() {
     assert_ne!(doomed_before.len(), 0);
     assert!(doomed_before.iter().all(|hit| hit.thread_id == doomed));
 
-    rpc_ok(&client, Request::ThreadDelete { id: doomed.clone() }).await;
+    rpc_ok(
+        &client,
+        Request::ThreadDelete(methods::ThreadDelete { id: doomed.clone() }),
+    )
+    .await;
     let after: Vec<_> = search(&client, "survivor")
         .await
         .into_iter()
@@ -762,14 +780,14 @@ async fn thread_update_patch_semantics() {
 
     let response = rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: None,
             archived: None,
             unread: Some(true),
             harness: Patch::Unchanged,
             settings: None,
-        },
+        }),
     )
     .await;
     let Response::Thread(unread) = response else {
@@ -780,14 +798,14 @@ async fn thread_update_patch_semantics() {
 
     let response = rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: None,
             archived: None,
             unread: None,
             harness: Patch::Unchanged,
             settings: None,
-        },
+        }),
     )
     .await;
     let Response::Thread(empty) = response else {
@@ -803,14 +821,14 @@ async fn thread_update_patch_semantics() {
     };
     let response = rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: Some("Patched".to_owned()),
             archived: Some(true),
             unread: Some(true),
             harness: Patch::Clear,
             settings: Some(settings.clone()),
-        },
+        }),
     )
     .await;
     let Response::Thread(patched) = response else {
@@ -825,14 +843,14 @@ async fn thread_update_patch_semantics() {
 
     let response = rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: Some("Again".to_owned()),
             archived: None,
             unread: None,
             harness: Patch::Unchanged,
             settings: None,
-        },
+        }),
     )
     .await;
     let Response::Thread(again) = response else {
@@ -894,42 +912,45 @@ async fn entries_and_search_limits_are_bounded() {
     for limit in [0, 200 + 1] {
         let error = rpc_err(
             &client,
-            Request::ThreadEntries {
+            Request::ThreadEntries(methods::ThreadEntries {
                 id: thread.clone(),
                 cursor: EntryCursor::Latest,
                 limit: Some(limit),
-            },
+            }),
         )
         .await;
         assert_eq!(error.code, ErrorCode::InvalidInput);
         let error = rpc_err(
             &client,
-            Request::Search {
+            Request::Search(methods::Search {
                 query: "needle".to_owned(),
                 thread_id: None,
                 limit: Some(limit),
-            },
+            }),
         )
         .await;
         assert_eq!(error.code, ErrorCode::InvalidInput);
     }
     let response = rpc_ok(
         &client,
-        Request::ThreadEntries {
+        Request::ThreadEntries(methods::ThreadEntries {
             id: thread.clone(),
             cursor: EntryCursor::Latest,
             limit: Some(200),
-        },
+        }),
     )
     .await;
-    assert!(matches!(response, Response::Entries { .. }));
+    assert!(matches!(
+        response,
+        Response::Entries(viz_protocol::EntryPage { .. })
+    ));
     let response = rpc_ok(
         &client,
-        Request::Search {
+        Request::Search(methods::Search {
             query: "needle".to_owned(),
             thread_id: Some(thread),
             limit: Some(200),
-        },
+        }),
     )
     .await;
     assert!(matches!(response, Response::SearchHits { .. }));

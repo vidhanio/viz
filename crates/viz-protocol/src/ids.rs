@@ -1,5 +1,5 @@
-//! Prefixed `UUIDv7` identifiers for threads, turns, entries, questions, and
-//! timers.
+//! Prefixed `UUIDv7` identifiers for threads, turns, entries, questions,
+//! timers, and thread subscriptions.
 
 use std::{fmt, str::FromStr};
 
@@ -185,4 +185,11 @@ define_id!(
     /// (`tmr_<uuidv7>`).
     TimerId,
     "tmr_"
+);
+
+define_id!(
+    /// Unique identifier for one connection's thread subscription
+    /// (`sub_<uuidv7>`).
+    SubscriptionId,
+    "sub_"
 );

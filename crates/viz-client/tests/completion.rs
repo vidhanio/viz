@@ -9,7 +9,7 @@ use support::{
 use tokio::sync::mpsc;
 use viz_client::{
     MentionItem, MentionKind, MentionSources, WorkspaceClient, mention_token,
-    protocol::{FileEntry, FileEntryKind, Request, ThreadId, ThreadSummary},
+    protocol::{FileEntry, FileEntryKind, Request, ThreadId, ThreadSummary, methods},
     rank_mentions, short_thread_id,
 };
 
@@ -287,7 +287,7 @@ async fn complete_mention_browses_files_with_workspace_sources() {
     let browse_paths: Vec<Option<String>> = requested
         .iter()
         .filter_map(|request| {
-            if let Request::FileBrowse { root, path } = request {
+            if let Request::FileBrowse(methods::FileBrowse { root, path }) = request {
                 assert_eq!(root, "/repo");
                 Some(path.clone())
             } else {

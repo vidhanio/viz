@@ -16,8 +16,8 @@ use common::{
     wait_turn,
 };
 use viz_protocol::{
-    ErrorCode, Event, NoticeLevel, Patch, Question, QuestionAnswer, Request, Response,
-    ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome,
+    ErrorCode, Event, NoticeLevel, Patch, Question, QuestionAnswer, Request, Response, ThreadEvent,
+    ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome, methods,
 };
 
 fn waiting_question(outcome: WaitOutcome) -> Question {
@@ -30,10 +30,10 @@ fn waiting_question(outcome: WaitOutcome) -> Question {
 async fn wait_question(client: &viz_rpc::Client, thread: &viz_protocol::ThreadId) -> Question {
     match rpc_ok(
         client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: thread.clone(),
             timeout_ms: Some(10_000),
-        },
+        }),
     )
     .await
     {
@@ -65,7 +65,7 @@ async fn permissions_always_allow_and_forms_reach_the_owner_mid_thread() {
     assert_eq!(message, "Typed values?");
     rpc_ok(
         &client,
-        Request::QuestionAnswer {
+        Request::QuestionAnswer(methods::QuestionAnswer {
             thread_id: thread.clone(),
             request_id: id.clone(),
             answer: QuestionAnswer::Accept {
@@ -75,7 +75,7 @@ async fn permissions_always_allow_and_forms_reach_the_owner_mid_thread() {
                     ("note".to_owned(), serde_json::json!("hello")),
                 ]),
             },
-        },
+        }),
     )
     .await;
     let answer = common::completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await);
@@ -121,7 +121,11 @@ async fn questions_expire_withdraw_and_clear_on_stop() {
     let turn = send_turn(&client, &thread, "question", Vec::new()).await;
     let question = wait_question(&client, &thread).await;
     assert_eq!(question.message(), "Go ahead?");
-    rpc_ok(&client, Request::ThreadStop { id: thread.clone() }).await;
+    rpc_ok(
+        &client,
+        Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
+    )
+    .await;
     let outcome = wait_turn(&client, &thread, &turn.id, 15_000).await;
     assert!(
         matches!(
@@ -164,7 +168,11 @@ async fn cancel_grace_terminates_stubborn_turn_and_next_turn_reopens() {
         Duration::from_secs(10),
     )
     .await;
-    rpc_ok(&client, Request::ThreadStop { id: thread.clone() }).await;
+    rpc_ok(
+        &client,
+        Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
+    )
+    .await;
     let started = tokio::time::Instant::now();
     let outcome = wait_turn(&client, &thread, &turn.id, 15_000).await;
     assert!(
@@ -228,14 +236,14 @@ async fn seeds_exclude_thoughts_tools_and_current_turn() {
     ));
     rpc_ok(
         &client,
-        Request::ThreadUpdate {
+        Request::ThreadUpdate(methods::ThreadUpdate {
             id: thread.clone(),
             title: None,
             archived: None,
             unread: None,
             harness: Patch::Set("relay".to_owned()),
             settings: None,
-        },
+        }),
     )
     .await;
     let next = send_turn(&client, &thread, "next", Vec::new()).await;
@@ -337,7 +345,11 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
     let (server, client) = daemon.start().await;
     let thread = launch(&client, &work).await;
     let mut events = client.subscribe_events().expect("events");
-    rpc_ok(&client, Request::ThreadSubscribe { id: thread.clone() }).await;
+    rpc_ok(
+        &client,
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread.clone() }),
+    )
+    .await;
     let database = daemon.state.join("test/viz.sqlite");
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
         .await
@@ -370,10 +382,10 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
     fs::write(&gate, "go").expect("release held turn");
     let error = rpc_err(
         &client,
-        Request::ThreadWait {
+        Request::ThreadWait(methods::ThreadWait {
             id: thread.clone(),
             timeout_ms: Some(10_000),
-        },
+        }),
     )
     .await;
     assert_eq!(error.code, ErrorCode::Internal);
@@ -399,13 +411,19 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
             .expect("notice before timeout")
             .expect("event channel open");
         match event {
-            Event::Notice {
-                level: NoticeLevel::Error,
-                message,
+            Event::Thread {
+                change:
+                    ThreadEvent::Notice {
+                        level: NoticeLevel::Error,
+                        message,
+                    },
+                ..
             } if message.contains("finish turn") => saw_notice = true,
-            Event::TurnUpserted(turn)
-                if turn.thread_id == thread
-                    && !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) =>
+            Event::Thread {
+                change: ThreadEvent::TurnUpserted { turn },
+                ..
+            } if turn.thread_id == thread
+                && !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) =>
             {
                 terminal_upsert = true;
             }
@@ -413,7 +431,10 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
         }
     }
     while let Ok(event) = events.try_recv() {
-        if let Event::TurnUpserted(turn) = event
+        if let Event::Thread {
+            change: ThreadEvent::TurnUpserted { turn },
+            ..
+        } = event
             && turn.thread_id == thread
             && !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running)
         {
@@ -425,11 +446,12 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
 
     let later = rpc_err(
         &client,
-        Request::ThreadSend {
+        Request::ThreadSend(methods::ThreadSend {
             id: thread.clone(),
             text: "later".to_owned(),
             attachments: Vec::new(),
-        },
+            turn_id: None,
+        }),
     )
     .await;
     assert_eq!(later.code, ErrorCode::Internal);

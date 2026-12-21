@@ -1,23 +1,42 @@
-//! JSON wire protocol, domain types, and prefixed `UUIDv7` identifiers for
-//! `viz`.
+//! JSON wire protocol, typed RPC methods, domain types, and prefixed
+//! `UUIDv7` identifiers for `viz`.
 
-pub mod ids;
-pub mod rpc;
-pub mod types;
+mod entry;
+mod events;
+mod files;
+mod handshake;
+mod harness;
+mod ids;
+pub mod methods;
+mod question;
+mod rpc;
+mod thread;
+mod turn;
+mod usage;
+mod workspace;
 
 pub use crate::{
-    ids::{EntryId, IdError, RequestId, ThreadId, TimerId, TurnId},
-    rpc::{ErrorCode, Event, Request, Response, RpcError, WireMessage},
-    types::{
-        AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind, Entry,
-        EntryCursor, EntryData, FileContent, FileEntry, FileEntryKind, GitBranch, GitTarget,
-        GitWorktree, HarnessInfo, HarnessOption, Hello, MAX_ATTACHMENT_BYTES, NoticeLevel,
-        OptionCategory, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt,
-        Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal,
-        SearchHit, SlashCommand, SubscriptionProvider, SubscriptionUsage, ThreadDeleted,
-        ThreadDetail, ThreadLiveState, ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary,
-        Timer, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnOrigin, TurnOutcome, TurnStatus,
-        TurnSummary, Usage, UsageStatus, UsageWindow, UsageWindowKind, WaitOutcome,
-        WorkspaceSnapshot, WorktreeMode,
+    entry::{
+        AttachmentData, AttachmentInput, AttachmentRef, DeltaKind, Entry, EntryCursor, EntryData,
+        EntryPage, MAX_ATTACHMENT_BYTES, PlanEntry, PlanPriority, PlanStatus, SearchHit,
+        StreamOverlay, ToolCall, ToolDiff, ToolKind, ToolStatus,
     },
+    events::{Event, NoticeLevel, ThreadEvent},
+    files::{FileContent, FileEntry, FileEntryKind, GitBranch, GitTarget, GitWorktree},
+    handshake::{Hello, PROTOCOL_VERSION, Refusal},
+    harness::{
+        HarnessCapabilities, HarnessInfo, HarnessOption, HarnessPresence, HarnessProbeState,
+        OptionCategory, OptionChoice, OptionKind, OptionValue, SlashCommand,
+    },
+    ids::{EntryId, IdError, RequestId, SubscriptionId, ThreadId, TimerId, TurnId},
+    methods::Request,
+    question::{Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption},
+    rpc::{ErrorCode, Method, Response, RpcError, UnexpectedResponse, WireMessage},
+    thread::{
+        ChildSummary, Patch, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadLiveState,
+        ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary, WaitOutcome, WorktreeMode,
+    },
+    turn::{Prompt, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage},
+    usage::{SubscriptionProvider, SubscriptionUsage, UsageStatus, UsageWindow, UsageWindowKind},
+    workspace::{BotInfo, Timer, WorkspaceSnapshot},
 };

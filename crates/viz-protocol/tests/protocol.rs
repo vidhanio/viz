@@ -8,16 +8,25 @@ use serde_json::json;
 use uuid::Uuid;
 use viz_protocol::{
     AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind, Entry,
-    EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind,
-    GitBranch, GitTarget, GitWorktree, HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel,
-    OptionCategory, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt,
-    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request,
-    RequestId, Response, RpcError, SearchHit, SlashCommand, SubscriptionProvider,
-    SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef,
-    ThreadSettings, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind,
-    ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, UsageStatus,
-    UsageWindow, UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    EntryCursor, EntryData, EntryId, EntryPage, ErrorCode, Event, FileContent, FileEntry,
+    FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessInfo,
+    HarnessOption, HarnessPresence, HarnessProbeState, Hello, IdError, NoticeLevel, OptionCategory,
+    OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question,
+    QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request, RequestId,
+    Response, RpcError, SearchHit, SlashCommand, StreamOverlay, SubscriptionId,
+    SubscriptionProvider, SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail,
+    ThreadEvent, ThreadId, ThreadLiveState, ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary,
+    Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
+    TurnStatus, TurnSummary, Usage, UsageStatus, UsageWindow, UsageWindowKind, WaitOutcome,
+    WireMessage, WorkspaceSnapshot, WorktreeMode, methods,
 };
+
+const fn message_method(message: &WireMessage) -> &'static str {
+    match message {
+        WireMessage::Request { request, .. } => request.method(),
+        WireMessage::Response { .. } | WireMessage::Event { .. } => "",
+    }
+}
 
 fn assert_json_roundtrip<T>(value: &T)
 where
@@ -107,6 +116,21 @@ fn sample_harness() -> HarnessInfo {
             name: "compact".into(),
             description: Some("Compact conversation context".into()),
         }],
+        probe_state: HarnessProbeState::Ready,
+        capabilities: HarnessCapabilities {
+            load_session: true,
+            images: true,
+            ..HarnessCapabilities::default()
+        },
+        model_thinking: BTreeMap::from([(
+            "opus".into(),
+            vec![OptionChoice {
+                value: "high".into(),
+                name: "High".into(),
+                description: None,
+                group: None,
+            }],
+        )]),
     }
 }
 
@@ -374,15 +398,25 @@ fn all_requests_responses_and_events_roundtrip() {
 
     let requests = vec![
         (
-            Request::Hello {
+            Request::Hello(methods::Hello {
                 protocol_version: PROTOCOL_VERSION,
-            },
+            }),
             "hello",
         ),
-        (Request::WorkspaceSnapshot, "workspace.snapshot"),
-        (Request::SubscriptionsRefresh, "subscriptions.refresh"),
         (
-            Request::ThreadLaunch {
+            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+            "workspace.snapshot",
+        ),
+        (
+            Request::SubscriptionsRefresh(methods::SubscriptionsRefresh),
+            "subscriptions.refresh",
+        ),
+        (
+            Request::HarnessesRefresh(methods::HarnessesRefresh),
+            "harnesses.refresh",
+        ),
+        (
+            Request::ThreadLaunch(methods::ThreadLaunch {
                 thread_id: None,
                 turn_id: None,
                 cwd: "/repo".into(),
@@ -401,39 +435,40 @@ fn all_requests_responses_and_events_roundtrip() {
                     mime: "text/plain".into(),
                     data_base64: "aGk=".into(),
                 }],
-            },
+            }),
             "thread.launch",
         ),
         (
-            Request::ThreadGet {
+            Request::ThreadGet(methods::ThreadGet {
                 id: thread_id.clone(),
-            },
+            }),
             "thread.get",
         ),
         (
-            Request::ThreadEntries {
+            Request::ThreadEntries(methods::ThreadEntries {
                 id: thread_id.clone(),
                 cursor: EntryCursor::Before { seq: 10 },
                 limit: Some(50),
-            },
+            }),
             "thread.entries",
         ),
         (
-            Request::ThreadSend {
+            Request::ThreadSend(methods::ThreadSend {
                 id: thread_id.clone(),
                 text: "Continue".into(),
                 attachments: Vec::new(),
-            },
+                turn_id: Some(turn_id.clone()),
+            }),
             "thread.send",
         ),
         (
-            Request::ThreadStop {
+            Request::ThreadStop(methods::ThreadStop {
                 id: thread_id.clone(),
-            },
+            }),
             "thread.stop",
         ),
         (
-            Request::ThreadUpdate {
+            Request::ThreadUpdate(methods::ThreadUpdate {
                 id: thread_id.clone(),
                 title: Some("Renamed".into()),
                 archived: Some(false),
@@ -444,77 +479,77 @@ fn all_requests_responses_and_events_roundtrip() {
                     thinking: Some("low".into()),
                     options: options.clone(),
                 }),
-            },
+            }),
             "thread.update",
         ),
         (
-            Request::ThreadMove {
+            Request::ThreadMove(methods::ThreadMove {
                 id: thread_id.clone(),
                 cwd: "/other".into(),
-            },
+            }),
             "thread.move",
         ),
         (
-            Request::ThreadFork {
+            Request::ThreadFork(methods::ThreadFork {
                 id: thread_id.clone(),
                 up_to_seq: Some(4),
                 title: Some("Fork".into()),
                 worktree_branch: Some("fork/work".into()),
-            },
+            }),
             "thread.fork",
         ),
         (
-            Request::ThreadDelete {
+            Request::ThreadDelete(methods::ThreadDelete {
                 id: thread_id.clone(),
-            },
+            }),
             "thread.delete",
         ),
         (
-            Request::ThreadWait {
+            Request::ThreadWait(methods::ThreadWait {
                 id: thread_id.clone(),
                 timeout_ms: Some(30_000),
-            },
+            }),
             "thread.wait",
         ),
         (
-            Request::ThreadWaitTurn {
+            Request::ThreadWaitTurn(methods::ThreadWaitTurn {
                 id: thread_id.clone(),
                 turn_id: turn_id.clone(),
                 timeout_ms: Some(30_000),
-            },
+            }),
             "thread.wait_turn",
         ),
         (
-            Request::ThreadCancelQueued {
+            Request::ThreadCancelQueued(methods::ThreadCancelQueued {
                 id: thread_id.clone(),
                 turn_id,
-            },
+            }),
             "thread.cancel_queued",
         ),
         (
-            Request::ThreadSubscribe {
+            Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
-            },
+            }),
             "thread.subscribe",
         ),
         (
-            Request::ThreadUnsubscribe {
+            Request::ThreadUnsubscribe(methods::ThreadUnsubscribe {
                 id: thread_id.clone(),
-            },
+            }),
             "thread.unsubscribe",
         ),
         (
-            Request::QuestionAnswer {
+            Request::QuestionAnswer(methods::QuestionAnswer {
                 thread_id: thread_id.clone(),
                 request_id: request_id.clone(),
                 answer: QuestionAnswer::Accept {
                     fields: answer_fields,
                 },
-            },
+            }),
             "question.answer",
         ),
         (
-            Request::AgentSpawn {
+            Request::AgentSpawn(methods::AgentSpawn {
                 parent_id: thread_id.clone(),
                 prompt: "Audit".into(),
                 title: Some("Auditor".into()),
@@ -526,117 +561,120 @@ fn all_requests_responses_and_events_roundtrip() {
                     ..ThreadSettings::default()
                 },
                 dedup_key: Some("audit-1".into()),
-            },
+            }),
             "agent.spawn",
         ),
         (
-            Request::AgentList {
+            Request::AgentList(methods::AgentList {
                 parent_id: thread_id.clone(),
-            },
+            }),
             "agent.list",
         ),
         (
-            Request::AgentShow {
+            Request::AgentShow(methods::AgentShow {
                 child: child_ref.clone(),
-            },
+            }),
             "agent.show",
         ),
         (
-            Request::AgentShowLocal {
+            Request::AgentShowLocal(methods::AgentShowLocal {
                 thread_id: thread_id.clone(),
-            },
+            }),
             "agent.show_local",
         ),
         (
-            Request::AgentSend {
+            Request::AgentSend(methods::AgentSend {
                 child: child_ref.clone(),
                 text: "Follow up".into(),
                 attachments: Vec::new(),
-            },
+            }),
             "agent.send",
         ),
         (
-            Request::AgentWait {
+            Request::AgentWait(methods::AgentWait {
                 child: child_ref.clone(),
                 timeout_ms: None,
-            },
+            }),
             "agent.wait",
         ),
         (
-            Request::AgentAnswer {
+            Request::AgentAnswer(methods::AgentAnswer {
                 child: child_ref.clone(),
                 request_id,
                 answer: QuestionAnswer::Decline,
-            },
+            }),
             "agent.answer",
         ),
-        (Request::AgentCancel { child: child_ref }, "agent.cancel"),
         (
-            Request::GitBranches {
+            Request::AgentCancel(methods::AgentCancel { child: child_ref }),
+            "agent.cancel",
+        ),
+        (
+            Request::GitBranches(methods::GitBranches {
                 target: GitTarget::Path {
                     path: "/repo".into(),
                 },
-            },
+            }),
             "git.branches",
         ),
         (
-            Request::GitWorktrees {
+            Request::GitWorktrees(methods::GitWorktrees {
                 target: GitTarget::Path {
                     path: "/repo".into(),
                 },
-            },
+            }),
             "git.worktrees",
         ),
         (
-            Request::FileRead {
+            Request::FileRead(methods::FileRead {
                 root: "/repo".into(),
                 path: "PLAN.md".into(),
                 max_bytes: Some(8192),
-            },
+            }),
             "file.read",
         ),
         (
-            Request::FileBrowse {
+            Request::FileBrowse(methods::FileBrowse {
                 root: "/repo".into(),
                 path: Some("crates".into()),
-            },
+            }),
             "file.browse",
         ),
         (
-            Request::AttachmentGet {
+            Request::AttachmentGet(methods::AttachmentGet {
                 thread_id: thread_id.clone(),
                 digest: "sha256:abc".into(),
-            },
+            }),
             "attachment.get",
         ),
         (
-            Request::Search {
+            Request::Search(methods::Search {
                 query: "tailnet".into(),
                 thread_id: Some(thread_id.clone()),
                 limit: Some(10),
-            },
+            }),
             "search",
         ),
         (
-            Request::BotRemind {
+            Request::BotRemind(methods::BotRemind {
                 bot: "maya".into(),
                 due_at: 1_700_000_100_000,
                 recurrence: Some("0 9 * * *".into()),
                 prompt: "Morning review".into(),
                 reply_to: Some("dm-123".into()),
-            },
+            }),
             "bot.remind",
         ),
         (
-            Request::BotReminders {
+            Request::BotReminders(methods::BotReminders {
                 bot: Some("maya".into()),
-            },
+            }),
             "bot.reminders",
         ),
         (
-            Request::BotCancelReminder {
+            Request::BotCancelReminder(methods::BotCancelReminder {
                 id: timer_id.clone(),
-            },
+            }),
             "bot.cancel_reminder",
         ),
     ];
@@ -653,6 +691,7 @@ fn all_requests_responses_and_events_roundtrip() {
             json!(method),
             "request method wire name"
         );
+        assert_eq!(message_method(&message), method);
     }
 
     let bot = BotInfo {
@@ -692,6 +731,7 @@ fn all_requests_responses_and_events_roundtrip() {
             protocol_version: PROTOCOL_VERSION,
             environment: "local".into(),
             version: "0.5.0".into(),
+            server_instance_id: "0193e5b2-7c1a-7000-8000-000000000001".into(),
         }),
         Response::WorkspaceSnapshot(WorkspaceSnapshot {
             threads: vec![sample_thread_summary()],
@@ -710,18 +750,21 @@ fn all_requests_responses_and_events_roundtrip() {
             pending_question: Some(sample_question()),
             running_turn: Some(sample_running_turn()),
             queued_turns: vec![sample_turn_summary()],
+            presence: HarnessPresence::Ready,
         })),
         Response::ThreadDeleted(ThreadDeleted::Removed {
             path: "/state/worktrees/viz/wave-1a".into(),
         }),
-        Response::Entries {
+        Response::Entries(EntryPage {
             entries: vec![sample_entry(EntryData::Text {
                 text: "Done".into(),
             })],
             turns: vec![sample_turn_summary()],
             has_more: false,
-        },
-        Response::ThreadSubscribed {
+        }),
+        Response::ThreadSubscribed(ThreadBaseline {
+            subscription_id: SubscriptionId::from_uuid(Uuid::from_u128(77)),
+            revision: 12,
             detail: Box::new(ThreadDetail {
                 summary: sample_thread_summary(),
                 available_options: sample_harness().options,
@@ -729,12 +772,21 @@ fn all_requests_responses_and_events_roundtrip() {
                 pending_question: None,
                 running_turn: Some(sample_running_turn()),
                 queued_turns: Vec::new(),
+                presence: HarnessPresence::Opening,
             }),
             entries: vec![sample_entry(EntryData::Text {
                 text: "Done".into(),
             })],
             turns: vec![sample_turn_summary()],
+            overlay: Some(StreamOverlay {
+                entry_id: entry_id.clone(),
+                kind: DeltaKind::Text,
+                text: "Partial".into(),
+            }),
             has_more: true,
+        }),
+        Response::Harnesses {
+            harnesses: vec![sample_harness()],
         },
         Response::Turn(sample_turn_summary()),
         Response::Wait {
@@ -835,35 +887,62 @@ fn all_requests_responses_and_events_roundtrip() {
         });
     }
 
+    let subscription_id = SubscriptionId::from_uuid(Uuid::from_u128(77));
+    let thread_event = |revision, change| Event::Thread {
+        subscription_id: subscription_id.clone(),
+        revision,
+        thread_id: thread_id.clone(),
+        change,
+    };
     let events = vec![
-        Event::ThreadsChanged,
-        Event::ThreadDeleted {
+        Event::ThreadSummaryUpserted(sample_thread_summary()),
+        Event::ThreadRemoved {
             id: thread_id.clone(),
         },
-        Event::EntryUpserted {
-            entry: sample_entry(EntryData::Thought {
-                text: "Thinking".into(),
-            }),
+        Event::HarnessesChanged {
+            harnesses: vec![sample_harness()],
         },
-        Event::TurnUpserted(sample_turn_summary()),
-        Event::StreamDelta {
-            thread_id: thread_id.clone(),
-            entry_id,
-            kind: DeltaKind::Text,
-            chunk: "Hello ".into(),
-        },
-        Event::ThreadLive {
-            thread_id,
-            state: ThreadLiveState::WaitingQuestion {
-                question: sample_question(),
+        Event::WorkspaceInvalidated,
+        thread_event(
+            1,
+            ThreadEvent::EntryUpserted {
+                entry: sample_entry(EntryData::Thought {
+                    text: "Thinking".into(),
+                }),
             },
-            available_options: Some(sample_harness().options),
-            commands: Some(sample_harness().commands),
-        },
-        Event::Notice {
-            level: NoticeLevel::Warning,
-            message: "Harness restarted".into(),
-        },
+        ),
+        thread_event(
+            2,
+            ThreadEvent::TurnUpserted {
+                turn: sample_turn_summary(),
+            },
+        ),
+        thread_event(
+            3,
+            ThreadEvent::StreamDelta {
+                entry_id,
+                kind: DeltaKind::Text,
+                chunk: "Hello ".into(),
+            },
+        ),
+        thread_event(
+            4,
+            ThreadEvent::Live {
+                state: ThreadLiveState::WaitingQuestion {
+                    question: sample_question(),
+                },
+                presence: HarnessPresence::Ready,
+                available_options: Some(sample_harness().options),
+                commands: Some(sample_harness().commands),
+            },
+        ),
+        thread_event(
+            5,
+            ThreadEvent::Notice {
+                level: NoticeLevel::Error,
+                message: "Harness crashed".into(),
+            },
+        ),
         Event::SubscriptionsChanged {
             subscriptions: vec![sample_subscription()],
         },
@@ -958,11 +1037,11 @@ fn entry_cursors_and_settings_patches_roundtrip() {
         EntryCursor::Before { seq: 10 },
         EntryCursor::After { seq: 10 },
     ] {
-        assert_json_roundtrip(&Request::ThreadEntries {
+        assert_json_roundtrip(&Request::ThreadEntries(methods::ThreadEntries {
             id: ThreadId::from_uuid(Uuid::from_u128(1)),
             cursor,
             limit: Some(50),
-        });
+        }));
     }
     for patch in [
         Patch::<String>::Unchanged,
@@ -982,12 +1061,12 @@ fn title_only_thread_update_defaults_settings_to_unchanged() {
         "title": "Renamed",
     }))
     .expect("title-only update parses");
-    let Request::ThreadUpdate {
+    let Request::ThreadUpdate(methods::ThreadUpdate {
         title,
         harness,
         settings,
         ..
-    } = request
+    }) = request
     else {
         panic!("expected thread.update request");
     };
@@ -1020,20 +1099,30 @@ proptest! {
         let timer = TimerId::from_uuid(uuid);
         prop_assert_eq!(TimerId::parse(timer.as_str()), Ok(timer.clone()));
         assert_json_roundtrip(&timer);
+
+        let subscription = SubscriptionId::from_uuid(uuid);
+        prop_assert!(subscription.as_str().starts_with("sub_"));
+        prop_assert_eq!(SubscriptionId::parse(subscription.as_str()), Ok(subscription.clone()));
+        assert_json_roundtrip(&subscription);
     }
 
     #[test]
     fn wire_stream_delta_roundtrips_arbitrary_text(
         thread_bits in any::<u128>(),
         entry_bits in any::<u128>(),
+        revision in any::<u64>(),
         chunk in ".*",
     ) {
         let message = WireMessage::Event {
-            event: Event::StreamDelta {
+            event: Event::Thread {
+                subscription_id: SubscriptionId::from_uuid(Uuid::from_u128(thread_bits ^ 1)),
+                revision,
                 thread_id: ThreadId::from_uuid(Uuid::from_u128(thread_bits)),
-                entry_id: EntryId::from_uuid(Uuid::from_u128(entry_bits)),
-                kind: DeltaKind::ToolOutput,
-                chunk,
+                change: ThreadEvent::StreamDelta {
+                    entry_id: EntryId::from_uuid(Uuid::from_u128(entry_bits)),
+                    kind: DeltaKind::ToolOutput,
+                    chunk,
+                },
             },
         };
         let encoded = serde_json::to_string(&message).expect("encode");
