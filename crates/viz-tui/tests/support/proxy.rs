@@ -28,6 +28,7 @@ pub enum ProxyMethod {
     Unsubscribe,
     Launch,
     Send,
+    Update,
     Answer,
     Attachment,
     Other,
@@ -40,6 +41,7 @@ impl ProxyMethod {
             Request::ThreadUnsubscribe(_) => Self::Unsubscribe,
             Request::ThreadLaunch(_) => Self::Launch,
             Request::ThreadSend(_) => Self::Send,
+            Request::ThreadUpdate(_) => Self::Update,
             Request::QuestionAnswer(_) => Self::Answer,
             Request::AttachmentGet(_) => Self::Attachment,
             _ => Self::Other,
@@ -71,6 +73,7 @@ pub struct Proxy {
     pub socket: PathBuf,
     requests: Arc<Mutex<Vec<Request>>>,
     holds: Holds,
+    request_holds: Holds,
     state: Arc<Mutex<ProxyState>>,
     accept: JoinHandle<()>,
 }
@@ -90,6 +93,7 @@ impl Proxy {
         let real_socket = real_socket.to_path_buf();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let holds = Arc::new(Mutex::new(VecDeque::new()));
+        let request_holds = Arc::new(Mutex::new(VecDeque::new()));
         let state = Arc::new(Mutex::new(ProxyState {
             drop_send_ack: spec.drop_send_ack,
             drop_launch_ack: spec.drop_launch_ack,
@@ -99,15 +103,17 @@ impl Proxy {
         }));
         let accept_requests = Arc::clone(&requests);
         let accept_holds = Arc::clone(&holds);
+        let accept_request_holds = Arc::clone(&request_holds);
         let accept_state = Arc::clone(&state);
         let accept = tokio::spawn(async move {
             while let Ok((client, _address)) = listener.accept().await {
                 let real = real_socket.clone();
                 let requests = Arc::clone(&accept_requests);
                 let holds = Arc::clone(&accept_holds);
+                let request_holds = Arc::clone(&accept_request_holds);
                 let state = Arc::clone(&accept_state);
                 tokio::spawn(async move {
-                    let _ignored = relay(client, real, requests, holds, state).await;
+                    let _ignored = relay(client, real, requests, holds, request_holds, state).await;
                 });
             }
         });
@@ -115,6 +121,7 @@ impl Proxy {
             socket,
             requests,
             holds,
+            request_holds,
             state,
             accept,
         }
@@ -130,6 +137,13 @@ impl Proxy {
             .expect("proxy holds")
             .push_back((method, gate));
     }
+
+    pub fn hold_request_next(&self, method: ProxyMethod, gate: watch::Receiver<bool>) {
+        self.request_holds
+            .lock()
+            .expect("proxy request holds")
+            .push_back((method, gate));
+    }
 }
 
 async fn relay(
@@ -137,6 +151,7 @@ async fn relay(
     real_socket: PathBuf,
     requests: Arc<Mutex<Vec<Request>>>,
     holds: Holds,
+    request_holds: Holds,
     state: Arc<Mutex<ProxyState>>,
 ) -> io::Result<()> {
     let server = UnixStream::connect(real_socket).await?;
@@ -213,6 +228,19 @@ async fn relay(
                         drop(state);
                     }
                     let method = ProxyMethod::of(&request);
+                    let request_gate = if forward {
+                        let mut request_holds = request_holds.lock().expect("request holds");
+                        if request_holds
+                            .front()
+                            .is_some_and(|(wanted, _)| *wanted == method)
+                        {
+                            request_holds.pop_front().map(|(_, gate)| gate)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let gate = {
                         let mut holds = holds.lock().expect("holds");
                         if holds.front().is_some_and(|(wanted, _)| *wanted == method) {
@@ -241,9 +269,17 @@ async fn relay(
                         .expect("encode synthetic error");
                         let _ignored = to_client_tx.send(error);
                     }
-                }
-                if forward {
-                    let _ignored = to_server_tx.send(payload);
+                    if forward {
+                        if let Some(gate) = request_gate {
+                            let output = to_server_tx.clone();
+                            tokio::spawn(async move {
+                                wait_gate(gate).await;
+                                let _ignored = output.send(payload);
+                            });
+                        } else {
+                            let _ignored = to_server_tx.send(payload);
+                        }
+                    }
                 }
             }
             frame = server_frames_rx.recv() => {

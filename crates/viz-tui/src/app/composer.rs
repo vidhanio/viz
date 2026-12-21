@@ -54,27 +54,35 @@ impl App {
         self.composer.set_lines(lines, (row, column));
     }
 
-    pub(crate) fn restore_persisted_composer(&mut self) {
-        let text = self.persisted_text.clone();
+    pub(crate) fn restore_after_local_command(&mut self) -> Vec<Effect> {
+        let text = self
+            .command_base
+            .take()
+            .unwrap_or_else(|| self.persisted_text.clone());
+        let mut effects = Vec::new();
+        if self.persisted_text != text {
+            self.persisted_text.clone_from(&text);
+            effects.push(Effect::Save(text.clone()));
+        }
         let end = text.len();
         self.set_composer(&text, end);
         self.popup = None;
         self.dismissed_popup = None;
+        effects
     }
 
     fn should_skip_save(text: &str) -> bool {
-        if commands::parse(text).is_some() {
-            return true;
-        }
-        text.starts_with('/')
-            && text
-                .lines()
-                .next()
-                .is_some_and(|line| !line.chars().any(char::is_whitespace))
+        !text.contains(['\n', '\r']) && commands::parse(text).is_some()
     }
 
     pub(crate) fn save(&mut self) -> Vec<Effect> {
         let text = self.composer_text();
+        let slash_single = text.starts_with('/') && !text.contains(['\n', '\r']);
+        if !slash_single {
+            self.command_base = None;
+        } else if self.command_base.is_none() {
+            self.command_base = Some(self.persisted_text.clone());
+        }
         if Self::should_skip_save(&text) || self.persisted_text == text {
             return vec![];
         }
@@ -88,11 +96,6 @@ impl App {
         effects
     }
 
-    fn popup_env(&self) -> viz_app::EnvId {
-        self.active()
-            .map_or_else(|| self.env.clone(), |key| key.env.clone())
-    }
-
     pub(crate) fn sync_completion(&mut self, fleet: &FleetState, effects: &mut Vec<Effect>) {
         let text = self.composer_text();
         let caret = self.composer_caret();
@@ -100,7 +103,15 @@ impl App {
         let env = active
             .as_ref()
             .map_or_else(|| self.env.clone(), |key| key.env.clone());
-        let commands = harness_commands(fleet, active.as_ref(), &env);
+        let new_harness = active
+            .is_none()
+            .then(|| {
+                self.new_settings
+                    .get(&env)
+                    .and_then(|settings| settings.harness.clone())
+            })
+            .flatten();
+        let commands = harness_commands(fleet, active.as_ref(), &env, new_harness.as_deref());
         let current = self.popup.take();
         let (next, sync) = crate::popup::sync_popup(
             current,
@@ -126,8 +137,19 @@ impl App {
             return;
         }
         let text = self.composer_text();
-        let env = self.popup_env();
-        let commands = harness_commands(fleet, self.active(), &env);
+        let active = self.active().cloned();
+        let env = active
+            .as_ref()
+            .map_or_else(|| self.env.clone(), |key| key.env.clone());
+        let new_harness = active
+            .is_none()
+            .then(|| {
+                self.new_settings
+                    .get(&env)
+                    .and_then(|settings| settings.harness.clone())
+            })
+            .flatten();
+        let commands = harness_commands(fleet, active.as_ref(), &env, new_harness.as_deref());
         let mut clear = false;
         match self.popup.as_mut() {
             Some(InlinePopup::Slash(slash)) => {
@@ -181,7 +203,14 @@ impl App {
     }
 
     pub(crate) fn popup_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Option<Vec<Effect>> {
-        self.popup.as_ref()?;
+        let popup = self.popup.as_ref()?;
+        let selectable = match popup {
+            InlinePopup::Slash(slash) => !slash.items().is_empty(),
+            InlinePopup::Mention(mention) => !mention.items().is_empty(),
+        };
+        if !selectable && (key.code != Code::Esc || key.modifiers != Mods::NONE) {
+            return None;
+        }
         if key.code == Code::Esc && key.modifiers == Mods::NONE {
             self.dismiss_popup();
             return Some(vec![]);
@@ -267,10 +296,16 @@ impl App {
         self.restore(text);
         self.popup = None;
         self.dismissed_popup = None;
-        let mut effects = if Self::should_skip_save(text) {
-            vec![]
+        let skip = Self::should_skip_save(text);
+        self.command_base = if skip {
+            Some(self.persisted_text.clone())
         } else {
             text.clone_into(&mut self.persisted_text);
+            None
+        };
+        let mut effects = if skip {
+            vec![]
+        } else {
             vec![Effect::Save(text.to_owned())]
         };
         self.sync_completion(fleet, &mut effects);
@@ -297,10 +332,6 @@ impl App {
                 select.append_query(text);
                 vec![]
             }
-            Some(Dialog::Text(dialog)) => {
-                dialog.push_str(text);
-                vec![]
-            }
             None => match self.focus {
                 Focus::Composer => {
                     self.composer.insert_str(text);
@@ -318,7 +349,9 @@ impl App {
 
     pub(crate) fn submit(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let text = self.composer_text();
-        if let Some(parsed) = commands::parse(&text) {
+        if !text.contains(['\n', '\r'])
+            && let Some(parsed) = commands::parse(&text)
+        {
             return self.run_local_command(parsed, fleet);
         }
         let has_text = !text.trim().is_empty();
@@ -328,11 +361,8 @@ impl App {
         }
         self.popup = None;
         self.dismissed_popup = None;
+        self.command_base = None;
         let mut effects = Vec::new();
-        if has_text && Self::should_skip_save(&text) {
-            self.persisted_text.clone_from(&text);
-            effects.push(Effect::Save(text));
-        }
         if let Some(key) = self.active().cloned() {
             if self.in_flight.contains(&key) {
                 self.notice = "send already in progress".into();

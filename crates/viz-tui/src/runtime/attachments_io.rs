@@ -2,7 +2,7 @@
 //! App mirror synchronization.
 
 use std::{
-    io,
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -72,7 +72,10 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             Ok(input) => {
                 let _revision = match target {
                     DraftTarget::Thread(key) => self.drafts.add_attachment(key, input),
-                    DraftTarget::New(env) => self.drafts.add_new_attachment(env, input),
+                    DraftTarget::New(env) => {
+                        let _invalidated = self.launch_ids.remove(env);
+                        self.drafts.add_new_attachment(env, input)
+                    }
                 };
                 self.persist();
                 if self.target_is_current(target) {
@@ -91,7 +94,13 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
     pub(super) fn detach_attachment(&mut self, target: &DraftTarget, index: usize) {
         let revision = match target {
             DraftTarget::Thread(key) => self.drafts.remove_attachment(key, index),
-            DraftTarget::New(env) => self.drafts.remove_new_attachment(env, index),
+            DraftTarget::New(env) => {
+                let revision = self.drafts.remove_new_attachment(env, index);
+                if revision.is_some() {
+                    let _invalidated = self.launch_ids.remove(env);
+                }
+                revision
+            }
         };
         if revision.is_some() {
             self.persist();
@@ -103,15 +112,30 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
 }
 
 fn read_attachment(path: &Path) -> Result<AttachmentInput, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| metadata_error(path, &error))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| path_error(path, &error))?;
+    let metadata = file.metadata().map_err(|error| path_error(path, &error))?;
     if metadata.is_dir() {
         return Err(format!("{} is a directory", path.display()));
+    }
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
     }
     if metadata.len() > MAX_ATTACHMENT_BYTES {
         return Err(too_large(path));
     }
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ATTACHMENT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if size > MAX_ATTACHMENT_BYTES {
         return Err(too_large(path));
@@ -130,7 +154,7 @@ fn read_attachment(path: &Path) -> Result<AttachmentInput, String> {
     })
 }
 
-fn metadata_error(path: &Path, error: &io::Error) -> String {
+fn path_error(path: &Path, error: &io::Error) -> String {
     if error.kind() == io::ErrorKind::NotFound {
         format!("{} not found", path.display())
     } else if error.kind() == io::ErrorKind::PermissionDenied {

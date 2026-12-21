@@ -4,7 +4,7 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{AttachmentInput, FileEntry, SendOutcome, Timer, methods},
+    protocol::{AttachmentInput, FileEntry, SendOutcome, ThreadSummary, Timer, methods},
 };
 
 use super::{
@@ -59,7 +59,7 @@ pub(super) enum Done {
     },
     ThreadUpdated {
         key: ThreadKey,
-        result: Result<(), String>,
+        result: Result<ThreadSummary, String>,
     },
     HarnessesRefreshed {
         env: EnvId,

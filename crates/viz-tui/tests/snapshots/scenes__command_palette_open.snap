@@ -12,7 +12,7 @@ expression: "scene(130, 40, Some(ctrl('p')))"
  REPOSITORIES                │  │         _ => Action::Step,                                                                   │
  ⌄ viz ?1 ●2               ╭ Command palette ─────────────────────────────────────────────────────────╮                        │
   ? Refactor session resolv│                                                                          │                        │
-   ├● @studio Peer review r│   ⌕  ▏                                                      40 matches   │────────────────────────╯
+   ├● @studio Peer review r│   ⌕  ▏                                                      42 matches   │────────────────────────╯
    └· Extract parser state │                                                                          │
      └· Write parser tests │  ─ HELP ──                                                               │
   ● Fix flaky steering test│  ›  Keybindings                                                     F1   │
@@ -27,10 +27,10 @@ expression: "scene(130, 40, Some(ctrl('p')))"
                            │     Choose harness                                               Alt+H   │              ✓ completed
                            │     Custom options                                               Alt+O   │
                            │     Refresh catalog                                              Alt+R   │
+                           │     Attach file                                                  Alt+A   │
+                           │     Remove attachment                                            Alt+D   │
                            │  ─ TAB ──                                                                │
                            │     Close tab                                                   Ctrl+W   │
-                           │     Next tab                                                  Ctrl+Tab   │
-                           │                                                                          │
                            │  ↑ ↓ navigate    Enter select    Esc close                               │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯

@@ -30,7 +30,7 @@ use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{Request, ThreadId, methods},
+    protocol::{Entry, EntryData, Request, ThreadId, methods},
 };
 
 async fn wait_until<F, Fut>(label: &str, mut check: F)
@@ -267,6 +267,30 @@ fn launch_identities(requests: &[Request]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn has_launch_attachment(entries: &[Entry], name: &str) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            entry.data,
+            EntryData::Prompt {
+                ref text,
+                ref attachments,
+                ..
+            } if text == "launch with attachment"
+                && attachments.iter().any(|item| item.name == name)
+        )
+    })
+}
+
+async fn has_attached_launch_thread(daemon: &TestDaemon, keys: &[ThreadKey]) -> bool {
+    for key in keys {
+        let entries = daemon.entries(&key.id).await;
+        if has_launch_attachment(&entries, "launch-attach.txt") {
+            return true;
+        }
+    }
+    false
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_launch_ack_and_unchanged_editor_preserve_launch_identity() -> Result<()> {
     let mut daemon = TestDaemon::start("local").await;
@@ -295,8 +319,10 @@ async fn dropped_launch_ack_and_unchanged_editor_preserve_launch_identity() -> R
             Ok(Ok(text.to_owned()))
         },
     );
-    app.wait_frame(|frame| frame.text.contains("Start a thread"))
-        .await;
+    app.wait_frame(|frame| {
+        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
+    })
+    .await;
     app.type_text("launch once");
     app.key(KeyCode::Enter);
     app.wait_text("new thread:").await;
@@ -325,6 +351,85 @@ async fn dropped_launch_ack_and_unchanged_editor_preserve_launch_identity() -> R
     let identities = launch_identities(&proxy.requests());
     assert_eq!(identities.len(), 2, "dropped launch plus retry");
     assert_eq!(identities[0], identities[1], "retry reuses launch identity");
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_launch_ack_with_attachment_edit_uses_fresh_identity() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            drop_launch_ack: true,
+            ..ProxySpec::default()
+        },
+    );
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let attachment = daemon.work.join("launch-attach.txt");
+    fs::write(&attachment, "attachment payload")?;
+    let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 130, 40);
+    app.wait_frame(|frame| {
+        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
+    })
+    .await;
+    app.type_text("launch with attachment");
+    app.key(KeyCode::Enter);
+    app.wait_text("new thread:").await;
+    wait_until("first dropped launch reached the wire", || {
+        let proxy = &proxy;
+        async move { launch_identities(&proxy.requests()).len() == 1 }
+    })
+    .await;
+
+    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("/attach "))
+        .await;
+    app.type_text(&attachment.display().to_string());
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("📎") && frame.text.contains("launch-attach.txt"))
+        .await;
+    wait_until("new draft attachment persisted", || {
+        let config = client_config.clone();
+        async move { load_drafts(&config).new_attachments(&EnvId::local()).len() == 1 }
+    })
+    .await;
+
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if launch_identities(&proxy.requests()).len() >= 2 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("retry with attachment reached the wire");
+    let identities = launch_identities(&proxy.requests());
+    assert_ne!(
+        identities[0].0, identities[1].0,
+        "attachment edit invalidates the preallocated thread id"
+    );
+    assert_ne!(
+        identities[0].1, identities[1].1,
+        "attachment edit allocates a fresh initial turn id"
+    );
+    let keys = daemon.wait_thread_count(2).await;
+    timeout(PATIENCE, async {
+        loop {
+            if has_attached_launch_thread(&daemon, &keys).await {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("retried launch carried the attachment");
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())

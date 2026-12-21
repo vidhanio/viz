@@ -6,6 +6,8 @@ mod feeds;
 #[cfg(test)]
 mod interaction_tests;
 #[cfg(test)]
+mod review_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,8 +28,8 @@ use viz_app::{
     theme::{Appearance, Roles, Scheme},
 };
 
-use self::feeds::BotTimerStamp;
 pub use self::feeds::bot_handle;
+use self::{commands::ThreadUpdateState, feeds::BotTimerStamp};
 use crate::{
     Effect, LaunchOrigin, Msg,
     attach::AttachmentMeta,
@@ -95,6 +97,8 @@ pub struct App {
     pub(crate) draft_attachments: Vec<AttachmentMeta>,
     pub(crate) new_settings: BTreeMap<EnvId, NewThreadSettings>,
     pub(crate) persisted_text: String,
+    pub(crate) command_base: Option<String>,
+    pub(crate) thread_updates: BTreeMap<ThreadKey, ThreadUpdateState>,
     bot_timers: BTreeMap<(EnvId, String), Vec<Timer>>,
     bot_timers_pending: BTreeMap<(EnvId, String), BotTimerStamp>,
     bot_timers_stamps: BTreeMap<(EnvId, String), BotTimerStamp>,
@@ -134,6 +138,8 @@ impl App {
             draft_attachments: Vec::new(),
             new_settings: BTreeMap::new(),
             persisted_text: String::new(),
+            command_base: None,
+            thread_updates: BTreeMap::new(),
             bot_timers: BTreeMap::new(),
             bot_timers_pending: BTreeMap::new(),
             bot_timers_stamps: BTreeMap::new(),
@@ -302,6 +308,7 @@ impl App {
             }
             Msg::Refresh => {
                 self.refresh(fleet);
+                self.prune_thread_updates(fleet);
                 let mut effects = Vec::new();
                 self.rebuild_popup(fleet);
                 self.refresh_bot_timers(fleet, &mut effects, false);
@@ -311,6 +318,7 @@ impl App {
             Msg::Restore(text) => {
                 self.restore(&text);
                 self.persisted_text.clone_from(&text);
+                self.command_base = None;
                 self.popup = None;
                 self.dismissed_popup = None;
             }
@@ -340,7 +348,11 @@ impl App {
                         let _cleared = self.new_settings.remove(&env);
                         return self.open(&key, fleet);
                     }
-                    Err(error) => self.notice = format!("new thread: {error}"),
+                    Err(error) => {
+                        let effects = self.restore_after_local_command();
+                        self.notice = format!("new thread: {error}");
+                        return effects;
+                    }
                 }
             }
             Msg::WorkspaceCwd(cwd) => {
@@ -355,10 +367,7 @@ impl App {
                 query,
                 result,
             } => self.mention_files_loaded(request_id, &env, &root, &query, result, fleet),
-            Msg::ThreadUpdated { result, .. } => match result {
-                Ok(()) => self.notice = "settings updated".into(),
-                Err(error) => self.notice = format!("update failed: {error}"),
-            },
+            Msg::ThreadUpdated { key, result } => return self.thread_updated(&key, result),
             Msg::HarnessesRefreshed { env, result } => match result {
                 Ok(()) => self.notice = format!("catalog refreshed · @{env}"),
                 Err(error) => self.notice = format!("catalog refresh: {error}"),

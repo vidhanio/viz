@@ -1,9 +1,9 @@
 use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use viz_app::actions::Action::{
-    self, CloseTab, EditInEditor, LoadOlder, NewThread, NextTab, OpenCommandPalette,
-    OpenHarnessPicker, OpenKeybindings, OpenModelPicker, OpenOptionsPicker, OpenThinkingPicker,
-    Quit, RefreshCatalog, StopTurn, SubmitPrompt, ToggleContextPanel, ToggleExpanded,
-    ToggleSidebar,
+    self, AttachFile, CloseTab, DetachFile, EditInEditor, LoadOlder, NewThread, NextTab,
+    OpenCommandPalette, OpenHarnessPicker, OpenKeybindings, OpenModelPicker, OpenOptionsPicker,
+    OpenThinkingPicker, Quit, RefreshCatalog, StopTurn, SubmitPrompt, ToggleContextPanel,
+    ToggleExpanded, ToggleSidebar,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +91,8 @@ pub static ACTIONS: &[Binding] = &[
         Shared(OpenOptionsPicker),
     ),
     Binding::new(Code::Char('r'), Mods::ALT, "Alt+R", Shared(RefreshCatalog)),
+    Binding::new(Code::Char('a'), Mods::ALT, "Alt+A", Shared(AttachFile)),
+    Binding::new(Code::Char('d'), Mods::ALT, "Alt+D", Shared(DetachFile)),
     Binding::new(Code::Char('1'), Mods::ALT, "Alt+1", Tab(0)),
     Binding::new(Code::Char('2'), Mods::ALT, "Alt+2", Tab(1)),
     Binding::new(Code::Char('3'), Mods::ALT, "Alt+3", Tab(2)),

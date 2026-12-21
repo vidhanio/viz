@@ -1,7 +1,7 @@
 use crossterm::event::Event;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{FileEntry, SendOutcome, Timer},
+    protocol::{FileEntry, SendOutcome, ThreadSummary, Timer},
 };
 
 use crate::{Geometry, attach::AttachmentMeta, effect::LaunchOrigin};
@@ -59,7 +59,7 @@ pub enum Msg {
     /// Typed completion for one `thread.update` settings RPC.
     ThreadUpdated {
         key: ThreadKey,
-        result: Result<(), String>,
+        result: Result<ThreadSummary, String>,
     },
     /// Typed completion for one harness catalog refresh.
     HarnessesRefreshed {

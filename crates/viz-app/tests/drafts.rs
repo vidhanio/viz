@@ -92,6 +92,24 @@ fn edits_bump_revision_and_preserve_attachments() {
 }
 
 #[test]
+fn new_draft_attachments_survive_text_edits_and_removal() {
+    let mut drafts = Drafts::new();
+    let env = EnvId::local();
+    let _attached = drafts.add_new_attachment(&env, attachment("shot.png"));
+    let _edited = drafts.set_new_text(&env, "look at this");
+    assert_eq!(drafts.new_text(&env), "look at this");
+    assert_eq!(drafts.new_attachments(&env).len(), 1);
+    assert_eq!(drafts.new_attachments(&env)[0].name, "shot.png");
+    let removed = drafts
+        .remove_new_attachment(&env, 0)
+        .expect("new attachment removed");
+    assert!(removed > 0);
+    assert_eq!(drafts.new_text(&env), "look at this");
+    assert_eq!(drafts.new_attachments(&env).len(), 0);
+    assert!(drafts.remove_new_attachment(&env, 9).is_none());
+}
+
+#[test]
 fn ack_is_revision_checked_so_edits_during_send_are_preserved() {
     let mut drafts = Drafts::new();
     let thread = key("local", 1);

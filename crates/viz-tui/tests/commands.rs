@@ -13,7 +13,8 @@ use std::{fs, path::Path, time::Duration};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
 use support::{
-    PATIENCE, Proxy, ProxySpec, TestDaemon, TuiHarness, load_drafts, write_client_config,
+    PATIENCE, Proxy, ProxySpec, TestDaemon, TuiHarness, load_drafts, proxy::ProxyMethod,
+    write_client_config,
 };
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
@@ -139,6 +140,27 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
     app.wait_frame(|frame| frame.text.contains("is a directory"))
         .await;
     assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+
+    #[cfg(unix)]
+    {
+        let fifo = daemon.work.join("blocked.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success(), "create fifo fixture");
+        app.paste(&format!("/attach {}", fifo.display()));
+        app.key(KeyCode::Enter);
+        app.wait_frame(|frame| frame.text.contains("is not a regular file"))
+            .await;
+        assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+        if Path::new("/dev/zero").exists() {
+            app.paste("/attach /dev/zero");
+            app.key(KeyCode::Enter);
+            app.wait_frame(|frame| {
+                frame.text.contains("/dev/zero") && frame.text.contains("is not a regular file")
+            })
+            .await;
+            assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+        }
+    }
 
     let oversized = daemon.work.join("oversized.bin");
     let file = fs::File::create(&oversized)?;
@@ -436,6 +458,102 @@ async fn new_thread_composer_applies_pending_settings_on_launch() -> Result<()> 
         .await;
     app.wait_frame(|frame| frame.text.contains("echo: launch with pending settings"))
         .await;
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rapid_picker_selections_serialize_and_both_survive() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Delayed updates", Some("seed"))
+        .await;
+    daemon.wait_entry_text(&thread, "echo: seed").await;
+    daemon
+        .wait_thread(&thread, "seed idle", |detail| {
+            detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
+        })
+        .await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(&daemon.socket, root.path(), ProxySpec::default());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    proxy.hold_request_next(ProxyMethod::Update, gate_rx);
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(
+        client_config,
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+
+    app.paste("/model");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Choose model"))
+        .await;
+    app.type_text("Deep");
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadUpdate(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first update request reached proxy");
+
+    app.key_mod(KeyCode::Char('o'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("Custom options"))
+        .await;
+    app.type_text("Verbose");
+    app.key(KeyCode::Enter);
+    app.key(KeyCode::Esc);
+    sleep(Duration::from_millis(120)).await;
+    let update_requests = |proxy: &Proxy| {
+        proxy
+            .requests()
+            .iter()
+            .filter(|request| matches!(request, Request::ThreadUpdate(_)))
+            .count()
+    };
+    assert_eq!(
+        update_requests(&proxy),
+        1,
+        "rapid second selection is queued behind the in-flight update"
+    );
+
+    let _ignored = gate_tx.send(true);
+    wait_thread_options(&daemon, &thread, |options| {
+        options.get("verbose") == Some(&OptionValue::Boolean(true))
+    })
+    .await;
+    let detail = daemon.thread(&thread).await;
+    assert_eq!(detail.summary.settings.model.as_deref(), Some("deep"));
+    assert_eq!(
+        detail.summary.settings.options.get("verbose"),
+        Some(&OptionValue::Boolean(true))
+    );
+    timeout(PATIENCE, async {
+        loop {
+            if update_requests(&proxy) == 2 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queued update reached the wire");
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())

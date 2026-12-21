@@ -4449,6 +4449,7 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "resvg",
+ "rustix",
  "serde_json",
  "shlex",
  "tempfile",

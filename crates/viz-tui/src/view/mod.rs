@@ -238,7 +238,8 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
         geometry.context_rect = panels.right;
     }
     app.status(frame, status, fleet);
-    if app.dialogs.top().is_none()
+    if app.focus == Focus::Composer
+        && app.dialogs.top().is_none()
         && let Some(popup) = app.popup.as_ref()
     {
         popup::render_popup(frame, popup, composer, ink);

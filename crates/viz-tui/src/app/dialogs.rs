@@ -8,14 +8,9 @@ use super::App;
 use crate::{
     Effect,
     dialog::{Choice, Dialog},
-    pickers::PickerAction,
 };
 
 impl App {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one modal key router handles every bounded dialog variant"
-    )]
     pub(super) fn dialog_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
         match self.dialogs.current() {
             Some(Dialog::Form(form)) => {
@@ -65,34 +60,6 @@ impl App {
                     return vec![];
                 };
                 self.dispatch_picker_action(action, fleet)
-            }
-            Some(Dialog::Text(text)) => {
-                if key.code == Code::Esc {
-                    self.dialogs.pop();
-                    return vec![];
-                }
-                match (key.code, key.modifiers) {
-                    (Code::Enter, _) => {
-                        let Some(value) = text.submit() else {
-                            return vec![];
-                        };
-                        let target = text.target.clone();
-                        let id = text.option_id.clone();
-                        self.dispatch_picker_action(
-                            PickerAction::ChooseOption { target, id, value },
-                            fleet,
-                        )
-                    }
-                    (Code::Backspace, _) => {
-                        text.backspace();
-                        vec![]
-                    }
-                    (Code::Char(ch), _) if !ch.is_control() => {
-                        text.push_str(&ch.to_string());
-                        vec![]
-                    }
-                    _ => vec![],
-                }
             }
             Some(Dialog::Help(select)) => {
                 if key.code == Code::Esc || key.code == Code::Enter {

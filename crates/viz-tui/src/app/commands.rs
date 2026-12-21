@@ -5,7 +5,7 @@ use viz_app::{
     commands::{LocalCommand, ParsedCommand},
     protocol::{
         HarnessInfo, HarnessOption, HarnessProbeState, Knowledge, OptionValue, Patch,
-        ThreadSettings, ThreadStatus,
+        ThreadSettings, ThreadStatus, ThreadSummary,
     },
 };
 
@@ -13,7 +13,7 @@ use super::{App, LaunchOrigin, connected};
 use crate::{
     Effect,
     attach::AttachmentMeta,
-    dialog::{Dialog, SelectDialog, TextDialog},
+    dialog::{Dialog, SelectDialog},
     pickers::{
         DraftTarget, NewThreadSettings, PickerAction, attachment_picker_items, effective_harness,
         effective_model, harness_picker_items, model_picker_items, option_choice_items,
@@ -27,6 +27,19 @@ struct TargetSnapshot {
     live_options: Vec<HarnessOption>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingThreadUpdate {
+    pub(crate) harness: Patch<String>,
+    pub(crate) settings: ThreadSettings,
+}
+
+#[derive(Debug, Default)]
+pub struct ThreadUpdateState {
+    pub(crate) accepted: Option<ThreadSummary>,
+    pub(crate) desired: Option<PendingThreadUpdate>,
+    pub(crate) inflight: Option<PendingThreadUpdate>,
+}
+
 impl App {
     pub(crate) fn run_local_command(
         &mut self,
@@ -37,56 +50,60 @@ impl App {
         match parsed.command {
             LocalCommand::New => self.run_new_command(args.trim(), fleet),
             LocalCommand::Model => {
-                self.restore_persisted_composer();
+                let mut effects = self.restore_after_local_command();
                 let target = self.current_target();
-                self.open_model_picker(&target, fleet)
+                effects.extend(self.open_model_picker(&target, fleet));
+                effects
             }
             LocalCommand::Thinking => {
-                self.restore_persisted_composer();
+                let mut effects = self.restore_after_local_command();
                 let target = self.current_target();
-                self.open_thinking_picker(&target, fleet)
+                effects.extend(self.open_thinking_picker(&target, fleet));
+                effects
             }
             LocalCommand::Attach => {
-                self.restore_persisted_composer();
+                let mut effects = self.restore_after_local_command();
                 let path = single_arg(&args);
                 if path.is_empty() {
                     self.notice =
                         "attach: usage /attach <path> · relative to the thread working directory"
                             .into();
-                    return vec![];
+                    return effects;
                 }
                 let target = self.current_target();
-                vec![Effect::AttachFile { target, path }]
+                effects.push(Effect::AttachFile { target, path });
+                effects
             }
             LocalCommand::Detach => {
-                self.restore_persisted_composer();
+                let mut effects = self.restore_after_local_command();
                 let arg = single_arg(&args);
-                self.detach_command(&arg)
+                effects.extend(self.detach_command(&arg));
+                effects
             }
         }
     }
 
     fn run_new_command(&mut self, prompt: &str, fleet: &FleetState) -> Vec<Effect> {
-        self.set_composer("", 0);
-        self.popup = None;
-        self.dismissed_popup = None;
+        let mut effects = self.restore_after_local_command();
         if prompt.is_empty() {
-            return self.create_empty_thread(fleet);
+            effects.extend(self.create_empty_thread(fleet));
+            return effects;
         }
         if self.launching.is_some() {
             self.notice = "new thread launch already in progress".into();
-            return vec![];
+            return effects;
         }
         if !connected(fleet, &self.env) {
             self.notice = format!("new thread: @{} is disconnected", self.env);
-            return vec![];
+            return effects;
         }
         self.launching = Some(LaunchOrigin::NewThread);
         self.scroll = 0;
-        vec![Effect::LaunchNew {
+        effects.push(Effect::LaunchNew {
             env: self.env.clone(),
             prompt: prompt.to_owned(),
-        }]
+        });
+        effects
     }
 
     pub(super) fn detach_from_action(&mut self) -> Vec<Effect> {
@@ -141,14 +158,28 @@ impl App {
                     .thread(key)
                     .map(|view| view.detail().summary.clone())
                     .or_else(|| fleet.summary(key).cloned());
-                let (harness, settings) = summary.map_or_else(
+                let live_harness = summary.as_ref().and_then(|summary| summary.harness.clone());
+                let (mut harness, mut settings) = summary.map_or_else(
                     || (None, ThreadSettings::default()),
                     |summary| (summary.harness, summary.settings),
                 );
-                let live_options = fleet
+                if let Some(state) = self.thread_updates.get(key) {
+                    if let Some(accepted) = &state.accepted {
+                        harness.clone_from(&accepted.harness);
+                        settings.clone_from(&accepted.settings);
+                    }
+                    if let Some(desired) = &state.desired {
+                        harness = desired.harness.clone().apply(harness);
+                        settings.clone_from(&desired.settings);
+                    }
+                }
+                let mut live_options = fleet
                     .thread(key)
                     .map(|view| view.detail().available_options.clone())
                     .unwrap_or_default();
+                if harness != live_harness {
+                    live_options.clear();
+                }
                 TargetSnapshot {
                     harness,
                     settings,
@@ -270,26 +301,6 @@ impl App {
         vec![]
     }
 
-    fn open_text_option(
-        &mut self,
-        target: &DraftTarget,
-        id: &str,
-        fleet: &FleetState,
-    ) -> Vec<Effect> {
-        let snapshot = self.target_snapshot(target, fleet);
-        let harnesses = Self::env_harnesses(fleet, target.env());
-        let harness = effective_harness(harnesses, snapshot.harness.as_deref());
-        let name = harness
-            .and_then(|info| info.options.iter().find(|option| option.id == id))
-            .map_or_else(|| id.to_owned(), |option| option.name.clone());
-        self.dialogs.push(Dialog::Text(TextDialog::new(
-            target.clone(),
-            id.to_owned(),
-            &name,
-        )));
-        vec![]
-    }
-
     pub(crate) fn dispatch_picker_action(
         &mut self,
         action: PickerAction,
@@ -315,9 +326,6 @@ impl App {
             }
             PickerAction::OpenOptionChoices { target, id } => {
                 self.open_option_choices(&target, &id, fleet)
-            }
-            PickerAction::OpenTextOption { target, id } => {
-                self.open_text_option(&target, &id, fleet)
             }
             PickerAction::ChooseHarness { target, harness } => {
                 self.dialogs.pop();
@@ -371,21 +379,25 @@ impl App {
             | HarnessProbeState::Ready
             | HarnessProbeState::Stale { .. } => {}
         }
+        let snapshot = self.target_snapshot(&target, fleet);
+        let current =
+            effective_harness(harnesses, snapshot.harness.as_deref()).map(|info| info.id.as_str());
+        if current == Some(harness) {
+            return vec![];
+        }
         match target {
             DraftTarget::Thread(key) => {
-                let snapshot = self.target_snapshot(&DraftTarget::Thread(key.clone()), fleet);
-                if snapshot.harness.as_deref() == Some(harness) {
-                    return vec![];
-                }
                 if thread_busy(fleet, &key) {
                     self.notice = "cannot switch harness while the thread is active".into();
                     return vec![];
                 }
-                vec![Effect::UpdateThread {
-                    key,
-                    harness: Patch::Set(harness.to_owned()),
-                    settings: ThreadSettings::default(),
-                }]
+                self.submit_thread_update(
+                    &key,
+                    PendingThreadUpdate {
+                        harness: Patch::Set(harness.to_owned()),
+                        settings: ThreadSettings::default(),
+                    },
+                )
             }
             DraftTarget::New(env) => {
                 let pending = self.new_settings.entry(env).or_default();
@@ -438,11 +450,13 @@ impl App {
         let DraftTarget::Thread(key) = target else {
             return vec![];
         };
-        vec![Effect::UpdateThread {
-            key,
-            harness: Patch::Unchanged,
-            settings,
-        }]
+        self.submit_thread_update(
+            &key,
+            PendingThreadUpdate {
+                harness: Patch::Unchanged,
+                settings,
+            },
+        )
     }
 
     fn apply_thinking(
@@ -465,11 +479,13 @@ impl App {
         let DraftTarget::Thread(key) = target else {
             return vec![];
         };
-        vec![Effect::UpdateThread {
-            key,
-            harness: Patch::Unchanged,
-            settings,
-        }]
+        self.submit_thread_update(
+            &key,
+            PendingThreadUpdate {
+                harness: Patch::Unchanged,
+                settings,
+            },
+        )
     }
 
     fn apply_option(
@@ -493,11 +509,99 @@ impl App {
         let DraftTarget::Thread(key) = target else {
             return vec![];
         };
+        self.submit_thread_update(
+            &key,
+            PendingThreadUpdate {
+                harness: Patch::Unchanged,
+                settings,
+            },
+        )
+    }
+
+    fn submit_thread_update(
+        &mut self,
+        key: &ThreadKey,
+        request: PendingThreadUpdate,
+    ) -> Vec<Effect> {
+        let state = self.thread_updates.entry(key.clone()).or_default();
+        if state.desired.as_ref() == Some(&request) {
+            return vec![];
+        }
+        state.desired = Some(request.clone());
+        if state.inflight.is_some() {
+            return vec![];
+        }
+        state.inflight = Some(request.clone());
         vec![Effect::UpdateThread {
-            key,
-            harness: Patch::Unchanged,
-            settings,
+            key: key.clone(),
+            harness: request.harness,
+            settings: request.settings,
         }]
+    }
+
+    pub(crate) fn thread_updated(
+        &mut self,
+        key: &ThreadKey,
+        result: Result<ThreadSummary, String>,
+    ) -> Vec<Effect> {
+        match result {
+            Ok(summary) => {
+                self.notice = "settings updated".into();
+                let Some(state) = self.thread_updates.get_mut(key) else {
+                    return vec![];
+                };
+                state.accepted = Some(summary.clone());
+                let _completed = state.inflight.take();
+                let Some(desired) = state.desired.clone() else {
+                    return vec![];
+                };
+                let next_harness = match &desired.harness {
+                    Patch::Set(id) if summary.harness.as_deref() == Some(id.as_str()) => {
+                        Patch::Unchanged
+                    }
+                    Patch::Set(_) | Patch::Unchanged | Patch::Clear => desired.harness.clone(),
+                };
+                let target_harness = next_harness.clone().apply(summary.harness.clone());
+                if target_harness == summary.harness && desired.settings == summary.settings {
+                    state.desired = None;
+                    return vec![];
+                }
+                let next = PendingThreadUpdate {
+                    harness: next_harness,
+                    settings: desired.settings,
+                };
+                state.desired = Some(next.clone());
+                state.inflight = Some(next.clone());
+                vec![Effect::UpdateThread {
+                    key: key.clone(),
+                    harness: next.harness,
+                    settings: next.settings,
+                }]
+            }
+            Err(error) => {
+                let _removed = self.thread_updates.remove(key);
+                self.notice = format!("update failed: {error}");
+                vec![]
+            }
+        }
+    }
+
+    pub(crate) fn prune_thread_updates(&mut self, fleet: &FleetState) {
+        self.thread_updates.retain(|key, state| {
+            if state.inflight.is_some() || state.desired.is_some() {
+                return true;
+            }
+            let Some(summary) = fleet
+                .thread(key)
+                .map(|view| &view.detail().summary)
+                .or_else(|| fleet.summary(key))
+            else {
+                return false;
+            };
+            state.accepted.as_ref().is_some_and(|accepted| {
+                accepted.harness != summary.harness || accepted.settings != summary.settings
+            })
+        });
     }
 
     pub(crate) fn launch_settings(

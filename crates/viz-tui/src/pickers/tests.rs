@@ -10,8 +10,9 @@ use viz_app::{
 
 use super::{
     DraftTarget, NewThreadSettings, PickerAction, attachment_picker_items, effective_harness,
-    effective_model, harness_picker_items, model_picker_items, option_choice_items,
-    option_picker_items, probe_badge, thinking_picker_items,
+    effective_model, harness_picker_items, model_option_in, model_picker_items,
+    option_choice_items, option_picker_items, probe_badge, thinking_choices, thinking_option_in,
+    thinking_picker_items,
 };
 use crate::attach::AttachmentMeta;
 
@@ -270,6 +271,10 @@ fn model_picker_shows_descriptions_default_and_subpickers() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers known, unsupported, unknown, and live thinking pickers"
+)]
 fn thinking_picker_handles_known_unsupported_unknown_and_live_options() {
     let harness = harness("echo", "Echo", HarnessProbeState::Ready);
     let target = target();
@@ -317,15 +322,26 @@ fn thinking_picker_handles_known_unsupported_unknown_and_live_options() {
             }
     }));
 
-    let live = vec![option(
-        "effort",
-        "Effort",
-        Some(OptionCategory::ThoughtLevel),
-        OptionKind::Select {
-            value: "high".into(),
-            choices: vec![choice("low", "Low", None), choice("high", "High", None)],
-        },
-    )];
+    let live = vec![
+        option(
+            "model",
+            "Model",
+            Some(OptionCategory::Model),
+            OptionKind::Select {
+                value: "missing".into(),
+                choices: vec![choice("missing", "Missing", None)],
+            },
+        ),
+        option(
+            "effort",
+            "Effort",
+            Some(OptionCategory::ThoughtLevel),
+            OptionKind::Select {
+                value: "high".into(),
+                choices: vec![choice("low", "Low", None), choice("high", "High", None)],
+            },
+        ),
+    ];
     let live_items = thinking_picker_items(Some(&harness), Some("missing"), None, &live, &target);
     assert!(live_items.iter().any(|item| item.label == "Low"));
     assert!(live_items.iter().any(|item| item.label == "High"));
@@ -381,13 +397,14 @@ fn option_picker_filters_reserved_and_supports_select_boolean_text() {
         .iter()
         .find(|item| item.label == "Custom text")
         .expect("text row");
-    assert_eq!(
-        text.value,
-        PickerAction::OpenTextOption {
-            target: target.clone(),
-            id: "custom_text".into(),
-        }
-    );
+    assert!(text.hint.contains("no choices"));
+    assert_eq!(text.value, PickerAction::Noop);
+    let text_option = harness
+        .options
+        .iter()
+        .find(|option| option.id == "custom_text")
+        .expect("text option");
+    assert!(option_choice_items(text_option, None, &target).is_empty());
 
     let speed_option = harness
         .options
@@ -445,4 +462,166 @@ fn attachment_picker_and_new_thread_settings_map_cleanly() {
             options: BTreeMap::from([("verbose".into(), OptionValue::Boolean(true))]),
         }
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario checks category-first and fallback-ID matching for model and thinking options"
+)]
+fn model_and_thinking_options_match_category_before_fallback_id() {
+    let options = vec![
+        option(
+            "model",
+            "Fallback model",
+            Some(OptionCategory::Other("custom".into())),
+            OptionKind::Select {
+                value: "wrong".into(),
+                choices: vec![choice("wrong", "Wrong", None)],
+            },
+        ),
+        option(
+            "primary-model",
+            "Primary model",
+            Some(OptionCategory::Model),
+            OptionKind::Select {
+                value: "right".into(),
+                choices: vec![choice("right", "Right", None)],
+            },
+        ),
+        option(
+            "effort",
+            "Fallback thinking",
+            None,
+            OptionKind::Select {
+                value: "wrong".into(),
+                choices: vec![choice("wrong", "Wrong", None)],
+            },
+        ),
+        option(
+            "reasoning",
+            "Category thinking",
+            Some(OptionCategory::ThoughtLevel),
+            OptionKind::Select {
+                value: "right".into(),
+                choices: vec![choice("right", "Right", None)],
+            },
+        ),
+    ];
+    assert_eq!(
+        model_option_in(&options).map(|option| option.id.as_str()),
+        Some("primary-model")
+    );
+    assert_eq!(
+        thinking_option_in(&options).map(|option| option.id.as_str()),
+        Some("reasoning")
+    );
+    let fallback = vec![
+        option(
+            "model",
+            "Model",
+            None,
+            OptionKind::Select {
+                value: "echo".into(),
+                choices: vec![choice("echo", "Echo", None)],
+            },
+        ),
+        option(
+            "effort",
+            "Effort",
+            None,
+            OptionKind::Select {
+                value: "high".into(),
+                choices: vec![choice("high", "High", None)],
+            },
+        ),
+    ];
+    assert_eq!(
+        model_option_in(&fallback).map(|option| option.id.as_str()),
+        Some("model")
+    );
+    assert_eq!(
+        thinking_option_in(&fallback).map(|option| option.id.as_str()),
+        Some("effort")
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario verifies live thinking choices are scoped to the live model and destination catalog knowledge"
+)]
+fn live_thinking_choices_apply_only_to_the_live_active_model() {
+    let mut harness = harness("echo", "Echo", HarnessProbeState::Ready);
+    let live_choices = vec![choice("low", "Low", None), choice("high", "High", None)];
+    let live_options = vec![
+        option(
+            "model",
+            "Model",
+            Some(OptionCategory::Model),
+            OptionKind::Select {
+                value: "live-model".into(),
+                choices: vec![
+                    choice("live-model", "Live", None),
+                    choice("known-dest", "Known", None),
+                    choice("unsupported-dest", "Unsupported", None),
+                    choice("unknown-dest", "Unknown", None),
+                ],
+            },
+        ),
+        option(
+            "effort",
+            "Effort",
+            Some(OptionCategory::ThoughtLevel),
+            OptionKind::Select {
+                value: "high".into(),
+                choices: live_choices.clone(),
+            },
+        ),
+    ];
+    harness.model_thinking = BTreeMap::from([
+        (
+            "known-dest".into(),
+            Knowledge::Known(vec![choice("medium", "Medium", None)]),
+        ),
+        ("unsupported-dest".into(), Knowledge::Unsupported),
+    ]);
+    assert_eq!(
+        thinking_choices(Some(&harness), Some("live-model"), &live_options),
+        Knowledge::Known(live_choices)
+    );
+    assert_eq!(
+        thinking_choices(Some(&harness), Some("known-dest"), &live_options),
+        Knowledge::Known(vec![choice("medium", "Medium", None)])
+    );
+    assert_eq!(
+        thinking_choices(Some(&harness), Some("unsupported-dest"), &live_options),
+        Knowledge::Unsupported
+    );
+    assert_eq!(
+        thinking_choices(Some(&harness), Some("unknown-dest"), &live_options),
+        Knowledge::Unknown
+    );
+    let target = target();
+    let known = thinking_picker_items(
+        Some(&harness),
+        Some("known-dest"),
+        Some("high"),
+        &live_options,
+        &target,
+    );
+    assert!(known.iter().any(|item| item.label == "Medium"));
+    assert!(!known.iter().any(|item| item.label == "High"));
+    let live = thinking_picker_items(
+        Some(&harness),
+        Some("live-model"),
+        Some("low"),
+        &live_options,
+        &target,
+    );
+    let low = live
+        .iter()
+        .find(|item| item.label == "Low")
+        .expect("live low choice");
+    assert!(low.hint.contains("✓ current"));
 }

@@ -509,6 +509,23 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
         },
         &fixture.fleet,
     );
+    assert!(
+        effects.is_empty(),
+        "thinking change queues behind in-flight model update"
+    );
+    let mut accepted = fixture
+        .fleet
+        .summary(&fixture.active_key)
+        .expect("active summary")
+        .clone();
+    accepted.settings.model = Some("claude-sonnet-4".into());
+    let effects = app.reduce(
+        Msg::ThreadUpdated {
+            key: fixture.active_key.clone(),
+            result: Ok(accepted),
+        },
+        &fixture.fleet,
+    );
     assert!(matches!(
         effects.as_slice(),
         [Effect::UpdateThread { settings, .. }] if settings.thinking.is_none()
@@ -569,7 +586,10 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
         &fixture.fleet,
     );
     let pending = app.pending_new_settings(&fixture.local_env);
-    assert_eq!(pending.harness.as_deref(), Some("claude"));
+    assert!(
+        pending.harness.is_none(),
+        "reselecting the effective default harness preserves pending settings"
+    );
     assert_eq!(pending.model.as_deref(), Some("claude-opus-4"));
     assert_eq!(pending.thinking.as_deref(), Some("high"));
     assert_eq!(
@@ -619,29 +639,4 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
         &fixture.fleet,
     );
     assert!(app.notice.contains("invalid_input: bad option"));
-}
-
-#[test]
-fn text_option_dialog_submits_a_custom_option_value() {
-    let (fixture, mut app) = fixture_app();
-    let active = DraftTarget::Thread(fixture.active_key.clone());
-    let _effects = app.dispatch_picker_action(
-        PickerAction::OpenTextOption {
-            target: active,
-            id: "custom_text".into(),
-        },
-        &fixture.fleet,
-    );
-    assert!(matches!(app.dialogs.top(), Some(Dialog::Text(_))));
-    for ch in "terse".chars() {
-        let _ignored = app.reduce(key(Code::Char(ch), Mods::NONE), &fixture.fleet);
-    }
-    let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::UpdateThread { settings, .. }]
-            if settings.options.get("custom_text")
-                == Some(&OptionValue::Select("terse".into()))
-    ));
-    assert!(app.dialogs.top().is_none());
 }

@@ -11,7 +11,7 @@ use viz_app::{
     protocol::{FileEntry, SlashCommand},
 };
 
-use crate::effect::Effect;
+use crate::{effect::Effect, pickers::effective_harness};
 
 /// Maximum number of ranked `@` mention rows shown in the inline popup.
 pub const MENTION_LIMIT: usize = 12;
@@ -274,14 +274,14 @@ pub fn sync_popup(
     (Some(InlinePopup::Mention(popup)), sync)
 }
 
-/// Slash commands advertised by the active thread's harness (or the default
-/// harness for a new-thread draft), falling back to catalog-advertised
-/// commands before a live session reports its own.
+/// Slash commands advertised by the active thread's harness (or the pending
+/// new-thread harness), using the same effective harness fallback as pickers.
 #[must_use]
 pub fn harness_commands(
     fleet: &FleetState,
     active: Option<&ThreadKey>,
     env: &EnvId,
+    new_harness: Option<&str>,
 ) -> Vec<SlashCommand> {
     let Some(workspace) = fleet.env(env).map(|state| &state.workspace) else {
         return Vec::new();
@@ -292,26 +292,20 @@ pub fn harness_commands(
     {
         return view.detail().commands.clone();
     }
-    let harness_id = active.and_then(|key| {
-        fleet
-            .thread(key)
-            .and_then(|view| view.detail().summary.harness.clone())
-            .or_else(|| {
-                fleet
-                    .summary(key)
-                    .and_then(|summary| summary.harness.clone())
-            })
-    });
-    let info = harness_id
-        .as_deref()
-        .and_then(|id| {
-            workspace
-                .harnesses()
-                .iter()
-                .find(|harness| harness.id == id)
-        })
-        .or_else(|| workspace.harnesses().iter().find(|harness| harness.default))
-        .or_else(|| workspace.harnesses().first());
+    let selected = active.map_or_else(
+        || new_harness.map(str::to_owned),
+        |key| {
+            fleet
+                .thread(key)
+                .and_then(|view| view.detail().summary.harness.clone())
+                .or_else(|| {
+                    fleet
+                        .summary(key)
+                        .and_then(|summary| summary.harness.clone())
+                })
+        },
+    );
+    let info = effective_harness(workspace.harnesses(), selected.as_deref());
     info.map_or_else(Vec::new, |harness| harness.commands.clone())
 }
 

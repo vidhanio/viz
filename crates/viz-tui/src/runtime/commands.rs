@@ -108,7 +108,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             let result = fleet
                 .call(&env, request)
                 .await
-                .map(|_detail| ())
+                .map(|detail| detail.summary)
                 .map_err(|error| error.to_string());
             Done::ThreadUpdated { key, result }
         });

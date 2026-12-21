@@ -12,7 +12,7 @@ use super::{Geometry, Ink, label, pair, row};
 use crate::{
     App,
     app::Hit,
-    dialog::{Dialog, Form, SelectDialog, TextDialog},
+    dialog::{Dialog, Form, SelectDialog},
 };
 
 struct FieldBlock {
@@ -64,77 +64,8 @@ impl App {
                     "↑ ↓ navigate    Enter select    Esc close",
                 );
             }
-            Dialog::Text(text) => text_prompt(frame, text, ink),
             Dialog::Form(form) => form_view(frame, form, ink, geometry),
         }
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "text prompt view paints title, prompt, input, error, and footer in one bounded layout"
-)]
-fn text_prompt(frame: &mut Frame, dialog: &TextDialog, ink: &Ink) {
-    let viewport = frame.area();
-    let width = viewport.width.saturating_sub(4).min(64);
-    let height = viewport.height.saturating_sub(2).min(8);
-    if width < 4 || height < 4 {
-        return;
-    }
-    let area = Rect::new(
-        viewport.x + viewport.width.saturating_sub(width) / 2,
-        viewport.y + viewport.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", dialog.title).bold().fg(ink.accent_text))
-        .border_style(ink.border_control)
-        .fg(ink.text)
-        .bg(ink.surface_raised);
-    let inner = block.inner(area).inner(Margin::new(2, 1));
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-    frame.render_widget(
-        Line::from(dialog.prompt.as_str()).fg(ink.text_secondary),
-        row(inner, 0),
-    );
-    if inner.height > 2 {
-        let input = row(inner, 2);
-        frame.render_widget(Block::new().bg(ink.surface_recessed), input);
-        let line = Line::from(vec![Span::styled(
-            format!(" {}▏", dialog.input),
-            Style::new().fg(ink.accent_text),
-        )]);
-        frame.render_widget(line, input);
-    }
-    if inner.height > 4 && !dialog.error.is_empty() {
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled("! ", Style::new().fg(ink.danger).bold()),
-                Span::styled(dialog.error.as_str(), Style::new().fg(ink.danger)),
-            ]),
-            row(inner, 4),
-        );
-    }
-    if inner.height > 5 {
-        let footer = Line::from(vec![
-            Span::styled(
-                " Enter ",
-                Style::new().bg(ink.chip_fill).fg(ink.text_secondary),
-            ),
-            Span::styled("save  ", Style::new().fg(ink.text_secondary)),
-            Span::styled(
-                " Esc ",
-                Style::new().bg(ink.chip_fill).fg(ink.text_secondary),
-            ),
-            Span::styled("cancel", Style::new().fg(ink.text_secondary)),
-        ]);
-        frame.render_widget(footer, row(inner, inner.height.saturating_sub(1)));
     }
 }
 

@@ -26,6 +26,7 @@ fn harness_commands_prefer_live_then_catalog_default() {
         &fixture.fleet,
         Some(&fixture.active_key),
         &fixture.local_env,
+        None,
     );
     assert_eq!(
         catalog
@@ -35,10 +36,18 @@ fn harness_commands_prefer_live_then_catalog_default() {
         vec!["compact", "plan"]
     );
     let fleet = fixture.fleet.clone();
-    let no_active = harness_commands(&fleet, None, &fixture.local_env);
+    let no_active = harness_commands(&fleet, None, &fixture.local_env, None);
     assert_eq!(no_active.len(), 2);
+    let codex = harness_commands(&fleet, None, &fixture.local_env, Some("codex"));
+    assert_eq!(
+        codex
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["review"]
+    );
     let absent = viz_app::EnvId::parse("absent").expect("env");
-    let empty = harness_commands(&fleet, Some(&fixture.active_key), &absent);
+    let empty = harness_commands(&fleet, Some(&fixture.active_key), &absent, None);
     assert_eq!(empty.len(), 0);
 }
 

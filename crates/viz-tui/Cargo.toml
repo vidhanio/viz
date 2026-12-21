@@ -23,6 +23,7 @@ ratatui-image = { version = "=13.0.0-rc.2", default-features = false, features =
   "crossterm",
 ] }
 resvg = { version = "0.50", default-features = false }
+rustix.workspace = true
 shlex.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste", "event-stream"] }
 futures-util.workspace = true

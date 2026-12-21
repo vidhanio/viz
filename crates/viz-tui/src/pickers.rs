@@ -90,10 +90,6 @@ pub enum PickerAction {
         target: DraftTarget,
         id: String,
     },
-    OpenTextOption {
-        target: DraftTarget,
-        id: String,
-    },
     RefreshCatalog {
         env: EnvId,
     },
@@ -119,23 +115,40 @@ pub fn effective_harness<'a>(
 /// The model-category option advertised by `harness`.
 #[must_use]
 pub fn model_option(harness: &HarnessInfo) -> Option<&HarnessOption> {
-    harness.options.iter().find(|option| {
-        option.category == Some(OptionCategory::Model)
-            || (option.category.is_none() && option.id == "model")
-    })
+    model_option_in(&harness.options)
 }
 
-/// The thinking-category option in `options`.
+/// The model option in a raw option list, matching by category first and
+/// reserved fallback ID second.
 #[must_use]
-pub fn thinking_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    options.iter().find(|option| {
-        option.category == Some(OptionCategory::ThoughtLevel)
-            || (option.category.is_none()
-                && matches!(
-                    option.id.as_str(),
-                    "thought_level" | "reasoning_effort" | "effort" | "thinking"
-                ))
-    })
+pub fn model_option_in(options: &[HarnessOption]) -> Option<&HarnessOption> {
+    category_or_id(options, &OptionCategory::Model, &["model"])
+}
+
+/// The thinking option in a raw option list, matching by category first and
+/// reserved fallback IDs second.
+#[must_use]
+pub fn thinking_option_in(options: &[HarnessOption]) -> Option<&HarnessOption> {
+    category_or_id(
+        options,
+        &OptionCategory::ThoughtLevel,
+        &["thought_level", "reasoning_effort", "effort", "thinking"],
+    )
+}
+
+fn category_or_id<'a>(
+    options: &'a [HarnessOption],
+    category: &OptionCategory,
+    ids: &[&str],
+) -> Option<&'a HarnessOption> {
+    options
+        .iter()
+        .find(|option| option.category.as_ref() == Some(category))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.category.is_none() && ids.contains(&option.id.as_str()))
+        })
 }
 
 /// Whether `option` is reserved by model/thinking/mode controls.
@@ -162,14 +175,26 @@ pub fn effective_model(harness: Option<&HarnessInfo>, explicit: Option<&str>) ->
     })
 }
 
-/// Catalog or live-session thinking knowledge for one model.
+/// Live session's active model from its advertised config options.
+#[must_use]
+pub fn live_active_model(live_options: &[HarnessOption]) -> Option<String> {
+    let option = model_option_in(live_options)?;
+    match &option.kind {
+        OptionKind::Select { value, .. } => Some(value.clone()),
+        OptionKind::Boolean { .. } => None,
+    }
+}
+
+/// Catalog thinking knowledge for one model, consulting live-session options
+/// only when the live session is actually running the requested model.
 #[must_use]
 pub fn thinking_choices(
     harness: Option<&HarnessInfo>,
     model: Option<&str>,
     live_options: &[HarnessOption],
 ) -> Knowledge<Vec<OptionChoice>> {
-    if let Some(option) = thinking_option(live_options) {
+    let live_matches = model.is_some() && live_active_model(live_options).as_deref() == model;
+    if live_matches && let Some(option) = thinking_option_in(live_options) {
         match &option.kind {
             OptionKind::Select { choices, .. } if !choices.is_empty() => {
                 return Knowledge::Known(choices.clone());
@@ -485,7 +510,7 @@ pub fn option_picker_items(
                     },
                 );
                 let mut hint = if choices.is_empty() {
-                    format!("{}={} · type value", option.id, current)
+                    format!("{}={} · no choices", option.id, current)
                 } else {
                     format!("{}={} · choose", option.id, current)
                 };
@@ -494,10 +519,7 @@ pub fn option_picker_items(
                     hint.push_str(description);
                 }
                 let action = if choices.is_empty() {
-                    PickerAction::OpenTextOption {
-                        target: target.clone(),
-                        id: option.id.clone(),
-                    }
+                    PickerAction::Noop
                 } else {
                     PickerAction::OpenOptionChoices {
                         target: target.clone(),
