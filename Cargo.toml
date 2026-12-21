@@ -28,7 +28,6 @@ clap_complete = { version = "4", features = ["unstable-dynamic"] }
 crossterm = "0.29"
 futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
-ignore = "0.4"
 infer = "0.22"
 insta = { version = "1", features = ["json"] }
 jiff = { version = "1", features = ["serde"] }

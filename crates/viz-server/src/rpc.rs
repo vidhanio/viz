@@ -8,9 +8,8 @@ use std::{
 use tokio::sync::broadcast;
 use viz_git::Repository;
 use viz_protocol::{
-    EntryCursor, GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget,
-    GitWorktree, HarnessInfo, Hello, PROTOCOL_VERSION, Request, Response, RpcError, ThreadId,
-    Timer, TimerId, WorkspaceSnapshot,
+    EntryCursor, GitBranch, GitTarget, GitWorktree, HarnessInfo, Hello, PROTOCOL_VERSION, Request,
+    Response, RpcError, ThreadId, Timer, TimerId, WorkspaceSnapshot,
 };
 use viz_rpc::{IncomingRequest, Responder};
 
@@ -174,9 +173,6 @@ impl Rpc {
                 self.threads.stop(id).await?;
                 Ok(Response::Ok)
             }
-            Request::ThreadSteer { .. } => {
-                Err(RpcError::unavailable("ACP v1 cannot steer a running turn"))
-            }
             Request::ThreadUpdate {
                 id,
                 title,
@@ -329,8 +325,6 @@ impl Rpc {
             Request::AgentCancel { child } => {
                 self.agents.cancel(child).await.map(|()| Response::Ok)
             }
-            Request::GitStatus { target } => self.git_status(target).await,
-            Request::GitDiff { target, path } => self.git_diff(target, path).await,
             Request::GitBranches { target } => self.git_branches(target).await,
             Request::GitWorktrees { target } => self.git_worktrees(target).await,
             Request::FileRead {
@@ -487,33 +481,6 @@ impl Rpc {
         self.thread_detail(id).await
     }
 
-    async fn git_status(&self, target: GitTarget) -> Result<Response, RpcError> {
-        let repo = self.open_repository(&target).await?;
-        let root = checkout_root(&repo)?;
-        let status = repo.status().await.map_err(git_error)?;
-        Ok(Response::GitStatus(GitStatus {
-            root,
-            branch: repo.branch().map(str::to_owned),
-            files: status_files(status),
-        }))
-    }
-
-    async fn git_diff(
-        &self,
-        target: GitTarget,
-        path: Option<String>,
-    ) -> Result<Response, RpcError> {
-        let filter = diff_filter(path)?;
-        let repo = self.open_repository(&target).await?;
-        let root = checkout_root(&repo)?;
-        let diff = repo.diff(filter.as_deref()).await.map_err(git_error)?;
-        Ok(Response::GitDiff(GitDiff {
-            root,
-            patch: diff.text,
-            truncated: diff.truncated,
-        }))
-    }
-
     async fn git_branches(&self, target: GitTarget) -> Result<Response, RpcError> {
         let repo = self.open_repository(&target).await?;
         let branches = repo
@@ -569,57 +536,6 @@ impl Rpc {
         };
         files::require_directory(&path).await?;
         Repository::open(&path).await.map_err(git_error)
-    }
-}
-
-fn checkout_root(repo: &Repository) -> Result<String, RpcError> {
-    let checkout = repo
-        .checkout()
-        .ok_or_else(|| RpcError::invalid_input("repository has no working tree"))?;
-    Ok(path_string(checkout))
-}
-
-fn diff_filter(path: Option<String>) -> Result<Option<PathBuf>, RpcError> {
-    path.map(|raw| {
-        let relative = files::relative_path(&raw)?;
-        if relative.as_os_str().is_empty() {
-            return Err(RpcError::invalid_input("diff path must not be empty"));
-        }
-        Ok(relative)
-    })
-    .transpose()
-}
-
-fn status_files(status: viz_git::Status) -> Vec<GitFileStatus> {
-    let convert = |file: viz_git::ChangedFile, staged: bool| GitFileStatus {
-        path: path_string(&file.path),
-        previous_path: file.previous_path.as_deref().map(path_string),
-        status: change_kind(file.state),
-        staged,
-    };
-    status
-        .staged
-        .into_iter()
-        .map(|file| convert(file, true))
-        .chain(status.unstaged.into_iter().map(|file| convert(file, false)))
-        .chain(status.untracked.into_iter().map(|path| GitFileStatus {
-            path: path_string(&path),
-            previous_path: None,
-            status: GitChangeKind::Untracked,
-            staged: false,
-        }))
-        .collect()
-}
-
-const fn change_kind(state: viz_git::FileState) -> GitChangeKind {
-    match state {
-        viz_git::FileState::Added => GitChangeKind::Added,
-        viz_git::FileState::Modified => GitChangeKind::Modified,
-        viz_git::FileState::Deleted => GitChangeKind::Deleted,
-        viz_git::FileState::Renamed => GitChangeKind::Renamed,
-        viz_git::FileState::Copied => GitChangeKind::Copied,
-        viz_git::FileState::TypeChanged => GitChangeKind::TypeChanged,
-        viz_git::FileState::Conflicted => GitChangeKind::Conflicted,
     }
 }
 
@@ -693,9 +609,9 @@ pub fn git_error(error: viz_git::Error) -> RpcError {
         error @ (viz_git::Error::BranchCheckedOut(_) | viz_git::Error::WorktreeExists) => {
             RpcError::conflict(error.to_string())
         }
-        other @ (viz_git::Error::Git { .. }
-        | viz_git::Error::Io(_)
-        | viz_git::Error::Worker(_)
-        | viz_git::Error::Cancelled) => RpcError::internal(other.to_string()),
+        other
+        @ (viz_git::Error::Git { .. } | viz_git::Error::Io(_) | viz_git::Error::Cancelled) => {
+            RpcError::internal(other.to_string())
+        }
     }
 }

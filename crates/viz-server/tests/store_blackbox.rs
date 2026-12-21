@@ -17,10 +17,9 @@ use common::{
     rpc_ok, send, send_turn, send_with, thread_detail, wait_turn, wait_until,
 };
 use viz_protocol::{
-    AccessMode, AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode,
-    OptionValue, Patch, Request, Response, SearchHit, ThreadId, ThreadSettings, ThreadStatus,
-    ToolCall, ToolKind, ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome,
-    WorktreeMode,
+    AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, OptionValue, Patch,
+    Request, Response, SearchHit, ThreadId, ThreadSettings, ThreadStatus, ToolCall, ToolKind,
+    ToolStatus, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode,
 };
 
 fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
@@ -792,7 +791,6 @@ async fn thread_update_patch_semantics() {
     let settings = ThreadSettings {
         model: Some("deep".to_owned()),
         thinking: Some("low".to_owned()),
-        access: Some(AccessMode::ReadOnly),
         options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
     };
     let response = rpc_ok(

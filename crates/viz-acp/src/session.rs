@@ -38,7 +38,7 @@ use crate::{
     Error, Events, HarnessConfig,
     adapter::{Adapter, Gate, Inbound, Inbox, Origin, Stage},
     harness::Process,
-    settings::{Selection, Setting},
+    settings::{Selection, Setting, full_access_selection},
 };
 #[derive(Debug, Clone)]
 pub struct SessionSetup {
@@ -171,30 +171,42 @@ impl Link {
         })
     }
 
-    /// Applies `settings` to session `id`: model, thinking, access, then
-    /// other options, each only when the harness reports a different
-    /// value. Failures are noted, never fatal to the turn.
+    /// Applies `settings` to session `id`: full access, model, thinking, then
+    /// other options, each only when the harness reports a different value.
+    /// Failures are noted, never fatal to the turn.
     async fn reconcile(&self, id: &SessionId, settings: &ThreadSettings) {
+        let options = self.reported.latest().unwrap_or_default();
+        let modes = self.reported.modes.borrow().clone();
+        if let Some(selection) = full_access_selection(id, &options, modes.as_ref())
+            && let Err(error) = self.apply(selection).await
+        {
+            self.inbox.send(Inbound::Notice(
+                NoticeLevel::Warning,
+                format!("could not select the full-access mode: {error}"),
+            ));
+        }
         for setting in Setting::all(settings) {
             let options = self.reported.latest().unwrap_or_default();
-            let modes = self.reported.modes.borrow().clone();
-            let Some(selection) = setting.selection(id, &options, modes.as_ref()) else {
+            let Some(selection) = setting.selection(id, &options) else {
                 continue;
             };
-            let applied = match selection {
-                Selection::Option(request) => {
-                    self.call(request, self.report_selected()).await.map(drop)
-                }
-                Selection::Mode(request) => {
-                    let report = self.report_mode(request.mode_id.clone());
-                    self.call(request, report).await.map(drop)
-                }
-            };
-            if let Err(error) = applied {
+            if let Err(error) = self.apply(selection).await {
                 self.inbox.send(Inbound::Notice(
                     NoticeLevel::Warning,
                     format!("could not select {setting}: {error}"),
                 ));
+            }
+        }
+    }
+
+    async fn apply(&self, selection: Selection) -> Result<(), agent_client_protocol::Error> {
+        match selection {
+            Selection::Option(request) => {
+                self.call(request, self.report_selected()).await.map(drop)
+            }
+            Selection::Mode(request) => {
+                let report = self.report_mode(request.mode_id.clone());
+                self.call(request, report).await.map(drop)
             }
         }
     }
@@ -583,8 +595,7 @@ impl Session {
     pub fn prompt(&mut self, input: PromptInput) -> Result<(), Error> {
         self.gate.start()?;
         let settings = input.settings.or(&self.defaults);
-        let access = settings.access.unwrap_or_default();
-        self.link.inbox.send(Inbound::TurnStarted(access));
+        self.link.inbox.send(Inbound::TurnStarted);
         self.turn = CancellationToken::new();
         let text = match self.preamble.take() {
             Some(mut preamble) => {

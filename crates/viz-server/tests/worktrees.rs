@@ -10,8 +10,8 @@ use std::{
 
 use tempfile::TempDir;
 use viz_protocol::{
-    AccessMode, AttachmentInput, ErrorCode, OptionValue, Patch, Request, Response, ThreadDeleted,
-    ThreadDetail, ThreadSettings, WaitOutcome, WorktreeMode,
+    AttachmentInput, ErrorCode, OptionValue, Patch, Request, Response, ThreadDeleted, ThreadDetail,
+    ThreadSettings, WaitOutcome, WorktreeMode,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::Server;
@@ -335,6 +335,37 @@ async fn deleting_a_thread_removes_a_clean_worktree_and_keeps_a_dirty_one() {
     )
     .await;
     assert_eq!(error.code, ErrorCode::NotFound);
+
+    let modified = thread(rpc_ok(&client, launch_worktree(&repo, "modified", "Modified")).await);
+    let modified_path = PathBuf::from(modified.summary.cwd.clone());
+    fs::write(modified_path.join("README.md"), "changed\n").expect("modify tracked file");
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete {
+                id: modified.summary.id.clone(),
+            },
+        )
+        .await,
+    );
+    assert!(
+        matches!(&outcome, ThreadDeleted::Kept { path, reason }
+            if path == &modified_path.to_string_lossy() && reason.contains("local changes")),
+        "expected kept modified worktree, got {outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(modified_path.join("README.md")).expect("read modified file"),
+        "changed\n"
+    );
+    assert!(
+        git(&repo, &["branch", "--list", "modified"])
+            .trim()
+            .contains("modified")
+    );
+    assert!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .contains(modified_path.to_string_lossy().as_ref())
+    );
     server.shutdown().await;
 }
 
@@ -458,7 +489,6 @@ async fn fork_copies_settings_and_seeds_the_transcript() {
     let settings = ThreadSettings {
         model: Some("deep".to_owned()),
         thinking: Some("low".to_owned()),
-        access: Some(AccessMode::ReadOnly),
         options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
     };
     let updated = thread(

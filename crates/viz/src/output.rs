@@ -3,12 +3,11 @@ use std::io::{self, Write as _};
 use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
-    ChildSummary, Entry, EntryData, GitDiff, GitStatus, HarnessInfo, Question, Response, SearchHit,
-    SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, UsageStatus,
-    WaitOutcome,
+    ChildSummary, Entry, EntryData, HarnessInfo, Question, Response, SearchHit, SubscriptionUsage,
+    ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, UsageStatus, WaitOutcome,
 };
 
-use crate::{error::Result, settings::Access};
+use crate::error::Result;
 #[derive(Debug, Clone, Copy)]
 pub struct Output {
     json: bool,
@@ -99,12 +98,9 @@ impl Text for ThreadDetail {
         let harness = self.summary.harness.as_deref().unwrap_or("-");
         let model = settings.model.as_deref().unwrap_or("-");
         let thinking = settings.thinking.as_deref().unwrap_or("-");
-        let access = settings
-            .access
-            .map_or_else(|| "-".to_owned(), |access| Access::from(access).to_string());
         writeln!(
             out,
-            "  harness: {harness} model: {model} thinking: {thinking} access: {access}"
+            "  harness: {harness} model: {model} thinking: {thinking}"
         )?;
         if !settings.options.is_empty() {
             let options = settings
@@ -242,32 +238,6 @@ impl Text for SearchHit {
         writeln!(out, "{} {}", self.thread_id, self.snippet)
     }
 }
-impl Text for GitStatus {
-    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        let branch = self.branch.as_deref().unwrap_or("(detached)");
-        writeln!(out, "{} {branch}", self.root)?;
-        for file in &self.files {
-            let stage = if file.staged { "staged" } else { "unstaged" };
-            let kind = file.status.wire_name();
-            write!(out, "  {stage:<8} {kind:<12} {}", file.path)?;
-            if let Some(previous) = &file.previous_path {
-                write!(out, " <- {previous}")?;
-            }
-            writeln!(out)?;
-        }
-        Ok(())
-    }
-}
-impl Text for GitDiff {
-    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        if self.patch.is_empty() {
-            writeln!(out, "(no changes)")
-        } else {
-            out.write_all(self.patch.as_bytes())
-        }
-    }
-}
-
 impl Text for SubscriptionUsage {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let plan = self

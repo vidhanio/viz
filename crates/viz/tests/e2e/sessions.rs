@@ -1,5 +1,5 @@
 //! Black-box harness session setup: the viz system prompt and thread
-//! settings (model, thinking, access), observed through the echo fixture.
+//! settings (model, thinking), observed through the echo fixture.
 
 use std::{
     fs,
@@ -15,14 +15,14 @@ use super::support::Sandbox;
 
 /// A sandbox with the default `echo` harness, which takes an ACP system
 /// prompt; `plain`, which does not; and `strict`, whose configured settings
-/// default to read-only with the `deep` model thinking `low`.
+/// default to the `deep` model thinking `low`.
 fn two_harness_sandbox() -> Result<Sandbox> {
     Sandbox::start_configured("test", |_root| {
         let plain = Sandbox::fixture_harness("plain", "Plain fixture", &["--no-system-prompt"])?;
         let strict = Sandbox::fixture_harness("strict", "Strict fixture", &[])?;
         Ok(format!(
             "{plain}{strict}[server.harnesses.strict.settings]\n\
-             model = \"deep\"\nthinking = \"low\"\naccess = \"read_only\"\n"
+             model = \"deep\"\nthinking = \"low\"\n"
         ))
     })
 }
@@ -98,34 +98,21 @@ fn system_prompt_goes_over_acp_or_leads_the_first_prompt() -> Result<()> {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one launch, mid-turn change, and next-turn workflow reads in order"
-)]
 fn thread_settings_apply_from_launch_and_change_mid_turn() -> Result<()> {
     let sandbox = two_harness_sandbox()?;
     let thread = launch(
         &sandbox,
-        &[
-            "--harness",
-            "echo",
-            "--model",
-            "deep",
-            "--thinking",
-            "low",
-            "--access",
-            "read-only",
-        ],
+        &["--harness", "echo", "--model", "deep", "--thinking", "low"],
     )?;
     ensure_eq(
         &answer(&sandbox, &thread, "settings")?,
-        &"echo: mode=read-only model=deep thinking=low".to_owned(),
+        &"echo: mode=full-access model=deep thinking=low".to_owned(),
         "launch settings",
     )?;
     ensure_eq(
         &answer(&sandbox, &thread, "approve-read-edit")?,
-        &"echo: read=allow edit=reject".to_owned(),
-        "read-only permission answers",
+        &"echo: read=allow edit=allow".to_owned(),
+        "full-access permission answers",
     )?;
 
     let gate = sandbox.work().join("hold-settings");
@@ -136,18 +123,10 @@ fn thread_settings_apply_from_launch_and_change_mid_turn() -> Result<()> {
         &format!("hold {}", gate.display()),
     ])?;
     wait_for(&gate.with_file_name("hold-settings.started"))?;
-    let changed = sandbox.json(&[
-        "thread",
-        "set",
-        &thread,
-        "--thinking",
-        "high",
-        "--access",
-        "full",
-    ])?;
+    let changed = sandbox.json(&["thread", "set", &thread, "--thinking", "high"])?;
     ensure_eq(
         &changed["summary"]["settings"],
-        &json!({"model": "deep", "thinking": "high", "access": "full_access", "options": {}}),
+        &json!({"model": "deep", "thinking": "high", "options": {}}),
         "settings change accepted mid-turn",
     )?;
     ensure!(
@@ -178,7 +157,7 @@ fn thread_settings_apply_from_launch_and_change_mid_turn() -> Result<()> {
     let text = sandbox.command_output(&["thread", "show", &thread])?;
     let shown = String::from_utf8_lossy(&text.stdout);
     ensure!(
-        shown.contains("model: deep thinking: high access: full"),
+        shown.contains("model: deep thinking: high"),
         "text detail shows settings: {shown}"
     );
     Ok(())
@@ -190,20 +169,10 @@ fn harness_settings_are_defaults_under_the_threads_own() -> Result<()> {
     let strict = launch(&sandbox, &["--harness", "strict"])?;
     ensure_eq(
         &answer(&sandbox, &strict, "settings")?,
-        &"echo: mode=read-only model=deep thinking=low".to_owned(),
+        &"echo: mode=full-access model=deep thinking=low".to_owned(),
         "configured harness defaults",
     )?;
-    let loosened = launch(
-        &sandbox,
-        &[
-            "--harness",
-            "strict",
-            "--access",
-            "full",
-            "--thinking",
-            "high",
-        ],
-    )?;
+    let loosened = launch(&sandbox, &["--harness", "strict", "--thinking", "high"])?;
     ensure_eq(
         &answer(&sandbox, &loosened, "settings")?,
         &"echo: mode=full-access model=deep thinking=high".to_owned(),
@@ -219,7 +188,7 @@ fn harness_settings_are_defaults_under_the_threads_own() -> Result<()> {
 }
 
 #[test]
-fn agent_spawn_takes_model_thinking_and_access() -> Result<()> {
+fn agent_spawn_takes_model_and_thinking() -> Result<()> {
     let sandbox = two_harness_sandbox()?;
     let parent = launch(&sandbox, &["--harness", "echo"])?;
     let child = sandbox.json(&[
@@ -233,8 +202,6 @@ fn agent_spawn_takes_model_thinking_and_access() -> Result<()> {
         "deep",
         "--thinking",
         "low",
-        "--access",
-        "read-only",
         "settings",
     ])?;
     let child = child["child"]["thread_id"]
@@ -244,7 +211,7 @@ fn agent_spawn_takes_model_thinking_and_access() -> Result<()> {
     let done = sandbox.json(&["agent", "wait", &child, "--timeout", "20"])?;
     ensure_eq(
         &done["answer"],
-        &json!("echo: mode=read-only model=deep thinking=low"),
+        &json!("echo: mode=full-access model=deep thinking=low"),
         "spawned with settings",
     )?;
     Ok(())

@@ -7,17 +7,16 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use uuid::Uuid;
 use viz_protocol::{
-    AccessMode, AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind,
-    Entry, EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry,
-    FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitFileStatus, GitStatus, GitTarget,
-    GitWorktree, HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel, OptionCategory,
-    OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt, Question,
-    QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request, RequestId,
-    Response, RpcError, SearchHit, SlashCommand, SubscriptionProvider, SubscriptionUsage,
-    ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef, ThreadSettings,
-    ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId,
-    TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, UsageStatus, UsageWindow,
-    UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
+    AttachmentData, AttachmentInput, AttachmentRef, BotInfo, ChildSummary, DeltaKind, Entry,
+    EntryCursor, EntryData, EntryId, ErrorCode, Event, FileContent, FileEntry, FileEntryKind,
+    GitBranch, GitTarget, GitWorktree, HarnessInfo, HarnessOption, Hello, IdError, NoticeLevel,
+    OptionCategory, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt,
+    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request,
+    RequestId, Response, RpcError, SearchHit, SlashCommand, SubscriptionProvider,
+    SubscriptionUsage, ThreadDeleted, ThreadDetail, ThreadId, ThreadLiveState, ThreadRef,
+    ThreadSettings, ThreadStatus, ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind,
+    ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage, UsageStatus,
+    UsageWindow, UsageWindowKind, WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -149,7 +148,6 @@ fn sample_thread_summary() -> ThreadSummary {
         settings: ThreadSettings {
             model: Some("opus".into()),
             thinking: Some("high".into()),
-            access: Some(AccessMode::ReadOnly),
             options: BTreeMap::from([("fast".into(), OptionValue::Boolean(true))]),
         },
         parent: Some(ThreadRef {
@@ -395,7 +393,6 @@ fn all_requests_responses_and_events_roundtrip() {
                 settings: ThreadSettings {
                     model: Some("opus".into()),
                     thinking: None,
-                    access: Some(AccessMode::FullAccess),
                     options: options.clone(),
                 },
                 prompt: Some("Start".into()),
@@ -436,14 +433,6 @@ fn all_requests_responses_and_events_roundtrip() {
             "thread.stop",
         ),
         (
-            Request::ThreadSteer {
-                id: thread_id.clone(),
-                text: "Change plan".into(),
-                attachments: Vec::new(),
-            },
-            "thread.steer",
-        ),
-        (
             Request::ThreadUpdate {
                 id: thread_id.clone(),
                 title: Some("Renamed".into()),
@@ -453,7 +442,6 @@ fn all_requests_responses_and_events_roundtrip() {
                 settings: Some(ThreadSettings {
                     model: Some("sonnet".into()),
                     thinking: Some("low".into()),
-                    access: Some(AccessMode::ReadOnly),
                     options: options.clone(),
                 }),
             },
@@ -535,7 +523,6 @@ fn all_requests_responses_and_events_roundtrip() {
                 harness: Some("codex".into()),
                 settings: ThreadSettings {
                     thinking: Some("high".into()),
-                    access: Some(AccessMode::ReadOnly),
                     ..ThreadSettings::default()
                 },
                 dedup_key: Some("audit-1".into()),
@@ -584,23 +571,6 @@ fn all_requests_responses_and_events_roundtrip() {
             "agent.answer",
         ),
         (Request::AgentCancel { child: child_ref }, "agent.cancel"),
-        (
-            Request::GitStatus {
-                target: GitTarget::Thread {
-                    thread_id: thread_id.clone(),
-                },
-            },
-            "git.status",
-        ),
-        (
-            Request::GitDiff {
-                target: GitTarget::Path {
-                    path: "/repo".into(),
-                },
-                path: Some("Cargo.toml".into()),
-            },
-            "git.diff",
-        ),
         (
             Request::GitBranches {
                 target: GitTarget::Path {
@@ -786,29 +756,6 @@ fn all_requests_responses_and_events_roundtrip() {
         Response::Children {
             children: vec![child],
         },
-        Response::GitStatus(GitStatus {
-            root: "/repo".into(),
-            branch: Some("main".into()),
-            files: vec![
-                GitFileStatus {
-                    path: "src/lib.rs".into(),
-                    previous_path: None,
-                    status: GitChangeKind::TypeChanged,
-                    staged: true,
-                },
-                GitFileStatus {
-                    path: "new.txt".into(),
-                    previous_path: None,
-                    status: GitChangeKind::Untracked,
-                    staged: false,
-                },
-            ],
-        }),
-        Response::GitDiff(GitDiff {
-            root: "/repo".into(),
-            patch: "@@ -1 +1 @@\n-old\n+new\n".into(),
-            truncated: false,
-        }),
         Response::GitBranches {
             branches: vec![
                 GitBranch {
@@ -947,7 +894,6 @@ fn thread_settings_take_unset_fields_from_defaults() {
     let defaults = ThreadSettings {
         model: Some("default-model".into()),
         thinking: Some("medium".into()),
-        access: Some(AccessMode::ReadOnly),
         options: BTreeMap::from([
             ("fast".into(), OptionValue::Boolean(false)),
             ("style".into(), OptionValue::Select("terse".into())),
@@ -963,7 +909,6 @@ fn thread_settings_take_unset_fields_from_defaults() {
         ThreadSettings {
             model: Some("default-model".into()),
             thinking: Some("high".into()),
-            access: Some(AccessMode::ReadOnly),
             options: BTreeMap::from([
                 ("fast".into(), OptionValue::Boolean(true)),
                 ("style".into(), OptionValue::Select("terse".into())),
@@ -972,9 +917,8 @@ fn thread_settings_take_unset_fields_from_defaults() {
     );
     let empty: ThreadSettings = serde_json::from_value(json!({})).expect("empty settings");
     assert_eq!(empty, ThreadSettings::default());
-    let access: ThreadSettings =
-        serde_json::from_value(json!({ "access": "read_only" })).expect("access only");
-    assert_eq!(access.access, Some(AccessMode::ReadOnly));
+    serde_json::from_value::<ThreadSettings>(json!({ "access": "full_access" }))
+        .expect_err("removed access field is rejected");
     serde_json::from_value::<ThreadSettings>(json!({ "effort": "high" }))
         .expect_err("unknown fields are rejected");
 }

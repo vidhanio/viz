@@ -16,7 +16,6 @@ pub enum CommandId {
     Detach,
     Name,
     Session,
-    Diff,
     Usage,
     Agents,
     Cancel,
@@ -222,14 +221,6 @@ const SESSION: CommandSpec = CommandSpec::slash(
 )
 .aliases(&["info"])
 .surfaces(NONE);
-const DIFF: CommandSpec = CommandSpec::slash(
-    CommandId::Diff,
-    "Show changes",
-    "diff",
-    "Show the working tree's changes and patches",
-)
-.aliases(&["changes"])
-.surfaces(NONE);
 const USAGE: CommandSpec = CommandSpec::slash(
     CommandId::Usage,
     "Usage limits",
@@ -291,8 +282,8 @@ const DELETE: CommandSpec = CommandSpec::slash(
 
 /// Every command, in palette and completion order.
 pub const COMMANDS: &[CommandSpec] = &[
-    NEW, SEARCH, MODEL, THINKING, SETTINGS, WORKTREE, BRANCH, ATTACH, DETACH, NAME, SESSION, DIFF,
-    USAGE, AGENTS, CANCEL, CONTINUE, STOP, ARCHIVE, UNREAD, DELETE,
+    NEW, SEARCH, MODEL, THINKING, SETTINGS, WORKTREE, BRANCH, ATTACH, DETACH, NAME, SESSION, USAGE,
+    AGENTS, CANCEL, CONTINUE, STOP, ARCHIVE, UNREAD, DELETE,
 ];
 
 /// One completion candidate offered by the slash-command popup.
@@ -329,7 +320,6 @@ impl CommandId {
             Self::Detach => &DETACH,
             Self::Name => &NAME,
             Self::Session => &SESSION,
-            Self::Diff => &DIFF,
             Self::Usage => &USAGE,
             Self::Agents => &AGENTS,
             Self::Cancel => &CANCEL,

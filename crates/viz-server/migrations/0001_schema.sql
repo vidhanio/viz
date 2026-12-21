@@ -8,7 +8,6 @@ CREATE TABLE threads (
     -- desired settings (ThreadSettings); NULL takes the harness default
     model        TEXT,
     thinking     TEXT,
-    access       TEXT CHECK (access IN ('full_access','read_only')),
     options_json TEXT NOT NULL DEFAULT '{}',
     session_id   TEXT,                           -- native ACP session to resume; NULL -> fresh + seed
     parent_env   TEXT,

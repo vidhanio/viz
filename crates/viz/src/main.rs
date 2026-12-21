@@ -77,7 +77,7 @@ enum ClientCommand {
         #[command(subcommand)]
         command: thread::ThreadCommand,
     },
-    /// List repositories and inspect Git status or diffs.
+    /// List repositories carried by threads and pinned in config.
     Repo {
         #[command(subcommand)]
         command: repo::RepoCommand,

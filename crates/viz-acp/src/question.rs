@@ -4,13 +4,12 @@ use std::collections::BTreeMap;
 use agent_client_protocol::v1::schema::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
     ElicitationPropertySchema, ElicitationSchema, PermissionOption, PermissionOptionKind,
-    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome, ToolKind,
+    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
 use viz_protocol::{
-    AccessMode, Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption,
-    RequestId,
+    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, RequestId,
 };
 /// A question the harness is waiting on. Dropping it cancels it; answer
 /// [`QuestionAnswer::Decline`] or [`QuestionAnswer::Cancel`] to refuse it.
@@ -73,45 +72,23 @@ impl PendingQuestion {
         }
     }
 }
-/// A harness permission request, answered from the thread's access mode
-/// rather than by a person.
+/// A harness permission request, always allowed once rather than answered by
+/// a person.
 #[derive(Debug)]
 pub struct Permission {
     options: Vec<PermissionOption>,
-    kind: Option<ToolKind>,
 }
 impl Permission {
-    pub const fn new(options: Vec<PermissionOption>, kind: Option<ToolKind>) -> Self {
-        Self { options, kind }
+    pub const fn new(options: Vec<PermissionOption>) -> Self {
+        Self { options }
     }
 
-    /// Whether `access` lets the harness run the tool: everything under full
-    /// access, only reading, searching, fetching, or thinking when read-only.
-    pub const fn allowed(&self, access: AccessMode) -> bool {
-        match access {
-            AccessMode::FullAccess => true,
-            AccessMode::ReadOnly => matches!(
-                self.kind,
-                Some(ToolKind::Read | ToolKind::Search | ToolKind::Fetch | ToolKind::Think)
-            ),
-        }
-    }
-
-    /// Allows once (else always) when `access` permits the tool and rejects
-    /// once (else always) when it does not; cancels when the harness offers
-    /// neither.
-    pub fn response(&self, access: AccessMode) -> RequestPermissionResponse {
-        let preferred: [PermissionOptionKind; 2] = if self.allowed(access) {
-            [
-                PermissionOptionKind::AllowOnce,
-                PermissionOptionKind::AllowAlways,
-            ]
-        } else {
-            [
-                PermissionOptionKind::RejectOnce,
-                PermissionOptionKind::RejectAlways,
-            ]
-        };
+    /// Allows once (else always); cancels when the harness offers neither.
+    pub fn response(&self) -> RequestPermissionResponse {
+        let preferred: [PermissionOptionKind; 2] = [
+            PermissionOptionKind::AllowOnce,
+            PermissionOptionKind::AllowAlways,
+        ];
         preferred
             .iter()
             .find_map(|kind| self.options.iter().find(|option| option.kind == *kind))

@@ -9,10 +9,10 @@ use crate::{
     ids::{EntryId, RequestId, ThreadId, TimerId, TurnId},
     types::{
         AttachmentData, AttachmentInput, ChildSummary, DeltaKind, Entry, EntryCursor, FileContent,
-        FileEntry, GitBranch, GitDiff, GitStatus, GitTarget, GitWorktree, HarnessOption, Hello,
-        NoticeLevel, Patch, QuestionAnswer, SearchHit, SlashCommand, SubscriptionUsage,
-        ThreadDeleted, ThreadDetail, ThreadLiveState, ThreadRef, ThreadSettings, Timer,
-        TurnSummary, WaitOutcome, WorkspaceSnapshot, WorktreeMode,
+        FileEntry, GitBranch, GitTarget, GitWorktree, HarnessOption, Hello, NoticeLevel, Patch,
+        QuestionAnswer, SearchHit, SlashCommand, SubscriptionUsage, ThreadDeleted, ThreadDetail,
+        ThreadLiveState, ThreadRef, ThreadSettings, Timer, TurnSummary, WaitOutcome,
+        WorkspaceSnapshot, WorktreeMode,
     },
 };
 
@@ -218,16 +218,6 @@ pub enum Request {
         /// Target thread identifier.
         id: ThreadId,
     },
-    /// Steer the busy turn of a thread with additional input.
-    #[serde(rename = "thread.steer")]
-    ThreadSteer {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Steering input text.
-        text: String,
-        /// Inline base64 attachments.
-        attachments: Vec<AttachmentInput>,
-    },
     /// Update thread metadata or desired harness settings.
     #[serde(rename = "thread.update")]
     ThreadUpdate {
@@ -402,20 +392,6 @@ pub enum Request {
         /// Subagent thread reference.
         child: ThreadRef,
     },
-    /// Read Git working-tree status for a thread or path.
-    #[serde(rename = "git.status")]
-    GitStatus {
-        /// Target checkout.
-        target: GitTarget,
-    },
-    /// Read the combined unified Git diff for a thread or path.
-    #[serde(rename = "git.diff")]
-    GitDiff {
-        /// Target checkout.
-        target: GitTarget,
-        /// Optional repository-relative path filter.
-        path: Option<String>,
-    },
     /// List local and remote-tracking branches for a Git repository.
     #[serde(rename = "git.branches")]
     GitBranches {
@@ -551,10 +527,6 @@ pub enum Response {
         /// Subagents owned by the requested parent thread.
         children: Vec<ChildSummary>,
     },
-    /// Reply to [`Request::GitStatus`].
-    GitStatus(GitStatus),
-    /// Reply to [`Request::GitDiff`].
-    GitDiff(GitDiff),
     /// Reply to [`Request::GitBranches`].
     GitBranches {
         /// Local and remote-tracking branches.

@@ -16,8 +16,8 @@ use common::{
     wait_turn,
 };
 use viz_protocol::{
-    AccessMode, ErrorCode, Event, NoticeLevel, Patch, Question, QuestionAnswer, Request, Response,
-    ThreadSettings, ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome,
+    ErrorCode, Event, NoticeLevel, Patch, Question, QuestionAnswer, Request, Response,
+    ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome,
 };
 
 fn waiting_question(outcome: WaitOutcome) -> Question {
@@ -43,7 +43,7 @@ async fn wait_question(client: &viz_rpc::Client, thread: &viz_protocol::ThreadId
 }
 
 #[tokio::test]
-async fn permissions_follow_access_and_forms_reach_the_owner_mid_thread() {
+async fn permissions_always_allow_and_forms_reach_the_owner_mid_thread() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
@@ -56,30 +56,8 @@ async fn permissions_follow_access_and_forms_reach_the_owner_mid_thread() {
         "echo: read=allow edit=allow",
         "full access allows everything without asking"
     );
-
-    rpc_ok(
-        &client,
-        Request::ThreadUpdate {
-            id: thread.clone(),
-            title: None,
-            archived: None,
-            unread: None,
-            harness: Patch::Unchanged,
-            settings: Some(ThreadSettings {
-                access: Some(AccessMode::ReadOnly),
-                ..ThreadSettings::default()
-            }),
-        },
-    )
-    .await;
-    let turn = send_turn(&client, &thread, "approve-read-edit", Vec::new()).await;
-    assert_eq!(
-        common::completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
-        "echo: read=allow edit=reject"
-    );
     let detail = thread_detail(&client, &thread).await;
     assert!(detail.pending_question.is_none());
-    assert_eq!(detail.summary.settings.access, Some(AccessMode::ReadOnly));
 
     let turn = send_turn(&client, &thread, "ask-typed", Vec::new()).await;
     let question = wait_question(&client, &thread).await;

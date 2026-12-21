@@ -25,8 +25,8 @@ use agent_client_protocol::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AccessMode, DeltaKind, EntryId, HarnessOption, NoticeLevel, RequestId, SlashCommand,
-    ToolStatus, TurnOutcome, Usage,
+    DeltaKind, EntryId, HarnessOption, NoticeLevel, RequestId, SlashCommand, ToolStatus,
+    TurnOutcome, Usage,
 };
 
 use crate::{
@@ -188,8 +188,8 @@ pub enum Inbound {
         CreateElicitationRequest,
         Responder<CreateElicitationResponse>,
     ),
-    /// A turn started under this access mode.
-    TurnStarted(AccessMode),
+    /// A turn started.
+    TurnStarted,
     Cancel,
     Withdrawn(RequestId),
     Resolved(RequestId),
@@ -300,9 +300,6 @@ pub struct Adapter {
     baseline: Option<Tokens>,
     turn_cancel: Option<CancellationToken>,
     open_questions: Vec<RequestId>,
-    /// How permission requests are answered: the latest turn's access, and
-    /// read-only before the first turn.
-    access: AccessMode,
     done: bool,
 }
 impl Adapter {
@@ -325,7 +322,6 @@ impl Adapter {
             baseline: None,
             turn_cancel: None,
             open_questions: Vec::new(),
-            access: AccessMode::ReadOnly,
             done: false,
         };
         tokio::spawn(adapter.run(inbox));
@@ -414,8 +410,7 @@ impl Adapter {
             Inbound::Options(options) => self.options(&options),
             Inbound::Permission(request, responder) => self.permission(request, responder),
             Inbound::Elicitation(request, responder) => self.elicitation(request, responder),
-            Inbound::TurnStarted(access) => {
-                self.access = access;
+            Inbound::TurnStarted => {
                 self.turn_cancel = Some(CancellationToken::new());
             }
             Inbound::Cancel => {
@@ -692,8 +687,7 @@ impl Adapter {
         self.emit(HarnessEvent::Options(options));
     }
 
-    /// Answers a permission request from the thread's access mode, noting
-    /// each rejection so the transcript shows why the harness was refused.
+    /// Answers a permission request by allowing it once.
     fn permission(
         &mut self,
         request: RequestPermissionRequest,
@@ -707,21 +701,11 @@ impl Adapter {
             .clone()
             .or_else(|| tracked.map(|tracked| tracked.tool.title().to_owned()))
             .unwrap_or_else(|| "this action".to_owned());
-        let kind = tool_call
-            .fields
-            .kind
-            .or_else(|| tracked.and_then(|tracked| tracked.tool.acp_kind()));
-        let permission = Permission::new(request.options, kind);
+        let permission = Permission::new(request.options);
         if self.active_turn().is_some() {
             let _entry = self.ingest_tool(ToolReport::Update(tool_call), Some(&title));
         }
-        if !permission.allowed(self.access) {
-            self.emit(HarnessEvent::Notice {
-                level: NoticeLevel::Warning,
-                message: format!("rejected {title}: this thread is read-only"),
-            });
-        }
-        Self::respond(responder, permission.response(self.access));
+        Self::respond(responder, permission.response());
     }
 
     fn elicitation(

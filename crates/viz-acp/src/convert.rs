@@ -347,14 +347,6 @@ impl ToolProjection {
         matches!(self.status, ToolStatus::Running)
     }
 
-    /// The ACP kind the harness reported, if any.
-    pub const fn acp_kind(&self) -> Option<acp::ToolKind> {
-        match self.kind {
-            Kind::Tool(kind) => Some(kind),
-            Kind::Plan => None,
-        }
-    }
-
     pub fn title(&self) -> &str {
         &self.title.text
     }

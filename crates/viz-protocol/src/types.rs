@@ -275,21 +275,6 @@ pub enum OptionValue {
     Boolean(bool),
 }
 
-/// What a thread's harness may do. viz never asks a human for permission:
-/// it selects the harness's matching session mode and answers permission
-/// requests itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccessMode {
-    /// Run unrestricted: select the harness's full-access mode and allow
-    /// every permission request once.
-    #[default]
-    FullAccess,
-    /// Only read: select the harness's read-only mode and reject permission
-    /// requests for anything but reading, searching, fetching, or thinking.
-    ReadOnly,
-}
-
 /// What a thread asks of its harness session.
 ///
 /// Unset fields fall back to the harness's configured defaults. The thread
@@ -302,8 +287,6 @@ pub struct ThreadSettings {
     pub model: Option<String>,
     /// Thinking level to select (the harness's thought-level option).
     pub thinking: Option<String>,
-    /// What the harness may do.
-    pub access: Option<AccessMode>,
     /// Other harness options by option ID.
     pub options: BTreeMap<String, OptionValue>,
 }
@@ -317,7 +300,6 @@ impl ThreadSettings {
         Self {
             model: self.model.or_else(|| defaults.model.clone()),
             thinking: self.thinking.or_else(|| defaults.thinking.clone()),
-            access: self.access.or(defaults.access),
             options,
         }
     }
@@ -1006,63 +988,6 @@ pub enum GitTarget {
         /// Absolute directory path on the serving machine.
         path: String,
     },
-}
-
-/// Working-tree status summary for a Git checkout.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitStatus {
-    /// Absolute path to the checkout root.
-    pub root: String,
-    /// Checked-out branch name (`None` when detached).
-    pub branch: Option<String>,
-    /// Changed or untracked files.
-    pub files: Vec<GitFileStatus>,
-}
-
-/// Status of a single file in [`GitStatus`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitFileStatus {
-    /// Repository-relative file path.
-    pub path: String,
-    /// Original path for renames or copies.
-    pub previous_path: Option<String>,
-    /// Kind of change.
-    pub status: GitChangeKind,
-    /// Whether the change is staged in the index.
-    pub staged: bool,
-}
-
-/// Classification of a file change in Git status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GitChangeKind {
-    /// Newly added file.
-    Added,
-    /// Modified file contents or mode.
-    Modified,
-    /// Deleted file.
-    Deleted,
-    /// Renamed file.
-    Renamed,
-    /// Copied file.
-    Copied,
-    /// File type changed.
-    TypeChanged,
-    /// Untracked file in the working tree.
-    Untracked,
-    /// Unmerged conflicted file.
-    Conflicted,
-}
-
-/// Unified diff output for a Git checkout.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitDiff {
-    /// Absolute path to the checkout root.
-    pub root: String,
-    /// Unified diff text.
-    pub patch: String,
-    /// Whether the diff was truncated to stay within the size budget.
-    pub truncated: bool,
 }
 
 /// Branch entry returned by `GitBranches`.

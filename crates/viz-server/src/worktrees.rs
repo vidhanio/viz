@@ -149,17 +149,16 @@ impl ManagedWorktrees {
             Ok(repository) => repository,
             Err(error) => return Self::kept(path_text, format!("cannot open worktree: {error}")),
         };
-        match repository.status().await {
-            Ok(status) if !status.is_clean() => {
-                return Self::kept(path_text, "worktree has local changes");
-            }
-            Ok(_) => {}
-            Err(error) => {
-                return Self::kept(path_text, format!("cannot inspect worktree: {error}"));
-            }
-        }
         match repository.remove_worktree(&path).await {
             Ok(()) => ThreadDeleted::Removed { path: path_text },
+            Err(viz_git::Error::Git { stderr, .. })
+                if stderr.contains("modified or untracked files") =>
+            {
+                Self::kept(
+                    path_text,
+                    format!("worktree has local changes: {}", stderr.trim()),
+                )
+            }
             Err(error) => Self::kept(path_text, error.to_string()),
         }
     }

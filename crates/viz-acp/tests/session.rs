@@ -13,7 +13,7 @@ use viz_acp::{
     SessionSetup, TurnEnd,
 };
 use viz_protocol::{
-    AccessMode, DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, Question,
+    DeltaKind, EntryId, HarnessOption, NoticeLevel, OptionKind, OptionValue, Question,
     QuestionAnswer, ThreadSettings, ToolKind, ToolStatus,
 };
 
@@ -649,7 +649,7 @@ async fn native_acp_diff_wins_over_raw_input() {
 }
 
 #[tokio::test]
-async fn permissions_are_answered_from_the_turns_access() {
+async fn permissions_always_allow_once_without_asking() {
     let mut harnessed = Harnessed::open(&fixture(&[]), |_setup| {}).await;
     let events = harnessed.turn("approve-read-edit").await;
     assert_eq!(text(&events), "echo: read=allow edit=allow");
@@ -660,25 +660,11 @@ async fn permissions_are_answered_from_the_turns_access() {
         "nobody is asked: {events:#?}"
     );
 
-    let read_only = ThreadSettings {
-        access: Some(AccessMode::ReadOnly),
-        ..ThreadSettings::default()
-    };
-    let events = harnessed
-        .turn_with("approve-read-edit", read_only.clone())
-        .await;
-    assert_eq!(text(&events), "echo: read=allow edit=reject");
-    let notices = notices(&events);
-    assert!(
-        notices.contains(&"rejected Fixture edit: this thread is read-only"),
-        "{notices:?}"
-    );
-
-    let events = harnessed.turn_with("approve-persistent", read_only).await;
+    let events = harnessed.turn("approve-persistent").await;
     assert_eq!(
         text(&events),
-        "echo: outcome=reject-always",
-        "without a one-off rejection the lasting one is chosen"
+        "echo: outcome=allow",
+        "allow-once wins over the lasting option"
     );
 }
 
@@ -1144,23 +1130,22 @@ async fn settings_are_reconciled_before_each_prompt() {
     assert_eq!(
         text(&events),
         "echo: mode=full-access model=deep thinking=low",
-        "harness defaults fill unset settings; access defaults to full"
+        "harness defaults fill unset settings; full-access mode is selected"
     );
 
     let thread = ThreadSettings {
         thinking: Some("high".to_owned()),
-        access: Some(AccessMode::ReadOnly),
         options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
         ..ThreadSettings::default()
     };
     let events = harnessed.turn_with("settings", thread).await;
     assert_eq!(
         text(&events),
-        "echo: mode=read-only model=deep thinking=high"
+        "echo: mode=full-access model=deep thinking=high"
     );
     let options = last_options(&events);
     assert_eq!(selected(options, "speed"), Some("fast"));
-    assert_eq!(selected(options, "mode"), Some("read-only"));
+    assert_eq!(selected(options, "mode"), Some("full-access"));
 
     let echo = ThreadSettings {
         model: Some("echo".to_owned()),
@@ -1192,19 +1177,11 @@ async fn settings_are_reconciled_before_each_prompt() {
 }
 
 #[tokio::test]
-async fn access_selects_a_legacy_session_mode_without_a_mode_option() {
+async fn full_access_selects_a_legacy_session_mode_without_a_mode_option() {
     let mut harnessed = Harnessed::open(&fixture(&["ECHO_ACP_LEGACY_MODES=1"]), |_setup| {}).await;
     assert_eq!(
         text(&harnessed.turn("settings").await),
         "echo: mode=bypassPermissions model=echo thinking=-"
-    );
-    let read_only = ThreadSettings {
-        access: Some(AccessMode::ReadOnly),
-        ..ThreadSettings::default()
-    };
-    assert_eq!(
-        text(&harnessed.turn_with("settings", read_only).await),
-        "echo: mode=plan model=echo thinking=-"
     );
 }
 

@@ -1,8 +1,7 @@
 //! Per-thread execution actors.
 //!
 //! Every mutation enters the thread actor, which owns its session, turn,
-//! questions, waiters, and broadcast. Steering is rejected: ACP v1 cannot
-//! inject input into a running turn.
+//! questions, waiters, and broadcast.
 
 use std::{
     collections::{BTreeMap, HashMap},

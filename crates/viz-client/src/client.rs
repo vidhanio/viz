@@ -305,24 +305,6 @@ impl WorkspaceClient {
         expect_ok("thread.stop", response)
     }
 
-    /// Steers the busy turn in a thread with additional input.
-    /// # Errors
-    /// Returns transport, server, or connection-state errors.
-    pub async fn steer(
-        &self,
-        id: ThreadId,
-        text: impl Into<String>,
-        attachments: Vec<AttachmentInput>,
-    ) -> Result<()> {
-        let request = Request::ThreadSteer {
-            id,
-            text: text.into(),
-            attachments,
-        };
-        let response = self.request(request).await?;
-        expect_ok("thread.steer", response)
-    }
-
     /// Ranked unified `@` completions for `query`. Threads, bots, and models
     /// come from the current workspace snapshot; files are listed under `root`
     /// with `file.browse`. Server-side browse errors (such as a missing

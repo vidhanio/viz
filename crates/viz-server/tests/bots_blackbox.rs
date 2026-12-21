@@ -20,8 +20,7 @@ use common::{
     wait_until,
 };
 use viz_protocol::{
-    AccessMode, EntryData, ErrorCode, Request, Response, ThreadId, Timer, TimerId, TurnOutcome,
-    WaitOutcome,
+    EntryData, ErrorCode, Request, Response, ThreadId, Timer, TimerId, TurnOutcome, WaitOutcome,
 };
 
 fn now_ms() -> i64 {
@@ -596,16 +595,20 @@ fn commit_exists(home: &std::path::Path, expected: &str) -> bool {
 #[tokio::test]
 async fn bot_settings_reach_the_home_thread() {
     let extra = format!(
-        "{}[bots.keeper]\nharness = \"echo\"\n[bots.keeper.settings]\naccess = \"read_only\"\n",
+        "{}[bots.keeper]\nharness = \"echo\"\n[bots.keeper.settings]\nmodel = \"deep\"\nthinking = \"low\"\n",
         echo_harness("")
     );
     let daemon = Daemon::new(&extra);
     let (server, client) = daemon.start().await;
     let home = home_thread(&client, "keeper").await;
     let detail = common::thread_detail(&client, &home).await;
-    assert_eq!(detail.summary.settings.access, Some(AccessMode::ReadOnly));
-    let turn = send_turn(&client, &home, "approve-read-edit", Vec::new()).await;
+    assert_eq!(detail.summary.settings.model.as_deref(), Some("deep"));
+    assert_eq!(detail.summary.settings.thinking.as_deref(), Some("low"));
+    let turn = send_turn(&client, &home, "settings", Vec::new()).await;
     let answer = common::completed_answer_from(wait_turn(&client, &home, &turn.id, 20_000).await);
-    assert!(answer.ends_with("read=allow edit=reject"), "{answer}");
+    assert!(
+        answer.ends_with("mode=full-access model=deep thinking=low"),
+        "{answer}"
+    );
     server.shutdown().await;
 }

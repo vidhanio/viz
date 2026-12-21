@@ -29,7 +29,7 @@ fn thread_lifecycle_and_json_shapes() -> Result<()> {
     let summary = &detail["summary"];
     ensure_eq(
         &summary["settings"],
-        &json!({"model": null, "thinking": null, "access": null, "options": {}}),
+        &json!({"model": null, "thinking": null, "options": {}}),
         "unset settings",
     )?;
     ensure_eq(&summary["title"], &json!("Smoke"), "title")?;
@@ -238,8 +238,6 @@ fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
 
     let alias = local.json(&["--on", "workstation", "thread", "launch", "--cwd", "."])?;
     ensure_eq(&alias["summary"]["repo"], &json!(local_work), "alias cwd")?;
-    let status = local.json(&["--on", "workstation", "repo", "status", "."])?;
-    ensure_eq(&status["branch"], &json!("main"), "alias relative repo")?;
 
     let relative = local.command_output(&["--on", "other", "thread", "launch", "--cwd", "."])?;
     ensure!(!relative.status.success(), "remote relative cwd must fail");
@@ -248,14 +246,18 @@ fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
         "remote relative stderr: {}",
         String::from_utf8_lossy(&relative.stderr)
     );
-    let implicit_cwd = local.command_output(&["--on", "other", "repo", "status"])?;
+    let implicit_cwd = local.command_output(&["--on", "other", "thread", "launch"])?;
     ensure!(
         !implicit_cwd.status.success(),
         "remote cwd default must fail"
     );
 
-    let status = local.json(&["--on", "other", "repo", "status", &remote_id])?;
-    ensure_eq(&status["branch"], &json!("main"), "remote thread target")?;
+    let shown = local.json(&["--on", "other", "thread", "show", &remote_id])?;
+    ensure_eq(
+        &shown["summary"]["id"],
+        &json!(remote_id),
+        "remote thread target",
+    )?;
 
     local.append_config("\n[client]\nenvironment = \"workstation\"\n")?;
     let default_alias = local.json(&["thread", "launch", "--cwd", "."])?;
@@ -400,50 +402,6 @@ fn stopped_turn_wait_exits_cancelled() -> Result<()> {
     ensure_eq(&code, &4, "cancelled exit code")?;
     ensure_eq(&outcome["outcome"], &json!("completed"), "wait outcome")?;
     ensure_eq(&outcome["status"], &json!("cancelled"), "turn status")?;
-    Ok(())
-}
-
-#[test]
-fn repo_status_and_diff_read_the_checkout() -> Result<()> {
-    let sandbox = Sandbox::start()?;
-    let work = sandbox.work_str();
-    git(&work, &["init", "-q", "-b", "main"])?;
-    fs::write(sandbox.work().join("note.txt"), "one\n")?;
-    git(&work, &["add", "note.txt"])?;
-    git(
-        &work,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-q",
-            "-m",
-            "init",
-        ],
-    )?;
-    fs::write(sandbox.work().join("note.txt"), "two\n")?;
-
-    let status = sandbox.json(&["repo", "status", &work])?;
-    ensure_eq(&status["branch"], &json!("main"), "git branch")?;
-    ensure!(
-        status["files"]
-            .as_array()
-            .is_some_and(|files| files.iter().any(|file| {
-                file["path"] == "note.txt"
-                    && file["status"] == "modified"
-                    && file["staged"] == false
-            })),
-        "git status files: {status}"
-    );
-
-    let diff = sandbox.json(&["repo", "diff", &work])?;
-    let patch = diff["patch"].as_str().context("diff patch")?;
-    ensure!(
-        patch.contains("note.txt") && patch.contains("+two"),
-        "diff patch: {patch}"
-    );
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 
 #![expect(
     clippy::multiple_inherent_impl,
-    reason = "`Repository` methods live in the repository, branches, changes, files, and history modules"
+    reason = "`Repository` methods live in the repository, branches, and history modules"
 )]
 
 use std::path::{Path, PathBuf};

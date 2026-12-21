@@ -61,10 +61,8 @@ light = "tokyo-night-light"
 # localapi = "/var/run/tailscale/tailscaled.sock"
 
 # Trusted ACP runners run under the server account and own their model credentials.
-# viz never asks a human for permission: each thread's access selects the
-# harness's matching session mode before every prompt and answers permission
-# requests itself (`full_access` allows all, `read_only` only reads, searches,
-# fetches, and thinks).
+# Harnesses always run in their native full-access mode when advertised, and viz
+# answers permission requests itself without asking a human.
 # [server.harnesses.claude]
 # Display name for selectors; the table key is still used in requests. Omit to show the key.
 # name = "Claude Code"
@@ -78,7 +76,6 @@ light = "tokyo-night-light"
 # [server.harnesses.claude.settings]
 # model = "claude-opus-5-5"
 # thinking = "high"     # the runner's thought-level option
-# access = "full_access" # default; or "read_only"
 # options.fast = true   # other runner options by ID
 # [server.harnesses.codex]
 # name = "Codex"
@@ -95,7 +92,7 @@ light = "tokyo-night-light"
 # [bots.keeper]
 # name = "Keeper"
 # harness = "claude"
-# settings = { model = "claude-opus-5-5", access = "read_only" }
+# settings = { model = "claude-opus-5-5", thinking = "high" }
 # instructions = { file = "keeper.md" } # bots/keeper.md, or use a literal string
 #
 # [bots.keeper.discord]

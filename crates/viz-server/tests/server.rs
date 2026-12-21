@@ -12,11 +12,10 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
 use viz_protocol::{
-    AccessMode, AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent,
-    FileEntry, FileEntryKind, GitBranch, GitChangeKind, GitDiff, GitStatus, GitTarget, GitWorktree,
-    HarnessInfo, Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
-    SearchHit, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer, TurnId, TurnSummary,
-    WaitOutcome, WorkspaceSnapshot,
+    AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent, FileEntry,
+    FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessInfo, Hello, OptionValue,
+    PROTOCOL_VERSION, Patch, Request, Response, RpcError, SearchHit, ThreadDeleted, ThreadDetail,
+    ThreadId, ThreadSettings, Timer, TurnId, TurnSummary, WaitOutcome, WorkspaceSnapshot,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{ServeError, Server};
@@ -96,8 +95,6 @@ trait ResponseExt {
     fn thread_detail(self) -> ThreadDetail;
     fn file_content(self) -> FileContent;
     fn files(self) -> Vec<FileEntry>;
-    fn git_status(self) -> GitStatus;
-    fn git_diff(self) -> GitDiff;
     fn git_branches(self) -> Vec<GitBranch>;
     fn git_worktrees(self) -> Vec<GitWorktree>;
     fn attachment(self) -> AttachmentData;
@@ -116,10 +113,6 @@ impl ResponseExt for Response {
     extract!(file_content, FileContent, Response::FileContent(value) => value);
 
     extract!(files, Vec<FileEntry>, Response::Files { entries } => entries);
-
-    extract!(git_status, GitStatus, Response::GitStatus(value) => value);
-
-    extract!(git_diff, GitDiff, Response::GitDiff(value) => value);
 
     extract!(git_branches, Vec<GitBranch>, Response::GitBranches { branches } => branches);
 
@@ -393,7 +386,6 @@ async fn thread_update_move_cancel_queued_and_delete() {
             harness: Patch::Set("echo".to_owned()),
             settings: Some(ThreadSettings {
                 model: Some("model-1".to_owned()),
-                access: Some(AccessMode::ReadOnly),
                 options: BTreeMap::from([("thinking".to_owned(), OptionValue::Boolean(true))]),
                 ..ThreadSettings::default()
             }),
@@ -406,14 +398,12 @@ async fn thread_update_move_cancel_queued_and_delete() {
             updated.summary.title.as_str(),
             updated.summary.archived,
             updated.summary.harness.as_deref(),
-            updated.summary.settings.access,
             updated.summary.settings.options.get("thinking").cloned(),
         ),
         (
             "Renamed",
             true,
             Some("echo"),
-            Some(AccessMode::ReadOnly),
             Some(OptionValue::Boolean(true))
         )
     );
@@ -567,10 +557,6 @@ async fn configured_bot_home_cannot_move_or_delete() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "git handler coverage around one repository"
-)]
 async fn git_handlers_read_repository_state() {
     let sandbox = Sandbox::new();
     let repo = sandbox.root().join("repo");
@@ -582,58 +568,10 @@ async fn git_handlers_read_repository_state() {
     git(&repo, &["branch", "feature"]);
     let (server, client) = sandbox.start().await;
     let thread_id = launch_id(&client, &repo, "", None).await;
-
-    fs::write(repo.join("README.md"), "hello\nworld\n").expect("modify readme");
-    fs::write(repo.join("staged.txt"), "staged\n").expect("write staged file");
-    git(&repo, &["add", "staged.txt"]);
-    fs::write(repo.join("new.txt"), "new\n").expect("write untracked file");
     let canonical_repo = fs::canonicalize(&repo)
         .expect("canonical repo")
         .to_string_lossy()
         .into_owned();
-    let status = rpc_ok(
-        &client,
-        Request::GitStatus {
-            target: GitTarget::Thread {
-                thread_id: thread_id.clone(),
-            },
-        },
-    )
-    .await
-    .git_status();
-    assert_eq!(status.root, canonical_repo);
-    assert_eq!(status.branch.as_deref(), Some("main"));
-    let file = |path: &str| {
-        status
-            .files
-            .iter()
-            .find(|file| file.path == path)
-            .expect("status file")
-    };
-    assert_eq!(
-        (file("staged.txt").status, file("staged.txt").staged),
-        (GitChangeKind::Added, true)
-    );
-    assert_eq!(
-        (file("README.md").status, file("README.md").staged),
-        (GitChangeKind::Modified, false)
-    );
-    assert_eq!(
-        (file("new.txt").status, file("new.txt").staged),
-        (GitChangeKind::Untracked, false)
-    );
-
-    let diff = rpc_ok(
-        &client,
-        Request::GitDiff {
-            target: git_path(&repo),
-            path: None,
-        },
-    )
-    .await
-    .git_diff();
-    assert_eq!(diff.root, canonical_repo);
-    assert!(!diff.truncated && diff.patch.contains("+world") && diff.patch.contains("new.txt"));
     let branches = rpc_ok(
         &client,
         Request::GitBranches {
@@ -672,7 +610,7 @@ async fn git_handlers_read_repository_state() {
     fs::create_dir_all(&plain).expect("create plain directory");
     expect_code(
         &client,
-        Request::GitStatus {
+        Request::GitBranches {
             target: git_path(&plain),
         },
         ErrorCode::InvalidInput,

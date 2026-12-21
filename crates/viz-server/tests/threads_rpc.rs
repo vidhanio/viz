@@ -292,7 +292,7 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
                 unread: None,
                 harness: viz_protocol::Patch::Unchanged,
                 settings: Some(viz_protocol::ThreadSettings {
-                    access: Some(viz_protocol::AccessMode::ReadOnly),
+                    model: Some("deep".to_owned()),
                     ..viz_protocol::ThreadSettings::default()
                 }),
             },
@@ -300,10 +300,7 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
         .await,
     );
     assert_eq!(updated.summary.title, "Renamed");
-    assert_eq!(
-        updated.summary.settings.access,
-        Some(viz_protocol::AccessMode::ReadOnly)
-    );
+    assert_eq!(updated.summary.settings.model.as_deref(), Some("deep"));
 
     let moved = sandbox.root().join("moved");
     fs::create_dir(&moved).expect("create moved directory");
@@ -487,10 +484,14 @@ async fn stalled_home_commit_does_not_block_status_or_unrelated_stop() {
     let repository = viz_git::Repository::open(&home_path)
         .await
         .expect("open home repository after shutdown");
-    let committed = tokio::time::timeout(PATIENCE, repository.commit_all("after shutdown"))
-        .await
-        .expect("subsequent home commit finishes")
-        .expect("subsequent home commit succeeds");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let committed = tokio::time::timeout(
+        PATIENCE,
+        repository.commit_all_cancellable("after shutdown", &cancel),
+    )
+    .await
+    .expect("subsequent home commit finishes")
+    .expect("subsequent home commit succeeds");
     assert!(
         committed.is_some(),
         "subsequent home commit created a commit"

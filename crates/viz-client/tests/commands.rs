@@ -86,7 +86,6 @@ fn command_table_and_shadowing_are_consistent() {
         CommandId::Detach,
         CommandId::Name,
         CommandId::Session,
-        CommandId::Diff,
         CommandId::Usage,
         CommandId::Agents,
         CommandId::Cancel,

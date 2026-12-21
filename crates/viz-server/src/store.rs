@@ -499,11 +499,11 @@ impl Store {
             current.session_id.clone()
         };
         sqlx::query!(
-            "UPDATE threads SET title = ?, harness = ?, model = ?, thinking = ?, access = ?,
+            "UPDATE threads SET title = ?, harness = ?, model = ?, thinking = ?,
              options_json = ?, session_id = ?, archived = ?, unread = ?,
              updated_at = CASE
                  WHEN title IS NOT ? OR harness IS NOT ? OR model IS NOT ? OR thinking IS NOT ?
-                   OR access IS NOT ? OR options_json IS NOT ?
+                   OR options_json IS NOT ?
                    OR session_id IS NOT ? OR archived IS NOT ?
                  THEN ? ELSE updated_at
              END
@@ -512,7 +512,6 @@ impl Store {
             harness.as_deref(),
             settings.model,
             settings.thinking,
-            settings.access,
             settings.options_json,
             session_id.as_deref(),
             i64::from(archived),
@@ -521,7 +520,6 @@ impl Store {
             harness.as_deref(),
             settings.model,
             settings.thinking,
-            settings.access,
             settings.options_json,
             session_id.as_deref(),
             i64::from(archived),
@@ -1485,9 +1483,9 @@ async fn insert_thread(
     let now = now_ms();
     sqlx::query!(
         "INSERT INTO threads
-         (id, title, repo, cwd, worktree, harness, model, thinking, access, options_json,
+         (id, title, repo, cwd, worktree, harness, model, thinking, options_json,
           session_id, parent_env, parent_id, bot, archived, unread, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
         thread.id.as_str(),
         &thread.title,
         &thread.repo,
@@ -1496,7 +1494,6 @@ async fn insert_thread(
         thread.harness.as_deref(),
         settings.model,
         settings.thinking,
-        settings.access,
         settings.options_json,
         thread.session_id.as_deref(),
         parent_env,
@@ -1849,7 +1846,6 @@ struct ThreadRow {
     harness: Option<String>,
     model: Option<String>,
     thinking: Option<String>,
-    access: Option<String>,
     options_json: String,
     session_id: Option<String>,
     parent_env: Option<String>,
@@ -1878,7 +1874,6 @@ impl ThreadRow {
         SettingsColumns {
             model: self.model.clone(),
             thinking: self.thinking.clone(),
-            access: self.access.clone(),
             options_json: self.options_json.clone(),
         }
     }
@@ -1922,7 +1917,6 @@ impl ThreadRow {
 struct SettingsColumns {
     model: Option<String>,
     thinking: Option<String>,
-    access: Option<String>,
     options_json: String,
 }
 
@@ -1931,7 +1925,6 @@ impl SettingsColumns {
         Ok(Self {
             model: settings.model.clone(),
             thinking: settings.thinking.clone(),
-            access: settings.access.as_ref().map(enum_text).transpose()?,
             options_json: serde_json::to_string(&settings.options)?,
         })
     }
@@ -1940,7 +1933,6 @@ impl SettingsColumns {
         Ok(ThreadSettings {
             model: self.model,
             thinking: self.thinking,
-            access: self.access.as_deref().map(enum_from_sql).transpose()?,
             options: serde_json::from_str(&self.options_json)?,
         })
     }

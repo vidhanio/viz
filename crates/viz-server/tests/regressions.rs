@@ -17,9 +17,9 @@ use std::{
 
 use tempfile::TempDir;
 use viz_protocol::{
-    AccessMode, AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, OptionValue, Patch,
-    Request, Response, RpcError, SubscriptionProvider, SubscriptionUsage, ThreadId, ThreadSettings,
-    TurnId, UsageStatus, WaitOutcome,
+    AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, OptionValue, Patch, Request,
+    Response, RpcError, SubscriptionProvider, SubscriptionUsage, ThreadId, ThreadSettings, TurnId,
+    UsageStatus, WaitOutcome,
 };
 use viz_rpc::Client;
 use viz_server::Server;
@@ -210,7 +210,6 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
     let settings = ThreadSettings {
         model: Some("deep".to_owned()),
         thinking: Some("low".to_owned()),
-        access: Some(AccessMode::ReadOnly),
         options: BTreeMap::from([("speed".to_owned(), OptionValue::Select("fast".to_owned()))]),
     };
     let updated = match rpc_ok(
@@ -266,7 +265,7 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
         panic!("expected the queued turn to complete: {response:?}");
     };
     assert!(
-        answer.ends_with("mode=read-only model=deep thinking=low"),
+        answer.ends_with("mode=full-access model=deep thinking=low"),
         "the queued turn runs with the new settings: {answer}"
     );
     let kept_session = session_id(&completed_answer(&client, &thread, "session-id").await);

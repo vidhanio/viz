@@ -404,7 +404,7 @@ async fn reply(
             wait_gate(data.unsubscribe_gate.as_ref()).await;
             Ok(Response::Ok)
         }
-        Request::ThreadStop { .. } | Request::ThreadSteer { .. } => Ok(Response::Ok),
+        Request::ThreadStop { .. } => Ok(Response::Ok),
         Request::ThreadSend { .. } => {
             wait_gate(data.send_gate.as_ref()).await;
             data.send_result.clone().map(Response::Turn)
