@@ -426,15 +426,15 @@ fn prompt_image_attachments_show_fallback_or_inline_rows() {
     let headless = Images::headless();
     let mut document = Document::default();
     document.push_prompt(&build(&fixture, None, &headless, &ink, 60), &prompt);
-    let rendered = texts(&document).join("\n");
-    assert!(rendered.contains("[image: shot.png]"), "{rendered}");
     assert!(
-        !document
+        document
             .rows
             .iter()
-            .any(|row| matches!(row, VisualRow::Image { .. }))
+            .any(|row| matches!(row, VisualRow::Image { name, height, .. } if name == "shot.png" && *height == 1)),
+        "uncached image keeps a stable placeholder row below the prompt"
     );
     assert_eq!(document.attachments.len(), 1);
+    assert_eq!(document.attachments[0].start, 1);
 
     let mut png = Vec::new();
     image::RgbImage::from_pixel(3, 2, image::Rgb([10, 20, 30]))

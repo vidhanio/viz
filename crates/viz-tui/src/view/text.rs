@@ -227,15 +227,28 @@ pub(super) fn wrap_preformatted_spans(
     let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
     let mut line: Vec<Span<'static>> = Vec::new();
     let mut line_width = 0_usize;
+    let mut logical_column = 0_usize;
     for span in spans {
         for grapheme in span.content.graphemes(true) {
             if grapheme == "\n" {
                 lines.push(std::mem::take(&mut line));
                 line_width = 0;
+                logical_column = 0;
                 continue;
             }
             if grapheme == "\t" {
-                push_tab(&mut lines, &mut line, &mut line_width, width, span.style);
+                const TAB_WIDTH: usize = 4;
+                let stop = ((logical_column / TAB_WIDTH) + 1) * TAB_WIDTH;
+                let spaces = stop.saturating_sub(logical_column).max(1);
+                push_tab_spaces(
+                    &mut lines,
+                    &mut line,
+                    &mut line_width,
+                    width,
+                    span.style,
+                    spaces,
+                );
+                logical_column = stop;
                 continue;
             }
             let glyph_width = UnicodeWidthStr::width(grapheme);
@@ -246,6 +259,7 @@ pub(super) fn wrap_preformatted_spans(
                 }
                 push_text(&mut line, "…", span.style);
                 lines.push(std::mem::take(&mut line));
+                logical_column = logical_column.saturating_add(glyph_width);
                 continue;
             }
             if line_width > 0 && line_width.saturating_add(glyph_width) > width {
@@ -254,6 +268,7 @@ pub(super) fn wrap_preformatted_spans(
             }
             push_text(&mut line, grapheme, span.style);
             line_width = line_width.saturating_add(glyph_width);
+            logical_column = logical_column.saturating_add(glyph_width);
         }
     }
     if !line.is_empty() || lines.is_empty() {
@@ -262,20 +277,22 @@ pub(super) fn wrap_preformatted_spans(
     lines
 }
 
-fn push_tab(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tab expansion threads the active line buffer, display width, and style while wrapping"
+)]
+fn push_tab_spaces(
     lines: &mut Vec<Vec<Span<'static>>>,
     line: &mut Vec<Span<'static>>,
     line_width: &mut usize,
     width: usize,
     style: Style,
+    mut spaces: usize,
 ) {
-    const TAB_WIDTH: usize = 4;
     if *line_width >= width {
         lines.push(std::mem::take(line));
         *line_width = 0;
     }
-    let stop = ((*line_width / TAB_WIDTH) + 1) * TAB_WIDTH;
-    let mut spaces = stop.saturating_sub(*line_width).max(1);
     while spaces > 0 {
         if *line_width >= width {
             lines.push(std::mem::take(line));
@@ -442,5 +459,16 @@ mod tests {
         assert_eq!(line_texts(mixed), vec!["    foo bar"]);
         let narrow = wrap_preformatted_spans(&plain("\tx"), 3);
         assert_eq!(line_texts(narrow), vec!["   ", " x"]);
+    }
+
+    #[test]
+    fn preformatted_tabs_use_logical_source_column_across_soft_wraps() {
+        let lines = wrap_preformatted_spans(&plain("abcde\tX"), 5);
+        assert_eq!(line_texts(lines), vec!["abcde", "   X"]);
+        let multiline = wrap_preformatted_spans(&plain("abcdefgh\tX\n\tY"), 5);
+        assert_eq!(
+            line_texts(multiline),
+            vec!["abcde", "fgh  ", "  X", "    Y"]
+        );
     }
 }

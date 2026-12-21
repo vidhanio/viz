@@ -51,6 +51,22 @@ fn png_attachment(name: &str) -> AttachmentInput {
     png_attachment_with_color(name, [200, 30, 40])
 }
 
+fn png_attachment_wide(name: &str, color: [u8; 3]) -> AttachmentInput {
+    let mut bytes = Vec::new();
+    RgbImage::from_fn(200, 10, |x, y| {
+        let x = u8::try_from(x % 256).expect("fixture x fits u8");
+        let y = u8::try_from(y).expect("fixture y fits u8");
+        image::Rgb([color[0] ^ x, color[1] ^ y, color[2] ^ x.wrapping_mul(17)])
+    })
+    .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+    .expect("encode png");
+    AttachmentInput {
+        name: name.into(),
+        mime: "image/png".into(),
+        data_base64: STANDARD.encode(bytes),
+    }
+}
+
 fn future_deadline_ms() -> i64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -308,6 +324,78 @@ async fn many_images_transcript_reaches_attachment_idle_state() -> Result<()> {
         attachment_requests(&proxy),
         settled,
         "transcript with >16 images must not continuously refetch"
+    );
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_prompt_image_stack_settles_without_cache_transition_oscillation() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let attachments = (0..17)
+        .map(|index| {
+            let channel = u8::try_from(index).expect("stack index fits u8");
+            png_attachment_wide(&format!("stack-{index}.png"), [channel, 90, 150])
+        })
+        .collect();
+    let thread = daemon
+        .launch_with_attachments(
+            &daemon.work.clone(),
+            "Image stack",
+            Some("stack prompt"),
+            attachments,
+        )
+        .await;
+    daemon.wait_prompts(&thread, 1).await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(&daemon.socket, root.path(), ProxySpec::default());
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start_with_images(
+        client_config,
+        EnvId::local(),
+        Some(thread),
+        None,
+        140,
+        24,
+        Images::halfblocks(),
+    );
+    wait_for("initial stack image fetch", || {
+        attachment_requests(&proxy) > 0
+    })
+    .await;
+    // Partial viewport at the bottom of the stack (prompt scrolled off top).
+    let bottom_count = wait_attachment_idle(&proxy, Duration::from_millis(300)).await;
+    assert!(
+        bottom_count >= 1,
+        "partially visible stack should fetch its visible slice"
+    );
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        attachment_requests(&proxy),
+        bottom_count,
+        "partially visible stack must not oscillate at the bottom"
+    );
+    assert!(
+        attachment_digests(&proxy).len() < 17,
+        "offscreen stack images must not be fetched from the prompt chip row"
+    );
+    // Scroll to the top: prompt plus 15 visible image rows, while one cached
+    // image is offscreen. A positional placeholder keeps evictions offscreen.
+    for _ in 0..6 {
+        app.key(KeyCode::PageUp);
+        sleep(Duration::from_millis(30)).await;
+    }
+    app.wait_frame(|frame| frame.text.contains("stack prompt"))
+        .await;
+    let top_count = wait_attachment_idle(&proxy, Duration::from_millis(300)).await;
+    assert!(top_count >= bottom_count);
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        attachment_requests(&proxy),
+        top_count,
+        "one-prompt image stack must settle without cache-transition oscillation"
     );
     app.finish().await?;
     daemon.shutdown().await;

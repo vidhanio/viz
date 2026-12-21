@@ -225,25 +225,25 @@ impl Document {
     )]
     fn push_prompt(&mut self, context: &Build<'_>, prompt: &PromptItem) {
         let ink = context.ink;
-        let prompt_start = self.total_height;
         let mut prompt_spans = vec![Span::styled(
             prompt.text.clone(),
             Style::new().fg(ink.text_strong),
         )];
         let mut image_rows = Vec::new();
-        let mut missing_images = Vec::new();
         for attachment in &prompt.attachments {
             let is_image = attachment.mime.starts_with("image/");
             if is_image && let Some(key) = context.key {
                 let attachment_key = AttachmentKey::new(key, attachment.digest.clone());
-                if let Some(asset) = context.images.attachment(&attachment_key)
-                    && let Some(protocol) = asset.protocol()
-                {
-                    let height = protocol.size().height.max(1);
-                    image_rows.push((attachment_key, attachment.name.clone(), height));
-                    continue;
-                }
-                missing_images.push(attachment_key);
+                let height = context
+                    .images
+                    .attachment(&attachment_key)
+                    .and_then(|asset| {
+                        asset
+                            .protocol()
+                            .map(|protocol| protocol.size().height.max(1))
+                    });
+                image_rows.push((attachment_key, attachment.name.clone(), height));
+                continue;
             }
             let label = if is_image {
                 format!("[image: {}]", attachment.name)
@@ -279,10 +279,8 @@ impl Document {
             spans.extend(line);
             self.push_row(clip_spans(&spans, context.width), None);
         }
-        for key in missing_images {
-            self.push_attachment_range(key, prompt_start, self.total_height);
-        }
         for (key, name, height) in image_rows {
+            let height = height.unwrap_or(1);
             let start = self.total_height;
             self.total_height = self.total_height.saturating_add(usize::from(height));
             let end = self.total_height;
