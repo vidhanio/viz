@@ -8,12 +8,42 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttachmentData, AttachmentInput, ChildSummary, DirectMethod, EntryCursor, EntryPage,
-    FileContent, FileEntry, GitBranch, GitTarget, GitWorktree, HarnessInfo, Method, Patch,
-    RequestId, Response, SearchHit, SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail,
-    ThreadId, ThreadRef, ThreadSettings, Timer, TimerId, TurnId, TurnSummary, UnexpectedResponse,
-    WaitOutcome, WorktreeMode,
+    AttachmentData, AttachmentInput, ChildSummary, EntryCursor, EntryPage, FileContent, FileEntry,
+    GitBranch, GitTarget, GitWorktree, HarnessInfo, Method, Patch, RequestId, Response, SearchHit,
+    SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadId, ThreadRef,
+    ThreadSettings, Timer, TimerId, TurnId, TurnSummary, UnexpectedResponse, WaitOutcome,
+    WorktreeMode,
 };
+
+/// A [`Method`] a caller may send directly over a connection someone else
+/// manages.
+///
+/// Every method is direct except the ones that change connection state the
+/// owner tracks: the `hello` handshake and thread (un)subscription, which
+/// mint and drop the subscription ids its event filtering depends on. Those
+/// are marked `@connection` in the [`methods!`] table.
+///
+/// ```compile_fail
+/// use viz_protocol::{DirectMethod, methods};
+///
+/// fn assert_direct<M: DirectMethod>() {}
+/// assert_direct::<methods::Hello>();
+/// ```
+///
+/// ```compile_fail
+/// use viz_protocol::{DirectMethod, methods};
+///
+/// fn assert_direct<M: DirectMethod>() {}
+/// assert_direct::<methods::ThreadSubscribe>();
+/// ```
+///
+/// ```compile_fail
+/// use viz_protocol::{DirectMethod, methods};
+///
+/// fn assert_direct<M: DirectMethod>() {}
+/// assert_direct::<methods::ThreadUnsubscribe>();
+/// ```
+pub trait DirectMethod: Method {}
 
 /// Defines each method's params struct, wires it into [`Request`], and
 /// implements [`Method`] by matching the one [`Response`] variant that

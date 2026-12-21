@@ -248,12 +248,3 @@ pub trait Method: Into<Request> {
     /// Returns [`UnexpectedResponse`] when `response` answers another method.
     fn decode(response: Response) -> Result<Self::Output, UnexpectedResponse>;
 }
-
-/// A [`Method`] a caller may send directly over a connection someone else
-/// manages.
-///
-/// Every method is direct except the ones that change connection state the
-/// owner tracks: the `hello` handshake and thread (un)subscription, which
-/// mint and drop the subscription ids its event filtering depends on. Those
-/// are marked `@connection` in [`crate::methods`].
-pub trait DirectMethod: Method {}

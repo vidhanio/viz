@@ -284,7 +284,7 @@ impl Runtime {
             connected: false,
             loading_older: None,
             image_requested: HashSet::new(),
-            submission: Submission::Idle,
+            submission: Submission::default(),
             question: QuestionLifecycle::Idle,
             notice_expiry: None,
             suspend,
@@ -1221,17 +1221,15 @@ impl Runtime {
     }
 
     async fn tick(&mut self) -> bool {
-        let mut dirty = if self
+        let mut dirty = self
             .notice_expiry
-            .is_some_and(|expiry| Instant::now() >= expiry)
-        {
+            .is_some_and(|expiry| Instant::now() >= expiry);
+        if dirty {
             self.ui.clear_notice();
             self.notice_expiry = None;
-            true
-        } else {
-            false
-        };
+        }
         let text = self.ui.composer_text();
+        self.submission.retain_draft(self.draft.active(), &text);
         if let Err(error) = self.draft.flush(&text).await {
             self.notice(format!("draft: {error}"));
             dirty = true;

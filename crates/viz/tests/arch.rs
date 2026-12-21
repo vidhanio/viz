@@ -387,7 +387,7 @@ const RATCHET_CEILINGS: &[(&str, usize)] = &[
     ("crates/viz-server/src/store.rs", 2103),
     ("crates/viz-server/src/threads.rs", 1925),
     ("crates/viz-tui/src/ui.rs", 1640),
-    ("crates/viz-tui/src/runtime.rs", 1377),
+    ("crates/viz-tui/src/runtime.rs", 1375),
     ("crates/viz-acp/src/adapter.rs", 863),
 ];
 

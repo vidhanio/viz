@@ -1557,6 +1557,7 @@ impl Actor {
         self.questions.clear();
         self.block = None;
         self.stream_due = None;
+        self.emit_live(None, None);
         self.fail_waiters(&message);
         self.emit(ThreadEvent::Notice {
             level: NoticeLevel::Error,
@@ -1580,12 +1581,8 @@ impl Actor {
         }
         self.emit_live(None, None);
         if !self.waiters.is_empty() {
-            let outcome = self
-                .store
-                .last_outcome(self.thread_id.clone())
-                .await
-                .map_err(|error| error.to_string());
-            self.resolve_waiters(&outcome);
+            let outcome = self.store.last_outcome(self.thread_id.clone()).await;
+            self.resolve_waiters(&outcome.map_err(|error| error.to_string()));
         }
         self.idle_deadline = (matches!(&self.harness, Harness::Ready { .. })
             && self.running.is_none())
@@ -1764,6 +1761,9 @@ impl Actor {
     }
 
     fn live_state(&self) -> ThreadLiveState {
+        if self.halted.is_some() {
+            return ThreadLiveState::Error;
+        }
         if let Some((_, pending)) = self.questions.first_key_value() {
             let question = pending.question().clone();
             return ThreadLiveState::WaitingQuestion { question };

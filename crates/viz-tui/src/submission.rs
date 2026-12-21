@@ -1,10 +1,14 @@
-//! The composer's one prompt submission and its idempotency key.
+//! The composer's prompt submission and its per-thread idempotency keys.
 //!
 //! A submission's turn id is allocated when the prompt is first sent and
 //! reused when the same un-edited draft is retried on the same thread, so a
 //! retry after a lost acknowledgement returns the turn the daemon already
-//! created instead of running the prompt twice. Editing the draft or
-//! switching threads starts a new submission with a fresh id.
+//! created instead of running the prompt twice. Failed retry identities are
+//! kept per thread in memory so submitting on another thread never clobbers
+//! them. Editing or clearing a thread's draft, submitting different text, or
+//! a successful send drops that thread's failed identity.
+
+use std::collections::HashMap;
 
 use viz_client::{PromptSubmission, protocol::ThreadId};
 
@@ -15,44 +19,57 @@ pub enum SendOutcome {
     Failed(String),
 }
 
-/// Lifecycle of the composer's prompt submission.
+/// In-flight prompt submission and per-thread failed retry identities.
 #[derive(Debug, Default)]
-pub enum Submission {
-    /// Nothing in flight and nothing to retry.
-    #[default]
-    Idle,
-    /// A send is awaiting its acknowledgement.
-    InFlight(PromptSubmission),
-    /// The last send failed; retrying the same draft reuses its turn id.
-    Failed(PromptSubmission),
+pub struct Submission {
+    in_flight: Option<PromptSubmission>,
+    failed: HashMap<ThreadId, PromptSubmission>,
 }
 
 impl Submission {
     pub const fn is_in_flight(&self) -> bool {
-        matches!(self, Self::InFlight(_))
+        self.in_flight.is_some()
     }
 
     /// Starts sending `text` to `thread_id`: the failed submission itself
     /// when this retries it unchanged, otherwise a fresh one.
     pub fn begin(&mut self, thread_id: ThreadId, text: String) -> PromptSubmission {
-        let submission = match std::mem::take(self) {
-            Self::Failed(failed) if failed.thread_id == thread_id && failed.text == text => failed,
-            Self::Idle | Self::InFlight(_) | Self::Failed(_) => {
-                PromptSubmission::new(thread_id, text)
-            }
+        let submission = match self.failed.remove(&thread_id) {
+            Some(failed) if failed.text == text => failed,
+            Some(_) | None => PromptSubmission::new(thread_id, text),
         };
-        *self = Self::InFlight(submission.clone());
+        self.in_flight = Some(submission.clone());
         submission
     }
 
-    /// Records the in-flight send's outcome: accepted submissions are done,
-    /// failed ones stay retryable under the same turn id.
+    /// Records the in-flight send's outcome: accepted submissions clear the
+    /// thread's retry identity, failed ones stay retryable under the same id.
     pub fn finish(&mut self, outcome: &SendOutcome) {
-        *self = match (std::mem::take(self), outcome) {
-            (Self::InFlight(pending), SendOutcome::Failed(_)) => Self::Failed(pending),
-            (Self::InFlight(_), SendOutcome::Accepted { .. })
-            | (Self::Idle | Self::Failed(_), _) => Self::Idle,
+        let Some(pending) = self.in_flight.take() else {
+            return;
         };
+        let thread_id = pending.thread_id.clone();
+        match outcome {
+            SendOutcome::Accepted { .. } => {
+                self.failed.remove(&thread_id);
+            }
+            SendOutcome::Failed(_) => {
+                self.failed.insert(thread_id, pending);
+            }
+        }
+    }
+
+    /// Drops a thread's failed retry identity when its draft no longer
+    /// matches, so the next submission gets a fresh turn id.
+    pub fn retain_draft(&mut self, thread_id: Option<&ThreadId>, text: &str) {
+        if let Some(thread_id) = thread_id
+            && self
+                .failed
+                .get(thread_id)
+                .is_some_and(|failed| failed.text != text)
+        {
+            self.failed.remove(thread_id);
+        }
     }
 }
 
@@ -75,18 +92,42 @@ mod tests {
     }
 
     #[test]
-    fn edits_other_threads_and_acceptance_start_fresh_submissions() {
+    fn thread_retry_identity_survives_other_thread_submission() {
+        let alpha = ThreadId::new();
+        let beta = ThreadId::new();
+        let mut submission = Submission::default();
+        let alpha_first = submission.begin(alpha.clone(), "alpha".into());
+        submission.finish(&failed());
+        let beta_first = submission.begin(beta.clone(), "beta".into());
+        submission.finish(&SendOutcome::Accepted { clear_error: None });
+        let alpha_retry = submission.begin(alpha, "alpha".into());
+        assert_eq!(alpha_retry.turn_id, alpha_first.turn_id);
+        assert_eq!(alpha_retry, alpha_first);
+        submission.finish(&SendOutcome::Accepted { clear_error: None });
+        assert_ne!(
+            submission.begin(beta, "beta".into()).turn_id,
+            beta_first.turn_id,
+            "the accepted thread starts a fresh turn"
+        );
+    }
+
+    #[test]
+    fn edits_acceptance_and_clearing_replace_failed_identities() {
         let thread = ThreadId::new();
         let mut submission = Submission::default();
         let first = submission.begin(thread.clone(), "hello".into()).turn_id;
         submission.finish(&failed());
         let edited = submission.begin(thread.clone(), "hello!".into()).turn_id;
         assert_ne!(edited, first);
-        submission.finish(&failed());
-        let elsewhere = submission.begin(ThreadId::new(), "hello!".into()).turn_id;
-        assert_ne!(elsewhere, edited);
         submission.finish(&SendOutcome::Accepted { clear_error: None });
-        assert!(matches!(submission, Submission::Idle));
-        assert_ne!(submission.begin(thread, "hello!".into()).turn_id, edited);
+        assert!(!submission.is_in_flight());
+        let after_accept = submission.begin(thread.clone(), "hello!".into()).turn_id;
+        assert_ne!(after_accept, edited);
+        submission.finish(&failed());
+        submission.retain_draft(Some(&thread), "edited");
+        assert_ne!(
+            submission.begin(thread, "hello!".into()).turn_id,
+            after_accept
+        );
     }
 }

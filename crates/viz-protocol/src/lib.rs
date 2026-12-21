@@ -29,9 +29,9 @@ pub use crate::{
         Knowledge, OptionCategory, OptionChoice, OptionKind, OptionValue, SlashCommand,
     },
     ids::{EntryId, IdError, RequestId, SubscriptionId, ThreadId, TimerId, TurnId},
-    methods::Request,
+    methods::{DirectMethod, Request},
     question::{Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption},
-    rpc::{DirectMethod, ErrorCode, Method, Response, RpcError, UnexpectedResponse, WireMessage},
+    rpc::{ErrorCode, Method, Response, RpcError, UnexpectedResponse, WireMessage},
     thread::{
         ChildSummary, Patch, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadLiveState,
         ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary, WaitOutcome, WorktreeMode,
