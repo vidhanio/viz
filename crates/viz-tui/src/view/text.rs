@@ -234,6 +234,10 @@ pub(super) fn wrap_preformatted_spans(
                 line_width = 0;
                 continue;
             }
+            if grapheme == "\t" {
+                push_tab(&mut lines, &mut line, &mut line_width, width, span.style);
+                continue;
+            }
             let glyph_width = UnicodeWidthStr::width(grapheme);
             if glyph_width > width {
                 if line_width > 0 {
@@ -256,6 +260,36 @@ pub(super) fn wrap_preformatted_spans(
         lines.push(line);
     }
     lines
+}
+
+fn push_tab(
+    lines: &mut Vec<Vec<Span<'static>>>,
+    line: &mut Vec<Span<'static>>,
+    line_width: &mut usize,
+    width: usize,
+    style: Style,
+) {
+    const TAB_WIDTH: usize = 4;
+    if *line_width >= width {
+        lines.push(std::mem::take(line));
+        *line_width = 0;
+    }
+    let stop = ((*line_width / TAB_WIDTH) + 1) * TAB_WIDTH;
+    let mut spaces = stop.saturating_sub(*line_width).max(1);
+    while spaces > 0 {
+        if *line_width >= width {
+            lines.push(std::mem::take(line));
+            *line_width = 0;
+        }
+        let take = spaces.min(width - *line_width);
+        push_text(line, &" ".repeat(take), style);
+        *line_width = line_width.saturating_add(take);
+        spaces -= take;
+        if spaces > 0 {
+            lines.push(std::mem::take(line));
+            *line_width = 0;
+        }
+    }
 }
 
 /// Convenience wrapper returning styled [`Line`]s.
@@ -398,5 +432,15 @@ mod tests {
         assert_eq!(line_texts(exact), vec!["abcd"]);
         let empty = wrap_preformatted_spans(&plain(""), 4);
         assert_eq!(line_texts(empty), vec![""]);
+    }
+
+    #[test]
+    fn preformatted_wrapping_expands_tabs_to_four_column_stops() {
+        let tabbed = wrap_preformatted_spans(&plain("\tlet x = 1;"), 40);
+        assert_eq!(line_texts(tabbed), vec!["    let x = 1;"]);
+        let mixed = wrap_preformatted_spans(&plain("  \tfoo\tbar"), 40);
+        assert_eq!(line_texts(mixed), vec!["    foo bar"]);
+        let narrow = wrap_preformatted_spans(&plain("\tx"), 3);
+        assert_eq!(line_texts(narrow), vec!["   ", " x"]);
     }
 }

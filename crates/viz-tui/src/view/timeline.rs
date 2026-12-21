@@ -68,10 +68,18 @@ struct RowHit {
     hit: Hit,
 }
 
+#[derive(Debug)]
+struct AttachmentRow {
+    start: usize,
+    end: usize,
+    key: AttachmentKey,
+}
+
 #[derive(Debug, Default)]
 struct Document {
     rows: Vec<VisualRow>,
     hits: Vec<RowHit>,
+    attachments: Vec<AttachmentRow>,
     total_height: usize,
 }
 
@@ -166,6 +174,12 @@ impl Document {
         }
     }
 
+    fn push_attachment_range(&mut self, key: AttachmentKey, start: usize, end: usize) {
+        if end > start {
+            self.attachments.push(AttachmentRow { start, end, key });
+        }
+    }
+
     fn push_item(&mut self, context: &Build<'_>, item: &TimelineItem) {
         let ink = context.ink;
         match item {
@@ -205,13 +219,19 @@ impl Document {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prompt rendering composes inline attachment chips, image rows, and demand spans in one pass"
+    )]
     fn push_prompt(&mut self, context: &Build<'_>, prompt: &PromptItem) {
         let ink = context.ink;
+        let prompt_start = self.total_height;
         let mut prompt_spans = vec![Span::styled(
             prompt.text.clone(),
             Style::new().fg(ink.text_strong),
         )];
         let mut image_rows = Vec::new();
+        let mut missing_images = Vec::new();
         for attachment in &prompt.attachments {
             let is_image = attachment.mime.starts_with("image/");
             if is_image && let Some(key) = context.key {
@@ -223,6 +243,7 @@ impl Document {
                     image_rows.push((attachment_key, attachment.name.clone(), height));
                     continue;
                 }
+                missing_images.push(attachment_key);
             }
             let label = if is_image {
                 format!("[image: {}]", attachment.name)
@@ -258,9 +279,19 @@ impl Document {
             spans.extend(line);
             self.push_row(clip_spans(&spans, context.width), None);
         }
+        for key in missing_images {
+            self.push_attachment_range(key, prompt_start, self.total_height);
+        }
         for (key, name, height) in image_rows {
+            let start = self.total_height;
             self.total_height = self.total_height.saturating_add(usize::from(height));
-            self.rows.push(VisualRow::Image { key, name, height });
+            let end = self.total_height;
+            self.rows.push(VisualRow::Image {
+                key: key.clone(),
+                name,
+                height,
+            });
+            self.push_attachment_range(key, start, end);
         }
     }
 
@@ -656,17 +687,27 @@ impl App {
             .saturating_sub(usize::from(area.height));
         let offset = geometry.max_scroll.saturating_sub(self.scroll);
         let viewport_height = usize::from(area.height);
+        let viewport_end = offset.saturating_add(viewport_height);
+        let mut visible_attachments = BTreeSet::new();
+        for attachment in &document.attachments {
+            if attachment.end > offset
+                && attachment.start < viewport_end
+                && visible_attachments.insert(attachment.key.clone())
+            {
+                geometry.visible_attachments.push(attachment.key.clone());
+            }
+        }
         let mut cursor = 0_usize;
         for row in &document.rows {
             let height = usize::from(row.height());
             let start = cursor;
             let end = start.saturating_add(height);
             cursor = end;
-            if end <= offset || start >= offset.saturating_add(viewport_height) {
+            if end <= offset || start >= viewport_end {
                 continue;
             }
             let visible_start = start.max(offset);
-            let visible_end = end.min(offset.saturating_add(viewport_height));
+            let visible_end = end.min(viewport_end);
             let visible_height = visible_end - visible_start;
             let Ok(screen_offset) = u16::try_from(visible_start - offset) else {
                 continue;
@@ -689,20 +730,26 @@ impl App {
                 }
                 VisualRow::Image { key, name, height } => {
                     let full_height = usize::from(*height);
-                    let row_end = start.saturating_add(full_height);
-                    let viewport_end = offset.saturating_add(viewport_height);
-                    let full_visible = start >= offset && row_end <= viewport_end;
+                    let full_visible =
+                        start >= offset && start.saturating_add(full_height) <= viewport_end;
                     if full_visible
                         && let Some(asset) = images.attachment(key)
                         && let Some(protocol) = asset.protocol()
                     {
                         let size = protocol.size();
-                        let width = size.width.min(rect.width);
-                        let widget_height = size.height.min(rect.height);
-                        if width > 0 && widget_height > 0 {
+                        let fits = size.width > 0
+                            && size.height > 0
+                            && size.width <= rect.width
+                            && size.height <= rect.height;
+                        if fits {
                             frame.render_widget(
                                 ratatui_image::Image::new(protocol).allow_clipping(true),
-                                Rect::new(rect.x, rect.y, width, widget_height),
+                                Rect::new(rect.x, rect.y, size.width, size.height),
+                            );
+                        } else {
+                            frame.render_widget(
+                                image_fallback_line(name, usize::from(rect.width), &self.roles),
+                                Rect::new(rect.x, rect.y, rect.width, 1),
                             );
                         }
                     } else {

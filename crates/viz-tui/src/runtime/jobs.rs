@@ -11,7 +11,10 @@ use super::{
     Runtime,
     startup::{is_connected, launch_target},
 };
-use crate::{Effect, LaunchOrigin, Msg, images::AttachmentAsset};
+use crate::{
+    Effect, LaunchOrigin, Msg,
+    images::{AttachmentAsset, AttachmentKey},
+};
 
 pub(super) enum Done {
     Updated,
@@ -37,8 +40,8 @@ pub(super) enum Done {
         outcome: Result<(), String>,
     },
     AttachmentLoaded {
-        key: ThreadKey,
-        digest: String,
+        key: AttachmentKey,
+        token: u64,
         result: Result<AttachmentAsset, String>,
     },
     BotTimersLoaded {
@@ -78,9 +81,6 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 Effect::LaunchDraft { env, origin } => self.launch_draft(env, origin)?,
                 Effect::Answer(key, request_id, answer) => {
                     self.answer(key, request_id, answer);
-                }
-                Effect::FetchAttachment { key, digest, name } => {
-                    self.fetch_attachment(key, digest, name)?;
                 }
                 Effect::LoadBotTimers { env, bot } => {
                     self.load_bot_timers(env, bot);
@@ -166,12 +166,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     outcome,
                 })?;
             }
-            Done::AttachmentLoaded {
-                key,
-                digest,
-                result,
-            } => {
-                self.complete_attachment(key, digest, result)?;
+            Done::AttachmentLoaded { key, token, result } => {
+                self.complete_attachment(key, token, result);
             }
             Done::BotTimersLoaded { env, bot, result } => {
                 let _quit = self.dispatch(Msg::BotTimersLoaded { env, bot, result })?;
@@ -234,6 +230,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     fn open(&mut self, key: ThreadKey) {
         self.desired.insert(key.clone());
+        self.clear_attachment_failures(&key);
         let fleet = self.fleet.clone();
         let wait = self.handoff && !is_connected(&self.fleet, &key.env);
         self.jobs.spawn(async move {

@@ -21,12 +21,6 @@ pub enum Effect {
     Stop(ThreadKey),
     Older(ThreadKey),
     Answer(ThreadKey, RequestId, QuestionAnswer),
-    /// Fetch an image attachment payload asynchronously and decode it.
-    FetchAttachment {
-        key: ThreadKey,
-        digest: String,
-        name: String,
-    },
     /// Load read-only scheduled timers for one bot on one environment.
     LoadBotTimers {
         env: EnvId,

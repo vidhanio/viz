@@ -19,7 +19,7 @@ use viz_client::{Endpoint, SocketPath};
 
 use super::{App, DockPreference, Focus, Hit};
 use crate::{
-    AttachmentOutcome, Effect, Geometry, Msg,
+    Effect, Geometry, Msg,
     images::{AttachmentKey, Images, decode_attachment_data},
     view::dock_visible,
 };
@@ -41,6 +41,7 @@ fn rendered(width: u16, height: u16) -> Msg {
         context_rect: Rect::default(),
         context_max_scroll: 0,
         form_safe: None,
+        visible_attachments: Vec::new(),
     })
 }
 
@@ -212,6 +213,7 @@ fn narrow_drawers_are_mutually_exclusive_and_trap_clicks() {
             context_rect: Rect::default(),
             context_max_scroll: 0,
             form_safe: None,
+            visible_attachments: Vec::new(),
         }),
         &fixture.fleet,
     );
@@ -224,6 +226,10 @@ fn narrow_drawers_are_mutually_exclusive_and_trap_clicks() {
 }
 
 fn fleet_with_image_attachment(fixture: &Fixture) -> (FleetState, ThreadKey) {
+    fleet_with_image_attachment_named(fixture, "screenshot.png")
+}
+
+fn fleet_with_image_attachment_named(fixture: &Fixture, name: &str) -> (FleetState, ThreadKey) {
     let key = fixture.active_key.clone();
     let summary = ThreadSummary {
         id: key.id.clone(),
@@ -249,7 +255,7 @@ fn fleet_with_image_attachment(fixture: &Fixture) -> (FleetState, ThreadKey) {
             text: "Inspect this screenshot".into(),
             attachments: vec![AttachmentRef {
                 digest: "blake3-image".into(),
-                name: "screenshot.png".into(),
+                name: name.into(),
                 mime: "image/png".into(),
                 size: 32,
             }],
@@ -330,87 +336,6 @@ fn context_opening_below_140_hands_off_sidebar_focus_and_resize_restores_it() {
         app.focus,
         Focus::Sidebar,
         "resizing below 140 with context open must not keep focus on hidden sidebar"
-    );
-}
-
-#[test]
-fn image_attachment_fetch_is_deduplicated_and_retried_on_demand() {
-    let fixture = Fixture::new();
-    let (fleet, key) = fleet_with_image_attachment(&fixture);
-    let mut app = App::new(
-        fixture.local_env.clone(),
-        &Scheme::default_for(Appearance::Dark),
-    );
-    let effects = app.reduce(Msg::Open(key.clone()), &fleet);
-    assert!(
-        effects.iter().any(|effect| matches!(
-            effect,
-            Effect::FetchAttachment { key: request, digest, name }
-                if *request == key && digest == "blake3-image" && name == "screenshot.png"
-        )),
-        "opening an image prompt requests the attachment once: {effects:?}"
-    );
-    assert!(
-        app.reduce(Msg::Refresh, &fleet).is_empty(),
-        "in-flight attachment fetch is deduplicated"
-    );
-    let _ignored = app.reduce(
-        Msg::AttachmentLoaded {
-            key,
-            digest: "blake3-image".into(),
-            outcome: AttachmentOutcome::Ready {
-                width: 4,
-                height: 2,
-            },
-        },
-        &fleet,
-    );
-    assert!(
-        app.reduce(Msg::Refresh, &fleet).iter().any(
-            |effect| matches!(effect, Effect::FetchAttachment { digest, .. } if digest == "blake3-image")
-        ),
-        "reducer re-emits visible attachment requests so cache eviction can reload on demand"
-    );
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).expect("terminal");
-    terminal
-        .draw(|frame| {
-            let _ignored = app.view(frame, &fleet, &Drafts::new());
-        })
-        .expect("render");
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(ratatui::buffer::Cell::symbol)
-        .collect();
-    assert!(text.contains("[image: screenshot.png]"), "{text}");
-
-    // Failed fetches stay suppressed until the thread is reopened/switched
-    // back.
-    let (fleet, key) = fleet_with_image_attachment(&fixture);
-    let mut app = App::new(
-        fixture.local_env.clone(),
-        &Scheme::default_for(Appearance::Dark),
-    );
-    let _ignored = app.reduce(Msg::Open(key.clone()), &fleet);
-    let _ignored = app.reduce(
-        Msg::AttachmentLoaded {
-            key: key.clone(),
-            digest: "blake3-image".into(),
-            outcome: AttachmentOutcome::Failed("network".into()),
-        },
-        &fleet,
-    );
-    assert!(app.reduce(Msg::Refresh, &fleet).is_empty());
-    let _ignored = app.reduce(Msg::Open(fixture.studio_child_key), &fleet);
-    let reopened = app.reduce(Msg::Open(key), &fleet);
-    assert!(
-        reopened.iter().any(
-            |effect| matches!(effect, Effect::FetchAttachment { digest, .. } if digest == "blake3-image")
-        ),
-        "switching back retries a failed attachment fetch: {reopened:?}"
     );
 }
 
@@ -564,4 +489,159 @@ fn partially_scrolled_inline_image_falls_back_to_single_line_frame() {
         "fully visible image paints halfblock protocol: {full}"
     );
     assert!(!full.contains("[image: screenshot.png]"));
+}
+
+#[test]
+fn geometry_records_visible_attachment_demand_even_when_uncached() {
+    let fixture = Fixture::new();
+    let (fleet, key) = fleet_with_image_attachment(&fixture);
+    let mut app = App::new(fixture.local_env, &Scheme::default_for(Appearance::Dark));
+    let _ignored = app.reduce(Msg::Open(key.clone()), &fleet);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).expect("terminal");
+    let mut image_geometry = None;
+    terminal
+        .draw(|frame| {
+            image_geometry =
+                Some(app.view_with(frame, &fleet, &Drafts::new(), &Images::headless()));
+        })
+        .expect("render");
+    let geometry = image_geometry.expect("geometry");
+    let expected = AttachmentKey::new(&key, "blake3-image");
+    assert_eq!(geometry.visible_attachments, vec![expected]);
+}
+
+#[test]
+fn bot_timers_refresh_on_open_context_and_state_change_while_deduping_inflight() {
+    let fixture = Fixture::new();
+    let bot_key = {
+        let summary = fixture
+            .fleet
+            .env(&fixture.local_env)
+            .expect("local env")
+            .workspace
+            .threads()
+            .iter()
+            .find(|thread| thread.bot.as_deref() == Some("maya"))
+            .expect("fixture bot thread")
+            .clone();
+        ThreadKey::new(fixture.local_env.clone(), summary.id)
+    };
+    let has_load = |effects: &[Effect]| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::LoadBotTimers { env, bot }
+                    if *env == fixture.local_env && bot == "maya"
+            )
+        })
+    };
+    let loaded = || Msg::BotTimersLoaded {
+        env: fixture.local_env.clone(),
+        bot: "maya".into(),
+        result: Ok(fixture.timers.clone()),
+    };
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let opened = app.reduce(Msg::Open(bot_key.clone()), &fixture.fleet);
+    assert!(has_load(&opened));
+    assert!(app.reduce(Msg::Refresh, &fixture.fleet).is_empty());
+    let reopened_while_pending = app.reduce(Msg::Open(bot_key.clone()), &fixture.fleet);
+    assert!(!has_load(&reopened_while_pending));
+    let _ignored = app.reduce(loaded(), &fixture.fleet);
+    assert!(app.reduce(Msg::Refresh, &fixture.fleet).is_empty());
+    let reopened = app.reduce(Msg::Open(bot_key), &fixture.fleet);
+    assert!(has_load(&reopened));
+    assert!(app.reduce(Msg::Refresh, &fixture.fleet).is_empty());
+    let _ignored = app.reduce(loaded(), &fixture.fleet);
+
+    let mut advanced = fixture.fleet.clone();
+    let env = advanced
+        .envs
+        .iter_mut()
+        .find(|environment| environment.id == fixture.local_env)
+        .expect("local env");
+    env.workspace_rev = env.workspace_rev.saturating_add(1);
+    let refresh = app.reduce(Msg::Refresh, &advanced);
+    assert!(has_load(&refresh));
+    let mut advanced_again = advanced.clone();
+    let env = advanced_again
+        .envs
+        .iter_mut()
+        .find(|environment| environment.id == fixture.local_env)
+        .expect("local env");
+    env.workspace_rev = env.workspace_rev.saturating_add(1);
+    assert!(app.reduce(Msg::Refresh, &advanced_again).is_empty());
+    let _ignored = app.reduce(loaded(), &fixture.fleet);
+    assert!(has_load(&app.reduce(Msg::Refresh, &advanced_again)));
+    let _ignored = app.reduce(loaded(), &fixture.fleet);
+    assert!(app.reduce(Msg::Refresh, &advanced_again).is_empty());
+
+    let _ignored = app.reduce(rendered(160, 40), &fixture.fleet);
+    let open_context = app.reduce(
+        press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        &fixture.fleet,
+    );
+    assert!(
+        has_load(&open_context),
+        "opening the Context Panel refreshes bot timers"
+    );
+}
+
+#[test]
+fn horizontally_clipped_inline_image_falls_back_to_frame() {
+    let fixture = Fixture::new();
+    let (fleet, key) = fleet_with_image_attachment_named(&fixture, "w.png");
+    let mut app = App::new(fixture.local_env, &Scheme::default_for(Appearance::Dark));
+    let _ignored = app.reduce(Msg::Open(key.clone()), &fleet);
+    let mut png = Vec::new();
+    image::RgbImage::from_fn(200, 20, |x, y| {
+        let red = u8::try_from(x % 256).expect("fixture red fits u8");
+        let green = u8::try_from((y * 10) % 256).expect("fixture green fits u8");
+        image::Rgb([red, green, 180])
+    })
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .expect("encode png");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+    let mut images = Images::halfblocks();
+    let asset =
+        decode_attachment_data(&encoded, images.picker_clone().as_ref()).expect("decode image");
+    let width = asset.protocol().expect("inline protocol").size().width;
+    assert!(width >= 20, "wide fixture image protocol width {width}");
+    images.insert_attachment(AttachmentKey::new(&key, "blake3-image"), asset);
+    let render = |width: u16, height: u16| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("terminal");
+        terminal
+            .draw(|frame| {
+                let _geometry = app.view_with(frame, &fleet, &Drafts::new(), &images);
+            })
+            .expect("render");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        text
+    };
+    let narrow = render(22, 12);
+    assert!(
+        narrow.contains("[image: w.png]"),
+        "horizontally clipped image must show fallback: {narrow}"
+    );
+    assert!(
+        !narrow.contains('▀') && !narrow.contains('▄'),
+        "horizontally clipped image must not paint a clipped widget"
+    );
+    let wide = render(120, 16);
+    assert!(
+        wide.contains('▀') || wide.contains('▄'),
+        "image fitting both axes paints halfblocks: {wide}"
+    );
+    assert!(!wide.contains("[image: w.png]"));
 }

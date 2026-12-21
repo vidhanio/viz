@@ -30,7 +30,8 @@ use tokio::{
 use viz_app::{
     Drafts, EnvId, ThreadKey,
     protocol::{
-        AttachmentInput, EntryCursor, EntryData, ThreadDetail, ThreadId, ThreadSettings, methods,
+        AttachmentInput, EntryCursor, EntryData, ThreadDetail, ThreadId, ThreadSettings, Timer,
+        TimerId, methods,
     },
 };
 use viz_client::{ClientOptions, Endpoint, SocketPath, WorkspaceClient};
@@ -140,9 +141,8 @@ impl TestDaemon {
             .home_thread
     }
 
-    pub async fn remind(&self, bot: &str, due_at: i64, prompt: &str) {
-        let _timer = self
-            .client
+    pub async fn remind(&self, bot: &str, due_at: i64, prompt: &str) -> Timer {
+        self.client
             .call(methods::BotRemind {
                 bot: bot.to_owned(),
                 due_at,
@@ -151,7 +151,32 @@ impl TestDaemon {
                 reply_to: None,
             })
             .await
-            .expect("create timer");
+            .expect("create timer")
+    }
+
+    pub async fn cancel_reminder(&self, id: TimerId) {
+        self.client
+            .call(methods::BotCancelReminder { id })
+            .await
+            .expect("cancel timer");
+    }
+
+    pub async fn send_with_attachments(
+        &self,
+        id: &ThreadId,
+        text: &str,
+        attachments: Vec<AttachmentInput>,
+    ) {
+        let _outcome = self
+            .client
+            .call(methods::ThreadSend {
+                id: id.clone(),
+                text: text.to_owned(),
+                attachments,
+                turn_id: None,
+            })
+            .await
+            .expect("send prompt");
     }
 
     pub async fn thread(&self, id: &ThreadId) -> ThreadDetail {

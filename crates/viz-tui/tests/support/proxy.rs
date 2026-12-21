@@ -29,6 +29,7 @@ pub enum ProxyMethod {
     Launch,
     Send,
     Answer,
+    Attachment,
     Other,
 }
 
@@ -40,6 +41,7 @@ impl ProxyMethod {
             Request::ThreadLaunch(_) => Self::Launch,
             Request::ThreadSend(_) => Self::Send,
             Request::QuestionAnswer(_) => Self::Answer,
+            Request::AttachmentGet(_) => Self::Attachment,
             _ => Self::Other,
         }
     }

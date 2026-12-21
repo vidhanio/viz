@@ -197,8 +197,7 @@ where
         .theme
         .scheme(appearance)
         .map_err(anyhow::Error::msg)?;
-    let mut app = App::new(initial_env.clone(), &scheme);
-    app.inline_images = images.inline_enabled();
+    let app = App::new(initial_env.clone(), &scheme);
     let mut runtime = Runtime {
         fleet: loaded.fleet,
         drafts: loaded.drafts,
@@ -211,9 +210,12 @@ where
         launch_ids: BTreeMap::new(),
         desired: BTreeSet::new(),
         handoff: false,
-        attachment_requests: std::collections::VecDeque::new(),
-        attachment_pending: BTreeSet::new(),
+        attachment_queue: std::collections::VecDeque::new(),
+        attachment_pending: BTreeMap::new(),
+        attachment_failed: BTreeSet::new(),
         attachment_active: 0,
+        attachment_next_token: 0,
+        attachment_active_thread: None,
     };
     runtime.startup(initial_env, thread, prompt)?;
     runtime.listen(events).await

@@ -23,7 +23,7 @@ pub use self::text::dense_roles;
 use crate::{
     App,
     app::{DockPreference, Focus, Hit},
-    images::Images,
+    images::{AttachmentKey, Images},
     sidebar::Target,
 };
 
@@ -35,6 +35,7 @@ pub struct Geometry {
     pub(crate) context_rect: Rect,
     pub(crate) context_max_scroll: usize,
     pub(crate) form_safe: Option<bool>,
+    pub(crate) visible_attachments: Vec<AttachmentKey>,
 }
 
 /// Explicit projections and image cache needed for one pure render pass.

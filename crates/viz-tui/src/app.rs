@@ -21,13 +21,12 @@ use viz_app::{
     theme::{Appearance, Roles, Scheme},
 };
 
+use self::feeds::BotTimerStamp;
 pub use self::feeds::bot_handle;
 use crate::{
     Effect, LaunchOrigin, Msg,
     dialog::{Choice, Dialog, DialogStack, Form},
-    images::AttachmentKey,
     keymap::{self, Command},
-    msg::AttachmentOutcome,
     sidebar::{Sidebar, Target},
 };
 
@@ -80,12 +79,10 @@ pub struct App {
     pub(crate) steering: BTreeMap<ThreadKey, TurnId>,
     pub(crate) expanded: BTreeMap<ThreadKey, BTreeSet<EntryId>>,
     pub(crate) selected_entry: Option<EntryId>,
-    pub(crate) inline_images: bool,
-    attachments_in_flight: BTreeSet<AttachmentKey>,
-    attachments_failed: BTreeSet<AttachmentKey>,
     bot_timers: BTreeMap<(EnvId, String), Vec<Timer>>,
-    bot_timers_pending: BTreeSet<(EnvId, String)>,
-    bot_timers_failed: BTreeSet<(EnvId, String)>,
+    bot_timers_pending: BTreeMap<(EnvId, String), BotTimerStamp>,
+    bot_timers_stamps: BTreeMap<(EnvId, String), BotTimerStamp>,
+    bot_timers_active: Option<(EnvId, String)>,
 }
 
 impl App {
@@ -114,12 +111,10 @@ impl App {
             steering: BTreeMap::new(),
             expanded: BTreeMap::new(),
             selected_entry: None,
-            inline_images: true,
-            attachments_in_flight: BTreeSet::new(),
-            attachments_failed: BTreeSet::new(),
             bot_timers: BTreeMap::new(),
-            bot_timers_pending: BTreeSet::new(),
-            bot_timers_failed: BTreeSet::new(),
+            bot_timers_pending: BTreeMap::new(),
+            bot_timers_stamps: BTreeMap::new(),
+            bot_timers_active: None,
         };
         app.restore("");
         app
@@ -179,25 +174,16 @@ impl App {
         self.scroll = 0;
         self.context_scroll = 0;
         self.selected_entry = None;
-        if let Some(key) = self.active().cloned() {
-            self.clear_failed_attachments_for(&key);
-        }
         vec![Effect::Restore]
     }
 
-    fn open(&mut self, key: ThreadKey, fleet: &FleetState) -> Vec<Effect> {
-        let opened = self.tabs.open_or_focus(&key);
+    fn open(&mut self, key: &ThreadKey, fleet: &FleetState) -> Vec<Effect> {
+        let opened = self.tabs.open_or_focus(key);
         let mut effects = self.switched();
-        self.clear_failed_attachments_for(&key);
-        if let Some(bot) = bot_handle(fleet, &key) {
-            let timer_key = (key.env.clone(), bot);
-            self.bot_timers_failed.remove(&timer_key);
+        if opened || fleet.thread(key).is_none() {
+            effects.push(Effect::Open(key.clone()));
         }
-        if opened || fleet.thread(&key).is_none() {
-            effects.push(Effect::Open(key));
-        }
-        self.request_attachments(fleet, &mut effects);
-        self.request_bot_timers(fleet, &mut effects);
+        self.refresh_bot_timers(fleet, &mut effects, true);
         effects
     }
 
@@ -292,11 +278,10 @@ impl App {
             Msg::Refresh => {
                 self.refresh(fleet);
                 let mut effects = Vec::new();
-                self.request_attachments(fleet, &mut effects);
-                self.request_bot_timers(fleet, &mut effects);
+                self.refresh_bot_timers(fleet, &mut effects, false);
                 return effects;
             }
-            Msg::Open(key) => return self.open(key, fleet),
+            Msg::Open(key) => return self.open(&key, fleet),
             Msg::Restore(text) => self.restore(&text),
             Msg::Edited(text) => {
                 self.restore(&text);
@@ -310,39 +295,20 @@ impl App {
                 outcome,
             } => return self.answered(&key, &request_id, outcome),
             Msg::Sent { key, outcome, .. } => return self.sent(&key, outcome),
-            Msg::AttachmentLoaded {
-                key,
-                digest,
-                outcome,
-            } => {
-                let attachment_key = AttachmentKey::new(&key, digest);
-                self.attachments_in_flight.remove(&attachment_key);
-                match outcome {
-                    AttachmentOutcome::Ready { .. } => {
-                        self.attachments_failed.remove(&attachment_key);
-                    }
-                    AttachmentOutcome::Failed(_) => {
-                        self.attachments_failed.insert(attachment_key);
-                    }
-                }
-            }
             Msg::BotTimersLoaded { env, bot, result } => {
                 let timer_key = (env, bot);
-                self.bot_timers_pending.remove(&timer_key);
-                match result {
-                    Ok(timers) => {
-                        self.bot_timers_failed.remove(&timer_key);
-                        self.bot_timers.insert(timer_key, timers);
-                    }
-                    Err(_error) => {
-                        self.bot_timers_failed.insert(timer_key);
-                    }
+                let requested = self.bot_timers_pending.remove(&timer_key);
+                if let Ok(timers) = result {
+                    let _previous = self.bot_timers.insert(timer_key.clone(), timers);
+                }
+                if let Some(stamp) = requested {
+                    let _previous = self.bot_timers_stamps.insert(timer_key, stamp);
                 }
             }
             Msg::Launched { result, .. } => {
                 self.launching = None;
                 match result {
-                    Ok(key) => return self.open(key, fleet),
+                    Ok(key) => return self.open(&key, fleet),
                     Err(error) => self.notice = format!("new thread: {error}"),
                 }
             }
@@ -545,7 +511,7 @@ impl App {
                 };
                 self.dialogs.pop();
                 match choice {
-                    Choice::Open(thread) => self.open(thread, fleet),
+                    Choice::Open(thread) => self.open(&thread, fleet),
                     Choice::Run(command) => self.command(command, fleet),
                 }
             }
@@ -627,7 +593,7 @@ impl App {
             return vec![];
         };
         match target {
-            Target::Thread(key) => return self.open(key, fleet),
+            Target::Thread(key) => return self.open(&key, fleet),
             Target::Heading => {}
             Target::Env(env) => {
                 if self.active().is_none() && self.env != env {

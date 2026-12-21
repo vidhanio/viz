@@ -222,6 +222,7 @@ fn thought_and_tool_cards_expand_and_collapse_from_hit_targets_and_keyboard() {
             context_rect: Rect::default(),
             context_max_scroll: 0,
             form_safe: None,
+            visible_attachments: Vec::new(),
         }),
         &fixture2.fleet,
     );
@@ -433,6 +434,7 @@ fn prompt_image_attachments_show_fallback_or_inline_rows() {
             .iter()
             .any(|row| matches!(row, VisualRow::Image { .. }))
     );
+    assert_eq!(document.attachments.len(), 1);
 
     let mut png = Vec::new();
     image::RgbImage::from_pixel(3, 2, image::Rgb([10, 20, 30]))
@@ -454,6 +456,8 @@ fn prompt_image_attachments_show_fallback_or_inline_rows() {
             .any(|row| matches!(row, VisualRow::Image { .. }))
     );
     assert!(inline.total_height > 1);
+    assert_eq!(inline.attachments.len(), 1);
+    assert_eq!(inline.attachments[0].start, 1);
 }
 
 #[test]

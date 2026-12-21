@@ -45,7 +45,7 @@ impl App {
                 self.sidebar.index = index;
                 return self.side_enter(fleet);
             }
-            (None, Some(Hit::Open(key))) => return self.open(key, fleet),
+            (None, Some(Hit::Open(key))) => return self.open(&key, fleet),
             (None, Some(Hit::Toggle(entry_id))) => self.toggle_entry(entry_id),
             (None, Some(Hit::Composer)) => self.focus = Focus::Composer,
             (None, _)
@@ -92,7 +92,16 @@ impl App {
     pub(super) fn action(&mut self, action: Action, fleet: &FleetState) -> Vec<Effect> {
         let active = self.active().cloned();
         match action {
-            Action::ToggleContextPanel | Action::ToggleSidebar => self.toggle_panel(action),
+            Action::ToggleContextPanel => {
+                let was_open = self.context_panel_open();
+                self.toggle_panel(action);
+                let mut effects = Vec::new();
+                if !was_open && self.context_panel_open() {
+                    self.refresh_bot_timers(fleet, &mut effects, true);
+                }
+                return effects;
+            }
+            Action::ToggleSidebar => self.toggle_panel(action),
             Action::OpenCommandPalette => self
                 .dialogs
                 .push(Dialog::picker("Command palette", Some(fleet))),
@@ -111,7 +120,6 @@ impl App {
                     self.steering.remove(&key);
                     self.expanded.remove(&key);
                     self.selected_entry = None;
-                    self.release_attachment_bookkeeping(&key);
                     let mut effects = self.switched();
                     effects.push(Effect::Close(key));
                     return effects;
@@ -219,6 +227,14 @@ impl App {
                 self.focus = Focus::Context;
             }
         }
+    }
+
+    fn context_panel_open(&self) -> bool {
+        let width = self.geometry.area.width;
+        if width < 110 {
+            return self.focus == Focus::Context;
+        }
+        dock_visible(width, self.context, self.sidebar_dock).1
     }
 }
 

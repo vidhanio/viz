@@ -48,6 +48,7 @@ fn rendered(width: u16, height: u16, form_safe: Option<bool>) -> Msg {
         context_rect: Rect::default(),
         context_max_scroll: 0,
         form_safe,
+        visible_attachments: Vec::new(),
     })
 }
 
@@ -485,6 +486,7 @@ fn modal_ignores_background_clicks_and_selects_with_the_mouse() {
         context_rect: Rect::default(),
         context_max_scroll: 0,
         form_safe: None,
+        visible_attachments: Vec::new(),
     };
     let _effects = app.reduce(Msg::Rendered(geometry), &fixture.fleet);
     let click = |row| {

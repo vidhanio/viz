@@ -405,6 +405,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tab_indented_diff_lines_expand_to_spaces() {
+        let ink = test_ink(Appearance::Dark);
+        let preview = diff_preview(
+            &ToolDiff {
+                path: "x.rs".into(),
+                old_text: "fn main() {\n\tlet x = 1;\n}\n".into(),
+                new_text: "fn main() {\n\t\tlet x = 1;\n}\n".into(),
+            },
+            Some("x.rs"),
+            60,
+        );
+        let rendered = render(&preview, 60, None, &ink);
+        let texts: Vec<String> = rendered
+            .lines
+            .iter()
+            .map(|line| line_text(line).trim_end().to_owned())
+            .collect();
+        assert!(
+            texts.iter().any(|line| line == "-     let x = 1;"),
+            "single tab expands to four spaces: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line == "+         let x = 1;"),
+            "double tab expands to eight spaces: {texts:?}"
+        );
+        assert!(texts.iter().all(|line| !line.contains('\t')));
+    }
+
     fn rgb(color: TestColor) -> Rgba {
         let TestColor::Rgb(red, green, blue) = color else {
             panic!("expected RGB role, got {color:?}");

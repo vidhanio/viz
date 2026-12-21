@@ -2,7 +2,6 @@
 //! mark rasterization through `usvg` + `resvg`, and a bounded attachment LRU.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque},
     fmt,
     sync::Arc,
@@ -16,7 +15,7 @@ use viz_app::{EnvId, ThreadKey, brand::Brand, protocol::ThreadId, theme::Appeara
 use crate::probe::{ProbePlan, Tty, startup_probe};
 
 /// Maximum decoded image attachments retained in memory.
-const ATTACHMENT_CAPACITY: usize = 16;
+pub const ATTACHMENT_CAPACITY: usize = 16;
 /// Pixel edge length of a normalized square brand raster.
 const BRAND_PIXELS: u32 = 20;
 /// Requested cell footprint of a brand mark.
@@ -124,11 +123,17 @@ impl AttachmentCache {
         }
     }
 
-    fn get(&mut self, key: &AttachmentKey) -> Option<Arc<AttachmentAsset>> {
-        let asset = Arc::clone(self.entries.get(key)?);
+    fn peek(&self, key: &AttachmentKey) -> Option<Arc<AttachmentAsset>> {
+        Some(Arc::clone(self.entries.get(key)?))
+    }
+
+    fn touch(&mut self, key: &AttachmentKey) -> bool {
+        if !self.entries.contains_key(key) {
+            return false;
+        }
         self.order.retain(|existing| existing != key);
         self.order.push_back(key.clone());
-        Some(asset)
+        true
     }
 }
 
@@ -195,7 +200,7 @@ pub fn decode_attachment_data(
 pub struct Images {
     picker: Option<Picker>,
     brands: HashMap<(Brand, bool), BrandAsset>,
-    attachments: RefCell<AttachmentCache>,
+    attachments: AttachmentCache,
 }
 
 impl fmt::Debug for Images {
@@ -203,7 +208,7 @@ impl fmt::Debug for Images {
         f.debug_struct("Images")
             .field("inline", &self.picker.is_some())
             .field("brands", &self.brands.len())
-            .field("attachments", &self.attachments.borrow().entries.len())
+            .field("attachments", &self.attachments.entries.len())
             .finish()
     }
 }
@@ -221,7 +226,7 @@ impl Images {
         Self {
             picker: None,
             brands: HashMap::new(),
-            attachments: RefCell::new(AttachmentCache::new(ATTACHMENT_CAPACITY)),
+            attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
         }
     }
 
@@ -231,7 +236,7 @@ impl Images {
         let mut images = Self {
             picker: Some(Picker::halfblocks()),
             brands: HashMap::new(),
-            attachments: RefCell::new(AttachmentCache::new(ATTACHMENT_CAPACITY)),
+            attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
         };
         images.warm_brands();
         images
@@ -249,7 +254,7 @@ impl Images {
                 let mut images = Self {
                     picker: Some(picker),
                     brands: HashMap::new(),
-                    attachments: RefCell::new(AttachmentCache::new(ATTACHMENT_CAPACITY)),
+                    attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
                 };
                 images.warm_brands();
                 images
@@ -294,6 +299,7 @@ impl Images {
     }
 
     /// Cloneable picker for preparing attachment protocols off the UI thread.
+    #[must_use]
     pub fn picker_clone(&self) -> Option<Picker> {
         self.picker.clone()
     }
@@ -307,13 +313,18 @@ impl Images {
 
     /// Copies an attachment into the bounded LRU cache.
     pub fn insert_attachment(&mut self, key: AttachmentKey, asset: AttachmentAsset) {
-        self.attachments.borrow_mut().insert(key, asset);
+        self.attachments.insert(key, asset);
     }
 
-    /// Cached attachment asset, touching its LRU recency.
+    /// Cached attachment asset without mutating LRU recency.
     #[must_use]
     pub fn attachment(&self, key: &AttachmentKey) -> Option<Arc<AttachmentAsset>> {
-        self.attachments.borrow_mut().get(key)
+        self.attachments.peek(key)
+    }
+
+    /// Touches LRU recency for a cached attachment; reports whether it exists.
+    pub fn touch_attachment(&mut self, key: &AttachmentKey) -> bool {
+        self.attachments.touch(key)
     }
 
     /// Fallback glyph used when inline graphics are unavailable.
@@ -332,7 +343,7 @@ impl Images {
 
     #[cfg(test)]
     pub(crate) fn attachment_count(&self) -> usize {
-        self.attachments.borrow().entries.len()
+        self.attachments.entries.len()
     }
 }
 
@@ -489,21 +500,30 @@ mod tests {
             key("b"),
             decode_attachment_data(&encoded, None).expect("decode b"),
         );
-        // Reading `a` makes `b` the least recently used entry.
-        assert!(cache.get(&key("a")).is_some());
+        // Read-only peeks never mutate recency, so inserting `c` evicts `a`.
+        assert!(cache.peek(&key("a")).is_some());
         cache.insert(
             key("c"),
             decode_attachment_data(&encoded, None).expect("decode c"),
         );
-        assert!(cache.get(&key("b")).is_none(), "b must be evicted");
-        assert!(cache.get(&key("a")).is_some(), "a was touched on read");
-        assert!(cache.get(&key("c")).is_some());
+        assert!(cache.peek(&key("a")).is_none(), "peek must not refresh LRU");
+        assert!(cache.peek(&key("b")).is_some());
+        assert!(cache.peek(&key("c")).is_some());
+        // Explicit runtime touch protects `b` as the most recent entry.
+        assert!(cache.touch(&key("b")));
+        cache.insert(
+            key("d"),
+            decode_attachment_data(&encoded, None).expect("decode d"),
+        );
+        assert!(cache.peek(&key("b")).is_some(), "b was touched");
+        assert!(cache.peek(&key("c")).is_none(), "c is least recent");
+        assert!(cache.peek(&key("d")).is_some());
         // An evicted key can be reloaded on demand.
         cache.insert(
-            key("b"),
-            decode_attachment_data(&encoded, None).expect("decode b again"),
+            key("c"),
+            decode_attachment_data(&encoded, None).expect("decode c again"),
         );
-        assert!(cache.get(&key("b")).is_some());
+        assert!(cache.peek(&key("c")).is_some());
         assert_eq!(cache.entries.len(), 2);
     }
 }

@@ -6,20 +6,6 @@ use viz_app::{
 
 use crate::{Geometry, effect::LaunchOrigin};
 
-/// Typed result of one asynchronous image-attachment fetch and decode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttachmentOutcome {
-    /// Decoded and cached successfully.
-    Ready {
-        /// Decoded pixel width.
-        width: u32,
-        /// Decoded pixel height.
-        height: u32,
-    },
-    /// Fetch or decode failed; the caller may retry after reopening.
-    Failed(String),
-}
-
 /// Messages reduced by [`crate::App::reduce`].
 #[expect(
     clippy::large_enum_variant,
@@ -49,12 +35,6 @@ pub enum Msg {
         key: ThreadKey,
         revision: u64,
         outcome: Result<SendOutcome, String>,
-    },
-    /// Async attachment fetch and decode completion for one image.
-    AttachmentLoaded {
-        key: ThreadKey,
-        digest: String,
-        outcome: AttachmentOutcome,
     },
     /// Read-only bot timer projection completion for `(env, bot)`.
     BotTimersLoaded {

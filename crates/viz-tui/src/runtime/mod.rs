@@ -20,7 +20,7 @@ use viz_client::FleetClient;
 use viz_config::StateRoot;
 
 pub use self::startup::{run, run_with, run_with_images};
-use self::{attachments::AttachmentRequest, jobs::Done, startup::EditorHost};
+use self::{jobs::Done, startup::EditorHost};
 use crate::{
     App, Msg,
     images::{AttachmentKey, Images},
@@ -41,9 +41,12 @@ struct Runtime<B: Backend<Error = io::Error>> {
     desired: BTreeSet<ThreadKey>,
     // Only the initial startup handoff may wait for a connection.
     handoff: bool,
-    attachment_requests: VecDeque<AttachmentRequest>,
-    attachment_pending: BTreeSet<AttachmentKey>,
+    attachment_queue: VecDeque<(AttachmentKey, u64)>,
+    attachment_pending: BTreeMap<AttachmentKey, u64>,
+    attachment_failed: BTreeSet<AttachmentKey>,
     attachment_active: usize,
+    attachment_next_token: u64,
+    attachment_active_thread: Option<ThreadKey>,
 }
 
 impl<B: Backend<Error = io::Error>> Drop for Runtime<B> {
@@ -122,6 +125,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             let images = &self.images;
             self.terminal
                 .draw(|frame| geometry = app.view_with(frame, &state, drafts, images))?;
+            self.sync_attachments(&geometry);
             let effects = self.app.reduce(Msg::Rendered(geometry), &state);
             if self.apply_effects(effects)? {
                 break;

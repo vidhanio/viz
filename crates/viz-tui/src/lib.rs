@@ -13,7 +13,7 @@ mod view;
 pub use app::App;
 pub use effect::{Effect, LaunchOrigin};
 pub use images::{AttachmentKey, Images};
-pub use msg::{AttachmentOutcome, Msg};
+pub use msg::Msg;
 pub use runtime::{run, run_with, run_with_images};
 #[cfg(test)]
 mod tests;
