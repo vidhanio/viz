@@ -1,3 +1,7 @@
+mod actions;
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crossterm::event::{
@@ -12,16 +16,16 @@ use tui_textarea::{TextArea, WrapMode};
 use viz_app::{
     EnvId, EnvState, FleetState, Tabs, ThreadKey,
     actions::Action,
-    protocol::{QuestionAnswer, SendOutcome, ThreadStatus, TurnId},
-    theme::{Roles, Scheme},
+    protocol::{EntryData, EntryId, QuestionAnswer, SendOutcome, ThreadStatus, TurnId},
+    theme::{Appearance, Roles, Scheme},
 };
 
 use crate::{
     Effect, LaunchOrigin, Msg,
     dialog::{Choice, Dialog, DialogStack, Form},
+    images::AttachmentKey,
     keymap::{self, Command},
     sidebar::{Sidebar, Target},
-    view::dock_visible,
 };
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -35,6 +39,7 @@ pub enum Focus {
 #[derive(Debug, Clone)]
 pub enum Hit {
     Open(ThreadKey),
+    Toggle(EntryId),
     Side(usize),
     Filter,
     Pick(usize),
@@ -42,11 +47,19 @@ pub enum Hit {
     Composer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentState {
+    Pending,
+    Ready,
+    Failed,
+}
+
 #[derive(Debug)]
 pub struct App {
     pub(crate) tabs: Tabs,
     pub(crate) env: EnvId,
     pub(crate) roles: Roles<Color>,
+    pub(crate) appearance: Appearance,
     pub(crate) composer: TextArea<'static>,
     pub(crate) dialogs: DialogStack,
     pub(crate) sidebar: Sidebar,
@@ -60,20 +73,20 @@ pub struct App {
     in_flight: BTreeSet<ThreadKey>,
     launching: Option<LaunchOrigin>,
     pub(crate) steering: BTreeMap<ThreadKey, TurnId>,
+    pub(crate) expanded: BTreeMap<ThreadKey, BTreeSet<EntryId>>,
+    pub(crate) selected_entry: Option<EntryId>,
+    attachments: BTreeMap<AttachmentKey, AttachmentState>,
 }
 
 impl App {
     #[must_use]
     pub fn new(env: EnvId, scheme: &Scheme) -> Self {
-        let roles = Roles::derive(scheme);
-        let canvas = roles.canvas;
-        let roles = roles.map(&|color| {
-            let [red, green, blue] = color.flatten(canvas).to_srgb8();
-            Color::Rgb(red, green, blue)
-        });
+        let appearance = scheme.appearance();
+        let roles = crate::view::dense_roles(scheme);
         let mut app = Self {
             env,
             roles,
+            appearance,
             tabs: Tabs::new(),
             composer: TextArea::default(),
             dialogs: DialogStack::default(),
@@ -88,6 +101,9 @@ impl App {
             in_flight: BTreeSet::new(),
             launching: None,
             steering: BTreeMap::new(),
+            expanded: BTreeMap::new(),
+            selected_entry: None,
+            attachments: BTreeMap::new(),
         };
         app.restore("");
         app
@@ -145,6 +161,7 @@ impl App {
         }
         self.focus = Focus::Composer;
         self.scroll = 0;
+        self.selected_entry = None;
         vec![Effect::Restore]
     }
 
@@ -154,6 +171,7 @@ impl App {
         if opened || fleet.thread(&key).is_none() {
             effects.push(Effect::Open(key));
         }
+        self.request_attachments(fleet, &mut effects);
         effects
     }
 
@@ -213,6 +231,10 @@ impl App {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the pure reducer dispatches every message variant in one readable match"
+    )]
     #[must_use]
     pub fn reduce(&mut self, msg: Msg, fleet: &FleetState) -> Vec<Effect> {
         match msg {
@@ -223,7 +245,12 @@ impl App {
                 }
                 self.geometry = geometry;
             }
-            Msg::Refresh => self.refresh(fleet),
+            Msg::Refresh => {
+                self.refresh(fleet);
+                let mut effects = Vec::new();
+                self.request_attachments(fleet, &mut effects);
+                return effects;
+            }
             Msg::Open(key) => return self.open(key, fleet),
             Msg::Restore(text) => self.restore(&text),
             Msg::Edited(text) => {
@@ -238,6 +265,15 @@ impl App {
                 outcome,
             } => return self.answered(&key, &request_id, outcome),
             Msg::Sent { key, outcome, .. } => return self.sent(&key, outcome),
+            Msg::AttachmentLoaded { key, digest, ok } => {
+                let state = if ok {
+                    AttachmentState::Ready
+                } else {
+                    AttachmentState::Failed
+                };
+                self.attachments
+                    .insert(AttachmentKey::new(&key, digest), state);
+            }
             Msg::Launched { result, .. } => {
                 self.launching = None;
                 match result {
@@ -262,6 +298,36 @@ impl App {
             Msg::Input(_) => {}
         }
         vec![]
+    }
+
+    fn request_attachments(&mut self, fleet: &FleetState, effects: &mut Vec<Effect>) {
+        let Some(key) = self.active().cloned() else {
+            return;
+        };
+        let Some(view) = fleet.thread(&key) else {
+            return;
+        };
+        for entry in view.entries() {
+            let EntryData::Prompt { attachments, .. } = &entry.data else {
+                continue;
+            };
+            for attachment in attachments {
+                if !attachment.mime.starts_with("image/") {
+                    continue;
+                }
+                let attachment_key = AttachmentKey::new(&key, attachment.digest.clone());
+                if self.attachments.contains_key(&attachment_key) {
+                    continue;
+                }
+                self.attachments
+                    .insert(attachment_key, AttachmentState::Pending);
+                effects.push(Effect::FetchAttachment {
+                    key: key.clone(),
+                    digest: attachment.digest.clone(),
+                    name: attachment.name.clone(),
+                });
+            }
+        }
     }
 
     fn startup_launch(&mut self) -> Vec<Effect> {
@@ -359,47 +425,6 @@ impl App {
         }
         if self.focus == Focus::Composer {
             return self.page(up, 3, fleet);
-        }
-        Vec::new()
-    }
-
-    fn click(&mut self, pos: Position, fleet: &FleetState) -> Vec<Effect> {
-        let hit = self
-            .geometry
-            .hits
-            .iter()
-            .rev()
-            .find(|(rect, _)| rect.contains(pos))
-            .map(|(_, hit)| hit.clone());
-        match (self.dialogs.current(), hit) {
-            (Some(Dialog::Picker(select)), Some(Hit::Pick(index))) => {
-                if select.select_match(index) {
-                    return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
-                }
-            }
-            (Some(Dialog::Help(select)), Some(Hit::Pick(index))) => {
-                let _selected = select.select_match(index);
-            }
-            (Some(Dialog::Form(form)), Some(Hit::Field(index)))
-                if !form.submitting && self.geometry.form_safe != Some(false) =>
-            {
-                form.index = index.min(form.fields().len().saturating_sub(1));
-            }
-            (None, Some(Hit::Filter)) => self.focus = Focus::Sidebar,
-            (None, Some(Hit::Side(index))) => {
-                self.focus = Focus::Sidebar;
-                self.sidebar.index = index;
-                return self.side_enter(fleet);
-            }
-            (None, _)
-                if self.focus == Focus::Context
-                    || self.geometry.area.width < 110 && self.focus == Focus::Sidebar =>
-            {
-                self.focus = Focus::Composer;
-            }
-            (None, Some(Hit::Open(key))) => return self.open(key, fleet),
-            (None, Some(Hit::Composer)) => self.focus = Focus::Composer,
-            _ => {}
         }
         Vec::new()
     }
@@ -642,95 +667,6 @@ impl App {
         }
         self.launching = Some(LaunchOrigin::NewThread);
         vec![Effect::CreateEmptyThread(self.env.clone())]
-    }
-
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only actions bound in ACTIONS can be dispatched"
-    )]
-    fn action(&mut self, action: Action, fleet: &FleetState) -> Vec<Effect> {
-        let active = self.active().cloned();
-        match action {
-            Action::ToggleContextPanel | Action::ToggleSidebar => self.toggle_panel(action),
-            Action::OpenCommandPalette => self
-                .dialogs
-                .push(Dialog::picker("Command palette", Some(fleet))),
-            Action::OpenKeybindings => self.dialogs.push(Dialog::help()),
-            Action::Quit => return vec![Effect::Quit],
-            Action::EditInEditor => {
-                return vec![Effect::Editor(self.composer.lines().join("\n"))];
-            }
-            Action::NextTab => {
-                self.tabs.next();
-                return self.switched();
-            }
-            Action::CloseTab => {
-                if let Some(key) = active {
-                    self.tabs.close(&key);
-                    self.steering.remove(&key);
-                    let mut effects = self.switched();
-                    effects.push(Effect::Close(key));
-                    return effects;
-                }
-            }
-            Action::SubmitPrompt => return self.submit(fleet),
-            Action::NewThread => return self.create_empty_thread(fleet),
-            Action::StopTurn => {
-                if self.busy(fleet)
-                    && let Some(key) = active
-                {
-                    return vec![Effect::Stop(key)];
-                }
-            }
-            Action::LoadOlder => {
-                if let Some(key) = active {
-                    return vec![Effect::Older(key)];
-                }
-            }
-            _ => {}
-        }
-        vec![]
-    }
-
-    fn toggle_panel(&mut self, action: Action) {
-        let width = self.geometry.area.width;
-        if width < 110 {
-            if action == Action::ToggleSidebar {
-                self.focus = if self.focus == Focus::Sidebar {
-                    Focus::Composer
-                } else {
-                    Focus::Sidebar
-                };
-            } else {
-                self.focus = if self.focus == Focus::Context {
-                    Focus::Composer
-                } else {
-                    Focus::Context
-                };
-            }
-            return;
-        }
-        let (left, right) = dock_visible(width, self.context, self.sidebar_dock);
-        if action == Action::ToggleSidebar {
-            if left {
-                self.sidebar_dock = Some(false);
-                if self.focus == Focus::Sidebar {
-                    self.focus = Focus::Composer;
-                }
-            } else {
-                self.sidebar_dock = Some(true);
-                if width < 140 {
-                    self.context = Some(false);
-                }
-            }
-        } else if right {
-            self.context = Some(false);
-        } else {
-            self.context = Some(true);
-            if width < 140 {
-                self.sidebar_dock = Some(false);
-            }
-        }
     }
 }
 

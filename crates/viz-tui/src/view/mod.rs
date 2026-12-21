@@ -1,26 +1,31 @@
+mod context;
+mod diff;
+mod markdown;
 mod overlay;
+mod plan;
+mod text;
 mod timeline;
+
 use ratatui::{
     Frame,
     layout::{
         Constraint::{Length, Min},
         Layout, Margin, Rect,
     },
-    style::{Color, Style, Stylize as _},
+    style::{Style, Stylize as _},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear},
 };
-use viz_app::{
-    Drafts, FleetState, ThreadContext,
-    protocol::{PlanEntry, PlanStatus},
-};
+use viz_app::{Drafts, FleetState, ThreadContext, protocol::Timer};
 
+use self::text::Ink;
+pub use self::text::dense_roles;
 use crate::{
     App,
     app::{Focus, Hit},
+    images::Images,
     sidebar::Target,
 };
-type Ink = viz_app::theme::Roles<Color>;
 
 #[derive(Debug, Default)]
 pub struct Geometry {
@@ -28,6 +33,16 @@ pub struct Geometry {
     pub(crate) hits: Vec<(Rect, Hit)>,
     pub(crate) max_scroll: usize,
     pub(crate) form_safe: Option<bool>,
+}
+
+/// Explicit projections and image cache needed for one pure render pass.
+#[derive(Debug, Clone, Copy)]
+pub struct Render<'a> {
+    pub(crate) app: &'a App,
+    pub(crate) fleet: &'a FleetState,
+    pub(crate) drafts: &'a Drafts,
+    pub(crate) images: &'a Images,
+    pub(crate) timers: &'a [Timer],
 }
 
 struct Panels {
@@ -49,12 +64,20 @@ pub const fn dock_visible(
         Some(value) => value,
         None => width >= 168,
     };
-    let left = match sidebar_dock {
+    let left_wanted = match sidebar_dock {
         Some(value) => value,
         None => width >= 140 || !right_wanted,
     };
-    let right = right_wanted && (width >= 140 || !left);
-    (left, right)
+    if width < 140 {
+        // Below 140, the chat lane needs at least 80 columns, so only one
+        // 30-column dock can be visible; an explicitly opened Context Panel
+        // hides the sidebar.
+        if right_wanted {
+            return (false, true);
+        }
+        return (left_wanted, false);
+    }
+    (left_wanted, right_wanted)
 }
 
 impl Panels {
@@ -96,17 +119,17 @@ impl Panels {
     }
 }
 
-const fn inset(area: Rect, width: u16) -> Rect {
+pub const fn inset(area: Rect, width: u16) -> Rect {
     area.inner(Margin::new(width, 0))
 }
 
-fn row(area: Rect, index: u16) -> Rect {
+pub fn row(area: Rect, index: u16) -> Rect {
     let top = area.y.saturating_add(index);
     Rect::new(area.x, top, area.width, u16::from(top < area.bottom()))
 }
 
 /// Reserve a cell for an ellipsis when a single-line label runs out of space.
-fn label(frame: &mut Frame, area: Rect, text: Line<'_>) {
+pub fn label(frame: &mut Frame<'_>, area: Rect, text: Line<'_>) {
     if area.width > 0 && text.width() > usize::from(area.width) {
         let width = area.width - 1;
         let ellipsis = Line::styled("…", text.style);
@@ -117,7 +140,7 @@ fn label(frame: &mut Frame, area: Rect, text: Line<'_>) {
     }
 }
 
-fn pair(frame: &mut Frame, area: Rect, left: Line<'_>, right: Line<'_>) {
+pub fn pair(frame: &mut Frame<'_>, area: Rect, left: Line<'_>, right: Line<'_>) {
     let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
     if width >= area.width {
         label(frame, area, left);
@@ -134,60 +157,92 @@ fn pair(frame: &mut Frame, area: Rect, left: Line<'_>, right: Line<'_>) {
     frame.render_widget(right.right_aligned(), area);
 }
 
-fn plan(entry: &PlanEntry, ink: &Ink) -> Line<'static> {
-    let (mark, color) = match entry.status {
-        PlanStatus::Completed => ("✓", ink.success),
-        PlanStatus::InProgress => ("●", ink.accent),
-        PlanStatus::Pending => ("○", ink.muted),
-    };
-    Line::from(vec![
-        Span::styled(format!(" {mark}  "), color),
-        Span::raw(entry.content.clone()),
-    ])
-}
-
 fn keycap(label: &'static str, ink: &Ink) -> Span<'static> {
     Span::styled(label, Style::new().bg(ink.chip_fill).fg(ink.text_secondary))
 }
 
+/// Draws the full fleet shell and records pointer geometry.
+pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
+    let app = render.app;
+    let fleet = render.fleet;
+    let drafts = render.drafts;
+    let images = render.images;
+    let mut geometry = Geometry {
+        area: frame.area(),
+        ..Geometry::default()
+    };
+    let ink = &app.roles;
+    let context = app
+        .active()
+        .and_then(|key| ThreadContext::project(fleet, key, render.timers));
+    let [header, rule, body, status] =
+        Layout::vertical([Length(1), Length(1), Min(0), Length(1)]).areas(geometry.area);
+    frame.render_widget(Block::new().bg(ink.canvas).fg(ink.text), geometry.area);
+    let tabs = app.tabs.views(fleet, drafts);
+    let strip = app.header(frame, header, fleet, &tabs);
+    app.tab_strip(frame, strip, &tabs, &mut geometry.hits);
+    frame.render_widget(Block::new().borders(Borders::TOP).fg(ink.hairline), rule);
+    let panels = Panels::new(body, app.context, app.sidebar_dock, app.focus);
+    let lane = inset(panels.chat, 2);
+    let (timeline, composer, gap) = app.chat_areas(lane);
+    app.timeline(frame, timeline, fleet, app.active(), images, &mut geometry);
+    app.composer_card(frame, composer, fleet, context.as_ref());
+    geometry.hits.push((composer, Hit::Composer));
+    frame.render_widget(Line::from(app.notice.as_str()).fg(ink.warning), gap);
+    if geometry.area.width < 110 && app.focus != Focus::Composer {
+        app.dim(frame);
+        geometry.hits.clear();
+    }
+    if !panels.left.is_empty() {
+        app.tree(frame, panels.left, fleet, &mut geometry.hits);
+    }
+    if !panels.right.is_empty() {
+        context::render_panel(
+            frame,
+            panels.right,
+            context.as_ref(),
+            fleet,
+            images,
+            app.appearance,
+            ink,
+            &mut geometry.hits,
+        );
+    }
+    app.status(frame, status, fleet);
+    app.overlay(frame, &mut geometry);
+    geometry
+}
+
 impl App {
-    /// Draw the current projection and record geometry for pointer input.
-    pub fn view(&self, frame: &mut Frame, fleet: &FleetState, drafts: &Drafts) -> Geometry {
-        let mut geometry = Geometry {
-            area: frame.area(),
-            ..Geometry::default()
-        };
-        let ink = &self.roles;
-        let context = self
-            .active()
-            .and_then(|key| ThreadContext::project(fleet, key, &[]));
-        let [header, rule, body, status] =
-            Layout::vertical([Length(1), Length(1), Min(0), Length(1)]).areas(geometry.area);
-        frame.render_widget(Block::new().bg(ink.canvas).fg(ink.text), geometry.area);
-        let tabs = self.tabs.views(fleet, drafts);
-        let strip = self.header(frame, header, fleet, &tabs);
-        self.tab_strip(frame, strip, &tabs, &mut geometry.hits);
-        frame.render_widget(Block::new().borders(Borders::TOP).fg(ink.hairline), rule);
-        let panels = Panels::new(body, self.context, self.sidebar_dock, self.focus);
-        let lane = inset(panels.chat, 2);
-        let (timeline, composer, gap) = self.chat_areas(lane);
-        self.timeline(frame, timeline, fleet, &mut geometry);
-        self.composer_card(frame, composer, fleet, context.as_ref());
-        geometry.hits.push((composer, Hit::Composer));
-        frame.render_widget(Line::from(self.notice.as_str()).fg(ink.warning), gap);
-        if geometry.area.width < 110 && self.focus != Focus::Composer {
-            self.dim(frame);
-            geometry.hits.clear();
-        }
-        if !panels.left.is_empty() {
-            self.tree(frame, panels.left, fleet, &mut geometry.hits);
-        }
-        if !panels.right.is_empty() {
-            self.details(frame, panels.right, context.as_ref());
-        }
-        self.status(frame, status, fleet);
-        self.overlay(frame, &mut geometry);
-        geometry
+    /// Draws the current projection with a headless image cache and no timers.
+    pub fn view(&self, frame: &mut Frame<'_>, fleet: &FleetState, drafts: &Drafts) -> Geometry {
+        self.view_with(frame, fleet, drafts, &Images::headless(), &[])
+    }
+
+    /// Draws the current projection with explicit image cache and timer
+    /// projections.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the public view seam takes explicit frame, fleet, drafts, image cache, and timer projections"
+    )]
+    pub fn view_with(
+        &self,
+        frame: &mut Frame<'_>,
+        fleet: &FleetState,
+        drafts: &Drafts,
+        images: &Images,
+        timers: &[Timer],
+    ) -> Geometry {
+        render(
+            frame,
+            Render {
+                app: self,
+                fleet,
+                drafts,
+                images,
+                timers,
+            },
+        )
     }
 
     fn chat_areas(&self, lane: Rect) -> (Rect, Rect, Rect) {
@@ -219,7 +274,7 @@ impl App {
         (timeline, composer, gap)
     }
 
-    fn status(&self, frame: &mut Frame, status: Rect, fleet: &FleetState) {
+    fn status(&self, frame: &mut Frame<'_>, status: Rect, fleet: &FleetState) {
         let ink = &self.roles;
         let path = self
             .active()
@@ -259,7 +314,7 @@ impl App {
 
     fn header(
         &self,
-        frame: &mut Frame,
+        frame: &mut Frame<'_>,
         area: Rect,
         fleet: &FleetState,
         tabs: &[viz_app::TabView],
@@ -292,7 +347,7 @@ impl App {
 
     fn tab_strip(
         &self,
-        frame: &mut Frame,
+        frame: &mut Frame<'_>,
         strip: Rect,
         tabs: &[viz_app::TabView],
         hits: &mut Vec<(Rect, Hit)>,
@@ -352,7 +407,13 @@ impl App {
         }
     }
 
-    fn tree(&self, frame: &mut Frame, area: Rect, fleet: &FleetState, hits: &mut Vec<(Rect, Hit)>) {
+    fn tree(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        fleet: &FleetState,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
         let ink = &self.roles;
         frame.render_widget(Clear, area);
         frame.render_widget(
@@ -412,7 +473,7 @@ impl App {
     )]
     fn composer_card(
         &self,
-        frame: &mut Frame,
+        frame: &mut Frame<'_>,
         area: Rect,
         fleet: &FleetState,
         context: Option<&ThreadContext>,
@@ -496,76 +557,6 @@ impl App {
             ]),
         );
     }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "context panel projects plan, session, and presence in one pass"
-    )]
-    fn details(&self, frame: &mut Frame, area: Rect, context: Option<&ThreadContext>) {
-        let ink = &self.roles;
-        frame.render_widget(Clear, area);
-        frame.render_widget(
-            Block::new()
-                .borders(Borders::LEFT)
-                .border_style(ink.hairline)
-                .bg(ink.sidebar)
-                .fg(ink.text),
-            area,
-        );
-        let mut lines = vec![
-            Line::from("CONTEXT").bold().fg(ink.accent_text),
-            Line::default(),
-        ];
-        if let Some(context) = context {
-            let session = &context.session;
-            lines.push(
-                Line::from(format!(
-                    "PLAN   {}/{}",
-                    context.plan_completed(),
-                    context.plan_total()
-                ))
-                .bold()
-                .fg(ink.muted),
-            );
-            lines.extend(context.plan.iter().map(|entry| plan(entry, ink)));
-            lines.extend([Line::default(), Line::from("SESSION").bold().fg(ink.muted)]);
-            let worktree = session
-                .worktree
-                .as_deref()
-                .and_then(|path| path.rsplit('/').next());
-            for (label, value) in [
-                ("Status", Some(format!("{:?}", context.status))),
-                ("Harness", session.harness.as_deref().map(str::to_owned)),
-                (
-                    "Model",
-                    session.settings.model.as_deref().map(str::to_owned),
-                ),
-                (
-                    "Thinking",
-                    session.settings.thinking.as_deref().map(str::to_owned),
-                ),
-                ("Worktree", worktree.map(str::to_owned)),
-            ] {
-                if let Some(value) = value {
-                    lines.push(Line::from(vec![
-                        format!("{label:<10}").fg(ink.muted),
-                        value.into(),
-                    ]));
-                }
-            }
-            lines.extend([
-                Line::default(),
-                Line::from("PRESENCE").bold().fg(ink.muted),
-                Line::from(format!("● {:?}", session.presence)).fg(ink.info),
-            ]);
-        } else {
-            lines.push(Line::from("No session selected"));
-        }
-        frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
-            inset(area, 2),
-        );
-    }
 }
 
 #[cfg(test)]
@@ -590,6 +581,6 @@ mod tests {
         assert_eq!(panels.chat, narrow);
         assert!(!panels.left.is_empty());
         assert_eq!(dock_visible(130, None, Some(false)), (false, false));
-        assert_eq!(dock_visible(130, Some(true), Some(true)), (true, false));
+        assert_eq!(dock_visible(130, Some(true), Some(true)), (false, true));
     }
 }

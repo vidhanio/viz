@@ -4,38 +4,38 @@ expression: "scene(130, 40, None)"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ▌ Refactor the session resolver and add tests
-                             │
- ⌄ @local ?1 ●2 •2           │  · Let me inspect the resolver first.
- BOTS                        │
-  • Maya                     │  Plan  ·  1/3
- REPOSITORIES                │   ✓  Inspect the resolver
- ⌄ viz ?1 ●2                 │   ●  Extract the pure state machine
-  ? Refactor session resolver│   ○  Add regression tests
-   ├● @studio Peer review re…│
-   └· Extract parser state m…│  ◇ edit   Edit executor.rs   ·   done
-     └· Write parser tests   │    Applied 1 hunk
+ ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
+                             │  │     let note = "idle";                                                                       │
+ ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
+ BOTS                        │  │     match state {                                                                            │
+  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
+ REPOSITORIES                │  │         _ => Action::Step,                                                                   │
+ ⌄ viz ?1 ●2                 │  │     }                                                                                        │
+  ? Refactor session resolver│  │ }                                                                                            │
+   ├● @studio Peer review re…│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+   └· Extract parser state m…│
+     └· Write parser tests   │  │ Keep the transition table pure.
   ● Fix flaky steering test  │
- ⌄ rune                      │  ◇ bash   Run tests   ·   done
- ⌄ notes •1                  │    running 14 tests
-  • Document context panel   │    test result: ok. 14 passed; 0 failed
- ⌄ @studio                   │
- REPOSITORIES                │  ↳ Extract parser state machine  ·  @thr_01900000  completed
- ⌄ infra                     │    Parser state machine extracted with tests passing.
-  · Studio deployment        │
+ ⌄ rune                      │  ☑ extract parser
+ ⌄ notes •1                  │  ☐ wire executor
+  • Document context panel   │
+ ⌄ @studio                   │  ▎ ▸ ❯ Bash  Run tests                                                                     ✓ done
+ REPOSITORIES                │  ▎ $ cargo test -p viz-server --lib
+ ⌄ infra                     │  ▎ running 14 tests
+  · Studio deployment        │  ▎ test result: ok. 14 passed; 0 failed
+                             │
+                             │  ▎ ↳ Extract parser state machine  @thr_01900000                                      ✓ completed
+                             │  ▎ Parser state machine extracted with tests passing.
+                             │
                              │  ▌ Run the migration check  ·  failed
                              │
-                             │  harness exited with status 1
+                             │  ! harness exited with status 1
                              │
                              │  ▌ Continue with resolver wiring
                              │
-                             │  · Next I will wire the actor to the extracted state machine.
+                             │  ▸ · Next I will wire the actor to the extracted state machine.
                              │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
-                             │
-                             │
-                             │
-                             │
                              │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
                              │  │  Steer the running turn…                                                                     │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │

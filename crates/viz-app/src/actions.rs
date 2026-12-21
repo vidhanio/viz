@@ -27,6 +27,8 @@ pub enum Action {
     Interrupt,
     /// Load older transcript entries.
     LoadOlder,
+    /// Expand or collapse the focused tool or thought block.
+    ToggleExpanded,
     /// Rename the active thread.
     RenameThread,
     /// Archive the active thread.
@@ -305,6 +307,14 @@ pub const ACTIONS: &[ActionSpec] = &[
         "Load older entries",
         ActionCategory::Thread,
         "Load the next older page of transcript entries",
+        None,
+        needs_thread,
+    ),
+    spec(
+        Action::ToggleExpanded,
+        "Toggle details",
+        ActionCategory::Thread,
+        "Expand or collapse the focused tool or thought block",
         None,
         needs_thread,
     ),

@@ -272,6 +272,15 @@ TimelineModel {
                         },
                     },
                 ),
+                Text(
+                    TextItem {
+                        entry_id: EntryId(
+                            "ent_01900000-0000-7000-8000-000000000009",
+                        ),
+                        text: "## Resolver notes\n\nThe **resolver** delegates to a pure `StateMachine` and keeps [docs](https://example.com/resolver) close.\n\n| Module | State | Tests |\n|:-------|:-----:|------:|\n| parser | ready | 12 |\n| executor | **active** | 4 |\n\n```rust\nfn step(state: State) -> Action {\n    let note = \"idle\";\n    // choose next transition\n    match state {\n        State::Idle => Action::Wait,\n        _ => Action::Step,\n    }\n}\n```\n\n> Keep the transition table pure.\n\n- [x] extract parser\n- [ ] wire executor\n",
+                        streaming: false,
+                    },
+                ),
                 Tool(
                     ToolView {
                         entry_id: EntryId(

@@ -20,7 +20,11 @@ use viz_app::{
 use viz_client::{ClientOptions, FleetClient};
 use viz_config::StateRoot;
 
-use crate::{App, Effect, LaunchOrigin, Msg, terminal::TerminalGuard};
+use crate::{
+    App, Effect, LaunchOrigin, Msg,
+    images::{AttachmentAsset, AttachmentKey, Images},
+    terminal::TerminalGuard,
+};
 
 type Editor = Box<dyn FnMut(&str) -> io::Result<io::Result<String>> + Send>;
 
@@ -60,10 +64,6 @@ impl Loaded {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Send outcomes mirror the wire payload"
-)]
 enum Done {
     Updated,
     Notice(String),
@@ -87,6 +87,11 @@ enum Done {
         request_id: String,
         outcome: Result<(), String>,
     },
+    AttachmentLoaded {
+        key: ThreadKey,
+        digest: String,
+        result: Result<AttachmentAsset, String>,
+    },
 }
 
 struct Runtime<B: Backend<Error = io::Error>> {
@@ -97,6 +102,7 @@ struct Runtime<B: Backend<Error = io::Error>> {
     editor: EditorHost,
     terminal: Terminal<B>,
     jobs: JoinSet<Done>,
+    images: Images,
     // An initial prompt retry must address the very same thread on the daemon.
     launch_ids: BTreeMap<EnvId, ThreadId>,
     // Tabs whose thread views should remain open.
@@ -125,6 +131,7 @@ pub async fn run(
     let appearance = detect_appearance();
     let guard = TerminalGuard::enter()?;
     let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let images = Images::detect();
     start(
         loaded,
         initial_env,
@@ -134,6 +141,7 @@ pub async fn run(
         terminal,
         EventStream::new(),
         EditorHost::Terminal(guard),
+        images,
     )
     .await
 }
@@ -173,6 +181,7 @@ where
         terminal,
         events,
         EditorHost::Hook(Box::new(editor)),
+        Images::headless(),
     )
     .await
 }
@@ -190,6 +199,7 @@ async fn start<B, S>(
     terminal: Terminal<B>,
     events: S,
     editor: EditorHost,
+    images: Images,
 ) -> Result<()>
 where
     B: Backend<Error = io::Error> + Send + 'static,
@@ -209,6 +219,7 @@ where
         editor,
         terminal,
         jobs: JoinSet::new(),
+        images,
         launch_ids: BTreeMap::new(),
         desired: BTreeSet::new(),
         handoff: false,
@@ -309,8 +320,9 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             let mut geometry = crate::Geometry::default();
             let app = &self.app;
             let drafts = &self.drafts;
+            let images = &self.images;
             self.terminal
-                .draw(|frame| geometry = app.view(frame, &state, drafts))?;
+                .draw(|frame| geometry = app.view_with(frame, &state, drafts, images, &[]))?;
             let _effects = self.app.reduce(Msg::Rendered(geometry), &state);
             let msg = tokio::select! {
                 event = events.next() => match event {
@@ -418,6 +430,20 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                     outcome,
                 })?;
             }
+            Done::AttachmentLoaded {
+                key,
+                digest,
+                result,
+            } => {
+                let ok = if let Ok(asset) = result {
+                    self.images
+                        .insert_attachment(AttachmentKey::new(&key, digest.clone()), asset);
+                    true
+                } else {
+                    false
+                };
+                self.dispatch(Msg::AttachmentLoaded { key, digest, ok })?;
+            }
         }
         Ok(())
     }
@@ -459,6 +485,9 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 Effect::LaunchDraft { env, origin } => self.launch_draft(env, origin)?,
                 Effect::Answer(key, request_id, answer) => {
                     self.answer(key, request_id, answer);
+                }
+                Effect::FetchAttachment { key, digest, name } => {
+                    self.fetch_attachment(key, digest, name);
                 }
                 Effect::Stop(key) => self.stop(key),
                 Effect::Older(key) => self.older(key),
@@ -657,6 +686,41 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 key,
                 request_id: request_id_string,
                 outcome,
+            }
+        });
+    }
+
+    fn fetch_attachment(&mut self, key: ThreadKey, digest: String, name: String) {
+        let fleet = self.fleet.clone();
+        let env = key.env.clone();
+        let thread_id = key.id.clone();
+        let job_digest = digest.clone();
+        let picker = self.images.picker_clone();
+        self.jobs.spawn(async move {
+            let result = match fleet
+                .call(
+                    &env,
+                    methods::AttachmentGet {
+                        thread_id,
+                        digest: job_digest,
+                    },
+                )
+                .await
+            {
+                Ok(data) => {
+                    let payload = data.data_base64;
+                    tokio::task::spawn_blocking(move || {
+                        crate::images::decode_attachment_data(&payload, picker.as_ref())
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("decode image task: {error}")))
+                }
+                Err(error) => Err(format!("fetch image {name}: {error}")),
+            };
+            Done::AttachmentLoaded {
+                key,
+                digest,
+                result,
             }
         });
     }

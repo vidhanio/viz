@@ -87,7 +87,29 @@ pub(super) fn active_view_data() -> ThreadView {
         created_at: BASE_TIME + 1,
         ended_at: Some(BASE_TIME + 200),
     };
-    let entries = vec![
+    let rich_markdown = concat!(
+        "## Resolver notes\n\n",
+        "The **resolver** delegates to a pure `StateMachine` and keeps ",
+        "[docs](https://example.com/resolver) close.\n\n",
+        "| Module | State | Tests |\n",
+        "|:-------|:-----:|------:|\n",
+        "| parser | ready | 12 |\n",
+        "| executor | **active** | 4 |\n\n",
+        "```rust\n",
+        "fn step(state: State) -> Action {\n",
+        "    let note = \"idle\";\n",
+        "    // choose next transition\n",
+        "    match state {\n",
+        "        State::Idle => Action::Wait,\n",
+        "        _ => Action::Step,\n",
+        "    }\n",
+        "}\n",
+        "```\n\n",
+        "> Keep the transition table pure.\n\n",
+        "- [x] extract parser\n",
+        "- [ ] wire executor\n",
+    );
+    let mut entries = vec![
         entry(
             1,
             &summary.id,
@@ -154,6 +176,15 @@ pub(super) fn active_view_data() -> ThreadView {
             BASE_TIME + 4,
         ),
         entry(
+            9,
+            &summary.id,
+            Some(&first_turn),
+            EntryData::Text {
+                text: rich_markdown.into(),
+            },
+            BASE_TIME + 4,
+        ),
+        entry(
             5,
             &summary.id,
             Some(&first_turn),
@@ -207,6 +238,9 @@ pub(super) fn active_view_data() -> ThreadView {
             BASE_TIME + 231,
         ),
     ];
+    for (index, item) in entries.iter_mut().enumerate() {
+        item.seq = i64::try_from(index + 1).expect("fixture entry seq fits i64");
+    }
     let question = Question::Form {
         id: request_id(1),
         message: "How should the resolver handle a cancelled turn during steering?".into(),

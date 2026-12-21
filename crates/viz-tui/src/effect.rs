@@ -21,6 +21,12 @@ pub enum Effect {
     Stop(ThreadKey),
     Older(ThreadKey),
     Answer(ThreadKey, RequestId, QuestionAnswer),
+    /// Fetch an image attachment payload asynchronously and decode it.
+    FetchAttachment {
+        key: ThreadKey,
+        digest: String,
+        name: String,
+    },
     /// Create a new empty thread without touching any draft.
     CreateEmptyThread(EnvId),
     /// Launch a new thread from the active new-thread draft. Only explicit

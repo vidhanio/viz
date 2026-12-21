@@ -1,7 +1,8 @@
 use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use viz_app::actions::Action::{
     self, CloseTab, EditInEditor, LoadOlder, NewThread, NextTab, OpenCommandPalette,
-    OpenKeybindings, Quit, StopTurn, SubmitPrompt, ToggleContextPanel, ToggleSidebar,
+    OpenKeybindings, Quit, StopTurn, SubmitPrompt, ToggleContextPanel, ToggleExpanded,
+    ToggleSidebar,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,7 @@ pub static ACTIONS: &[Binding] = &[
     Binding::new(Code::Tab, Mods::CONTROL, "Ctrl+Tab", Shared(NextTab)),
     ctrl('g', "Ctrl+G", EditInEditor),
     ctrl('l', "Ctrl+L", LoadOlder),
+    ctrl('e', "Ctrl+E", ToggleExpanded),
     Binding::new(Code::Enter, Mods::NONE, "Enter", Shared(SubmitPrompt)),
     Binding::new(Code::Enter, Mods::SHIFT, "Shift+Enter", Newline),
     Binding::new(Code::Enter, Mods::ALT, "Alt+Enter", Newline),

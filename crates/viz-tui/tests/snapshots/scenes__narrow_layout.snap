@@ -4,26 +4,26 @@ expression: "scene(92, 30, None)"
 ---
   viz  ▌ @local  ! Refactor session … │ @studio    Peer review reso… Ready  │  ● 2/2 online
 ────────────────────────────────────────────────────────────────────────────────────────────
-   ●  Extract the pure state machine
-   ○  Add regression tests
+  │ Keep the transition table pure.
 
-  ◇ edit   Edit executor.rs   ·   done
-    Applied 1 hunk
+  ☑ extract parser
+  ☐ wire executor
 
-  ◇ bash   Run tests   ·   done
-    running 14 tests
-    test result: ok. 14 passed; 0 failed
+  ▎ ▸ ❯ Bash  Run tests                                                             ✓ done
+  ▎ $ cargo test -p viz-server --lib
+  ▎ running 14 tests
+  ▎ test result: ok. 14 passed; 0 failed
 
-  ↳ Extract parser state machine  ·  @thr_01900000  completed
-    Parser state machine extracted with tests passing.
+  ▎ ↳ Extract parser state machine  @thr_01900000                              ✓ completed
+  ▎ Parser state machine extracted with tests passing.
 
   ▌ Run the migration check  ·  failed
 
-  harness exited with status 1
+  ! harness exited with status 1
 
   ▌ Continue with resolver wiring
 
-  · Next I will wire the actor to the extracted state machine.
+  ▸ · Next I will wire the actor to the extracted state machine.
 
   I'm wiring the actor into the resolver and checking the event loop.▌
   ╭ Steer ───────────────────────────────────────────────────────────────────────────────╮

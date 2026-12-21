@@ -162,12 +162,13 @@ fn fixture_timeline_projects_rich_transcript_in_turn_order() {
     assert_eq!(first.status_label(), Some("completed"));
     assert_eq!(first.origin_label(), Some("user"));
     assert_eq!(
-        item_kinds(&model)[..7],
+        item_kinds(&model)[..8],
         [
             "prompt",
             "thought",
             "plan",
             "tool",
+            "text",
             "tool",
             "subagent",
             "entryless"

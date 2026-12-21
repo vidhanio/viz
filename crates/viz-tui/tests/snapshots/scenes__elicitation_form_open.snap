@@ -4,38 +4,38 @@ expression: "scene(130, 40, Some(Msg::Refresh))"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ▌ Refactor the session resolver and add tests
-                             │
- ⌄ @local ?1 ●2 •2           │  · Let me inspect the resolver first.
- BOTS                        │
-  • Maya                     │  Plan  ·  1/3
- REPOSITORIES                │   ✓  Inspect the resolver
- ⌄ viz ?1 ●2                 │   ●  Extract the pure state machine
-  ? Refactor session resolver│   ○  Add regression tests
-   ├● @studio Peer review re…│
-   └· Extract parser state m…│  ◇ edit   Edit executor.rs   ·   done
-     └· Write parser tests   │    Applied 1 hunk
+ ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
+                             │  │     let note = "idle";                                                                       │
+ ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
+ BOTS                        │  │     match state {                                                                            │
+  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
+ REPOSITORIES                │  │         _ => Action::Step,                                                                   │
+ ⌄ viz ?1 ●2                 │  │     }                                                                                        │
+  ? Refactor session resolver│  │ }                                                                                            │
+   ├● @studio Peer review re…│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+   └· Extract parser state m…│
+     └· Write parser tests   │  │ Keep the transition table pure.
   ● Fix flaky steering test  │
  ⌄ rune                    ╭ Input requested ─────────────────────────────────────────────────────────╮
  ⌄ notes •1                │                                                                          │
   • Document context panel │  How should the resolver handle a cancelled turn during steering?        │
- ⌄ @studio                 │                                                                          │
+ ⌄ @studio                 │                                                                          │                   ✓ done
  REPOSITORIES              │  › Strategy *   ‹ Wait for safe boundary ›                               │
  ⌄ infra                   │      Choose how to reconcile the steer                                   │
   · Studio deployment      │    Note   Preserve the steer slot                                        │
                            │    Notify on completion   ● yes                                          │
-                           │                                                                          │
+                           │                                                                          │              ✓ completed
                            │   Enter accept   ^D decline   Esc cancel                                 │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯
                              │
-                             │  · Next I will wire the actor to the extracted state machine.
+                             │  ! harness exited with status 1
+                             │
+                             │  ▌ Continue with resolver wiring
+                             │
+                             │  ▸ · Next I will wire the actor to the extracted state machine.
                              │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
-                             │
-                             │
-                             │
-                             │
                              │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
                              │  │  Steer the running turn…                                                                     │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │

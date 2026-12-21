@@ -1,5 +1,6 @@
 #![expect(
     clippy::panic,
+    clippy::too_many_lines,
     clippy::wildcard_enum_match_arm,
     reason = "snapshot tests assert against known fixture colors and states"
 )]
@@ -7,10 +8,11 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 use viz_app::{
-    Drafts, Fixture,
-    theme::{Appearance, LEGIBLE, Rgba, Scheme},
+    Drafts, Fixture, ThreadKey,
+    protocol::ThreadId,
+    theme::{Appearance, LEGIBLE, Rgba, Roles, Scheme},
 };
-use viz_tui::{App, Msg};
+use viz_tui::{App, Images, Msg};
 
 fn fixture_app(fixture: &Fixture, appearance: Appearance) -> App {
     let mut app = App::new(fixture.local_env.clone(), &Scheme::default_for(appearance));
@@ -25,10 +27,26 @@ fn fixture_app(fixture: &Fixture, appearance: Appearance) -> App {
 }
 
 fn render_buffer(app: &App, fixture: &Fixture, width: u16, height: u16) -> Buffer {
+    render_buffer_with(app, fixture, width, height, &Images::headless())
+}
+
+fn render_buffer_with(
+    app: &App,
+    fixture: &Fixture,
+    width: u16,
+    height: u16,
+    images: &Images,
+) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal
         .draw(|frame| {
-            let _geometry = app.view(frame, &fixture.fleet, &Drafts::new());
+            let _geometry = app.view_with(
+                frame,
+                &fixture.fleet,
+                &Drafts::new(),
+                images,
+                &fixture.timers,
+            );
         })
         .expect("render");
     terminal.backend().buffer().clone()
@@ -54,7 +72,13 @@ fn render_synced(app: &mut App, fixture: &Fixture, width: u16, height: u16) -> S
     let mut geometry = None;
     terminal
         .draw(|frame| {
-            geometry = Some(app.view(frame, &fixture.fleet, &Drafts::new()));
+            geometry = Some(app.view_with(
+                frame,
+                &fixture.fleet,
+                &Drafts::new(),
+                &Images::headless(),
+                &fixture.timers,
+            ));
         })
         .expect("render");
     let buffer = terminal.backend().buffer().clone();
@@ -91,9 +115,38 @@ const fn ctrl(ch: char) -> Msg {
     )))
 }
 
+fn fixture_thread_id(number: u64) -> ThreadId {
+    ThreadId::parse(&format!("thr_01900000-0000-7000-8000-{number:012}"))
+        .expect("valid fixture thread id")
+}
+
+fn dense_roles(appearance: Appearance) -> Roles<Color> {
+    let roles = Roles::derive(&Scheme::default_for(appearance));
+    let canvas = roles.canvas;
+    roles.map(&|color| {
+        let [red, green, blue] = color.flatten(canvas).to_srgb8();
+        Color::Rgb(red, green, blue)
+    })
+}
+
+#[test]
+fn rich_transcript() {
+    insta::assert_snapshot!(scene(132, 72, None));
+}
+
 #[test]
 fn wide_dual_dock() {
     insta::assert_snapshot!(scene(180, 48, None));
+}
+
+#[test]
+fn wide_bot_context_panel() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let bot_key = ThreadKey::new(fixture.local_env.clone(), fixture_thread_id(7));
+    let _effects = app.reduce(Msg::Open(bot_key), &fixture.fleet);
+    let buffer = render_buffer(&app, &fixture, 180, 48);
+    insta::assert_snapshot!(buffer_text(&buffer, 180));
 }
 
 #[test]
@@ -112,6 +165,11 @@ fn narrow_sidebar_drawer_open() {
 }
 
 #[test]
+fn narrow_context_drawer_open() {
+    insta::assert_snapshot!(scene(92, 30, Some(ctrl(']'))));
+}
+
+#[test]
 fn ctrl_b_toggles_docked_sidebar_visibility() {
     let fixture = Fixture::new();
     let mut app = fixture_app(&fixture, Appearance::Dark);
@@ -126,6 +184,29 @@ fn ctrl_b_toggles_docked_sidebar_visibility() {
     let restored = render_synced(&mut app, &fixture, 130, 40);
     assert!(restored.contains("REPOSITORIES"));
     assert!(restored.contains("BOTS"));
+}
+
+#[test]
+fn standard_context_panel_auto_hides_sidebar() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let before = render_synced(&mut app, &fixture, 130, 40);
+    assert!(before.contains("REPOSITORIES"));
+    assert!(!before.contains("CONTEXT & COST"));
+    let _effects = app.reduce(ctrl(']'), &fixture.fleet);
+    let after = render_synced(&mut app, &fixture, 130, 40);
+    assert!(!after.contains("REPOSITORIES"));
+    assert!(!after.contains("BOTS"));
+    assert!(after.contains("CONTEXT"));
+    assert!(after.contains("PLAN"));
+    assert!(after.contains("SUBAGENTS"));
+    assert!(after.contains("CONTEXT & COST"));
+    assert!(after.contains("SESSION"));
+    insta::assert_snapshot!(after);
+    let _effects = app.reduce(ctrl(']'), &fixture.fleet);
+    let restored = render_synced(&mut app, &fixture, 130, 40);
+    assert!(restored.contains("REPOSITORIES"));
+    assert!(!restored.contains("CONTEXT & COST"));
 }
 
 #[test]
@@ -162,6 +243,155 @@ fn light_and_dark_labels_meet_legible_contrast() {
         assert_label_contrast(&buffer, "steer", appearance);
         assert_label_contrast(&buffer, "Steer", appearance);
     }
+}
+
+#[test]
+fn light_and_dark_syntax_diff_and_context_roles_meet_legible_contrast() {
+    for appearance in [Appearance::Light, Appearance::Dark] {
+        let fixture = Fixture::new();
+        let app = fixture_app(&fixture, appearance);
+        let buffer = render_buffer(&app, &fixture, 180, 90);
+        let text = buffer_text(&buffer, 180);
+        for needle in [
+            "Resolver notes",
+            "Module",
+            "fn step",
+            "choose next transition",
+            "PLAN",
+            "SUBAGENTS",
+            "CONTEXT & COST",
+            "SESSION",
+        ] {
+            assert!(text.contains(needle), "{appearance:?} missing {needle:?}");
+        }
+        let ink = dense_roles(appearance);
+        assert_buffer_role_contrast(&buffer, &ink, 180, appearance);
+
+        let bot_key = ThreadKey::new(fixture.local_env.clone(), fixture_thread_id(7));
+        let mut bot_app = fixture_app(&fixture, appearance);
+        let _effects = bot_app.reduce(Msg::Open(bot_key), &fixture.fleet);
+        let bot_buffer = render_buffer(&bot_app, &fixture, 180, 48);
+        let bot_text = buffer_text(&bot_buffer, 180);
+        for needle in [
+            "BOT",
+            "Maya (maya)",
+            "online",
+            "Next timer",
+            "Check the deployment",
+        ] {
+            assert!(
+                bot_text.contains(needle),
+                "{appearance:?} bot panel missing {needle:?}\n{bot_text}"
+            );
+        }
+        assert_context_contrast(&bot_buffer, &ink, 180, appearance);
+    }
+}
+
+fn assert_buffer_role_contrast(
+    buffer: &Buffer,
+    ink: &Roles<Color>,
+    width: u16,
+    appearance: Appearance,
+) {
+    let syntax_colors = [
+        ink.syntax.keyword,
+        ink.syntax.string,
+        ink.syntax.constant,
+        ink.syntax.comment,
+        ink.syntax.type_name,
+        ink.syntax.function,
+        ink.syntax.property,
+        ink.syntax.punctuation,
+        ink.syntax.inserted,
+        ink.syntax.deleted,
+        ink.syntax.plain,
+        ink.syntax.regex,
+    ];
+    for required in [
+        ink.syntax.keyword,
+        ink.syntax.string,
+        ink.syntax.comment,
+        ink.syntax.type_name,
+        ink.syntax.function,
+    ] {
+        assert!(
+            buffer.content.iter().any(|cell| cell.fg == required),
+            "{appearance:?} missing syntax role {required:?}"
+        );
+    }
+    for wash in [ink.added, ink.added_word, ink.removed, ink.removed_word] {
+        assert!(
+            buffer.content.iter().any(|cell| cell.bg == wash),
+            "{appearance:?} missing diff wash {wash:?}"
+        );
+    }
+    let mut checked = 0_usize;
+    for row in buffer.area.y..buffer.area.bottom() {
+        for column in buffer.area.x..buffer.area.right() {
+            let cell = &buffer[(column, row)];
+            let symbol = cell.symbol();
+            if symbol.trim().is_empty() {
+                continue;
+            }
+            let in_context = column >= width.saturating_sub(36);
+            let is_syntax = syntax_colors.contains(&cell.fg);
+            let is_diff =
+                [ink.added, ink.added_word, ink.removed, ink.removed_word].contains(&cell.bg);
+            if !(in_context || is_syntax || is_diff) {
+                continue;
+            }
+            if cell.fg == ink.hairline {
+                continue;
+            }
+            let fg = rgb(cell.fg);
+            let bg = rgb(cell.bg);
+            let contrast = fg.contrast(bg);
+            assert!(
+                contrast >= LEGIBLE,
+                "{appearance:?} role cell {symbol:?} contrast {contrast:.2} < {LEGIBLE} (fg={:?}, bg={:?})",
+                cell.fg,
+                cell.bg
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 100,
+        "{appearance:?} checked only {checked} role cells"
+    );
+}
+
+fn assert_context_contrast(
+    buffer: &Buffer,
+    ink: &Roles<Color>,
+    width: u16,
+    appearance: Appearance,
+) {
+    let mut checked = 0_usize;
+    for row in buffer.area.y..buffer.area.bottom() {
+        for column in width.saturating_sub(36)..width {
+            let cell = &buffer[(column, row)];
+            let symbol = cell.symbol();
+            if symbol.trim().is_empty() || cell.fg == ink.hairline {
+                continue;
+            }
+            let fg = rgb(cell.fg);
+            let bg = rgb(cell.bg);
+            let contrast = fg.contrast(bg);
+            assert!(
+                contrast >= LEGIBLE,
+                "{appearance:?} context cell {symbol:?} contrast {contrast:.2} < {LEGIBLE} (fg={:?}, bg={:?})",
+                cell.fg,
+                cell.bg
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 40,
+        "{appearance:?} checked only {checked} context cells"
+    );
 }
 
 fn assert_label_contrast(buffer: &Buffer, needle: &str, appearance: Appearance) {

@@ -4,38 +4,38 @@ expression: "scene(130, 40, Some(Msg::Input(Event::Key(KeyCode::F(1).into()))))"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ▌ Refactor the session resolver and add tests
-                             │
- ⌄ @local ?1 ●2 •2           │  · Let me inspect the resolver first.
- BOTS                        │
-  • Maya                     │  Plan  ·  1/3
- REPOSITORIES                │   ✓  Inspect the resolver
- ⌄ viz ?1 ●2               ╭ Keybindings ─────────────────────────────────────────────────────────────╮
-  ? Refactor session resolv│                                                                          │
-   ├● @studio Peer review r│   ⌕  ▏                                                      25 matches   │
+ ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
+                             │  │     let note = "idle";                                                                       │
+ ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
+ BOTS                        │  │     match state {                                                                            │
+  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
+ REPOSITORIES                │  │         _ => Action::Step,                                                                   │
+ ⌄ viz ?1 ●2               ╭ Keybindings ─────────────────────────────────────────────────────────────╮                        │
+  ? Refactor session resolv│                                                                          │                        │
+   ├● @studio Peer review r│   ⌕  ▏                                                      26 matches   │────────────────────────╯
    └· Extract parser state │                                                                          │
      └· Write parser tests │  ─ HELP ──                                                               │
   ● Fix flaky steering test│  ›  Keybindings                                                     F1   │
  ⌄ rune                    │  ─ PALETTE ──                                                            │
  ⌄ notes •1                │     Command palette                                             Ctrl+P   │
   • Document context panel │  ─ PANEL ──                                                              │
- ⌄ @studio                 │     Toggle sidebar                                              Ctrl+B   │
+ ⌄ @studio                 │     Toggle sidebar                                              Ctrl+B   │                   ✓ done
  REPOSITORIES              │     Toggle context panel                                        Ctrl+]   │
  ⌄ infra                   │  ─ TAB ──                                                                │
   · Studio deployment      │     Close tab                                                   Ctrl+W   │
                            │     Next tab                                                  Ctrl+Tab   │
-                           │  ─ THREAD ──                                                             │
+                           │  ─ THREAD ──                                                             │              ✓ completed
                            │     Load older entries                                          Ctrl+L   │
+                           │     Toggle details                                              Ctrl+E   │
                            │     Stop response                                                  Esc   │
                            │  ─ WORKSPACE ──                                                          │
                            │     New thread                                                  Ctrl+N   │
                            │     Edit in editor                                              Ctrl+G   │
-                           │     Send prompt                                                  Enter   │
                            │  ↑ ↓ navigate    Enter/Esc close                                         │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯
                              │
-                             │
+                             │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
                              │  │  Steer the running turn…                                                                     │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │

@@ -21,6 +21,7 @@ fn every_action_has_one_spec_and_all_categories_are_covered() {
         Action::StopTurn,
         Action::Interrupt,
         Action::LoadOlder,
+        Action::ToggleExpanded,
         Action::RenameThread,
         Action::ArchiveThread,
         Action::UnarchiveThread,

@@ -9,12 +9,12 @@ expression: "scene(92, 30, Some(ctrl('b')))"
  ⌄ @local ?1 ●2 •2                   │
  BOTS                                │
   • Maya                             │
- REPOSITORIES                        │
+ REPOSITORIES                        │                                              ✓ done
  ⌄ viz ?1 ●2                         │
   ? Refactor session resolver        │
    ├● @studio Peer review resolver   │ed
    └· Extract parser state machine   │
-     └· Write parser tests           │thr_01900000  completed
+     └· Write parser tests           │hr_01900000                              ✓ completed
   ● Fix flaky steering test          │h tests passing.
  ⌄ rune                              │
  ⌄ notes •1                          │
@@ -23,7 +23,7 @@ expression: "scene(92, 30, Some(ctrl('b')))"
  REPOSITORIES                        │
  ⌄ infra                             │
   · Studio deployment                │
-                                     │extracted state machine.
+                                     │e extracted state machine.
                                      │
                                      │er and checking the event loop.▌
                                      │───────────────────────────────────────────────────╮

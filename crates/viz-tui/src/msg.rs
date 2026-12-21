@@ -33,6 +33,12 @@ pub enum Msg {
         revision: u64,
         outcome: Result<SendOutcome, String>,
     },
+    /// Async attachment fetch and decode completion for one image.
+    AttachmentLoaded {
+        key: ThreadKey,
+        digest: String,
+        ok: bool,
+    },
     /// Typed completion for a thread launch.
     Launched {
         env: EnvId,

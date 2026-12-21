@@ -1,0 +1,224 @@
+//! Pointer and keyboard action handlers for [`super::App`].
+
+use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
+use ratatui::layout::Position;
+use viz_app::{
+    FleetState,
+    actions::Action,
+    protocol::EntryId,
+    timeline::{TimelineItem, TimelineModel},
+};
+
+use super::{App, Focus, Hit};
+use crate::{Effect, dialog::Dialog, view::dock_visible};
+
+impl App {
+    pub(super) fn click(&mut self, pos: Position, fleet: &FleetState) -> Vec<Effect> {
+        let hit = self
+            .geometry
+            .hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(pos))
+            .map(|(_, hit)| hit.clone());
+        match (self.dialogs.current(), hit) {
+            (Some(Dialog::Picker(select)), Some(Hit::Pick(index))) => {
+                if select.select_match(index) {
+                    return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
+                }
+            }
+            (Some(Dialog::Help(select)), Some(Hit::Pick(index))) => {
+                let _selected = select.select_match(index);
+            }
+            (Some(Dialog::Form(form)), Some(Hit::Field(index)))
+                if !form.submitting && self.geometry.form_safe != Some(false) =>
+            {
+                form.index = index.min(form.fields().len().saturating_sub(1));
+            }
+            (None, Some(Hit::Filter)) => self.focus = Focus::Sidebar,
+            (None, Some(Hit::Side(index))) => {
+                self.focus = Focus::Sidebar;
+                self.sidebar.index = index;
+                return self.side_enter(fleet);
+            }
+            (None, Some(Hit::Open(key))) => return self.open(key, fleet),
+            (None, Some(Hit::Toggle(entry_id))) => self.toggle_entry(entry_id),
+            (None, Some(Hit::Composer)) => self.focus = Focus::Composer,
+            (None, _)
+                if self.focus == Focus::Context
+                    || self.geometry.area.width < 110 && self.focus == Focus::Sidebar =>
+            {
+                if self.geometry.area.width >= 110 {
+                    self.focus = Focus::Composer;
+                } else {
+                    let drawer = self.geometry.area.width.min(38);
+                    let inside = match self.focus {
+                        Focus::Sidebar => pos.x < self.geometry.area.x.saturating_add(drawer),
+                        Focus::Context => {
+                            pos.x >= self.geometry.area.right().saturating_sub(drawer)
+                        }
+                        Focus::Composer => false,
+                    };
+                    if !inside {
+                        self.focus = Focus::Composer;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only actions bound in ACTIONS can be dispatched"
+    )]
+    pub(super) fn action(&mut self, action: Action, fleet: &FleetState) -> Vec<Effect> {
+        let active = self.active().cloned();
+        match action {
+            Action::ToggleContextPanel | Action::ToggleSidebar => self.toggle_panel(action),
+            Action::OpenCommandPalette => self
+                .dialogs
+                .push(Dialog::picker("Command palette", Some(fleet))),
+            Action::OpenKeybindings => self.dialogs.push(Dialog::help()),
+            Action::Quit => return vec![Effect::Quit],
+            Action::EditInEditor => {
+                return vec![Effect::Editor(self.composer.lines().join("\n"))];
+            }
+            Action::NextTab => {
+                self.tabs.next();
+                return self.switched();
+            }
+            Action::CloseTab => {
+                if let Some(key) = active {
+                    self.tabs.close(&key);
+                    self.steering.remove(&key);
+                    self.expanded.remove(&key);
+                    self.selected_entry = None;
+                    let mut effects = self.switched();
+                    effects.push(Effect::Close(key));
+                    return effects;
+                }
+            }
+            Action::ToggleExpanded => self.toggle_expanded(fleet),
+            Action::SubmitPrompt => return self.submit(fleet),
+            Action::NewThread => return self.create_empty_thread(fleet),
+            Action::StopTurn => {
+                if self.busy(fleet)
+                    && let Some(key) = active
+                {
+                    return vec![Effect::Stop(key)];
+                }
+            }
+            Action::LoadOlder => {
+                if let Some(key) = active {
+                    return vec![Effect::Older(key)];
+                }
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn toggle_expanded(&mut self, fleet: &FleetState) {
+        let Some(key) = self.active().cloned() else {
+            return;
+        };
+        let model = TimelineModel::from_fleet(fleet, &key);
+        let is_collapsible = |entry_id: &EntryId| {
+            model.as_ref().is_some_and(|model| {
+                model
+                    .iter_items()
+                    .any(|item| collapsible_entry(item) == Some(entry_id))
+            })
+        };
+        let target = self
+            .selected_entry
+            .clone()
+            .filter(is_collapsible)
+            .or_else(|| model.as_ref().and_then(last_collapsible_entry));
+        if let Some(entry_id) = target {
+            self.toggle_entry(entry_id);
+        }
+    }
+
+    fn toggle_entry(&mut self, entry_id: EntryId) {
+        let Some(key) = self.active().cloned() else {
+            return;
+        };
+        let expanded = self.expanded.entry(key).or_default();
+        if !expanded.remove(&entry_id) {
+            let _inserted = expanded.insert(entry_id.clone());
+        }
+        self.selected_entry = Some(entry_id);
+    }
+
+    fn toggle_panel(&mut self, action: Action) {
+        let width = self.geometry.area.width;
+        if width < 110 {
+            if action == Action::ToggleSidebar {
+                self.focus = if self.focus == Focus::Sidebar {
+                    Focus::Composer
+                } else {
+                    Focus::Sidebar
+                };
+            } else {
+                self.focus = if self.focus == Focus::Context {
+                    Focus::Composer
+                } else {
+                    Focus::Context
+                };
+            }
+            return;
+        }
+        let (left, right) = dock_visible(width, self.context, self.sidebar_dock);
+        if action == Action::ToggleSidebar {
+            if left {
+                self.sidebar_dock = Some(false);
+                if self.focus == Focus::Sidebar {
+                    self.focus = Focus::Composer;
+                }
+            } else {
+                self.sidebar_dock = Some(true);
+                if width < 140 {
+                    self.context = Some(false);
+                }
+            }
+        } else if right {
+            self.context = Some(false);
+            if width < 140 && self.sidebar_dock == Some(false) {
+                self.sidebar_dock = None;
+            }
+        } else {
+            self.context = Some(true);
+            if width < 140 {
+                self.sidebar_dock = Some(false);
+            }
+        }
+    }
+}
+
+const fn collapsible_entry(item: &TimelineItem) -> Option<&EntryId> {
+    match item {
+        TimelineItem::Tool(tool) => Some(&tool.entry_id),
+        TimelineItem::Thought(thought) => Some(&thought.entry_id),
+        TimelineItem::Prompt(_)
+        | TimelineItem::Text(_)
+        | TimelineItem::Error(_)
+        | TimelineItem::Compaction(_)
+        | TimelineItem::Plan(_)
+        | TimelineItem::Subagent(_)
+        | TimelineItem::EntrylessTurn(_) => None,
+    }
+}
+
+fn last_collapsible_entry(model: &TimelineModel) -> Option<EntryId> {
+    for turn in model.items.iter().rev() {
+        for item in turn.items.iter().rev() {
+            if let Some(entry_id) = collapsible_entry(item) {
+                return Some(entry_id.clone());
+            }
+        }
+    }
+    None
+}

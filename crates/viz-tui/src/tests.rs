@@ -6,7 +6,7 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use viz_app::{
-    Drafts, Fixture, ThreadKey, Workspace,
+    Drafts, Fixture, FleetState, ThreadKey, Workspace,
     protocol::{QuestionAnswer, SendOutcome, ThreadId, ThreadStatus, TurnId},
     theme::{Appearance, Scheme},
 };
@@ -49,7 +49,7 @@ fn rendered(width: u16, height: u16, form_safe: Option<bool>) -> Msg {
     })
 }
 
-fn fleet_with_status(fixture: &Fixture, status: ThreadStatus) -> viz_app::FleetState {
+fn fleet_with_status(fixture: &Fixture, status: ThreadStatus) -> FleetState {
     let mut fleet = fixture.fleet.clone();
     let env = fleet
         .envs
@@ -502,7 +502,7 @@ fn steering_shadow_clears_on_close_and_live_transition() {
     let fixture = Fixture::new();
     let working = fleet_with_status(&fixture, ThreadStatus::Working);
     let steering_fleet = fleet_with_status(&fixture, ThreadStatus::Steering);
-    let row = |app: &App, fleet: &viz_app::FleetState| {
+    let row = |app: &App, fleet: &FleetState| {
         app.sidebar
             .rows(fleet, &app.steering)
             .into_iter()

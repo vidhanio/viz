@@ -43,7 +43,7 @@ macro_rules! roles {
 
 roles! {
     /// Ink for syntax-highlighted code, each at least [`LEGIBLE`] on code
-    /// surfaces and diff word washes.
+    /// surfaces and diff line/word washes.
     #[derive(Debug, Clone, Copy)]
     pub struct Syntax<C> {
         /// Keywords (`base0E`).
@@ -294,7 +294,14 @@ impl Roles<Rgba> {
         let removed_word = ground(background.over(danger, word));
         let code = |color: Rgba| {
             color.legible(
-                &[background, surface, added_word, removed_word],
+                &[
+                    background,
+                    surface,
+                    added,
+                    removed,
+                    added_word,
+                    removed_word,
+                ],
                 toward,
                 LEGIBLE,
             )
