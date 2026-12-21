@@ -496,3 +496,65 @@ fn modal_ignores_background_clicks_and_selects_with_the_mouse() {
     let _effects = app.reduce(click(10), &fixture.fleet);
     assert_eq!(app.active(), Some(&fixture.studio_child_key));
 }
+
+#[test]
+fn steering_shadow_clears_on_close_and_live_transition() {
+    let fixture = Fixture::new();
+    let working = fleet_with_status(&fixture, ThreadStatus::Working);
+    let steering_fleet = fleet_with_status(&fixture, ThreadStatus::Steering);
+    let row = |app: &App, fleet: &viz_app::FleetState| {
+        app.sidebar
+            .rows(fleet, &app.steering)
+            .into_iter()
+            .find(|row| row.target == Target::Thread(fixture.active_key.clone()))
+            .expect("active row")
+    };
+
+    let mut live = shell(&fixture);
+    let _ignored = live.reduce(Msg::Refresh, &working);
+    let _ignored = live.reduce(
+        Msg::Sent {
+            key: fixture.active_key.clone(),
+            revision: 1,
+            outcome: Ok(SendOutcome::Steering {
+                turn_id: TurnId::new(),
+            }),
+        },
+        &working,
+    );
+    assert!(live.steering.contains_key(&fixture.active_key));
+    let _ignored = live.reduce(Msg::Refresh, &steering_fleet);
+    assert!(
+        live.steering.is_empty(),
+        "live Steering status is the single source of truth"
+    );
+    let active = row(&live, &steering_fleet);
+    assert!(active.steering && active.text.contains('◆'));
+    let _ignored = live.reduce(Msg::Refresh, &working);
+    let settled = row(&live, &working);
+    assert!(!settled.steering && !settled.text.contains('◆'));
+
+    let mut closed = shell(&fixture);
+    let _ignored = closed.reduce(Msg::Refresh, &working);
+    let _ignored = closed.reduce(
+        Msg::Sent {
+            key: fixture.active_key.clone(),
+            revision: 1,
+            outcome: Ok(SendOutcome::Steering {
+                turn_id: TurnId::new(),
+            }),
+        },
+        &working,
+    );
+    assert!(closed.steering.contains_key(&fixture.active_key));
+    let _ignored = closed.reduce(
+        press_mod(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        &working,
+    );
+    assert!(closed.tabs.is_empty());
+    assert!(closed.steering.is_empty());
+    let _ignored = closed.reduce(Msg::Refresh, &steering_fleet);
+    assert!(row(&closed, &steering_fleet).steering);
+    let _ignored = closed.reduce(Msg::Refresh, &working);
+    assert!(!row(&closed, &working).steering);
+}

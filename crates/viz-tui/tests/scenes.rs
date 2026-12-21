@@ -34,6 +34,37 @@ fn render_buffer(app: &App, fixture: &Fixture, width: u16, height: u16) -> Buffe
     terminal.backend().buffer().clone()
 }
 
+fn buffer_text(buffer: &Buffer, width: u16) -> String {
+    buffer
+        .content
+        .chunks(usize::from(width))
+        .map(|row| {
+            row.iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_synced(app: &mut App, fixture: &Fixture, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    let mut geometry = None;
+    terminal
+        .draw(|frame| {
+            geometry = Some(app.view(frame, &fixture.fleet, &Drafts::new()));
+        })
+        .expect("render");
+    let buffer = terminal.backend().buffer().clone();
+    let _effects = app.reduce(
+        Msg::Rendered(geometry.expect("geometry recorded")),
+        &fixture.fleet,
+    );
+    buffer_text(&buffer, width)
+}
+
 fn scene(width: u16, height: u16, overlay: Option<Msg>) -> String {
     scene_with_appearance(width, height, overlay, Appearance::Dark)
 }
@@ -50,18 +81,7 @@ fn scene_with_appearance(
         let _effects = app.reduce(msg, &fixture.fleet);
     }
     let buffer = render_buffer(&app, &fixture, width, height);
-    buffer
-        .content
-        .chunks(usize::from(width))
-        .map(|row| {
-            row.iter()
-                .map(ratatui::buffer::Cell::symbol)
-                .collect::<String>()
-                .trim_end()
-                .to_owned()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    buffer_text(&buffer, width)
 }
 
 const fn ctrl(ch: char) -> Msg {
@@ -93,11 +113,19 @@ fn narrow_sidebar_drawer_open() {
 
 #[test]
 fn ctrl_b_toggles_docked_sidebar_visibility() {
-    let visible = scene(130, 40, None);
-    assert!(visible.contains("Filter"));
-    let hidden = scene(130, 40, Some(ctrl('b')));
-    assert!(!hidden.contains("Filter"));
-    assert!(hidden.contains("Start") || hidden.contains("Refactor"));
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let visible = render_synced(&mut app, &fixture, 130, 40);
+    assert!(visible.contains("REPOSITORIES"));
+    assert!(visible.contains("BOTS"));
+    let _effects = app.reduce(ctrl('b'), &fixture.fleet);
+    let hidden = render_synced(&mut app, &fixture, 130, 40);
+    assert!(!hidden.contains("REPOSITORIES"));
+    assert!(!hidden.contains("BOTS"));
+    let _effects = app.reduce(ctrl('b'), &fixture.fleet);
+    let restored = render_synced(&mut app, &fixture, 130, 40);
+    assert!(restored.contains("REPOSITORIES"));
+    assert!(restored.contains("BOTS"));
 }
 
 #[test]

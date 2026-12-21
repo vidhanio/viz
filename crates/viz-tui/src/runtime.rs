@@ -24,6 +24,20 @@ use crate::{App, Effect, LaunchOrigin, Msg, terminal::TerminalGuard};
 
 type Editor = Box<dyn FnMut(&str) -> io::Result<io::Result<String>> + Send>;
 
+enum EditorHost {
+    Terminal(TerminalGuard),
+    Hook(Editor),
+}
+
+impl EditorHost {
+    fn edit(&mut self, text: &str) -> io::Result<io::Result<String>> {
+        match self {
+            Self::Terminal(guard) => guard.edit(text),
+            Self::Hook(editor) => editor(text),
+        }
+    }
+}
+
 struct Loaded {
     settings: AppConfig,
     root: StateRoot,
@@ -80,8 +94,7 @@ struct Runtime<B: Backend<Error = io::Error>> {
     drafts: Drafts,
     root: StateRoot,
     app: App,
-    guard: Option<TerminalGuard>,
-    editor: Editor,
+    editor: EditorHost,
     terminal: Terminal<B>,
     jobs: JoinSet<Done>,
     // An initial prompt retry must address the very same thread on the daemon.
@@ -112,7 +125,6 @@ pub async fn run(
     let appearance = detect_appearance();
     let guard = TerminalGuard::enter()?;
     let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let editor: Editor = Box::new(|_text| Ok(Err(io::Error::other("terminal editor unavailable"))));
     start(
         loaded,
         initial_env,
@@ -121,8 +133,7 @@ pub async fn run(
         appearance,
         terminal,
         EventStream::new(),
-        Some(guard),
-        editor,
+        EditorHost::Terminal(guard),
     )
     .await
 }
@@ -161,8 +172,7 @@ where
         Appearance::Dark,
         terminal,
         events,
-        None,
-        Box::new(editor),
+        EditorHost::Hook(Box::new(editor)),
     )
     .await
 }
@@ -179,8 +189,7 @@ async fn start<B, S>(
     appearance: Appearance,
     terminal: Terminal<B>,
     events: S,
-    guard: Option<TerminalGuard>,
-    editor: Editor,
+    editor: EditorHost,
 ) -> Result<()>
 where
     B: Backend<Error = io::Error> + Send + 'static,
@@ -197,7 +206,6 @@ where
         drafts: loaded.drafts,
         root: loaded.root,
         app,
-        guard,
         editor,
         terminal,
         jobs: JoinSet::new(),
@@ -267,7 +275,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             let _quit = self.dispatch(Msg::Restore(existing))?;
             return Ok(());
         };
-        let fresh = existing.is_empty();
+        let fresh = !self.drafts.is_new_dirty(&env);
         let merged = if fresh {
             let _revision = self.drafts.set_new_text(&env, prompt.clone());
             self.persist();
@@ -437,10 +445,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 Effect::Save(text) => self.save(text),
                 Effect::Restore => self.restore(),
                 Effect::Editor(text) => {
-                    let edited = match self.guard.as_mut() {
-                        Some(guard) => guard.edit(&text)?,
-                        None => (self.editor)(&text)?,
-                    };
+                    let edited = self.editor.edit(&text)?;
                     self.terminal.clear()?;
                     let _quit = self.dispatch(match edited {
                         Ok(text) => Msg::Edited(text),

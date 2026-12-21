@@ -99,9 +99,13 @@ impl App {
 
     pub(crate) fn busy(&self, fleet: &FleetState) -> bool {
         self.active().is_some_and(|key| {
-            fleet.summary(key).is_some_and(|summary| {
+            let status = fleet
+                .thread(key)
+                .map(|view| view.detail().summary.status)
+                .or_else(|| fleet.summary(key).map(|summary| summary.status));
+            status.is_some_and(|status| {
                 matches!(
-                    summary.status,
+                    status,
                     ThreadStatus::Working | ThreadStatus::Steering | ThreadStatus::WaitingQuestion
                 )
             }) || fleet
@@ -164,9 +168,13 @@ impl App {
                 .thread(key)
                 .map(|view| view.detail().summary.status)
                 .or_else(|| fleet.summary(key).map(|summary| summary.status));
+            if status == Some(ThreadStatus::Steering) {
+                // Live FleetState already reports steering; the shadow entry
+                // must not outlive the authoritative live status.
+                return false;
+            }
             match status {
-                Some(ThreadStatus::Steering) => true,
-                Some(ThreadStatus::Working) => fleet.thread(key).is_none_or(|view| {
+                Some(ThreadStatus::Working) => fleet.thread(key).is_some_and(|view| {
                     view.detail()
                         .running_turn
                         .as_ref()
@@ -659,6 +667,7 @@ impl App {
             Action::CloseTab => {
                 if let Some(key) = active {
                     self.tabs.close(&key);
+                    self.steering.remove(&key);
                     let mut effects = self.switched();
                     effects.push(Effect::Close(key));
                     return effects;

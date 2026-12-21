@@ -254,7 +254,7 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
         geometry.form_safe = Some(false);
         return;
     }
-    let content_width = width.saturating_sub(4).max(1);
+    let content_width = width.saturating_sub(6).max(1);
     let message = form.question.message();
     let message_h = u16::try_from(
         Paragraph::new(message)
@@ -264,7 +264,9 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
     .unwrap_or(u16::MAX)
     .max(1);
     let blocks = field_blocks(form, ink, content_width);
-    let total_fields: u16 = blocks.iter().map(|block| block.height).sum();
+    let total_fields = blocks
+        .iter()
+        .fold(0_u16, |total, block| total.saturating_add(block.height));
     let fixed = message_h.saturating_add(3);
     let desired_inner = fixed.saturating_add(total_fields);
     let panel_height = desired_inner.saturating_add(4).min(max_height).max(2);
@@ -413,4 +415,84 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
         ])
     };
     label(frame, footer_row, footer);
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+    use viz_app::{
+        EnvId, ThreadKey,
+        protocol::{Question, QuestionField, QuestionFieldKind, RequestId, ThreadId},
+        theme::{Appearance, Scheme},
+    };
+
+    use super::form_view;
+    use crate::{App, Geometry, app::Hit, dialog::Form};
+
+    fn row_text(buffer: &Buffer, width: u16, row: u16) -> String {
+        (0..width)
+            .map(|column| buffer[(column, row)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn form_measurement_matches_rendered_content_width() {
+        let app = App::new(EnvId::local(), &Scheme::default_for(Appearance::Dark));
+        let question = Question::Form {
+            id: RequestId::new(),
+            message: "M".repeat(71),
+            fields: vec![QuestionField {
+                id: "boundary".into(),
+                label: "Boundary".into(),
+                description: Some("Z".repeat(67)),
+                kind: QuestionFieldKind::Text {
+                    default: Some("value".into()),
+                },
+                required: true,
+            }],
+        };
+        let form = Form::new(ThreadKey::new(EnvId::local(), ThreadId::new()), question);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut geometry = Geometry::default();
+        terminal
+            .draw(|frame| form_view(frame, &form, &app.roles, &mut geometry))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let lines: Vec<String> = (0..24).map(|row| row_text(buffer, 80, row)).collect();
+        let m_rows: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains('M'))
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(m_rows.len(), 2, "71-wide message wraps at content width 70");
+        assert_eq!(lines[m_rows[0]].chars().filter(|ch| *ch == 'M').count(), 70);
+        assert_eq!(lines[m_rows[1]].chars().filter(|ch| *ch == 'M').count(), 1);
+        let label_row = lines
+            .iter()
+            .position(|line| line.contains("Boundary"))
+            .expect("field label");
+        let z_rows: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains('Z'))
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(
+            z_rows.len(),
+            2,
+            "description wraps at content width 70:\n{}",
+            lines.join("\n")
+        );
+        assert!(m_rows.iter().all(|row| *row < label_row));
+        assert!(z_rows.iter().all(|row| *row > label_row));
+        let field_rect = geometry
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| matches!(hit, Hit::Field(0)).then_some(*rect))
+            .expect("field hit rect");
+        assert!(field_rect.height >= 3);
+    }
 }
