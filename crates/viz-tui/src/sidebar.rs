@@ -25,6 +25,7 @@ pub struct Sidebar {
     pub query: String,
     pub index: usize,
     pub folded: HashSet<Target>,
+    pub show_archived: bool,
 }
 
 impl Sidebar {
@@ -34,7 +35,15 @@ impl Sidebar {
         steering: &'a std::collections::BTreeMap<ThreadKey, TurnId>,
     ) -> Vec<Row> {
         let mut rows = Vec::new();
-        for env in WorkspaceTree::filtered(fleet, &TreeFilter::with_query(&self.query)).envs {
+        let filter = if self.query.is_empty() {
+            TreeFilter::with_archived(self.show_archived)
+        } else {
+            TreeFilter {
+                show_archived: self.show_archived,
+                query: Some(self.query.clone()),
+            }
+        };
+        for env in WorkspaceTree::filtered(fleet, &filter).envs {
             if self.section(
                 &mut rows,
                 Target::Env(env.id.clone()),
@@ -135,9 +144,14 @@ fn children(
             .map(|name| format!("{name} "))
             .unwrap_or_default();
         let is_steering = node.status == ThreadStatus::Steering || steering.contains_key(&node.key);
+        let archived = if node.summary.archived {
+            " (archived)"
+        } else {
+            ""
+        };
         rows.push(Row {
             text: format!(
-                "{indent}{connector}{} {badge}{}",
+                "{indent}{connector}{} {badge}{}{archived}",
                 if is_steering {
                     "◆"
                 } else {

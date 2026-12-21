@@ -218,6 +218,8 @@ where
         attachment_active_thread: None,
         mention_inflight: None,
         mention_pending: None,
+        search_inflight: None,
+        search_pending: None,
     };
     let cwd = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())

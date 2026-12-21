@@ -10,10 +10,10 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 use viz_app::{
     Drafts, Fixture, ThreadKey,
-    protocol::{AttachmentInput, FileEntry, FileEntryKind, ThreadId},
+    protocol::{AttachmentInput, EntryId, FileEntry, FileEntryKind, ThreadId},
     theme::{Appearance, LEGIBLE, Rgba, Roles, Scheme},
 };
-use viz_tui::{App, Effect, Images, Msg};
+use viz_tui::{App, Effect, Images, Msg, SearchHitRow};
 
 fn fixture_app(fixture: &Fixture, appearance: Appearance) -> App {
     let mut app = App::new(fixture.local_env.clone(), &Scheme::default_for(appearance));
@@ -119,6 +119,13 @@ const fn ctrl(ch: char) -> Msg {
     Msg::Input(Event::Key(KeyEvent::new(
         KeyCode::Char(ch),
         KeyModifiers::CONTROL,
+    )))
+}
+
+const fn alt(ch: char) -> Msg {
+    Msg::Input(Event::Key(KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::ALT,
     )))
 }
 
@@ -241,6 +248,130 @@ fn keybindings_help_open() {
         40,
         Some(Msg::Input(Event::Key(KeyCode::F(1).into())))
     ));
+}
+
+#[test]
+fn search_dialog_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(ctrl('f'), &fixture.fleet);
+    let effects = app.reduce(Msg::Input(Event::Paste("resolver".into())), &fixture.fleet);
+    let request_id = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Search { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("search effect");
+    let _ignored = app.reduce(
+        Msg::SearchResults {
+            request_id,
+            result: Ok(vec![
+                SearchHitRow {
+                    env: fixture.local_env.clone(),
+                    thread_id: fixture.active_key.id.clone(),
+                    entry_id: EntryId::parse("ent_01900000-0000-7000-8000-000000000014")
+                        .expect("entry id"),
+                    entry_seq: 14,
+                    thread_title: "Refactor session resolver".into(),
+                    snippet:
+                        "The resolver picks the next session transition and checks the event loop."
+                            .into(),
+                },
+                SearchHitRow {
+                    env: fixture.studio_env.clone(),
+                    thread_id: fixture.studio_child_key.id.clone(),
+                    entry_id: EntryId::parse("ent_01900000-0000-7000-8000-000000000203")
+                        .expect("entry id"),
+                    entry_seq: 3,
+                    thread_title: "Peer review resolver".into(),
+                    snippet: "review: resolver targets stay isolated per environment".into(),
+                },
+                SearchHitRow {
+                    env: fixture.local_env.clone(),
+                    thread_id: fixture_thread_id(5),
+                    entry_id: EntryId::parse("ent_01900000-0000-7000-8000-000000000055")
+                        .expect("entry id"),
+                    entry_seq: 5,
+                    thread_title: "Fix flaky steering test".into(),
+                    snippet: "steering waits for the resolver boundary before cancelling".into(),
+                },
+            ]),
+        },
+        &fixture.fleet,
+    );
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn usage_overlay_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(alt('u'), &fixture.fleet);
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn delete_confirmation_dialog_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(ctrl('p'), &fixture.fleet);
+    let _ignored = app.reduce(
+        Msg::Input(Event::Paste("Delete thread".into())),
+        &fixture.fleet,
+    );
+    let _ignored = app.reduce(
+        Msg::Input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))),
+        &fixture.fleet,
+    );
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn fork_title_prompt_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(alt('f'), &fixture.fleet);
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn fork_worktree_picker_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(alt('f'), &fixture.fleet);
+    let _ignored = app.reduce(
+        Msg::Input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))),
+        &fixture.fleet,
+    );
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
+    insta::assert_snapshot!(text);
+}
+
+#[test]
+fn new_thread_worktree_picker_open() {
+    let fixture = Fixture::new();
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    let _ignored = app.reduce(ctrl('n'), &fixture.fleet);
+    let _ignored = app.reduce(
+        Msg::Input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))),
+        &fixture.fleet,
+    );
+    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
+    insta::assert_snapshot!(text);
 }
 
 #[test]

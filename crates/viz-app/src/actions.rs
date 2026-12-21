@@ -478,7 +478,7 @@ pub const ACTIONS: &[ActionSpec] = &[
         Action::OpenWorktreePicker,
         "Switch worktree",
         ActionCategory::Picker,
-        "Switch, create, or remove a worktree",
+        "Switch to a thread's worktree or create a worktree for a new thread",
         None,
         needs_thread,
     ),

@@ -5,6 +5,16 @@ use viz_app::{
 
 use crate::pickers::DraftTarget;
 
+/// One discrete `thread.update` metadata mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataChange {
+    Rename { title: String },
+    Archive,
+    Unarchive,
+    SetUnread(bool),
+    AutoRead,
+}
+
 /// What initiated a thread launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchOrigin {
@@ -65,6 +75,61 @@ pub enum Effect {
     /// Re-probe the harness catalog on one environment.
     RefreshHarnesses {
         env: EnvId,
+    },
+    /// Search transcripts across the connected environments.
+    Search {
+        request_id: u64,
+        query: String,
+        envs: Vec<EnvId>,
+    },
+    /// Force a fresh subscription usage probe on each environment.
+    RefreshUsage {
+        envs: Vec<EnvId>,
+    },
+    /// Apply a title, archive, or unread metadata update.
+    UpdateMetadata {
+        key: ThreadKey,
+        change: MetadataChange,
+    },
+    /// Permanently delete a thread.
+    DeleteThread {
+        key: ThreadKey,
+    },
+    /// Fork a thread with an optional title and worktree branch.
+    ForkThread {
+        source: ThreadKey,
+        title: Option<String>,
+        worktree_branch: Option<String>,
+    },
+    /// Launch a new thread in an explicit directory/worktree using the active
+    /// new-thread settings.
+    LaunchThreadIn {
+        env: EnvId,
+        cwd: String,
+        worktree_branch: Option<String>,
+        title: Option<String>,
+    },
+    /// Discard one thread's persisted local draft.
+    ClearDraft {
+        key: ThreadKey,
+    },
+    /// List repository worktrees for one workflow request.
+    LoadWorktrees {
+        request_id: u64,
+        env: EnvId,
+        path: String,
+    },
+    /// List repository branches for one workflow request.
+    LoadBranches {
+        request_id: u64,
+        env: EnvId,
+        path: String,
+    },
+    /// Load older transcript pages until the target entry is inside the
+    /// loaded window.
+    LoadHistory {
+        key: ThreadKey,
+        entry_seq: i64,
     },
     /// Launch a fresh thread with an explicit prompt without consuming any
     /// saved thread or new-thread draft.

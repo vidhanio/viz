@@ -7,6 +7,7 @@ mod commands;
 mod jobs;
 mod startup;
 mod timers;
+mod workflows;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -51,6 +52,8 @@ struct Runtime<B: Backend<Error = io::Error>> {
     attachment_active_thread: Option<ThreadKey>,
     mention_inflight: Option<u64>,
     mention_pending: Option<commands::BrowseRequest>,
+    search_inflight: Option<u64>,
+    search_pending: Option<workflows::SearchRequest>,
 }
 
 impl<B: Backend<Error = io::Error>> Drop for Runtime<B> {

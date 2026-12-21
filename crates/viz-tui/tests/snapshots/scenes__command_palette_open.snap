@@ -12,25 +12,25 @@ expression: "scene(130, 40, Some(ctrl('p')))"
  REPOSITORIES                │  │         _ => Action::Step,                                                                   │
  ⌄ viz ?1 ●2               ╭ Command palette ─────────────────────────────────────────────────────────╮                        │
   ? Refactor session resolv│                                                                          │                        │
-   ├● @studio Peer review r│   ⌕  ▏                                                      42 matches   │────────────────────────╯
+   ├● @studio Peer review r│   ⌕  ▏                                                      61 matches   │────────────────────────╯
    └· Extract parser state │                                                                          │
      └· Write parser tests │  ─ HELP ──                                                               │
   ● Fix flaky steering test│  ›  Keybindings                                                     F1   │
- ⌄ rune                    │  ─ PALETTE ──                                                            │
- ⌄ notes •1                │     Command palette                                             Ctrl+P   │
-  • Document context panel │  ─ PANEL ──                                                              │
- ⌄ @studio                 │     Toggle sidebar                                              Ctrl+B   │                   ✓ done
- REPOSITORIES              │     Toggle context panel                                        Ctrl+]   │
- ⌄ infra                   │  ─ PICKER ──                                                             │
-  · Studio deployment      │     Choose model                                                 Alt+M   │
+ ⌄ rune                    │     Help                                                                 │
+ ⌄ notes •1                │  ─ PALETTE ──                                                            │
+  • Document context panel │     Command palette                                             Ctrl+P   │
+ ⌄ @studio                 │  ─ PANEL ──                                                              │                   ✓ done
+ REPOSITORIES              │     Toggle sidebar                                              Ctrl+B   │
+ ⌄ infra                   │     Toggle context panel                                        Ctrl+]   │
+  · Studio deployment      │     Show/hide archived threads                                   Alt+X   │
+                           │  ─ PICKER ──                                                             │
+                           │     Search transcripts                                          Ctrl+F   │              ✓ completed
+                           │     Choose model                                                 Alt+M   │
                            │     Choose thinking level                                        Alt+T   │
-                           │     Choose harness                                               Alt+H   │              ✓ completed
+                           │     Choose harness                                               Alt+H   │
                            │     Custom options                                               Alt+O   │
                            │     Refresh catalog                                              Alt+R   │
-                           │     Attach file                                                  Alt+A   │
-                           │     Remove attachment                                            Alt+D   │
-                           │  ─ TAB ──                                                                │
-                           │     Close tab                                                   Ctrl+W   │
+                           │     Usage limits                                                 Alt+U   │
                            │  ↑ ↓ navigate    Enter select    Esc close                               │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯

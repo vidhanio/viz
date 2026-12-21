@@ -6,7 +6,7 @@ use viz_app::{
     FleetState,
     actions::Action,
     commands,
-    protocol::EntryId,
+    protocol::{EntryId, QuestionAnswer},
     timeline::{TimelineItem, TimelineModel},
 };
 
@@ -37,6 +37,16 @@ impl App {
             }
             (Some(Dialog::Catalog(select)), Some(Hit::Pick(index))) => {
                 if select.select_match(index) {
+                    return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
+                }
+            }
+            (Some(Dialog::Workflow(select)), Some(Hit::Pick(index))) => {
+                if select.select_match(index) {
+                    return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
+                }
+            }
+            (Some(Dialog::Search(search)), Some(Hit::Pick(index))) => {
+                if search.select_index(index) {
                     return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
                 }
             }
@@ -96,9 +106,8 @@ impl App {
     }
 
     #[expect(
-        clippy::wildcard_enum_match_arm,
         clippy::too_many_lines,
-        reason = "the action dispatcher routes every shared action and ignores unbound legacy actions"
+        reason = "the action dispatcher routes every shared action in one exhaustive match"
     )]
     pub(super) fn action(&mut self, action: Action, fleet: &FleetState) -> Vec<Effect> {
         let active = self.active().cloned();
@@ -113,10 +122,15 @@ impl App {
                 return effects;
             }
             Action::ToggleSidebar => self.toggle_panel(action),
-            Action::OpenCommandPalette => self
-                .dialogs
-                .push(Dialog::picker("Command palette", Some(fleet))),
-            Action::OpenKeybindings => self.dialogs.push(Dialog::help()),
+            Action::OpenCommandPalette => {
+                let context = self.action_context(fleet);
+                self.dialogs.push(Dialog::picker(
+                    "Command palette",
+                    Some(fleet),
+                    Some(&context),
+                ));
+            }
+            Action::OpenKeybindings | Action::OpenHelp => self.dialogs.push(Dialog::help()),
             Action::OpenModelPicker => {
                 self.popup = None;
                 let target = self.current_target();
@@ -159,23 +173,28 @@ impl App {
                 return vec![Effect::Editor(self.composer.lines().join("\n"))];
             }
             Action::NextTab => {
-                self.tabs.next();
-                return self.switched();
+                if self.tabs.next().is_some() {
+                    return self.switched(fleet);
+                }
+            }
+            Action::PrevTab => {
+                if self.tabs.prev().is_some() {
+                    return self.switched(fleet);
+                }
             }
             Action::CloseTab => {
                 if let Some(key) = active {
-                    self.tabs.close(&key);
-                    self.steering.remove(&key);
-                    self.expanded.remove(&key);
-                    self.selected_entry = None;
-                    let mut effects = self.switched();
-                    effects.push(Effect::Close(key));
-                    return effects;
+                    return self.close_tab_by_key(&key, fleet);
                 }
             }
+            Action::CloseOtherTabs => {
+                return self.close_other_tabs(fleet, active);
+            }
+            Action::FocusSidebar => self.focus = Focus::Sidebar,
+            Action::FocusTimeline | Action::FocusComposer => self.focus = Focus::Composer,
             Action::ToggleExpanded => self.toggle_expanded(fleet),
             Action::SubmitPrompt => return self.submit(fleet),
-            Action::NewThread => return self.create_empty_thread(fleet),
+            Action::NewThread => return self.open_new_thread_flow(fleet),
             Action::StopTurn => {
                 if self.busy(fleet)
                     && let Some(key) = active
@@ -183,14 +202,92 @@ impl App {
                     return vec![Effect::Stop(key)];
                 }
             }
+            Action::Interrupt => {
+                if self.busy(fleet)
+                    && let Some(key) = active
+                {
+                    return vec![Effect::Stop(key)];
+                }
+                return vec![Effect::Quit];
+            }
             Action::LoadOlder => {
                 if let Some(key) = active {
                     return vec![Effect::Older(key)];
                 }
             }
-            _ => {}
+            Action::RenameThread => return self.open_rename(fleet),
+            Action::ArchiveThread => return self.archive_active(true, fleet),
+            Action::UnarchiveThread => return self.archive_active(false, fleet),
+            Action::ToggleUnread => return self.toggle_unread_active(fleet),
+            Action::DeleteThread => return self.open_delete_confirm(fleet),
+            Action::ForkThread => return self.open_fork(fleet),
+            Action::AnswerQuestion => return self.answer_form(true),
+            Action::DeclineQuestion => return self.answer_form(false),
+            Action::OpenWorktreePicker => return self.open_worktree_picker(fleet),
+            Action::OpenUsage => return self.open_usage(),
+            Action::SearchThreads => return self.open_search(),
         }
         vec![]
+    }
+
+    fn close_other_tabs(
+        &mut self,
+        fleet: &FleetState,
+        active: Option<viz_app::ThreadKey>,
+    ) -> Vec<Effect> {
+        let Some(key) = active else {
+            return vec![];
+        };
+        let closed = self.tabs.close_others(&key);
+        if closed.is_empty() {
+            return vec![];
+        }
+        for closed_key in &closed {
+            self.steering.remove(closed_key);
+            self.expanded.remove(closed_key);
+            self.workflow.unread_clearing.remove(closed_key);
+        }
+        self.selected_entry = None;
+        let mut effects = self.switched(fleet);
+        effects.extend(closed.into_iter().map(Effect::Close));
+        effects
+    }
+
+    fn answer_form(&mut self, accept: bool) -> Vec<Effect> {
+        if !matches!(self.dialogs.top(), Some(Dialog::Form(_))) {
+            self.notice = "no pending question".into();
+            return vec![];
+        }
+        let clipped = self.geometry.form_safe == Some(false);
+        if accept && clipped {
+            self.notice = "terminal too small for the question form".into();
+            return vec![];
+        }
+        let Some(Dialog::Form(form)) = self.dialogs.current() else {
+            return vec![];
+        };
+        if form.submitting {
+            return vec![];
+        }
+        if accept {
+            match form.values.answer() {
+                Ok(answer) => {
+                    let id = form.id().clone();
+                    let thread = form.key.clone();
+                    form.mark_submitting();
+                    vec![Effect::Answer(thread, id, answer)]
+                }
+                Err(error) => {
+                    form.error = error;
+                    vec![]
+                }
+            }
+        } else {
+            let id = form.id().clone();
+            let thread = form.key.clone();
+            form.mark_submitting();
+            vec![Effect::Answer(thread, id, QuestionAnswer::Decline)]
+        }
     }
 
     fn toggle_expanded(&mut self, fleet: &FleetState) {

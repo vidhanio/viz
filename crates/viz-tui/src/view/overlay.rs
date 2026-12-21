@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use viz_app::protocol::QuestionFieldKind;
+use viz_app::{FleetState, protocol::QuestionFieldKind};
 
 use super::{Geometry, Ink, label, pair, row};
 use crate::{
@@ -28,7 +28,7 @@ impl App {
         }
     }
 
-    pub(super) fn overlay(&self, frame: &mut Frame, geometry: &mut Geometry) {
+    pub(super) fn overlay(&self, frame: &mut Frame, fleet: &FleetState, geometry: &mut Geometry) {
         geometry.form_safe = None;
         let Some(dialog) = self.dialogs.top() else {
             return;
@@ -64,7 +64,28 @@ impl App {
                     "↑ ↓ navigate    Enter select    Esc close",
                 );
             }
+            Dialog::Workflow(select) => {
+                picker(
+                    frame,
+                    select,
+                    ink,
+                    geometry,
+                    "↑ ↓ navigate    Enter select    Esc close",
+                );
+            }
             Dialog::Form(form) => form_view(frame, form, ink, geometry),
+            Dialog::Search(search) => {
+                super::workflows::search(frame, search, fleet, ink, geometry);
+            }
+            Dialog::Usage(usage) => {
+                super::workflows::usage(frame, usage, fleet, ink);
+            }
+            Dialog::Confirm(confirm) => {
+                super::workflows::confirm(frame, confirm, ink);
+            }
+            Dialog::Prompt(prompt) => {
+                super::workflows::prompt(frame, prompt, ink);
+            }
         }
     }
 }

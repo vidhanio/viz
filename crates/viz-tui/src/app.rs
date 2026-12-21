@@ -9,6 +9,7 @@ mod interaction_tests;
 mod review_tests;
 #[cfg(test)]
 mod tests;
+mod workflows;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -99,6 +100,7 @@ pub struct App {
     pub(crate) persisted_text: String,
     pub(crate) command_base: Option<String>,
     pub(crate) thread_updates: BTreeMap<ThreadKey, ThreadUpdateState>,
+    pub(crate) workflow: workflows::WorkflowState,
     bot_timers: BTreeMap<(EnvId, String), Vec<Timer>>,
     bot_timers_pending: BTreeMap<(EnvId, String), BotTimerStamp>,
     bot_timers_stamps: BTreeMap<(EnvId, String), BotTimerStamp>,
@@ -140,6 +142,7 @@ impl App {
             persisted_text: String::new(),
             command_base: None,
             thread_updates: BTreeMap::new(),
+            workflow: workflows::WorkflowState::default(),
             bot_timers: BTreeMap::new(),
             bot_timers_pending: BTreeMap::new(),
             bot_timers_stamps: BTreeMap::new(),
@@ -195,8 +198,9 @@ impl App {
         self.composer = area;
     }
 
-    fn switched(&mut self) -> Vec<Effect> {
-        if let Some(key) = self.active() {
+    fn switched(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        let active = self.active().cloned();
+        if let Some(key) = &active {
             self.env = key.env.clone();
         }
         self.focus = Focus::Composer;
@@ -205,12 +209,16 @@ impl App {
         self.selected_entry = None;
         self.popup = None;
         self.dismissed_popup = None;
-        vec![Effect::Restore]
+        let mut effects = vec![Effect::Restore];
+        if let Some(key) = active {
+            self.clear_unread_on_focus(&key, fleet, &mut effects);
+        }
+        effects
     }
 
     fn open(&mut self, key: &ThreadKey, fleet: &FleetState) -> Vec<Effect> {
         let opened = self.tabs.open_or_focus(key);
-        let mut effects = self.switched();
+        let mut effects = self.switched(fleet);
         if opened || fleet.thread(key).is_none() {
             effects.push(Effect::Open(key.clone()));
         }
@@ -304,6 +312,7 @@ impl App {
                         Focus::Composer
                     };
                 }
+                self.apply_focus_geometry(&geometry);
                 self.geometry = geometry;
             }
             Msg::Refresh => {
@@ -312,6 +321,7 @@ impl App {
                 let mut effects = Vec::new();
                 self.rebuild_popup(fleet);
                 self.refresh_bot_timers(fleet, &mut effects, false);
+                effects.extend(self.check_pending_focus(fleet));
                 return effects;
             }
             Msg::Open(key) => return self.open(&key, fleet),
@@ -370,6 +380,17 @@ impl App {
                 Ok(()) => self.notice = format!("catalog refreshed · @{env}"),
                 Err(error) => self.notice = format!("catalog refresh: {error}"),
             },
+            msg @ (Msg::SearchResults { .. }
+            | Msg::UsageRefreshed { .. }
+            | Msg::MetadataUpdated { .. }
+            | Msg::ThreadDeleted { .. }
+            | Msg::Forked { .. }
+            | Msg::WorktreesLoaded { .. }
+            | Msg::BranchesLoaded { .. }) => {
+                if let Some(effects) = self.dialog_results(msg, fleet) {
+                    return effects;
+                }
+            }
             Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.notice.clear();
                 return self.key(key, fleet);
@@ -499,6 +520,9 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
+        if key.code == Code::Char('q') && key.modifiers == Mods::CONTROL {
+            return vec![Effect::Quit];
+        }
         if self.dialogs.top().is_some() {
             return self.dialog_key(key, fleet);
         }
@@ -620,7 +644,7 @@ impl App {
         match command {
             Command::Tab(index) => {
                 if self.tabs.select_index(index).is_some() {
-                    return self.switched();
+                    return self.switched(fleet);
                 }
             }
             Command::Newline => {
@@ -635,6 +659,9 @@ impl App {
                 );
             }
             Command::Shared(action) => return self.action(action, fleet),
+            Command::Subagents => return self.open_subagents(fleet),
+            Command::JumpToParent => return self.jump_to_parent(fleet),
+            Command::ToggleArchived => return self.toggle_archived(),
         }
         vec![]
     }

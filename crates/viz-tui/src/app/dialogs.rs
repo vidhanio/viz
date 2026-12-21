@@ -11,6 +11,10 @@ use crate::{
 };
 
 impl App {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one modal key dispatcher covers every dialog variant"
+    )]
     pub(super) fn dialog_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
         match self.dialogs.current() {
             Some(Dialog::Form(form)) => {
@@ -69,6 +73,11 @@ impl App {
                 }
                 vec![]
             }
+            Some(Dialog::Search(_)) => self.search_key(key, fleet),
+            Some(Dialog::Usage(_)) => self.usage_key(key, fleet),
+            Some(Dialog::Confirm(_)) => self.confirm_key(key, fleet),
+            Some(Dialog::Prompt(_)) => self.prompt_key(key, fleet),
+            Some(Dialog::Workflow(_)) => self.workflow_key(key, fleet),
             None => vec![],
         }
     }

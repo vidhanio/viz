@@ -1,0 +1,52 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: text
+---
+  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ Filter   Ctrl+B           │  ┌──────────┬────────┬───────┐
+                             │  │ Module   │ State  │ Tests │
+ ⌄ @local ?1 ●2 •2           │  ├──────────┼────────┼───────┤
+ BOTS                        │  │ parser   │ ready  │    12 │
+  • Maya                     │  │ executor │ active │     4 │
+ REPOSITORIES                │  └──────────┴────────┴───────┘
+ ⌄ viz ?1 ●2                 │
+  ? Refactor session resolver│  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
+   ├● @studio Peer review re…│  │ fn step(state: State) -> Action {                                                              │
+   └· Extract parser state m…│  │     let note = "idle";                                                                         │
+     └· Write parser tests  ╭ Worktree ────────────────────────────────────────────────────────────────╮                         │
+  ● Fix flaky steering test │                                                                          │                         │
+ ⌄ rune                     │   ⌕  ▏                                                       3 matches   │                         │
+ ⌄ notes •1                 │                                                                          │                         │
+  • Document context panel  │  ─ WORKTREE ──                                                           │                         │
+ ⌄ @studio                  │  ›  Current checkout                                /home/viz/work/viz   │                         │
+ REPOSITORIES               │     Existing worktree…                       choose from git worktrees   │─────────────────────────╯
+ ⌄ infra                    │     New branch / worktree…         create an isolated managed worktree   │
+  · Studio deployment       │                                                                          │
+                            │                                                                          │
+                            │                                                                          │
+                            │                                                                          │
+                            │                                                                          │
+                            │                                                                          │                    ✓ done
+                            │                                                                          │
+                            │                                                                          │
+                            │                                                                          │
+                            │                                                                          │
+                            │                                                                          │               ✓ completed
+                            │                                                                          │
+                            │                                                                          │
+                            │  ↑ ↓ navigate    Enter select    Esc close                               │
+                            │                                                                          │
+                            ╰──────────────────────────────────────────────────────────────────────────╯
+                             │
+                             │  ▌ Continue with resolver wiring
+                             │
+                             │  ▸ · Next I will wire the actor to the extracted state machine.
+                             │
+                             │  I'm wiring the actor into the resolver and checking the event loop.▌
+                             │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │  Steer the running turn…                                                                       │
+                             │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
+                             │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+ @local  viz / refactor-session-resolver  │  Composer                                 Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

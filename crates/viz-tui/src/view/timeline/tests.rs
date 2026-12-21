@@ -223,6 +223,7 @@ fn thought_and_tool_cards_expand_and_collapse_from_hit_targets_and_keyboard() {
             context_max_scroll: 0,
             form_safe: None,
             visible_attachments: Vec::new(),
+            focus_scroll: None,
         }),
         &fixture2.fleet,
     );

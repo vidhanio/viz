@@ -14,6 +14,7 @@ mod sidebar;
 mod terminal;
 mod view;
 pub use app::App;
+pub use dialog::SearchHitRow;
 pub use effect::{Effect, LaunchOrigin};
 pub use images::{AttachmentKey, Images};
 pub use msg::Msg;

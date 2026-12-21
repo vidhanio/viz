@@ -1,10 +1,17 @@
 use crossterm::event::Event;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{FileEntry, SendOutcome, ThreadSummary, Timer},
+    protocol::{
+        FileEntry, GitBranch, GitWorktree, SendOutcome, ThreadDeleted, ThreadSummary, Timer,
+    },
 };
 
-use crate::{Geometry, attach::AttachmentMeta, effect::LaunchOrigin};
+use crate::{
+    Geometry,
+    attach::AttachmentMeta,
+    dialog::SearchHitRow,
+    effect::{LaunchOrigin, MetadataChange},
+};
 
 /// Messages reduced by [`crate::App::reduce`].
 #[derive(Debug)]
@@ -65,5 +72,39 @@ pub enum Msg {
     HarnessesRefreshed {
         env: EnvId,
         result: Result<(), String>,
+    },
+    /// Typed completion for one full-text search request.
+    SearchResults {
+        request_id: u64,
+        result: Result<Vec<SearchHitRow>, String>,
+    },
+    /// Typed completion for one subscription usage refresh.
+    UsageRefreshed {
+        result: Result<(), String>,
+    },
+    /// Typed completion for one `thread.update` metadata mutation.
+    MetadataUpdated {
+        key: ThreadKey,
+        change: MetadataChange,
+        result: Result<ThreadSummary, String>,
+    },
+    /// Typed completion for one thread deletion.
+    ThreadDeleted {
+        key: ThreadKey,
+        result: Result<ThreadDeleted, String>,
+    },
+    /// Typed completion for one thread fork.
+    Forked {
+        result: Result<ThreadKey, String>,
+    },
+    /// Typed completion for one worktree listing request.
+    WorktreesLoaded {
+        request_id: u64,
+        result: Result<Vec<GitWorktree>, String>,
+    },
+    /// Typed completion for one branch listing request.
+    BranchesLoaded {
+        request_id: u64,
+        result: Result<Vec<GitBranch>, String>,
     },
 }

@@ -1,0 +1,52 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: text
+---
+  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ Filter   Ctrl+B           │  ┌──────────┬────────┬───────┐
+                             │  │ Module   │ State  │ Tests │
+ ⌄ @local ?1 ●2 •2           │  ├──────────┼────────┼───────┤
+ BOTS                        │  │ parser   │ ready  │    12 │
+  • Maya                     │  │ executor │ active │     4 │
+ REPOSITORIES                │  └──────────┴────────┴───────┘
+ ⌄ viz ?1 ●2                 │
+  ? Refactor session resolver│  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
+   ├● @studio Peer review re…│  │ fn step(state: State) -> Action {                                                              │
+   └· Extract pars╭ Subscription usage ──────────────────────────────────────────────────────────────────────────╮               │
+     └· Write pars│                                                                                              │               │
+  ● Fix flaky stee│  Claude · Max  @local   ✓ Available                                                          │               │
+ ⌄ rune           │    5h       ████████████░░░░░░░░░░░░░░░░   42%  resets 2023-11-14 23:13 UTC                  │               │
+ ⌄ notes •1       │    weekly   █████░░░░░░░░░░░░░░░░░░░░░░░ 18.5%  resets 2023-11-15 22:13 UTC                  │               │
+  • Document conte│                                                                                              │               │
+ ⌄ @studio        │  OpenAI · Plus  @local   ! Stale                                                             │               │
+ REPOSITORIES     │    ! probe timed out                                                                         │───────────────╯
+ ⌄ infra          │    weekly   ██████████████████░░░░░░░░░░   63%                                               │
+  · Studio deploym│                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │          ✓ done
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │     ✓ completed
+                  │                                                                                              │
+                  │                                                                                              │
+                  │                                                                                              │
+                  │  r refresh    ↑↓ scroll    Esc close                                                         │
+                  │                                                                                              │
+                  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │  ▌ Continue with resolver wiring
+                             │
+                             │  ▸ · Next I will wire the actor to the extracted state machine.
+                             │
+                             │  I'm wiring the actor into the resolver and checking the event loop.▌
+                             │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │  Steer the running turn…                                                                       │
+                             │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
+                             │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+ @local  viz / refactor-session-resolver  │  Composer                                 Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

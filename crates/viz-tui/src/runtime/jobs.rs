@@ -4,7 +4,10 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{AttachmentInput, FileEntry, SendOutcome, ThreadSummary, Timer, methods},
+    protocol::{
+        AttachmentInput, FileEntry, GitBranch, GitWorktree, SendOutcome, ThreadDeleted,
+        ThreadSummary, Timer, methods,
+    },
 };
 
 use super::{
@@ -13,6 +16,8 @@ use super::{
 };
 use crate::{
     Effect, LaunchOrigin, Msg,
+    dialog::SearchHitRow,
+    effect::MetadataChange,
     images::{AttachmentAsset, AttachmentKey},
     pickers::DraftTarget,
 };
@@ -69,6 +74,33 @@ pub(super) enum Done {
         target: DraftTarget,
         result: Result<AttachmentInput, String>,
     },
+    SearchResults {
+        request_id: u64,
+        result: Result<Vec<SearchHitRow>, String>,
+    },
+    UsageRefreshed {
+        result: Result<(), String>,
+    },
+    MetadataUpdated {
+        key: ThreadKey,
+        change: MetadataChange,
+        result: Result<ThreadSummary, String>,
+    },
+    ThreadDeleted {
+        key: ThreadKey,
+        result: Result<ThreadDeleted, String>,
+    },
+    Forked {
+        result: Result<ThreadKey, String>,
+    },
+    WorktreesLoaded {
+        request_id: u64,
+        result: Result<Vec<GitWorktree>, String>,
+    },
+    BranchesLoaded {
+        request_id: u64,
+        result: Result<Vec<GitBranch>, String>,
+    },
 }
 
 impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
@@ -77,6 +109,10 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         self.apply_effects(effects)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one effect dispatcher routes every synchronous side effect and async job"
+    )]
     pub(super) fn apply_effects(&mut self, effects: Vec<Effect>) -> Result<bool> {
         for effect in effects {
             match effect {
@@ -123,6 +159,37 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     settings,
                 } => self.update_thread(key, harness, settings),
                 Effect::RefreshHarnesses { env } => self.refresh_harnesses(env),
+                Effect::Search {
+                    request_id,
+                    query,
+                    envs,
+                } => self.search(request_id, query, envs),
+                Effect::RefreshUsage { envs } => self.refresh_usage(envs),
+                Effect::UpdateMetadata { key, change } => self.update_metadata(key, change),
+                Effect::DeleteThread { key } => self.delete_thread(key),
+                Effect::ForkThread {
+                    source,
+                    title,
+                    worktree_branch,
+                } => self.fork_thread(source, title, worktree_branch),
+                Effect::LaunchThreadIn {
+                    env,
+                    cwd,
+                    worktree_branch,
+                    title,
+                } => self.launch_thread_in(env, cwd, worktree_branch, title),
+                Effect::ClearDraft { key } => self.clear_draft(&key),
+                Effect::LoadWorktrees {
+                    request_id,
+                    env,
+                    path,
+                } => self.load_worktrees(request_id, env, path),
+                Effect::LoadBranches {
+                    request_id,
+                    env,
+                    path,
+                } => self.load_branches(request_id, env, path),
+                Effect::LoadHistory { key, entry_seq } => self.load_history(key, entry_seq),
                 Effect::LaunchNew { env, prompt } => self.launch_new(env, prompt)?,
             }
         }
@@ -226,6 +293,35 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             }
             Done::Attached { target, result } => {
                 self.complete_attached(&target, result);
+            }
+            Done::SearchResults { request_id, result } => {
+                self.complete_search(request_id, result)?;
+            }
+            Done::UsageRefreshed { result } => {
+                let _quit = self.dispatch(Msg::UsageRefreshed { result })?;
+            }
+            Done::MetadataUpdated {
+                key,
+                change,
+                result,
+            } => {
+                let _quit = self.dispatch(Msg::MetadataUpdated {
+                    key,
+                    change,
+                    result,
+                })?;
+            }
+            Done::ThreadDeleted { key, result } => {
+                let _quit = self.dispatch(Msg::ThreadDeleted { key, result })?;
+            }
+            Done::Forked { result } => {
+                let _quit = self.dispatch(Msg::Forked { result })?;
+            }
+            Done::WorktreesLoaded { request_id, result } => {
+                let _quit = self.dispatch(Msg::WorktreesLoaded { request_id, result })?;
+            }
+            Done::BranchesLoaded { request_id, result } => {
+                let _quit = self.dispatch(Msg::BranchesLoaded { request_id, result })?;
             }
         }
         Ok(())

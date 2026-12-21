@@ -77,6 +77,7 @@ impl<T> SelectDialog<T> {
         let pattern = Pattern::parse(&self.query, CaseMatching::Ignore, Normalization::Smart);
         let mut matcher = Matcher::new(Config::DEFAULT);
         let mut buffer = Vec::new();
+        let query = self.query.to_lowercase();
         let mut scored = self
             .items
             .iter()
@@ -85,11 +86,23 @@ impl<T> SelectDialog<T> {
                 let text = format!("{} {}", item.label, item.hint);
                 pattern
                     .score(Utf32Str::new(&text, &mut buffer), &mut matcher)
-                    .map(|score| (index, score))
+                    .map(|score| {
+                        let label = item.label.to_lowercase();
+                        let bonus = if query.is_empty() {
+                            0
+                        } else if label.starts_with(&query) {
+                            2
+                        } else {
+                            i32::from(label.contains(&query))
+                        };
+                        (index, score, bonus)
+                    })
             })
             .collect::<Vec<_>>();
-        scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
-        self.matches = scored.into_iter().map(|(index, _)| index).collect();
+        scored.sort_by_key(|(_, score, bonus)| {
+            (std::cmp::Reverse(*bonus), std::cmp::Reverse(*score))
+        });
+        self.matches = scored.into_iter().map(|(index, _, _)| index).collect();
         self.selected = 0;
     }
 

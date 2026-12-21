@@ -332,6 +332,17 @@ impl App {
                 select.append_query(text);
                 vec![]
             }
+            Some(Dialog::Search(_)) => self.search_paste(text, fleet),
+            Some(Dialog::Prompt(prompt)) => {
+                prompt.input.insert_str(text);
+                prompt.clear_error();
+                vec![]
+            }
+            Some(Dialog::Workflow(select)) => {
+                select.append_query(text);
+                vec![]
+            }
+            Some(Dialog::Usage(_) | Dialog::Confirm(_)) => vec![],
             None => match self.focus {
                 Focus::Composer => {
                     self.composer.insert_str(text);

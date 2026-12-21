@@ -7,6 +7,7 @@ mod plan;
 mod popup;
 mod text;
 mod timeline;
+mod workflows;
 
 use ratatui::{
     Frame,
@@ -38,6 +39,7 @@ pub struct Geometry {
     pub(crate) context_max_scroll: usize,
     pub(crate) form_safe: Option<bool>,
     pub(crate) visible_attachments: Vec<AttachmentKey>,
+    pub(crate) focus_scroll: Option<usize>,
 }
 
 /// Explicit projections and image cache needed for one pure render pass.
@@ -244,7 +246,7 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
     {
         popup::render_popup(frame, popup, composer, ink);
     }
-    app.overlay(frame, &mut geometry);
+    app.overlay(frame, fleet, &mut geometry);
     geometry
 }
 

@@ -42,6 +42,7 @@ fn rendered(width: u16, height: u16) -> Msg {
         context_max_scroll: 0,
         form_safe: None,
         visible_attachments: Vec::new(),
+        focus_scroll: None,
     })
 }
 
@@ -214,6 +215,7 @@ fn narrow_drawers_are_mutually_exclusive_and_trap_clicks() {
             context_max_scroll: 0,
             form_safe: None,
             visible_attachments: Vec::new(),
+            focus_scroll: None,
         }),
         &fixture.fleet,
     );

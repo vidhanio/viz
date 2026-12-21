@@ -49,6 +49,7 @@ fn rendered(width: u16, height: u16, form_safe: Option<bool>) -> Msg {
         context_max_scroll: 0,
         form_safe,
         visible_attachments: Vec::new(),
+        focus_scroll: None,
     })
 }
 
@@ -186,9 +187,14 @@ fn new_thread_and_submit_are_distinct_and_only_submit_consumes_draft() {
         press_mod(KeyCode::Char('n'), KeyModifiers::CONTROL),
         &fixture.fleet,
     );
+    assert!(effects.is_empty());
+    assert!(matches!(app.dialogs.top(), Some(Dialog::Workflow(_))));
+    let _effects = app.reduce(press(KeyCode::Enter), &fixture.fleet);
+    assert!(matches!(app.dialogs.top(), Some(Dialog::Workflow(_))));
+    let effects = app.reduce(press(KeyCode::Enter), &fixture.fleet);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CreateEmptyThread(env)] if *env == fixture.local_env
+        [Effect::LaunchThreadIn { env, .. }] if *env == fixture.local_env
     ));
     assert_eq!(app.composer.lines(), ["unsent"]);
     assert!(app.reduce(press(KeyCode::Enter), &fixture.fleet).is_empty());
@@ -487,6 +493,7 @@ fn modal_ignores_background_clicks_and_selects_with_the_mouse() {
         context_max_scroll: 0,
         form_safe: None,
         visible_attachments: Vec::new(),
+        focus_scroll: None,
     };
     let _effects = app.reduce(Msg::Rendered(geometry), &fixture.fleet);
     let click = |row| {

@@ -1,0 +1,263 @@
+//! Thread focus, search jumps, metadata/delete/fork completions, and focus
+//! scrolling helpers.
+
+use viz_app::{
+    FleetState, ThreadKey,
+    protocol::{ThreadDeleted, ThreadSummary},
+};
+
+use super::{super::App, PendingFocus};
+use crate::{
+    Effect, Geometry,
+    dialog::{Dialog, SearchHitRow},
+    effect::MetadataChange,
+};
+
+impl App {
+    pub(crate) fn jump_to_search_hit(
+        &mut self,
+        row: SearchHitRow,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        let key = row.key();
+        let opened = self.tabs.open_or_focus(&key);
+        let mut effects = self.switched(fleet);
+        self.selected_entry = Some(row.entry_id.clone());
+        self.workflow.focus = Some(PendingFocus {
+            key: key.clone(),
+            entry_id: row.entry_id,
+            entry_seq: row.entry_seq,
+            history_requested: false,
+        });
+        if opened || fleet.thread(&key).is_none() {
+            effects.push(Effect::Open(key.clone()));
+        }
+        self.refresh_bot_timers(fleet, &mut effects, true);
+        effects.extend(self.check_pending_focus(fleet));
+        effects
+    }
+
+    pub(crate) fn check_pending_focus(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        let Some(pending) = self.workflow.focus.clone() else {
+            return vec![];
+        };
+        if self.active() != Some(&pending.key) {
+            return vec![];
+        }
+        let Some(view) = fleet.thread(&pending.key) else {
+            return vec![];
+        };
+        if view
+            .entries()
+            .iter()
+            .any(|entry| entry.id == pending.entry_id)
+        {
+            return vec![];
+        }
+        let older_needed = view.has_more_older()
+            && view
+                .entries()
+                .first()
+                .is_none_or(|first| pending.entry_seq < first.seq);
+        if older_needed {
+            if pending.history_requested {
+                return vec![];
+            }
+            if let Some(focus) = self.workflow.focus.as_mut() {
+                focus.history_requested = true;
+            }
+            return vec![Effect::LoadHistory {
+                key: pending.key,
+                entry_seq: pending.entry_seq,
+            }];
+        }
+        self.workflow.focus = None;
+        self.notice = "search match is no longer in the loaded transcript".into();
+        vec![]
+    }
+
+    pub(crate) fn apply_focus_geometry(&mut self, geometry: &Geometry) {
+        let Some(scroll) = geometry.focus_scroll else {
+            return;
+        };
+        let Some(pending) = self.workflow.focus.as_ref() else {
+            return;
+        };
+        if self.active() != Some(&pending.key) {
+            return;
+        }
+        let entry_id = pending.entry_id.clone();
+        self.scroll = scroll;
+        self.selected_entry = Some(entry_id);
+        self.workflow.focus = None;
+    }
+
+    pub(crate) fn clear_unread_on_focus(
+        &mut self,
+        key: &ThreadKey,
+        fleet: &FleetState,
+        effects: &mut Vec<Effect>,
+    ) {
+        let unread = fleet
+            .thread(key)
+            .map(|view| view.detail().summary.unread)
+            .or_else(|| fleet.summary(key).map(|summary| summary.unread))
+            .unwrap_or(false);
+        if unread && self.workflow.unread_clearing.insert(key.clone()) {
+            effects.push(Effect::UpdateMetadata {
+                key: key.clone(),
+                change: MetadataChange::AutoRead,
+            });
+        }
+    }
+
+    pub(crate) fn close_tab_by_key(&mut self, key: &ThreadKey, fleet: &FleetState) -> Vec<Effect> {
+        if !self.tabs.contains(key) {
+            return vec![];
+        }
+        let was_active = self.active() == Some(key);
+        let _closed = self.tabs.close(key);
+        self.steering.remove(key);
+        self.expanded.remove(key);
+        self.workflow.unread_clearing.remove(key);
+        if self
+            .workflow
+            .focus
+            .as_ref()
+            .is_some_and(|pending| &pending.key == key)
+        {
+            self.workflow.focus = None;
+        }
+        if was_active {
+            self.selected_entry = None;
+        }
+        let mut effects = Vec::new();
+        if was_active {
+            effects.extend(self.switched(fleet));
+        }
+        effects.push(Effect::Close(key.clone()));
+        effects
+    }
+
+    pub(crate) fn search_results(
+        &mut self,
+        request_id: u64,
+        result: Result<Vec<SearchHitRow>, String>,
+    ) -> Vec<Effect> {
+        if let Some(Dialog::Search(search)) = self.dialogs.current() {
+            let _applied = search.install(request_id, result);
+        }
+        vec![]
+    }
+
+    pub(crate) fn usage_refreshed(&mut self, result: Result<(), String>) -> Vec<Effect> {
+        let error = result.as_ref().err().cloned();
+        if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
+            usage.finish(result);
+        }
+        if let Some(error) = error {
+            self.notice = format!("usage refresh: {error}");
+        }
+        vec![]
+    }
+
+    pub(crate) fn metadata_updated(
+        &mut self,
+        key: &ThreadKey,
+        change: &MetadataChange,
+        result: Result<ThreadSummary, String>,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        self.workflow.unread_clearing.remove(key);
+        match result {
+            Ok(_summary) => {
+                self.complete_metadata_notice(change);
+                if matches!(change, MetadataChange::Archive) {
+                    return self.close_tab_by_key(key, fleet);
+                }
+                vec![]
+            }
+            Err(error) => {
+                let label = Self::metadata_error_label(change);
+                self.notice = format!("{label}: {error}");
+                vec![]
+            }
+        }
+    }
+
+    pub(crate) fn thread_deleted(
+        &mut self,
+        key: ThreadKey,
+        result: Result<ThreadDeleted, String>,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        match result {
+            Ok(outcome) => {
+                self.notice = match outcome {
+                    ThreadDeleted::NoWorktree => "thread deleted".into(),
+                    ThreadDeleted::Removed { .. } => "thread deleted · worktree removed".into(),
+                    ThreadDeleted::Kept { reason, .. } => {
+                        format!("thread deleted · worktree kept: {reason}")
+                    }
+                };
+                let was_active = self.active() == Some(&key);
+                let existed = self.tabs.close(&key);
+                self.steering.remove(&key);
+                self.expanded.remove(&key);
+                self.workflow.unread_clearing.remove(&key);
+                if self
+                    .workflow
+                    .focus
+                    .as_ref()
+                    .is_some_and(|pending| pending.key == key)
+                {
+                    self.workflow.focus = None;
+                }
+                if was_active {
+                    self.selected_entry = None;
+                }
+                let mut effects = vec![Effect::ClearDraft { key: key.clone() }];
+                if existed {
+                    effects.push(Effect::Close(key));
+                }
+                if was_active {
+                    effects.extend(self.switched(fleet));
+                }
+                effects
+            }
+            Err(error) => {
+                self.notice = format!("delete thread: {error}");
+                vec![]
+            }
+        }
+    }
+
+    pub(crate) fn forked(
+        &mut self,
+        result: Result<ThreadKey, String>,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        match result {
+            Ok(key) => {
+                self.notice = "thread forked".into();
+                self.open(&key, fleet)
+            }
+            Err(error) => {
+                self.notice = format!("fork: {error}");
+                vec![]
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn pending_focus_entry(
+        &self,
+        key: &ThreadKey,
+    ) -> Option<&viz_app::protocol::EntryId> {
+        self.workflow
+            .focus
+            .as_ref()
+            .filter(|pending| &pending.key == key)
+            .map(|pending| &pending.entry_id)
+    }
+}

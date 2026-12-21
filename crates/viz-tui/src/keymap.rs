@@ -1,9 +1,9 @@
 use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use viz_app::actions::Action::{
-    self, AttachFile, CloseTab, DetachFile, EditInEditor, LoadOlder, NewThread, NextTab,
-    OpenCommandPalette, OpenHarnessPicker, OpenKeybindings, OpenModelPicker, OpenOptionsPicker,
-    OpenThinkingPicker, Quit, RefreshCatalog, StopTurn, SubmitPrompt, ToggleContextPanel,
-    ToggleExpanded, ToggleSidebar,
+    self, AttachFile, CloseTab, DetachFile, EditInEditor, ForkThread, LoadOlder, NewThread,
+    NextTab, OpenCommandPalette, OpenHarnessPicker, OpenKeybindings, OpenModelPicker,
+    OpenOptionsPicker, OpenThinkingPicker, OpenUsage, Quit, RefreshCatalog, SearchThreads,
+    StopTurn, SubmitPrompt, ToggleContextPanel, ToggleExpanded, ToggleSidebar,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,8 +13,11 @@ pub enum Command {
     Newline,
     PageUp,
     PageDown,
+    Subagents,
+    JumpToParent,
+    ToggleArchived,
 }
-use Command::{Newline, PageDown, PageUp, Shared, Tab};
+use Command::{JumpToParent, Newline, PageDown, PageUp, Shared, Subagents, Tab, ToggleArchived};
 #[derive(Debug)]
 pub struct Binding {
     pub code: Code,
@@ -39,14 +42,18 @@ impl Binding {
             Newline => "Insert newline".into(),
             PageUp => "Scroll up".into(),
             PageDown => "Scroll down".into(),
+            Subagents => "Switch subagents".into(),
+            JumpToParent => "Jump to parent thread".into(),
+            ToggleArchived => "Show/hide archived threads".into(),
         }
     }
 
     pub fn group(&self) -> &'static str {
-        if let Shared(action) = self.command {
-            action.spec().category.title()
-        } else {
-            "Navigation"
+        match self.command {
+            Shared(action) => action.spec().category.title(),
+            Tab(_) | Newline | PageUp | PageDown => "Navigation",
+            Subagents | JumpToParent => "Thread",
+            ToggleArchived => "Panel",
         }
     }
 }
@@ -55,6 +62,7 @@ const fn ctrl(ch: char, hint: &'static str, action: Action) -> Binding {
 }
 pub static ACTIONS: &[Binding] = &[
     ctrl('p', "Ctrl+P", OpenCommandPalette),
+    ctrl('f', "Ctrl+F", SearchThreads),
     Binding::new(Code::F(1), Mods::NONE, "F1", Shared(OpenKeybindings)),
     ctrl('n', "Ctrl+N", NewThread),
     ctrl('b', "Ctrl+B", ToggleSidebar),
@@ -91,8 +99,13 @@ pub static ACTIONS: &[Binding] = &[
         Shared(OpenOptionsPicker),
     ),
     Binding::new(Code::Char('r'), Mods::ALT, "Alt+R", Shared(RefreshCatalog)),
+    Binding::new(Code::Char('f'), Mods::ALT, "Alt+F", Shared(ForkThread)),
+    Binding::new(Code::Char('u'), Mods::ALT, "Alt+U", Shared(OpenUsage)),
     Binding::new(Code::Char('a'), Mods::ALT, "Alt+A", Shared(AttachFile)),
     Binding::new(Code::Char('d'), Mods::ALT, "Alt+D", Shared(DetachFile)),
+    Binding::new(Code::Char('s'), Mods::ALT, "Alt+S", Subagents),
+    Binding::new(Code::Char('p'), Mods::ALT, "Alt+P", JumpToParent),
+    Binding::new(Code::Char('x'), Mods::ALT, "Alt+X", ToggleArchived),
     Binding::new(Code::Char('1'), Mods::ALT, "Alt+1", Tab(0)),
     Binding::new(Code::Char('2'), Mods::ALT, "Alt+2", Tab(1)),
     Binding::new(Code::Char('3'), Mods::ALT, "Alt+3", Tab(2)),

@@ -1,8 +1,16 @@
 mod form;
 mod select;
+mod workflows;
 pub use form::Form;
 pub use select::{Item, SelectDialog};
-use viz_app::{FleetState, ThreadKey};
+use viz_app::{
+    FleetState, ThreadKey,
+    actions::{ACTIONS as SHARED_ACTIONS, ActionContext},
+};
+pub use workflows::{
+    ConfirmDialog, PromptPurpose, SearchDialog, SearchHitRow, TextInput, TextPrompt, UsageDialog,
+    WorkflowChoice,
+};
 
 use crate::{keymap::ACTIONS, pickers::PickerAction};
 
@@ -18,12 +26,27 @@ pub enum Dialog {
     Help(SelectDialog<()>),
     Catalog(SelectDialog<PickerAction>),
     Form(Form),
+    Search(SearchDialog),
+    Usage(UsageDialog),
+    Confirm(ConfirmDialog),
+    Prompt(TextPrompt),
+    Workflow(SelectDialog<WorkflowChoice>),
 }
 
 impl Dialog {
-    pub fn picker(title: &'static str, fleet: Option<&FleetState>) -> Self {
+    pub fn picker(
+        title: &'static str,
+        fleet: Option<&FleetState>,
+        context: Option<&ActionContext>,
+    ) -> Self {
         let mut items = ACTIONS
             .iter()
+            .filter(|binding| match (&binding.command, context) {
+                (crate::keymap::Command::Shared(action), Some(context)) => {
+                    action.spec().is_available(context)
+                }
+                _ => true,
+            })
             .map(|binding| Item {
                 group: binding.group(),
                 label: binding.title(),
@@ -31,6 +54,23 @@ impl Dialog {
                 value: Choice::Run(binding.command),
             })
             .collect::<Vec<_>>();
+        for spec in SHARED_ACTIONS {
+            if ACTIONS
+                .iter()
+                .any(|binding| binding.command == crate::keymap::Command::Shared(spec.action))
+            {
+                continue;
+            }
+            if context.is_some_and(|context| !spec.is_available(context)) {
+                continue;
+            }
+            items.push(Item {
+                group: spec.category.title(),
+                label: spec.title.into(),
+                hint: spec.slash.unwrap_or("").into(),
+                value: Choice::Run(crate::keymap::Command::Shared(spec.action)),
+            });
+        }
         items.sort_by_key(|item| (item.group == "Navigation", item.group));
         if let Some(state) = fleet {
             for env in state.envs() {
@@ -57,6 +97,20 @@ impl Dialog {
                 value: (),
             })
             .collect::<Vec<_>>();
+        for spec in SHARED_ACTIONS {
+            if ACTIONS
+                .iter()
+                .any(|binding| binding.command == crate::keymap::Command::Shared(spec.action))
+            {
+                continue;
+            }
+            items.push(Item {
+                group: spec.category.title(),
+                label: spec.title.into(),
+                hint: spec.slash.unwrap_or("").into(),
+                value: (),
+            });
+        }
         items.sort_by_key(|item| (item.group == "Navigation", item.group));
         Self::Help(SelectDialog::new("Keybindings", items))
     }
@@ -95,7 +149,7 @@ mod tests {
     fn bounded_stack_restores_previous_focus() {
         let mut stack = DialogStack::default();
         for _ in 0..6 {
-            stack.push(Dialog::picker("help", None));
+            stack.push(Dialog::picker("help", None, None));
         }
         assert_eq!(stack.0.len(), 4);
         stack.pop();
@@ -153,5 +207,29 @@ mod tests {
         let selected = select.select_match(0);
         assert!(selected);
         assert!(select.key(KeyEvent::new(Code::Enter, Mods::NONE)).is_some());
+    }
+
+    #[test]
+    fn palette_filters_archive_action_exactly() {
+        let context = viz_app::actions::ActionContext {
+            has_thread: true,
+            has_active_tab: true,
+            has_tabs: true,
+            ..viz_app::actions::ActionContext::default()
+        };
+        let mut picker = Dialog::picker("Command palette", None, Some(&context));
+        let Dialog::Picker(select) = &mut picker else {
+            panic!("picker");
+        };
+        select.append_query("Archive thread");
+        let labels = select
+            .visible()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels.first().copied(),
+            Some("Archive thread"),
+            "{labels:?}"
+        );
     }
 }
