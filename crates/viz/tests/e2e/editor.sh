@@ -9,9 +9,10 @@ case "$mode" in
     expected=$1
     result=$2
     file=$3
-    if [ -n "${DRAFT_PATH:-}" ] && [ "$(cat "$DRAFT_PATH" 2>/dev/null)" != "${EXPECT_DRAFT:-}" ]; then
-      exit 9
-    fi
+    case "$(cat "$DRAFT_PATH")" in
+      *"$EXPECT_DRAFT"*) ;;
+      *) exit 9 ;;
+    esac
     if [ "$(cat "$file")" != "$expected" ]; then
       exit 8
     fi

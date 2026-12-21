@@ -426,10 +426,7 @@ const SOURCE_FILE_LINE_CAP: usize = 800;
 /// Existing files above the 800-line cap. Each ceiling is an upper bound seeded
 /// to the file's current line count; lower it as files are split and remove the
 /// entry once the file is at or below the cap.
-const RATCHET_CEILINGS: &[(&str, usize)] = &[
-    ("crates/viz-tui/src/ui.rs", 1640),
-    ("crates/viz-tui/src/runtime.rs", 1375),
-];
+const RATCHET_CEILINGS: &[(&str, usize)] = &[];
 
 /// Every `.rs` file under `crates/*/src/` stays at or below 800 lines unless
 /// grandfathered in `RATCHET_CEILINGS`, whose ceilings cap existing oversized

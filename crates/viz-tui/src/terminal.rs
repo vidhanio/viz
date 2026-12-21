@@ -1,75 +1,92 @@
-use std::{io, sync::OnceLock};
+use std::{env, fs, io, process::Command};
 
 use crossterm::{
     cursor::{Hide, Show},
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    },
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
-fn restore_terminal() -> io::Result<()> {
-    let mut first = None;
-    let mut record = |result: io::Result<()>| {
-        if let Err(error) = result {
-            first.get_or_insert(error);
-        }
-    };
-    let mut stdout = io::stdout();
-    record(disable_raw_mode());
-    record(execute!(stdout, DisableBracketedPaste));
-    record(execute!(stdout, DisableMouseCapture));
-    record(execute!(stdout, LeaveAlternateScreen));
-    record(execute!(stdout, Show));
-    first.map_or(Ok(()), Err)
+pub struct TerminalGuard {
+    kitty: bool,
 }
-
-fn enter_terminal() -> io::Result<()> {
-    enable_raw_mode()?;
-    let result = execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste,
-        Hide
-    );
-    if let Err(error) = result {
-        let _ignored = restore_terminal();
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn install_panic_hook() {
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    if INSTALLED.set(()).is_err() {
-        return;
-    }
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ignored = restore_terminal();
-        previous(info);
-    }));
-}
-
-pub fn suspend() -> io::Result<()> {
-    restore_terminal()
-}
-
-pub fn resume() -> io::Result<()> {
-    enter_terminal()
-}
-
-#[derive(Debug)]
-pub struct Guard;
-impl Guard {
+impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
-        enter_terminal()?;
-        install_panic_hook();
-        Ok(Self)
+        let guard = Self {
+            kitty: terminal::supports_keyboard_enhancement().unwrap_or(false),
+        };
+        guard.resume_after_editor()?;
+        Ok(guard)
+    }
+
+    fn resume_after_editor(&self) -> io::Result<()> {
+        terminal::enable_raw_mode()?;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste,
+            Hide
+        )?;
+        if self.kitty {
+            execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        Ok(())
+    }
+
+    fn suspend_for_editor(&self) -> io::Result<()> {
+        if self.kitty {
+            let _pop = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        let restore = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            Show
+        );
+        terminal::disable_raw_mode()?;
+        restore
+    }
+
+    pub fn edit(&self, text: &str) -> io::Result<io::Result<String>> {
+        let file = match tempfile::Builder::new().suffix(".md").tempfile() {
+            Ok(file) => file,
+            Err(error) => return Ok(Err(error)),
+        };
+        self.suspend_for_editor()?;
+        let result = (|| {
+            fs::write(file.path(), text)?;
+            let command = ["VISUAL", "EDITOR"]
+                .into_iter()
+                .filter_map(|name| env::var(name).ok())
+                .find(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "vi".into());
+            let args = shlex::split(&command).ok_or_else(|| io::Error::other("invalid command"))?;
+            let (program, arguments) = args
+                .split_first()
+                .ok_or_else(|| io::Error::other("missing editor"))?;
+            let status = Command::new(program)
+                .args(arguments)
+                .arg(file.path())
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(status.to_string()));
+            }
+            fs::read_to_string(file.path())
+        })();
+        self.resume_after_editor()?;
+        Ok(result)
     }
 }
-impl Drop for Guard {
+impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ignored = restore_terminal();
+        let _restore = self.suspend_for_editor();
     }
 }

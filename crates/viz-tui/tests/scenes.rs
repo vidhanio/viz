@@ -1,51 +1,77 @@
-//! Snapshot scenes rendered by the real runtime against a sandboxed daemon.
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Terminal, backend::TestBackend};
+use viz_app::{
+    Drafts, Fixture,
+    theme::{Appearance, Scheme},
+};
+use viz_tui::{App, Msg};
 
-mod support;
-
-use crossterm::event::KeyCode;
-use support::{TestDaemon, TuiHarness};
-use viz_tui::TuiError;
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_workspace_scene() -> Result<(), TuiError> {
-    let daemon = TestDaemon::start(&[]).await;
-    let mut app = TuiHarness::new(daemon, None, None, 80, 24, None).await;
-    app.wait_frame(|frame| {
-        frame.text.contains("viz · test") && frame.text.contains("No threads yet")
-    })
-    .await;
-    insta::assert_snapshot!("empty_workspace_scene", app.snapshot());
-    app.shutdown_ok().await;
-    Ok(())
+fn scene(width: u16, height: u16, overlay: Option<Msg>) -> String {
+    let fixture = Fixture::new();
+    let mut app = App::new(fixture.local_env, &Scheme::default_for(Appearance::Dark));
+    for key in [
+        fixture.active_key.clone(),
+        fixture.studio_child_key,
+        fixture.active_key,
+    ] {
+        let _effects = app.reduce(Msg::Open(key), &fixture.fleet);
+    }
+    if let Some(msg) = overlay {
+        let _effects = app.reduce(msg, &fixture.fleet);
+    }
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal
+        .draw(|frame| {
+            app.view(frame, &fixture.fleet, &Drafts::new());
+        })
+        .expect("render");
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .chunks(usize::from(width))
+        .map(|row| {
+            row.iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn thread_echo_scene() -> Result<(), TuiError> {
-    let daemon = TestDaemon::start(&[]).await;
-    let id = daemon
-        .launch(&daemon.work.clone(), "Echo scene", Some("hello"))
-        .await;
-    daemon
-        .wait_thread(&id, "echo answer", |detail| detail.running_turn.is_none())
-        .await;
-    let mut app = TuiHarness::new(daemon, Some(id), None, 80, 24, None).await;
-    app.wait_text("echo: hello").await;
-    insta::assert_snapshot!("thread_echo_scene", app.snapshot());
-    app.shutdown_ok().await;
-    Ok(())
+#[test]
+fn wide_dual_dock() {
+    insta::assert_snapshot!(scene(180, 48, None));
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slash_completion_popup_scene() -> Result<(), TuiError> {
-    let daemon = TestDaemon::start(&[]).await;
-    let app = TuiHarness::new(daemon, None, None, 80, 24, None).await;
-    let mut app = app;
-    app.wait_frame(|frame| frame.text.contains("No threads yet"))
-        .await;
-    app.key(KeyCode::Char('/'));
-    app.wait_frame(|frame| frame.text.contains("/new") && frame.text.contains("/stop"))
-        .await;
-    insta::assert_snapshot!("slash_completion_popup_scene", app.snapshot());
-    app.shutdown_ok().await;
-    Ok(())
+#[test]
+fn standard_layout() {
+    insta::assert_snapshot!(scene(130, 40, None));
+}
+#[test]
+fn narrow_layout() {
+    insta::assert_snapshot!(scene(92, 30, None));
+}
+#[test]
+fn command_palette_open() {
+    insta::assert_snapshot!(scene(
+        130,
+        40,
+        Some(Msg::Input(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL
+        ))))
+    ));
+}
+#[test]
+fn elicitation_form_open() {
+    insta::assert_snapshot!(scene(130, 40, Some(Msg::Refresh)));
+}
+#[test]
+fn keybindings_help_open() {
+    insta::assert_snapshot!(scene(
+        130,
+        40,
+        Some(Msg::Input(Event::Key(KeyCode::F(1).into())))
+    ));
 }

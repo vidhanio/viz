@@ -11,7 +11,7 @@ pub async fn run(
 ) -> Result<Exit> {
     let client_config = viz_client::ClientConfig::load(config.as_deref())?;
     let target = client_config.select_target(config.as_deref(), on.as_deref())?;
-    viz_tui::run(config, target.endpoint, thread, prompt)
+    viz_tui::run(config, target.id, thread, prompt)
         .await
         .map_err(|error| Error::Tui(error.to_string()))?;
     Ok(Exit::Success)

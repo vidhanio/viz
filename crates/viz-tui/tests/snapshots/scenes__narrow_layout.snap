@@ -1,0 +1,34 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: "scene(92, 30, None)"
+---
+  viz  ▌ @local  ! Refactor session … │ @studio    Peer review reso… Ready  │  ● 2/2 online
+────────────────────────────────────────────────────────────────────────────────────────────
+
+  ◇ bash   Run tests   ·   done
+
+  ↳ Extract parser state machine  ·  @thr_01900000  completed
+  Parser state machine extracted with tests passing.
+
+  ── user  ·  failed ──
+
+  ▌ Run the migration check  ·  failed
+
+  harness exited with status 1
+  ── user  ·  running ──
+
+  ▌ You   Continue with resolver wiring
+
+  Thinking  ·  Next I will wire the actor to the extracted state machine.
+
+  I'm wiring the actor into the resolver and checking the event loop.
+
+  ╭ ◆ Steering ──────────────────────────────────────────────────────────────────────────╮
+  │  Ask anything…                                                                       │
+  │                                                                                      │
+  │                                                                                      │
+  │                                                                                      │
+  │ claude · claude-opus-4 · high   Ready                   Enter  steer   Ctrl+P    F1  │
+  ╰──────────────────────────────────────────────────────────────────────────────────────╯
+
+ @local  viz / refactor-session-resolver  │  Composer       ^B Sidebar  ^] Context  ^Q Quit

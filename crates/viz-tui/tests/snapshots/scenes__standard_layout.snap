@@ -1,0 +1,44 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: "scene(130, 40, None)"
+---
+  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⌕ Filter   Ctrl+B           │  ▌ You   Refactor the session resolver and add tests
+                             │
+ ⌄ @local ?1 ●2 •2           │  Thinking  ·  Let me inspect the resolver first.
+ BOTS                        │
+  • Maya                     │  Plan  ·  1/3
+ REPOSITORIES                │   ✓  Inspect the resolver
+ ⌄ viz ?1 ●2                 │   ●  Extract the pure state machine
+  ? Refactor session resolver│   ○  Add regression tests
+   ├● @studio Peer review re…│
+   └· Extract parser state m…│  ◇ edit   Edit executor.rs   ·   done
+     └· Write parser tests   │
+  ● Fix flaky steering test  │  ◇ bash   Run tests   ·   done
+ ⌄ rune                      │
+ ⌄ notes •1                  │  ↳ Extract parser state machine  ·  @thr_01900000  completed
+  • Document context panel   │  Parser state machine extracted with tests passing.
+ ⌄ @studio                   │
+ REPOSITORIES                │  ── user  ·  failed ──
+ ⌄ infra                     │
+  · Studio deployment        │  ▌ Run the migration check  ·  failed
+                             │
+                             │  harness exited with status 1
+                             │  ── user  ·  running ──
+                             │
+                             │  ▌ You   Continue with resolver wiring
+                             │
+                             │  Thinking  ·  Next I will wire the actor to the extracted state machine.
+                             │
+                             │  I'm wiring the actor into the resolver and checking the event loop.
+                             │
+                             │  ╭ ◆ Steering ──────────────────────────────────────────────────────────────────────────────────╮
+                             │  │  Ask anything…                                                                               │
+                             │  │                                                                                              │
+                             │  │                                                                                              │
+                             │  │                                                                                              │
+                             │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
+                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+ @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

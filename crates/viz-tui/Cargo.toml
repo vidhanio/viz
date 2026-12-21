@@ -8,24 +8,18 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-base64.workspace = true
+anyhow.workspace = true
+nucleo-matcher.workspace = true
+shlex.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste", "event-stream"] }
 futures-util.workspace = true
-image = { version = "0.25", default-features = false, features = [
-  "png",
-  "jpeg",
-  "gif",
-  "webp",
+ratatui = { workspace = true, features = [
+  "std",
+  "crossterm_0_29",
+  "unstable-rendered-line-info",
 ] }
-pulldown-cmark.workspace = true
-ratatui = { workspace = true, features = ["std", "crossterm_0_29"] }
-ratatui-image = { version = "=13.0.0-rc.2", default-features = false, features = [
-  "crossterm",
-] }
-resvg = { version = "0.50", default-features = false }
 terminal-colorsaurus.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = [
   "io-util",
   "macros",
@@ -36,8 +30,6 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tui-textarea = { package = "tui-textarea-2", version = "0.14" }
-unicode-segmentation.workspace = true
-unicode-width.workspace = true
 viz-app.workspace = true
 viz-client.workspace = true
 viz-config.workspace = true

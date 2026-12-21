@@ -1005,7 +1005,7 @@ fn tui_pty_smoke_restores_terminal() -> Result<()> {
 }
 
 fn editor_script() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz-tui/tests/fixtures/editor.sh")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/editor.sh")
 }
 
 fn wait_for_tui_ready(pty: &mut super::support::PtySession) -> Result<()> {
@@ -1013,10 +1013,17 @@ fn wait_for_tui_ready(pty: &mut super::support::PtySession) -> Result<()> {
     pty.wait_output(b"\x1b[?1049h", Duration::from_secs(10))
 }
 
+fn read_draft(path: &Path) -> Result<String> {
+    let file: Value = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(file["drafts"][0]["text"]
+        .as_str()
+        .context("thread draft")?
+        .to_owned())
+}
 fn wait_for_draft(draft: &Path, expected: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match fs::read_to_string(draft) {
+        match read_draft(draft) {
             Ok(text) if text == expected => return Ok(()),
             _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(text) => bail!(
@@ -1052,7 +1059,7 @@ fn tui_pty_editor_visual_args_beat_editor_and_verify_draft() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path(&thread);
+    let draft = sandbox.draft_path();
     let draft_text = draft.to_string_lossy().into_owned();
     let editor = editor_script();
     let visual = format!("{} check before from-visual", editor.display());
@@ -1068,8 +1075,8 @@ fn tui_pty_editor_visual_args_beat_editor_and_verify_draft() -> Result<()> {
     pty.send(b"before")?;
     wait_for_draft(&draft, "before")?;
     pty.send(&[0x07])?;
-    wait_for_draft(&draft, "from-visual")?;
     pty.wait_output(b"from-visual", Duration::from_secs(10))?;
+    wait_for_draft(&draft, "from-visual")?;
     ensure!(
         !pty.output()
             .windows(b"from-editor".len())
@@ -1077,7 +1084,7 @@ fn tui_pty_editor_visual_args_beat_editor_and_verify_draft() -> Result<()> {
         "EDITOR ran despite VISUAL priority"
     );
     ensure_eq(
-        &fs::read_to_string(&draft).context("read edited draft")?,
+        &read_draft(&draft)?,
         &"from-visual".to_owned(),
         "draft flushed after editor",
     )?;
@@ -1092,7 +1099,7 @@ fn tui_pty_editor_empty_visual_falls_back_to_editor() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path(&thread);
+    let draft = sandbox.draft_path();
     let draft_text = draft.to_string_lossy().into_owned();
     let editor = editor_script();
     let fallback = format!("{} check original from-editor", editor.display());
@@ -1107,10 +1114,10 @@ fn tui_pty_editor_empty_visual_falls_back_to_editor() -> Result<()> {
     pty.send(b"original")?;
     wait_for_draft(&draft, "original")?;
     pty.send(&[0x07])?;
-    wait_for_draft(&draft, "from-editor")?;
     pty.wait_output(b"from-editor", Duration::from_secs(10))?;
+    wait_for_draft(&draft, "from-editor")?;
     ensure_eq(
-        &fs::read_to_string(&draft).context("read edited draft")?,
+        &read_draft(&draft)?,
         &"from-editor".to_owned(),
         "fallback editor draft",
     )?;
@@ -1125,7 +1132,7 @@ fn tui_pty_editor_nonzero_exit_preserves_original_draft() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path(&thread);
+    let draft = sandbox.draft_path();
     let editor = editor_script();
     let visual = format!("{} fail-after-write corrupted", editor.display());
     let mut pty = sandbox.spawn_tui_pty(&thread, &[("VISUAL", visual.as_str())])?;
@@ -1151,7 +1158,7 @@ fn tui_pty_editor_temp_failure_keeps_composer_and_tui_up() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path(&thread);
+    let draft = sandbox.draft_path();
     let editor = editor_script();
     let visual = format!("{} rewrite-fixed", editor.display());
     let env = [
