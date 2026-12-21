@@ -126,6 +126,7 @@ fn make_env(
         status: ConnectionStatus::Connecting,
         workspace_rev: workspace.workspace_rev(),
         workspace,
+        canonical_environment: None,
     }
 }
 
@@ -670,6 +671,62 @@ fn deep_parent_chain_builds_and_searches_without_recursion() {
     }
     assert_eq!(found, usize::try_from(depth).expect("depth fits usize"));
     assert_eq!(tree.envs[0].attention.working, 1);
+}
+
+#[test]
+fn unconfigured_bot_home_with_matching_child_survives_query_filter() {
+    let local = make_env(
+        "local",
+        true,
+        vec![
+            ThreadSpec::new(20, "Maya", "/state/bots/maya")
+                .bot("maya")
+                .build(),
+            ThreadSpec::new(21, "Investigate latency", "/r/app")
+                .parent("local", 20)
+                .build(),
+        ],
+        vec![],
+        vec![],
+    );
+    let tree = WorkspaceTree::filtered(&fleet(local, None), &TreeFilter::with_query("latency"));
+    let env = &tree.envs[0];
+    assert_eq!(env.bots.len(), 1);
+    let bot = &env.bots[0];
+    assert_eq!(bot.info.handle, "maya");
+    assert_eq!(bot.children.len(), 1);
+    assert_eq!(bot.children[0].summary.title, "Investigate latency");
+    assert!(
+        tree.find_thread(&ThreadKey::new(EnvId::local(), thread_id(21)))
+            .is_some()
+    );
+}
+
+#[test]
+fn reconnecting_env_retains_canonical_hello_environment_for_parent_resolution() {
+    let mut local = make_env(
+        "local",
+        true,
+        vec![
+            ThreadSpec::new(30, "Parent", "/r/app").build(),
+            ThreadSpec::new(31, "Child", "/r/app")
+                .parent("workstation", 30)
+                .build(),
+        ],
+        vec![],
+        vec![],
+    );
+    local.status = ConnectionStatus::Reconnecting {
+        error: "daemon restarting".into(),
+        retry_in: None,
+    };
+    local.canonical_environment = Some("workstation".into());
+    let tree = WorkspaceTree::from_fleet(&fleet(local, None));
+    let parent = tree
+        .find_thread(&ThreadKey::new(EnvId::local(), thread_id(30)))
+        .expect("parent");
+    assert_eq!(parent.children.len(), 1);
+    assert_eq!(parent.children[0].key.id, thread_id(31));
 }
 
 proptest! {

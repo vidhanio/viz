@@ -112,6 +112,7 @@ impl Fixture {
                 status: local_status,
                 workspace_rev: local_workspace.workspace_rev(),
                 workspace: local_workspace,
+                canonical_environment: Some("local".into()),
             },
             EnvState {
                 id: studio_env.clone(),
@@ -120,6 +121,7 @@ impl Fixture {
                 status: studio_status,
                 workspace_rev: studio_workspace.workspace_rev(),
                 workspace: studio_workspace,
+                canonical_environment: Some("studio".into()),
             },
         ];
         let fleet = FleetState {

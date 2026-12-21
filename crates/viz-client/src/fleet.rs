@@ -30,6 +30,9 @@ pub struct EnvState {
     pub status: ConnectionStatus,
     pub workspace: Workspace,
     pub workspace_rev: u64,
+    /// Last known canonical `Hello.environment` name, retained while the
+    /// environment is reconnecting.
+    pub canonical_environment: Option<String>,
 }
 
 impl EnvState {
@@ -58,6 +61,16 @@ impl EnvState {
     #[must_use]
     pub const fn workspace_rev(&self) -> u64 {
         self.workspace_rev
+    }
+
+    /// Last known canonical `Hello.environment` name, from the live handshake
+    /// when connected or retained across reconnect transitions.
+    #[must_use]
+    pub fn environment_name(&self) -> Option<&str> {
+        self.hello()
+            .map_or(self.canonical_environment.as_deref(), |hello| {
+                Some(hello.environment.as_str())
+            })
     }
 }
 
@@ -137,7 +150,9 @@ impl FleetState {
             .iter()
             .find(|env| {
                 env.id.as_str() == name
-                    || env.hello().is_some_and(|hello| hello.environment == name)
+                    || env
+                        .environment_name()
+                        .is_some_and(|environment| environment == name)
             })
             .map(|env| &env.id)
     }
@@ -202,6 +217,7 @@ impl FleetClient {
                 status: snapshot.connection.clone(),
                 workspace: snapshot.workspace.clone(),
                 workspace_rev: snapshot.workspace.workspace_rev(),
+                canonical_environment: known_environment(&snapshot.connection),
             });
             state_receivers.push((state.clone(), state));
             env_clients.push(EnvClient {
@@ -456,6 +472,9 @@ async fn run_merger(
                     if state.has_changed().unwrap_or(false) {
                         let current = state.borrow_and_update().clone();
                         if let Some(env) = fleet.envs.get_mut(index) {
+                            if let Some(environment) = known_environment(&current.connection) {
+                                env.canonical_environment = Some(environment);
+                            }
                             env.status = current.connection.clone();
                             env.workspace = current.workspace.clone();
                             env.workspace_rev = env.workspace.workspace_rev();
@@ -469,5 +488,12 @@ async fn run_merger(
                 }
             }
         }
+    }
+}
+
+fn known_environment(status: &ConnectionStatus) -> Option<String> {
+    match status {
+        ConnectionStatus::Connected { hello } => Some(hello.environment.clone()),
+        ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. } => None,
     }
 }

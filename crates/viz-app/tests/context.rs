@@ -251,6 +251,7 @@ fn usage_uses_latest_cumulative_cost_and_preserves_latest_context_window() {
         status: ConnectionStatus::Connecting,
         workspace_rev: workspace.workspace_rev(),
         workspace,
+        canonical_environment: None,
     };
     let fleet = FleetState::new(vec![env], viz_app::EnvId::local());
     let key = ThreadKey::new(viz_app::EnvId::local(), thread_id);
@@ -357,6 +358,7 @@ fn hello_environment_resolves_to_local_fleet_key_for_subagent_dedup() {
         },
         workspace_rev: workspace.workspace_rev(),
         workspace,
+        canonical_environment: None,
     };
     let studio_child_id_for_summary = studio_child_id.clone();
     let mut studio_child = summary(
@@ -389,6 +391,7 @@ fn hello_environment_resolves_to_local_fleet_key_for_subagent_dedup() {
         },
         workspace_rev: studio_workspace.workspace_rev(),
         workspace: studio_workspace,
+        canonical_environment: None,
     };
     let fleet = FleetState::new(vec![local_env, studio_env], viz_app::EnvId::local());
     let key = ThreadKey::new(viz_app::EnvId::local(), active_id);
@@ -491,6 +494,7 @@ fn streaming_overlay_does_not_add_fake_subagents_or_queue_sections() {
         status: ConnectionStatus::Connecting,
         workspace_rev: workspace.workspace_rev(),
         workspace,
+        canonical_environment: None,
     };
     let fleet = FleetState::new(vec![env], viz_app::EnvId::local());
     let key = ThreadKey::new(viz_app::EnvId::local(), thread_id);

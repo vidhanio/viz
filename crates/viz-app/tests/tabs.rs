@@ -123,6 +123,7 @@ fn prune_missing_keeps_tabs_for_environments_without_a_snapshot_yet() {
         status: ConnectionStatus::Connecting,
         workspace: Workspace::default(),
         workspace_rev: 0,
+        canonical_environment: None,
     };
     let fleet = viz_app::FleetState::new(vec![env], EnvId::local());
     let pending = key(&env_id, 1);

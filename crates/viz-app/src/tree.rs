@@ -575,12 +575,6 @@ fn build_bots(
         let Some(handle) = &thread.summary.bot else {
             continue;
         };
-        if let Some(needle) = needle
-            && !handle.to_lowercase().contains(needle)
-            && !summary_matches(&thread.summary, needle)
-        {
-            continue;
-        }
         by_handle.entry(handle.clone()).or_insert_with(|| {
             let children = take_bot_children(key, children_by_parent, built);
             let attention = bot_attention(thread.status, thread.summary.unread, &children);
@@ -655,30 +649,38 @@ fn thread_order(left: &ThreadNode, right: &ThreadNode) -> Ordering {
 }
 
 fn break_cycles(parents: &mut BTreeMap<ThreadKey, ThreadKey>) {
-    loop {
-        let keys: Vec<ThreadKey> = parents.keys().cloned().collect();
-        let mut changed = false;
-        'scan: for key in &keys {
-            let mut path: Vec<ThreadKey> = Vec::new();
-            let mut positions = BTreeMap::<ThreadKey, usize>::new();
-            let mut current = key.clone();
-            loop {
-                if let Some(&at) = positions.get(&current) {
-                    let cycle_node = path[at].clone();
-                    parents.remove(&cycle_node);
-                    changed = true;
-                    break 'scan;
-                }
-                positions.insert(current.clone(), path.len());
-                path.push(current.clone());
-                let Some(parent) = parents.get(&current).cloned() else {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VisitState {
+        Visiting,
+        Safe,
+    }
+    let keys: Vec<ThreadKey> = parents.keys().cloned().collect();
+    let mut state: BTreeMap<ThreadKey, VisitState> = BTreeMap::new();
+    for start in keys {
+        if state.contains_key(&start) {
+            continue;
+        }
+        let mut path: Vec<ThreadKey> = Vec::new();
+        let mut current = start;
+        loop {
+            match state.get(&current).copied() {
+                Some(VisitState::Safe) => break,
+                Some(VisitState::Visiting) => {
+                    let _ = parents.remove(&current);
                     break;
-                };
-                current = parent;
+                }
+                None => {
+                    state.insert(current.clone(), VisitState::Visiting);
+                    path.push(current.clone());
+                    let Some(parent) = parents.get(&current).cloned() else {
+                        break;
+                    };
+                    current = parent;
+                }
             }
         }
-        if !changed {
-            break;
+        for node in path {
+            state.insert(node, VisitState::Safe);
         }
     }
 }
