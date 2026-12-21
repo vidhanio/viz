@@ -24,17 +24,18 @@ use tokio::{
     sync::{broadcast, mpsc},
     time::{MissedTickBehavior, interval},
 };
+use viz_app::{AppConfig, MentionItem, completion::complete_mention, theme::Appearance};
 use viz_client::{
-    ClientConfig, ClientOptions, ClientState, ConnectionStatus, DraftSlot, Drafts, DraftsError,
-    Endpoint, MentionItem, Notice, ThreadView, WorkspaceClient,
+    ClientOptions, ClientState, ConnectionStatus, Endpoint, Notice, ThreadView, WorkspaceClient,
     protocol::{
         AttachmentInput, EntryData, EntryId, NoticeLevel, Question, QuestionAnswer, RequestId,
         SendOutcome as ProtocolSendOutcome, ThreadId, ThreadStatus, methods,
     },
 };
-use viz_config::{Component, StateRoot};
+use viz_config::StateRoot;
 
 use crate::{
+    drafts::{DraftSlot, Drafts, DraftsError},
     images::{self, ImageNeed, ImageOrigin, Images},
     submission::{SendOutcome, Submission},
     terminal::{self, Guard},
@@ -246,12 +247,12 @@ impl Runtime {
         handoff: Handoff,
     ) -> Result<(Self, mpsc::UnboundedReceiver<TaskResult>), TuiError> {
         let (suspend, resume) = handoff;
-        let client_config = Component::Client.load::<ClientConfig>(config)?;
+        let app_config = AppConfig::load(config)?;
         let state_root = StateRoot::load(config)?;
         let drafts = Arc::new(Drafts::load(&state_root));
         let appearance = detect_appearance();
         let mut theme_notice = None;
-        let theme = Theme::from_config(&client_config.theme, appearance).unwrap_or_else(|error| {
+        let theme = Theme::from_config(&app_config.theme, appearance).unwrap_or_else(|error| {
             theme_notice = Some(format!("theme: {error}"));
             Theme::default_for(appearance)
         });
@@ -432,10 +433,6 @@ impl Runtime {
         self.handle_actions(write_raw, actions).await
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "commands hidden from the TUI surface are declined honestly"
-    )]
     async fn handle_actions<W>(
         &mut self,
         write_raw: &mut W,
@@ -472,12 +469,8 @@ impl Runtime {
                     answer,
                 } => self.start_answer(thread_id, request_id, answer),
                 Action::Command { id, args } => match id {
-                    viz_client::commands::CommandId::New => self.command_new(args),
-                    viz_client::commands::CommandId::Stop => self.command_stop(),
-                    other => self.notice(format!(
-                        "/{} is not available in the TUI yet",
-                        other.spec().slash.unwrap_or("command")
-                    )),
+                    crate::commands::CommandId::New => self.command_new(args),
+                    crate::commands::CommandId::Stop => self.command_stop(),
                 },
                 Action::LoadOlder(thread_id) => self.request_older(thread_id),
                 Action::OpenLink(uri) => self.open_link(&uri),
@@ -795,8 +788,11 @@ impl Runtime {
         let submission = self.submission.begin(thread_id.clone(), text.clone());
         let (client, drafts) = (self.client.clone(), self.draft.shared());
         self.spawn(async move {
-            let outcome = match client.send_draft(&drafts, submission).await {
-                Ok(sent) => SendOutcome::accepted(sent.clear_error, sent.outcome),
+            let outcome = match client.send(submission).await {
+                Ok(outcome) => {
+                    let clear_error = drafts.clear_if_matches(&thread_id, &text).await.err();
+                    SendOutcome::accepted(clear_error, outcome)
+                }
                 Err(error) => SendOutcome::Failed(error.to_string()),
             };
             TaskResult::Sent(thread_id, text, outcome)
@@ -938,8 +934,7 @@ impl Runtime {
             .or_else(|| self.root_cwd.to_str().map(ToOwned::to_owned));
         let client = self.client.clone();
         self.spawn(async move {
-            let result = client
-                .complete_mention(root.as_deref(), &key.query, 8)
+            let result = complete_mention(&client, root.as_deref(), &key.query, 8)
                 .await
                 .map_err(|error| error.to_string());
             TaskResult::Mentions(key, result)
@@ -1297,7 +1292,7 @@ fn tool_line_uri(view: &ThreadView, entry: &EntryId, line: usize) -> Option<Stri
     let EntryData::Tool(call) = &record.data else {
         return None;
     };
-    view.tool_output_preview(entry, call)
+    viz_app::presentation::tool_output_preview(view, entry, call)
         .lines
         .get(line)
         .filter(|text| images::parse_data_uri(text).is_some())
@@ -1357,8 +1352,7 @@ const fn notice_level_label(level: NoticeLevel) -> &'static str {
         NoticeLevel::Error => "error",
     }
 }
-fn detect_appearance() -> viz_client::theme::Appearance {
-    use viz_client::theme::Appearance;
+fn detect_appearance() -> Appearance {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Appearance::Dark;
     }

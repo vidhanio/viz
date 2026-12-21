@@ -13,17 +13,16 @@ use ratatui::{
 };
 use tui_textarea::CursorRenderMode;
 use unicode_segmentation::UnicodeSegmentation as _;
+use viz_app::completion::{MentionItem, mention_token};
 use viz_client::{
-    ConnectionStatus, MentionItem, RepoGroup, ThreadView,
-    brand::Brand,
-    commands::{self, CommandId, Surface},
-    mention_token,
+    ConnectionStatus, RepoGroup, ThreadView,
     protocol::{
         EntryId, Question, QuestionAnswer, RequestId, SlashCommand, ThreadId, ThreadStatus,
     },
 };
 
 use crate::{
+    commands::{self, CommandId, Surface},
     composer::{Composer, ComposerEvent},
     images::{ImageNeed, ImagePlacement, Images},
     question::QuestionPanel,
@@ -172,7 +171,7 @@ pub struct Ui {
     harness_commands: Vec<SlashCommand>,
     geometry: Geometry,
     visible_image_needs: Vec<ImageNeed>,
-    icon_slots: Vec<(Rect, Brand)>,
+    icon_slots: Vec<(Rect, viz_app::brand::Brand)>,
 }
 impl Ui {
     #[must_use]
@@ -775,11 +774,10 @@ impl Ui {
         if let Some(name) = text
             .strip_prefix('/')
             .and_then(|rest| rest.split_whitespace().next())
-            && let Some(spec) = commands::known(name)
+            && let Some(slash) = commands::known_slash(name)
         {
             return vec![Action::Notice(format!(
-                "/{} is not available in the TUI yet",
-                spec.slash.unwrap_or(name)
+                "/{slash} is not available in the TUI yet"
             ))];
         }
         self.popup = None;
@@ -1101,7 +1099,7 @@ impl Ui {
     )]
     fn render_icon(&mut self, buf: &mut Buffer, x: u16, y: u16, harness: Option<&str>, fg: Color) {
         let Some(harness) = harness else { return };
-        match Brand::for_harness(harness) {
+        match viz_app::brand::Brand::for_harness(harness) {
             Some(brand) => {
                 if !self.images.is_halfblocks() {
                     self.icon_slots.push((Rect::new(x, y, 2, 1), brand));

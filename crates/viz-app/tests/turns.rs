@@ -1,11 +1,12 @@
 //! Integration tests for shared turn grouping.
 
+#[path = "../../viz-client/tests/support/mod.rs"]
 mod support;
 
 use support::{sample_entry, sample_turn};
-use viz_client::{
-    group_turns,
+use viz_app::{
     protocol::{EntryData, EntryId, ThreadId, TurnId, TurnOrigin},
+    timeline::group_turns,
 };
 
 #[test]
@@ -21,14 +22,14 @@ fn groups_entries_by_turn_and_attaches_summaries() {
         &thread_id,
         first_turn.clone(),
         1,
-        viz_client::protocol::TurnStatus::Completed,
+        viz_app::protocol::TurnStatus::Completed,
         "one",
     );
     let second = sample_turn(
         &thread_id,
         second_turn.clone(),
         2,
-        viz_client::protocol::TurnStatus::Running,
+        viz_app::protocol::TurnStatus::Running,
         "two",
     );
     let entries = vec![
@@ -103,21 +104,21 @@ fn entryless_terminal_turns_get_their_own_group_in_sequence_order() {
         &thread_id,
         first_turn.clone(),
         1,
-        viz_client::protocol::TurnStatus::Completed,
+        viz_app::protocol::TurnStatus::Completed,
         "one",
     );
     let failed = sample_turn(
         &thread_id,
         failed_turn.clone(),
         2,
-        viz_client::protocol::TurnStatus::Failed,
+        viz_app::protocol::TurnStatus::Failed,
         "failed without entries",
     );
     let last = sample_turn(
         &thread_id,
         last_turn.clone(),
         3,
-        viz_client::protocol::TurnStatus::Completed,
+        viz_app::protocol::TurnStatus::Completed,
         "three",
     );
     let entries = vec![

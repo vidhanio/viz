@@ -1,6 +1,6 @@
-//! Brand mark invariants through the public `viz_client::brand` API.
+//! Brand mark invariants through the public `viz_app::brand` API.
 
-use viz_client::brand::{Brand, Theme};
+use viz_app::brand::{Brand, Theme};
 
 const FILL_RATIO_MIN: f32 = 0.84;
 const FILL_RATIO_MAX: f32 = 0.92;
@@ -218,10 +218,9 @@ fn assert_effects_clean(group: &usvg::Group) {
 fn every_brand_svg_parses_and_is_normalized() {
     for brand in Brand::ALL {
         for theme in [Theme::Light, Theme::Dark] {
-            let svg = brand.svg(theme);
-            let text = std::str::from_utf8(svg).expect("brand SVG is UTF-8");
-            let tree =
-                usvg::Tree::from_data(svg, &usvg::Options::default()).expect("brand SVG parses");
+            let text = brand.svg(theme);
+            let tree = usvg::Tree::from_data(text.as_bytes(), &usvg::Options::default())
+                .expect("brand SVG parses");
             for forbidden in ["<style", "class=", "<script", "href=\"http", "<rect"] {
                 assert!(
                     !text.contains(forbidden),
@@ -277,8 +276,8 @@ fn every_brand_svg_parses_and_is_normalized() {
 #[test]
 fn antigravity_svg_parses_mask_and_filters_cleanly() {
     let svg = Brand::Antigravity.svg(Theme::Light);
-    let tree =
-        usvg::Tree::from_data(svg, &usvg::Options::default()).expect("antigravity SVG parses");
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default())
+        .expect("antigravity SVG parses");
     let (masks, filters) = count_effects(tree.root());
     assert!(masks >= 1, "antigravity.svg should keep its mask");
     assert!(filters >= 1, "antigravity.svg should keep its blur filters");

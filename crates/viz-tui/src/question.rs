@@ -3,10 +3,8 @@ use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{buffer::Buffer, layout::Rect};
-use viz_client::{
-    protocol::{Question, QuestionAnswer, QuestionField, QuestionFieldKind, RequestId},
-    question::FormValues,
-};
+use viz_app::question::FormValues;
+use viz_client::protocol::{Question, QuestionAnswer, QuestionField, QuestionFieldKind, RequestId};
 
 use crate::{
     text::{self, Block, Highlight, Line, Span, WrapMode},

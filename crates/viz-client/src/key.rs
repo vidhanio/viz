@@ -26,3 +26,16 @@ impl ThreadKey {
         Self::new(EnvId::local(), id)
     }
 }
+
+/// Stable short form of a thread identifier for display and mentions.
+#[must_use]
+pub fn short_thread_id(id: &ThreadId) -> String {
+    let full = id.as_str();
+    match full.split_once('_') {
+        Some((prefix, rest)) => {
+            let short: String = rest.chars().take(8).collect();
+            format!("{prefix}_{short}")
+        }
+        None => full.chars().take(8).collect(),
+    }
+}

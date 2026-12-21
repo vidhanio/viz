@@ -1,0 +1,633 @@
+//! Deterministic hierarchical sidebar projection over a [`FleetState`].
+
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use viz_client::{ConnectionStatus, EnvId, EnvState, FleetState, ThreadKey, short_thread_id};
+use viz_protocol::{BotInfo, ThreadId, ThreadStatus, ThreadSummary};
+
+/// Rolled-up attention counts across a subtree, repository, bot, or
+/// environment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttentionRollup {
+    pub waiting_question: usize,
+    pub error: usize,
+    pub working: usize,
+    pub unread: usize,
+}
+
+impl AttentionRollup {
+    /// Counts contributed by one thread.
+    #[must_use]
+    pub const fn from_thread(status: ThreadStatus, unread: bool) -> Self {
+        Self {
+            waiting_question: match status {
+                ThreadStatus::WaitingQuestion => 1,
+                ThreadStatus::Idle | ThreadStatus::Working | ThreadStatus::Error => 0,
+            },
+            error: match status {
+                ThreadStatus::Error => 1,
+                ThreadStatus::Idle | ThreadStatus::Working | ThreadStatus::WaitingQuestion => 0,
+            },
+            working: match status {
+                ThreadStatus::Working => 1,
+                ThreadStatus::Idle | ThreadStatus::WaitingQuestion | ThreadStatus::Error => 0,
+            },
+            unread: if unread { 1 } else { 0 },
+        }
+    }
+
+    /// Adds `other`'s counts into this rollup.
+    pub const fn merge(&mut self, other: Self) {
+        self.waiting_question = self.waiting_question.saturating_add(other.waiting_question);
+        self.error = self.error.saturating_add(other.error);
+        self.working = self.working.saturating_add(other.working);
+        self.unread = self.unread.saturating_add(other.unread);
+    }
+
+    /// Whether any count is non-zero.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.waiting_question == 0 && self.error == 0 && self.working == 0 && self.unread == 0
+    }
+
+    /// Whether anything in this subtree needs the user's attention: a pending
+    /// question, an error, or unread activity.
+    #[must_use]
+    pub const fn needs_attention(&self) -> bool {
+        self.waiting_question > 0 || self.error > 0 || self.unread > 0
+    }
+}
+
+/// Filter applied while projecting a [`WorkspaceTree`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeFilter {
+    /// Include archived threads when true.
+    pub show_archived: bool,
+    /// Case-insensitive substring filter over thread and repository metadata.
+    pub query: Option<String>,
+}
+
+impl TreeFilter {
+    /// Filter that includes or hides archived threads.
+    #[must_use]
+    pub const fn with_archived(show_archived: bool) -> Self {
+        Self {
+            show_archived,
+            query: None,
+        }
+    }
+
+    /// Filter that restricts the tree to matches for `query`.
+    #[must_use]
+    pub fn with_query(query: impl Into<String>) -> Self {
+        Self {
+            show_archived: false,
+            query: Some(query.into()),
+        }
+    }
+}
+
+/// One thread node in the sidebar, carrying its nested subagents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadNode {
+    /// Thread identity including its owning environment.
+    pub key: ThreadKey,
+    /// Workspace summary with live status mirrored in [`Self::status`].
+    pub summary: ThreadSummary,
+    /// Live status of the thread.
+    pub status: ThreadStatus,
+    /// The child's environment when nested under a parent in another
+    /// environment; rendered as an `@env` badge.
+    pub cross_env: Option<EnvId>,
+    /// Nested subagent threads in deterministic order.
+    pub children: Vec<Self>,
+    /// Rolled-up attention counts for this thread and all descendants.
+    pub attention: AttentionRollup,
+}
+
+impl ThreadNode {
+    /// Display badge for a cross-environment subagent, for example `@studio`.
+    #[must_use]
+    pub fn badge(&self) -> Option<String> {
+        self.cross_env.as_ref().map(|env| format!("@{env}"))
+    }
+
+    /// Trimmed title, falling back to the short thread identifier.
+    #[must_use]
+    pub fn title(&self) -> String {
+        let title = self.summary.title.trim();
+        if title.is_empty() {
+            short_thread_id(&self.summary.id)
+        } else {
+            title.to_owned()
+        }
+    }
+}
+
+/// One bot home thread in an environment's `Bots` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotNode {
+    /// Bot catalog descriptor.
+    pub info: BotInfo,
+    /// Home thread key on this environment.
+    pub home: ThreadKey,
+    /// Live status of the bot's home thread.
+    pub status: ThreadStatus,
+    /// Whether the bot's home thread has unread activity.
+    pub unread: bool,
+    /// Attention rollup for the bot's home thread.
+    pub attention: AttentionRollup,
+}
+
+/// One repository group in an environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoNode {
+    /// Repository root path.
+    pub repo: String,
+    /// Display name (the repository directory's basename).
+    pub label: String,
+    /// Deterministic index into the theme's nine project inks.
+    pub color_index: usize,
+    /// Whether this repository is pinned in configuration.
+    pub pinned: bool,
+    /// Root threads in this repository, newest first.
+    pub threads: Vec<ThreadNode>,
+    /// Rolled-up attention counts across all threads in this repository.
+    pub attention: AttentionRollup,
+}
+
+/// One environment section of the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvNode {
+    /// Environment identifier.
+    pub id: EnvId,
+    /// Whether this is the built-in local environment.
+    pub local: bool,
+    /// Current connection lifecycle.
+    pub status: ConnectionStatus,
+    /// Bot home threads in handle order.
+    pub bots: Vec<BotNode>,
+    /// Repository groups, pinned first.
+    pub repos: Vec<RepoNode>,
+    /// Rolled-up attention counts across this environment.
+    pub attention: AttentionRollup,
+}
+
+/// Projected sidebar tree for the whole fleet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceTree {
+    /// Environment sections in fleet order.
+    pub envs: Vec<EnvNode>,
+}
+
+impl WorkspaceTree {
+    /// Projects `fleet` with archived threads hidden and no filter.
+    #[must_use]
+    pub fn from_fleet(fleet: &FleetState) -> Self {
+        Self::filtered(fleet, &TreeFilter::default())
+    }
+
+    /// Projects `fleet` with the given archive and query filter.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one deterministic tree pass keeps parent linking, filtering, and grouping together"
+    )]
+    #[must_use]
+    pub fn filtered(fleet: &FleetState, filter: &TreeFilter) -> Self {
+        let needle = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .map(str::to_lowercase);
+
+        let mut threads: BTreeMap<ThreadKey, CollectedThread> = BTreeMap::new();
+        let mut bot_homes: BTreeSet<ThreadKey> = BTreeSet::new();
+        for env in fleet.envs() {
+            if let Some(snapshot) = env.workspace.snapshot() {
+                for bot in &snapshot.bots {
+                    bot_homes.insert(ThreadKey::new(env.id.clone(), bot.home_thread.clone()));
+                }
+            }
+            for summary in env.workspace.threads() {
+                let key = ThreadKey::new(env.id.clone(), summary.id.clone());
+                if summary.bot.is_some() {
+                    bot_homes.insert(key.clone());
+                }
+                if !filter.show_archived && summary.archived {
+                    continue;
+                }
+                let status = live_status(env, &summary.id, summary.status);
+                threads.insert(
+                    key,
+                    CollectedThread {
+                        summary: summary.clone(),
+                        status,
+                    },
+                );
+            }
+        }
+
+        let mut parents: BTreeMap<ThreadKey, ThreadKey> = BTreeMap::new();
+        for (key, thread) in &threads {
+            if bot_homes.contains(key) {
+                continue;
+            }
+            let Some(parent) = &thread.summary.parent else {
+                continue;
+            };
+            let Ok(parent_env) = EnvId::parse(&parent.env) else {
+                continue;
+            };
+            let parent_key = ThreadKey::new(parent_env, parent.thread_id.clone());
+            if parent_key == *key
+                || bot_homes.contains(&parent_key)
+                || !threads.contains_key(&parent_key)
+            {
+                continue;
+            }
+            parents.insert(key.clone(), parent_key);
+        }
+        break_cycles(&mut parents);
+
+        if let Some(needle) = needle.as_deref() {
+            let mut kept: BTreeSet<ThreadKey> = threads
+                .iter()
+                .filter(|(_, thread)| summary_matches(&thread.summary, needle))
+                .map(|(key, _)| key.clone())
+                .collect();
+            let mut pending: Vec<ThreadKey> = kept.iter().cloned().collect();
+            while let Some(key) = pending.pop() {
+                if let Some(parent) = parents.get(&key).cloned()
+                    && kept.insert(parent.clone())
+                {
+                    pending.push(parent);
+                }
+            }
+            threads.retain(|key, _| kept.contains(key));
+            parents.retain(|child, parent| kept.contains(child) && kept.contains(parent));
+        }
+
+        let mut children: BTreeMap<ThreadKey, Vec<ThreadKey>> = BTreeMap::new();
+        let mut roots: Vec<ThreadKey> = Vec::new();
+        for key in threads.keys() {
+            if let Some(parent) = parents
+                .get(key)
+                .filter(|parent| threads.contains_key(*parent))
+            {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(key.clone());
+            } else {
+                roots.push(key.clone());
+            }
+        }
+
+        let mut env_nodes = Vec::with_capacity(fleet.envs().len());
+        for env in fleet.envs() {
+            let snapshot = env.workspace.snapshot();
+            let bots = build_bots(env, snapshot, &threads, needle.as_deref());
+            let mut repos_by_path: BTreeMap<String, Vec<ThreadNode>> = BTreeMap::new();
+            for root in roots.iter().filter(|key| key.env == env.id) {
+                if bot_homes.contains(root) {
+                    continue;
+                }
+                if let Some(node) =
+                    build_thread_node(root, None, &threads, &children, &mut BTreeSet::new())
+                {
+                    repos_by_path
+                        .entry(node.summary.repo.clone())
+                        .or_default()
+                        .push(node);
+                }
+            }
+            for nodes in repos_by_path.values_mut() {
+                nodes.sort_by(thread_order);
+            }
+            let pinned_repos: Vec<String> = snapshot
+                .map(|snapshot| snapshot.pinned_repos.clone())
+                .unwrap_or_default();
+            let mut pinned_seen = BTreeSet::new();
+            let mut repos = Vec::new();
+            for repo in pinned_repos {
+                if !pinned_seen.insert(repo.clone()) {
+                    continue;
+                }
+                let mut repo_threads = repos_by_path.remove(&repo).unwrap_or_default();
+                repo_threads.sort_by(thread_order);
+                if let Some(needle) = needle.as_deref()
+                    && repo_threads.is_empty()
+                    && !repo.to_lowercase().contains(needle)
+                {
+                    continue;
+                }
+                repos.push(repo_node(repo, true, repo_threads));
+            }
+            let mut remaining: Vec<(String, Vec<ThreadNode>)> = repos_by_path.into_iter().collect();
+            remaining.sort_by(|(left_repo, left_threads), (right_repo, right_threads)| {
+                let left_activity = left_threads
+                    .first()
+                    .map_or(i64::MIN, |thread| thread.summary.updated_at);
+                let right_activity = right_threads
+                    .first()
+                    .map_or(i64::MIN, |thread| thread.summary.updated_at);
+                right_activity
+                    .cmp(&left_activity)
+                    .then_with(|| left_repo.cmp(right_repo))
+            });
+            repos.extend(
+                remaining
+                    .into_iter()
+                    .map(|(repo, repo_threads)| repo_node(repo, false, repo_threads)),
+            );
+            let mut attention = AttentionRollup::default();
+            for bot in &bots {
+                attention.merge(bot.attention);
+            }
+            for repo in &repos {
+                attention.merge(repo.attention);
+            }
+            if needle.is_some() && bots.is_empty() && repos.is_empty() {
+                continue;
+            }
+            env_nodes.push(EnvNode {
+                id: env.id.clone(),
+                local: env.local,
+                status: env.status.clone(),
+                bots,
+                repos,
+                attention,
+            });
+        }
+        Self { envs: env_nodes }
+    }
+
+    /// Environment section for `id`.
+    #[must_use]
+    pub fn env(&self, id: &EnvId) -> Option<&EnvNode> {
+        self.envs.iter().find(|env| &env.id == id)
+    }
+
+    /// Finds a thread node anywhere in the tree.
+    #[must_use]
+    pub fn find_thread(&self, key: &ThreadKey) -> Option<&ThreadNode> {
+        fn search<'a>(nodes: &'a [ThreadNode], key: &ThreadKey) -> Option<&'a ThreadNode> {
+            for node in nodes {
+                if &node.key == key {
+                    return Some(node);
+                }
+                if let Some(found) = search(&node.children, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        self.envs
+            .iter()
+            .flat_map(|env| &env.repos)
+            .find_map(|repo| search(&repo.threads, key))
+    }
+
+    /// Combined attention rollup across every environment.
+    #[must_use]
+    pub fn attention(&self) -> AttentionRollup {
+        let mut attention = AttentionRollup::default();
+        for env in &self.envs {
+            attention.merge(env.attention);
+        }
+        attention
+    }
+
+    /// Whether the tree has no environment sections.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.envs.is_empty()
+    }
+}
+
+struct CollectedThread {
+    summary: ThreadSummary,
+    status: ThreadStatus,
+}
+
+fn live_status(env: &EnvState, id: &ThreadId, fallback: ThreadStatus) -> ThreadStatus {
+    env.workspace
+        .thread(id)
+        .map_or(fallback, |view| view.detail().summary.status)
+}
+
+fn summary_matches(summary: &ThreadSummary, needle: &str) -> bool {
+    [
+        summary.title.as_str(),
+        summary.repo.as_str(),
+        summary.cwd.as_str(),
+        summary.harness.as_deref().unwrap_or(""),
+        summary.bot.as_deref().unwrap_or(""),
+        summary.id.as_str(),
+    ]
+    .iter()
+    .any(|field| field.to_lowercase().contains(needle))
+}
+
+fn build_bots(
+    env: &EnvState,
+    snapshot: Option<&viz_protocol::WorkspaceSnapshot>,
+    threads: &BTreeMap<ThreadKey, CollectedThread>,
+    needle: Option<&str>,
+) -> Vec<BotNode> {
+    let mut by_handle: BTreeMap<String, BotNode> = BTreeMap::new();
+    let mut covered_homes: BTreeSet<ThreadKey> = BTreeSet::new();
+    if let Some(snapshot) = snapshot {
+        for bot in &snapshot.bots {
+            let home = ThreadKey::new(env.id.clone(), bot.home_thread.clone());
+            covered_homes.insert(home.clone());
+            let collected = threads.get(&home);
+            let status = collected.map_or(ThreadStatus::Idle, |thread| thread.status);
+            let unread = collected.is_some_and(|thread| thread.summary.unread);
+            if let Some(needle) = needle {
+                let matches = bot.handle.to_lowercase().contains(needle)
+                    || bot.name.to_lowercase().contains(needle)
+                    || collected.is_some_and(|thread| summary_matches(&thread.summary, needle));
+                if !matches {
+                    continue;
+                }
+            }
+            by_handle.insert(
+                bot.handle.clone(),
+                BotNode {
+                    info: bot.clone(),
+                    home,
+                    status,
+                    unread,
+                    attention: AttentionRollup::from_thread(status, unread),
+                },
+            );
+        }
+    }
+    for (key, thread) in threads.iter().filter(|(key, _)| key.env == env.id) {
+        if covered_homes.contains(key) {
+            continue;
+        }
+        let Some(handle) = &thread.summary.bot else {
+            continue;
+        };
+        if let Some(needle) = needle
+            && !handle.to_lowercase().contains(needle)
+            && !summary_matches(&thread.summary, needle)
+        {
+            continue;
+        }
+        by_handle.entry(handle.clone()).or_insert_with(|| BotNode {
+            info: BotInfo {
+                handle: handle.clone(),
+                name: handle.clone(),
+                home_thread: key.id.clone(),
+                avatar: None,
+                discord_connected: false,
+            },
+            home: key.clone(),
+            status: thread.status,
+            unread: thread.summary.unread,
+            attention: AttentionRollup::from_thread(thread.status, thread.summary.unread),
+        });
+    }
+    by_handle.into_values().collect()
+}
+
+fn repo_node(repo: String, pinned: bool, mut threads: Vec<ThreadNode>) -> RepoNode {
+    threads.sort_by(thread_order);
+    let mut attention = AttentionRollup::default();
+    for thread in &threads {
+        attention.merge(thread.attention);
+    }
+    let label = repo_label(&repo).to_owned();
+    RepoNode {
+        color_index: project_color_index(&repo),
+        repo,
+        label,
+        pinned,
+        threads,
+        attention,
+    }
+}
+
+fn build_thread_node(
+    key: &ThreadKey,
+    parent_env: Option<&EnvId>,
+    threads: &BTreeMap<ThreadKey, CollectedThread>,
+    children_by_parent: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    visiting: &mut BTreeSet<ThreadKey>,
+) -> Option<ThreadNode> {
+    let thread = threads.get(key)?;
+    if !visiting.insert(key.clone()) {
+        return None;
+    }
+    let mut nodes: Vec<ThreadNode> = children_by_parent
+        .get(key)
+        .map(|children| {
+            children
+                .iter()
+                .filter_map(|child| {
+                    build_thread_node(child, Some(&key.env), threads, children_by_parent, visiting)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    nodes.sort_by(thread_order);
+    visiting.remove(key);
+    let mut attention = AttentionRollup::from_thread(thread.status, thread.summary.unread);
+    for child in &nodes {
+        attention.merge(child.attention);
+    }
+    let cross_env = parent_env
+        .filter(|parent_env| *parent_env != &key.env)
+        .map(|_parent_env| key.env.clone());
+    Some(ThreadNode {
+        key: key.clone(),
+        summary: thread.summary.clone(),
+        status: thread.status,
+        cross_env,
+        children: nodes,
+        attention,
+    })
+}
+
+fn thread_order(left: &ThreadNode, right: &ThreadNode) -> Ordering {
+    right
+        .summary
+        .updated_at
+        .cmp(&left.summary.updated_at)
+        .then_with(|| right.key.id.cmp(&left.key.id))
+}
+
+fn break_cycles(parents: &mut BTreeMap<ThreadKey, ThreadKey>) {
+    loop {
+        let keys: Vec<ThreadKey> = parents.keys().cloned().collect();
+        let mut changed = false;
+        'scan: for key in &keys {
+            let mut path: Vec<ThreadKey> = Vec::new();
+            let mut positions = BTreeMap::<ThreadKey, usize>::new();
+            let mut current = key.clone();
+            loop {
+                if let Some(&at) = positions.get(&current) {
+                    let cycle_node = path[at].clone();
+                    parents.remove(&cycle_node);
+                    changed = true;
+                    break 'scan;
+                }
+                positions.insert(current.clone(), path.len());
+                path.push(current.clone());
+                let Some(parent) = parents.get(&current).cloned() else {
+                    break;
+                };
+                current = parent;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn repo_label(repo: &str) -> &str {
+    let trimmed = repo.trim_end_matches('/');
+    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if name.is_empty() { repo } else { name }
+}
+
+/// Deterministic index in `0..9` into the theme's project inks for `repo`.
+#[must_use]
+pub fn project_color_index(repo: &str) -> usize {
+    let hash = blake3::hash(repo.as_bytes());
+    usize::from(hash.as_bytes()[0]) % 9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_rollups_merge_all_four_counts() {
+        let mut total = AttentionRollup::from_thread(ThreadStatus::WaitingQuestion, true);
+        total.merge(AttentionRollup::from_thread(ThreadStatus::Error, false));
+        total.merge(AttentionRollup::from_thread(ThreadStatus::Working, false));
+        assert_eq!(total.waiting_question, 1);
+        assert_eq!(total.error, 1);
+        assert_eq!(total.working, 1);
+        assert_eq!(total.unread, 1);
+        assert!(total.needs_attention());
+    }
+
+    #[test]
+    fn color_index_is_deterministic_and_in_range() {
+        for repo in ["/tmp/a", "/tmp/b", "/home/viz/work/viz", ""] {
+            let index = project_color_index(repo);
+            assert!(index < 9);
+            assert_eq!(index, project_color_index(repo));
+        }
+    }
+}

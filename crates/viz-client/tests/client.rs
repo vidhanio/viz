@@ -116,10 +116,11 @@ async fn open_thread_installs_subscribe_baseline() {
     assert_eq!(view.entries(), entries.as_slice());
     assert_eq!(view.turns().len(), 1);
     assert!(!view.has_more_older());
-    let groups = view.turn_groups();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].summary.map(|summary| &summary.id), Some(&turn_id));
-    assert_eq!(groups[0].entries.len(), 2);
+    assert!(
+        view.entries()
+            .iter()
+            .all(|entry| entry.turn_id.as_ref() == Some(&turn_id))
+    );
     let requests = drain_requests(&mut log_rx);
     assert!(requests.iter().any(|request| matches!(
         request,
@@ -540,15 +541,8 @@ async fn thread_live_and_turn_upsert_report_completion() {
     assert_eq!(summary.ended_at, Some(1_700_000_001_000));
     assert!(view.detail().running_turn.is_none());
     assert!(view.overlay().is_empty());
-    let groups = view.turn_groups();
-    assert_eq!(
-        groups[0].summary.map(|turn| turn.status),
-        Some(TurnStatus::Completed)
-    );
-    assert_eq!(
-        groups[0].summary.and_then(|turn| turn.usage.as_ref()),
-        Some(&usage)
-    );
+    assert_eq!(summary.status, TurnStatus::Completed);
+    assert_eq!(summary.usage.as_ref(), Some(&usage));
     control
         .push_thread(
             &thread_id,

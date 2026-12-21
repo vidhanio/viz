@@ -1,5 +1,5 @@
 use ratatui::style::{Color, Modifier, Style};
-use viz_client::theme::{Appearance, Rgba, Roles, Scheme, ThemeConfig};
+use viz_app::theme::{Appearance, Rgba, Roles, Scheme, ThemeConfig};
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub roles: Roles<Color>,

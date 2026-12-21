@@ -12,9 +12,7 @@ use viz_protocol::{
 use viz_rpc::{Client, Endpoint};
 
 use crate::{
-    completion::{MentionItem, MentionSources, rank_mentions},
     connection::{Command, ConnectionTask},
-    draft::{Drafts, DraftsError},
     error::{Error, Result},
     link::run_connector,
     workspace::{Workspace, older_cursor},
@@ -29,14 +27,6 @@ pub struct Notice {
     pub level: NoticeLevel,
     pub message: String,
     pub thread_id: Option<ThreadId>,
-}
-
-/// Outcome of [`WorkspaceClient::send_draft`] once the server accepted the
-/// prompt.
-#[derive(Debug)]
-pub struct SentDraft {
-    pub outcome: SendOutcome,
-    pub clear_error: Option<DraftsError>,
 }
 
 /// One prompt submission to a thread. Create it once per prompt and resend
@@ -350,62 +340,11 @@ impl WorkspaceClient {
         Ok(outcome)
     }
 
-    /// Sends a submission of captured draft text (see [`Self::send`]); clears
-    /// the matching draft file only after `thread.send` succeeds and only if
-    /// the file still equals the submitted text.
-    /// Clear failures are reported separately from send failures, so an
-    /// accepted prompt is never retried as if it failed.
-    ///
-    /// # Errors
-    /// Returns the send error when the prompt is not accepted; the draft
-    /// remains on disk.
-    pub async fn send_draft(
-        &self,
-        drafts: &Drafts,
-        submission: PromptSubmission,
-    ) -> Result<SentDraft> {
-        let (id, submitted) = (submission.thread_id.clone(), submission.text.clone());
-        let outcome = self.send(submission).await?;
-        let clear_error = drafts.clear_if_matches(&id, &submitted).await.err();
-        Ok(SentDraft {
-            outcome,
-            clear_error,
-        })
-    }
-
     /// Stops the running turn in a thread.
     /// # Errors
     /// Returns transport, server, or connection-state errors.
     pub async fn stop(&self, id: ThreadId) -> Result<()> {
         self.call(methods::ThreadStop { id }).await
-    }
-
-    /// Ranked unified `@` completions for `query`. Threads, bots, and models
-    /// come from the current workspace snapshot; files are listed under `root`
-    /// with `file.browse`. Server-side browse errors (such as a missing
-    /// directory) simply contribute no file matches.
-    ///
-    /// # Errors
-    /// Returns [`Error::NotConnected`] or transport errors.
-    pub async fn complete_mention(
-        &self,
-        root: Option<&str>,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<MentionItem>> {
-        let state = self.snapshot();
-        let files = match root.filter(|root| !root.is_empty()) {
-            Some(root) => self.browse_files(root, query).await?,
-            None => Vec::new(),
-        };
-        let workspace = &state.workspace;
-        let sources = MentionSources {
-            files: &files,
-            threads: workspace.threads(),
-            bots: workspace.bots(),
-            harnesses: workspace.harnesses(),
-        };
-        Ok(rank_mentions(query, &sources, limit))
     }
 
     fn live_client(&self) -> Option<Client> {
@@ -416,7 +355,13 @@ impl WorkspaceClient {
         self.inner.live.borrow().clone()
     }
 
-    async fn browse_files(&self, root: &str, query: &str) -> Result<Vec<FileEntry>> {
+    /// Lists files under `root` matching the directory prefix of `query`.
+    /// Server-side browse errors (such as a missing directory) contribute an
+    /// empty list.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotConnected`] or transport errors.
+    pub async fn browse_files(&self, root: &str, query: &str) -> Result<Vec<FileEntry>> {
         let path = query
             .rsplit_once('/')
             .and_then(|(directory, _)| (!directory.is_empty()).then(|| directory.to_owned()));

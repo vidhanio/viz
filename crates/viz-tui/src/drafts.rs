@@ -11,8 +11,8 @@ use std::{
 
 use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
+use viz_client::protocol::ThreadId;
 use viz_config::StateRoot;
-use viz_protocol::ThreadId;
 
 const DRAFTS_DIR: &str = "drafts";
 
@@ -93,6 +93,10 @@ impl Drafts {
 
     /// Directory holding the per-thread draft files.
     #[must_use]
+    #[expect(
+        dead_code,
+        reason = "legacy TUI draft store retained verbatim until the Wave 5 rewrite"
+    )]
     pub fn directory(&self) -> &Path {
         &self.directory
     }

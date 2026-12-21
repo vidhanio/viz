@@ -1,7 +1,7 @@
 //! Color role invariants through the public theme API.
 
 use proptest::prelude::*;
-use viz_client::theme::{GRAPHIC, LEGIBLE, Rgba, Roles, SECONDARY, Scheme, TEXT};
+use viz_app::theme::{GRAPHIC, LEGIBLE, Rgba, Roles, SECONDARY, Scheme, TEXT};
 
 fn scheme() -> impl Strategy<Value = Scheme> {
     proptest::array::uniform16(any::<[u8; 3]>())

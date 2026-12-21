@@ -6,6 +6,7 @@ use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
+pub use viz_client::short_thread_id;
 use viz_protocol::{
     BotInfo, FileEntry, FileEntryKind, HarnessInfo, OptionCategory, OptionChoice, OptionKind,
     ThreadId, ThreadStatus, ThreadSummary,
@@ -84,17 +85,30 @@ pub fn mention_token(text: &str, caret: usize) -> Option<MentionToken<'_>> {
     })
 }
 
-/// Stable short form of a thread identifier for display and mentions.
-#[must_use]
-pub fn short_thread_id(id: &ThreadId) -> String {
-    let full = id.as_str();
-    match full.split_once('_') {
-        Some((prefix, rest)) => {
-            let short: String = rest.chars().take(8).collect();
-            format!("{prefix}_{short}")
-        }
-        None => full.chars().take(8).collect(),
-    }
+/// Ranked unified `@` mentions for `query` from a client's current fleet
+/// workspace, listing files under `root` when present.
+///
+/// # Errors
+/// Returns a connection or transport error from file browsing.
+pub async fn complete_mention(
+    client: &viz_client::WorkspaceClient,
+    root: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MentionItem>, viz_client::Error> {
+    let state = client.snapshot();
+    let files = match root.filter(|root| !root.is_empty()) {
+        Some(root) => client.browse_files(root, query).await?,
+        None => Vec::new(),
+    };
+    let workspace = &state.workspace;
+    let sources = MentionSources {
+        files: &files,
+        threads: workspace.threads(),
+        bots: workspace.bots(),
+        harnesses: workspace.harnesses(),
+    };
+    Ok(rank_mentions(query, &sources, limit))
 }
 
 /// Ranks all mention sources together, returning at most `limit` items. Scores

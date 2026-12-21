@@ -1,6 +1,6 @@
 [package]
 name = "viz-client"
-description = "Per-environment workspace connections, drafts, turns, completion and themes for viz clients"
+description = "Per-environment workspace connections and multi-env fleet state for viz clients"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,23 +9,18 @@ publish.workspace = true
 
 [dependencies]
 backon.workspace = true
-nucleo-matcher.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-similar.workspace = true
-serde-saphyr.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
-toml.workspace = true
 tracing.workspace = true
 viz-config.workspace = true
 viz-protocol.workspace = true
 viz-rpc.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = [
   "macros",
   "net",
@@ -34,7 +29,6 @@ tokio = { workspace = true, features = [
   "test-util",
   "time",
 ] }
-usvg.workspace = true
 
 [lints]
 workspace = true

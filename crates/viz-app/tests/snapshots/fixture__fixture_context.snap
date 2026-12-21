@@ -1,0 +1,353 @@
+---
+source: crates/viz-app/tests/fixture.rs
+expression: "fixture.context().expect(\"context\")"
+---
+ThreadContext {
+    key: ThreadKey {
+        env: EnvId(
+            "local",
+        ),
+        id: ThreadId(
+            "thr_01900000-0000-7000-8000-000000000001",
+        ),
+    },
+    plan: [
+        PlanEntry {
+            content: "Inspect the resolver",
+            priority: High,
+            status: Completed,
+        },
+        PlanEntry {
+            content: "Extract the pure state machine",
+            priority: High,
+            status: InProgress,
+        },
+        PlanEntry {
+            content: "Add regression tests",
+            priority: Medium,
+            status: Pending,
+        },
+    ],
+    subagents: [
+        SubagentSummary {
+            key: ThreadKey {
+                env: EnvId(
+                    "local",
+                ),
+                id: ThreadId(
+                    "thr_01900000-0000-7000-8000-000000000002",
+                ),
+            },
+            title: "Extract parser state machine",
+            status: Idle,
+            env_badge: None,
+        },
+        SubagentSummary {
+            key: ThreadKey {
+                env: EnvId(
+                    "studio",
+                ),
+                id: ThreadId(
+                    "thr_01900000-0000-7000-8000-000000000004",
+                ),
+            },
+            title: "Peer review resolver",
+            status: Working,
+            env_badge: Some(
+                "@studio",
+            ),
+        },
+    ],
+    usage: Some(
+        ContextUsage {
+            context_used: Some(
+                96000,
+            ),
+            context_size: Some(
+                200000,
+            ),
+            context_ratio: Some(
+                0.48,
+            ),
+            input_tokens: Some(
+                12000,
+            ),
+            output_tokens: Some(
+                2400,
+            ),
+            cached_read_tokens: Some(
+                48000,
+            ),
+            latest_cost_usd: Some(
+                0.42,
+            ),
+            total_cost_usd: 0.42,
+        },
+    ),
+    session: SessionContext {
+        harness: Some(
+            "claude",
+        ),
+        harness_info: Some(
+            HarnessInfo {
+                id: "claude",
+                name: "Claude Code",
+                default: true,
+                options: [
+                    HarnessOption {
+                        id: "model",
+                        name: "Model",
+                        description: None,
+                        category: Some(
+                            Model,
+                        ),
+                        kind: Select {
+                            value: "claude-opus-4",
+                            choices: [
+                                OptionChoice {
+                                    value: "claude-opus-4",
+                                    name: "Claude Opus 4",
+                                    description: None,
+                                    group: None,
+                                },
+                                OptionChoice {
+                                    value: "claude-sonnet-4",
+                                    name: "Claude Sonnet 4",
+                                    description: None,
+                                    group: None,
+                                },
+                            ],
+                        },
+                    },
+                    HarnessOption {
+                        id: "thinking",
+                        name: "Thinking",
+                        description: Some(
+                            "Reasoning effort",
+                        ),
+                        category: Some(
+                            ThoughtLevel,
+                        ),
+                        kind: Select {
+                            value: "high",
+                            choices: [
+                                OptionChoice {
+                                    value: "high",
+                                    name: "High",
+                                    description: None,
+                                    group: None,
+                                },
+                                OptionChoice {
+                                    value: "medium",
+                                    name: "Medium",
+                                    description: None,
+                                    group: None,
+                                },
+                                OptionChoice {
+                                    value: "low",
+                                    name: "Low",
+                                    description: None,
+                                    group: None,
+                                },
+                            ],
+                        },
+                    },
+                ],
+                commands: [
+                    SlashCommand {
+                        name: "compact",
+                        description: Some(
+                            "Compact conversation context",
+                        ),
+                    },
+                    SlashCommand {
+                        name: "plan",
+                        description: Some(
+                            "Draft an execution plan",
+                        ),
+                    },
+                ],
+                probe_state: Ready,
+                capabilities: HarnessCapabilities {
+                    load_session: true,
+                    delete_session: true,
+                    images: true,
+                    active_steer: true,
+                },
+                model_thinking: {
+                    "claude-opus-4": Known(
+                        [
+                            OptionChoice {
+                                value: "high",
+                                name: "High",
+                                description: None,
+                                group: None,
+                            },
+                            OptionChoice {
+                                value: "medium",
+                                name: "Medium",
+                                description: None,
+                                group: None,
+                            },
+                            OptionChoice {
+                                value: "low",
+                                name: "Low",
+                                description: None,
+                                group: None,
+                            },
+                        ],
+                    ),
+                    "claude-sonnet-4": Known(
+                        [
+                            OptionChoice {
+                                value: "high",
+                                name: "High",
+                                description: None,
+                                group: None,
+                            },
+                            OptionChoice {
+                                value: "medium",
+                                name: "Medium",
+                                description: None,
+                                group: None,
+                            },
+                            OptionChoice {
+                                value: "low",
+                                name: "Low",
+                                description: None,
+                                group: None,
+                            },
+                        ],
+                    ),
+                },
+            },
+        ),
+        probe_state: Some(
+            Ready,
+        ),
+        settings: ThreadSettings {
+            model: Some(
+                "claude-opus-4",
+            ),
+            thinking: Some(
+                "high",
+            ),
+            options: {
+                "mode": Select(
+                    "code",
+                ),
+            },
+        },
+        presence: Ready,
+        available_options: [
+            HarnessOption {
+                id: "model",
+                name: "Model",
+                description: None,
+                category: Some(
+                    Model,
+                ),
+                kind: Select {
+                    value: "claude-opus-4",
+                    choices: [
+                        OptionChoice {
+                            value: "claude-opus-4",
+                            name: "Claude Opus 4",
+                            description: None,
+                            group: None,
+                        },
+                        OptionChoice {
+                            value: "claude-sonnet-4",
+                            name: "Claude Sonnet 4",
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                },
+            },
+            HarnessOption {
+                id: "thinking",
+                name: "Thinking",
+                description: Some(
+                    "Reasoning effort",
+                ),
+                category: Some(
+                    ThoughtLevel,
+                ),
+                kind: Select {
+                    value: "high",
+                    choices: [
+                        OptionChoice {
+                            value: "high",
+                            name: "High",
+                            description: None,
+                            group: None,
+                        },
+                        OptionChoice {
+                            value: "medium",
+                            name: "Medium",
+                            description: None,
+                            group: None,
+                        },
+                        OptionChoice {
+                            value: "low",
+                            name: "Low",
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                },
+            },
+        ],
+        model_thinking: {
+            "claude-opus-4": Known(
+                [
+                    OptionChoice {
+                        value: "high",
+                        name: "High",
+                        description: None,
+                        group: None,
+                    },
+                    OptionChoice {
+                        value: "medium",
+                        name: "Medium",
+                        description: None,
+                        group: None,
+                    },
+                    OptionChoice {
+                        value: "low",
+                        name: "Low",
+                        description: None,
+                        group: None,
+                    },
+                ],
+            ),
+            "claude-sonnet-4": Known(
+                [
+                    OptionChoice {
+                        value: "high",
+                        name: "High",
+                        description: None,
+                        group: None,
+                    },
+                    OptionChoice {
+                        value: "medium",
+                        name: "Medium",
+                        description: None,
+                        group: None,
+                    },
+                    OptionChoice {
+                        value: "low",
+                        name: "Low",
+                        description: None,
+                        group: None,
+                    },
+                ],
+            ),
+        },
+        worktree: Some(
+            "/home/viz/.local/state/viz/worktrees/viz/refactor-session-resolver",
+        ),
+    },
+    bot: None,
+}

@@ -1,11 +1,12 @@
 //! Shared turn, tool-call, diff, output-preview, and overlay presentation.
 
-use viz_client::{
-    DiffKind, SubagentView, ToolView, TurnGroup,
+use viz_app::{
+    presentation::{DiffKind, SubagentView, ToolView},
     protocol::{
         Entry, EntryData, EntryId, Prompt, ThreadId, ThreadRef, ToolCall, ToolDiff, ToolKind,
         ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary,
     },
+    timeline::TurnGroup,
 };
 
 fn tool() -> ToolCall {
@@ -41,10 +42,30 @@ fn tool_view_exposes_labels_hunks_and_bounded_diff() {
     assert!(diff.path.is_none(), "same path as call is not repeated");
     assert_eq!(diff.omitted, 0);
     assert_eq!(diff.lines.len(), 3);
+    assert_eq!(diff.hunks.len(), 1);
     assert!(diff.lines.iter().any(|line| line.kind == DiffKind::Delete));
     assert!(diff.lines.iter().any(|line| line.kind == DiffKind::Insert));
     assert!(diff.lines.iter().any(|line| line.kind == DiffKind::Equal));
     assert!(diff.lines.iter().all(|line| !line.text.ends_with('\n')));
+    let changed_line = diff
+        .lines
+        .iter()
+        .find(|line| line.kind == DiffKind::Delete)
+        .expect("deleted line");
+    assert!(
+        changed_line
+            .segments
+            .iter()
+            .any(|segment| segment.kind == DiffKind::Delete)
+    );
+    assert_eq!(
+        changed_line
+            .segments
+            .iter()
+            .map(|segment| &changed_line.text[segment.range.clone()])
+            .collect::<String>(),
+        changed_line.text
+    );
     let bounded = view.diff(2);
     assert_eq!(bounded.lines.len(), 2);
     assert_eq!(bounded.omitted, 1);

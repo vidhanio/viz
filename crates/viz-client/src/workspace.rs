@@ -9,14 +9,10 @@ use viz_protocol::{
     BotInfo, DeltaKind, Entry, EntryCursor, EntryData, EntryId, EntryPage, HarnessInfo,
     HarnessOption, HarnessPresence, SlashCommand, SubscriptionId, SubscriptionUsage,
     ThreadBaseline, ThreadDetail, ThreadEvent, ThreadId, ThreadLiveState, ThreadStatus,
-    ThreadSummary, ToolCall, TurnStatus, TurnSummary, WorkspaceSnapshot,
+    ThreadSummary, TurnStatus, TurnSummary, WorkspaceSnapshot,
 };
 
-use crate::{
-    overlay::{OverlayEntry, StreamOverlay},
-    presentation::{TOOL_OUTPUT_PREVIEW_LINES, ToolOutputPreview},
-    turns::{TurnGroup, contains_turn, find_turn, group_turns},
-};
+use crate::overlay::{OverlayEntry, StreamOverlay};
 
 /// Committed transcript payload loaded for a thread.
 #[derive(Debug, Clone)]
@@ -58,7 +54,8 @@ pub struct ThreadView {
 impl ThreadView {
     /// Installs a `thread.subscribe` baseline, including any in-flight
     /// streamed text.
-    pub(crate) fn from_baseline(baseline: ThreadBaseline) -> Self {
+    #[must_use]
+    pub fn from_baseline(baseline: ThreadBaseline) -> Self {
         let ThreadBaseline {
             subscription_id,
             revision,
@@ -191,55 +188,11 @@ impl ThreadView {
         text
     }
 
-    /// Tool output including its streaming overlay, bounded for preview.
-    #[must_use]
-    pub fn tool_output_preview(&self, entry_id: &EntryId, call: &ToolCall) -> ToolOutputPreview {
-        let mut output = call.output.clone().unwrap_or_default();
-        if let Some(overlay) = self.overlay.get(entry_id) {
-            output.push_str(overlay.text(DeltaKind::ToolOutput));
-        }
-        if output.is_empty() {
-            return ToolOutputPreview::default();
-        }
-        let total = output.split('\n').count();
-        let lines: Vec<String> = output
-            .split('\n')
-            .take(TOOL_OUTPUT_PREVIEW_LINES)
-            .map(ToOwned::to_owned)
-            .collect();
-        let omitted = total.saturating_sub(TOOL_OUTPUT_PREVIEW_LINES);
-        ToolOutputPreview {
-            lines,
-            omitted,
-            truncated: call.truncated,
-        }
-    }
-
     /// Overlay entries that have no committed transcript entry yet.
     pub fn streamed_entries(&self) -> impl Iterator<Item = (&EntryId, &OverlayEntry)> {
         self.overlay
             .iter()
             .filter(|(id, _)| !self.entries().iter().any(|entry| &entry.id == *id))
-    }
-
-    /// Transcript grouped by turn, including a running turn that does not have
-    /// entries yet.
-    #[must_use]
-    pub fn turn_groups(&self) -> Vec<TurnGroup<'_>> {
-        let mut groups = group_turns(&self.transcript.entries, &self.transcript.turns);
-        let pending = self.detail.running_turn.iter();
-        for turn in pending {
-            if contains_turn(&groups, &turn.id) {
-                continue;
-            }
-            let summary = find_turn(&self.transcript.turns, &turn.id).unwrap_or(turn);
-            groups.push(TurnGroup {
-                turn_id: Some(&summary.id),
-                summary: Some(summary),
-                entries: Vec::new(),
-            });
-        }
-        groups
     }
 
     /// Takes a workspace summary's metadata (title, settings, flags) while
@@ -412,6 +365,21 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Builds a workspace directly from a snapshot, without a live connection.
+    /// Useful for deterministic UI fixtures and tests.
+    #[must_use]
+    pub fn from_snapshot(snapshot: WorkspaceSnapshot) -> Self {
+        let mut workspace = Self::default();
+        workspace.replace_snapshot(snapshot);
+        workspace
+    }
+
+    /// Installs a loaded thread view directly, without a live connection.
+    /// Useful for deterministic UI fixtures and tests.
+    pub fn insert_view(&mut self, id: ThreadId, view: ThreadView) {
+        self.insert_thread(id, view);
+    }
+
     /// Monotonic revision bumped on every workspace-level mutation: snapshot
     /// replace, summary upsert/remove, harness catalog change, subscription
     /// usage change, and opening or closing a thread.

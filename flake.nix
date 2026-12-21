@@ -62,8 +62,8 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (lib.fileset.difference (craneLib.fileset.commonCargoSources ./.) ./crates/viz-desktop)
-              ./crates/viz-client/assets
-              ./crates/viz-client/themes
+              ./crates/viz-app/assets
+              ./crates/viz-app/themes
               ./crates/viz-server/migrations
               ./.sqlx
             ];

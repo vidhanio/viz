@@ -20,7 +20,8 @@ use ratatui_image::{
     },
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
-use viz_client::{brand::Brand, protocol::EntryId, theme::Appearance};
+use viz_app::{brand::Brand, theme::Appearance};
+use viz_client::protocol::EntryId;
 const ICON_COLS: u16 = 2;
 const MAX_SLICES: usize = 32;
 const MAX_RAW: usize = 8;
@@ -309,7 +310,7 @@ impl Images {
     fn build_icon(&mut self, brand: Brand) -> Option<Protocol> {
         let font = self.picker.font_size();
         let side = u32::from(2_u16.saturating_mul(font.width).min(font.height)).max(8);
-        let raster = rasterize_svg(brand.svg(self.appearance), side)?;
+        let raster = rasterize_svg(brand.svg(self.appearance).as_bytes(), side)?;
         let target = Size::new(ICON_COLS, 1);
         if self.kitty() {
             let id = self.allocate_id()?;

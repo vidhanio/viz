@@ -6,7 +6,9 @@
 //! `Ctrl+G` suspends the interface and edits the current draft in
 //! `$VISUAL`/`$EDITOR` (falling back to `vi`). Vim-style keys remain only for
 //! navigation of threads, transcript, and dialogs.
+mod commands;
 mod composer;
+mod drafts;
 mod images;
 mod markdown;
 mod question;

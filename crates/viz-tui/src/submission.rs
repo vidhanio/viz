@@ -11,9 +11,11 @@
 use std::collections::HashMap;
 
 use viz_client::{
-    DraftsError, PromptSubmission,
+    PromptSubmission,
     protocol::{SendOutcome as WireSendOutcome, ThreadId},
 };
+
+use crate::drafts::DraftsError;
 
 /// Result of one `thread.send` attempt reported back to the runtime.
 #[derive(Debug)]

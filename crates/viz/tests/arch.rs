@@ -94,6 +94,10 @@ impl Dependencies {
 
 /// Checks crate dependency boundaries declared in `AGENTS.md`.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the dependency DAG rules stay together as one readable table"
+)]
 fn crate_dependency_dag_matches_architecture() {
     let dependencies = Dependencies::load();
     let rules: &[(&str, &[&str])] = &[
@@ -119,9 +123,35 @@ fn crate_dependency_dag_matches_architecture() {
     }
 
     let forbidden_edges: &[(&str, &[&str])] = &[
-        ("viz-rpc", &["viz-client", "viz-server", "viz-tui", "viz"]),
-        ("viz-server", &["viz-client", "viz-tui"]),
-        ("viz-client", &["viz-server", "viz-tui"]),
+        (
+            "viz-rpc",
+            &["viz-app", "viz-client", "viz-server", "viz-tui", "viz"],
+        ),
+        ("viz-server", &["viz-client", "viz-app", "viz-tui"]),
+        (
+            "viz-client",
+            &[
+                "viz-app",
+                "viz-server",
+                "viz-tui",
+                "ratatui",
+                "rune",
+                "rune-kit-core",
+                "rune-highlights",
+            ],
+        ),
+        (
+            "viz-app",
+            &[
+                "viz-server",
+                "viz-tui",
+                "viz",
+                "ratatui",
+                "crossterm",
+                "rune",
+                "rune-kit-core",
+            ],
+        ),
         ("viz-tui", &["viz-server"]),
     ];
     for (crate_name, forbidden) in forbidden_edges {
@@ -132,6 +162,13 @@ fn crate_dependency_dag_matches_architecture() {
                 "layering violation: {crate_name} must not depend on {bad}"
             );
         }
+    }
+    let tui_deps = dependencies.internal("viz-tui");
+    for required in ["viz-app", "viz-client"] {
+        assert!(
+            tui_deps.contains(required),
+            "viz-tui must depend on {required}; actual internal deps: {tui_deps:?}"
+        );
     }
 
     for (package, deps) in &dependencies.normal {

@@ -277,6 +277,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.2",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -541,6 +554,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "convert_case"
@@ -2221,6 +2243,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "procwatch"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "proptest"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2656,6 +2686,62 @@ checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "rune-alloc"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
+
+[[package]]
+name = "rune-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
+dependencies = [
+ "js-sys",
+ "libc",
+ "rune-alloc",
+ "rune-motion",
+ "rune-time",
+ "rune-win32",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "rune-highlights"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
+dependencies = [
+ "js-sys",
+ "procwatch",
+ "rune-core",
+ "rune-unicode",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "rune-motion"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
+dependencies = [
+ "rune-alloc",
+]
+
+[[package]]
+name = "rune-time"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
+
+[[package]]
+name = "rune-unicode"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
+
+[[package]]
+name = "rune-win32"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=32c1408906d86040d38bb64ee093a68f688a5c99#32c1408906d86040d38bb64ee093a68f688a5c99"
 
 [[package]]
 name = "rustc-hash"
@@ -4160,12 +4246,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "viz-client"
+name = "viz-app"
 version = "0.1.0"
 dependencies = [
- "backon",
+ "blake3",
+ "insta",
  "nucleo-matcher",
  "proptest",
+ "rune-highlights",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -4173,10 +4261,26 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "toml 1.2.3+spec-1.1.0",
- "tracing",
  "usvg",
+ "viz-client",
+ "viz-config",
+ "viz-protocol",
+ "viz-rpc",
+]
+
+[[package]]
+name = "viz-client"
+version = "0.1.0"
+dependencies = [
+ "backon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "viz-config",
  "viz-protocol",
  "viz-rpc",
@@ -4328,6 +4432,7 @@ dependencies = [
  "tui-textarea-2",
  "unicode-segmentation",
  "unicode-width",
+ "viz-app",
  "viz-client",
  "viz-config",
  "viz-server",

@@ -2,8 +2,12 @@ use ratatui::{
     layout::Size,
     style::{Color, Modifier, Style},
 };
+use viz_app::{
+    presentation::{DiffKind, SubagentView, ToolView, tool_output_preview},
+    timeline::{TurnGroup, turn_groups},
+};
 use viz_client::{
-    DiffKind, OverlayEntry, SubagentView, ThreadView, ToolView, TurnGroup,
+    OverlayEntry, ThreadView,
     protocol::{
         AttachmentRef, DeltaKind, Entry, EntryData, EntryId, PlanEntry, PlanStatus, ThreadRef,
         ToolCall, ToolStatus, TurnOutcome,
@@ -54,7 +58,7 @@ impl TranscriptLayout {
             source: String::new(),
             images_model: images,
         };
-        for group in view.turn_groups() {
+        for group in turn_groups(view) {
             builder.turn_header(&group);
             for entry in &group.entries {
                 builder.entry(entry);
@@ -401,7 +405,7 @@ impl Builder<'_> {
         let Some(entry_id) = entry.as_ref() else {
             return;
         };
-        let preview = self.view.tool_output_preview(entry_id, call);
+        let preview = tool_output_preview(self.view, entry_id, call);
         for (index, line) in preview.lines.iter().enumerate() {
             if images::parse_data_uri(line).is_some() {
                 self.image_block(

@@ -50,6 +50,7 @@ ratatui = { version = "0.30", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
 ] }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "32c1408906d86040d38bb64ee093a68f688a5c99" }
 sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
@@ -86,6 +87,7 @@ unicode-width = "0.2"
 uuid = "1"
 
 viz-acp = { path = "crates/viz-acp" }
+viz-app = { path = "crates/viz-app" }
 viz-client = { path = "crates/viz-client" }
 viz-config = { path = "crates/viz-config" }
 viz-git = { path = "crates/viz-git" }

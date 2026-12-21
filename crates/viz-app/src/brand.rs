@@ -74,17 +74,17 @@ impl Brand {
     /// Full-color marks use one file for both themes; `OpenAI` and `OpenCode`
     /// have official light/dark variants.
     #[must_use]
-    pub const fn svg(self, theme: Theme) -> &'static [u8] {
+    pub const fn svg(self, theme: Theme) -> &'static str {
         match (self, theme) {
-            (Self::Antigravity, _) => include_bytes!("../assets/brands/antigravity.svg"),
-            (Self::Claude, _) => include_bytes!("../assets/brands/claude.svg"),
-            (Self::DeepSeek, _) => include_bytes!("../assets/brands/deepseek-harness.svg"),
-            (Self::OhMyPi, _) => include_bytes!("../assets/brands/oh-my-pi.svg"),
-            (Self::OpenAi, Theme::Light) => include_bytes!("../assets/brands/openai-light.svg"),
-            (Self::OpenAi, Theme::Dark) => include_bytes!("../assets/brands/openai-dark.svg"),
-            (Self::OpenCode, Theme::Light) => include_bytes!("../assets/brands/opencode-light.svg"),
-            (Self::OpenCode, Theme::Dark) => include_bytes!("../assets/brands/opencode-dark.svg"),
-            (Self::Pi, _) => include_bytes!("../assets/brands/pi.svg"),
+            (Self::Antigravity, _) => include_str!("../assets/brands/antigravity.svg"),
+            (Self::Claude, _) => include_str!("../assets/brands/claude.svg"),
+            (Self::DeepSeek, _) => include_str!("../assets/brands/deepseek-harness.svg"),
+            (Self::OhMyPi, _) => include_str!("../assets/brands/oh-my-pi.svg"),
+            (Self::OpenAi, Theme::Light) => include_str!("../assets/brands/openai-light.svg"),
+            (Self::OpenAi, Theme::Dark) => include_str!("../assets/brands/openai-dark.svg"),
+            (Self::OpenCode, Theme::Light) => include_str!("../assets/brands/opencode-light.svg"),
+            (Self::OpenCode, Theme::Dark) => include_str!("../assets/brands/opencode-dark.svg"),
+            (Self::Pi, _) => include_str!("../assets/brands/pi.svg"),
         }
     }
 }

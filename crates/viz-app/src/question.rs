@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use viz_protocol::{QuestionField, QuestionFieldKind};
+use viz_protocol::{QuestionAnswer, QuestionField, QuestionFieldKind};
 
 /// State of one form field.
 #[derive(Debug, Clone)]
@@ -164,5 +164,14 @@ impl FormValues {
             values.insert(field.id.clone(), value);
         }
         Ok(values)
+    }
+
+    /// Validates required fields and builds the wire [`QuestionAnswer`].
+    ///
+    /// # Errors
+    /// Returns the label of the first missing required field.
+    pub fn answer(&self) -> Result<QuestionAnswer, String> {
+        self.accept()
+            .map(|fields| QuestionAnswer::Accept { fields })
     }
 }

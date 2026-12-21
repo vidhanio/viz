@@ -1,4 +1,4 @@
-//! Complete `[client]` table configuration and one-shot connections.
+//! Lean connection configuration and one-shot connections.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -6,20 +6,19 @@ use serde::Deserialize;
 use viz_config::{Component, ConfiguredEndpoint, Endpoint, EnvId, ResolveEndpointError};
 use viz_rpc::Client;
 
-use crate::theme::ThemeConfig;
-
 /// One configured harness identifier and optional display name.
 pub type ConfiguredHarness = (String, Option<String>);
 
-/// The shared `[client]` table, combining connection selection with client
-/// presentation configuration.
+/// Connection-only projection of the `[client]` table.
+///
+/// Unknown keys such as `[client.theme]` are ignored so the CLI and peers can
+/// load connection settings without depending on UI presentation types; full
+/// application configuration lives in `viz_app::AppConfig`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ClientConfig {
     /// Selected configured environment (`None` connects to this machine).
     pub environment: Option<String>,
-    /// Base16 schemes used by the desktop and terminal clients.
-    pub theme: ThemeConfig,
 }
 
 impl ClientConfig {

@@ -1,5 +1,6 @@
 //! Integration tests for unified `@` completion ranking and tokens.
 
+#[path = "../../viz-client/tests/support/mod.rs"]
 mod support;
 
 use support::{
@@ -7,11 +8,14 @@ use support::{
     sample_thread,
 };
 use tokio::sync::mpsc;
-use viz_client::{
-    MentionItem, MentionKind, MentionSources, WorkspaceClient, mention_token,
+use viz_app::{
+    completion::{
+        MentionItem, MentionKind, MentionSources, complete_mention, mention_token, rank_mentions,
+        short_thread_id,
+    },
     protocol::{FileEntry, FileEntryKind, Request, ThreadId, ThreadSummary, methods},
-    rank_mentions, short_thread_id,
 };
+use viz_client::WorkspaceClient;
 
 fn file_entry(path: &str, kind: FileEntryKind) -> FileEntry {
     let name = path.rsplit('/').next().unwrap_or(path).to_owned();
@@ -90,7 +94,7 @@ fn files_rank_by_name_path_and_kind() {
 fn threads_bots_and_models_rank_and_filter() {
     let thread = ThreadId::new();
     let mut active = sample_thread(thread.clone(), "Fix Raft election");
-    active.status = viz_client::protocol::ThreadStatus::Working;
+    active.status = viz_app::protocol::ThreadStatus::Working;
     let mut archived = sample_thread(ThreadId::new(), "Raft archived");
     archived.archived = true;
     let mut bot_thread = sample_thread(ThreadId::new(), "Raft bot home");
@@ -234,8 +238,7 @@ async fn complete_mention_browses_files_with_workspace_sources() {
     let client = WorkspaceClient::connect(server.endpoint(), fast_options());
     client.wait_connected().await.expect("connect");
 
-    let files = client
-        .complete_mention(Some("/repo"), "main", 10)
+    let files = complete_mention(&client, Some("/repo"), "main", 10)
         .await
         .expect("file completion");
     assert!(files.iter().any(|item| {
@@ -245,13 +248,11 @@ async fn complete_mention_browses_files_with_workspace_sources() {
                 kind: FileEntryKind::File,
             }
     }));
-    let nested = client
-        .complete_mention(Some("/repo"), "src/ma", 10)
+    let nested = complete_mention(&client, Some("/repo"), "src/ma", 10)
         .await
         .expect("nested file completion");
     assert!(nested.iter().any(|item| item.insert == "@src/main.rs"));
-    let threads = client
-        .complete_mention(Some("/repo"), "raft", 10)
+    let threads = complete_mention(&client, Some("/repo"), "raft", 10)
         .await
         .expect("thread completion");
     assert!(threads.iter().any(|item| {
@@ -260,16 +261,14 @@ async fn complete_mention_browses_files_with_workspace_sources() {
                 id: thread.id.clone(),
             }
     }));
-    let bots = client
-        .complete_mention(Some("/repo"), "keep", 10)
+    let bots = complete_mention(&client, Some("/repo"), "keep", 10)
         .await
         .expect("bot completion");
     assert!(
         bots.iter()
             .any(|item| matches!(&item.kind, MentionKind::Bot { handle } if handle == "keeper"))
     );
-    let models = client
-        .complete_mention(Some("/repo"), "opus", 10)
+    let models = complete_mention(&client, Some("/repo"), "opus", 10)
         .await
         .expect("model completion");
     assert!(models.iter().any(|item| {
