@@ -15,7 +15,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_acp::{Attachment, HarnessConfig, PromptInput};
+use viz_acp::{Attachment, HarnessConfig, ProcessTracker, PromptInput};
 use viz_protocol::{
     AttachmentInput, ChildSummary, EntryPage, Event, HarnessOption, Prompt, QuestionAnswer,
     RequestId, SendOutcome, SlashCommand, StreamOverlay, ThreadDetail, ThreadId, ThreadRef,
@@ -25,6 +25,7 @@ use viz_protocol::{
 mod actor;
 mod events;
 mod execution;
+mod idle;
 mod launch;
 mod registry;
 mod stream;
@@ -45,12 +46,11 @@ use crate::{
     worktrees::ManagedWorktrees,
 };
 
-const COMMAND_CAPACITY: usize = 64;
 pub const EVENT_CAPACITY: usize = 512;
 const WORKSPACE_CAPACITY: usize = 256;
 const STREAM_INTERVAL: Duration = Duration::from_millis(50);
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Maximum nonzero page size accepted by thread observer baselines.
 pub const MAX_PAGE_SIZE: u32 = 200;
@@ -80,6 +80,7 @@ impl Harnesses {
 pub struct ThreadsConfig {
     pub harnesses: Harnesses,
     pub idle_timeout: Duration,
+    pub max_idle_harnesses: usize,
     pub cancel_grace: Duration,
     pub worktrees: ManagedWorktrees,
     /// The daemon's config file when one was chosen explicitly, passed to
@@ -237,7 +238,10 @@ struct Actor {
     settings: Arc<ThreadsConfig>,
     child: bool,
     workspace: broadcast::Sender<Event>,
-    commands: mpsc::Receiver<Command>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    commands_tx: mpsc::UnboundedSender<Command>,
+    idle_budget: Arc<idle::IdleBudget>,
+    processes: ProcessTracker,
     events: broadcast::Sender<Revisioned>,
     revision: u64,
     summary_changed: bool,
@@ -265,6 +269,7 @@ pub struct Threads {
     registry: mpsc::Sender<RegistryMessage>,
     workspace: broadcast::Sender<Event>,
     settings: Arc<ThreadsConfig>,
+    processes: ProcessTracker,
     pub(super) pending_turn_ids: PendingTurnIds,
 }
 
@@ -278,14 +283,17 @@ impl Threads {
         tasks: TaskTracker,
     ) -> Self {
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
-        let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
+        let (registry, requests) = mpsc::channel(64);
         let settings = Arc::new(config);
+        let idle_budget = Arc::new(idle::IdleBudget::new(settings.max_idle_harnesses));
+        let processes = ProcessTracker::new();
         let pending_turn_ids = PendingTurnIds::default();
         let threads = Self {
             store,
             registry,
             workspace,
             settings,
+            processes: processes.clone(),
             pending_turn_ids: pending_turn_ids.clone(),
         };
         let manager = Registry {
@@ -295,11 +303,19 @@ impl Threads {
             pending_turn_ids,
             workspace: threads.workspace.clone(),
             actors: std::collections::HashMap::new(),
+            idle_budget,
+            processes,
             cancel,
             tasks,
         };
         manager.spawn(requests);
         threads
+    }
+
+    /// Awaits tracked ACP process-group teardown tasks, bounded by a safety
+    /// timeout, after the actor tasks have stopped.
+    pub async fn shutdown(&self) {
+        self.processes.shutdown(TEARDOWN_TIMEOUT).await;
     }
 
     /// Validates attachments and sends one prompt to a local thread; they are

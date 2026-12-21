@@ -39,7 +39,7 @@ use tokio_util::{
 use viz_protocol::{NoticeLevel, ThreadSettings};
 
 use crate::{
-    Error, Events, HarnessConfig,
+    Error, Events, HarnessConfig, ProcessTracker,
     adapter::{Adapter, Inbound, Origin, Stage},
     harness::Process,
     settings::{Selection, Setting, full_access_selection},
@@ -316,18 +316,22 @@ impl Driver {
             reported,
         } = self;
         let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
-        let connection = Self::connect(transport, &inbox, reported, async |connection| {
-            if connected.send(connection.clone()).is_ok() {
-                connection.incoming_closed().await;
-            }
-            Ok(())
-        });
-        tokio::pin!(connection);
+        let mut connection = Box::pin(Self::connect(
+            transport,
+            &inbox,
+            reported,
+            async |connection| {
+                if connected.send(connection.clone()).is_ok() {
+                    connection.incoming_closed().await;
+                }
+                Ok(())
+            },
+        ));
         let (mut ended, leader_exited, stopped) = {
             let leader = process.wait_leader();
             tokio::pin!(leader);
             tokio::select! {
-                ended = &mut connection => (Some(ended), false, false),
+                ended = connection.as_mut() => (Some(ended), false, false),
                 exited = &mut leader => {
                     if let Err(error) = exited {
                         tracing::debug!(%error, "could not observe the harness leader's exit");
@@ -338,16 +342,18 @@ impl Driver {
             }
         };
         if stopped {
+            drop(connection);
             let exit = process.finish().await;
             inbox.send(Inbound::Exited(exit.clone()));
             return exit;
         }
         if leader_exited {
             process.start_kill();
-            ended = tokio::time::timeout(Self::DRAIN_TIMEOUT, &mut connection)
+            ended = tokio::time::timeout(Self::DRAIN_TIMEOUT, connection.as_mut())
                 .await
                 .ok();
         }
+        drop(connection);
         let mut exit = process.finish().await;
         if let Some(Err(error)) = ended {
             exit = format!("{exit}\nconnection: {error}");
@@ -494,6 +500,28 @@ impl Session {
         harness: &HarnessConfig,
         setup: SessionSetup,
     ) -> Result<(Self, Events), Error> {
+        Self::open_with_tracker(harness, setup, None).await
+    }
+
+    /// Opens a session whose driver and teardown task are tracked by
+    /// `tracker`, so daemon shutdown can await its process-group reaping.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the harness cannot start or rejects the new session.
+    pub async fn open_tracked(
+        harness: &HarnessConfig,
+        setup: SessionSetup,
+        tracker: &ProcessTracker,
+    ) -> Result<(Self, Events), Error> {
+        Self::open_with_tracker(harness, setup, Some(tracker)).await
+    }
+
+    async fn open_with_tracker(
+        harness: &HarnessConfig,
+        setup: SessionSetup,
+        tracker: Option<&ProcessTracker>,
+    ) -> Result<(Self, Events), Error> {
         let (process, stdin, stdout) = Process::spawn(harness, &setup.cwd, &setup.env)?;
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
@@ -509,7 +537,10 @@ impl Session {
             stop,
             reported: reported.clone(),
         };
-        let driver = tokio::spawn(driver.run(connected));
+        let driver = match tracker {
+            Some(tracker) => tracker.spawn(driver.run(connected)),
+            None => tokio::spawn(driver.run(connected)),
+        };
         let opened = async {
             let connection = connection.await.map_err(|_closed| {
                 agent_client_protocol::Error::internal_error().data("the connection closed")

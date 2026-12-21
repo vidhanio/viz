@@ -16,8 +16,9 @@ use super::{
     events::turn_started,
     execution::{
         ActiveTurn, Execution, PendingSteer, PromptExitPolicy, ReadyHarness, SteerActive,
-        SteerCancel, Steering, SteeringStage, Warm,
+        SteerCancel, Steering, SteeringStage,
     },
+    idle::Warm,
     registry::Command,
     waiters::{cancelled_outcome, deliver},
 };
@@ -179,6 +180,7 @@ impl Actor {
                     return ControlFlow::Break(());
                 }
             }
+            Command::EvictIdle { generation } => self.on_evict_idle(generation).await,
         }
         ControlFlow::Continue(())
     }
@@ -406,6 +408,7 @@ impl Actor {
             Execution::Warm(Warm {
                 harness,
                 pending: Some(pending),
+                ..
             }) => Some((pending, harness)),
             other @ (Execution::Cold
             | Execution::Opening(_)
@@ -452,6 +455,9 @@ impl Actor {
             .await
         {
             tracing::warn!(%error, thread = %self.thread_id, "starting child completion turn");
+            if self.execution.is_idle() && self.pending_child.is_none() {
+                self.settle_idle().await;
+            }
         }
     }
 
@@ -611,7 +617,7 @@ impl Actor {
 
     pub(super) async fn start_claimed(&mut self, started: StartedTurn, settings: ThreadSettings) {
         let harness = match std::mem::replace(&mut self.execution, Execution::Cold) {
-            Execution::Warm(warm) => Some(warm.harness),
+            Execution::Warm(warm) => Some(warm.into_harness()),
             other @ (Execution::Cold
             | Execution::Opening(_)
             | Execution::Configuring(_)
@@ -692,7 +698,9 @@ impl Actor {
             self.options.clear();
             self.slash_commands.clear();
             self.execution = Execution::Cold;
-            self.settle_idle().await;
+            self.idle_deadline = None;
+            self.resolve_idle_waiters().await;
+            self.emit_live(Some(Vec::new()), Some(Vec::new()));
             Box::pin(self.maybe_start_child_wakeup()).await;
             return;
         }
@@ -742,10 +750,7 @@ impl Actor {
                         | Err(_) => cancelled_outcome(),
                     };
                     self.waiters.resolve_turn(&turn_id, &outcome);
-                    self.execution = Execution::Warm(Warm {
-                        harness,
-                        pending: None,
-                    });
+                    self.execution = Execution::Warm(Warm::new(harness, None));
                     self.settle_idle().await;
                     Box::pin(self.maybe_start_child_wakeup()).await;
                 }
@@ -753,10 +758,7 @@ impl Actor {
             Err(StoreError::Conflict(message)) => {
                 tracing::debug!(%message, thread = %self.thread_id, "pending steer conflicted");
                 self.resolve_discarded(turn_id, cancelled_outcome());
-                self.execution = Execution::Warm(Warm {
-                    harness,
-                    pending: None,
-                });
+                self.execution = Execution::Warm(Warm::new(harness, None));
                 self.settle_idle().await;
                 Box::pin(self.maybe_start_child_wakeup()).await;
             }

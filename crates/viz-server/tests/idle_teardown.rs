@@ -1,0 +1,390 @@
+#![expect(
+    clippy::too_many_lines,
+    reason = "black-box test assertions extract expected wire variants and scenarios read in order"
+)]
+
+//! Black-box idle LRU, idle timeout, immediate idle release, and tracked ACP
+//! process-group teardown coverage.
+
+mod common;
+
+use std::{fmt::Write as _, fs, path::Path, time::Duration};
+
+use common::{
+    Daemon, call, completed_answer, echo_harness, launch, rpc_ok, secret_file, send_turn,
+    thread_detail, wait_for_file, wait_turn,
+};
+use tokio::sync::broadcast;
+use viz_protocol::{
+    Event, HarnessOption, HarnessPresence, Patch, Request, SlashCommand, ThreadEvent, ThreadId,
+    ThreadSettings, methods,
+};
+use viz_rpc::Client;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn harness_toml(id: &str, idle_timeout_secs: Option<u64>) -> String {
+    let mut harness = viz_testkit::mock_acp_harness(id, "Fixture", &[]);
+    harness.config.idle_timeout_secs = idle_timeout_secs;
+    harness.to_toml().expect("serialize harness")
+}
+
+async fn launch_harness(client: &Client, cwd: &Path, harness: &str) -> ThreadId {
+    call(
+        client,
+        methods::ThreadLaunch {
+            cwd: cwd.to_string_lossy().into_owned(),
+            parent: None,
+            thread_id: None,
+            turn_id: None,
+            title: Some("Idle".to_owned()),
+            worktree_branch: None,
+            harness: Some(harness.to_owned()),
+            settings: ThreadSettings::default(),
+            prompt: None,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .summary
+    .id
+}
+
+async fn wait_for_presence(client: &Client, id: &ThreadId, want: HarnessPresence) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        if thread_detail(client, id).await.presence == want {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "thread {id} did not reach {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn subscribe_thread(client: &Client, id: &ThreadId) {
+    call(client, methods::ThreadSubscribe { id: id.clone() }).await;
+}
+
+async fn wait_live_presence(
+    events: &mut broadcast::Receiver<Event>,
+    id: &ThreadId,
+    want: HarnessPresence,
+) -> (Option<Vec<HarnessOption>>, Option<Vec<SlashCommand>>) {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let event = events.recv().await.expect("event stream open");
+            if let Event::Thread {
+                thread_id,
+                change:
+                    ThreadEvent::Live {
+                        presence,
+                        available_options,
+                        commands,
+                        ..
+                    },
+                ..
+            } = event
+                && &thread_id == id
+                && presence == want
+            {
+                return (available_options, commands);
+            }
+        }
+    })
+    .await
+    .expect("live presence event before timeout")
+}
+
+async fn run_turn(client: &Client, id: &ThreadId, text: &str) -> String {
+    completed_answer(client, id, text).await
+}
+
+#[tokio::test]
+async fn idle_lru_evicts_oldest_and_refreshes_on_use() {
+    let daemon = Daemon::new_with_limits(&echo_harness(""), None, Some(2));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+
+    let first = launch(&client, &work).await;
+    let second = launch(&client, &work).await;
+    run_turn(&client, &first, "one").await;
+    run_turn(&client, &second, "two").await;
+    wait_for_presence(&client, &first, HarnessPresence::Ready).await;
+    wait_for_presence(&client, &second, HarnessPresence::Ready).await;
+
+    let mut events = client.subscribe_events().expect("events");
+    subscribe_thread(&client, &first).await;
+    let third = launch(&client, &work).await;
+    run_turn(&client, &third, "three").await;
+    let (options, commands) =
+        wait_live_presence(&mut events, &first, HarnessPresence::Closed).await;
+    assert_eq!(options, Some(Vec::new()));
+    assert_eq!(commands, Some(Vec::new()));
+    assert_eq!(
+        thread_detail(&client, &first).await.presence,
+        HarnessPresence::Closed
+    );
+    assert_eq!(
+        thread_detail(&client, &second).await.presence,
+        HarnessPresence::Ready
+    );
+    assert_eq!(
+        thread_detail(&client, &third).await.presence,
+        HarnessPresence::Ready
+    );
+
+    subscribe_thread(&client, &third).await;
+    run_turn(&client, &second, "two again").await;
+    wait_for_presence(&client, &second, HarnessPresence::Ready).await;
+    let fourth = launch(&client, &work).await;
+    run_turn(&client, &fourth, "four").await;
+    wait_live_presence(&mut events, &third, HarnessPresence::Closed).await;
+    assert_eq!(
+        thread_detail(&client, &third).await.presence,
+        HarnessPresence::Closed
+    );
+    assert_eq!(
+        thread_detail(&client, &second).await.presence,
+        HarnessPresence::Ready
+    );
+    assert_eq!(
+        thread_detail(&client, &fourth).await.presence,
+        HarnessPresence::Ready
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_idle_zero_closes_harness_on_idle() {
+    let daemon = Daemon::new_with_limits(&echo_harness(""), Some(300), Some(0));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = client.subscribe_events().expect("events");
+    subscribe_thread(&client, &thread).await;
+
+    run_turn(&client, &thread, "hello").await;
+    let (options, commands) =
+        wait_live_presence(&mut events, &thread, HarnessPresence::Closed).await;
+    assert_eq!(options, Some(Vec::new()));
+    assert_eq!(commands, Some(Vec::new()));
+    let detail = thread_detail(&client, &thread).await;
+    assert_eq!(detail.presence, HarnessPresence::Closed);
+    assert_eq!(detail.available_options.len(), 0);
+    assert_eq!(detail.commands.len(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_harness_idle_timeout_overrides_server_default() {
+    let extra = format!(
+        "{}{}",
+        harness_toml("fast", Some(1)),
+        harness_toml("slow", Some(60))
+    );
+    let daemon = Daemon::new_with_limits(&extra, Some(60), Some(4));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let fast = launch_harness(&client, &work, "fast").await;
+    let slow = launch_harness(&client, &work, "slow").await;
+    let mut events = client.subscribe_events().expect("events");
+    subscribe_thread(&client, &fast).await;
+
+    run_turn(&client, &fast, "fast").await;
+    let fast_idle_start = tokio::time::Instant::now();
+    run_turn(&client, &slow, "slow").await;
+    wait_live_presence(&mut events, &fast, HarnessPresence::Closed).await;
+    let elapsed = fast_idle_start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(5),
+        "fast harness closed after {elapsed:?}"
+    );
+    assert_eq!(
+        thread_detail(&client, &slow).await.presence,
+        HarnessPresence::Ready
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_stop_and_archive_release_warm_harness_immediately() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = client.subscribe_events().expect("events");
+    subscribe_thread(&client, &thread).await;
+
+    run_turn(&client, &thread, "commands").await;
+    let detail = thread_detail(&client, &thread).await;
+    assert_eq!(detail.presence, HarnessPresence::Ready);
+    assert_ne!(detail.available_options.len(), 0);
+    assert_ne!(detail.commands.len(), 0);
+
+    rpc_ok(
+        &client,
+        Request::ThreadStop(methods::ThreadStop { id: thread.clone() }),
+    )
+    .await;
+    let (options, commands) =
+        wait_live_presence(&mut events, &thread, HarnessPresence::Closed).await;
+    assert_eq!(options, Some(Vec::new()));
+    assert_eq!(commands, Some(Vec::new()));
+    let detail = thread_detail(&client, &thread).await;
+    assert_eq!(detail.presence, HarnessPresence::Closed);
+    assert_eq!(detail.available_options.len(), 0);
+    assert_eq!(detail.commands.len(), 0);
+
+    run_turn(&client, &thread, "commands").await;
+    let detail = thread_detail(&client, &thread).await;
+    assert_eq!(detail.presence, HarnessPresence::Ready);
+    assert_ne!(detail.available_options.len(), 0);
+    assert_ne!(detail.commands.len(), 0);
+    rpc_ok(
+        &client,
+        Request::ThreadUpdate(methods::ThreadUpdate {
+            id: thread.clone(),
+            title: None,
+            archived: Some(true),
+            unread: None,
+            harness: Patch::Unchanged,
+            settings: None,
+        }),
+    )
+    .await;
+    let (options, commands) =
+        wait_live_presence(&mut events, &thread, HarnessPresence::Closed).await;
+    assert_eq!(options, Some(Vec::new()));
+    assert_eq!(commands, Some(Vec::new()));
+    let detail = thread_detail(&client, &thread).await;
+    assert!(detail.summary.archived);
+    assert_eq!(detail.presence, HarnessPresence::Closed);
+    assert_eq!(detail.available_options.len(), 0);
+    assert_eq!(detail.commands.len(), 0);
+    server.shutdown().await;
+}
+
+fn reported_pids(answer: &str) -> Vec<u32> {
+    answer
+        .trim_start_matches("echo: pids ")
+        .split(' ')
+        .map(|pid| pid.parse().expect("fixture reports pids"))
+        .collect()
+}
+
+fn process_alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+}
+
+fn assert_reaped(pid: u32) {
+    let raw = i32::try_from(pid).expect("pid fits i32");
+    let pid = rustix::process::Pid::from_raw(raw).expect("nonzero pid");
+    let result = rustix::process::test_kill_process(pid);
+    assert!(
+        matches!(result, Err(rustix::io::Errno::SRCH)),
+        "process {raw} still exists after shutdown: {result:?}"
+    );
+}
+
+fn pid_harness(id: &str, pid_secret: &Path) -> String {
+    let mut text = viz_testkit::mock_acp_harness(id, "Fixture", &[])
+        .to_toml()
+        .expect("serialize harness");
+    write!(
+        text,
+        "[server.harnesses.{id}.env]\n{}\n",
+        common::harness_env(&[("VIZ_MOCK_ACP_PID_FILE", pid_secret)])
+    )
+    .expect("write harness env");
+    text
+}
+
+#[tokio::test]
+async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
+    let fixture = tempfile::tempdir().expect("fixture temp dir");
+    let warm_pid_path = fixture.path().join("warm.pid");
+    let busy_pid_path = fixture.path().join("busy.pid");
+    let warm_secret = secret_file(
+        &fixture.path().join("warm-pid.secret"),
+        warm_pid_path.to_str().expect("pid path UTF-8"),
+    );
+    let busy_secret = secret_file(
+        &fixture.path().join("busy-pid.secret"),
+        busy_pid_path.to_str().expect("pid path UTF-8"),
+    );
+    let extra = format!(
+        "{}{}",
+        pid_harness("warm", &warm_secret),
+        pid_harness("busy", &busy_secret)
+    );
+    let daemon = Daemon::new(&extra);
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work dir");
+    let (server, client) = daemon.start().await;
+
+    let warm = launch_harness(&client, &work, "warm").await;
+    let stall_gate = daemon.root.join("warm-stall");
+    let turn = send_turn(
+        &client,
+        &warm,
+        &format!("stall {}", stall_gate.display()),
+        Vec::new(),
+    )
+    .await;
+    let answer = common::completed_answer_from(wait_turn(&client, &warm, &turn.id, 20_000).await);
+    wait_for_file(
+        &std::path::PathBuf::from(format!("{}.stalled", stall_gate.display())),
+        Duration::from_secs(10),
+    )
+    .await;
+    let pids = reported_pids(&answer);
+    assert_eq!(pids.len(), 2, "{answer}");
+    let warm_pid: u32 = fs::read_to_string(&warm_pid_path)
+        .expect("warm pid file")
+        .trim()
+        .parse()
+        .expect("warm pid");
+    assert_eq!(warm_pid, pids[0]);
+    assert!(
+        process_alive(warm_pid),
+        "warm harness stays alive while idle"
+    );
+
+    let busy = launch_harness(&client, &work, "busy").await;
+    let gate = daemon.root.join("busy-gate");
+    let _busy_turn = send_turn(
+        &client,
+        &busy,
+        &format!("stubborn {}", gate.display()),
+        Vec::new(),
+    )
+    .await;
+    wait_for_file(
+        &std::path::PathBuf::from(format!("{}.started", gate.display())),
+        Duration::from_secs(10),
+    )
+    .await;
+    let busy_pid: u32 = fs::read_to_string(&busy_pid_path)
+        .expect("busy pid file")
+        .trim()
+        .parse()
+        .expect("busy pid");
+    assert!(process_alive(busy_pid), "running harness stays alive");
+
+    server.shutdown().await;
+
+    assert_reaped(warm_pid);
+    assert_reaped(busy_pid);
+    assert!(
+        !process_alive(pids[1]),
+        "warm harness descendant {} survived shutdown",
+        pids[1]
+    );
+}

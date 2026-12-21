@@ -35,6 +35,7 @@ fn fixture(vars: &[&str]) -> HarnessConfig {
         command: "env".to_owned(),
         args,
         env: BTreeMap::new(),
+        idle_timeout_secs: None,
         settings: ThreadSettings::default(),
     }
 }
@@ -1449,6 +1450,7 @@ async fn a_harness_that_fails_to_start_reports_its_stderr() {
                 .to_owned(),
         ],
         env: BTreeMap::new(),
+        idle_timeout_secs: None,
         settings: ThreadSettings::default(),
     };
     let cwd = TempDir::new().expect("create working directory");
@@ -1545,6 +1547,7 @@ async fn dropping_an_open_future_kills_the_harness() {
             format!("echo $$ > '{}'; sleep 600", pidfile.display()),
         ],
         env: BTreeMap::new(),
+        idle_timeout_secs: None,
         settings: ThreadSettings::default(),
     };
     let setup = SessionSetup {

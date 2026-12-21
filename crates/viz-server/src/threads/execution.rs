@@ -12,8 +12,11 @@ use viz_protocol::{
 };
 
 use super::{
-    Actor, OPEN_TIMEOUT, ThreadResult, ThreadsError, TurnIdReservation, prepare_input, seed,
-    stream::Block, waiters::cancelled_outcome,
+    Actor, OPEN_TIMEOUT, ThreadResult, ThreadsError, TurnIdReservation,
+    idle::{SessionGeneration, Warm},
+    prepare_input, seed,
+    stream::Block,
+    waiters::cancelled_outcome,
 };
 use crate::store::{NewTurn, StartedTurn, StoreError, StoredAttachment, TurnCompletion};
 
@@ -23,7 +26,7 @@ pub(super) enum PromptExitPolicy {
     Cancel,
 }
 
-pub(super) type Opened = Result<(Session, Events, PromptInput), String>;
+pub(super) type Opened = Result<(ReadyHarness, PromptInput), String>;
 pub(super) type OpenFuture = Pin<Box<dyn Future<Output = Opened> + Send>>;
 
 /// State of one active turn, including the immutable settings claimed with it.
@@ -80,6 +83,8 @@ impl PendingSteer {
 pub(super) struct ReadyHarness {
     pub(super) session: Session,
     pub(super) events: Events,
+    pub(super) harness_id: String,
+    pub(super) generation: SessionGeneration,
 }
 
 pub(super) struct Opening {
@@ -122,11 +127,6 @@ pub(super) enum SteerCancel {
 pub(super) struct SteerActive {
     pub(super) harness: ReadyHarness,
     pub(super) cancel: SteerCancel,
-}
-
-pub(super) struct Warm {
-    pub(super) harness: ReadyHarness,
-    pub(super) pending: Option<PendingSteer>,
 }
 
 pub(super) struct Halted {
@@ -466,6 +466,8 @@ impl Actor {
         let store = self.store.clone();
         let thread_id = self.thread_id.clone();
         let bot_homes = self.settings.bot_homes.clone();
+        let processes = self.processes.clone();
+        let opened_harness_id = harness_id.clone();
         let settings = turn.settings.clone();
         let prompt = turn.started.summary.prompt.clone();
         let turn_id = turn.started.summary.id.clone();
@@ -479,8 +481,17 @@ impl Actor {
         let future = Box::pin(async move {
             let input = prepare_input(store.clone(), thread_id.clone(), prompt, settings).await?;
             setup.seed = seed(&store, bot_homes.as_ref(), &thread_id, &turn_id).await?;
-            match tokio::time::timeout(OPEN_TIMEOUT, Session::open(&config, setup)).await {
-                Ok(Ok((session, events))) => Ok((session, events, input)),
+            let opened = Session::open_tracked(&config, setup, &processes);
+            match tokio::time::timeout(OPEN_TIMEOUT, opened).await {
+                Ok(Ok((session, events))) => Ok((
+                    ReadyHarness {
+                        session,
+                        events,
+                        harness_id: opened_harness_id,
+                        generation: SessionGeneration::next(),
+                    },
+                    input,
+                )),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_elapsed) => Err(format!("opening harness {harness_id:?} timed out")),
             }
@@ -489,22 +500,13 @@ impl Actor {
         self.emit_live(Some(Vec::new()), Some(Vec::new()));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one handler continues opening, submits a prompt, or starts a pending steer on the new session"
-    )]
     pub(super) async fn handle_opened(&mut self, result: Opened) {
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
             Execution::Opening(opening) => match result {
-                Ok((session, events, input)) => {
-                    self.submit_ready(
-                        opening.turn,
-                        ReadyHarness { session, events },
-                        input,
-                        PromptExitPolicy::Fail,
-                    )
-                    .await;
+                Ok((harness, input)) => {
+                    self.submit_ready(opening.turn, harness, input, PromptExitPolicy::Fail)
+                        .await;
                 }
                 Err(message) => {
                     self.finish_turn_parts(
@@ -523,10 +525,10 @@ impl Actor {
                 pending,
                 stage: SteeringStage::Opening(_),
             }) => match result {
-                Ok((session, events, _input)) => {
+                Ok((harness, _input)) => {
                     self.finish_turn_parts(
                         turn,
-                        Some(ReadyHarness { session, events }),
+                        Some(harness),
                         Some(pending),
                         TurnEnd::Cancelled,
                         None,
@@ -710,20 +712,14 @@ impl Actor {
                 let live_harness = if closed { None } else { harness };
                 if let Some(pending) = pending {
                     if let Some(harness) = live_harness {
-                        self.execution = Execution::Warm(Warm {
-                            harness,
-                            pending: Some(pending),
-                        });
+                        self.execution = Execution::Warm(Warm::new(harness, Some(pending)));
                         self.emit_live(None, None);
                         return;
                     }
                     self.discard_pending_steer(&pending);
                 }
                 if let Some(harness) = live_harness {
-                    self.execution = Execution::Warm(Warm {
-                        harness,
-                        pending: None,
-                    });
+                    self.execution = Execution::Warm(Warm::new(harness, None));
                 } else {
                     self.execution = Execution::Cold;
                 }

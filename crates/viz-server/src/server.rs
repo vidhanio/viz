@@ -1,5 +1,7 @@
 //! Daemon lifecycle: configuration, listeners, and graceful shutdown.
 
+mod settings;
+
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, Permissions},
@@ -16,7 +18,7 @@ use futures_util::{
     StreamExt as _,
     stream::{Repeat, Zip, repeat},
 };
-use serde::Deserialize;
+use settings::ServerSettings;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
@@ -30,8 +32,7 @@ use tokio_stream::{
     wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_acp::HarnessConfig;
-use viz_config::{Component, ConfigFile, SocketPath, StateRoot, Tailnet, default_socket};
+use viz_config::{Component, ConfigFile, SocketPath, StateRoot, default_socket};
 use viz_protocol::{
     Event, HarnessCapabilities, HarnessInfo, HarnessProbeState, Request, Response, RpcError,
     SubscriptionId, ThreadBaseline, ThreadId, methods,
@@ -45,8 +46,8 @@ use crate::{
     store::{Store, StoreError},
     subscriptions::Subscriptions,
     threads::{
-        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Revisioned, Subscription, ThreadBus,
-        Threads, ThreadsConfig, ThreadsError,
+        DEFAULT_CANCEL_GRACE, Harnesses, Revisioned, Subscription, ThreadBus, Threads,
+        ThreadsConfig, ThreadsError,
     },
     worktrees::ManagedWorktrees,
 };
@@ -113,6 +114,7 @@ impl EnvironmentId {
 pub struct Server {
     cancel: CancellationToken,
     tasks: TaskTracker,
+    threads: Threads,
     _state_lock: File,
 }
 
@@ -203,7 +205,8 @@ impl Server {
             store.clone(),
             ThreadsConfig {
                 harnesses,
-                idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                idle_timeout: Duration::from_secs(settings.idle_timeout_secs),
+                max_idle_harnesses: settings.max_idle_harnesses,
                 cancel_grace: DEFAULT_CANCEL_GRACE,
                 worktrees: worktrees.clone(),
                 config_path,
@@ -243,6 +246,7 @@ impl Server {
         let server = Self {
             cancel,
             tasks,
+            threads: threads.clone(),
             _state_lock: state_lock,
         };
         server.tasks.spawn(bots.run(
@@ -271,6 +275,7 @@ impl Server {
         self.cancel.cancel();
         self.tasks.close();
         self.tasks.wait().await;
+        self.threads.shutdown().await;
     }
 
     fn spawn_listeners(&self, listeners: Listeners, rpc: Arc<Rpc>) {
@@ -665,17 +670,6 @@ fn lock_state_dir(path: &Path) -> Result<File, ServeError> {
         ))),
         Err(error) => Err(io_error("locking state directory", path, &error.into())),
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ServerSettings {
-    environment: Option<String>,
-    socket: Option<SocketPath>,
-    state_dir: Option<PathBuf>,
-    tailnet: Option<Tailnet>,
-    #[serde(default)]
-    harnesses: BTreeMap<String, HarnessConfig>,
-    default_harness: Option<String>,
 }
 
 async fn prepare_listener(

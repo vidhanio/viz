@@ -12,7 +12,7 @@ mod turn;
 pub use crate::{
     adapter::{Events, HarnessEvent},
     error::Error,
-    harness::{HarnessConfig, INHERITED_ENV},
+    harness::{HarnessConfig, INHERITED_ENV, ProcessTracker},
     question::{InvalidAnswer, PendingQuestion},
     session::{Attachment, PromptInput, Session, SessionSetup},
     turn::{CancelMode, TurnEnd},

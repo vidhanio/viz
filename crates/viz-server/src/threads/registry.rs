@@ -1,9 +1,13 @@
 //! Thread actor registry: lazily spawns and addresses per-thread actors.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::Arc,
+};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use viz_acp::ProcessTracker;
 use viz_protocol::{
     Event, QuestionAnswer, RequestId, SendOutcome, ThreadDetail, ThreadId, ThreadStatus, Timer,
     TurnId, TurnSummary, WaitOutcome,
@@ -11,7 +15,9 @@ use viz_protocol::{
 
 use super::{
     Actor, ChildFinished, EVENT_CAPACITY, PendingTurnIds, Reply, SpawnAdmission, Subscription,
-    ThreadResult, ThreadsConfig, ThreadsError, Waiters, events::ThreadBus,
+    ThreadResult, ThreadsConfig, ThreadsError, Waiters,
+    events::ThreadBus,
+    idle::{IdleBudget, SessionGeneration},
 };
 use crate::store::{NewTurn, Store, StoreError, StoredThread, ThreadPatch};
 
@@ -20,7 +26,7 @@ type StoreResult<T> = Result<T, StoreError>;
 pub(super) enum RegistryMessage {
     Handle {
         thread_id: ThreadId,
-        reply: oneshot::Sender<StoreResult<mpsc::Sender<Command>>>,
+        reply: oneshot::Sender<StoreResult<mpsc::UnboundedSender<Command>>>,
     },
     Remove(ThreadId),
     Statuses {
@@ -72,20 +78,25 @@ pub(super) enum Command {
         reply: Reply<StoredThread>,
     },
     Delete(Reply<bool>),
+    EvictIdle {
+        generation: SessionGeneration,
+    },
 }
 
 pub(super) struct ActorHandle {
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::UnboundedSender<Command>,
     status: watch::Receiver<ThreadStatus>,
 }
 
 pub(super) struct Registry {
     pub(super) store: Store,
-    pub(super) settings: std::sync::Arc<ThreadsConfig>,
+    pub(super) settings: Arc<ThreadsConfig>,
     pub(super) bus: ThreadBus,
     pub(super) pending_turn_ids: PendingTurnIds,
     pub(super) workspace: broadcast::Sender<Event>,
     pub(super) actors: HashMap<ThreadId, ActorHandle>,
+    pub(super) idle_budget: Arc<IdleBudget>,
+    pub(super) processes: ProcessTracker,
     pub(super) cancel: CancellationToken,
     pub(super) tasks: TaskTracker,
 }
@@ -127,7 +138,7 @@ impl Registry {
         }
     }
 
-    async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
+    async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::UnboundedSender<Command>> {
         if let Some(actor) = self.actors.get(&thread_id) {
             if !actor.commands.is_closed() {
                 return Ok(actor.commands.clone());
@@ -137,16 +148,19 @@ impl Registry {
         let Some(stored) = self.store.get_thread(thread_id.clone()).await? else {
             return Err(StoreError::NoThread(thread_id));
         };
-        let (commands, command_rx) = mpsc::channel(super::COMMAND_CAPACITY);
+        let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (status_tx, status_rx) = watch::channel(stored.summary.status);
         let actor = Actor {
             thread_id: thread_id.clone(),
             store: self.store.clone(),
-            settings: std::sync::Arc::clone(&self.settings),
+            settings: Arc::clone(&self.settings),
             child: stored.summary.parent.is_some(),
             workspace: self.workspace.clone(),
             commands: command_rx,
+            commands_tx: commands.clone(),
+            idle_budget: Arc::clone(&self.idle_budget),
+            processes: self.processes.clone(),
             events,
             revision: 0,
             summary_changed: false,
@@ -183,7 +197,7 @@ impl Registry {
 pub(super) async fn registry_handle(
     registry: &mpsc::Sender<RegistryMessage>,
     thread_id: ThreadId,
-) -> ThreadResult<mpsc::Sender<Command>> {
+) -> ThreadResult<mpsc::UnboundedSender<Command>> {
     let (reply, response) = oneshot::channel();
     registry
         .send(RegistryMessage::Handle { thread_id, reply })
@@ -204,7 +218,6 @@ pub(super) async fn registry_command<R>(
     let (reply, response) = oneshot::channel();
     commands
         .send(make(reply))
-        .await
         .map_err(|_closed| ThreadsError::Closed)?;
     response.await.map_err(|_closed| ThreadsError::Closed)?
 }

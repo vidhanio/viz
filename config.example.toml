@@ -53,6 +53,12 @@ light = "tokyo-night-light"
 # cwd = "/home/me"
 # A sole harness is the implicit default. With several, set this or select per thread.
 # default_harness = "claude"
+# Keep idle harness sessions warm for this many seconds before closing them
+# (default 300). 0 releases them immediately when a turn finishes.
+# idle_timeout_secs = 300
+# Maximum number of warm idle harness sessions kept across all threads (default
+# 4). 0 keeps none warm; the oldest idle session is evicted first.
+# max_idle_harnesses = 4
 
 # Enable incoming connections only on hosts running tailscaled.
 # Both ends require distinct untagged devices owned by the same user.
@@ -73,6 +79,9 @@ light = "tokyo-night-light"
 # env.ANTHROPIC_API_KEY = { env = "ANTHROPIC_API_KEY" }
 # Optional settings defaults; if unset, use the runner's values. Use values
 # reported by the runner. A thread's own settings take precedence.
+# Override the server's idle timeout for this harness only; 0 releases
+# immediately. Useful for harnesses with long-lived prompt caching.
+# idle_timeout_secs = 3600
 # [server.harnesses.claude.settings]
 # model = "claude-opus-5-5"
 # thinking = "high"     # the runner's thought-level option

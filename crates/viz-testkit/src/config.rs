@@ -25,6 +25,9 @@ pub struct HarnessConfig {
     /// Extra environment variables (`Secret` tables in config form).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, toml::Value>,
+    /// Optional idle timeout override for this harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
     /// Optional default settings for threads using this harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<toml::Value>,
@@ -39,6 +42,7 @@ impl HarnessConfig {
             command: command.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            idle_timeout_secs: None,
             settings: None,
         }
     }
@@ -61,6 +65,13 @@ impl HarnessConfig {
     #[must_use]
     pub fn with_settings(mut self, settings: toml::Value) -> Self {
         self.settings = Some(settings);
+        self
+    }
+
+    /// Sets the optional idle timeout override in seconds.
+    #[must_use]
+    pub const fn with_idle_timeout_secs(mut self, idle_timeout_secs: u64) -> Self {
+        self.idle_timeout_secs = Some(idle_timeout_secs);
         self
     }
 }
@@ -127,6 +138,12 @@ pub struct ServerConfig {
     /// Default harness id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_harness: Option<String>,
+    /// Default idle timeout for harness sessions, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    /// Maximum warm idle harness sessions kept across all threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_idle_harnesses: Option<usize>,
     /// Harness definitions keyed by id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harnesses: BTreeMap<String, HarnessConfig>,
@@ -211,6 +228,8 @@ impl ConfigBuilder {
                     state_dir: root.join("state"),
                     cwd: root.join("work"),
                     default_harness: None,
+                    idle_timeout_secs: None,
+                    max_idle_harnesses: None,
                     harnesses: BTreeMap::new(),
                 },
                 environments: BTreeMap::new(),
@@ -251,6 +270,20 @@ impl ConfigBuilder {
     #[must_use]
     pub fn default_harness(mut self, id: impl Into<String>) -> Self {
         self.config.server.default_harness = Some(id.into());
+        self
+    }
+
+    /// Sets `[server] idle_timeout_secs`.
+    #[must_use]
+    pub const fn idle_timeout_secs(mut self, idle_timeout_secs: u64) -> Self {
+        self.config.server.idle_timeout_secs = Some(idle_timeout_secs);
+        self
+    }
+
+    /// Sets `[server] max_idle_harnesses`.
+    #[must_use]
+    pub const fn max_idle_harnesses(mut self, max_idle_harnesses: usize) -> Self {
+        self.config.server.max_idle_harnesses = Some(max_idle_harnesses);
         self
     }
 

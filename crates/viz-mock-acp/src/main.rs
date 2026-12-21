@@ -11,6 +11,15 @@ mod triggers;
 
 fn main() {
     let config = config::MockConfig::from_env_and_args();
+    if let Some(path) = &config.pid_file
+        && let Err(error) = std::fs::write(path, format!("{}\n", std::process::id()))
+    {
+        eprintln!(
+            "viz-mock-acp: could not write pid file {}: {error}",
+            path.display()
+        );
+        std::process::exit(1);
+    }
     let mut connection = rpc::Connection::stdio();
     let mut server = session::Server::new(config);
     std::process::exit(server.run(&mut connection));

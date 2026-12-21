@@ -81,6 +81,7 @@ pub fn mock_acp_harness(id: &str, name: &str, extra_args: &[&str]) -> NamedHarne
             command,
             args,
             env: BTreeMap::new(),
+            idle_timeout_secs: None,
             settings: None,
         },
     )

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::Future,
     path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -15,6 +16,7 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
 };
+use tokio_util::task::TaskTracker;
 use viz_config::{DEV_SANDBOX_ENV, ExposeSecret as _, Secret};
 use viz_protocol::ThreadSettings;
 
@@ -50,6 +52,44 @@ pub const INHERITED_ENV: &[&str] = &[
 ];
 const STDERR_TAIL_BYTES: usize = 4096;
 const REAP_TIMEOUT: Duration = Duration::from_secs(3);
+const TERM_GRACE: Duration = Duration::from_secs(1);
+
+/// Tracks ACP harness driver/teardown tasks so daemon shutdown can await
+/// process-group reaping before returning.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessTracker {
+    tasks: TaskTracker,
+}
+
+impl ProcessTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.tasks.spawn(future)
+    }
+
+    /// Stops tracking new work and awaits every tracked teardown task, bounded
+    /// by `timeout`.
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.tasks.close();
+        if tokio::time::timeout(timeout, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                ?timeout,
+                "ACP harness teardown did not finish before shutdown"
+            );
+        }
+    }
+}
 
 /// One `[server.harnesses.<id>]` table: an ACP agent executable viz runs.
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +101,10 @@ pub struct HarnessConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, Secret>,
+    /// How long an idle session of this harness stays warm, overriding
+    /// `[server].idle_timeout_secs`. `0` releases immediately on idle.
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
     /// Defaults for the settings of threads using this harness.
     #[serde(default)]
     pub settings: ThreadSettings,
@@ -76,6 +120,14 @@ struct GroupKill(Option<Pid>);
 impl GroupKill {
     fn new(pgid: u32) -> Self {
         Self(i32::try_from(pgid).ok().and_then(Pid::from_raw))
+    }
+
+    fn terminate(&self) {
+        if let Some(group) = self.0
+            && let Err(error) = kill_process_group(group, Signal::TERM)
+        {
+            tracing::debug!(%error, "harness process group was already gone");
+        }
     }
 
     fn kill(&mut self) {
@@ -187,25 +239,35 @@ impl Process {
         child.wait().await
     }
 
-    /// Kills the whole group, reaps the leader, and describes how it ended.
+    /// Terminates the whole group (`SIGTERM`, then `SIGKILL` after a bounded
+    /// grace), reaps the leader, and describes how it ended.
     pub async fn finish(mut self) -> String {
-        if self.child.is_none() {
+        let Some(mut child) = self.child.take() else {
             return "harness already reaped".to_owned();
-        }
-        self.start_kill();
-        let outcome = {
-            let Some(child) = self.child.as_mut() else {
-                return "harness already reaped".to_owned();
-            };
-            tokio::time::timeout(REAP_TIMEOUT, child.wait()).await
         };
-        let status = match outcome {
+        #[cfg(unix)]
+        self.group.terminate();
+        #[cfg(not(unix))]
+        if let Err(error) = child.start_kill() {
+            tracing::debug!(%error, "harness process was already gone");
+        }
+        let status = match tokio::time::timeout(TERM_GRACE, child.wait()).await {
             Ok(Ok(status)) => {
-                self.child = None;
+                self.kill_group();
                 format!("harness exited ({status})")
             }
-            Ok(Err(error)) => format!("harness could not be reaped: {error}"),
-            Err(_elapsed) => "harness did not exit after being killed".to_owned(),
+            Ok(Err(error)) => {
+                self.kill_group();
+                format!("harness could not be reaped: {error}")
+            }
+            Err(_elapsed) => {
+                self.kill_group();
+                match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
+                    Ok(Ok(status)) => format!("harness exited ({status})"),
+                    Ok(Err(error)) => format!("harness could not be reaped: {error}"),
+                    Err(_elapsed) => "harness did not exit after being killed".to_owned(),
+                }
+            }
         };
         let stderr = tokio::time::timeout(REAP_TIMEOUT, &mut self.stderr)
             .await
@@ -232,6 +294,14 @@ impl Process {
             tracing::debug!(%error, "harness process was already gone");
         }
     }
+
+    #[cfg(unix)]
+    fn kill_group(&mut self) {
+        self.group.kill();
+    }
+
+    #[cfg(not(unix))]
+    fn kill_group(&mut self) {}
 }
 
 #[cfg(not(unix))]

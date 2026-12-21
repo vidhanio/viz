@@ -10,9 +10,8 @@ use viz_protocol::{
 
 use super::{
     Actor, Reply, ThreadResult, ThreadsError,
-    execution::{
-        ActiveTurn, Cancelling, Execution, Halted, ReadyHarness, SteerCancel, Steering, Warm,
-    },
+    execution::{ActiveTurn, Cancelling, Execution, Halted, ReadyHarness, SteerCancel, Steering},
+    idle::Warm,
 };
 use crate::store::{StoreError, StoredThread, ThreadPatch, TurnWait};
 
@@ -140,27 +139,28 @@ impl Actor {
     pub(super) async fn on_stop(&mut self) -> ThreadResult<()> {
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
-            Execution::Cold | Execution::Warm(_) | Execution::Halted(_) => match execution {
-                Execution::Warm(Warm {
+            other @ (Execution::Cold | Execution::Halted(_)) => self.execution = other,
+            Execution::Warm(Warm {
+                harness,
+                pending: None,
+                idle,
+            }) => {
+                self.execution = Execution::Warm(Warm {
                     harness,
-                    pending: Some(pending),
-                }) => {
-                    self.discard_pending_steer(&pending);
-                    self.execution = Execution::Warm(Warm {
-                        harness,
-                        pending: None,
-                    });
-                    self.settle_idle().await;
-                }
-                other @ (Execution::Cold
-                | Execution::Opening(_)
-                | Execution::Configuring(_)
-                | Execution::Running(_)
-                | Execution::Cancelling(_)
-                | Execution::Steering(_)
-                | Execution::Halted(_)
-                | Execution::Warm(Warm { pending: None, .. })) => self.execution = other,
-            },
+                    pending: None,
+                    idle,
+                });
+                self.drop_idle_harness().await;
+            }
+            Execution::Warm(Warm {
+                harness,
+                pending: Some(pending),
+                ..
+            }) => {
+                self.discard_pending_steer(&pending);
+                self.execution = Execution::Warm(Warm::new(harness, None));
+                self.settle_idle().await;
+            }
             Execution::Opening(opening) => {
                 self.complete_without_pending(opening.turn, TurnEnd::Cancelled, false)
                     .await;
@@ -302,56 +302,6 @@ impl Actor {
 }
 
 impl Actor {
-    pub(super) async fn settle_idle(&mut self) {
-        if matches!(self.execution, Execution::Halted(_)) {
-            return;
-        }
-        self.emit_live(None, None);
-        if self.waiters.has_thread() {
-            let outcome = self.store.last_outcome(self.thread_id.clone()).await;
-            self.waiters
-                .resolve_thread(&outcome.map_err(|error| error.to_string()));
-        }
-        self.idle_deadline =
-            (matches!(self.execution, Execution::Warm(Warm { pending: None, .. }))
-                && !self.cancel.is_cancelled())
-            .then(|| Instant::now() + self.settings.idle_timeout);
-    }
-
-    pub(super) async fn drop_idle_harness(&mut self) {
-        let had_harness = matches!(self.execution, Execution::Warm(_));
-        let pending = match std::mem::replace(&mut self.execution, Execution::Cold) {
-            Execution::Warm(Warm { harness, pending }) => {
-                drop(harness);
-                pending
-            }
-            other @ (Execution::Cold
-            | Execution::Opening(_)
-            | Execution::Configuring(_)
-            | Execution::Running(_)
-            | Execution::Cancelling(_)
-            | Execution::Steering(_)
-            | Execution::Halted(_)) => {
-                self.execution = other;
-                None
-            }
-        };
-        let discarded_pending = pending.is_some();
-        if let Some(pending) = pending {
-            self.discard_pending_steer(&pending);
-        }
-        let had_metadata = !self.options.is_empty() || !self.slash_commands.is_empty();
-        self.options.clear();
-        self.slash_commands.clear();
-        self.idle_deadline = None;
-        if had_harness || had_metadata {
-            self.emit_live(Some(Vec::new()), Some(Vec::new()));
-        }
-        if discarded_pending {
-            self.settle_idle().await;
-        }
-    }
-
     pub(super) async fn harness_gone(&mut self, message: String) {
         if self.active_turn().is_some() {
             self.complete_turn_with(TurnEnd::Failed { message }, None, true)
@@ -411,7 +361,10 @@ impl Actor {
                 | StoreError::NoThread(_)
                 | StoreError::NoTurn(_)) => other.into(),
             })?;
-        if updated.harness_changed {
+        if updated.harness_changed
+            || (updated.thread.summary.archived
+                && matches!(self.execution, Execution::Warm(Warm { pending: None, .. })))
+        {
             self.drop_idle_harness().await;
         }
         self.session_id.clone_from(&updated.thread.session_id);

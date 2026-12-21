@@ -91,7 +91,7 @@ fn parse_harness(id: &str, value: &toml::Value) -> Result<HarnessConfig> {
         ensure!(
             matches!(
                 key.as_str(),
-                "name" | "command" | "args" | "env" | "settings"
+                "name" | "command" | "args" | "env" | "idle_timeout_secs" | "settings"
             ),
             "unknown harness field {key:?}"
         );
@@ -131,11 +131,24 @@ fn parse_harness(id: &str, value: &toml::Value) -> Result<HarnessConfig> {
             .collect(),
         None => BTreeMap::new(),
     };
+    let idle_timeout_secs = optional_secs(id, table, "idle_timeout_secs")?;
     Ok(HarnessConfig {
         name,
         command: command.to_owned(),
         args,
         env,
+        idle_timeout_secs,
         settings: table.get("settings").cloned(),
     })
+}
+
+fn optional_secs(id: &str, table: &toml::Table, field: &str) -> Result<Option<u64>> {
+    let Some(value) = table.get(field) else {
+        return Ok(None);
+    };
+    let seconds = value
+        .as_integer()
+        .and_then(|seconds| u64::try_from(seconds).ok())
+        .with_context(|| format!("harness {id} {field} must be a non-negative integer"))?;
+    Ok(Some(seconds))
 }

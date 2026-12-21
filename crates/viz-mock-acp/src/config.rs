@@ -11,6 +11,7 @@ const ASK_ON_OPEN_ENV: &str = "VIZ_MOCK_ACP_ASK_ON_OPEN";
 const ASK_ON_LOAD_ENV: &str = "VIZ_MOCK_ACP_ASK_ON_LOAD";
 const CRASH_ON_OPEN_ENV: &str = "VIZ_MOCK_ACP_CRASH_ON_OPEN";
 const CONFIG_GATE_ENV: &str = "VIZ_MOCK_ACP_CONFIG_GATE";
+const PID_FILE_ENV: &str = "VIZ_MOCK_ACP_PID_FILE";
 
 /// How earlier `echo-*` sessions can be restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct MockConfig {
     pub crash_on_open: Option<PathBuf>,
     /// Block the first config option update until `gate` exists.
     pub config_gate: Option<PathBuf>,
+    /// File that receives this process's PID on startup.
+    pub pid_file: Option<PathBuf>,
     /// Do not advertise or accept the ACP `systemPrompt`.
     pub no_system_prompt: bool,
 }
@@ -94,6 +97,9 @@ impl MockConfig {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
             config_gate: text(CONFIG_GATE_ENV)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            pid_file: text(PID_FILE_ENV)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
             no_system_prompt: args
@@ -150,6 +156,7 @@ mod tests {
                 ("VIZ_MOCK_ACP_ASK_ON_OPEN", "1"),
                 ("VIZ_MOCK_ACP_ASK_ON_LOAD", "1"),
                 ("VIZ_MOCK_ACP_PROMPT_LOG", "/tmp/prompts.jsonl"),
+                ("VIZ_MOCK_ACP_PID_FILE", "/tmp/pid"),
             ],
         );
         assert_eq!(
@@ -164,6 +171,7 @@ mod tests {
                 ask_on_load: true,
                 crash_on_open: None,
                 config_gate: None,
+                pid_file: Some(PathBuf::from("/tmp/pid")),
                 no_system_prompt: true,
             }
         );
