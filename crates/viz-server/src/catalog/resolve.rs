@@ -9,18 +9,14 @@ use viz_protocol::{
 
 use super::{
     HarnessEntry, ResolvedSettings, SettingsError, is_reserved_option, is_reserved_option_id,
-    model_option, thinking_option,
+    model_option,
 };
 
 /// Result of validating settings against one ready catalog entry.
 #[derive(Debug)]
 pub enum Resolution {
     Admitted(ResolvedSettings),
-    NeedsDiscovery {
-        harness_id: String,
-        model: String,
-        effective: ThreadSettings,
-    },
+    NeedsDiscovery { harness_id: String, model: String },
 }
 
 const RESERVED_OPTION_REASON: &str =
@@ -74,7 +70,6 @@ pub fn resolve_entry(
             return Ok(Resolution::NeedsDiscovery {
                 harness_id: harness_id.to_owned(),
                 model,
-                effective,
             });
         }
     }
@@ -128,22 +123,13 @@ fn populate_option_defaults(
 
 fn default_thinking(entry: &HarnessEntry, model: Option<&str>) -> Option<String> {
     let model = model?;
-    if entry
-        .default_model
-        .as_deref()
-        .is_some_and(|default| default != model)
-    {
-        return None;
-    }
-    let option = thinking_option(&entry.info.options)?;
-    let OptionKind::Select { value, .. } = &option.kind else {
-        return None;
-    };
+    let value = entry.model_default_thinking.get(model)?.clone();
     match entry.info.model_thinking.get(model) {
-        Some(Knowledge::Known(choices)) if choices.iter().any(|choice| choice.value == *value) => {
-            Some(value.clone())
+        Some(Knowledge::Known(choices)) if !choices.iter().any(|choice| choice.value == value) => {
+            None
         }
-        _ => None,
+        Some(Knowledge::Unsupported) => None,
+        _ => Some(value),
     }
 }
 
@@ -223,36 +209,6 @@ fn validate_options(
         }
     }
     Ok(())
-}
-
-pub fn validate_thinking_knowledge(
-    harness_id: &str,
-    model: &str,
-    thinking: &str,
-    knowledge: &Knowledge<Vec<OptionChoice>>,
-) -> Result<(), SettingsError> {
-    match knowledge {
-        Knowledge::Known(choices) => {
-            if choices.iter().any(|choice| choice.value == thinking) {
-                Ok(())
-            } else {
-                Err(invalid(
-                    "thinking",
-                    format!("unknown thinking level {thinking:?} for model {model:?}"),
-                    choice_values(choices),
-                ))
-            }
-        }
-        Knowledge::Unsupported => Err(invalid(
-            "thinking",
-            format!("model {model:?} does not offer thinking levels"),
-            Vec::new(),
-        )),
-        Knowledge::Unknown => Err(SettingsError::Unavailable {
-            harness: harness_id.to_owned(),
-            message: format!("could not discover thinking levels for model {model:?}"),
-        }),
-    }
 }
 
 fn current_select_value(option: &HarnessOption) -> Option<String> {

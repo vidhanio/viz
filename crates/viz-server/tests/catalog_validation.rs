@@ -452,6 +452,66 @@ async fn clearing_settings_restores_the_harness_default_on_a_warm_session() {
 }
 
 #[tokio::test]
+async fn clearing_thinking_restores_the_models_advertised_default_on_a_warm_session() {
+    let fixture = Fixture::new();
+    let echo = mock_acp_harness("echo", "Echo fixture", &[]);
+    fixture.configure(&[echo], "", FAST);
+    let (server, client) = fixture.start().await;
+    let detail = launch_ok(
+        &client,
+        launch_request(
+            &fixture.root,
+            Some("echo"),
+            ThreadSettings {
+                model: Some("deep".to_owned()),
+                thinking: Some("low".to_owned()),
+                ..ThreadSettings::default()
+            },
+            Some("settings"),
+            None,
+        ),
+    )
+    .await;
+    let thread_id = detail.summary.id.clone();
+    let first = detail.running_turn.expect("running turn");
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread_id, &first.id, 20_000).await),
+        "echo: mode=full-access model=deep thinking=low"
+    );
+    assert_eq!(
+        thread_detail(&client, &thread_id).await.presence,
+        viz_protocol::HarnessPresence::Ready
+    );
+    let cleared = rpc_ok(
+        &client,
+        Request::ThreadUpdate(methods::ThreadUpdate {
+            id: thread_id.clone(),
+            title: None,
+            archived: None,
+            unread: None,
+            harness: Patch::Unchanged,
+            settings: Some(ThreadSettings {
+                model: Some("deep".to_owned()),
+                thinking: None,
+                options: BTreeMap::new(),
+            }),
+        }),
+    )
+    .await;
+    let Response::Thread(cleared) = cleared else {
+        panic!("expected thread, got {cleared:?}");
+    };
+    assert_eq!(cleared.summary.settings.thinking, None);
+    let second = send_turn(&client, &thread_id, "settings", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread_id, &second.id, 20_000).await),
+        "echo: mode=full-access model=deep thinking=high",
+        "clearing thinking restores the model's advertised default on the warm session"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn metadata_only_update_skips_catalog_resolution() {
     let fixture = Fixture::new();
     let needs_auth = fixture.secret("needs-auth", "0");

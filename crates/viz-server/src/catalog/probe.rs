@@ -1,18 +1,19 @@
 //! Startup, refresh, and targeted probing for the harness catalog.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt as _, stream};
 use tokio::{sync::watch, time::Instant};
-use viz_acp::ProbeError;
+use viz_acp::{ProbeError, ThinkingProbe};
 use viz_protocol::{
     HarnessCapabilities, HarnessInfo, HarnessProbeState, Knowledge, OptionChoice, ThreadSettings,
 };
 
 use super::{
     HarnessCatalog, HarnessEntry, RefreshDone, RefreshResult, ResolvedSettings, SettingsError,
-    Slot, ThinkingSender, merge_model_thinking, offered_models,
-    resolve::{Resolution, invalid, resolve_entry, validate_thinking_knowledge},
+    Slot, ThinkingReceiver, ThinkingSender, merge_model_defaults, merge_model_thinking,
+    offered_models,
+    resolve::{Resolution, invalid, resolve_entry},
 };
 
 const PROBE_CONCURRENCY: usize = 2;
@@ -160,8 +161,7 @@ impl HarnessCatalog {
             result
         };
         if let Some(tx) = spawn {
-            let epoch = slot.state.borrow().epoch;
-            Self::mark_probing(&slot);
+            let epoch = Self::mark_probing(&slot);
             let catalog = self.clone();
             let id = id.to_owned();
             let slot = Arc::clone(&slot);
@@ -179,12 +179,15 @@ impl HarnessCatalog {
         }
     }
 
-    fn mark_probing(slot: &Arc<Slot>) {
+    fn mark_probing(slot: &Arc<Slot>) -> u64 {
+        let mut epoch = 0;
         slot.state.send_modify(|entry| {
             if !matches!(entry.info.probe_state, HarnessProbeState::Probing) {
                 entry.info.probe_state = HarnessProbeState::Probing;
             }
+            epoch = entry.epoch;
         });
+        epoch
     }
 
     async fn run_probe_task(
@@ -231,6 +234,15 @@ impl HarnessCatalog {
                     let previous = std::mem::take(&mut entry.info.model_thinking);
                     entry.info.model_thinking =
                         merge_model_thinking(&previous, snapshot.model_thinking, &offered);
+                    let mut fresh_defaults = BTreeMap::new();
+                    if let (Some(model), Some(thinking)) =
+                        (&snapshot.default_model, &snapshot.default_thinking)
+                    {
+                        let _previous = fresh_defaults.insert(model.clone(), thinking.clone());
+                    }
+                    let previous_defaults = std::mem::take(&mut entry.model_default_thinking);
+                    entry.model_default_thinking =
+                        merge_model_defaults(&previous_defaults, fresh_defaults, &offered);
                     entry.info.capabilities = snapshot.capabilities;
                     entry.info.options = snapshot.options;
                     entry.info.commands = snapshot.commands;
@@ -246,6 +258,7 @@ impl HarnessCatalog {
                         entry.info.commands.clear();
                         entry.info.capabilities = HarnessCapabilities::default();
                         entry.info.model_thinking.clear();
+                        entry.model_default_thinking.clear();
                         entry.default_model = None;
                     }
                 }
@@ -262,7 +275,7 @@ impl HarnessCatalog {
         &self,
         harness_id: &str,
         model: &str,
-    ) -> Result<Knowledge<Vec<OptionChoice>>, ProbeError> {
+    ) -> Result<ThinkingProbe, ProbeError> {
         let Some(slot) = self.inner.harnesses.get(harness_id) else {
             return Err(ProbeError::Unavailable(format!(
                 "unknown harness {harness_id:?}"
@@ -273,7 +286,8 @@ impl HarnessCatalog {
         let processes = self.inner.processes.clone();
         let cancel = self.inner.cancel.clone();
         let settle = self.inner.timing.probe_settle;
-        viz_acp::probe_model_thinking(&config, &cwd, &processes, model, settle, &cancel).await
+        viz_acp::probe_model_thinking_details(&config, &cwd, &processes, model, settle, &cancel)
+            .await
     }
 }
 
@@ -293,6 +307,33 @@ impl HarnessCatalog {
         desired: &ThreadSettings,
     ) -> Result<ResolvedSettings, SettingsError> {
         let harness_id = self.select_harness(harness)?;
+        let deadline = Instant::now() + self.inner.timing.admission_wait;
+        self.resolve_selected(harness_id, desired, deadline).await
+    }
+
+    /// Resolves and validates `desired` settings within an absolute
+    /// `deadline`, used by startup paths such as bot home admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::resolve`], plus
+    /// [`SettingsError::Discovering`] when the deadline expires.
+    pub async fn resolve_before(
+        &self,
+        harness: Option<&str>,
+        desired: &ThreadSettings,
+        deadline: Instant,
+    ) -> Result<ResolvedSettings, SettingsError> {
+        let harness_id = self.select_harness(harness)?;
+        self.resolve_selected(harness_id, desired, deadline).await
+    }
+
+    async fn resolve_selected(
+        &self,
+        harness_id: String,
+        desired: &ThreadSettings,
+        deadline: Instant,
+    ) -> Result<ResolvedSettings, SettingsError> {
         let slot = self.inner.harnesses.get(&harness_id).ok_or_else(|| {
             invalid(
                 "harness",
@@ -306,30 +347,24 @@ impl HarnessCatalog {
             .get(&harness_id)
             .map(|config| config.settings.clone())
             .unwrap_or_default();
-        let entry = self.wait_ready(&harness_id, slot).await?;
+        let entry = self.wait_ready(&harness_id, slot, deadline).await?;
         match resolve_entry(&harness_id, &defaults, &entry, desired)? {
             Resolution::Admitted(resolved) => Ok(resolved),
             Resolution::NeedsDiscovery {
                 harness_id, model, ..
             } => {
-                let knowledge = self.discover_thinking(&harness_id, &model).await?;
-                let current = self.wait_ready(&harness_id, slot).await?;
+                let _knowledge = self
+                    .discover_thinking(&harness_id, &model, deadline)
+                    .await?;
+                let current = self.wait_ready(&harness_id, slot, deadline).await?;
                 match resolve_entry(&harness_id, &defaults, &current, desired)? {
                     Resolution::Admitted(resolved) => Ok(resolved),
-                    Resolution::NeedsDiscovery {
-                        harness_id,
-                        model,
-                        effective,
-                    } => {
-                        let thinking = effective.thinking.as_deref().ok_or_else(|| {
-                            SettingsError::Unavailable {
-                                harness: harness_id.clone(),
-                                message: "thinking discovery requested without a thinking level"
-                                    .to_owned(),
-                            }
-                        })?;
-                        validate_thinking_knowledge(&harness_id, &model, thinking, &knowledge)?;
-                        Ok(ResolvedSettings::new(harness_id, effective))
+                    Resolution::NeedsDiscovery { harness_id, .. } => {
+                        Err(SettingsError::Retryable {
+                            harness: harness_id,
+                            message: "harness catalog changed during thinking discovery; retry"
+                                .to_owned(),
+                        })
                     }
                 }
             }
@@ -362,9 +397,9 @@ impl HarnessCatalog {
         &self,
         harness_id: &str,
         slot: &Arc<Slot>,
+        deadline: Instant,
     ) -> Result<HarnessEntry, SettingsError> {
         let mut rx = slot.state.subscribe();
-        let deadline = Instant::now() + self.inner.timing.admission_wait;
         loop {
             let entry = rx.borrow_and_update().clone();
             match &entry.info.probe_state {
@@ -411,6 +446,7 @@ impl HarnessCatalog {
         &self,
         harness_id: &str,
         model: &str,
+        deadline: Instant,
     ) -> Result<Knowledge<Vec<OptionChoice>>, SettingsError> {
         let key = (harness_id.to_owned(), model.to_owned());
         let rx = {
@@ -427,6 +463,11 @@ impl HarnessCatalog {
                     return Ok(knowledge.clone());
                 }
             }
+            if deadline <= Instant::now() {
+                return Err(SettingsError::Discovering {
+                    harness: harness_id.to_owned(),
+                });
+            }
             let existing = thinking.get(&key).cloned();
             let rx = existing.unwrap_or_else(|| {
                 let (tx, rx) = watch::channel(None);
@@ -442,12 +483,20 @@ impl HarnessCatalog {
             drop(thinking);
             rx
         };
-        let mut rx = rx;
+        self.wait_thinking_flight(harness_id, rx, deadline).await
+    }
+
+    async fn wait_thinking_flight(
+        &self,
+        harness_id: &str,
+        mut rx: ThinkingReceiver,
+        deadline: Instant,
+    ) -> Result<Knowledge<Vec<OptionChoice>>, SettingsError> {
         loop {
             let value = rx.borrow_and_update().clone();
             if let Some(result) = value {
                 return match result {
-                    Ok(knowledge) => Ok(knowledge),
+                    Ok(probe) => Ok(probe.knowledge),
                     Err(ProbeError::NeedsAuth(message)) => Err(SettingsError::NeedsAuth {
                         harness: harness_id.to_owned(),
                         message,
@@ -462,11 +511,25 @@ impl HarnessCatalog {
                     }),
                 };
             }
-            if rx.changed().await.is_err() {
-                return Err(SettingsError::Unavailable {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SettingsError::Discovering {
                     harness: harness_id.to_owned(),
-                    message: "targeted thinking probe ended unexpectedly".to_owned(),
                 });
+            }
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    return Err(SettingsError::Unavailable {
+                        harness: harness_id.to_owned(),
+                        message: "targeted thinking probe ended unexpectedly".to_owned(),
+                    });
+                }
+                Err(_) => {
+                    return Err(SettingsError::Discovering {
+                        harness: harness_id.to_owned(),
+                    });
+                }
             }
         }
     }
@@ -484,8 +547,8 @@ impl HarnessCatalog {
             .get(&harness_id)
             .map_or(0, |slot| slot.state.borrow().epoch);
         let result = self.probe_model_thinking(&harness_id, &model).await;
-        if let Ok(knowledge) = &result {
-            self.apply_model_thinking(&harness_id, &model, knowledge.clone(), epoch);
+        if let Ok(probe) = &result {
+            self.apply_model_thinking(&harness_id, &model, probe, epoch);
         }
         {
             let mut thinking = self

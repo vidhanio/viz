@@ -578,10 +578,11 @@ async fn live_observation_merges_without_replacing_options_and_races_refresh() {
     // Start a refresh while the live session is blocked on a config mutation,
     // then hold the refresh probe on its gate so the live options update
     // lands while the probe is in flight.
+    let spawns_before_refresh = model_log_lines(&spawn_log).len();
     fs::write(&gate, "hold").expect("hold refresh probe");
     let refresh_client = client.clone();
     let refresh = tokio::spawn(async move { refresh_client.call(methods::HarnessesRefresh).await });
-    wait_for_log_line(&spawn_log, 2).await;
+    wait_for_log_line(&spawn_log, spawns_before_refresh + 1).await;
     fs::write(&config_gate, "").expect("release live config mutation");
     assert_eq!(
         common::completed_answer_from(wait_turn(&client, &warm_id, &second.id, 20_000).await),
@@ -807,6 +808,133 @@ async fn loud_live_reconcile_failure_on_rejected_option_fails_turn() {
     assert!(matches!(
         find_harness(&snapshot.harnesses, "echo").probe_state,
         HarnessProbeState::Stale { .. }
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_probing_bot_home_respects_boot_grace_budget() {
+    let fixture = Fixture::new();
+    let open_gate = fixture.root.join("open-gate");
+    let open_gate_value = fixture.secret("open-gate-path", &open_gate.to_string_lossy());
+    let echo = mock_acp_harness("echo", "Slow fixture", &[]);
+    let env = Fixture::env_block(
+        "echo",
+        &[("VIZ_MOCK_ACP_NEW_SESSION_GATE", &open_gate_value)],
+    );
+    fixture.configure(
+        &[echo],
+        &env,
+        Timing {
+            boot_grace_ms: 100,
+            harness_wait_ms: 5_000,
+            probe_settle_ms: 20,
+        },
+    );
+    let mut config = fs::read_to_string(&fixture.config).expect("read config");
+    config.push_str("[bots.ghost]\nharness = \"echo\"\n");
+    fs::write(&fixture.config, config).expect("write bot config");
+
+    let server = tokio::time::timeout(Duration::from_secs(1), fixture.start_server())
+        .await
+        .expect("bot startup stays inside the boot grace budget");
+    let client = fixture.connect().await;
+    let snapshot = workspace_snapshot(&client).await;
+    assert_eq!(
+        snapshot
+            .threads
+            .iter()
+            .filter(|thread| thread.bot.as_deref() == Some("ghost"))
+            .count(),
+        0,
+        "a still-probing bot creates no home thread row"
+    );
+    assert!(
+        snapshot.bots.iter().all(|bot| bot.handle != "ghost"),
+        "a still-probing bot is skipped: {:?}",
+        snapshot.bots
+    );
+    assert!(
+        !fixture.state.join("bots/ghost").exists(),
+        "a still-probing bot creates no unvalidated home directory"
+    );
+    fs::write(&open_gate, "").expect("release startup probe");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn epoch_discarded_thinking_discovery_is_not_minted_as_resolved_settings() {
+    let fixture = Fixture::new();
+    let config_gate = fixture.root.join("config-gate");
+    let config_gate_value = fixture.secret("config-gate-path", &config_gate.to_string_lossy());
+    let echo = mock_acp_harness("echo", "Echo fixture", &[]);
+    let env = Fixture::env_block("echo", &[("VIZ_MOCK_ACP_CONFIG_GATE", &config_gate_value)]);
+    fixture.configure(&[echo], &env, FAST);
+    let (server, client) = fixture.start().await;
+    let settings = ThreadSettings {
+        model: Some("deep".to_owned()),
+        thinking: Some("high".to_owned()),
+        ..ThreadSettings::default()
+    };
+    let launch_client = client.clone();
+    let launch_settings = settings.clone();
+    let launch_root = fixture.root.clone();
+    let launch = tokio::spawn(async move {
+        launch_client
+            .call(launch_request(
+                &launch_root,
+                Some("echo"),
+                launch_settings,
+                None,
+                None,
+            ))
+            .await
+    });
+    wait_for_file(
+        &PathBuf::from(format!("{}.started", config_gate.display())),
+        Duration::from_secs(5),
+    )
+    .await;
+    rpc_ok(
+        &client,
+        Request::HarnessesRefresh(methods::HarnessesRefresh),
+    )
+    .await;
+    fs::write(&config_gate, "").expect("release targeted probe switch");
+    let error = launch
+        .await
+        .expect("join launch")
+        .expect_err("stale discovery must not mint settings");
+    let viz_rpc::Error::Rpc(error) = error else {
+        panic!("expected RPC error, got {error:?}");
+    };
+    assert_eq!(error.code, ErrorCode::Unavailable, "{error}");
+    assert!(
+        error.message.contains("catalog changed") && error.message.contains("retry"),
+        "{}",
+        error.message
+    );
+    let after_failure = workspace_snapshot(&client).await;
+    assert_eq!(after_failure.threads.len(), 0);
+    assert!(
+        !find_harness(&after_failure.harnesses, "echo")
+            .model_thinking
+            .contains_key("deep")
+    );
+
+    let retried = launch_ok(
+        &client,
+        launch_request(&fixture.root, Some("echo"), settings, None, None),
+    )
+    .await;
+    assert_eq!(retried.summary.settings.model.as_deref(), Some("deep"));
+    let after_retry = workspace_snapshot(&client).await;
+    assert_eq!(after_retry.threads.len(), 1);
+    assert!(matches!(
+        find_harness(&after_retry.harnesses, "echo")
+            .model_thinking
+            .get("deep"),
+        Some(Knowledge::Known(_))
     ));
     server.shutdown().await;
 }

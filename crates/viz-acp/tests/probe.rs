@@ -9,7 +9,10 @@ use std::{
 
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
-use viz_acp::{HarnessConfig, ProbeError, ProcessTracker, probe_harness, probe_model_thinking};
+use viz_acp::{
+    HarnessConfig, ProbeError, ProcessTracker, probe_harness, probe_model_thinking,
+    probe_model_thinking_details,
+};
 use viz_protocol::{HarnessCapabilities, Knowledge, OptionCategory, OptionKind, ThreadSettings};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -153,15 +156,16 @@ async fn probe_model_thinking_restores_the_original_model_on_success_and_error()
     let tracker = ProcessTracker::new();
     let cancel = CancellationToken::new();
 
-    let knowledge = tokio::time::timeout(
+    let probe = tokio::time::timeout(
         PATIENCE,
-        probe_model_thinking(&config, cwd.path(), &tracker, "deep", SETTLE, &cancel),
+        probe_model_thinking_details(&config, cwd.path(), &tracker, "deep", SETTLE, &cancel),
     )
     .await
     .expect("probe before timeout")
     .expect("deep probe succeeds");
-    let Knowledge::Known(choices) = knowledge else {
-        panic!("expected known deep thinking choices, got {knowledge:?}");
+    assert_eq!(probe.default_thinking.as_deref(), Some("high"));
+    let Knowledge::Known(choices) = probe.knowledge else {
+        panic!("expected known deep thinking choices, got {probe:?}");
     };
     let values: Vec<&str> = choices.iter().map(|choice| choice.value.as_str()).collect();
     assert_eq!(values, ["low", "high"]);

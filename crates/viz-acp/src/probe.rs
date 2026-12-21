@@ -56,8 +56,20 @@ pub struct ProbeSnapshot {
     pub commands: Vec<SlashCommand>,
     /// Active model reported by the initial session, when one is advertised.
     pub default_model: Option<String>,
+    /// Advertised default thinking value for the default model, if any.
+    pub default_thinking: Option<String>,
     /// What is known about the default model's thinking choices.
     pub model_thinking: BTreeMap<String, Knowledge<Vec<OptionChoice>>>,
+}
+
+/// One targeted model-thinking probe result, including the model's advertised
+/// default thinking value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingProbe {
+    /// Discovered thinking choices for the model.
+    pub knowledge: Knowledge<Vec<OptionChoice>>,
+    /// The model's advertised default thinking value, if it offers one.
+    pub default_thinking: Option<String>,
 }
 
 /// Why a probe could not learn the requested catalog facts.
@@ -410,16 +422,28 @@ fn default_model(options: &[HarnessOption]) -> Option<String> {
     })
 }
 
-fn thinking_knowledge(options: &[HarnessOption]) -> Knowledge<Vec<OptionChoice>> {
-    let Some(option) = options.iter().find(|option| {
+fn thinking_option(options: &[HarnessOption]) -> Option<&HarnessOption> {
+    options.iter().find(|option| {
         option.category == Some(OptionCategory::ThoughtLevel)
             || (option.category.is_none() && THINKING_IDS.contains(&option.id.as_str()))
-    }) else {
+    })
+}
+
+fn thinking_knowledge(options: &[HarnessOption]) -> Knowledge<Vec<OptionChoice>> {
+    let Some(option) = thinking_option(options) else {
         return Knowledge::Unsupported;
     };
     match &option.kind {
         OptionKind::Select { choices, .. } => Knowledge::Known(choices.clone()),
         OptionKind::Boolean { .. } => Knowledge::Unsupported,
+    }
+}
+
+fn thinking_default(options: &[HarnessOption]) -> Option<String> {
+    let option = thinking_option(options)?;
+    match &option.kind {
+        OptionKind::Select { value, .. } => Some(value.clone()),
+        OptionKind::Boolean { .. } => None,
     }
 }
 
@@ -531,6 +555,9 @@ async fn probe_harness_inner(
     let options: Vec<HarnessOption> = raw_options.iter().map(ToViz::to_viz).collect();
     let commands: Vec<SlashCommand> = raw_commands.iter().map(ToViz::to_viz).collect();
     let default_model = default_model(&options);
+    let default_thinking = default_model
+        .as_ref()
+        .and_then(|_| thinking_default(&options));
     let mut model_thinking = BTreeMap::new();
     if let Some(model) = &default_model {
         model_thinking.insert(model.clone(), thinking_knowledge(&options));
@@ -540,6 +567,7 @@ async fn probe_harness_inner(
         options,
         commands,
         default_model,
+        default_thinking,
         model_thinking,
     })
 }
@@ -584,14 +612,14 @@ async fn restore_model(
     clippy::too_many_arguments,
     reason = "a probe identifies its harness config, directory, process tracker, model, settle window, and cancellation token"
 )]
-pub async fn probe_model_thinking(
+pub async fn probe_model_thinking_details(
     config: &HarnessConfig,
     cwd: &Path,
     tracker: &ProcessTracker,
     model: &str,
     settle_window: Duration,
     cancel: &CancellationToken,
-) -> Result<Knowledge<Vec<OptionChoice>>, ProbeError> {
+) -> Result<ThinkingProbe, ProbeError> {
     let config = config.clone();
     let cwd = cwd.to_path_buf();
     let tracker = tracker.clone();
@@ -638,6 +666,31 @@ pub async fn probe_model_thinking(
     }
 }
 
+/// Discovers the thinking choices of `model`, restoring the original model
+/// before closing.
+///
+/// # Errors
+///
+/// Returns [`ProbeError::NeedsAuth`] when the harness requires sign-in,
+/// [`ProbeError::Retryable`] when the harness did not activate `model`, and
+/// [`ProbeError::Unavailable`] when it cannot start or complete the probe.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a probe identifies its harness config, directory, process tracker, model, settle window, and cancellation token"
+)]
+pub async fn probe_model_thinking(
+    config: &HarnessConfig,
+    cwd: &Path,
+    tracker: &ProcessTracker,
+    model: &str,
+    settle_window: Duration,
+    cancel: &CancellationToken,
+) -> Result<Knowledge<Vec<OptionChoice>>, ProbeError> {
+    probe_model_thinking_details(config, cwd, tracker, model, settle_window, cancel)
+        .await
+        .map(|probe| probe.knowledge)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "discovery threads the live probe, model, timing, cancellation, and restoration state"
@@ -649,7 +702,7 @@ async fn discover_model_thinking(
     settle_window: Duration,
     cancel: &CancellationToken,
     restore: &mut Option<(String, String)>,
-) -> Result<Knowledge<Vec<OptionChoice>>, ProbeError> {
+) -> Result<ThinkingProbe, ProbeError> {
     let (_, capabilities) = cancellable(cancel, initialize(probe)).await??;
     probe.delete_session = capabilities.delete_session;
     let response = cancellable(
@@ -700,5 +753,8 @@ async fn discover_model_thinking(
         )));
     }
     let options: Vec<HarnessOption> = raw_options.iter().map(ToViz::to_viz).collect();
-    Ok(thinking_knowledge(&options))
+    Ok(ThinkingProbe {
+        knowledge: thinking_knowledge(&options),
+        default_thinking: thinking_default(&options),
+    })
 }

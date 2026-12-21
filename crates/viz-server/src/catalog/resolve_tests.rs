@@ -85,6 +85,7 @@ fn entry() -> HarnessEntry {
             ]),
         },
         default_model: Some("echo".to_owned()),
+        model_default_thinking: BTreeMap::new(),
         has_ready: true,
         epoch: 0,
     }
@@ -199,6 +200,9 @@ fn advertised_default_thinking_is_materialized_when_applicable() {
         "deep".to_owned(),
         Knowledge::Known(vec![choice("low"), choice("high")]),
     )]);
+    entry
+        .model_default_thinking
+        .insert("deep".to_owned(), "high".to_owned());
     let Resolution::Admitted(resolved) = resolve_entry(
         "echo",
         &ThreadSettings::default(),
@@ -211,6 +215,17 @@ fn advertised_default_thinking_is_materialized_when_applicable() {
     assert_eq!(resolved.settings().model.as_deref(), Some("deep"));
     assert_eq!(resolved.settings().thinking.as_deref(), Some("high"));
     assert!(!resolved.settings().options.contains_key("effort"));
+
+    entry.default_model = Some("echo".to_owned());
+    let desired = settings(Some("deep"), None, BTreeMap::new());
+    let Resolution::Admitted(cleared) =
+        resolve_entry("echo", &ThreadSettings::default(), &entry, &desired)
+            .expect("non-default model thinking default is admitted")
+    else {
+        panic!("expected admitted settings");
+    };
+    assert_eq!(cleared.settings().model.as_deref(), Some("deep"));
+    assert_eq!(cleared.settings().thinking.as_deref(), Some("high"));
 }
 
 #[test]
@@ -300,14 +315,9 @@ fn unknown_thinking_requests_targeted_discovery() {
     )
     .expect("unknown thinking needs discovery")
     {
-        Resolution::NeedsDiscovery {
-            harness_id,
-            model,
-            effective,
-        } => {
+        Resolution::NeedsDiscovery { harness_id, model } => {
             assert_eq!(harness_id, "echo");
             assert_eq!(model, "deep");
-            assert_eq!(effective.thinking.as_deref(), Some("high"));
         }
         Resolution::Admitted(_) => panic!("expected discovery"),
     }

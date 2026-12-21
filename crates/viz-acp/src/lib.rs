@@ -15,7 +15,10 @@ pub use crate::{
     adapter::{Events, HarnessEvent},
     error::{Error, ReconcileError},
     harness::{HarnessConfig, INHERITED_ENV, ProcessTracker},
-    probe::{ProbeError, ProbeSnapshot, probe_harness, probe_model_thinking},
+    probe::{
+        ProbeError, ProbeSnapshot, ThinkingProbe, probe_harness, probe_model_thinking,
+        probe_model_thinking_details,
+    },
     question::{InvalidAnswer, PendingQuestion},
     session::{Attachment, PromptInput, Session, SessionSetup},
     turn::{CancelMode, TurnEnd},

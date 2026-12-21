@@ -169,6 +169,7 @@ impl Server {
         let cleanup_tasks = tasks.clone();
         let cleanup_processes = processes.clone();
         let started: Result<Self, ServeError> = async move {
+            let startup_deadline = tokio::time::Instant::now() + timing.boot_grace;
             catalog.wait_for_startup(timing.boot_grace).await;
             let store = Store::open(state_dir.join("viz.sqlite")).await?;
             let interrupted = store.mark_running_interrupted().await?;
@@ -184,7 +185,7 @@ impl Server {
             worktrees.sweep(&store.list_threads().await?).await;
             let (bus, lifecycle) = ThreadBus::new();
             let (bots, discord_replies) =
-                Bots::open(config, &state, store.clone(), &catalog).await?;
+                Bots::open(config, &state, store.clone(), &catalog, startup_deadline).await?;
             let threads = Threads::new(
                 store.clone(),
                 ThreadsConfig {

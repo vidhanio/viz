@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_config::{ConfigRoot, StateRoot};
 use viz_protocol::{BotInfo, ThreadId, Timer, TurnId, TurnOutcome};
@@ -76,7 +76,7 @@ pub struct Bots {
     root: ConfigRoot,
     store: Store,
     replies: mpsc::Sender<DiscordReply>,
-    timer_origin: tokio::time::Instant,
+    timer_origin: Instant,
 }
 
 impl Bots {
@@ -96,6 +96,7 @@ impl Bots {
         state: &StateRoot,
         store: Store,
         catalog: &HarnessCatalog,
+        startup_deadline: Instant,
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         let root = ConfigRoot::resolve(explicit)?;
@@ -117,7 +118,11 @@ impl Bots {
                 summary.id.clone()
             } else {
                 match catalog
-                    .resolve(declaration.harness.as_deref(), &declaration.settings)
+                    .resolve_before(
+                        declaration.harness.as_deref(),
+                        &declaration.settings,
+                        startup_deadline,
+                    )
                     .await
                 {
                     Ok(_resolved) => {}
@@ -172,7 +177,7 @@ impl Bots {
             root,
             store,
             replies,
-            timer_origin: tokio::time::Instant::now(),
+            timer_origin: Instant::now(),
         };
         sync_schedules(&bots.store, &declarations, &active_handles, now_ms()).await?;
         Ok((bots, events))
