@@ -83,6 +83,13 @@ pub struct ProcessIdentity {
     start_time: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ownership {
+    Owned,
+    Exited,
+    Mismatch,
+}
+
 impl ProcessIdentity {
     /// Captures `pid` and its process start time.
     ///
@@ -117,7 +124,16 @@ impl ProcessIdentity {
     /// references `config_path`.
     #[must_use]
     pub fn matches_config(self, config_path: &Path) -> bool {
-        self.is_alive() && cmdline_has_arg(self.pid, config_path)
+        self.ownership(config_path) == Ownership::Owned
+    }
+
+    fn ownership(self, config_path: &Path) -> Ownership {
+        match process_start_time(self.pid) {
+            None => Ownership::Exited,
+            Some(start_time) if start_time != self.start_time => Ownership::Mismatch,
+            Some(_) if !cmdline_has_arg(self.pid, config_path) => Ownership::Mismatch,
+            Some(_) => Ownership::Owned,
+        }
     }
 
     /// Writes `pid` and start time as two lines to `path`.
@@ -246,30 +262,48 @@ pub fn signal_process(pid: u32, signal: TerminationSignal) -> Result<()> {
 /// # Errors
 /// Returns an error if the process group survives `SIGKILL`.
 pub fn stop_process(identity: ProcessIdentity, config_path: &Path, grace: Duration) -> Result<()> {
-    if !identity.matches_config(config_path) {
+    if identity.ownership(config_path) != Ownership::Owned {
         return Ok(());
     }
     let _ignored = send_group_signal(identity.pid, libc::SIGTERM);
     let deadline = Instant::now() + grace;
-    while identity.matches_config(config_path) {
-        if Instant::now() >= deadline {
-            if identity.matches_config(config_path) {
-                let _ignored = send_group_signal(identity.pid, libc::SIGKILL);
-                let kill_deadline = Instant::now() + Duration::from_secs(2);
-                while identity.matches_config(config_path) && Instant::now() < kill_deadline {
-                    thread::sleep(Duration::from_millis(25));
+    let mut confirmed_exit = false;
+    loop {
+        match identity.ownership(config_path) {
+            Ownership::Owned => {
+                if Instant::now() >= deadline {
+                    break;
                 }
+                thread::sleep(Duration::from_millis(25));
             }
-            if identity.matches_config(config_path) {
+            Ownership::Exited => {
+                confirmed_exit = true;
+                break;
+            }
+            Ownership::Mismatch => break,
+        }
+    }
+    if identity.ownership(config_path) == Ownership::Owned {
+        // Re-verified owned immediately before escalating to SIGKILL.
+        let _ignored = send_group_signal(identity.pid, libc::SIGKILL);
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while identity.ownership(config_path) == Ownership::Owned && Instant::now() < kill_deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+        }
+        match identity.ownership(config_path) {
+            Ownership::Owned => {
                 bail!("process group {} did not exit after SIGKILL", identity.pid);
             }
-            break;
+            Ownership::Exited => confirmed_exit = true,
+            Ownership::Mismatch => {}
         }
-        thread::sleep(Duration::from_millis(25));
     }
-    // Best-effort group kill so descendants in the daemon's process group do
-    // not linger after the leader exits; ESRCH means the group is already gone.
-    let _ignored = send_group_signal(identity.pid, libc::SIGKILL);
+    if confirmed_exit {
+        // Best-effort group kill so descendants in the confirmed owned
+        // daemon's process group do not linger after the leader exits.
+        let _ignored = send_group_signal(identity.pid, libc::SIGKILL);
+    }
     Ok(())
 }
 
