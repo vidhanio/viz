@@ -8,7 +8,7 @@ use support::{ServerData, TestServer, fast_options, sample_thread, sample_turn};
 use tokio::sync::{mpsc, watch};
 use viz_client::{
     Drafts, PromptSubmission, WorkspaceClient,
-    protocol::{Request, RpcError, ThreadId, TurnId, TurnStatus, methods},
+    protocol::{Request, RpcError, SendOutcome, ThreadId, TurnId, TurnStatus, methods},
 };
 use viz_config::StateRoot;
 
@@ -128,15 +128,15 @@ async fn send_draft_failure_preserves_and_success_clears() {
     assert!(drafts.path(&thread.id).exists());
     assert_eq!(sent_texts(&mut log_rx), vec!["fix bug".to_owned()]);
 
-    let turn = sample_turn(&thread.id, TurnId::new(), 1, TurnStatus::Queued, "fix bug");
+    let turn = sample_turn(&thread.id, TurnId::new(), 1, TurnStatus::Running, "fix bug");
     let mut success = data;
-    success.send_result = Ok(turn.clone());
+    success.send_result = Ok(SendOutcome::Started(turn.clone()));
     server.update(success);
     let sent = client
         .send_draft(&drafts, PromptSubmission::new(thread.id.clone(), "fix bug"))
         .await
         .expect("send succeeds");
-    assert_eq!(sent.turn, turn);
+    assert_eq!(sent.outcome, SendOutcome::Started(turn));
     assert!(sent.clear_error.is_none());
     assert_eq!(drafts.get(&thread.id).await.expect("get cleared"), None);
     assert!(!drafts.path(&thread.id).exists());
@@ -153,13 +153,13 @@ async fn send_draft_keeps_newer_edit_during_pending_send() {
     let (gate_tx, gate_rx) = watch::channel(false);
     let mut data = ServerData::new(thread.clone());
     data.send_gate = Some(gate_rx);
-    data.send_result = Ok(sample_turn(
+    data.send_result = Ok(SendOutcome::Started(sample_turn(
         &thread.id,
         TurnId::new(),
         1,
-        TurnStatus::Queued,
+        TurnStatus::Running,
         "original",
-    ));
+    )));
     let (log_tx, mut log_rx) = mpsc::unbounded_channel();
     data.log = Some(log_tx);
     let server = TestServer::start(data);
@@ -191,13 +191,13 @@ async fn send_draft_keeps_newer_edit_during_pending_send() {
 async fn captured_text_is_sent_and_only_matching_draft_is_cleared() {
     let thread = sample_thread(ThreadId::new(), "Draft target");
     let mut data = ServerData::new(thread.clone());
-    data.send_result = Ok(sample_turn(
+    data.send_result = Ok(SendOutcome::Started(sample_turn(
         &thread.id,
         TurnId::new(),
         1,
-        TurnStatus::Queued,
+        TurnStatus::Running,
         "captured",
-    ));
+    )));
     let (log_tx, mut log_rx) = mpsc::unbounded_channel();
     data.log = Some(log_tx);
     let server = TestServer::start(data);
@@ -254,13 +254,13 @@ async fn send_draft_surfaces_clear_error_after_acceptance() {
     let (gate_tx, gate_rx) = watch::channel(false);
     let mut data = ServerData::new(thread.clone());
     data.send_gate = Some(gate_rx);
-    data.send_result = Ok(sample_turn(
+    data.send_result = Ok(SendOutcome::Started(sample_turn(
         &thread.id,
         TurnId::new(),
         1,
-        TurnStatus::Queued,
+        TurnStatus::Running,
         "original",
-    ));
+    )));
     let (log_tx, mut log_rx) = mpsc::unbounded_channel();
     data.log = Some(log_tx);
     let server = TestServer::start(data);

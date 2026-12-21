@@ -12,12 +12,12 @@ mod common;
 use std::{collections::BTreeMap, fs, time::Duration};
 
 use common::{
-    Daemon, echo_harness, launch, rpc_err, rpc_ok, send_turn, thread_detail, wait_for_file,
-    wait_turn,
+    Daemon, echo_harness, entries, launch, rpc_err, rpc_ok, send_turn, thread_detail,
+    wait_for_file, wait_turn,
 };
 use viz_protocol::{
-    ErrorCode, Event, NoticeLevel, Patch, Question, QuestionAnswer, Request, Response, ThreadEvent,
-    ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome, methods,
+    ErrorCode, Event, NoticeLevel, Patch, Question, QuestionAnswer, Request, Response, SendOutcome,
+    ThreadEvent, ThreadStatus, TurnOutcome, TurnStatus, WaitOutcome, methods,
 };
 
 fn waiting_question(outcome: WaitOutcome) -> Question {
@@ -338,7 +338,7 @@ async fn durable_prompt_entry_failure_prevents_submission() {
 }
 
 #[tokio::test]
-async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successor_queued() {
+async fn durable_terminal_finish_failure_reports_notice_and_halts() {
     let daemon = Daemon::new(&echo_harness(""));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work");
@@ -377,8 +377,19 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
     )
     .await;
     wait_for_file(&started, Duration::from_secs(10)).await;
-    let successor = send_turn(&client, &thread, "successor", Vec::new()).await;
-    assert_eq!(successor.status, TurnStatus::Queued);
+    let steering = rpc_ok(
+        &client,
+        Request::ThreadSend(methods::ThreadSend {
+            id: thread.clone(),
+            text: "successor".to_owned(),
+            attachments: Vec::new(),
+            turn_id: None,
+        }),
+    )
+    .await;
+    let Response::Send(SendOutcome::Steering { .. }) = steering else {
+        panic!("expected steering outcome: {steering:?}");
+    };
     fs::write(&gate, "go").expect("release held turn");
     let error = rpc_err(
         &client,
@@ -395,12 +406,17 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
     let running = detail.running_turn.expect("failed finish stays running");
     assert_eq!(running.id, held.id);
     assert_eq!(running.status, TurnStatus::Running);
-    let queued = detail
-        .queued_turns
-        .iter()
-        .find(|turn| turn.id == successor.id)
-        .expect("successor stays queued");
-    assert_eq!(queued.status, TurnStatus::Queued);
+    assert_eq!(detail.summary.status, ThreadStatus::Error);
+    assert!(
+        entries(&client, &thread)
+            .await
+            .iter()
+            .all(|entry| !matches!(
+                &entry.data,
+                viz_protocol::EntryData::Prompt { text, .. } if text == "successor"
+            )),
+        "a pending steer is not persisted when the active finish fails"
+    );
 
     let mut saw_notice = false;
     let mut terminal_upsert = false;
@@ -422,9 +438,7 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
             Event::Thread {
                 change: ThreadEvent::TurnUpserted { turn },
                 ..
-            } if turn.thread_id == thread
-                && !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) =>
-            {
+            } if turn.thread_id == thread && !matches!(turn.status, TurnStatus::Running) => {
                 terminal_upsert = true;
             }
             _ => {}
@@ -436,7 +450,7 @@ async fn durable_terminal_finish_failure_reports_notice_halts_and_keeps_successo
             ..
         } = event
             && turn.thread_id == thread
-            && !matches!(turn.status, TurnStatus::Queued | TurnStatus::Running)
+            && !matches!(turn.status, TurnStatus::Running)
         {
             terminal_upsert = true;
         }

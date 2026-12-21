@@ -1,6 +1,6 @@
 //! Tool-call, content, and streaming updates reported by the mock harness.
 
-use std::{fs, thread, time::Duration};
+use std::{fs, path::Path, thread, time::Duration};
 
 use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandsUpdate, CompactionStatus, CompactionUpdate, Content,
@@ -24,7 +24,7 @@ use crate::rpc::{Connection, PollOutcome};
 /// Returns an internal error when stdin closes or polling fails.
 pub fn hold(conn: &mut Connection, path: &str) -> Result<(), Error> {
     drop(fs::write(format!("{path}.started"), ""));
-    while !std::path::Path::new(path).exists() {
+    while !Path::new(path).exists() {
         match conn.poll_ignoring_cancel(Duration::from_millis(10))? {
             PollOutcome::Eof => {
                 return Err(Error::new(
@@ -611,6 +611,75 @@ pub fn report_compaction(conn: &mut Connection, session: &SessionId) -> Result<(
                 .summary(vec![ContentBlock::Text(TextContent::new("kept the gist"))]),
         ),
     )
+}
+
+/// Opens a running tool call, waits for `gate` while asserting no cancel
+/// arrived early, completes the call, then waits for the post-tool cancel.
+pub fn report_steer_tool(
+    conn: &mut Connection,
+    session: &SessionId,
+    gate: &str,
+) -> Result<(), Error> {
+    send_tool_call(
+        conn,
+        session,
+        ToolCall::new("steer-tool", "Steer tool")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::InProgress),
+    )?;
+    fs::write(format!("{gate}.tool_open"), "")
+        .map_err(|error| Error::new(-32603, format!("write steer tool open gate: {error}")))?;
+    while !Path::new(gate).exists() {
+        match conn.poll_message(Duration::from_millis(10), session)? {
+            PollOutcome::Cancelled => {
+                fs::write(format!("{gate}.early_cancel"), "").map_err(|error| {
+                    Error::new(-32603, format!("write early cancel marker: {error}"))
+                })?;
+                send_prose(conn, session, "early cancel")?;
+                return Ok(());
+            }
+            PollOutcome::Eof => {
+                return Err(Error::new(
+                    -32603,
+                    format!("stdin closed while waiting for steer tool gate {gate}"),
+                ));
+            }
+            PollOutcome::Message | PollOutcome::Timeout => {}
+        }
+    }
+    send_tool_update(
+        conn,
+        session,
+        "steer-tool",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .content(vec![text_content("done")]),
+    )?;
+    let _cancelled = conn.wait_cancel(session)?;
+    send_prose(conn, session, "steer cancelled after tool")?;
+    Ok(())
+}
+
+/// Emits two plan updates so the server reuses one plan entry within a turn.
+pub fn report_plan(conn: &mut Connection, session: &SessionId) -> Result<(), Error> {
+    let first = Plan::new(vec![
+        PlanEntry::new(
+            "inspect",
+            PlanEntryPriority::High,
+            PlanEntryStatus::InProgress,
+        ),
+        PlanEntry::new("ship", PlanEntryPriority::Low, PlanEntryStatus::Pending),
+    ]);
+    conn.send_update(session, SessionUpdate::Plan(first))?;
+    let second = Plan::new(vec![
+        PlanEntry::new(
+            "inspect",
+            PlanEntryPriority::High,
+            PlanEntryStatus::Completed,
+        ),
+        PlanEntry::new("ship", PlanEntryPriority::Low, PlanEntryStatus::Completed),
+    ]);
+    conn.send_update(session, SessionUpdate::Plan(second))
 }
 
 /// Reports the unfinished tool and plan left behind by a mixed turn.

@@ -15,7 +15,7 @@ use std::{
 
 use viz_protocol::{
     AttachmentInput, Entry, EntryCursor, EntryData, Method, Request, Response, RpcError,
-    ThreadDetail, ThreadId, TurnId, WaitOutcome, methods,
+    SendOutcome, ThreadDetail, ThreadId, TurnId, WaitOutcome, methods,
 };
 use viz_rpc::Client;
 use viz_server::Server;
@@ -166,7 +166,7 @@ pub async fn send_turn(
     text: &str,
     attachments: Vec<AttachmentInput>,
 ) -> viz_protocol::TurnSummary {
-    call(
+    let outcome = call(
         client,
         methods::ThreadSend {
             id: id.clone(),
@@ -175,7 +175,13 @@ pub async fn send_turn(
             turn_id: None,
         },
     )
-    .await
+    .await;
+    match outcome {
+        SendOutcome::Started(turn) => turn,
+        SendOutcome::Steering { turn_id } => {
+            panic!("expected started turn for {text:?}, got steering {turn_id}")
+        }
+    }
 }
 
 pub async fn send(client: &Client, id: &ThreadId, text: &str) -> TurnId {

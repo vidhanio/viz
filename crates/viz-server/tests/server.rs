@@ -15,8 +15,8 @@ use viz_protocol::{
     AttachmentData, AttachmentInput, BotInfo, EntryCursor, ErrorCode, FileContent, FileEntry,
     FileEntryKind, GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessInfo,
     HarnessProbeState, Hello, OptionValue, PROTOCOL_VERSION, Patch, Request, Response, RpcError,
-    SearchHit, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer, TurnId, TurnSummary,
-    WaitOutcome, WorkspaceSnapshot, methods,
+    SearchHit, SendOutcome, ThreadDeleted, ThreadDetail, ThreadId, ThreadSettings, Timer,
+    TurnSummary, WaitOutcome, WorkspaceSnapshot, methods,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{ServeError, Server};
@@ -225,8 +225,8 @@ async fn send_prompt(
         }),
     )
     .await;
-    let Response::Turn(turn) = response else {
-        panic!("expected turn response");
+    let Response::Send(SendOutcome::Started(turn)) = response else {
+        panic!("expected started send response");
     };
     turn
 }
@@ -257,13 +257,6 @@ fn thread_move(id: &ThreadId, cwd: &Path) -> Request {
     Request::ThreadMove(methods::ThreadMove {
         id: id.clone(),
         cwd: cwd.to_string_lossy().into_owned(),
-    })
-}
-
-fn cancel_queued(id: &ThreadId, turn_id: &TurnId) -> Request {
-    Request::ThreadCancelQueued(methods::ThreadCancelQueued {
-        id: id.clone(),
-        turn_id: turn_id.clone(),
     })
 }
 
@@ -389,7 +382,7 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
     clippy::too_many_lines,
     reason = "one RPC update and cancellation workflow"
 )]
-async fn thread_update_move_cancel_queued_and_delete() {
+async fn thread_update_move_steer_stop_and_delete() {
     let sandbox = Sandbox::new();
     let work = sandbox.root().join("work");
     let moved = sandbox.root().join("moved");
@@ -443,23 +436,35 @@ async fn thread_update_move_cancel_queued_and_delete() {
     )
     .await;
 
-    let hold = sandbox.root().join("hold-update");
+    let gate = sandbox.root().join("steer-gate");
     let first = send_prompt(
         &client,
         &thread_id,
-        &format!("hold {}", hold.display()),
+        &format!("steer-tool {}", gate.display()),
         Vec::new(),
     )
     .await;
-    let started = PathBuf::from(format!("{}.started", hold.display()));
+    let tool_open = PathBuf::from(format!("{}.tool_open", gate.display()));
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !started.exists() {
+        while !tool_open.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("held turn started");
-    let second = send_prompt(&client, &thread_id, "queued", Vec::new()).await;
+    .expect("steer tool opened");
+    let steering = rpc_ok(
+        &client,
+        Request::ThreadSend(methods::ThreadSend {
+            id: thread_id.clone(),
+            text: "steered".to_owned(),
+            attachments: Vec::new(),
+            turn_id: None,
+        }),
+    )
+    .await;
+    let Response::Send(SendOutcome::Steering { turn_id: steer_id }) = steering else {
+        panic!("expected steering outcome, got {steering:?}");
+    };
     expect_code(
         &client,
         Request::ThreadUpdate(methods::ThreadUpdate {
@@ -473,24 +478,32 @@ async fn thread_update_move_cancel_queued_and_delete() {
         ErrorCode::Conflict,
     )
     .await;
-    assert_eq!(
-        rpc_ok(&client, cancel_queued(&thread_id, &second.id)).await,
-        Response::Ok
-    );
     let detail = detail(&client, &thread_id).await;
-    assert_eq!(detail.queued_turns, Vec::new());
     assert_eq!(detail.running_turn.expect("running turn").id, first.id);
-    rpc_ok(
+    let wait_steer = rpc_ok(
         &client,
-        Request::ThreadStop(methods::ThreadStop {
+        Request::ThreadWaitTurn(methods::ThreadWaitTurn {
             id: thread_id.clone(),
+            turn_id: steer_id.clone(),
+            timeout_ms: Some(10_000),
         }),
-    )
-    .await;
+    );
+    let stop = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        rpc_ok(
+            &client,
+            Request::ThreadStop(methods::ThreadStop {
+                id: thread_id.clone(),
+            }),
+        )
+        .await;
+    };
+    let (steer_wait, ()) = tokio::join!(wait_steer, stop);
     let Response::Wait { outcome } = rpc_ok(
         &client,
-        Request::ThreadWait(methods::ThreadWait {
+        Request::ThreadWaitTurn(methods::ThreadWaitTurn {
             id: thread_id.clone(),
+            turn_id: first.id.clone(),
             timeout_ms: Some(10_000),
         }),
     )
@@ -499,18 +512,19 @@ async fn thread_update_move_cancel_queued_and_delete() {
         panic!("expected wait response");
     };
     assert!(matches!(outcome, WaitOutcome::Completed { .. }));
-    expect_code(
-        &client,
-        cancel_queued(&thread_id, &second.id),
-        ErrorCode::Conflict,
-    )
-    .await;
-    expect_code(
-        &client,
-        cancel_queued(&thread_id, &TurnId::new()),
-        ErrorCode::NotFound,
-    )
-    .await;
+    let Response::Wait { outcome } = steer_wait else {
+        panic!("expected wait response");
+    };
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Completed {
+                status: viz_protocol::TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "pending steer must resolve cancelled on stop: {outcome:?}"
+    );
     assert_eq!(
         rpc_ok(
             &client,

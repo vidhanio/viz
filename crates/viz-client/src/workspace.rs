@@ -178,7 +178,7 @@ impl ThreadView {
             ThreadEvent::EntryUpserted { entry } => {
                 self.upsert_entry(entry);
             }
-            ThreadEvent::TurnUpserted { turn } => self.apply_turn(turn),
+            ThreadEvent::TurnUpserted { turn } => self.apply_turn(&turn),
             ThreadEvent::StreamDelta {
                 entry_id,
                 kind,
@@ -207,7 +207,7 @@ impl ThreadView {
         &self.transcript.entries
     }
 
-    /// Known turn summaries, including the running and queued turns.
+    /// Known turn summaries, including the running turn.
     #[must_use]
     pub fn turns(&self) -> &[TurnSummary] {
         &self.transcript.turns
@@ -276,16 +276,12 @@ impl ThreadView {
             .filter(|(id, _)| !self.entries().iter().any(|entry| &entry.id == *id))
     }
 
-    /// Transcript grouped by turn, including running and queued turns that do
-    /// not have entries yet.
+    /// Transcript grouped by turn, including a running turn that does not have
+    /// entries yet.
     #[must_use]
     pub fn turn_groups(&self) -> Vec<TurnGroup<'_>> {
         let mut groups = group_turns(&self.transcript.entries, &self.transcript.turns);
-        let pending = self
-            .detail
-            .running_turn
-            .iter()
-            .chain(self.detail.queued_turns.iter());
+        let pending = self.detail.running_turn.iter();
         for turn in pending {
             if contains_turn(&groups, &turn.id) {
                 continue;
@@ -315,7 +311,7 @@ impl ThreadView {
         self.merge_live_turns();
     }
 
-    pub(crate) fn apply_turn(&mut self, turn: TurnSummary) {
+    pub(crate) fn apply_turn(&mut self, turn: &TurnSummary) {
         self.merge_turn(turn.clone());
         let Self {
             detail, overlay, ..
@@ -324,16 +320,6 @@ impl ThreadView {
         match turn.status {
             TurnStatus::Running => {
                 detail.running_turn = Some(turn.clone());
-                detail.queued_turns.retain(|queued| queued.id != turn.id);
-            }
-            TurnStatus::Queued => {
-                if !detail
-                    .queued_turns
-                    .iter()
-                    .any(|queued| queued.id == turn.id)
-                {
-                    detail.queued_turns.push(turn);
-                }
             }
             TurnStatus::Completed
             | TurnStatus::Failed
@@ -347,7 +333,6 @@ impl ThreadView {
                     detail.running_turn = None;
                     overlay.clear();
                 }
-                detail.queued_turns.retain(|queued| queued.id != turn.id);
             }
         }
     }
@@ -406,7 +391,10 @@ impl ThreadView {
         detail.presence = presence;
         detail.pending_question = match state {
             ThreadLiveState::WaitingQuestion { question } => Some(question),
-            ThreadLiveState::Idle | ThreadLiveState::Working | ThreadLiveState::Error => None,
+            ThreadLiveState::Idle
+            | ThreadLiveState::Working
+            | ThreadLiveState::Steering
+            | ThreadLiveState::Error => None,
         };
         if let Some(options) = available_options {
             detail.available_options = options;
@@ -420,13 +408,7 @@ impl ThreadView {
     }
 
     fn merge_live_turns(&mut self) {
-        let live: Vec<TurnSummary> = self
-            .detail
-            .running_turn
-            .iter()
-            .chain(self.detail.queued_turns.iter())
-            .cloned()
-            .collect();
+        let live: Vec<TurnSummary> = self.detail.running_turn.iter().cloned().collect();
         for turn in live {
             self.merge_turn(turn);
         }
@@ -664,7 +646,7 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn apply_turn(&mut self, turn: TurnSummary) -> bool {
+    pub(crate) fn apply_turn(&mut self, turn: &TurnSummary) -> bool {
         let Some(view) = self.threads.get_mut(&turn.thread_id) else {
             return false;
         };

@@ -22,8 +22,6 @@ pub enum TurnOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
-    /// Waiting in the thread's FIFO queue.
-    Queued,
     /// Currently executing in the harness.
     Running,
     /// Finished normally.
@@ -44,15 +42,44 @@ impl TurnStatus {
     }
 
     /// Returns the terminal outcome of this turn, or `None` while it is
-    /// queued or running.
+    /// running.
     #[must_use]
     pub const fn outcome(self) -> Option<TurnOutcome> {
         match self {
-            Self::Queued | Self::Running => None,
+            Self::Running => None,
             Self::Completed => Some(TurnOutcome::Completed),
             Self::Failed => Some(TurnOutcome::Failed),
             Self::Cancelled => Some(TurnOutcome::Cancelled),
             Self::Interrupted => Some(TurnOutcome::Interrupted),
+        }
+    }
+}
+
+/// Result of submitting a prompt to a thread or subagent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "SendOutcome mirrors the wire payload, where a started turn carries its full summary"
+)]
+pub enum SendOutcome {
+    /// The turn started immediately.
+    Started(TurnSummary),
+    /// A busy thread accepted the prompt as a steer; the turn starts after the
+    /// active turn reaches a safe cancellation boundary.
+    Steering {
+        /// Identifier reserved for the pending steer turn.
+        turn_id: TurnId,
+    },
+}
+
+impl SendOutcome {
+    /// Identifier of the started or pending steer turn.
+    #[must_use]
+    pub const fn turn_id(&self) -> &TurnId {
+        match self {
+            Self::Started(turn) => &turn.id,
+            Self::Steering { turn_id } => turn_id,
         }
     }
 }

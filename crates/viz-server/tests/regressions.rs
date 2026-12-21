@@ -18,8 +18,8 @@ use std::{
 use tempfile::TempDir;
 use viz_protocol::{
     AttachmentInput, EntryCursor, EntryData, ErrorCode, Event, OptionValue, Patch, Request,
-    Response, RpcError, SubscriptionProvider, SubscriptionUsage, ThreadId, ThreadSettings, TurnId,
-    UsageStatus, WaitOutcome, methods,
+    Response, RpcError, SendOutcome, SubscriptionProvider, SubscriptionUsage, ThreadId,
+    ThreadSettings, TurnId, UsageStatus, WaitOutcome, methods,
 };
 use viz_rpc::Client;
 use viz_server::Server;
@@ -138,10 +138,13 @@ async fn send(client: &Client, id: &ThreadId, text: &str) -> TurnId {
         }),
     )
     .await;
-    let Response::Turn(turn) = response else {
-        panic!("expected turn, got {response:?}");
+    let Response::Send(outcome) = response else {
+        panic!("expected send outcome, got {response:?}");
     };
-    turn.id
+    match outcome {
+        SendOutcome::Started(turn) => turn.id,
+        SendOutcome::Steering { turn_id } => turn_id,
+    }
 }
 
 async fn wait_outcome(client: &Client, id: &ThreadId) -> WaitOutcome {
@@ -208,7 +211,7 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
     let gate = daemon.root.join("active-gate");
     let _held = send(&client, &thread, &format!("hold {}", gate.display())).await;
     wait_for_file(&PathBuf::from(format!("{}.started", gate.display())));
-    let queued = send(&client, &thread, "settings").await;
+    let steered = send(&client, &thread, "settings").await;
 
     let settings = ThreadSettings {
         model: Some("deep".to_owned()),
@@ -253,7 +256,7 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
         &client,
         Request::ThreadWaitTurn(methods::ThreadWaitTurn {
             id: thread.clone(),
-            turn_id: queued,
+            turn_id: steered,
             timeout_ms: Some(20_000),
         }),
     )
@@ -265,11 +268,11 @@ async fn settings_change_mid_turn_and_apply_next_turn_but_harness_switches_wait(
         },
     } = response
     else {
-        panic!("expected the queued turn to complete: {response:?}");
+        panic!("expected the steered turn to complete: {response:?}");
     };
     assert!(
         answer.ends_with("mode=full-access model=deep thinking=low"),
-        "the queued turn runs with the new settings: {answer}"
+        "the steered turn runs with the new settings: {answer}"
     );
     let kept_session = session_id(&completed_answer(&client, &thread, "session-id").await);
     assert_eq!(
@@ -442,7 +445,7 @@ async fn oversized_subscribe_baseline_does_not_start_forwarding() {
         else {
             panic!("expected detail");
         };
-        if detail.running_turn.is_none() && detail.queued_turns.is_empty() {
+        if detail.running_turn.is_none() {
             break;
         }
         assert!(

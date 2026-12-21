@@ -12,14 +12,13 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 use viz_config::{Component, Endpoint, Environment};
 use viz_protocol::{
-    AttachmentInput, ChildSummary, Method, QuestionAnswer, RequestId, RpcError, ThreadId,
-    ThreadRef, ThreadSettings, ThreadStatus, TurnId, TurnOrigin, TurnSummary, WaitOutcome,
+    AttachmentInput, ChildSummary, Method, QuestionAnswer, RequestId, RpcError, SendOutcome,
+    ThreadId, ThreadRef, ThreadSettings, ThreadStatus, TurnId, TurnOrigin, WaitOutcome,
     WorktreeMode, methods,
 };
 use viz_rpc::Client;
 
 use crate::{
-    bots::Bots,
     store::{ChildLink, NewThread, Store, StoredThread},
     threads::{ChildFinished, SpawnAdmission, Threads},
 };
@@ -57,7 +56,6 @@ enum Target {
 pub struct Agents {
     store: Store,
     threads: Threads,
-    bots: Bots,
     environment: String,
     endpoints: Arc<BTreeMap<String, Endpoint>>,
     cancel: CancellationToken,
@@ -72,12 +70,11 @@ impl Agents {
     /// resolved.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the delegation service wires the server-owned store, threads, bots, and task handles"
+        reason = "the delegation service wires the server-owned store, threads, and task handles"
     )]
     pub fn new(
         store: Store,
         threads: Threads,
-        bots: Bots,
         environment: &str,
         config: Option<&Path>,
         cancel: CancellationToken,
@@ -96,7 +93,6 @@ impl Agents {
         Ok(Self {
             store,
             threads,
-            bots,
             environment: environment.to_owned(),
             endpoints: Arc::new(endpoints),
             cancel,
@@ -196,7 +192,7 @@ impl Agents {
     ) -> Result<ChildSummary> {
         let title = subagent_title(spawn.title.as_deref(), &spawn.prompt);
         let (child_id, turn_id) = spawn_ids(&spawn);
-        let watch = self.bots.is_home(&spawn.parent_id);
+        let watch = parent.summary.bot.is_some();
         let request = methods::ThreadLaunch {
             cwd: parent.summary.cwd.clone(),
             parent: Some(ThreadRef {
@@ -311,7 +307,7 @@ impl Agents {
         child: ThreadRef,
         text: String,
         attachments: Vec<AttachmentInput>,
-    ) -> Result<TurnSummary> {
+    ) -> Result<SendOutcome> {
         if text.trim().is_empty() {
             return Err(RpcError::invalid_input("subagent prompt must not be empty"));
         }
@@ -325,24 +321,32 @@ impl Agents {
                 child_id,
                 link,
             } => {
-                let watch = link
-                    .as_ref()
-                    .is_some_and(|link| self.bots.is_home(&link.parent_id));
+                let watch = match link.as_ref() {
+                    Some(link) => self.bot_home(&link.parent_id).await,
+                    None => false,
+                };
                 let request = methods::ThreadSend {
                     id: child_id,
                     text,
                     attachments,
                     turn_id: None,
                 };
-                let turn = self
+                let outcome = self
                     .peer_call(&env, request, Some(PEER_OPERATION_TIMEOUT))
                     .await?;
                 if watch && let Some(link) = link {
-                    self.start_watch(link, turn.id.clone());
+                    self.start_watch(link, outcome.turn_id().clone());
                 }
-                Ok(turn)
+                Ok(outcome)
             }
         }
+    }
+
+    async fn bot_home(&self, thread_id: &ThreadId) -> bool {
+        matches!(
+            self.store.get_thread(thread_id.clone()).await,
+            Ok(Some(thread)) if thread.summary.bot.is_some()
+        )
     }
 
     /// Waits for a child to idle or raise a question.

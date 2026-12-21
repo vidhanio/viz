@@ -17,6 +17,7 @@ pub enum Scenario<'a> {
     Question,
     ExpireQuestion(&'a str),
     WaitCancel,
+    SteerTool(&'a str),
     Mixed,
     Tool,
     ToolKinds,
@@ -51,6 +52,7 @@ pub enum Scenario<'a> {
     NoticeHold(&'a str),
     Commands,
     Markdown,
+    Plan,
     ImageBad,
     Refuse,
     Crash,
@@ -122,6 +124,7 @@ impl<'a> Scenario<'a> {
             "notice" => return Self::Notice,
             "commands" => return Self::Commands,
             "markdown" => return Self::Markdown,
+            "plan" => return Self::Plan,
             "image-bad" => return Self::ImageBad,
             "refuse" => return Self::Refuse,
             "crash" => return Self::Crash,
@@ -182,6 +185,9 @@ impl<'a> Scenario<'a> {
         }
         if let Some(rest) = prompt.strip_prefix("hold ") {
             return Self::Hold(rest);
+        }
+        if let Some(rest) = prompt.strip_prefix("steer-tool ") {
+            return Self::SteerTool(rest.trim());
         }
         Self::Echo
     }

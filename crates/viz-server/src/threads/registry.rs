@@ -1,0 +1,211 @@
+//! Thread actor registry: lazily spawns and addresses per-thread actors.
+
+use std::collections::{BTreeMap, HashMap};
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use viz_protocol::{
+    Event, QuestionAnswer, RequestId, SendOutcome, ThreadDetail, ThreadId, ThreadStatus, Timer,
+    TurnId, TurnSummary, WaitOutcome,
+};
+
+use super::{
+    Actor, ChildFinished, EVENT_CAPACITY, Reply, SpawnAdmission, Subscription, ThreadResult,
+    ThreadsConfig, ThreadsError, Waiters, events::ThreadBus,
+};
+use crate::store::{NewTurn, Store, StoreError, StoredThread, ThreadPatch};
+
+type StoreResult<T> = Result<T, StoreError>;
+
+pub(super) enum RegistryMessage {
+    Handle {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<StoreResult<mpsc::Sender<Command>>>,
+    },
+    Remove(ThreadId),
+    Statuses {
+        reply: oneshot::Sender<BTreeMap<ThreadId, ThreadStatus>>,
+    },
+}
+
+pub(super) enum Command {
+    Send {
+        turn: NewTurn,
+        reply: Reply<SendOutcome>,
+    },
+    WaitTurn {
+        turn_id: TurnId,
+        reply: Reply<WaitOutcome>,
+    },
+    ReserveSpawn {
+        key: String,
+        reply: Reply<SpawnAdmission>,
+    },
+    ChildFinished {
+        result: ChildFinished,
+        reply: Reply<bool>,
+    },
+    Stop(Reply<()>),
+    Answer {
+        request_id: RequestId,
+        answer: QuestionAnswer,
+        reply: Reply<()>,
+    },
+    FireTimer {
+        timer: Timer,
+        next_due_at: Option<i64>,
+        reply: Reply<Option<TurnSummary>>,
+    },
+    Wait(Reply<WaitOutcome>),
+    Observe(Reply<Subscription>),
+    Detail(Reply<ThreadDetail>),
+    Drain {
+        reply: Reply<()>,
+    },
+    Update {
+        patch: ThreadPatch,
+        reply: Reply<StoredThread>,
+    },
+    Move {
+        cwd: String,
+        repo: String,
+        reply: Reply<StoredThread>,
+    },
+    Delete(Reply<bool>),
+}
+
+pub(super) struct ActorHandle {
+    commands: mpsc::Sender<Command>,
+    status: watch::Receiver<ThreadStatus>,
+}
+
+pub(super) struct Registry {
+    pub(super) store: Store,
+    pub(super) settings: std::sync::Arc<ThreadsConfig>,
+    pub(super) bus: ThreadBus,
+    pub(super) workspace: broadcast::Sender<Event>,
+    pub(super) actors: HashMap<ThreadId, ActorHandle>,
+    pub(super) cancel: CancellationToken,
+    pub(super) tasks: TaskTracker,
+}
+
+impl Registry {
+    pub(super) fn spawn(self, requests: mpsc::Receiver<RegistryMessage>) {
+        let tasks = self.tasks.clone();
+        tasks.spawn(self.run(requests));
+    }
+
+    async fn run(mut self, mut requests: mpsc::Receiver<RegistryMessage>) {
+        loop {
+            tokio::select! {
+                () = self.cancel.cancelled() => break,
+                message = requests.recv() => {
+                    let Some(message) = message else { break };
+                    match message {
+                        RegistryMessage::Handle { thread_id, reply } => {
+                            deliver_registry(reply, self.handle(thread_id).await);
+                        }
+                        RegistryMessage::Remove(thread_id) => {
+                            self.actors.remove(&thread_id);
+                        }
+                        RegistryMessage::Statuses { reply } => {
+                            let statuses = self
+                                .actors
+                                .iter()
+                                .map(|(thread_id, actor)| {
+                                    (thread_id.clone(), *actor.status.borrow())
+                                })
+                                .collect();
+                            if reply.send(statuses).is_err() {
+                                tracing::trace!("status requester went away");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
+        if let Some(actor) = self.actors.get(&thread_id) {
+            if !actor.commands.is_closed() {
+                return Ok(actor.commands.clone());
+            }
+            self.actors.remove(&thread_id);
+        }
+        let Some(stored) = self.store.get_thread(thread_id.clone()).await? else {
+            return Err(StoreError::NoThread(thread_id));
+        };
+        let (commands, command_rx) = mpsc::channel(super::COMMAND_CAPACITY);
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (status_tx, status_rx) = watch::channel(stored.summary.status);
+        let actor = Actor {
+            thread_id: thread_id.clone(),
+            store: self.store.clone(),
+            settings: std::sync::Arc::clone(&self.settings),
+            child: stored.summary.parent.is_some(),
+            workspace: self.workspace.clone(),
+            commands: command_rx,
+            events,
+            revision: 0,
+            summary_changed: false,
+            execution: super::execution::Execution::Cold,
+            waiters: Waiters::default(),
+            reserved_spawns: BTreeMap::new(),
+            idle_deadline: None,
+            last_turn: (stored.summary.status == ThreadStatus::Error)
+                .then_some(viz_protocol::TurnOutcome::Failed),
+            status: stored.summary.status,
+            status_tx,
+            session_id: stored.session_id,
+            options: Vec::new(),
+            slash_commands: Vec::new(),
+            cancel: self.cancel.clone(),
+            bus: self.bus.clone(),
+        };
+        self.tasks.clone().spawn(actor.run());
+        self.actors.insert(
+            thread_id,
+            ActorHandle {
+                commands: commands.clone(),
+                status: status_rx,
+            },
+        );
+        Ok(commands)
+    }
+}
+
+pub(super) async fn registry_handle(
+    registry: &mpsc::Sender<RegistryMessage>,
+    thread_id: ThreadId,
+) -> ThreadResult<mpsc::Sender<Command>> {
+    let (reply, response) = oneshot::channel();
+    registry
+        .send(RegistryMessage::Handle { thread_id, reply })
+        .await
+        .map_err(|_closed| ThreadsError::Closed)?;
+    response
+        .await
+        .map_err(|_closed| ThreadsError::Closed)?
+        .map_err(ThreadsError::from)
+}
+
+pub(super) async fn registry_command<R>(
+    registry: &mpsc::Sender<RegistryMessage>,
+    thread_id: ThreadId,
+    make: impl FnOnce(Reply<R>) -> Command,
+) -> ThreadResult<R> {
+    let commands = registry_handle(registry, thread_id).await?;
+    let (reply, response) = oneshot::channel();
+    commands
+        .send(make(reply))
+        .await
+        .map_err(|_closed| ThreadsError::Closed)?;
+    response.await.map_err(|_closed| ThreadsError::Closed)?
+}
+
+fn deliver_registry<T>(sender: oneshot::Sender<T>, value: T) {
+    if sender.send(value).is_err() {
+        tracing::trace!("registry requester went away");
+    }
+}

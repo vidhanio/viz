@@ -326,10 +326,8 @@ async fn deltas_join_contiguous_blocks_and_unfinished_work_fails_at_turn_end() {
             }
         })
         .collect();
-    assert_eq!(raw_tools.len(), 4, "{raw_tools:#?}");
-    assert_eq!(raw_tools[0].0, raw_tools[2].0, "tool keeps its entry");
-    assert_eq!(raw_tools[1].0, raw_tools[3].0, "plan keeps its entry");
-    assert_ne!(raw_tools[0].0, raw_tools[1].0);
+    assert_eq!(raw_tools.len(), 2, "{raw_tools:#?}");
+    assert_eq!(raw_tools[0].0, raw_tools[1].0, "tool keeps its entry");
     assert_eq!(
         raw_tools
             .iter()
@@ -337,32 +335,44 @@ async fn deltas_join_contiguous_blocks_and_unfinished_work_fails_at_turn_end() {
             .collect::<Vec<_>>(),
         [
             (ToolKind::Bash, ToolStatus::Running),
-            (ToolKind::Plan, ToolStatus::Running),
             (ToolKind::Bash, ToolStatus::Failed),
-            (ToolKind::Plan, ToolStatus::Failed),
+        ]
+    );
+    let plans: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            if let HarnessEvent::Plan { entries } = event {
+                Some(entries)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(plans.len(), 1, "{events:#?}");
+    assert_eq!(
+        plans[0],
+        &vec![
+            viz_protocol::PlanEntry {
+                content: "start".into(),
+                priority: viz_protocol::PlanPriority::High,
+                status: viz_protocol::PlanStatus::Completed,
+            },
+            viz_protocol::PlanEntry {
+                content: "finish".into(),
+                priority: viz_protocol::PlanPriority::High,
+                status: viz_protocol::PlanStatus::InProgress,
+            },
         ]
     );
 
     let tools = reported_tools(&events);
-    assert_eq!(tools.len(), 2, "{tools:#?}");
+    assert_eq!(tools.len(), 1, "{tools:#?}");
     let (_, dangling) = &tools[0];
     assert_eq!(dangling.title, "never finishes");
     assert_eq!(dangling.status, ToolStatus::Failed);
     assert_eq!(
         dangling.output.as_deref(),
         Some("The turn ended before this finished.")
-    );
-    let (_, plan) = &tools[1];
-    assert_eq!(plan.kind, ToolKind::Plan);
-    assert_eq!(plan.status, ToolStatus::Failed);
-    let checklist = plan.output.as_deref().unwrap_or_default();
-    assert!(
-        checklist.starts_with("- [x] start\n- [~] finish"),
-        "{checklist}"
-    );
-    assert!(
-        checklist.ends_with("The turn ended before this finished."),
-        "{checklist}"
     );
     assert_eq!(end(&events), &TurnEnd::Completed);
 

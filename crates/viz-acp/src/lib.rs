@@ -7,11 +7,13 @@ mod harness;
 mod question;
 mod session;
 mod settings;
+mod turn;
 
 pub use crate::{
-    adapter::{Events, HarnessEvent, TurnEnd},
+    adapter::{Events, HarnessEvent},
     error::Error,
     harness::{HarnessConfig, INHERITED_ENV},
     question::{InvalidAnswer, PendingQuestion},
     session::{Attachment, PromptInput, Session, SessionSetup},
+    turn::TurnEnd,
 };

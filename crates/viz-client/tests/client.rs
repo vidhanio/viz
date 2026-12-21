@@ -772,14 +772,12 @@ async fn targeted_workspace_events_apply_in_place_without_refetch() {
         description: Some("Plan work".into()),
     }];
     let running = sample_turn(&thread_id, TurnId::new(), 1, TurnStatus::Running, "run");
-    let queued = sample_turn(&thread_id, TurnId::new(), 2, TurnStatus::Queued, "queued");
     let mut detail = sample_detail(sample_thread(thread_id.clone(), "Before"));
     detail.summary.status = ThreadStatus::WaitingQuestion;
     detail.available_options = live_options.clone();
     detail.commands = live_commands.clone();
     detail.pending_question = Some(question.clone());
     detail.running_turn = Some(running.clone());
-    detail.queued_turns = vec![queued.clone()];
     detail.presence = HarnessPresence::Opening;
     data.thread_mut(&thread_id).detail = detail;
     let (log_tx, mut log_rx) = mpsc::unbounded_channel();
@@ -859,7 +857,6 @@ async fn targeted_workspace_events_apply_in_place_without_refetch() {
     assert_eq!(live.detail().commands, live_commands);
     assert_eq!(live.detail().pending_question.as_ref(), Some(&question));
     assert_eq!(live.detail().running_turn.as_ref(), Some(&running));
-    assert_eq!(live.detail().queued_turns, vec![queued]);
     assert_eq!(live.detail().presence, HarnessPresence::Opening);
 
     control
@@ -1340,13 +1337,13 @@ async fn lagged_events_drop_connection_and_refetch() {
         )],
     );
     data.send_gate = Some(send_gate_rx);
-    data.send_result = Ok(sample_turn(
+    data.send_result = Ok(viz_client::protocol::SendOutcome::Started(sample_turn(
         &thread_id,
         turn_id.clone(),
         2,
         TurnStatus::Running,
         "send",
-    ));
+    )));
     let (log_tx, mut log_rx) = mpsc::unbounded_channel();
     data.log = Some(log_tx);
     let mut server = TestServer::start(data.clone());
@@ -1544,14 +1541,9 @@ async fn repo_groups_order_pinned_then_recent_with_basename_labels() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario covers queued cancellation, running overlay retention, and running completion"
-)]
-async fn cancelling_queued_turn_preserves_running_overlay() {
+async fn running_turn_preserves_overlay_until_completion() {
     let thread_id = ThreadId::new();
     let running_id = TurnId::new();
-    let queued_id = TurnId::new();
     let running = sample_turn(
         &thread_id,
         running_id.clone(),
@@ -1559,24 +1551,12 @@ async fn cancelling_queued_turn_preserves_running_overlay() {
         TurnStatus::Running,
         "running",
     );
-    let queued = sample_turn(
-        &thread_id,
-        queued_id.clone(),
-        2,
-        TurnStatus::Queued,
-        "queued",
-    );
     let thread = sample_thread(thread_id.clone(), "Overlay");
     let mut detail = sample_detail(thread.clone());
     detail.running_turn = Some(running.clone());
-    detail.queued_turns = vec![queued.clone()];
     let mut data = ServerData::new(thread);
     data.thread_mut(&thread_id).detail = detail;
-    data.set_page(
-        &thread_id,
-        Vec::new(),
-        vec![running.clone(), queued.clone()],
-    );
+    data.set_page(&thread_id, Vec::new(), vec![running.clone()]);
     let mut server = TestServer::start(data);
     let client = WorkspaceClient::connect(server.endpoint(), fast_options());
     client.wait_connected().await.expect("connect");
@@ -1607,39 +1587,6 @@ async fn cancelling_queued_turn_preserves_running_overlay() {
             .is_some_and(|view| view.overlay().get(&live_id).is_some())
     })
     .await;
-    let mut cancelled = queued;
-    cancelled.status = TurnStatus::Cancelled;
-    cancelled.ended_at = Some(1_700_000_002_000);
-    control
-        .push_thread(&thread_id, ThreadEvent::TurnUpserted { turn: cancelled })
-        .await;
-    let state = wait_for(&client, |state| {
-        state
-            .workspace
-            .thread(&thread_id)
-            .is_some_and(|view| view.detail().queued_turns.is_empty())
-    })
-    .await;
-    {
-        let view = state.workspace.thread(&thread_id).expect("view");
-        assert_eq!(
-            view.detail().running_turn.as_ref().map(|turn| &turn.id),
-            Some(&running_id)
-        );
-        assert_eq!(
-            view.overlay()
-                .get(&live_id)
-                .map(|entry| entry.text(DeltaKind::Text)),
-            Some("live")
-        );
-        assert_eq!(
-            view.turns()
-                .iter()
-                .find(|turn| turn.id == queued_id)
-                .map(|turn| turn.status),
-            Some(TurnStatus::Cancelled)
-        );
-    }
     let mut done = running;
     done.status = TurnStatus::Completed;
     done.ended_at = Some(1_700_000_002_000);

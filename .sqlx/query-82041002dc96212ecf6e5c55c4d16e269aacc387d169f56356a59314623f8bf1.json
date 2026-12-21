@@ -1,26 +1,26 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT DISTINCT thread_id FROM turns WHERE status = 'queued' ORDER BY thread_id",
+  "query": "SELECT t.id FROM turns t\n         WHERE t.thread_id = ?\n           AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = t.id)",
   "describe": {
     "columns": [
       {
-        "name": "thread_id",
+        "name": "id",
         "ordinal": 0,
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "turns",
-            "name": "thread_id"
+            "name": "id"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "784617af42d4fb121ae29535f12d25fa69adc5d45bb80e987dac8fcb5cb071fc"
+  "hash": "82041002dc96212ecf6e5c55c4d16e269aacc387d169f56356a59314623f8bf1"
 }

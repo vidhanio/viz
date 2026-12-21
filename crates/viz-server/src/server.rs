@@ -40,13 +40,13 @@ use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
 use crate::{
     agents::Agents,
+    api::Rpc,
     bots::{self, Bots},
-    rpc::Rpc,
     store::{Store, StoreError},
     subscriptions::Subscriptions,
     threads::{
-        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Revisioned, Subscription, Threads,
-        ThreadsConfig, ThreadsError,
+        DEFAULT_CANCEL_GRACE, DEFAULT_IDLE_TIMEOUT, Harnesses, Revisioned, Subscription, ThreadBus,
+        Threads, ThreadsConfig, ThreadsError,
     },
     worktrees::ManagedWorktrees,
 };
@@ -198,6 +198,7 @@ impl Server {
         let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
         let (bots, discord_replies) = Bots::open(config, &state, store.clone()).await?;
+        let bus = ThreadBus::new();
         let threads = Threads::new(
             store.clone(),
             ThreadsConfig {
@@ -206,22 +207,21 @@ impl Server {
                 cancel_grace: DEFAULT_CANCEL_GRACE,
                 worktrees: worktrees.clone(),
                 config_path,
+                bot_homes: Some(bots.homes()),
             },
-            bots.clone(),
+            bus.clone(),
             cancel.clone(),
             tasks.clone(),
         );
         let agents = Agents::new(
             store.clone(),
             threads.clone(),
-            bots.clone(),
             &environment.0,
             config,
             cancel.clone(),
             tasks.clone(),
         )
         .map_err(ServeError::Refused)?;
-        threads.drain_all().await?;
         let subscriptions = Subscriptions::spawn(
             &subscription_harnesses,
             threads.workspace_sender(),
@@ -248,6 +248,7 @@ impl Server {
         server.tasks.spawn(bots.run(
             threads,
             discord_replies,
+            bus,
             server.cancel.clone(),
             server.tasks.clone(),
         ));

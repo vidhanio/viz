@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AttachmentData, ChildSummary, EntryPage, Event, FileContent, FileEntry, GitBranch, GitWorktree,
-    HarnessInfo, Hello, Request, SearchHit, SubscriptionUsage, ThreadBaseline, ThreadDeleted,
-    ThreadDetail, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
+    HarnessInfo, Hello, Request, SearchHit, SendOutcome, SubscriptionUsage, ThreadBaseline,
+    ThreadDeleted, ThreadDetail, Timer, WaitOutcome, WorkspaceSnapshot,
 };
 
 /// Single frame envelope exchanged over `[u32 big-endian len][UTF-8 JSON]`.
@@ -164,7 +164,7 @@ pub enum Response {
     /// tagged with the baseline's subscription and consecutive revisions.
     ThreadSubscribed(ThreadBaseline),
     /// Reply to [`Request::ThreadSend`] or [`Request::AgentSend`].
-    Turn(TurnSummary),
+    Send(SendOutcome),
     /// Reply to [`Request::ThreadWait`] or [`Request::AgentWait`].
     Wait {
         /// Outcome of the wait operation.

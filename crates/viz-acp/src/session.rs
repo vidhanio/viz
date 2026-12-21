@@ -36,9 +36,10 @@ use viz_protocol::{NoticeLevel, ThreadSettings};
 
 use crate::{
     Error, Events, HarnessConfig,
-    adapter::{Adapter, Gate, Inbound, Inbox, Origin, Stage},
+    adapter::{Adapter, Inbound, Inbox, Origin, Stage},
     harness::Process,
     settings::{Selection, Setting, full_access_selection},
+    turn::Gate,
 };
 #[derive(Debug, Clone)]
 pub struct SessionSetup {

@@ -514,8 +514,8 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     let _ = common::git(&clean_home, &["commit", "--quiet", "-m", "Initial"]);
 
     let first = send_turn(&client, &keeper, "remember one", Vec::new()).await;
-    let second = send_turn(&client, &keeper, "remember two", Vec::new()).await;
     await_completion(&client, &keeper, &first.id).await;
+    let second = send_turn(&client, &keeper, "remember two", Vec::new()).await;
     await_completion(&client, &keeper, &second.id).await;
     wait_until(Duration::from_secs(10), || {
         let home = keeper_home.clone();
@@ -612,8 +612,16 @@ async fn await_completion(
 }
 
 fn commit_exists(home: &std::path::Path, expected: &str) -> bool {
-    let log = common::git(home, &["log", "--format=%s"]);
-    log.lines().any(|line| line == expected)
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(home)
+        .args(["log", "--format=%s"])
+        .output()
+        .expect("run git log");
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == expected)
 }
 
 #[tokio::test]

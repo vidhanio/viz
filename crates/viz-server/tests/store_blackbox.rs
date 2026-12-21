@@ -14,12 +14,13 @@ use std::{collections::BTreeMap, fs, time::Duration};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{
     Daemon, call, completed_answer, completed_answer_from, echo_harness, entries, launch, rpc_err,
-    rpc_ok, send, send_turn, send_with, thread_detail, wait_turn, wait_until,
+    rpc_ok, send, send_turn, send_with, thread_detail, wait_turn,
 };
 use viz_protocol::{
-    AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, OptionValue, Patch,
-    Request, Response, SearchHit, ThreadId, ThreadSettings, ThreadStatus, ToolCall, ToolKind,
-    ToolStatus, TurnId, TurnOutcome, TurnStatus, TurnSummary, WaitOutcome, WorktreeMode, methods,
+    AttachmentData, AttachmentInput, Entry, EntryCursor, EntryData, ErrorCode, Event, OptionValue,
+    Patch, PlanEntry, PlanPriority, PlanStatus, Request, Response, SearchHit, SendOutcome,
+    ThreadEvent, ThreadId, ThreadSettings, ToolCall, ToolKind, ToolStatus, TurnId, TurnOutcome,
+    TurnStatus, TurnSummary, WaitOutcome, WorktreeMode, methods,
 };
 
 fn attachment(name: &str, mime: &str, bytes: &[u8]) -> AttachmentInput {
@@ -231,11 +232,11 @@ async fn concurrent_retries_with_attachments_store_one_turn_and_attachment() {
     };
     let (first, second) = tokio::join!(rpc_ok(&client, request()), rpc_ok(&client, request()));
     let first = match first {
-        Response::Turn(turn) => turn,
+        Response::Send(SendOutcome::Started(turn)) => turn,
         other => panic!("expected turn, got {other:?}"),
     };
     let second = match second {
-        Response::Turn(turn) => turn,
+        Response::Send(SendOutcome::Started(turn)) => turn,
         other => panic!("expected turn, got {other:?}"),
     };
     assert_eq!(first.id, turn_id);
@@ -274,7 +275,7 @@ async fn retry_with_different_attachments_reuses_turn_without_storing_blob() {
         },
     )
     .await;
-    assert_eq!(first.id, turn_id);
+    assert_eq!(first.turn_id(), &turn_id);
     let retried = call(
         &client,
         methods::ThreadSend {
@@ -285,7 +286,11 @@ async fn retry_with_different_attachments_reuses_turn_without_storing_blob() {
         },
     )
     .await;
-    assert_eq!(retried.id, turn_id, "retry returns the existing turn");
+    assert_eq!(
+        retried.turn_id(),
+        &turn_id,
+        "retry returns the existing turn"
+    );
     assert_eq!(
         completed_answer_from(wait_turn(&client, &thread, &turn_id, 20_000).await),
         "NO_REPLY"
@@ -335,7 +340,7 @@ async fn cross_thread_turn_id_conflict_with_attachments_stores_nothing() {
         },
     )
     .await;
-    assert_eq!(first.id, turn_id);
+    assert_eq!(first.turn_id(), &turn_id);
     let conflict = rpc_err(
         &client,
         Request::ThreadSend(methods::ThreadSend {
@@ -423,6 +428,24 @@ async fn local_atomic_create_rolls_back_thread_attachments_and_turn() {
         panic!("expected thread");
     };
     assert_eq!(detail.summary.id, candidate);
+    let Response::Wait { outcome } = rpc_ok(
+        &client,
+        Request::ThreadWait(methods::ThreadWait {
+            id: candidate.clone(),
+            timeout_ms: Some(20_000),
+        }),
+    )
+    .await
+    else {
+        panic!("expected wait response");
+    };
+    assert!(matches!(
+        outcome,
+        WaitOutcome::Completed {
+            status: TurnOutcome::Completed,
+            ..
+        }
+    ));
     let retry_turn = send(&client, &candidate, "after rollback").await;
     assert_eq!(
         completed_answer_from(wait_turn(&client, &candidate, &retry_turn, 20_000).await),
@@ -725,15 +748,6 @@ async fn cross_thread_turns_are_rejected() {
     )
     .await;
     assert_eq!(wait_error.code, ErrorCode::NotFound);
-    let cancel_error = rpc_err(
-        &client,
-        Request::ThreadCancelQueued(methods::ThreadCancelQueued {
-            id: thread_b.clone(),
-            turn_id: turn_a.id.clone(),
-        }),
-    )
-    .await;
-    assert_eq!(cancel_error.code, ErrorCode::NotFound);
     assert_eq!(
         completed_answer_from(wait_turn(&client, &thread_a, &turn_a.id, 20_000).await),
         "echo: alpha"
@@ -760,113 +774,6 @@ async fn cross_thread_turns_are_rejected() {
         entries_b
             .iter()
             .any(|entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "beta"))
-    );
-    server.shutdown().await;
-}
-
-#[tokio::test]
-async fn fifo_queue_single_running_and_queued_cancellation() {
-    let daemon = Daemon::new(&echo_harness(""));
-    let work = daemon.root.join("work");
-    fs::create_dir(&work).expect("work");
-    let (server, client) = daemon.start().await;
-    let thread = launch(&client, &work).await;
-    let gate = daemon.root.join("fifo-gate");
-    let started = daemon.root.join("fifo-gate.started");
-    let first = send_turn(
-        &client,
-        &thread,
-        &format!("hold {}", gate.display()),
-        Vec::new(),
-    )
-    .await;
-    wait_until(Duration::from_secs(10), || {
-        let started = started.clone();
-        async move { started.exists() }
-    })
-    .await;
-    let second = send_turn(&client, &thread, "second", Vec::new()).await;
-    let third = send_turn(&client, &thread, "third", Vec::new()).await;
-    let fourth = send_turn(&client, &thread, "fourth", Vec::new()).await;
-    assert_eq!(first.status, TurnStatus::Queued);
-    assert_eq!(second.status, TurnStatus::Queued);
-    assert_eq!(third.status, TurnStatus::Queued);
-    assert_eq!(fourth.status, TurnStatus::Queued);
-
-    let detail = thread_detail(&client, &thread).await;
-    assert_eq!(detail.summary.status, ThreadStatus::Working);
-    assert_eq!(
-        detail.running_turn.as_ref().map(|turn| turn.id.clone()),
-        Some(first.id.clone())
-    );
-    assert_eq!(
-        detail
-            .queued_turns
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<Vec<_>>(),
-        vec![second.id.clone(), third.id.clone(), fourth.id.clone()]
-    );
-    rpc_ok(
-        &client,
-        Request::ThreadCancelQueued(methods::ThreadCancelQueued {
-            id: thread.clone(),
-            turn_id: third.id.clone(),
-        }),
-    )
-    .await;
-    let detail = thread_detail(&client, &thread).await;
-    assert_eq!(
-        detail
-            .queued_turns
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<Vec<_>>(),
-        vec![second.id.clone(), fourth.id.clone()]
-    );
-
-    fs::write(&gate, "go").expect("release gate");
-    assert_eq!(
-        completed_answer_from(wait_turn(&client, &thread, &first.id, 20_000).await),
-        format!("echo: hold {}", gate.display())
-    );
-    assert_eq!(
-        completed_answer_from(wait_turn(&client, &thread, &second.id, 20_000).await),
-        "echo: second"
-    );
-    let cancelled = wait_turn(&client, &thread, &third.id, 5_000).await;
-    assert_eq!(
-        cancelled,
-        WaitOutcome::Completed {
-            status: TurnOutcome::Cancelled,
-            answer: None,
-            error: None,
-        }
-    );
-    assert_eq!(
-        completed_answer_from(wait_turn(&client, &thread, &fourth.id, 20_000).await),
-        "echo: fourth"
-    );
-    let detail = thread_detail(&client, &thread).await;
-    assert_eq!(detail.summary.status, ThreadStatus::Idle);
-    assert!(detail.running_turn.is_none());
-    assert_eq!(detail.queued_turns.len(), 0);
-    let prompts: Vec<String> = entries(&client, &thread)
-        .await
-        .into_iter()
-        .filter_map(|entry| match entry.data {
-            EntryData::Prompt { text, .. } => Some(text),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        prompts,
-        vec![
-            format!("hold {}", gate.display()),
-            "second".to_owned(),
-            "fourth".to_owned(),
-        ],
-        "queued cancellation must not start or reorder turns"
     );
     server.shutdown().await;
 }
@@ -1324,5 +1231,190 @@ async fn fts_search_replaces_terms_filters_threads_and_bounds_snippets() {
             .iter()
             .all(|hit| hit.snippet.chars().count() <= 161)
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn entryless_failed_and_interrupted_turns_survive_latest_and_before_paging() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let first = send_turn(&client, &thread, "first entry", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &first.id, 20_000).await),
+        "echo: first entry"
+    );
+
+    let database = daemon.state.join("test/viz.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+        .await
+        .expect("open raw database");
+    let failed_id = TurnId::new();
+    let interrupted_id = TurnId::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box paging test inserts entryless terminal turn rows directly into the sandbox database"
+    )]
+    for (id, status, text) in [
+        (&failed_id, "failed", "failed without entries"),
+        (
+            &interrupted_id,
+            "interrupted",
+            "interrupted without entries",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO turns (id, thread_id, status, prompt_json, origin, created_at, ended_at)
+             VALUES (?, ?, ?, ?, 'user', 1, 1)",
+        )
+        .bind(id.as_str())
+        .bind(thread.as_str())
+        .bind(status)
+        .bind(format!(r#"{{"text":"{text}","attachments":[]}}"#))
+        .execute(&pool)
+        .await
+        .expect("insert entryless turn");
+    }
+    pool.close().await;
+
+    let second = send_turn(&client, &thread, "second entry", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &second.id, 20_000).await),
+        "echo: second entry"
+    );
+
+    let (all_entries, _, latest_turns) = page(&client, &thread, EntryCursor::Latest, 200).await;
+    assert_eq!(
+        latest_turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            first.id.clone(),
+            failed_id.clone(),
+            interrupted_id.clone(),
+            second.id.clone()
+        ],
+        "latest page includes entryless turns in sequence order"
+    );
+    let second_prompt_seq = all_entries
+        .iter()
+        .find(
+            |entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "second entry"),
+        )
+        .expect("second prompt entry")
+        .seq;
+    let (before_entries, _, before_turns) = page(
+        &client,
+        &thread,
+        EntryCursor::Before {
+            seq: second_prompt_seq,
+        },
+        200,
+    )
+    .await;
+    assert!(
+        before_entries.iter().all(
+            |entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "first entry")
+                || matches!(&entry.data, EntryData::Text { text } if text == "echo: first entry")
+        ),
+        "before page only has the first turn entries: {before_entries:?}"
+    );
+    assert_eq!(
+        before_turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![first.id.clone(), failed_id, interrupted_id],
+        "before page keeps entryless turns in sequence order"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn plan_updates_persist_as_one_first_class_entry_per_turn() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    let mut events = client.subscribe_events().expect("events");
+    rpc_ok(
+        &client,
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread.clone() }),
+    )
+    .await;
+    let turn = send_turn(&client, &thread, "plan", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
+        "echo: plan"
+    );
+
+    let entries = entries(&client, &thread).await;
+    let plans: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.data {
+            EntryData::Plan { entries } => Some((entry.id.clone(), entries.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plans.len(), 1, "one plan entry per turn: {entries:?}");
+    let expected = vec![
+        PlanEntry {
+            content: "inspect".to_owned(),
+            priority: PlanPriority::High,
+            status: PlanStatus::Completed,
+        },
+        PlanEntry {
+            content: "ship".to_owned(),
+            priority: PlanPriority::Low,
+            status: PlanStatus::Completed,
+        },
+    ];
+    assert_eq!(plans[0].1, expected);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !matches!(&entry.data, EntryData::Tool(call) if call.title == "Plan")),
+        "plan must not be stored as a stringified tool call: {entries:?}"
+    );
+
+    let mut plan_upserts = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("plan events before timeout")
+            .expect("events open");
+        match &event {
+            Event::Thread {
+                thread_id,
+                change: ThreadEvent::EntryUpserted { entry },
+                ..
+            } if thread_id == &thread && matches!(entry.data, EntryData::Plan { .. }) => {
+                plan_upserts.push(entry.id.clone());
+            }
+            Event::Thread {
+                thread_id,
+                change: ThreadEvent::TurnUpserted { turn: finished },
+                ..
+            } if thread_id == &thread
+                && finished.id == turn.id
+                && finished.status == TurnStatus::Completed =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        plan_upserts.len(),
+        2,
+        "both plan updates emit EntryUpserted: {plan_upserts:?}"
+    );
+    assert_eq!(plan_upserts[0], plan_upserts[1], "plan reuses its entry id");
+    assert_eq!(plan_upserts[0], plans[0].0);
     server.shutdown().await;
 }

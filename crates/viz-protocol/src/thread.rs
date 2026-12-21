@@ -132,8 +132,6 @@ pub struct ThreadDetail {
     pub pending_question: Option<Question>,
     /// Currently running turn, if any.
     pub running_turn: Option<TurnSummary>,
-    /// Queued turns waiting to execute after the current turn.
-    pub queued_turns: Vec<TurnSummary>,
     /// Whether a harness session is closed, opening, or ready.
     pub presence: HarnessPresence,
 }
@@ -219,6 +217,9 @@ pub enum ThreadLiveState {
     Idle,
     /// A turn is actively executing.
     Working,
+    /// A pending steer turn will replace the active turn at its next safe
+    /// cancellation boundary.
+    Steering,
     /// The harness is blocked on a pending question.
     WaitingQuestion {
         /// Pending question awaiting an answer.
@@ -234,7 +235,7 @@ impl ThreadLiveState {
     pub const fn status(&self) -> ThreadStatus {
         match self {
             Self::Idle => ThreadStatus::Idle,
-            Self::Working => ThreadStatus::Working,
+            Self::Working | Self::Steering => ThreadStatus::Working,
             Self::WaitingQuestion { .. } => ThreadStatus::WaitingQuestion,
             Self::Error => ThreadStatus::Error,
         }

@@ -195,6 +195,10 @@ pub fn run(
             let _ = conn.wait_cancel(session)?;
             Ok(PromptOutcome::cancelled())
         }
+        Scenario::SteerTool(gate) => {
+            tools::report_steer_tool(conn, session, gate)?;
+            Ok(PromptOutcome::cancelled())
+        }
         Scenario::Mixed => {
             tools::report_mixed(conn, session)?;
             Ok(PromptOutcome::completed())
@@ -459,6 +463,10 @@ pub fn run(
                 "intro\n\n```rust\n    let x = 1;\n    let y = 2;\n```\n\n# Heading\n\n- item one\n- item two\n\nplain after",
             )?;
             Ok(PromptOutcome::completed())
+        }
+        Scenario::Plan => {
+            tools::report_plan(conn, session)?;
+            echo(conn, session, context_seed, prompt)
         }
         Scenario::ImageBad => {
             tools::report_bad_image(conn, session)?;

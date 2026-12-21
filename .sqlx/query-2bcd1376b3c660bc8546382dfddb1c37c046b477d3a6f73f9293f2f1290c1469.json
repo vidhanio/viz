@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE turns SET status = 'running'\n             WHERE seq = (\n                 SELECT seq FROM turns\n                 WHERE thread_id = ? AND status = 'queued'\n                 ORDER BY seq ASC LIMIT 1\n             )\n             AND NOT EXISTS (\n                 SELECT 1 FROM turns WHERE thread_id = ? AND status = 'running'\n             )\n             RETURNING *",
+  "query": "SELECT * FROM turns t\n             WHERE t.thread_id = ?\n               AND t.status IN ('completed', 'failed', 'cancelled', 'interrupted')\n             ORDER BY t.seq DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -126,7 +126,7 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 1
     },
     "nullable": [
       false,
@@ -142,5 +142,5 @@
       true
     ]
   },
-  "hash": "374ce516c9aa2111b9c7dba77dea85978310229f24b2217c3ffd55073752fdbd"
+  "hash": "2bcd1376b3c660bc8546382dfddb1c37c046b477d3a6f73f9293f2f1290c1469"
 }

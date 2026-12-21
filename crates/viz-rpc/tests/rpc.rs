@@ -186,7 +186,6 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
                         commands: Vec::new(),
                         pending_question: None,
                         running_turn: None,
-                        queued_turns: Vec::new(),
                         presence: HarnessPresence::Closed,
                     };
                     let subscription_id = SubscriptionId::new();

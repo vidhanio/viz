@@ -2,8 +2,8 @@
 use agent_client_protocol::v1::schema as acp;
 use serde_json::Value;
 use viz_protocol::{
-    HarnessOption, NoticeLevel, OptionCategory, OptionChoice, OptionKind, SlashCommand, ToolCall,
-    ToolDiff, ToolKind, ToolStatus,
+    HarnessOption, NoticeLevel, OptionCategory, OptionChoice, OptionKind, PlanEntry, PlanPriority,
+    PlanStatus, SlashCommand, ToolCall, ToolDiff, ToolKind, ToolStatus,
 };
 const MAX_TOOL_TEXT: usize = 64 * 1024;
 const MAX_TOOL_TITLE: usize = 1024;
@@ -238,18 +238,13 @@ const fn status_of(status: acp::ToolCallStatus) -> ToolStatus {
         acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress | _ => ToolStatus::Running,
     }
 }
-#[derive(Debug, Clone, Copy)]
-enum Kind {
-    Tool(acp::ToolKind),
-    Plan,
-}
 /// Owned projection of the displayed tool fields, each already bounded with
 /// its truncation state kept beside it.
 #[derive(Debug)]
 pub struct ToolProjection {
     title: BoundedText,
     name: Option<BoundedText>,
-    kind: Kind,
+    kind: acp::ToolKind,
     status: ToolStatus,
     input: ToolInput,
     location: Option<BoundedText>,
@@ -264,7 +259,7 @@ impl ToolProjection {
             name: call
                 .name
                 .map(|name| BoundedText::from(&name, MAX_TOOL_TITLE)),
-            kind: Kind::Tool(call.kind),
+            kind: call.kind,
             status: status_of(call.status),
             input: ToolInput::from(call.raw_input),
             location: first_location(call.locations),
@@ -279,43 +274,6 @@ impl ToolProjection {
         tool
     }
 
-    pub fn plan(plan: &acp::Plan) -> Self {
-        let mut output = BoundedText::default();
-        for (index, entry) in plan.entries.iter().enumerate() {
-            if index > 0 {
-                output.push("\n", MAX_TOOL_TEXT);
-            }
-            let mark = match entry.status {
-                acp::PlanEntryStatus::Completed => "[x]",
-                acp::PlanEntryStatus::InProgress => "[~]",
-                acp::PlanEntryStatus::Pending | _ => "[ ]",
-            };
-            output.push("- ", MAX_TOOL_TEXT);
-            output.push(mark, MAX_TOOL_TEXT);
-            output.push(" ", MAX_TOOL_TEXT);
-            output.push(&entry.content, MAX_TOOL_TEXT);
-        }
-        let done = plan
-            .entries
-            .iter()
-            .all(|entry| matches!(entry.status, acp::PlanEntryStatus::Completed));
-        Self {
-            title: BoundedText::from("Plan", MAX_TOOL_TITLE),
-            name: None,
-            kind: Kind::Plan,
-            status: if done {
-                ToolStatus::Completed
-            } else {
-                ToolStatus::Running
-            },
-            input: ToolInput::default(),
-            location: None,
-            content_text: Some(output),
-            raw_output: None,
-            diff: None,
-        }
-    }
-
     pub fn update(&mut self, fields: acp::ToolCallUpdateFields) {
         if let Some(title) = fields.title {
             self.title = BoundedText::from(&title, MAX_TOOL_TITLE);
@@ -324,7 +282,7 @@ impl ToolProjection {
             self.name = Some(BoundedText::from(&name, MAX_TOOL_TITLE));
         }
         if let Some(kind) = fields.kind {
-            self.kind = Kind::Tool(kind);
+            self.kind = kind;
         }
         if let Some(status) = fields.status {
             self.status = status_of(status);
@@ -425,10 +383,7 @@ impl ToolProjection {
     /// ACP `kind` first when concrete; the named exceptions and the fallback
     /// table cover missing, generic, and documented misleading kinds.
     fn kind(&self) -> ToolKind {
-        let Kind::Tool(acp_kind) = self.kind else {
-            return ToolKind::Plan;
-        };
-        match acp_kind {
+        match self.kind {
             acp::ToolKind::Read => ToolKind::Read,
             acp::ToolKind::Execute => ToolKind::Bash,
             acp::ToolKind::Search => ToolKind::Search,
@@ -583,6 +538,27 @@ impl ToolProjection {
         }
         self.content_text = text;
         self.diff = diff;
+    }
+}
+impl ToViz for acp::PlanEntry {
+    type Viz = PlanEntry;
+
+    fn to_viz(&self) -> PlanEntry {
+        let priority = match self.priority {
+            acp::PlanEntryPriority::High => PlanPriority::High,
+            acp::PlanEntryPriority::Low => PlanPriority::Low,
+            acp::PlanEntryPriority::Medium | _ => PlanPriority::Medium,
+        };
+        let status = match self.status {
+            acp::PlanEntryStatus::InProgress => PlanStatus::InProgress,
+            acp::PlanEntryStatus::Completed => PlanStatus::Completed,
+            acp::PlanEntryStatus::Pending | _ => PlanStatus::Pending,
+        };
+        PlanEntry {
+            content: self.content.clone(),
+            priority,
+            status,
+        }
     }
 }
 impl ToViz for acp::SessionConfigOption {

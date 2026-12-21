@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AttachmentData, AttachmentInput, ChildSummary, EntryCursor, EntryPage, FileContent, FileEntry,
     GitBranch, GitTarget, GitWorktree, HarnessInfo, Method, Patch, RequestId, Response, SearchHit,
-    SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadId, ThreadRef,
-    ThreadSettings, Timer, TimerId, TurnId, TurnSummary, UnexpectedResponse, WaitOutcome,
+    SendOutcome, SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadId,
+    ThreadRef, ThreadSettings, Timer, TimerId, TurnId, UnexpectedResponse, WaitOutcome,
     WorktreeMode,
 };
 
@@ -201,7 +201,8 @@ methods! {
         limit: Option<u32>,
     } -> EntryPage { Response::Entries(page) => page };
 
-    /// Queue a prompt for a thread, starting a turn when it is idle.
+    /// Send a prompt to a thread, starting a turn when it is idle or steering
+    /// the active turn when it is busy.
     ///
     /// A client-chosen `turn_id` makes the send idempotent: resending the same
     /// `turn_id` to the same thread returns the existing turn.
@@ -215,7 +216,7 @@ methods! {
         /// Optional client-generated turn identifier for idempotent retries.
         #[serde(default)]
         turn_id: Option<TurnId>,
-    } -> TurnSummary { Response::Turn(turn) => turn };
+    } -> SendOutcome { Response::Send(outcome) => outcome };
 
     /// Stop the currently running turn in a thread.
     "thread.stop" => ThreadStop {
@@ -287,14 +288,6 @@ methods! {
         /// Optional wait timeout in milliseconds.
         timeout_ms: Option<u64>,
     } -> WaitOutcome { Response::Wait { outcome } => outcome };
-
-    /// Remove a queued turn before it starts executing.
-    "thread.cancel_queued" => ThreadCancelQueued {
-        /// Target thread identifier.
-        id: ThreadId,
-        /// Queued turn identifier.
-        turn_id: TurnId,
-    } -> () { Response::Ok => () };
 
     /// Subscribe this connection to revisioned live events for a thread,
     /// returning the baseline they apply to.
@@ -371,7 +364,7 @@ methods! {
         text: String,
         /// Inline base64 attachments.
         attachments: Vec<AttachmentInput>,
-    } -> TurnSummary { Response::Turn(turn) => turn };
+    } -> SendOutcome { Response::Send(outcome) => outcome };
 
     /// Wait until a subagent finishes or blocks on a question.
     "agent.wait" => AgentWait {

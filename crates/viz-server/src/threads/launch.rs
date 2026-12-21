@@ -96,7 +96,7 @@ impl Threads {
         } else {
             thread.repo = Repository::main_root(&path)
                 .await
-                .map_err(crate::rpc::git_error)?
+                .map_err(crate::api::git_error)?
                 .map_or_else(
                     || cwd.clone(),
                     |root| {
@@ -112,7 +112,7 @@ impl Threads {
         Ok(PreparedThread { thread, created })
     }
 
-    /// Creates a thread, attachments, optional initial queued turn, child
+    /// Creates a thread, attachments, optional initial running turn, child
     /// link, or fork transcript through one atomic Store transaction.
     ///
     /// # Errors

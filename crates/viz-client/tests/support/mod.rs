@@ -19,9 +19,9 @@ use viz_client::{
         BotInfo, Entry, EntryCursor, EntryData, EntryId, EntryPage, Event, FileEntry,
         HarnessCapabilities, HarnessInfo, HarnessOption, HarnessPresence, HarnessProbeState, Hello,
         OptionCategory, OptionChoice, OptionKind, PROTOCOL_VERSION, Prompt, Request, Response,
-        RpcError, StreamOverlay, SubscriptionId, ThreadBaseline, ThreadDetail, ThreadEvent,
-        ThreadId, ThreadStatus, ThreadSummary, TurnId, TurnOrigin, TurnStatus, TurnSummary,
-        WaitOutcome, WorkspaceSnapshot, methods,
+        RpcError, SendOutcome, StreamOverlay, SubscriptionId, ThreadBaseline, ThreadDetail,
+        ThreadEvent, ThreadId, ThreadStatus, ThreadSummary, TurnId, TurnOrigin, TurnStatus,
+        TurnSummary, WaitOutcome, WorkspaceSnapshot, methods,
     },
 };
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
@@ -94,7 +94,7 @@ pub struct ServerData {
     pub threads: BTreeMap<ThreadId, ThreadData>,
     pub page_size: usize,
     pub files: Vec<FileEntry>,
-    pub send_result: Result<TurnSummary, RpcError>,
+    pub send_result: Result<SendOutcome, RpcError>,
     pub subscribe_gate: Option<watch::Receiver<bool>>,
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
     pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
@@ -225,7 +225,6 @@ pub const fn sample_detail(summary: ThreadSummary) -> ThreadDetail {
         commands: Vec::new(),
         pending_question: None,
         running_turn: None,
-        queued_turns: Vec::new(),
         presence: HarnessPresence::Ready,
     }
 }
@@ -516,7 +515,7 @@ async fn reply(
         Request::ThreadStop(methods::ThreadStop { .. }) => Ok(Response::Ok),
         Request::ThreadSend(methods::ThreadSend { .. }) => {
             wait_gate(data.send_gate.as_ref()).await;
-            data.send_result.clone().map(Response::Turn)
+            data.send_result.clone().map(Response::Send)
         }
         Request::ThreadWait(methods::ThreadWait { .. }) => {
             wait_gate(data.wait_gate.as_ref()).await;

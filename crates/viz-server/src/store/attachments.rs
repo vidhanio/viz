@@ -4,7 +4,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest as _, Sha256};
 use sqlx::SqliteConnection;
-use viz_protocol::{AttachmentInput, AttachmentRef, MAX_ATTACHMENT_BYTES, ThreadId};
+use viz_protocol::{
+    AttachmentData, AttachmentInput, AttachmentRef, MAX_ATTACHMENT_BYTES, ThreadId,
+};
 
 use super::{Store, StoreError};
 
@@ -47,6 +49,69 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Reads a stored attachment payload for a thread.
+    /// # Errors
+    /// Returns [`StoreError`] on database failure.
+    pub async fn get_attachment(
+        &self,
+        thread_id: ThreadId,
+        digest: &str,
+    ) -> Result<Option<AttachmentData>, StoreError> {
+        let row = sqlx::query_as!(
+            AttachmentRow,
+            "SELECT mime, name, data FROM attachments WHERE thread_id = ? AND digest = ?",
+            thread_id.as_str(),
+            digest
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let size = u64::try_from(row.data.len())
+            .map_err(|_error| StoreError::Corrupt("attachment size overflow".to_owned()))?;
+        Ok(Some(AttachmentData {
+            digest: digest.to_owned(),
+            name: row.name,
+            mime: row.mime,
+            size,
+            data_base64: STANDARD.encode(row.data),
+        }))
+    }
+
+    /// Loads the raw stored attachments referenced by a prompt.
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] when an attachment is missing, or
+    /// another [`StoreError`] on database failure.
+    pub async fn attachments(
+        &self,
+        thread_id: ThreadId,
+        refs: &[AttachmentRef],
+    ) -> Result<Vec<StoredAttachment>, StoreError> {
+        let mut contents = Vec::with_capacity(refs.len());
+        for reference in refs {
+            let row = sqlx::query_as!(
+                AttachmentRow,
+                "SELECT mime, name, data FROM attachments
+                 WHERE thread_id = ? AND digest = ?",
+                thread_id.as_str(),
+                &reference.digest
+            )
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| {
+                StoreError::Invalid(format!("attachment {} is missing", reference.digest))
+            })?;
+            contents.push(StoredAttachment {
+                digest: reference.digest.clone(),
+                name: row.name,
+                mime: row.mime,
+                data: row.data,
+            });
+        }
+        Ok(contents)
     }
 }
 
@@ -105,4 +170,11 @@ struct AttachmentRefRow {
     mime: String,
     name: String,
     size: i64,
+}
+
+#[derive(Debug)]
+struct AttachmentRow {
+    mime: String,
+    name: String,
+    data: Vec<u8>,
 }

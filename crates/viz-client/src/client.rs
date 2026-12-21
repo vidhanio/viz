@@ -7,7 +7,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AttachmentInput, DirectMethod, ErrorCode, Event, FileEntry, Hello, Method, NoticeLevel,
-    SubscriptionUsage, ThreadEvent, ThreadId, TurnId, TurnSummary, methods,
+    SendOutcome, SubscriptionUsage, ThreadEvent, ThreadId, TurnId, methods,
 };
 use viz_rpc::{Client, Endpoint};
 
@@ -33,7 +33,7 @@ pub struct Notice {
 /// prompt.
 #[derive(Debug)]
 pub struct SentDraft {
-    pub turn: TurnSummary,
+    pub outcome: SendOutcome,
     pub clear_error: Option<DraftsError>,
 }
 
@@ -127,7 +127,7 @@ enum Command {
     OpenThread(ThreadId, Reply<()>),
     CloseThread(ThreadId, Reply<()>),
     LoadOlder(ThreadId, Reply<bool>),
-    Send(PromptSubmission, Reply<TurnSummary>),
+    Send(PromptSubmission, Reply<SendOutcome>),
 }
 
 impl WorkspaceClient {
@@ -274,7 +274,7 @@ impl WorkspaceClient {
     /// reply. Retrying the same [`PromptSubmission`] never duplicates the turn.
     /// # Errors
     /// Returns transport, server, or connection-state errors.
-    pub async fn send(&self, submission: PromptSubmission) -> Result<TurnSummary> {
+    pub async fn send(&self, submission: PromptSubmission) -> Result<SendOutcome> {
         self.send_command(|reply| Command::Send(submission, reply))
             .await
     }
@@ -294,9 +294,12 @@ impl WorkspaceClient {
         submission: PromptSubmission,
     ) -> Result<SentDraft> {
         let (id, submitted) = (submission.thread_id.clone(), submission.text.clone());
-        let turn = self.send(submission).await?;
+        let outcome = self.send(submission).await?;
         let clear_error = drafts.clear_if_matches(&id, &submitted).await.err();
-        Ok(SentDraft { turn, clear_error })
+        Ok(SentDraft {
+            outcome,
+            clear_error,
+        })
     }
 
     /// Stops the running turn in a thread.
@@ -592,18 +595,20 @@ impl ConnectionTask {
         Ok(has_more)
     }
 
-    async fn send(&mut self, submission: PromptSubmission) -> Result<TurnSummary> {
+    async fn send(&mut self, submission: PromptSubmission) -> Result<SendOutcome> {
         let request = methods::ThreadSend {
             id: submission.thread_id,
             text: submission.text,
             attachments: submission.attachments,
             turn_id: Some(submission.turn_id),
         };
-        let turn = self.live_call(request).await?;
-        if self.workspace.apply_turn(turn.clone()) {
+        let outcome = self.live_call(request).await?;
+        if let SendOutcome::Started(turn) = &outcome
+            && self.workspace.apply_turn(turn)
+        {
             self.publish();
         }
-        Ok(turn)
+        Ok(outcome)
     }
 
     async fn subscribe_view(&self, id: &ThreadId) -> Result<ThreadView> {

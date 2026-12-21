@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
 };
@@ -6,6 +7,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use viz_config::{ConfigRoot, StateRoot};
 use viz_git::Repository;
+use viz_protocol::ThreadId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BotHome {
@@ -74,6 +76,58 @@ impl BotHome {
             .await?
             .commit_all_cancellable(message, cancel)
             .await
+    }
+}
+
+/// Per-thread bot home briefings for fresh harness sessions.
+#[derive(Debug, Clone)]
+pub struct BotHomes {
+    root: ConfigRoot,
+    by_thread: BTreeMap<ThreadId, HomeBrief>,
+}
+
+#[derive(Debug, Clone)]
+struct HomeBrief {
+    handle: String,
+    home: BotHome,
+    instructions: Option<String>,
+}
+
+impl BotHomes {
+    pub(super) fn new(
+        root: ConfigRoot,
+        entries: impl IntoIterator<Item = (ThreadId, String, BotHome, Option<String>)>,
+    ) -> Self {
+        let by_thread = entries
+            .into_iter()
+            .map(|(thread, handle, home, instructions)| {
+                (
+                    thread,
+                    HomeBrief {
+                        handle,
+                        home,
+                        instructions,
+                    },
+                )
+            })
+            .collect();
+        Self { root, by_thread }
+    }
+
+    /// Builds the fresh-session briefing for a bot home thread, if it is one.
+    ///
+    /// # Errors
+    /// Returns a message when an existing bot file cannot be read.
+    pub async fn seed(&self, thread: &ThreadId) -> Result<Option<String>, String> {
+        let Some(brief) = self.by_thread.get(thread) else {
+            return Ok(None);
+        };
+        brief
+            .home
+            .seed(&brief.handle, &self.root, brief.instructions.as_deref())
+            .await
+            .map(Some)
+            .map_err(|source| format!("bot {:?}: reading session seed: {source}", brief.handle))
     }
 }
 

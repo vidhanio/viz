@@ -26,9 +26,7 @@ async fn thread_echo_scene() -> Result<(), TuiError> {
         .launch(&daemon.work.clone(), "Echo scene", Some("hello"))
         .await;
     daemon
-        .wait_thread(&id, "echo answer", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
-        })
+        .wait_thread(&id, "echo answer", |detail| detail.running_turn.is_none())
         .await;
     let mut app = TuiHarness::new(daemon, Some(id), None, 80, 24, None).await;
     app.wait_text("echo: hello").await;

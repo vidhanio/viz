@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT * FROM turns t\n             WHERE t.thread_id = ?\n               AND t.status IN ('completed', 'failed', 'cancelled', 'interrupted')\n               AND (t.status <> 'cancelled'\n                    OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = t.id))\n             ORDER BY t.seq DESC LIMIT 1",
+  "query": "SELECT * FROM turns WHERE thread_id = ? ORDER BY seq ASC",
   "describe": {
     "columns": [
       {
@@ -142,5 +142,5 @@
       true
     ]
   },
-  "hash": "6d08359c44e6d23e38423bc1f67165948729c8ab8a781dbeee829af8816748a1"
+  "hash": "bfb9a5b7c3b58e8c8d4b1f4bf604901d69f3ec3bb279562c5f9117a9b9f5ce46"
 }

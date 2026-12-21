@@ -13,12 +13,12 @@ use viz_protocol::{
     HarnessOption, HarnessPresence, HarnessProbeState, Hello, IdError, Knowledge, NoticeLevel,
     OptionCategory, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION, Patch, Prompt,
     Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, Refusal, Request,
-    RequestId, Response, RpcError, SearchHit, SlashCommand, StreamOverlay, SubscriptionId,
-    SubscriptionProvider, SubscriptionUsage, ThreadBaseline, ThreadDeleted, ThreadDetail,
-    ThreadEvent, ThreadId, ThreadLiveState, ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary,
-    Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin, TurnOutcome,
-    TurnStatus, TurnSummary, Usage, UsageStatus, UsageWindow, UsageWindowKind, WaitOutcome,
-    WireMessage, WorkspaceSnapshot, WorktreeMode, methods,
+    RequestId, Response, RpcError, SearchHit, SendOutcome, SlashCommand, StreamOverlay,
+    SubscriptionId, SubscriptionProvider, SubscriptionUsage, ThreadBaseline, ThreadDeleted,
+    ThreadDetail, ThreadEvent, ThreadId, ThreadLiveState, ThreadRef, ThreadSettings, ThreadStatus,
+    ThreadSummary, Timer, TimerId, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnId, TurnOrigin,
+    TurnOutcome, TurnStatus, TurnSummary, Usage, UsageStatus, UsageWindow, UsageWindowKind,
+    WaitOutcome, WireMessage, WorkspaceSnapshot, WorktreeMode, methods,
 };
 
 const fn message_method(message: &WireMessage) -> &'static str {
@@ -520,13 +520,6 @@ fn all_requests_responses_and_events_roundtrip() {
             "thread.wait_turn",
         ),
         (
-            Request::ThreadCancelQueued(methods::ThreadCancelQueued {
-                id: thread_id.clone(),
-                turn_id,
-            }),
-            "thread.cancel_queued",
-        ),
-        (
             Request::ThreadSubscribe(methods::ThreadSubscribe {
                 id: thread_id.clone(),
             }),
@@ -749,7 +742,6 @@ fn all_requests_responses_and_events_roundtrip() {
             commands: sample_harness().commands,
             pending_question: Some(sample_question()),
             running_turn: Some(sample_running_turn()),
-            queued_turns: vec![sample_turn_summary()],
             presence: HarnessPresence::Ready,
         })),
         Response::ThreadDeleted(ThreadDeleted::Removed {
@@ -771,7 +763,6 @@ fn all_requests_responses_and_events_roundtrip() {
                 commands: sample_harness().commands,
                 pending_question: None,
                 running_turn: Some(sample_running_turn()),
-                queued_turns: Vec::new(),
                 presence: HarnessPresence::Opening,
             }),
             entries: vec![sample_entry(EntryData::Text {
@@ -788,7 +779,8 @@ fn all_requests_responses_and_events_roundtrip() {
         Response::Harnesses {
             harnesses: vec![sample_harness()],
         },
-        Response::Turn(sample_turn_summary()),
+        Response::Send(SendOutcome::Started(sample_turn_summary())),
+        Response::Send(SendOutcome::Steering { turn_id }),
         Response::Wait {
             outcome: WaitOutcome::Completed {
                 status: TurnOutcome::Completed,
@@ -1014,7 +1006,6 @@ fn refusals_and_turn_status_helpers() {
         assert_ne!(refusal.to_string(), "");
     }
 
-    assert!(!TurnStatus::Queued.is_terminal());
     assert!(!TurnStatus::Running.is_terminal());
     assert!(TurnStatus::Completed.is_terminal());
     assert!(TurnStatus::Failed.is_terminal());
@@ -1028,6 +1019,7 @@ fn refusals_and_turn_status_helpers() {
         question: sample_question(),
     };
     assert_eq!(waiting.status(), ThreadStatus::WaitingQuestion);
+    assert_eq!(ThreadLiveState::Steering.status(), ThreadStatus::Working);
 }
 
 #[test]

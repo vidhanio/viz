@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT * FROM turns\n         WHERE id IN (\n             SELECT turn_id FROM entries\n             WHERE thread_id = ? AND seq BETWEEN ? AND ?\n         )\n         ORDER BY seq ASC",
+  "query": "SELECT * FROM turns WHERE thread_id = ? AND status = 'running'\n             ORDER BY seq ASC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -126,7 +126,7 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 1
     },
     "nullable": [
       false,
@@ -142,5 +142,5 @@
       true
     ]
   },
-  "hash": "dd805f42ada004628b052290590f6c860bf711e133641760285be01ed08db95e"
+  "hash": "a803ebff39ce9bd87df20d44bb4999df771de98024f7301ac1c9c97f79d64499"
 }

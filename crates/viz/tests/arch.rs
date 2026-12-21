@@ -385,11 +385,8 @@ const SOURCE_FILE_LINE_CAP: usize = 800;
 /// to the file's current line count; lower it as files are split and remove the
 /// entry once the file is at or below the cap.
 const RATCHET_CEILINGS: &[(&str, usize)] = &[
-    ("crates/viz-server/src/store.rs", 2103),
-    ("crates/viz-server/src/threads.rs", 1925),
     ("crates/viz-tui/src/ui.rs", 1640),
     ("crates/viz-tui/src/runtime.rs", 1375),
-    ("crates/viz-acp/src/adapter.rs", 863),
 ];
 
 /// Every `.rs` file under `crates/*/src/` stays at or below 800 lines unless

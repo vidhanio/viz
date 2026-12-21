@@ -53,7 +53,6 @@ fn thread_lifecycle_and_json_shapes() -> Result<()> {
         "commands",
         "pending_question",
         "running_turn",
-        "queued_turns",
     ] {
         ensure!(
             shown.get(key).is_some(),
@@ -543,7 +542,33 @@ fn usage_reports_empty_subscriptions_without_providers() -> Result<()> {
 }
 
 #[test]
-fn crashed_running_turn_is_interrupted_and_queued_turn_drains() -> Result<()> {
+fn plan_entries_render_as_a_checklist() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let thread = sandbox.launch(&work)?;
+    sandbox.json(&["thread", "send", &thread, "plan"])?;
+    let outcome = sandbox.json(&["thread", "wait", &thread, "--timeout", "20"])?;
+    ensure_eq(&outcome["status"], &json!("completed"), "plan turn status")?;
+    let output = sandbox.command_output(&["thread", "read", &thread])?;
+    ensure!(
+        output.status.success(),
+        "thread read failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        stdout.contains("[plan]\n  [x] inspect\n  [x] ship"),
+        "plan checklist missing: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one crash, restart, interrupted-wait, and fresh-send workflow reads in order"
+)]
+fn crashed_running_turn_is_interrupted_and_pending_steer_is_lost() -> Result<()> {
     let mut sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let parent = sandbox.launch(&work)?;
@@ -564,17 +589,30 @@ fn crashed_running_turn_is_interrupted_and_queued_turn_drains() -> Result<()> {
     sandbox.crash()?;
     fs::write(&gate, "go")?;
     sandbox.restart()?;
-    let outcome = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
+    let (code, outcome) = sandbox.json_status(&["thread", "wait", &parent, "--timeout", "20"])?;
+    ensure_eq(&code, &5, "interrupted turn exit code")?;
     ensure_eq(
         &outcome["status"],
+        &json!("interrupted"),
+        "interrupted turn status",
+    )?;
+    let fresh = sandbox.json(&["thread", "send", &parent, "after restart"])?;
+    ensure_eq(
+        &fresh["outcome"],
+        &json!("started"),
+        "fresh send after restart",
+    )?;
+    let completed = sandbox.json(&["thread", "wait", &parent, "--timeout", "20"])?;
+    ensure_eq(
+        &completed["status"],
         &json!("completed"),
-        "queued drain status",
+        "fresh turn status",
     )?;
     ensure!(
-        outcome["answer"]
+        completed["answer"]
             .as_str()
-            .is_some_and(|answer| answer.ends_with("after crash")),
-        "queued drain answer: {outcome}"
+            .is_some_and(|answer| answer.ends_with("after restart")),
+        "fresh turn answer: {completed}"
     );
     let page = sandbox.json(&["thread", "read", &parent])?;
     let turns = page["turns"].as_array().context("thread turns")?;
@@ -587,9 +625,9 @@ fn crashed_running_turn_is_interrupted_and_queued_turn_drains() -> Result<()> {
     );
     ensure!(
         turns.iter().any(|turn| {
-            turn["status"] == "completed" && turn["prompt"]["text"] == "after crash"
+            turn["status"] == "completed" && turn["prompt"]["text"] == "after restart"
         }),
-        "queued turn completed: {page}"
+        "fresh turn completed: {page}"
     );
     Ok(())
 }

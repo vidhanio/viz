@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT t.*, EXISTS (SELECT 1 FROM turns r WHERE r.thread_id = t.id AND r.status = 'running') AS \"running!: i64\", (SELECT r.status FROM turns r WHERE r.thread_id = t.id AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted') AND (r.status <> 'cancelled' OR EXISTS (SELECT 1 FROM entries e WHERE e.turn_id = r.id)) ORDER BY r.seq DESC LIMIT 1) AS \"last_status?: String\" FROM threads t ORDER BY t.updated_at DESC, t.id ASC",
+  "query": "SELECT t.*, EXISTS (SELECT 1 FROM turns r WHERE r.thread_id = t.id AND r.status = 'running') AS \"running!: i64\", (SELECT r.status FROM turns r WHERE r.thread_id = t.id AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted') ORDER BY r.seq DESC LIMIT 1) AS \"last_status?: String\" FROM threads t ORDER BY t.updated_at DESC, t.id ASC",
   "describe": {
     "columns": [
       {
@@ -233,5 +233,5 @@
       true
     ]
   },
-  "hash": "816b42c7cd4ba8b0a5facd6841ce183bd1b04a3d88a4b410a83920adc5902df5"
+  "hash": "4432f997d3364b15cf39ca4b4605e4349eb8750fe2fd40778a5c3790afcab361"
 }

@@ -55,9 +55,7 @@ async fn submit_and_expect(app: &mut TuiHarness, id: &ThreadId, count: usize, ex
     app.wait_frame(|frame| frame.raw.contains("Type a message"))
         .await;
     app.daemon
-        .wait_thread(id, "turn finished", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
-        })
+        .wait_thread(id, "turn finished", |detail| detail.running_turn.is_none())
         .await;
 }
 

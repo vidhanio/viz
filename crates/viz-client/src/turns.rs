@@ -37,7 +37,6 @@ const fn origin_label(origin: TurnOrigin) -> &'static str {
 
 const fn status_label(status: TurnStatus) -> &'static str {
     match status {
-        TurnStatus::Queued => "queued",
         TurnStatus::Running => "running",
         TurnStatus::Completed => "completed",
         TurnStatus::Failed => "failed",

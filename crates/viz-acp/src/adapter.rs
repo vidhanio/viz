@@ -1,12 +1,5 @@
 //! Turns ACP traffic into [`HarnessEvent`]s in the order the harness sent it.
-use std::{
-    collections::HashMap,
-    ops::ControlFlow,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-};
+use std::{collections::HashMap, ops::ControlFlow};
 
 use agent_client_protocol::{
     JsonRpcResponse,
@@ -16,23 +9,23 @@ use agent_client_protocol::{
         schema::{
             CompactionId, CompactionStatus, CompactionUpdate, ContentChunk,
             CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
-            ElicitationMode, MessageId, Notice, Plan, PromptResponse, RequestPermissionRequest,
-            RequestPermissionResponse, SessionConfigOption, SessionUpdate, StopReason, ToolCall,
-            ToolCallId, ToolCallUpdate, UsageUpdate,
+            ElicitationMode, MessageId, Notice, PromptResponse, RequestPermissionRequest,
+            RequestPermissionResponse, SessionConfigOption, SessionUpdate, ToolCall, ToolCallId,
+            ToolCallUpdate, UsageUpdate,
         },
     },
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    DeltaKind, EntryId, HarnessOption, NoticeLevel, RequestId, SlashCommand, ToolStatus,
-    TurnOutcome, Usage,
+    DeltaKind, EntryId, HarnessOption, NoticeLevel, RequestId, SlashCommand, ToolStatus, Usage,
 };
 
 use crate::{
-    Error, PendingQuestion,
+    PendingQuestion,
     convert::{Text as _, ToViz, ToolProjection},
     question::{Form, Permission},
+    turn::{Gate, TurnEnd},
 };
 /// The stream of everything a session reports; bounded and FIFO.
 pub type Events = mpsc::Receiver<HarnessEvent>;
@@ -55,6 +48,10 @@ pub enum HarnessEvent {
     Tool {
         entry: EntryId,
         call: viz_protocol::ToolCall,
+    },
+    /// The agent's current plan entries.
+    Plan {
+        entries: Vec<viz_protocol::PlanEntry>,
     },
     /// The harness is blocked until the question is answered.
     Question(PendingQuestion),
@@ -85,84 +82,6 @@ pub enum HarnessEvent {
     Exited {
         message: String,
     },
-}
-/// How a turn ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TurnEnd {
-    Completed,
-    Cancelled,
-    Failed { message: String },
-}
-impl TurnEnd {
-    #[must_use]
-    pub const fn outcome(&self) -> TurnOutcome {
-        match self {
-            Self::Completed => TurnOutcome::Completed,
-            Self::Cancelled => TurnOutcome::Cancelled,
-            Self::Failed { .. } => TurnOutcome::Failed,
-        }
-    }
-
-    #[must_use]
-    pub fn error(&self) -> Option<&str> {
-        match self {
-            Self::Failed { message } => Some(message),
-            Self::Completed | Self::Cancelled => None,
-        }
-    }
-
-    fn from_response(result: Result<PromptResponse, agent_client_protocol::Error>) -> Self {
-        let stop = match result {
-            Ok(response) => response.stop_reason,
-            Err(error) => {
-                return Self::Failed {
-                    message: error.to_string(),
-                };
-            }
-        };
-        let message = match stop {
-            StopReason::Cancelled => return Self::Cancelled,
-            StopReason::MaxTokens => "the model reached its output token limit",
-            StopReason::MaxTurnRequests => "the harness reached its request limit for one turn",
-            StopReason::Refusal => "the model refused to continue",
-            StopReason::EndTurn | _ => return Self::Completed,
-        };
-        Self::Failed {
-            message: message.to_owned(),
-        }
-    }
-}
-#[derive(Debug, Clone)]
-pub struct Gate(Arc<AtomicU8>);
-impl Gate {
-    const EXITED: u8 = 2;
-    const IDLE: u8 = 0;
-    const RUNNING: u8 = 1;
-
-    pub fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(Self::IDLE)))
-    }
-
-    pub fn start(&self) -> Result<(), Error> {
-        match (self.0).compare_exchange(
-            Self::IDLE,
-            Self::RUNNING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => Ok(()),
-            Err(Self::RUNNING) => Err(Error::Busy),
-            Err(_) => Err(Error::Exited),
-        }
-    }
-
-    fn finish(&self) {
-        self.0.store(Self::IDLE, Ordering::Release);
-    }
-
-    fn close(&self) -> bool {
-        self.0.swap(Self::EXITED, Ordering::AcqRel) == Self::RUNNING
-    }
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Origin {
@@ -294,7 +213,6 @@ pub struct Adapter {
     stage: Stage,
     block: Option<Block>,
     tools: HashMap<ToolCallId, Tracked>,
-    plan: Option<Tracked>,
     compactions: HashMap<CompactionId, Compacting>,
     usage: Usage,
     baseline: Option<Tokens>,
@@ -316,7 +234,6 @@ impl Adapter {
             stage: Stage::Opening,
             block: None,
             tools: HashMap::new(),
-            plan: None,
             compactions: HashMap::new(),
             usage: Usage::default(),
             baseline: None,
@@ -461,13 +378,6 @@ impl Adapter {
                 }
             }
         }
-        if let Some(Tracked { entry, tool }) = self.plan.take()
-            && tool.running()
-        {
-            let mut call = tool.snapshot();
-            Self::settle(&mut call);
-            self.emit(HarnessEvent::Tool { entry, call });
-        }
         self.block = None;
         self.compactions.clear();
     }
@@ -502,7 +412,10 @@ impl Adapter {
             SessionUpdate::ToolCallUpdate(update) => {
                 let _entry = self.ingest_tool(ToolReport::Update(update), None);
             }
-            SessionUpdate::Plan(plan) => self.plan_update(&plan),
+            SessionUpdate::Plan(plan) => {
+                let entries = plan.entries.iter().map(ToViz::to_viz).collect();
+                self.emit(HarnessEvent::Plan { entries });
+            }
             SessionUpdate::AvailableCommandsUpdate(update) => {
                 let commands = update.available_commands.iter().map(ToViz::to_viz);
                 self.emit(HarnessEvent::Commands(commands.collect()));
@@ -530,24 +443,6 @@ impl Adapter {
             | SessionUpdate::SessionMessageChunk(_)
             | _ => {}
         }
-    }
-
-    fn plan_update(&mut self, plan: &Plan) {
-        self.block = None;
-        let entry = self
-            .plan
-            .take()
-            .map_or_else(EntryId::new, |tracked| tracked.entry);
-        let tracked = Tracked {
-            entry,
-            tool: ToolProjection::plan(plan),
-        };
-        let call = tracked.tool.snapshot();
-        self.emit(HarnessEvent::Tool {
-            entry: tracked.entry.clone(),
-            call,
-        });
-        self.plan = Some(tracked);
     }
 
     fn usage_update(&mut self, update: UsageUpdate) {

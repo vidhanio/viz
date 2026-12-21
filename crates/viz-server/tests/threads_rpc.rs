@@ -15,8 +15,8 @@ use tokio::{
 };
 use viz_protocol::{
     AttachmentInput, DeltaKind, ErrorCode, Event, Question, QuestionAnswer, Request, Response,
-    RpcError, ThreadBaseline, ThreadDetail, ThreadEvent, ThreadStatus, TurnOutcome, TurnStatus,
-    WaitOutcome, WireMessage, methods,
+    RpcError, SendOutcome, ThreadBaseline, ThreadDetail, ThreadEvent, ThreadStatus, TurnOutcome,
+    TurnStatus, WaitOutcome, WireMessage, methods,
 };
 use viz_rpc::{Client, Error as RpcClientError, decode_message, encode_message};
 use viz_server::Server;
@@ -261,7 +261,6 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
         .await,
     );
     assert_eq!(baseline.summary.id, thread_id);
-    assert_eq!(baseline.queued_turns, Vec::new());
 
     let mut events = client.subscribe_events().expect("event stream");
     let turn = match rpc_ok(
@@ -275,10 +274,10 @@ async fn thread_rpc_lifecycle_goes_through_the_actor() {
     )
     .await
     {
-        Response::Turn(turn) => turn,
+        Response::Send(SendOutcome::Started(turn)) => turn,
         other => panic!("expected turn, got {other:?}"),
     };
-    assert_eq!(turn.status, TurnStatus::Queued);
+    assert_eq!(turn.status, TurnStatus::Running);
     let turn_id = turn.id;
     loop {
         let event = tokio::time::timeout(PATIENCE, events.recv())
@@ -1140,7 +1139,6 @@ async fn thread_lag_skips_revisions_without_closing() {
                 };
                 assert_eq!(detail.summary.status, ThreadStatus::Idle);
                 assert!(detail.running_turn.is_none());
-                assert_eq!(detail.queued_turns.len(), 0);
                 answered = true;
             }
             _ => {}

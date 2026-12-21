@@ -10,13 +10,30 @@
 
 use std::collections::HashMap;
 
-use viz_client::{PromptSubmission, protocol::ThreadId};
+use viz_client::{
+    DraftsError, PromptSubmission,
+    protocol::{SendOutcome as WireSendOutcome, ThreadId},
+};
 
 /// Result of one `thread.send` attempt reported back to the runtime.
 #[derive(Debug)]
 pub enum SendOutcome {
-    Accepted { clear_error: Option<String> },
+    Accepted {
+        clear_error: Option<String>,
+        steering: bool,
+    },
     Failed(String),
+}
+
+impl SendOutcome {
+    /// Converts an accepted wire send outcome into the runtime's outcome.
+    #[must_use]
+    pub fn accepted(clear_error: Option<DraftsError>, outcome: &WireSendOutcome) -> Self {
+        Self::Accepted {
+            clear_error: clear_error.map(|error| format!("draft clear: {error}")),
+            steering: matches!(outcome, WireSendOutcome::Steering { .. }),
+        }
+    }
 }
 
 /// In-flight prompt submission and per-thread failed retry identities.
@@ -99,11 +116,17 @@ mod tests {
         let alpha_first = submission.begin(alpha.clone(), "alpha".into());
         submission.finish(&failed());
         let beta_first = submission.begin(beta.clone(), "beta".into());
-        submission.finish(&SendOutcome::Accepted { clear_error: None });
+        submission.finish(&SendOutcome::Accepted {
+            clear_error: None,
+            steering: false,
+        });
         let alpha_retry = submission.begin(alpha, "alpha".into());
         assert_eq!(alpha_retry.turn_id, alpha_first.turn_id);
         assert_eq!(alpha_retry, alpha_first);
-        submission.finish(&SendOutcome::Accepted { clear_error: None });
+        submission.finish(&SendOutcome::Accepted {
+            clear_error: None,
+            steering: false,
+        });
         assert_ne!(
             submission.begin(beta, "beta".into()).turn_id,
             beta_first.turn_id,
@@ -119,7 +142,10 @@ mod tests {
         submission.finish(&failed());
         let edited = submission.begin(thread.clone(), "hello!".into()).turn_id;
         assert_ne!(edited, first);
-        submission.finish(&SendOutcome::Accepted { clear_error: None });
+        submission.finish(&SendOutcome::Accepted {
+            clear_error: None,
+            steering: false,
+        });
         assert!(!submission.is_in_flight());
         let after_accept = submission.begin(thread.clone(), "hello!".into()).turn_id;
         assert_ne!(after_accept, edited);

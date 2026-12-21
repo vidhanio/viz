@@ -1,8 +1,12 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
+use backon::{BackoffBuilder as _, ExponentialBuilder};
 use serenity::{
     all::{
         ChannelId, Client, Context, CreateMessage, EventHandler, GatewayIntents, Http, Message,
@@ -19,6 +23,8 @@ use crate::{store::NewTurn, threads::Threads};
 
 pub const DISCORD_MESSAGE_CHARS: usize = 2000;
 const NO_REPLY: &str = "NO_REPLY";
+const RECONNECT_MIN_DELAY: Duration = Duration::from_millis(500);
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 
 pub(super) fn has_message(text: &str) -> bool {
     let text = text.trim();
@@ -45,6 +51,7 @@ pub(super) struct Bridge {
     connected: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct Target {
     pub(super) bot: String,
     pub(super) thread: ThreadId,
@@ -120,7 +127,7 @@ pub async fn deliver_answer(http: &Http, channel: &str, answer: &str) -> Result<
     let channel = channel
         .parse::<ChannelId>()
         .map_err(|error| format!("invalid Discord channel {channel:?}: {error}"))?;
-    for part in chunks(text) {
+    for part in split_message(text) {
         channel
             .send_message(http, CreateMessage::new().content(part))
             .await
@@ -132,7 +139,7 @@ pub async fn deliver_answer(http: &Http, channel: &str, answer: &str) -> Result<
 /// Splits `text` at Discord's limit, preferring newlines and skipping blank
 /// chunks.
 #[must_use]
-pub fn chunks(text: &str) -> Vec<&str> {
+pub fn split_message(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
@@ -154,6 +161,7 @@ pub fn chunks(text: &str) -> Vec<&str> {
     parts
 }
 
+#[derive(Clone)]
 struct Handler {
     owner: UserId,
     connected: Arc<AtomicBool>,
@@ -187,35 +195,124 @@ impl EventHandler for Handler {
             .send(self.target.thread.clone(), input)
             .await
         {
-            tracing::warn!(%error, bot = %self.target.bot, "queueing Discord turn");
+            tracing::warn!(%error, bot = %self.target.bot, "sending Discord turn");
         }
+    }
+}
+
+fn reconnect_builder() -> ExponentialBuilder {
+    ExponentialBuilder::default()
+        .with_min_delay(RECONNECT_MIN_DELAY)
+        .with_max_delay(RECONNECT_MAX_DELAY)
+        .without_max_times()
+}
+
+async fn sleep_or_shutdown(delay: Duration, shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        () = tokio::time::sleep(delay) => true,
     }
 }
 
 async fn connect(token: String, handler: Handler, shutdown: CancellationToken) {
     let bot = handler.target.bot.clone();
     let connected = Arc::clone(&handler.connected);
-    let builder = Client::builder(&token, GatewayIntents::DIRECT_MESSAGES).event_handler(handler);
-    let mut client = tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {
-            connected.store(false, Ordering::Relaxed);
-            return;
+    let mut backoff = reconnect_builder().build();
+    loop {
+        if shutdown.is_cancelled() {
+            break;
         }
-        built = builder => match built {
-            Ok(client) => client,
-            Err(error) => {
-                tracing::warn!(%error, %bot, "connecting Discord");
+        let builder =
+            Client::builder(&token, GatewayIntents::DIRECT_MESSAGES).event_handler(handler.clone());
+        let mut client = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                connected.store(false, Ordering::Relaxed);
                 return;
             }
+            built = builder => match built {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::warn!(%error, %bot, "connecting Discord");
+                    let delay = backoff.next().unwrap_or(RECONNECT_MAX_DELAY);
+                    if !sleep_or_shutdown(delay, &shutdown).await {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        };
+        let shards = Arc::clone(&client.shard_manager);
+        tokio::select! {
+            result = client.start() => if let Err(error) = result {
+                tracing::warn!(%error, %bot, "Discord connection ended");
+            },
+            () = shutdown.cancelled() => shards.shutdown_all().await,
         }
-    };
-    let shards = Arc::clone(&client.shard_manager);
-    tokio::select! {
-        result = client.start() => if let Err(error) = result {
-            tracing::warn!(%error, %bot, "Discord connection ended");
-        },
-        () = shutdown.cancelled() => shards.shutdown_all().await,
+        let was_connected = connected.swap(false, Ordering::Relaxed);
+        if shutdown.is_cancelled() {
+            return;
+        }
+        if was_connected {
+            backoff = reconnect_builder().build();
+        }
+        let delay = backoff.next().unwrap_or(RECONNECT_MAX_DELAY);
+        if !sleep_or_shutdown(delay, &shutdown).await {
+            return;
+        }
     }
-    connected.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_message_short_text_is_one_chunk() {
+        assert_eq!(split_message("hello world"), vec!["hello world"]);
+    }
+
+    #[test]
+    fn split_message_exact_boundary_is_one_chunk() {
+        let text = "a".repeat(DISCORD_MESSAGE_CHARS);
+        let parts = split_message(&text);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].len(), DISCORD_MESSAGE_CHARS);
+    }
+
+    #[test]
+    fn split_message_prefers_newline_boundaries() {
+        let first = "a".repeat(1990);
+        let text = format!("{first}\n{}", "b".repeat(20));
+        let parts = split_message(&text);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], format!("{first}\n"));
+        assert_eq!(parts[1], "b".repeat(20));
+    }
+
+    #[test]
+    fn split_message_is_multibyte_safe() {
+        let text = "é".repeat(DISCORD_MESSAGE_CHARS + 1);
+        let parts = split_message(&text);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].chars().count(), DISCORD_MESSAGE_CHARS);
+        assert_eq!(parts[1], "é");
+    }
+
+    #[test]
+    fn split_message_skips_whitespace_only_chunks() {
+        assert_eq!(split_message("   \n\t "), Vec::<&str>::new());
+        let long = " ".repeat(DISCORD_MESSAGE_CHARS + 1);
+        assert_eq!(split_message(&long), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn no_reply_and_empty_replies_are_suppressed() {
+        assert!(!has_message("NO_REPLY"));
+        assert!(!has_message("  NO_REPLY \n"));
+        assert!(!has_message(""));
+        assert!(!has_message("   \n "));
+        assert!(has_message("hello"));
+    }
 }

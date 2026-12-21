@@ -99,7 +99,7 @@ async fn run_older_anchor_case(use_pageup: bool) -> Result<(), TuiError> {
         .await;
     daemon
         .wait_thread(&id, "history complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
+            detail.running_turn.is_none()
         })
         .await;
     wait_history_page(&daemon, &id).await;
@@ -179,7 +179,7 @@ async fn startup_prompt_launches_new_thread_with_existing_workspace() -> Result<
         .await;
     daemon
         .wait_thread(&existing, "existing turn complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
+            detail.running_turn.is_none()
         })
         .await;
     let mut app =
@@ -210,33 +210,21 @@ async fn empty_workspace_submit_launches_new_thread() -> Result<(), TuiError> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn busy_submission_queues_behind_running_turn() -> Result<(), TuiError> {
+async fn busy_submission_steers_running_turn() -> Result<(), TuiError> {
     let daemon = TestDaemon::start(&[]).await;
-    let gate_path = daemon.root().join("release-turn");
-    let prompt = format!("hold {}", gate_path.display());
     let id = daemon
-        .launch(&daemon.work.clone(), "Busy", Some(&prompt))
+        .launch(&daemon.work.clone(), "Busy", Some("wait-cancel"))
         .await;
-    wait_file(&gate_path.with_extension("started")).await;
     daemon
         .wait_thread(&id, "running turn", |detail| detail.running_turn.is_some())
         .await;
     let mut app = TuiHarness::new(daemon, Some(id.clone()), None, 80, 24, None).await;
-    app.wait_text("hold ").await;
-    app.type_text("queued prompt");
+    app.wait_text("waiting").await;
+    app.type_text("steered prompt");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("queued for next turn"))
+    app.wait_frame(|frame| frame.text.contains("steering current turn"))
         .await;
-    let detail = app.daemon.thread(&id).await;
-    assert!(
-        detail
-            .queued_turns
-            .iter()
-            .any(|turn| turn.prompt.text == "queued prompt"),
-        "second prompt should be queued: {detail:?}"
-    );
-    fs::write(&gate_path, "go").expect("release first turn");
-    app.wait_text("echo: queued prompt").await;
+    app.wait_text("echo: steered prompt").await;
     app.shutdown_ok().await;
     Ok(())
 }
@@ -609,9 +597,7 @@ async fn transcript_entry_selection_click_and_jk() -> Result<(), TuiError> {
         .launch(&daemon.work.clone(), "Entries", Some("hello"))
         .await;
     daemon
-        .wait_thread(&id, "echo", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
-        })
+        .wait_thread(&id, "echo", |detail| detail.running_turn.is_none())
         .await;
     let mut app = TuiHarness::new(daemon, Some(id), None, 80, 24, None).await;
     app.wait_text("echo: hello").await;
@@ -707,6 +693,23 @@ async fn explicit_missing_thread_does_not_fall_back() -> Result<(), TuiError> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_entry_renders_as_a_checklist() -> Result<(), TuiError> {
+    let daemon = TestDaemon::start(&[]).await;
+    let id = daemon
+        .launch(&daemon.work.clone(), "Plan", Some("plan"))
+        .await;
+    daemon
+        .wait_thread(&id, "plan complete", |detail| detail.running_turn.is_none())
+        .await;
+    let mut app = TuiHarness::new(daemon, Some(id), None, 80, 24, None).await;
+    app.wait_text("inspect").await;
+    app.wait_text("ship").await;
+    app.wait_frame(|frame| frame.text.contains("plan")).await;
+    app.shutdown_ok().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_history_load_anchors_visible_entry() -> Result<(), TuiError> {
     let daemon = TestDaemon::start(&[]).await;
     let id = daemon
@@ -714,7 +717,7 @@ async fn older_history_load_anchors_visible_entry() -> Result<(), TuiError> {
         .await;
     daemon
         .wait_thread(&id, "history complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
+            detail.running_turn.is_none()
         })
         .await;
     timeout(Duration::from_secs(10), async {
@@ -1006,9 +1009,7 @@ async fn drag_selection_copies_graphemes_via_osc52() -> Result<(), TuiError> {
         )
         .await;
     daemon
-        .wait_thread(&id, "echo complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
-        })
+        .wait_thread(&id, "echo complete", |detail| detail.running_turn.is_none())
         .await;
     let mut app = TuiHarness::new(daemon, Some(id), None, 100, 24, None).await;
     app.wait_text("echo: alpha").await;
@@ -1050,9 +1051,7 @@ async fn link_click_opens_only_without_drag() -> Result<(), TuiError> {
         .launch(&daemon.work.clone(), "Links", Some(prompt))
         .await;
     daemon
-        .wait_thread(&id, "echo complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
-        })
+        .wait_thread(&id, "echo complete", |detail| detail.running_turn.is_none())
         .await;
     let mut app = TuiHarness::new(daemon, Some(id), None, 100, 24, None).await;
     app.wait_text("echo: mail").await;
@@ -1112,7 +1111,7 @@ async fn harness_slash_commands_populate_completions() -> Result<(), TuiError> {
         .await;
     daemon
         .wait_thread(&id, "commands complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
+            detail.running_turn.is_none()
         })
         .await;
     let mut app = TuiHarness::new(daemon, Some(id), None, 100, 24, None).await;
@@ -1133,7 +1132,7 @@ async fn failed_image_output_renders_placeholder() -> Result<(), TuiError> {
         .await;
     daemon
         .wait_thread(&id, "image complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
+            detail.running_turn.is_none()
         })
         .await;
     let mut app = TuiHarness::new(daemon, Some(id), None, 100, 24, None).await;
@@ -1169,7 +1168,7 @@ async fn markdown_preserves_code_indentation_and_lists() -> Result<(), TuiError>
         .await;
     daemon
         .wait_thread(&id, "markdown complete", |detail| {
-            detail.running_turn.is_none() && detail.queued_turns.is_empty()
+            detail.running_turn.is_none()
         })
         .await;
     let mut app = TuiHarness::new(daemon, Some(id), None, 100, 30, None).await;

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+backon.workspace = true
 croner.workspace = true
 futures-util.workspace = true
 hex.workspace = true

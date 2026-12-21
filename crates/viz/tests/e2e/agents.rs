@@ -569,7 +569,8 @@ fn overlapping_peer_turns_produce_two_associated_results_and_wakeups() -> Result
     let child_id = child_thread(&child)?;
     wait_until(|| Path::new(&format!("{gate_a}.started")).is_file())?;
     let sent = parent.json(&["agent", "send", &child_id, &format!("hold {gate_b}")])?;
-    ensure_eq(&sent["thread_id"], &json!(child_id), "second turn thread")?;
+    ensure_eq(&sent["outcome"], &json!("steering"), "second turn steering")?;
+    ensure!(sent["turn_id"].is_string(), "steering turn id: {sent}");
     fs::write(&gate_a, "go")?;
     wait_until(|| Path::new(&format!("{gate_b}.started")).is_file())?;
     let page = poll(&parent, &["thread", "read", &home], |page| {

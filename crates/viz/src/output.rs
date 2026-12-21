@@ -4,8 +4,8 @@ use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
     ChildSummary, Entry, EntryData, EntryPage, HarnessInfo, PlanStatus, Question, SearchHit,
-    SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, UsageStatus,
-    WaitOutcome,
+    SendOutcome, SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary,
+    UsageStatus, WaitOutcome,
 };
 
 use crate::error::Result;
@@ -118,9 +118,6 @@ impl Text for ThreadDetail {
         if let Some(turn) = &self.running_turn {
             writeln!(out, "  running turn {}", turn.id)?;
         }
-        for turn in &self.queued_turns {
-            writeln!(out, "  queued turn {}", turn.id)?;
-        }
         Ok(())
     }
 }
@@ -146,6 +143,14 @@ impl Text for TurnSummary {
             writeln!(out, "  error: {error}")?;
         }
         Ok(())
+    }
+}
+impl Text for SendOutcome {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        match self {
+            Self::Started(turn) => turn.write_text(out),
+            Self::Steering { turn_id } => writeln!(out, "steering {turn_id}"),
+        }
     }
 }
 impl Text for Entry {

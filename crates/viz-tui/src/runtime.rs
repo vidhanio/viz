@@ -135,7 +135,7 @@ struct MentionKey {
 enum TaskResult {
     Mentions(MentionKey, Result<Vec<MentionItem>, String>),
     Image(String, Result<DynamicImage, String>),
-    Sent(ThreadId, String, bool, SendOutcome),
+    Sent(ThreadId, String, SendOutcome),
     Launched(Result<ThreadId, String>),
     Stopped(ThreadId, Option<String>, Result<(), String>),
     Older(ThreadId, Result<bool, String>),
@@ -792,19 +792,14 @@ impl Runtime {
             self.notice(format!("draft: {error}"));
             return;
         }
-        let queued = self.is_thread_busy(&thread_id);
         let submission = self.submission.begin(thread_id.clone(), text.clone());
         let (client, drafts) = (self.client.clone(), self.draft.shared());
         self.spawn(async move {
             let outcome = match client.send_draft(&drafts, submission).await {
-                Ok(sent) => SendOutcome::Accepted {
-                    clear_error: sent
-                        .clear_error
-                        .map(|error| format!("draft clear: {error}")),
-                },
+                Ok(sent) => SendOutcome::accepted(sent.clear_error, &sent.outcome),
                 Err(error) => SendOutcome::Failed(error.to_string()),
             };
-            TaskResult::Sent(thread_id, text, queued, outcome)
+            TaskResult::Sent(thread_id, text, outcome)
         });
     }
 
@@ -1023,10 +1018,13 @@ impl Runtime {
                     }
                 }
             }
-            TaskResult::Sent(thread_id, text, queued, outcome) => {
+            TaskResult::Sent(thread_id, text, outcome) => {
                 self.submission.finish(&outcome);
                 match outcome {
-                    SendOutcome::Accepted { clear_error } => {
+                    SendOutcome::Accepted {
+                        clear_error,
+                        steering,
+                    } => {
                         if self.draft.active() == Some(&thread_id)
                             && self.ui.selected_thread() == Some(&thread_id)
                             && self.ui.composer_text() == text
@@ -1037,8 +1035,8 @@ impl Runtime {
                             .accepted(&thread_id, &text, clear_error.is_some());
                         if let Some(warning) = clear_error {
                             self.notice(warning);
-                        } else if queued {
-                            self.notice("queued for next turn");
+                        } else if steering {
+                            self.notice("steering current turn");
                         }
                     }
                     SendOutcome::Failed(error) => self.notice(format!("send failed: {error}")),

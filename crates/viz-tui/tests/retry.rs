@@ -68,7 +68,7 @@ async fn dropped_acknowledgement_retries_same_turn_once() {
     .expect("reconnected client");
 
     let turn = client.send(submission).await.expect("retry accepted");
-    assert_eq!(turn.id, turn_id, "retry returns the committed turn");
+    assert_eq!(turn.turn_id(), &turn_id, "retry returns the committed turn");
     let page = timeout(PATIENCE, async {
         loop {
             let page = daemon

@@ -192,9 +192,13 @@ async fn thread_send_with_turn_id_is_idempotent_per_thread() {
     };
 
     let first = call(&client, send(&thread)).await;
-    assert_eq!(first.id, turn_id);
+    assert_eq!(first.turn_id(), &turn_id);
     let retried = call(&client, send(&thread)).await;
-    assert_eq!(retried.id, turn_id, "a retry returns the existing turn");
+    assert_eq!(
+        retried.turn_id(),
+        &turn_id,
+        "a retry returns the existing turn"
+    );
     wait_turn(&client, &thread, &turn_id, 20_000).await;
     let prompts = entries(&client, &thread)
         .await
@@ -203,9 +207,8 @@ async fn thread_send_with_turn_id_is_idempotent_per_thread() {
             |entry| matches!(&entry.data, EntryData::Prompt { text, .. } if text == "only once"),
         )
         .count();
-    assert_eq!(prompts, 1, "the retried send enqueued no second turn");
+    assert_eq!(prompts, 1, "the retried send created no second turn");
     let detail = common::thread_detail(&client, &thread).await;
-    assert_eq!(detail.queued_turns.len(), 0);
     assert!(detail.running_turn.is_none());
 
     let conflict = rpc_err(&client, Request::from(send(&other))).await;

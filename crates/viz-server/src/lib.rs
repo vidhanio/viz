@@ -2,9 +2,9 @@
 //! the viz server.
 
 mod agents;
+mod api;
 mod bots;
 mod files;
-mod rpc;
 mod server;
 mod store;
 mod subscriptions;

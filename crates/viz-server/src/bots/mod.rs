@@ -11,7 +11,7 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_config::{ConfigRoot, StateRoot};
-use viz_protocol::{BotInfo, ThreadId, Timer, TurnStatus, TurnSummary};
+use viz_protocol::{BotInfo, ThreadId, Timer, TurnId, TurnOutcome};
 
 use self::{
     config::{Declaration, Declarations, Instructions},
@@ -19,11 +19,12 @@ use self::{
 };
 pub use self::{
     discord::{TypingGuard, deliver_answer},
+    home::BotHomes,
     timers::{TIMER_INTERVAL, parse_recurrence},
 };
 use crate::{
     store::{CreateKind, NewThread, Store, StoreError, ThreadCreate},
-    threads::Threads,
+    threads::{ChildFinished, ThreadBus, ThreadBusEvent, Threads},
 };
 
 /// One deliverable Discord reply, already filtered and bounded.
@@ -35,6 +36,11 @@ pub struct DiscordReply {
 }
 
 const DELIVERY_CAPACITY: usize = 64;
+
+enum BotWork {
+    TurnEnded { turn_id: TurnId },
+    ChildFinished { result: ChildFinished },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -67,6 +73,7 @@ pub struct Bots {
     root: ConfigRoot,
     store: Store,
     replies: mpsc::Sender<DiscordReply>,
+    timer_origin: tokio::time::Instant,
 }
 
 impl Bots {
@@ -132,6 +139,7 @@ impl Bots {
             root,
             store,
             replies,
+            timer_origin: tokio::time::Instant::now(),
         };
         sync_schedules(&bots.store, &declarations, now_ms()).await?;
         Ok((bots, events))
@@ -152,69 +160,55 @@ impl Bots {
             .collect()
     }
 
-    /// Whether `thread` is the configured home of a bot.
+    /// Bot home briefings for thread actors.
     #[must_use]
-    pub fn is_home(&self, thread: &ThreadId) -> bool {
-        self.bot_by_thread(thread).is_some()
+    pub fn homes(&self) -> BotHomes {
+        BotHomes::new(
+            self.root.clone(),
+            self.by_handle.iter().map(|(handle, bot)| {
+                (
+                    bot.thread.clone(),
+                    handle.clone(),
+                    bot.home.clone(),
+                    bot.instructions.clone(),
+                )
+            }),
+        )
     }
 
-    /// The Discord typing guard for `thread`'s reply channel, if connected.
-    #[must_use]
-    pub fn typing(&self, thread: &ThreadId, reply_to: &str) -> Option<TypingGuard> {
+    fn typing_guard(&self, thread: &ThreadId, reply_to: Option<&str>) -> Option<TypingGuard> {
+        let reply_to = reply_to?;
         self.bot_by_thread(thread)
             .and_then(|(_, bot)| bot.discord.as_ref())
             .and_then(|discord| discord.typing(reply_to))
     }
 
-    /// Returns the fresh-session seed for bot home `thread`, if any.
-    ///
-    /// # Errors
-    /// Returns [`Error`] when an existing bot file cannot be read.
-    pub async fn seed(&self, thread: &ThreadId) -> Result<Option<String>, Error> {
-        let Some((handle, bot)) = self.bot_by_thread(thread) else {
-            return Ok(None);
-        };
-        bot.home
-            .seed(handle, &self.root, bot.instructions.as_deref())
-            .await
-            .map(Some)
-            .map_err(io_error(handle, "reading session seed"))
-    }
-
-    /// Commits a home thread's dirty files, if it is a configured bot home.
-    ///
-    /// # Errors
-    /// Returns [`Error`] when the home repository cannot be committed.
-    pub async fn commit_home(
+    /// Queues a completed Discord reply when one is deliverable.
+    fn finished(
         &self,
         thread: &ThreadId,
-        turn: &TurnSummary,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
+        outcome: TurnOutcome,
+        answer: Option<&str>,
+        reply_to: Option<&str>,
+    ) {
+        if outcome != TurnOutcome::Completed {
+            return;
+        }
         let Some((handle, bot)) = self.bot_by_thread(thread) else {
-            return Ok(());
-        };
-        bot.home
-            .commit(&format!("Home turn {}", turn.id), cancel)
-            .await
-            .map_err(|error| Error::bot(handle, format!("committing home: {error}")))?;
-        Ok(())
-    }
-
-    /// Queues a completed Discord reply when one is deliverable.
-    pub fn finished(&self, turn: &TurnSummary, reply_to: Option<&str>, answer: Option<&str>) {
-        let Some((handle, bot)) = self.bot_by_thread(&turn.thread_id) else {
             return;
         };
         if bot.discord.is_none() {
             return;
         }
-        let Some((channel, answer)) = delivery_message(turn, reply_to, answer) else {
+        let (Some(reply_to), Some(answer)) = (reply_to, answer) else {
             return;
         };
+        if !discord::has_message(answer) {
+            return;
+        }
         match self.replies.try_send(DiscordReply {
             handle: handle.to_owned(),
-            channel: channel.to_owned(),
+            channel: reply_to.to_owned(),
             answer: answer.to_owned(),
         }) {
             Ok(()) => {}
@@ -225,6 +219,22 @@ impl Bots {
                 tracing::debug!("finished Discord reply without a delivery consumer");
             }
         }
+    }
+
+    async fn commit_home(
+        &self,
+        handle: &str,
+        turn_id: &TurnId,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        let Some(bot) = self.by_handle.get(handle) else {
+            return Ok(());
+        };
+        bot.home
+            .commit(&format!("Home turn {turn_id}"), cancel)
+            .await
+            .map_err(|error| Error::bot(handle, format!("committing home: {error}")))?;
+        Ok(())
     }
 
     /// Cancels a dynamic reminder, refusing config-managed schedules.
@@ -280,10 +290,15 @@ impl Bots {
     }
 
     /// Runs the timer loop and one asynchronous Discord delivery consumer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the daemon hands the bot runtime its threads handle, delivery channel, bus, and task tracking"
+    )]
     pub async fn run(
         self,
         threads: Threads,
         mut replies: mpsc::Receiver<DiscordReply>,
+        bus: ThreadBus,
         shutdown: CancellationToken,
         tasks: TaskTracker,
     ) {
@@ -310,7 +325,29 @@ impl Bots {
                 }
             }
         });
-        let mut ticks = tokio::time::interval(TIMER_INTERVAL);
+        let mut workers = BTreeMap::new();
+        for (handle, bot) in &self.by_handle {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            workers.insert(bot.thread.clone(), sender);
+            let bots = self.clone();
+            let greeting = handle.clone();
+            let home = bot.thread.clone();
+            let worker_threads = threads.clone();
+            let worker_shutdown = shutdown.clone();
+            tasks.spawn(async move {
+                bots.worker(greeting, home, worker_threads, receiver, worker_shutdown)
+                    .await;
+            });
+        }
+        let subscriber = self.clone();
+        let subscriber_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            subscriber
+                .consume_bus(bus, workers, subscriber_shutdown)
+                .await;
+        });
+        let mut ticks =
+            tokio::time::interval_at(self.timer_origin + TIMER_INTERVAL, TIMER_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -318,6 +355,119 @@ impl Bots {
                 _ = ticks.tick() => if let Err(error) = self.tick(&threads, now_ms()).await {
                     tracing::warn!(%error, "firing bot timers");
                 },
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one bus loop handles typing, Discord replies, home commits, and subagent wakeups in order"
+    )]
+    async fn consume_bus(
+        self,
+        bus: ThreadBus,
+        workers: BTreeMap<ThreadId, mpsc::UnboundedSender<BotWork>>,
+        shutdown: CancellationToken,
+    ) {
+        let mut events = bus.subscribe();
+        let mut typing: std::collections::HashMap<(ThreadId, TurnId), TypingGuard> =
+            std::collections::HashMap::new();
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                event = events.recv() => event,
+            };
+            match event {
+                Ok(ThreadBusEvent::TurnStarted {
+                    thread_id,
+                    turn_id,
+                    reply_to,
+                }) => {
+                    if let Some(guard) = self.typing_guard(&thread_id, reply_to.as_deref()) {
+                        let _previous = typing.insert((thread_id, turn_id), guard);
+                    }
+                }
+                Ok(ThreadBusEvent::TurnEnded {
+                    thread_id,
+                    turn_id,
+                    outcome,
+                    answer,
+                    error,
+                    reply_to,
+                }) => {
+                    drop(typing.remove(&(thread_id.clone(), turn_id.clone())));
+                    if let Some(error) = error.as_deref() {
+                        tracing::debug!(%error, %thread_id, "turn ended with error");
+                    }
+                    self.finished(&thread_id, outcome, answer.as_deref(), reply_to.as_deref());
+                    if let Some(worker) = workers.get(&thread_id) {
+                        let _sent = worker.send(BotWork::TurnEnded { turn_id });
+                    }
+                }
+                Ok(ThreadBusEvent::ChildFinished {
+                    child_thread_id,
+                    outcome,
+                    answer,
+                    error,
+                }) => match self.store.child_link(child_thread_id).await {
+                    Ok(Some(link)) => {
+                        if let Some(worker) = workers.get(&link.parent_id) {
+                            let result = ChildFinished {
+                                child: link.child,
+                                title: link.title,
+                                outcome,
+                                answer,
+                                error,
+                            };
+                            let _sent = worker.send(BotWork::ChildFinished { result });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "resolving subagent link for wakeup");
+                    }
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "thread bus lagged");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-bot worker carries its handle, home thread, and shared runtime handles"
+    )]
+    async fn worker(
+        self,
+        handle: String,
+        home: ThreadId,
+        threads: Threads,
+        mut work: mpsc::UnboundedReceiver<BotWork>,
+        shutdown: CancellationToken,
+    ) {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                next = work.recv() => next,
+            };
+            let Some(next) = next else { break };
+            match next {
+                BotWork::TurnEnded { turn_id } => {
+                    if let Err(error) = self.commit_home(&handle, &turn_id, &shutdown).await
+                        && !shutdown.is_cancelled()
+                    {
+                        tracing::warn!(%error, bot = %handle, "committing bot home");
+                    }
+                }
+                BotWork::ChildFinished { result } => {
+                    if let Err(error) = threads.record_task_result(home.clone(), result).await {
+                        tracing::warn!(%error, bot = %handle, "recording subagent task result");
+                    }
+                }
             }
         }
     }
@@ -376,23 +526,6 @@ impl Bots {
             }
         }
     }
-}
-
-/// The Discord reply for a completed turn, if a destination and message exist.
-#[must_use]
-pub fn delivery_message<'a>(
-    turn: &TurnSummary,
-    reply_to: Option<&'a str>,
-    answer: Option<&'a str>,
-) -> Option<(&'a str, &'a str)> {
-    if turn.status != TurnStatus::Completed {
-        return None;
-    }
-    let answer = answer?;
-    if !discord::has_message(answer) {
-        return None;
-    }
-    Some((reply_to?, answer))
 }
 
 async fn create_home_thread(

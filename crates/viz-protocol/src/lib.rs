@@ -36,7 +36,7 @@ pub use crate::{
         ChildSummary, Patch, ThreadBaseline, ThreadDeleted, ThreadDetail, ThreadLiveState,
         ThreadRef, ThreadSettings, ThreadStatus, ThreadSummary, WaitOutcome, WorktreeMode,
     },
-    turn::{Prompt, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage},
+    turn::{Prompt, SendOutcome, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary, Usage},
     usage::{SubscriptionProvider, SubscriptionUsage, UsageStatus, UsageWindow, UsageWindowKind},
     workspace::{BotInfo, Timer, WorkspaceSnapshot},
 };
