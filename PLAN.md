@@ -1,4 +1,4 @@
-# `viz` Plan (v5 — Radical Simplicity)
+# `viz` Plan (Finalized Redesign — Radical Simplicity)
 
 > `viz` is my personal coding workspace.
 >
@@ -10,61 +10,61 @@
 >
 > Each computer owns its conversations in SQLite. Clients connect directly to computers over Unix sockets or Tailscale (`whois`-admitted).
 >
-> SQLite remembers conversations. Git remembers repositories. Harnesses manage sessions. Clients render current state.
+> SQLite remembers conversations. Git remembers worktrees. Harnesses manage sessions. Clients render current state.
 >
 > If something interrupts execution, show me what happened and let me continue.
 
 ---
 
-## 0. Rules & Accepted Trade-Offs
+## 0. Rules, Locked Decisions & Agent Stack
 
-**Preserved from W0–W1 (already landed & clean):**
+**Preserved from earlier waves:**
 - Strict XDG/Nix split: read-only `$XDG_CONFIG_HOME/viz` (`ConfigRoot`, `Secret::{File, Env}` only) and writable `$XDG_STATE_HOME/viz` (`StateRoot`).
 - Direct tailnet transport: `Endpoint::{Local, Unix, Tailnet}` with mutual host `tailscaled` `whois` admission (`viz-rpc/src/tailnet.rs`).
-- Rune: the desktop was removed from the build for the server/TUI release, so `rune`/`rune-kit-core` and the GUI runtime libs (`dbus`, `fontconfig`, `libxkbcommon`, `vulkan-loader`, `wayland`, X11 libs + `patchelf --add-rpath` in `flake.nix`) are **not** in the workspace right now. W4 re-adds them: pin the latest Rune `dev` (last verified `f993510`, no `[patch.crates-io]` needed) and bump the reference checkouts first.
+- Agents & bots talk to `viz` **only via the `viz` CLI** (bash) over the `0600` socket — no MCP bridge, no HMAC segment tokens. The server injects `VIZ_THREAD` (and `VIZ_CONFIG` when explicit) into each harness process and sends each new ACP session a slim `viz` system prompt (over ACP `systemPrompt` when supported, else prepended to the first prompt).
+
+**Locked product decisions (2026-12-20):**
+- **No Git status/diff review:** No `git.status`/`git.diff` RPCs, no `viz repo status|diff`, no changes/diff inspector in any client, no `worktrees.rs` status preflight (non-forced `git worktree remove` already refuses dirty/untracked worktrees atomically). Git is ONLY: main repo-root grouping, managed worktrees (create/remove/orphan sweep/fork), branch/worktree listing, and best-effort bot-home auto-commit. ACP tool-call edit diffs in the transcript stay.
+- **No permission or access-mode system:** Harnesses always run full-access (`viz-acp` selects a native full-access mode when advertised — `full-access`, `agent-full-access`, `bypassPermissions`, `yolo`, `full` — and answers any `session/request_permission` with allow-once). No `AccessMode`, no `threads.access`, no `--access`, no read-only toggle, no permission UI. *(ACP elicitation `Form` questions remain.)*
+- **Upfront in-memory Harness Catalog & strict validation:** Probe configured harnesses on server start, store capabilities/models/thinking/options/commands in memory, and strictly validate every `thread.launch`, `thread.update`, `thread.fork`, `agent.spawn`, bot config, and turn claim against the catalog. If a live session rejects a requested setting, fail the turn loudly — never warn-and-continue on the wrong model.
+- **Extract `viz-app` above `viz-client`:** CLI stays lean on `viz-client`; `viz-tui` and `viz-desktop` share UI-neutral state, projections, drafts, actions, highlighting, themes, and fixtures in `viz-app`.
+- **Scrap `viz-tui` and rebuild from scratch** (OpenCode TUI-inspired, no LOC budget) + **direct Rune `viz-desktop`** pinned to exact Rune `32c1408906` (OpenCode Dev-inspired, vendored `Inter` + `OpenMono`, split Nix outputs `packages.viz` and `packages.viz-desktop`).
+- **No bot-file or reminder editing UI:** Bots manage `SOUL.md`/`MEMORY.md` and timers themselves; users open bot files in their own editor. UIs show read-only bot status/next timer (Desktop keeps an "Open folder" reveal button on bot threads). Arbitrary `thread.move` stays CLI-only.
+- **No `anomalyco/tear`; keep `echo_acp.py` for now:** Standard Rust testing only — synchronous colocated pure unit tests (`#[cfg(test)]` / `tests.rs`), `proptest`, integration & black-box E2E with modularized `echo_acp.py`, TUI `TestBackend` + `insta` scenes + focused PTY smoke tests, and Rune headless runtime + `--snap`.
+- **Fresh squashed SQLite schema:** Keep one clean `0001_schema.sql` (without `threads.access`) through the redesign, with `.sqlx/` offline metadata (`SQLX_OFFLINE=true`).
 
 **Accepted on purpose (DO NOT build tables, triggers, or state machines to "fix" these):**
-- A crash mid-turn marks the turn `interrupted`; the user presses Retry.
-- A lost RPC reply can occasionally duplicate a send; the user deletes the duplicate. (`agent spawn --key` is covered by `UNIQUE(parent, key)` on `children`.)
-- Pending ACP questions live in memory and vanish on daemon restart alongside the harness.
+- A crash mid-turn marks the turn `interrupted`; the user retries.
+- Pending ACP elicitation forms live in memory and vanish on daemon restart alongside the harness.
 - A Discord reply can be lost if the daemon dies between turn end and Discord POST; the answer stays in the thread transcript.
-- Recurring schedules missed while the machine sleeps are skipped. Overdue one-shot reminders fire once.
-- Spawning a subagent on an offline peer fails immediately rather than queueing. A remote child's caretaker wait for bot wakeup is held in memory and is lost on a daemon restart; the user retries.
-- Bot memory consolidation ("dreaming") is just a scheduled prompt (`[[bots.<h>.schedule]]`), not a worktree/merge engine.
-- Worktree management uses plain `git worktree`; startup sweeps orphan dirs under `$STATE/worktrees/` with no WAL table.
-- Agents & bots talk to `viz` **only via the `viz` CLI** (bash) over the `0600` socket — no MCP bridge (removed 2026-12-16, user decision), no HMAC segment tokens or multi-tier auth theater. The server puts `VIZ_THREAD` (and `VIZ_CONFIG` when set) into each harness process's environment so `viz agent …`/`viz remind …` default to the calling thread; this relies on one harness process per thread. Each new ACP session gets a slim viz system prompt (what viz is, its thread id, `viz --help` for orchestration) sent over ACP where the harness supports it, else prepended to the seed prompt.
-- When a bot's subagent finishes, `viz-server` records a `TaskResult` entry and queues a home turn so the bot wakes up automatically.
+- Missed recurring schedules while asleep are skipped; overdue one-shot reminders fire once.
+- Spawning a subagent on an offline peer fails immediately rather than queueing; remote child caretaker waits live in memory.
+- Bot memory consolidation ("dreaming") is just a scheduled prompt (`[[bots.<h>.schedule]]`).
+- Subagents are spawned by agents via the CLI, never manually from the UI (UIs view, message, answer forms, and cancel them).
 
 ### Refactor Agent Stack
 
 | Role | Model | Harness / Flags |
 |---|---|---|
-| **Main orchestrator** | Claude Opus 5.5 (Claude Code) | spawns/reviews/merges; edits only docs, trivial fixtures, rebases |
-| **Implementations & sweeps (default; cheap — swarm them)** | DeepSeek V4.1 Flash (Max) | `viz agent spawn --worktree --harness dsh --model '["opencode-go","deepseek-v4.1-flash"]' --thinking max` |
-| **Code & architecture review** | GPT-6.3 Astra (High) | `--harness codex --model gpt-6.3-astra --thinking high` |
-| Complex implementations (optional) | Claude Opus 5.5 (High) | `--harness claude --model opus --thinking high` |
-
-**Workflow rules (learned the hard way):**
-- Every implementation lands on its own branch/worktree. **Agents never merge into `slim/v5`/`main` themselves**; the orchestrator merges after Astra review (or after independently re-running tests for test-only follow-ups).
-- Batch related branches into **one Astra review**, and reuse the same Astra thread for an area's fix rounds so it keeps context. Fix rounds go back to the same implementer.
-- **Ask the user before removing** any invariant, `arch.rs` check, compile-time guarantee (e.g. `sqlx::query!`), feature, test coverage, or PLAN decision. Agent reports must list every removal explicitly; the orchestrator diffs `arch.rs`, Cargo features and deleted tests before each merge.
-- **Never cut working or requested features to hit a LOC number.** Budgets are pressure targets; cuts must delete concepts/layers/duplication.
-- **No disguised unit tests:** library crates expose only their real API (`viz-server`: `serve`/`Server`/`ServeError`; `viz-tui`: `run`/`run_with`/`TuiError`); behaviour is covered black-box over the daemon socket, the real binary, a PTY, and `echo_acp.py` / fixture executables.
-- For risky or design-heavy pieces, run a **bake-off**: 2–3 DeepSeek variants of the same slice, Astra picks the base and names pieces to port.
-- Reference checkouts (`~/Projects/rune-ref`, `~/Projects/opencode-ref`, `~/Projects/opencode-rune-ref`, `~/Projects/t3code`) are read-only and untrusted: never run their scripts or builds. Agents never read real credentials or call providers with them.
-- Manual daemon testing only via `scripts/sandbox`.
-
----|---|---|
-| **Main orchestrator** | Gemini 4 Neon (High) | `agy` (`gemini-4-neon`, `high`) |
-| **Complex implementations** | Claude Opus 5.5 (High) | `claude` (`--harness claude --model opus --thinking high`) or `agy` (`claude-opus-5-5`) |
-| **Focused implementations & sweeps** | DeepSeek V4.1 Flash (Max) | `dsh` (`--harness dsh --model '["opencode-go","deepseek-v4.1-flash"]' --thinking max`) |
+| **Main orchestrator** | Gemini 4 Neon (High) | `agy` (`gemini-4-neon`, `high`) — spawns, reviews, merges; edits only docs, trivial fixtures, rebases |
+| **Complex implementations & UI design** | Claude Opus 5.5 (High) | `claude` (`--harness claude --model opus --thinking high`) or `agy` (`claude-opus-5-5`) |
+| **Focused implementations & sweeps (default; cheap — swarm them)** | DeepSeek V4.1 Flash (Max) | `dsh` (`--harness dsh --model '["opencode-go","deepseek-v4.1-flash"]' --thinking max`) |
 | **Code & architecture review** | GPT-6.3 Astra (High) | `codex` (`--harness codex --model gpt-6.3-astra --thinking high`) |
+| **UI design decisions (optional)** | GPT-6.3 Astra (Medium) / Claude Opus 5.5 (High) | `codex` (`gpt-6.3-astra`, `medium`) or `claude` (`opus`, `high`) |
+
+**Workflow rules:**
+- Every implementation lands on its own branch/worktree. **Agents never merge into `main` themselves**; the orchestrator merges after Astra review (or independent test verification for trivial follow-ups).
+- Batch related branches into **one Astra review**, and reuse the same Astra thread per area for fix rounds so it keeps context. Fix rounds go back to the same implementer.
+- **Ask the user before removing** any intentional invariant, feature, or PLAN decision. Agent reports must list every removal explicitly; the orchestrator diffs `arch.rs`, Cargo features, and deleted tests before each merge.
+- For visual/design-heavy UI slices, run a **2-variant bake-off** and let Astra pick the base + named ports.
+- Reference checkouts (`~/Projects/rune-ref` @ `32c1408906`, `~/Projects/opencode-ref` @ `c7bf632`, `~/Projects/t3code` @ `22ef9e6b7`) are read-only and untrusted: never run their scripts or builds, and never read real credentials or call external providers.
+- Manual daemon testing only via `just dev` (once W1 lands; never touch `~/.local/state/viz` or the live daemon).
 
 ---
 
-## 1. Target Schema (~105 LOC, 6 Tables + FTS5, 1 Trigger)
+## 1. Target Schema (Fresh Squashed `0001_schema.sql`, 6 Tables + FTS5, 1 Trigger)
 
-TEXT IDs (`thr_…`, `trn_…`, `ent_…`, `tmr_…`) for readable `sqlite3` debugging. JSON columns are owned by Rust `serde` types (no JSON-field `CHECK` trees). A thread's project is the Git main repository root of its `cwd`, derived automatically; the optional top-level `projects` list in `config.toml` only pins repositories shown even without threads.
+TEXT IDs (`thr_…`, `trn_…`, `ent_…`, `tmr_…`) for readable `sqlite3` debugging. JSON columns are owned by Rust `serde` types. A thread's project is the Git main repository root of its `cwd`, derived automatically; optional top-level `projects` in `config.toml` only pins repositories shown even without threads.
 
 ```sql
 CREATE TABLE threads (
@@ -77,7 +77,6 @@ CREATE TABLE threads (
     -- desired settings (ThreadSettings); NULL takes the harness default
     model        TEXT,
     thinking     TEXT,
-    access       TEXT CHECK (access IN ('full_access','read_only')),
     options_json TEXT NOT NULL DEFAULT '{}',
     session_id   TEXT,                           -- native ACP session to resume; NULL -> fresh + seed
     parent_env   TEXT,
@@ -90,7 +89,6 @@ CREATE TABLE threads (
 ) STRICT;
 CREATE INDEX threads_repo ON threads(repo);
 
--- Real LLM turns only (no configure/switch/open/repo/flush/unprompted rows).
 CREATE TABLE turns (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     id          TEXT NOT NULL UNIQUE,
@@ -109,7 +107,6 @@ CREATE UNIQUE INDEX turns_one_running ON turns(thread_id) WHERE status = 'runnin
 CREATE INDEX turns_queue ON turns(thread_id, seq) WHERE status = 'queued';
 CREATE INDEX turns_thread ON turns(thread_id, seq);
 
--- Unified transcript. Tool calls UPDATE in place by `id`; huge tool outputs truncated once on ingest.
 CREATE TABLE entries (
     seq        INTEGER PRIMARY KEY AUTOINCREMENT,
     id         TEXT NOT NULL UNIQUE,             -- adapter-minted EntryId
@@ -126,7 +123,6 @@ CREATE TRIGGER entries_fts_delete AFTER DELETE ON entries BEGIN
     DELETE FROM entries_fts WHERE rowid = old.seq;
 END;
 
--- Thread-owned prompt attachments (images/files). Cleaned up automatically via ON DELETE CASCADE.
 CREATE TABLE attachments (
     thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     digest     TEXT NOT NULL,
@@ -136,7 +132,6 @@ CREATE TABLE attachments (
     PRIMARY KEY (thread_id, digest)
 ) STRICT;
 
--- One-shot reminders (recurrence IS NULL) and recurring bot schedules (config-synced or dynamic).
 CREATE TABLE timers (
     id          TEXT PRIMARY KEY,
     bot         TEXT NOT NULL,
@@ -147,7 +142,6 @@ CREATE TABLE timers (
 ) STRICT;
 CREATE INDEX timers_due ON timers(due_at);
 
--- Subagents spawned by threads on this environment (targeting local or peer envs).
 CREATE TABLE children (
     parent_id   TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     env         TEXT NOT NULL,
@@ -162,111 +156,107 @@ CREATE TABLE children (
 
 ---
 
-## 2. Wire, Runtime & Frontend Design
+## 2. Modular Architecture Across Layers
 
-- **Wire (`viz-protocol` + `viz-rpc`):**
-  - Single framing everywhere: `[u32 len][UTF-8 JSON]`. Delete `postcard`, `encoding.rs`, `mux.rs`, and `uri.rs`.
-  - Keep `viz-rpc/src/tailnet.rs` mutual `whois` admission. Clients and daemons dial each configured environment directly on one connection.
-  - **~25 plain typed JSON RPCs** (`hello`, `workspace.snapshot`, `thread.{launch,get,entries,send,stop,steer,update,move,fork,delete,wait,wait_turn,cancel_queued,subscribe,unsubscribe}` (`thread.steer` is always rejected — ACP v1 has no steer; see follow-ups), `question.answer`, `agent.{spawn,list,show,send,wait,answer,cancel}`, `git.{branches,worktrees}`, `file.{read,browse}`, `attachment.get`, `search`, `bot.{remind,reminders,cancel_reminder}`, `subscriptions.refresh`) + **~6 push events** (`ThreadsChanged`, `ThreadDeleted`, `EntryUpserted`, `StreamDelta`, `ThreadLive`, `Notice`).
-  - Attachments travel as base64 inside normal JSON RPCs (modest size cap).
-- **Server (`viz-server`):**
-  - Single WAL SQLite pool (`synchronous=NORMAL`), one `ThreadActor` per active thread, in-memory `HashMap` for pending ACP questions (`oneshot::Sender`), ~50ms coalesced ephemeral `StreamDelta` broadcast (zero streaming SQLite writes), in-place `entries` upserts at durable boundaries.
-  - **Bots (~500 LOC):** home thread in `$STATE/bots/<handle>/`, read `USER.md`/`SOUL.md`/`MEMORY.md` on fresh session open, best-effort `git add -A && git commit` after home turns if `.git` exists, single 30s timer loop for reminders + config schedules (no catch-up), simple Discord DM bridge (owner DMs → home turn with `reply_to`, turn end → chunk & POST unless `NO_REPLY`, typing indicator while running), automatic bot wakeup (`TaskResult` + home turn) when a bot's subagent finishes, and the `viz` CLI (`viz agent …`, `viz remind …`, `viz search …`) over the `0600` socket.
-- **ACP (`viz-acp`):**
-  - Define one small internal `HarnessEvent` enum (`TextDelta`, `ThoughtDelta`, `Tool` (full snapshot; finished once its status is terminal), `Question`, `Usage`, `Options`, `Commands`, `Title`, `Compaction`, `Error`, `Notice`, `TurnDone`, `Exited`) and map ACP v1 directly into it — eliminating v1↔v2 JSON/diff/base64 roundtrips, `turn_driver` replay/outbox FSM, and `failure.rs` certainty matrices.
-  - One harness process (own process group, killed on drop) per `Session`; one adapter task owns normalization state and mints `EntryId`s. Restore = `session/resume`, else muted `session/load`, else fresh session + transcript seed on the first prompt. ACP v1 has no steer.
-- **Client (`viz-client`), CLI (`viz`), TUI (`viz-tui`), Desktop (`viz-desktop`):**
-  - **Zero `sqlx` / zero `client.sqlite` / zero offline outbox in `viz-client`.** Drafts autosave per thread to `$STATE/client/drafts/<thread_id>.md`; composer clears only when `thread.send` returns OK.
-  - Per-environment connection task maintaining an in-memory `Workspace` snapshot + live `StreamDelta` overlay; reconnect refetches snapshots.
-  - Unified `@` completion (files, threads, bots, models) + `/` commands; shared turn grouping, formatting, and base16 themes live in `viz-client`.
-  - Fullscreen alternate-screen `viz-tui` (no size budget) that is a full-fledged modern TUI: **Vim-style navigation keys** (`j`/`k`, `g`/`G`, `h`/`l` between panes, etc.) for moving through the thread list, transcript and dialogs; the **composer is a normal text box** (standard editing keys, no modal Vim) with a keybind to edit the draft in `$VISUAL`/`$EDITOR` like other agent TUIs; **mouse support** (click to focus/select threads and entries, scroll, drag-select, click links), bracketed paste, resize, and **Kitty graphics protocol** images when the terminal supports it — full-color harness/provider brand icons and inline images (attachments, image tool outputs, anything a harness would render via Kitty) — with automatic capability detection and graceful fallback (Sixel/iTerm2 if cheap via the same library, else halfblocks / plain glyphs). Direct Rune + `rune-kit-core` `viz-desktop` (~7–9k LOC), **rewritten from scratch** (delete the pre-v5 crate wholesale; keep only `icons/files/`). Visual language inspired by OpenCode Dev (`~/Projects/opencode-ref/packages/desktop`, successor to the archived opencode-rune: flat surfaces, hairline borders, soft cards, quiet pills, split diffs) and conventional Rune code structure — but not its architecture (no plugin host, kernel, storage engine, or browser). **Thread tabs** across the top (like OpenCode Dev: harness brand badge + working/unread/waiting dot, close, `+` new) over one workspace screen: sidebar (environments → repos → threads, bots) · thread timeline + composer · right **context panel** (live ACP plan checklist, subagents, queue, context/cost meter, session settings + live harness, bot reminders; replaces the removed Git inspector — same panel in the TUI). Colours stay **base16**: themes come from viz-client's base16 schemes, mapped onto semantic roles (background layers, surface/card, hairline, text tiers, accent, diff add/remove, status) in one small mapping (`viz-client::theme::Roles::derive`) shared with the TUI. Design, module layout and build order: [docs/evals/desktop-design.md](docs/evals/desktop-design.md).
+### 2.1 Wire & Transport (`viz-protocol`, `viz-rpc`)
+- Single framing everywhere: `[u32 big-endian len][UTF-8 JSON]` (`tokio-util` `LengthDelimitedCodec`). Keep `viz-rpc/src/tailnet.rs` mutual `whois` admission and add an in-process duplex transport for tests.
+- **Typed RPCs:** Small declarative `macro_rules!` in `viz-protocol` defining `Method` (`type Output`) and `Client::call::<M>(params) -> Result<M::Output>`, eliminating all `let Response::X(..) = r else { unexpected }` downcasts and duplicated `unexpected` helpers. Keep plain `{method, ...}` JSON and exhaustive server `match` dispatch across `viz-server/src/api/*.rs`.
+- **Single negotiated connection constructor** in `viz-rpc` shared by CLI, `viz-client`, and peer federation. `Hello` carries `protocol_version`, canonical `environment`, and an ephemeral `server_instance_id` UUID (so clients immediately detect daemon restarts).
+- **Clean subscription & sync contract:**
+  - `ThreadSubscribe` returns `ThreadBaseline { subscription_id, revision, detail, entries, turns, overlay, older }` with any in-flight `StreamPrefix` **inlined** (no separate prefix delivery or channel-drain race).
+  - Events carry `(subscription_id, revision)`: wrong ID or old revision → ignore; gap → resubscribe that thread independently.
+  - Targeted workspace events (`ThreadSummaryUpserted`, `ThreadRemoved`, `HarnessesChanged`, `SubscriptionsChanged`) replace coarse `ThreadsChanged` full-snapshot storms (`WorkspaceInvalidated` kept only as lag/bulk fallback).
+  - Client-generated `turn_id` on `ThreadSend` deduplicated transactionally by `(thread_id, turn_id)` so explicit retry after a dropped connection never duplicates a turn (zero new tables).
+  - First-class `EntryData::Plan { entries: Vec<PlanEntry> }` upserted per turn (replaces lossy stringified plan tool calls).
+  - Separate `HarnessPresence::{Closed, Opening, Ready}` on `ThreadDetail` and `Event::ThreadLive`.
 
-> `docs/` is git-ignored: the evaluation write-ups live only in the main checkout (`~/Projects/viz/docs/evals/`). Agents in worktrees must read them by that absolute path. If they are missing (fresh clone), restore them with `git show ee19ab4:docs/evals/<file>.md`.
+### 2.2 Backend (`viz-server`, `viz-acp`, `viz-git`)
+- **Decompose god-files** (delete `multiple_inherent_impl = "warn"` from `Cargo.toml`; enforce ~800-LOC soft / 1,200-LOC hard file-size ratchet):
+  - `viz-server/src/store/` split per table (`mod`, `threads`, `turns`, `entries`, `attachments`, `timers`, `children`, `search`); fix `fetch_turns_for` so entryless failed/interrupted turns are always returned in sequence order.
+  - `viz-server/src/threads/` (`registry`, `launch`, `actor`, `execution`, `stream`, `waiters`, `idle`, `events`) with one typed **`Execution`** enum (`Cold | Opening | Configuring | Running | Cancelling | Warm | Halted`) where `ActiveTurn` owns immutable claim-time `ResolvedSettings`, pending elicitation forms, and streaming buffer.
+  - `viz-server/src/api/` split per domain (`thread`, `agent`, `bot`, `catalog`, `worktree`, `file`, `search`, `usage`).
+  - `viz-server/src/bots/` subscribes to `ThreadBus` (`TurnStarted`, `TurnEnded`, `ChildFinished`) for Discord typing, replies, home commits, and subagent wakeups (`Actor` never holds `Bots` or `TypingGuard`); fix `bots/discord.rs` gateway reconnect with `backon` and test pure chunking/`NO_REPLY` logic directly.
+- **Generation-safe idle harness budget:** `[server] idle_timeout_secs = 300`, `max_idle_harnesses = 4` (`0` = release immediately). Shared synchronous `IdleBudget` deque keyed by `(ThreadId, SessionGeneration)` with RAII `IdleRegistration::drop`. Idle `thread.stop` and `archive` release immediately; daemon shutdown awaits tracked ACP process-group teardown.
+- **Upfront Startup Harness Catalog (`viz-server/src/catalog/`, `viz-acp/src/probe.rs`):**
+  - In-memory `HarnessCatalog` probed concurrently on server start (concurrency 2, isolated `$STATE/probe/<id>/` cwd, same env/secrets, `mcpServers: []`, no prompts).
+  - Short boot grace window (3–5s) before signaling ready; slow harnesses finish in the background and push `Event::HarnessesChanged`.
+  - Explicit `ProbeState::{Probing, Ready, Stale, NeedsAuth, Unavailable}` and `Knowledge<T>::{Known(T), Unknown, Unsupported}`.
+  - Startup probe captures model list, default model's thinking levels, options, capabilities, and advisory commands (waiting 2–5s for late `config_option_update`/`available_commands_update`), calls `session/delete` if advertised, and reaps the process group.
+  - **Lazy + targeted per-model thinking discovery:** passively cache `model -> thinking_choices` from live sessions; when a request names a non-default model + explicit thinking whose domain is `Unknown`, run one bounded single-flight targeted probe (setting the model, reading options, **and always restoring the original model on every exit path**). Foreground thread opens preempt/seed background probes.
+  - Requests arriving while `Probing` await the harness's `watch` channel up to a bounded cap (5–15s), then fail with retryable `HarnessDiscovering`/`Unavailable`. Manual `catalog.refresh` (`viz harness refresh`) re-probes single-flight.
+  - **Single admission choke point:** `HarnessCatalog::resolve(harness, desired, defaults) -> Result<ResolvedSettings, SettingsError>` (private-field token, structured errors with `offered` choices) enforced on `thread.launch`, `thread.update`, `thread.fork`, `agent.spawn`, bot startup, and turn claim. Invalid requests create zero DB rows, worktrees, or sessions.
+  - **Loud execution-time reconciliation:** `viz-acp` applies model first, re-reads options, confirms thinking & custom options, and **fails the turn loudly** (invalidating the catalog entry) if anything is rejected or unconfirmed.
+- **Slim `viz-git`:** Keep only `main_root`, `branches`, `worktrees`, `create_worktree`, `remove_worktree`, and bot-home `init`/`commit_all`. Delete `changes.rs`, `files.rs`, unused `history.rs` APIs, and `worktrees.rs` status preflight.
 
-### Libraries (don't reinvent the wheel)
+### 2.3 Shared Client & Application Seam (`viz-client`, `viz-app`)
+- **`viz-client`** (used by CLI, `viz-app`, peers — zero UI-toolkit deps): negotiated `WorkspaceClient`, multi-env `FleetClient`/`FleetState` across all `ClientConfig::endpoints()` with per-env `workspace_rev` and per-thread `thread_rev` stamps, decoupled RPC awaits, independent per-thread resubscribe on reconnect. Refactor `viz` CLI (`context.rs`, `completers.rs`) onto `viz-client`.
+- **`viz-app`** (used by `viz-tui` and `viz-desktop` — zero Ratatui/Rune deps):
+  - `WorkspaceTree` (`Env → Repo → Thread → recursive Subagents` + `Bots`, pinned repos, cross-env `@peer` badges, cycle/orphan safety, attention rollups).
+  - `ThreadContext` (right Context Panel projection: live `Plan` checklist, Subagents, Queue, Context/Cost meter, Session settings + `HarnessPresence`, read-only Bot status/next timer).
+  - `TimelineModel` (merges entryless failed/interrupted turns, `StreamOverlay`, structured `ToolView`, `similar` ACP edit diff hunks, `PlanCard`, `SubagentLink`).
+  - `Tabs`, serialized `(EnvId, ThreadId)` `Drafts` (revision-checked clear-on-ack; clean per-tab drafts without multi-draft concatenation), `Action` vocabulary, exact 5 local slash commands (`/new`, `/model`, `/thinking`, `/attach`, `/detach`), `@` completion, `highlight` (`rune-highlights`), base16 `Roles`, `Brand::svg -> &'static str`, and deterministic `fixture` builders.
 
-Reach for these by default; hand-roll only what they genuinely can't do.
+### 2.4 Frontends (`viz-tui` & `viz-desktop`)
+- **`viz-tui` (rebuilt from scratch, OpenCode-inspired):**
+  - Pure TEA (`App::reduce(&mut App, Msg, &FleetState) -> Vec<Effect>`, zero I/O in `reduce`/`view`).
+  - Single static `keymap::ACTIONS` table driving dispatch, `Ctrl+P` fuzzy Command Palette (`nucleo-matcher` + thread-ID lookup), and `F1` searchable Keybindings overlay.
+  - One reusable `SelectDialog<T>` (from OpenCode `cli-rs`) for every picker + bounded `DialogStack` trapping focus & mouse.
+  - Responsive layout: top tab strip + bottom status line; **≥168 cols** docks both left sidebar and right Context Panel (preserving ≥80–100 cols for chat); **110–167 cols** docks left sidebar with `Ctrl+]` Context Panel toggle (auto-hiding left below 140 cols); **<110 cols** modal drawers.
+  - Non-modal `tui-textarea-2` composer (chords routed via `keymap.rs`) + `Ctrl+G` `$VISUAL`/`$EDITOR`; RAII `TerminalGuard` with Kitty `DISAMBIGUATE_ESCAPE_CODES` for `Shift+Enter`; standard `ratatui::Terminal<CrosstermBackend>`; from-scratch `pulldown-cmark` GFM + table engine + `rune-highlights`; `ratatui-image` 13 + `resvg` (halfblock/glyph fallback under `$TMUX`/`$ZELLIJ`).
+  - Zero stubs: full core coding/thread management parity (threads, tabs, subagents, forms, search, usage, catalog pickers, queue, worktrees/fork, archive/rename/unread/delete, attachments, read-only bot status). No bot-file editing, reminder CRUD, or thread-move UI.
+- **`viz-desktop` (direct Rune `32c1408906`, OpenCode Dev-inspired):**
+  - Exact Rune pin `32c1408906`; `rune-kit-core` features `["shell-layout", "syntax", "markdown", "code-editor", "ansi-log", "menu"]`; `[profile.dev.package."*"] opt-level = 2`.
+  - Vendored `Inter` + `OpenMono` fonts; flat layers, 1px hairlines, 13/16 UI + 14/22.4 prose, 28pt controls, 696pt reading lane, 16/20/32 timeline rhythm, painted strictly from base16 `Roles`.
+  - Composed `Desktop` sub-states over `viz-app` + `FleetClient` + idempotent `AppSpec::poll` + Rune waker (no kernel/plugin host/shadow store).
+  - `WindowTitlebar` + `TabStrip`; left `Sidebar` (`WorkspaceTree` + Usage footer popover); virtualized `timeline` + ACP edit `DiffView` inside tool cards; `composer` (catalog-validated `Combobox` pickers, `@`/`/`, `Tx::open_files`); Elicitation Form modal + `Cmd/Ctrl+P` Command Palette; right `SplitView` Context Panel (plus simple "Open folder" on bot threads; no bot/reminder editing UI).
+  - Split Nix outputs: `packages.viz` (headless server + CLI + TUI, zero GUI closure) and `packages.viz-desktop` (GUI binary + `.desktop` entry + icon + rpath).
 
-| Area | Use | Instead of |
-|---|---|---|
-| RPC framing | `tokio-util` `LengthDelimitedCodec` (+ `serde_json`) | hand-rolled `frame.rs` |
-| ACP | `agent-client-protocol` `Client.v1()` connection builder + v1 schema types, mapped straight to `HarnessEvent` | v1↔v2 reshaping, `turn_driver`, own normalizer |
-| Reconnect backoff | `backon` | hand-written retry loops |
-| Shutdown / task lifetime | `tokio-util` `CancellationToken` + `TaskTracker` | ad-hoc shutdown plumbing |
-| Atomic draft files | `tempfile::NamedTempFile::persist` | manual write+rename |
-| Already in use (keep) | `sqlx`, FTS5, `croner`, `git` CLI, `process-wrap`, `listenfd`, `sd-notify`, `serenity`, `clap`, `nucleo-matcher`, `pulldown-cmark`, `similar`, `insta`, `proptest` | — |
-
-**Evaluated (decided before W3):**
-- ~~TUI images~~ → **decided:** `ratatui-image` 13 (`default-features = false, features = ["crossterm"]`; pin `=13.0.0-rc.2` until 13.0.0) for brand icons and transcript images (`SlicedImage` for scrolling), `resvg` (minimal features) rasterizing vendored SVGs at cell size. Skip the capability query under `$TMUX`/`$ZELLIJ` → halfblocks/glyphs. Our own row writer must honour `ForcedWidth` placeholder cells; send an explicit Kitty delete for evicted image ids (upstream lacks it). Mouse: crossterm capture, Shift for native selection; OSC 8 links via raw cell symbols. See [docs/evals/tui-images.md](docs/evals/tui-images.md).
-- ~~TUI Vim composer~~ → **superseded:** the composer is a plain `tui-textarea-2` text box with standard (non-modal) editing keys plus an open-in-`$VISUAL`/`$EDITOR` keybind; Vim keys are for navigation only. (Earlier evaluation: [docs/evals/tui-editor.md](docs/evals/tui-editor.md).)
-- ~~Shared syntax highlighter~~ → **decided:** `rune-highlights` (already linked via `rune-kit-core`; pure Rust, +0 on desktop, ~3 ms/10k lines, incremental sessions) behind a ~100-LOC role-mapping `viz-client::highlight` module; `syntect`+`two-face` is the fallback. See [docs/evals/highlighter.md](docs/evals/highlighter.md).
-
-### Access modes (full access / read only)
-
-User decision (2026-12-16): a thread runs in exactly one of two access modes; there is no "ask" mode and viz never surfaces ACP permission prompts to a human.
-
-- **`full_access` (default):** viz selects the harness's own full-access ACP session mode when it offers one (Codex `full-access`, Claude `bypassPermissions`, Antigravity `yolo`, …; matched by known ids) so the harness runs unsandboxed (needed for `viz` CLI orchestration over the socket), and answers any `session/request_permission` with the allow-once option.
-- **`read_only`:** viz selects the harness's read-only mode when it offers one (Codex `read-only`, Claude `plan`/`dontAsk`-style, …) and answers permission requests by rejecting anything that is not a read (`PermissionKind` read/search/fetch/think allowed; edit/delete/move/execute/other rejected).
-- **Storage & config:** access is one field of the thread's `ThreadSettings` (model, thinking, access, options), stored as `threads.access TEXT CHECK (access IN ('full_access','read_only'))` (renames `permissions`; no migration shim). `NULL` takes the harness default (`[server.harnesses.<id>.settings]`), else `full_access`; bots write their `settings` into a new home thread. Settings change at any time through `thread.update` (`viz thread set`, `viz thread launch --access`, `viz agent spawn --access`); the actor reconciles them with the session before every prompt, so a change applies from the next turn. Only a harness switch needs an idle thread.
-- **Questions:** ACP elicitation (`Form { message, fields }`) stays an in-memory pending question answered by the user (`question.answer`) or a parent agent (`agent.answer`). The `Permission` question variant, `PermissionChoice`, and the TUI `y/a/n` prompt are deleted.
-- **Clients:** access mode is always visible in the TUI status line, toggled by one key/command; the sidebar shows threads waiting on a form question.
-
-### Git scope (user decision, 2026-12-17)
-
-viz does **no Git review**: no `git.status`/`git.diff` RPCs, no `viz repo status`/`diff`, no changes/diff inspector in any client. Git is used only for: the main repo root that groups threads into projects, managed worktrees (create/remove, startup orphan sweep, fork into a worktree), branch listing for choosing a worktree branch, worktree listing, and the best-effort bot-home auto-commit. Edit diffs shown in the transcript come from ACP tool calls, not Git, and stay.
-
-### Subscription usage & brand icons
-
-Research: [docs/evals/usage-limits-and-icons.md](docs/evals/usage-limits-and-icons.md) (how T3 Code does it, per-provider sources, brand terms).
-
-- **Usage limits** — one in-memory `subscriptions` service per environment in `viz-server` (5-minute refresh + manual `subscriptions.refresh`, plus pushes from harness events; keeps last-good values; no SQLite, no config table). Wire: `WorkspaceSnapshot.subscriptions` + `Event::SubscriptionsChanged`. Each provider yields windows (`5h`, `weekly`, …) with used %, resets-at. Sources:
-  - **Claude:** OAuth usage endpoint with Claude Code's own credentials (undocumented → tolerate shape drift, keep last-good) and `rate_limit` events from the harness when present.
-  - **OpenAI/Codex:** official `codex app-server` `account/rateLimits/read` + `account/rateLimits/updated`.
-  - **OpenCode:** documented `GET https://opencode.ai/inference/go/v1/usage` with the configured key.
-  - **Antigravity:** only the official `agy usage --json` (ToS forbids using its credentials directly).
-  - Desktop: sidebar-footer popover (brand mark, bars with pace tick, reset countdown); TUI: `/usage` view. Budget ~800–1,050 LOC total; one HTTPS client dependency (`reqwest` + rustls).
-- **Brand icons** — official marks for `agy`, `claude`, `codex`/OpenAI, `dsh` (DeepSeek), `omp`, `opencode`, `pi` (+ providers), vendored once as normalized SVGs with a `SOURCES.md` (source URL + terms) in a shared location both frontends use (desktop renders via Rune `Icon::svg` — needs literal `fill="#…"` attributes, not CSS; TUI rasterizes for Kitty graphics). Full-color where the brand offers it; OpenAI and OpenCode only ship monochrome/two-tone marks → theme-specific light/dark variants. Unknown ids fall back to the generic glyph. ~150–250 LOC plus assets.
-
----
-
-## 3. Crate Map & Target Size (~145k → ~25–35k LOC)
-
-Consolidate 13 crates → **10 crates** (delete `viz-platform`, `viz-transcript`, `viz-draft-markdown`; move base16 themes out of `viz-config` into `viz-client`):
-
-Actual = raw `src/` lines (comments included) on `slim/v5` after W3. Budgets were revised upward deliberately as features were added (usage limits, ACP permissions, worktrees + fork, Kitty images/mouse, typed provider parsers); accept them unless a review finds concepts to delete. **`viz-tui` has no size budget** (user decision, 2026-12-16): it is the daily driver and grows with features; reviews still flag duplication and needless layers.
-
-| Crate | Pre-v5 | Original target | **Actual / revised** | Owns |
-|---|---:|---:|---:|---|
-| `viz-protocol` | 6.2k | ~1.4k | **2.4k** | IDs, domain types, JSON RPCs, push events |
-| `viz-config` | 2.1k | ~0.9k | **1.1k** | `ConfigRoot`/`StateRoot`, `config.toml`, `Secret::{File, Env}`, endpoints |
-| `viz-rpc` | 1.5k | ~0.6k | **1.2k** | `[u32 len][json]` framing, Unix + tailnet `whois` |
-| `viz-git` | 3.7k | ~1.5k | **1.3k** | Repo root, worktrees, branches, bot-home auto-commit via `git` CLI (no status/diff) |
-| `viz-acp` | 12.4k | ~3.0k | **3.0k** | ACP subprocess supervision, `HarnessEvent`, tool classification, permissions |
-| `viz-server` | 32.2k | ~4.5k | **9.0k raw / ~8.2k code** | SQLite store, thread actors, subagents/peers, worktrees+fork, bots, usage service |
-| `viz-client` | 9.2k | ~2.5k | **4.5k** | Per-env connections, `Workspace`, drafts, turns/presentation, forms, commands, `@`, themes, brands |
-| `viz-tui` | 7.1k | ~2.5k | **5.7k (no budget)** | Fullscreen Ratatui client (Vim-style navigation, plain composer + `$EDITOR`, mouse, Kitty images) |
-| `viz-desktop` | 33.9k | ~8.0k | **0 (W4)** | Direct Rune + `rune-kit-core` tabbed desktop (design target ~7.5k) |
-| `viz` (binary) | 4.0k | ~1.8k | **1.8k** | CLI, daemon launch, TUI entrypoint, `tests/arch.rs`, `tests/e2e/` |
-
+### 2.5 Dev Ergonomics & Testing
+- **Safe-by-construction debug isolation:** Under `#[cfg(debug_assertions)]`, `viz-config` defaults to an isolated `dev` channel (`$XDG_STATE_HOME/viz-dev/dev/` + `$XDG_RUNTIME_DIR/viz-dev/dev.sock`) and ignores inherited `VIZ_CONFIG`/`VIZ_THREAD` — `cargo run` can never reach `~/.local/state/viz`.
+- **`viz-testkit` + `viz-dev` (`just dev`):** Replaces `scripts/sandbox` and all 4 duplicated test sandboxes. `just dev [tui|desktop|shell|server|cli|logs|reset|down]` supports `--peers N`, `--real` (overlays configured real harnesses onto isolated state), `--keep <name>`, and RAII process-group cleanup.
+- **SQLx offline cache & coverage:** Commit `.sqlx/` (`SQLX_OFFLINE=true`) so `nix develop` / `just` stop recreating SQLite on every run; fix `just cov` (`LLVM_PROFILE_FILE` passthrough + `SIGTERM` daemon stop).
+- **Testing pyramid (no Tear; keep `echo_acp.py`):**
+  1. Synchronous colocated unit tests (`#[cfg(test)]` / `tests.rs`) for pure internal logic (no `#[tokio::test]`, no I/O, no mocks).
+  2. `proptest` for pure property invariants.
+  3. Integration & black-box E2E (`viz-server/tests`, `viz/tests/e2e`) with modularized `echo_acp.py`.
+  4. TUI: `ratatui::TestBackend` + `insta` scenes over `viz-app::fixture` + focused real-PTY E2E smoke tests.
+  5. Desktop: Rune `App::headless_runtime` + `accessibility_json()` + `verify_memos(STRICT)` + `app-audit --strict` + light/dark `--snap`.
 
 ---
 
-## 4. Execution Waves
+## 3. Crate Map
 
-| Wave | State | Scope |
+| Crate | Owns |
+|---|---|
+| `viz-protocol` | IDs, domain types, typed `Method`s, JSON RPCs, push events, `HarnessCatalog` & `ResolvedSettings` |
+| `viz-config` | `ConfigRoot`/`StateRoot`, `Root::{Default, Dir, Channel}`, `config.toml`, `Secret::{File, Env}`, `ClientConfig::endpoints()` |
+| `viz-rpc` | `[u32 len][json]` framing, negotiated `Client::call::<M>`, Unix + tailnet `whois`, duplex test transport |
+| `viz-git` | Repo root, worktrees, branches, bot-home auto-commit via `git` CLI (zero status/diff) |
+| `viz-acp` | ACP subprocess supervision, `probe`, `HarnessEvent` (incl. `Plan`), strict `reconcile`, always-full-access permissions |
+| `viz-server` | SQLite store (`store/`), typed `Execution` actors (`threads/`), `catalog/`, `api/`, `bots/` (`ThreadBus`), `peers/`, `worktrees/`, `usage/` |
+| `viz-client` | Negotiated `WorkspaceClient`, multi-env `FleetClient`/`FleetState`, revision stamps, independent resubscribe |
+| `viz-app` | Shared UI-neutral `WorkspaceTree`, `ThreadContext`, `TimelineModel`, `Tabs`, `Drafts`, `Action`, 5 slash cmds, `@`, `highlight`, themes, brands, `fixture` |
+| `viz-tui` | From-scratch fullscreen Ratatui client (OpenCode-inspired, no LOC budget) |
+| `viz-desktop` | Direct Rune `32c1408906` + `rune-kit-core` client (OpenCode Dev-inspired; separate Nix output) |
+| `viz` | Slim CLI, `server`, `tui`, `tests/arch.rs`, `tests/e2e/` |
+| `viz-testkit` / `viz-dev` | Dev-only unshipped sandbox library + `just dev` lifecycle CLI |
+
+---
+
+## 4. Execution Waves (from `main @ d09dec4`)
+
+| Wave | State | Scope & Exit Gate |
 |---|---|---|
-| **W0 · Reset spec** | ✅ | Rewrite `AGENTS.md` + `PLAN.md`; clean abandoned W2 branches |
-| **W1 · Protocol, RPC & crate consolidation** | ✅ | Consolidate 13 → 10 crates; JSON RPCs + 6 events over `LengthDelimitedCodec`; keep `tailnet.rs`, delete `mux.rs`/`postcard`; slim `viz-git`/`viz-config`. Downstream crates (`viz-acp`, `viz-server`, `viz-client`, `viz-tui`, `viz-desktop`, `viz`) intentionally left broken until their wave rewrites them |
-| **W2 · Fresh `viz-acp`, slim `viz-git`, fresh `viz-server`** | ✅ | Direct `HarnessEvent` ACP (dsh tool classification, full ACP permissions); git-derived repos; 6-table SQLite with compile-time-checked `sqlx::query!` (+ `arch.rs` guard); thread actors, subagents/peer delegation, worktrees + fork, bots/Discord/timers, usage service, `rmcp` MCP; black-box test suites |
-| **W3 · Thin `viz-client`, CLI & fullscreen `viz-tui`** | ✅ | `WorkspaceClient` + drafts + `@`/`/` + base16 themes + brand icons; slim `viz` CLI (`--json`, `--on <env>`, `viz usage`, `viz mcp`); TUI with Vim-style navigation, plain composer + Ctrl+G `$EDITOR`, mouse/drag-select/OSC52, Kitty images; PTY smoke tests |
-| **Ship · release server + CLI + TUI on `main`** | ✅ | Remove the broken pre-v5 desktop from the build (keep `crates/viz-desktop/{icons/files,AGENTS.md}`), full `just verify` + `just build`, sandbox smoke test, clear error on a pre-v5 state dir (the user wipes old state; no migration), dynamic shell completions (incl. Nushell), deflaked PTY/lag tests; merge `slim/v5` → `main`, user deploys via `vidhanix` and wipes old `~/.local/state/viz` (old sessions are discarded; the daemon refuses a pre-v5 DB with an actionable message) |
-| **W3.5 · `viz-tui` rewrite** | next | User decision (2026-12-16/17): scrap the current `viz-tui` and rewrite from scratch per [docs/evals/tui-design.md](docs/evals/tui-design.md). OpenCode-inspired: fuzzy command palette (Ctrl+P) for most actions, slash commands only where idiomatic; one typed keymap table drives dispatch, palette hints and a unified keybinds help window; thread tabs; collapsible sidebar (environments → projects → threads → subagents, bots); status line (model, thinking, access mode with toggle, context/usage, live harness); full GFM markdown incl. tables + syntax highlighting; Shift+Enter via keyboard enhancement; inline failed-turn errors; no fluff text. **Feature parity with the desktop's core functionality** (threads, subagents (viewed, messaged and cancelled; agents spawn them, not the UI), bots, timers, environments/peers, worktrees/fork, search, usage, attachments, settings, access, forms) — no Git status/diff views anywhere (removed 2026-12-17); Git is only worktrees and branch choice. **Every shipped feature is complete — no stubs or placeholder views;** anything without server/client support is either added in its slice or cut explicitly. 4–6 vertical slices with PTY tests; visual shell gets a 2-variant bake-off |
-| **W4 · Direct Rune `viz-desktop`** | after W3.5 | Start fresh from `main`: re-add `crates/viz-desktop` (only `icons/files/` + `AGENTS.md` remain) to the workspace and `viz desktop` to the CLI, re-add Rune + GUI runtime libs. Follow `docs/evals/desktop-design.md`: step 0 spine, then slice 1 (tabs + sidebar + timeline) as a **2-variant bake-off** → Astra picks; then slice 2 composer + elicitation forms, slice 3 polish (usage popover, keymap, notifications, desktop entry + icon always shipped in the `viz` Nix package, no Home Manager toggle). Headless light/dark snapshots, `app-audit`, full `just verify` + `just build`. Cancelled first attempts are kept for reference only on branches `viz/w4-desktop-slice-1-variant-{a,b}` (unfinished WIP) |
+| **W1 · Hygiene, Deletion & Dev Foundation** | active | Update tracked docs; delete Git review (`changes.rs`, `files.rs`, `history.rs` `log`/`head`, `git.status`/`git.diff`, `viz repo status|diff`, `/diff`, `worktrees.rs` status preflight), `thread.steer`, public `agent.show_local`, and **all `AccessMode`/permission code** (always full-access; drop `threads.access` from fresh `0001_schema.sql`); prune `arch.rs` (drop lexer, `Arc<Mutex>` grep, blanket unit-test ban; drop `multiple_inherent_impl`; add 800-LOC ratchet); commit `.sqlx/` offline cache & fix `just cov`; build `viz-testkit` + debug `dev` channel + `just dev` (delete `scripts/sandbox`). **Gate:** `just verify`, `just cov`, `just dev shell`. |
+| **W2 · Typed Wire & Sync Contract** | pending | Declarative `Method` / `macro_rules!` + negotiated `Client::call::<M>` (delete all downcasts/`unexpected` helpers); `PROTOCOL_VERSION = 3` (`SubscriptionId`, `StreamRevision`, inline `StreamPrefix`, targeted summary events, `Hello.server_instance_id`, idempotent `TurnId` on `ThreadSend`, `EntryData::Plan`, `HarnessPresence`, `HarnessCatalog` types). **Gate:** protocol/wire tests green, zero response downcasts outside transport. |
+| **W3 · Modular Server, Strict Catalog & Idle LRU** | pending | Split `store.rs` per table (fix `fetch_turns_for` entryless failed turns), `threads.rs` (typed `Execution` enum, claim-time `ResolvedSettings`, `ThreadBus` decoupling `bots/`), `rpc.rs` (`api/*`), `server.rs`; fix Discord reconnect loop + pure format tests; ship generation-safe idle LRU (`max_idle_harnesses = 4`, `idle_timeout_secs = 300`, tracked teardown); promote ACP `Plan` to `EntryData::Plan`; ship `HarnessCatalog` (concurrent startup probe + 3–5s grace + lazy targeted per-model discovery with forced restore + `ResolvedSettings` gate everywhere + loud `Link::reconcile` failure); modularize `echo_acp.py` catalog scenarios. **Gate:** invalid harness/model/thinking creates zero DB rows/worktrees; live mismatch fails turn loudly; idle LRU + tracked exit tests pass; files under ratchet. |
+| **W4 · `viz-client` Fleet & `viz-app` Shared Core (+ CLI Cleanup)** | pending | Build multi-env `FleetClient`/`FleetState` (decoupled RPCs, independent per-thread resubscribe) in `viz-client`; extract `viz-app` (`WorkspaceTree`, `ThreadContext`, `TimelineModel`, `Tabs`, `(EnvId, ThreadId)` serialized drafts, `Action` registry, 5 local slash cmds, `@` completion, `highlight` via `rune-highlights`, base16 `Roles`, `Brand::svg -> &'static str`, `fixture`); refactor `viz` CLI & completions onto `viz-client` (`viz harness list|refresh`, `--option`). **Gate:** multi-env reconnect/lag/draft/tree tests green; CLI has zero duplicate connection/config code. |
+| **W5 · From-Scratch `viz-tui` (OpenCode-Inspired)** | pending | Delete old `crates/viz-tui/src/*`; rebuild in 4 vertical slices: **(1)** TEA core, `keymap::ACTIONS`, `SelectDialog<T>`, `DialogStack`, RAII `TerminalGuard` + Kitty keyboard, tabs, multi-env sidebar, composer + `$EDITOR`, elicitation forms, presence; **(2)** GFM Markdown + table engine + `rune-highlights`, tool cards & ACP diffs, `ratatui-image` 13 + `resvg`, right Context Panel (≥168-col dual-dock); **(3)** 5 slash cmds, `@`, attachments, catalog-validated pickers, queue; **(4)** search, worktrees/fork, agents, usage, rename/archive/unread/delete. Visual shell gets a 2-variant bake-off. **Gate:** `TestBackend` + `insta` scenes + focused real-PTY E2E smoke suite green; zero stubs. |
+| **W6 · Direct Rune `viz-desktop` & Release Hardening** | pending | Re-add `crates/viz-desktop` pinned to Rune `32c1408906` (`shell-layout`, `[profile.dev.package."*"] opt-level = 2`, vendored `Inter` + `OpenMono`) + split Nix outputs (`packages.viz` & `packages.viz-desktop`); 3 slices: **(1)** spine, `Roles`→`Kit`, `TabStrip`/`Sidebar`/`Timeline`/scenes (2-variant bake-off); **(2)** `composer`/validated pickers/Elicitation Form/Command Palette; **(3)** Context Panel (+ "Open folder" on bots), Usage footer popover, prefs, `.desktop` entry/icon; verify real-provider `viz usage` & startup probes; full `just verify` + `just build`. **Gate:** `app-audit --strict`, `headless_runtime` + `verify_memos(STRICT)` + `a11y_audit()`, light/dark `--snap`, both Nix packages build cleanly. |
 
-## 5. Open Questions & Follow-ups
+---
 
-- **Usage limits are untested against real providers** (agents may not touch credentials). First real `viz usage` / TUI `/usage` run will show whether Claude/Codex/OpenCode/Antigravity shapes match; fix parsers from real output.
-- **Discord bridge has no automated coverage** (chunking, reply filtering, delivery gating): no public seam and no mocking of Discord. Decide whether to add a small public seam or accept manual testing.
-- **`thread.steer`** is still on the wire but always rejected (ACP v1 has no steer) — candidate for deletion.
-- **Shell completions** are dynamic for all shells (`CompleteEnv`), with viz's own Nushell `EnvCompleter` (clap PR #5841 still unmerged — switch to upstream `clap_complete_nushell` once it lands). Per user request there are **no completion tests**.
-- TUI Markdown block styling beyond code/headings/lists and rich compaction rows were deferred.
+## 5. Open Follow-ups
+
+- **Usage limits untested against real providers** (agents may not touch real credentials): verify Claude/Codex/OpenCode/Antigravity shapes on first real `viz usage` after deploying.
+- **Shell completions:** dynamic for all shells (`CompleteEnv`) with custom Nushell `EnvCompleter` until upstream `clap_complete_nushell` merges clap PR #5841; no completion tests per user preference.

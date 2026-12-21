@@ -11,7 +11,7 @@ Aim for the smallest, clearest projection of `viz` into code so an engineer or a
 - **A crash interrupts. The user retries.** On startup, mark `running` turns `interrupted`. Never guess whether an external effect happened, never freeze/replay deliveries, and never build 2PC sagas or outbox engines.
 - **Live things live in memory, never in SQLite.** Pending ACP questions (`oneshot::Sender`), harness options/commands, setup failures, typing indicators, and Discord dedup live in memory — if the process dies, they die with it.
 - **Store facts by lifetime.** Read-only declarative config lives in `$XDG_CONFIG_HOME` (`ConfigRoot`); mutable state lives in SQLite or Git under `$XDG_STATE_HOME` (`StateRoot`).
-- **Defer to existing owners.** Git owns worktrees, diffs, and history; ACP harnesses own sessions; SQLite owns conversations, turns, entries, attachments, timers, and subagent links.
+- **Defer to existing owners.** Git owns worktrees; ACP harnesses own sessions; SQLite owns conversations, turns, entries, attachments, timers, and subagent links.
 - **Never write a second Rust type system in SQLite.** Use SQLite for relational FKs, basic status enums, and `one running turn per thread` — never JSON-shape `CHECK` trees or lifecycle triggers duplicating Rust types.
 - **The owner is trusted.** A `0600` local socket or a `whois`-admitted same-user tailnet peer has full access. Keep the `viz` CLI (the only agent orchestration interface; no MCP) free of HMAC segment tokens and multi-tier auth theater.
 - **Litmus test:** Before adding any table, background task, cache, or state machine, ask: *"What happens to one human on a laptop if we don't build this?"* If the answer is *"once a year they press Retry or reopen the app,"* don't build it.
@@ -30,9 +30,9 @@ Push invariants as high as possible: **Rust types → minimal SQLite constraints
 
 Every test must earn its context cost:
 
-1. **E2E black-box first** (`crates/viz/tests/e2e/`) driving the real `viz` binary/daemon and fixtures (`echo_acp.py`, `insta` desktop scene snapshots).
-2. **Crate integration tests** (`crates/<lib>/tests/`) against public APIs for non-binary crates where E2E is impractical (parsers, wire round-trips, `proptest` invariants).
-3. **Never write unit tests** in `src/` (enforced by `arch.rs`), and **do not mock external services** (e.g. Discord).
+1. **Synchronous colocated unit tests** (`#[cfg(test)]` or sibling `tests.rs`) for pure internal logic (state transitions, parsers, validation, Markdown table wrap, Discord formatting) — **no `#[tokio::test]`, no I/O, and no mocks**.
+2. **Crate integration & property tests** (`crates/<lib>/tests/`, `proptest`) against public APIs for codecs, invariants, and projections.
+3. **E2E black-box & UI tests** (`crates/viz/tests/e2e/`, TUI `TestBackend` + `insta` scenes + focused PTY smoke tests, Rune `headless_runtime` + `--snap`) driving the real `viz` binary/daemon and `echo_acp.py`. **Do not mock external services** (e.g. Discord).
 
 ## Guides & References
 
@@ -51,4 +51,4 @@ just verify -p <crate>     # focused verification for one or more crates
 just cov                   # LLVM coverage via cargo-llvm-cov
 ```
 
-Run `just build` (`nix build .#viz`, after `git add`ing new files) before the final commit of a wave. Always use `scripts/sandbox` for manual daemon testing — never touch `~/.local/state/viz` or the live daemon.
+Run `just build` (`nix build .#viz`, after `git add`ing new files) before the final commit of a wave. Always use `just dev` (or `scripts/sandbox` before W1 completes) for manual daemon testing — never touch `~/.local/state/viz` or the live daemon.
