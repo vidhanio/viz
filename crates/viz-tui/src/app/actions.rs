@@ -5,6 +5,7 @@ use ratatui::layout::Position;
 use viz_app::{
     FleetState,
     actions::Action,
+    commands,
     protocol::EntryId,
     timeline::{TimelineItem, TimelineModel},
 };
@@ -143,7 +144,11 @@ impl App {
             }
             Action::AttachFile => {
                 let current = self.composer_text();
-                self.command_base = Some(current);
+                let composing_local =
+                    !current.contains(['\n', '\r']) && commands::parse(&current).is_some();
+                if !composing_local {
+                    self.command_base = Some(current);
+                }
                 self.focus = Focus::Composer;
                 self.set_composer("/attach ", "/attach ".len());
                 return self.composer_changed(fleet);

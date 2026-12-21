@@ -574,6 +574,12 @@ fn attach_action_captures_non_local_slash_draft_as_command_base() {
         app.command_base.as_deref(),
         Some("/compact review the changes")
     );
+    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    assert_eq!(
+        app.command_base.as_deref(),
+        Some("/compact review the changes")
+    );
     let _ignored = app.reduce(paste("notes.txt"), &fixture.fleet);
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
     assert!(matches!(
@@ -582,6 +588,31 @@ fn attach_action_captures_non_local_slash_draft_as_command_base() {
     ));
     assert_eq!(app.composer_text(), "/compact review the changes");
     assert_eq!(app.persisted_text, "/compact review the changes");
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Save(_)))
+    );
+}
+
+#[test]
+fn repeated_attach_action_preserves_original_draft_base() {
+    let (fixture, mut app) = fixture_app();
+    let _ignored = app.reduce(paste("draft base"), &fixture.fleet);
+    assert_eq!(app.composer_text(), "draft base");
+    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    assert_eq!(app.command_base.as_deref(), Some("draft base"));
+    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    assert_eq!(app.composer_text(), "/attach ");
+    assert_eq!(app.command_base.as_deref(), Some("draft base"));
+    let _ignored = app.reduce(paste("notes.txt"), &fixture.fleet);
+    let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::AttachFile { path, .. }] if path == "notes.txt"
+    ));
+    assert_eq!(app.composer_text(), "draft base");
+    assert_eq!(app.persisted_text, "draft base");
     assert!(
         effects
             .iter()

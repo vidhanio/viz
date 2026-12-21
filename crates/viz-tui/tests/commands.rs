@@ -598,6 +598,8 @@ async fn attach_action_preserves_non_local_slash_draft() -> Result<()> {
     app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
     app.wait_frame(|frame| frame.text.contains("/attach "))
         .await;
+    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
     app.type_text(&file.display().to_string());
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
