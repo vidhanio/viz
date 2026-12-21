@@ -9,7 +9,8 @@ use std::{
 
 use clap_complete::{CompletionCandidate, engine::ValueCompleter};
 use serde::Deserialize;
-use viz_config::{Component, Endpoint, Environment};
+use viz_client::{ClientConfig, Endpoint};
+use viz_config::Component;
 use viz_protocol::methods;
 
 /// How long completion waits for the local daemon before returning nothing.
@@ -58,26 +59,27 @@ impl Value {
     }
 
     fn environments(config: Option<&Path>) -> Vec<(String, String)> {
-        let Ok(environments) =
-            Component::Environments.load::<BTreeMap<String, Environment>>(config)
-        else {
+        let Ok(endpoints) = ClientConfig::endpoints(config) else {
             return Vec::new();
         };
-        let mut values = vec![("local".to_owned(), "this machine".to_owned())];
-        values.extend(
-            environments
-                .into_iter()
-                .filter(|(name, _)| name != "local")
-                .map(|(name, environment)| (name, environment.endpoint.to_string())),
-        );
-        values
+        endpoints
+            .into_iter()
+            .map(|target| {
+                let description = if target.local {
+                    "this machine".to_owned()
+                } else {
+                    target.endpoint.to_string()
+                };
+                (target.id.to_string(), description)
+            })
+            .collect()
     }
 
     fn threads(config: Option<&Path>) -> Vec<(String, String)> {
-        let Ok(endpoint) = Endpoint::resolve(None, config) else {
+        let Ok(target) = ClientConfig::resolve_target(config, None, None) else {
             return Vec::new();
         };
-        if !matches!(endpoint, Endpoint::Unix(_)) {
+        if !matches!(target.endpoint, Endpoint::Unix(_)) {
             return Vec::new();
         }
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -87,7 +89,7 @@ impl Value {
             return Vec::new();
         };
         let threads = runtime.block_on(async {
-            tokio::time::timeout(DAEMON_TIMEOUT, Self::fetch_threads(&endpoint))
+            tokio::time::timeout(DAEMON_TIMEOUT, Self::fetch_threads(&target.endpoint))
                 .await
                 .ok()
                 .and_then(Result::ok)

@@ -8,8 +8,8 @@ pub async fn run(
     thread: Option<ThreadId>,
     prompt: Option<String>,
 ) -> Result<Exit> {
-    let endpoint = viz_client::Endpoint::resolve(None, config.as_deref())?;
-    viz_tui::run(config, endpoint, thread, prompt)
+    let target = viz_client::ClientConfig::resolve_target(config.as_deref(), None, None)?;
+    viz_tui::run(config, target.endpoint, thread, prompt)
         .await
         .map_err(|error| Error::Tui(error.to_string()))?;
     Ok(Exit::Success)

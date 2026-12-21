@@ -1,11 +1,10 @@
 use std::{
-    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
 };
 
 use viz_client::ClientConfig;
-use viz_config::{Channel, Component, Environment, THREAD_ENV};
+use viz_config::{Channel, Component, THREAD_ENV};
 use viz_protocol::{EntryPage, Method, ThreadId, ThreadRef, WaitOutcome, methods};
 
 use crate::{
@@ -19,21 +18,6 @@ pub struct Context {
     remote: bool,
 }
 impl Context {
-    fn resolve_endpoint(
-        config: Option<&Path>,
-        name: Option<&str>,
-    ) -> Result<(viz_client::Endpoint, bool)> {
-        let Some(name) = name.filter(|name| *name != "local") else {
-            return Ok((viz_client::Endpoint::resolve(None, config)?, false));
-        };
-        let endpoint = viz_client::Endpoint::resolve(Some(name), config)?;
-        let environments: BTreeMap<String, Environment> = Component::Environments.load(config)?;
-        let remote = !environments
-            .get(name)
-            .is_some_and(|environment| matches!(environment.endpoint, viz_config::Endpoint::Local));
-        Ok((endpoint, remote))
-    }
-
     async fn open(endpoint: viz_client::Endpoint, remote: bool, output: Output) -> Result<Self> {
         let client = viz_rpc::Client::connect(&endpoint).await?;
         Ok(Self {
@@ -48,13 +32,13 @@ impl Context {
     /// machine instead, where its calling thread lives.
     pub async fn connect(config: Option<PathBuf>, json: bool, on: Option<String>) -> Result<Self> {
         let client: ClientConfig = Component::Client.load(config.as_deref())?;
-        let selected = if Self::harness_thread()?.is_some() {
-            on
+        let (explicit_env, default_env) = if Self::harness_thread()?.is_some() {
+            (on.as_deref(), None)
         } else {
-            on.or(client.environment)
+            (on.as_deref(), client.environment.as_deref())
         };
-        let (endpoint, remote) = Self::resolve_endpoint(config.as_deref(), selected.as_deref())?;
-        Self::open(endpoint, remote, Output::new(json)).await
+        let target = ClientConfig::resolve_target(config.as_deref(), explicit_env, default_env)?;
+        Self::open(target.endpoint, !target.local, Output::new(json)).await
     }
 
     /// The thread whose harness runs this command, from `$VIZ_THREAD`.

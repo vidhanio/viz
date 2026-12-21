@@ -237,7 +237,11 @@ fn environment_selection_routes_local_and_a_real_peer() -> Result<()> {
         .iter()
         .find(|entry| entry["name"] == "workstation")
         .context("local alias environment entry")?;
-    ensure_eq(&alias_entry["endpoint"], &json!("local"), "alias endpoint")?;
+    ensure_eq(
+        &alias_entry["endpoint"],
+        &json!(local.endpoint()?),
+        "alias endpoint",
+    )?;
     ensure_eq(&alias_entry["local"], &json!(true), "alias local flag")?;
 
     let alias = local.json(&["--on", "workstation", "thread", "launch", "--cwd", "."])?;
@@ -761,6 +765,186 @@ fn debug_build_ignores_inherited_viz_config_and_thread_without_opt_in() -> Resul
 
 fn ensure_eq<T: PartialEq + std::fmt::Debug>(left: &T, right: &T, what: &str) -> Result<()> {
     ensure!(left == right, "{what}: expected {right:?}, got {left:?}");
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one CLI catalog workflow checks JSON, human, and refresh shapes in order"
+)]
+fn harness_list_and_refresh_render_catalog() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+
+    let listed = sandbox.json(&["harness", "list"])?;
+    let harnesses = listed.as_array().context("harness list array")?;
+    let echo = harnesses
+        .iter()
+        .find(|harness| harness["id"] == "echo")
+        .context("echo harness")?;
+    ensure_eq(&echo["default"], &json!(true), "echo default")?;
+    ensure_eq(
+        &echo["probe_state"],
+        &json!({ "state": "ready" }),
+        "echo probe state",
+    )?;
+    let options = echo["options"].as_array().context("echo options array")?;
+    for option_id in ["model", "speed", "verbose"] {
+        ensure!(
+            options
+                .iter()
+                .any(|option| option["id"] == json!(option_id)),
+            "echo option {option_id} missing: {options:?}"
+        );
+    }
+    ensure!(
+        echo["model_thinking"]
+            .as_object()
+            .is_some_and(|thinking| thinking.contains_key("echo")),
+        "echo model thinking catalog: {}",
+        echo["model_thinking"]
+    );
+
+    let human = sandbox.command_output(&["harness", "list"])?;
+    ensure!(human.status.success(), "human harness list failed");
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    for needle in [
+        "echo",
+        "Echo",
+        "(default)",
+        "state: ready",
+        "models:",
+        "echo (Echo)",
+        "deep",
+        "thinking:",
+        "options:",
+        "speed",
+        "Speed",
+        "fast",
+        "verbose",
+        "Verbose",
+    ] {
+        ensure!(
+            stdout.contains(needle),
+            "human harness list missing {needle:?}: {stdout}"
+        );
+    }
+
+    let refreshed = sandbox.json(&["harness", "refresh"])?;
+    ensure!(
+        refreshed.as_array().is_some_and(|harnesses| {
+            harnesses.iter().any(|harness| {
+                harness["id"] == "echo" && harness["probe_state"] == json!({ "state": "ready" })
+            })
+        }),
+        "refreshed harness catalog: {refreshed}"
+    );
+    let human_refresh = sandbox.command_output(&["harness", "refresh"])?;
+    ensure!(
+        human_refresh.status.success(),
+        "human harness refresh failed: {}",
+        String::from_utf8_lossy(&human_refresh.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human_refresh.stdout);
+    ensure!(
+        stdout.contains("state: ready") && stdout.contains("speed"),
+        "human harness refresh output: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one CLI options workflow covers launch, set, and rejected options in order"
+)]
+fn thread_options_validate_through_the_catalog() -> Result<()> {
+    let sandbox = Sandbox::start()?;
+    let work = sandbox.work_str();
+    let before = sandbox.json(&["thread", "list"])?;
+    let before_rows = before.as_array().map_or(0, Vec::len);
+
+    let detail = sandbox.json(&[
+        "thread",
+        "launch",
+        "--cwd",
+        &work,
+        "--title",
+        "Options",
+        "--option",
+        "speed=fast",
+        "--option",
+        "verbose=true",
+    ])?;
+    ensure_eq(
+        &detail["summary"]["settings"]["options"],
+        &json!({
+            "speed": { "select": "fast" },
+            "verbose": { "boolean": true }
+        }),
+        "launch options",
+    )?;
+    let thread = detail["summary"]["id"]
+        .as_str()
+        .context("thread id")?
+        .to_owned();
+    sandbox.json(&["thread", "send", &thread, "hello"])?;
+    let outcome = sandbox.json(&["thread", "wait", &thread, "--timeout", "20"])?;
+    ensure_eq(
+        &outcome["status"],
+        &json!("completed"),
+        "option turn status",
+    )?;
+    ensure_eq(
+        &outcome["answer"],
+        &json!("echo: hello"),
+        "option turn answer",
+    )?;
+
+    let updated = sandbox.json(&["thread", "set", &thread, "--option", "speed=standard"])?;
+    ensure_eq(
+        &updated["summary"]["settings"]["options"],
+        &json!({
+            "speed": { "select": "standard" },
+            "verbose": { "boolean": true }
+        }),
+        "updated options",
+    )?;
+
+    let invalid = sandbox.command_output(&[
+        "thread",
+        "launch",
+        "--cwd",
+        &work,
+        "--option",
+        "speed=turbo",
+    ])?;
+    ensure!(
+        !invalid.status.success(),
+        "invalid catalog option must fail"
+    );
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    ensure!(
+        stderr.contains("speed") || stderr.contains("turbo"),
+        "invalid option stderr: {stderr}"
+    );
+
+    let malformed =
+        sandbox.command_output(&["thread", "launch", "--cwd", &work, "--option", "speed"])?;
+    ensure!(!malformed.status.success(), "malformed option must fail");
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    ensure!(
+        stderr.contains("KEY=VALUE"),
+        "malformed option stderr: {stderr}"
+    );
+
+    let after = sandbox.json(&["thread", "list"])?;
+    let after_rows = after.as_array().map_or(0, Vec::len);
+    ensure_eq(
+        &after_rows,
+        &(before_rows + 1),
+        "invalid options must create zero threads",
+    )?;
     Ok(())
 }
 

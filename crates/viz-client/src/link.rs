@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use backon::{ExponentialBuilder, Retryable as _};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{Event, WorkspaceSnapshot, methods};
 use viz_rpc::{Client, Endpoint};
@@ -51,6 +51,7 @@ pub async fn run_connector(
     reconnect: ExponentialBuilder,
     cancel: CancellationToken,
     links: mpsc::UnboundedSender<LinkEvent>,
+    mut reconnect_wake: watch::Receiver<u64>,
 ) {
     loop {
         if cancel.is_cancelled() {
@@ -63,7 +64,7 @@ pub async fn run_connector(
             }
         };
         let notify_links = links.clone();
-        let result = attempt
+        let retry = attempt
             .retry(reconnect)
             .when(|error| !matches!(error, ConnectError::Cancelled))
             .notify(move |error, retry_in| {
@@ -71,8 +72,17 @@ pub async fn run_connector(
                     error: error.to_string(),
                     retry_in,
                 });
-            })
-            .await;
+            });
+        let result = tokio::select! {
+            () = cancel.cancelled() => return,
+            result = retry => result,
+            changed = reconnect_wake.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
         let Ok(link) = result else { return };
         let client = link.client.clone();
         if links.send(LinkEvent::Connected(link)).is_err() {
@@ -88,6 +98,16 @@ pub async fn run_connector(
                     .close_reason()
                     .map_or_else(|| "connection closed".into(), |reason| reason.to_string());
                 let _sent = links.send(LinkEvent::Disconnected { reason });
+            }
+            changed = reconnect_wake.changed() => {
+                if changed.is_err() {
+                    client.close();
+                    return;
+                }
+                client.close();
+                let _sent = links.send(LinkEvent::Disconnected {
+                    reason: "reconnect requested".into(),
+                });
             }
         }
     }

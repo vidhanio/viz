@@ -3,6 +3,7 @@
 //! One TOML file; each component reads only its own table.
 
 mod endpoint;
+mod env;
 mod error;
 mod file;
 mod paths;
@@ -11,7 +12,10 @@ mod secret;
 pub use secrecy::{ExposeSecret, SecretString};
 
 pub use crate::{
-    endpoint::{Endpoint, Environment, ResolveEndpointError, Tailnet, TailnetAddr},
+    endpoint::{
+        ConfiguredEndpoint, Endpoint, Environment, ResolveEndpointError, Tailnet, TailnetAddr,
+    },
+    env::{EnvId, EnvIdError},
     error::{Error, Result},
     file::{CONFIG_ENV, Component, ConfigFile, THREAD_ENV, config_path, pinned_repos},
     paths::{

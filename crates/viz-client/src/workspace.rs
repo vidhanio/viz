@@ -13,79 +13,10 @@ use viz_protocol::{
 };
 
 use crate::{
+    overlay::{OverlayEntry, StreamOverlay},
     presentation::{TOOL_OUTPUT_PREVIEW_LINES, ToolOutputPreview},
     turns::{TurnGroup, contains_turn, find_turn, group_turns},
 };
-
-/// Ephemeral streaming text for one entry, split by delta kind.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OverlayEntry {
-    text: String,
-    thought: String,
-    tool_output: String,
-}
-
-impl OverlayEntry {
-    #[must_use]
-    pub fn text(&self, kind: DeltaKind) -> &str {
-        match kind {
-            DeltaKind::Text => &self.text,
-            DeltaKind::Thought => &self.thought,
-            DeltaKind::ToolOutput => &self.tool_output,
-        }
-    }
-
-    fn append(&mut self, kind: DeltaKind, chunk: &str) {
-        match kind {
-            DeltaKind::Text => self.text.push_str(chunk),
-            DeltaKind::Thought => self.thought.push_str(chunk),
-            DeltaKind::ToolOutput => self.tool_output.push_str(chunk),
-        }
-    }
-}
-
-/// Live `StreamDelta` overlay for one open thread.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StreamOverlay {
-    entries: BTreeMap<EntryId, OverlayEntry>,
-}
-
-impl StreamOverlay {
-    /// Appends `chunk` to the live text for `(entry_id, kind)`.
-    pub fn push(&mut self, entry_id: EntryId, kind: DeltaKind, chunk: &str) {
-        self.entries
-            .entry(entry_id)
-            .or_default()
-            .append(kind, chunk);
-    }
-
-    /// Removes all streaming text for `entry_id`; returns whether any existed.
-    pub fn clear_entry(&mut self, entry_id: &EntryId) -> bool {
-        self.entries.remove(entry_id).is_some()
-    }
-
-    /// Removes every streaming entry.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    /// Streaming text for `entry_id`, if any.
-    #[must_use]
-    pub fn get(&self, entry_id: &EntryId) -> Option<&OverlayEntry> {
-        self.entries.get(entry_id)
-    }
-
-    /// Iterates over streaming entries in entry-id order.
-    pub fn iter(&self) -> impl Iterator<Item = (&EntryId, &OverlayEntry)> {
-        self.entries.iter()
-    }
-
-    /// Whether no streaming chunks are buffered.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
 
 /// Committed transcript payload loaded for a thread.
 #[derive(Debug, Clone)]
@@ -121,6 +52,7 @@ pub struct ThreadView {
     transcript: Arc<Transcript>,
     overlay: StreamOverlay,
     sync: SyncCursor,
+    thread_rev: u64,
 }
 
 impl ThreadView {
@@ -148,6 +80,7 @@ impl ThreadView {
                 subscription: subscription_id,
                 revision,
             },
+            thread_rev: 0,
         };
         for turn in turns {
             view.merge_turn(turn);
@@ -223,6 +156,13 @@ impl ThreadView {
     #[must_use]
     pub const fn overlay(&self) -> &StreamOverlay {
         &self.overlay
+    }
+
+    /// Monotonic revision bumped whenever this thread's detail, entries,
+    /// turns, overlay, or live state changes.
+    #[must_use]
+    pub const fn thread_rev(&self) -> u64 {
+        self.thread_rev
     }
 
     /// Entry prose or reasoning with its streaming overlay appended.
@@ -312,6 +252,15 @@ impl ThreadView {
     }
 
     pub(crate) fn apply_turn(&mut self, turn: &TurnSummary) {
+        if turn.status == TurnStatus::Running
+            && self
+                .transcript
+                .turns
+                .iter()
+                .any(|existing| existing.id == turn.id && existing.status.is_terminal())
+        {
+            return;
+        }
         self.merge_turn(turn.clone());
         let Self {
             detail, overlay, ..
@@ -425,7 +374,11 @@ fn merge_turn_in(transcript: &mut Transcript, turn: TurnSummary) {
         .iter_mut()
         .find(|existing| existing.id == turn.id)
     {
-        Some(existing) => *existing = turn,
+        Some(existing) => {
+            if !(existing.status.is_terminal() && turn.status == TurnStatus::Running) {
+                *existing = turn;
+            }
+        }
         None => transcript.turns.push(turn),
     }
 }
@@ -441,12 +394,52 @@ pub struct RepoGroup<'a> {
 
 /// In-memory workspace for one environment.
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the revision belongs to the workspace and is exposed as workspace_rev()"
+)]
 pub struct Workspace {
     snapshot: Option<Arc<WorkspaceSnapshot>>,
     threads: BTreeMap<ThreadId, Arc<ThreadView>>,
+    thread_revs: BTreeMap<ThreadId, u64>,
+    workspace_rev: u64,
 }
 
 impl Workspace {
+    /// Monotonic revision bumped on every workspace-level mutation: snapshot
+    /// replace, summary upsert/remove, harness catalog change, subscription
+    /// usage change, and opening or closing a thread.
+    #[must_use]
+    pub const fn workspace_rev(&self) -> u64 {
+        self.workspace_rev
+    }
+
+    /// Revision of an open thread's view, if loaded.
+    #[must_use]
+    pub fn thread_rev(&self, id: &ThreadId) -> Option<u64> {
+        self.threads.get(id).map(|view| view.thread_rev())
+    }
+
+    const fn bump_workspace(&mut self) {
+        self.workspace_rev = self.workspace_rev.saturating_add(1);
+    }
+
+    fn next_thread_rev(&mut self, id: &ThreadId) -> u64 {
+        let slot = self.thread_revs.entry(id.clone()).or_insert(0);
+        *slot = slot.saturating_add(1);
+        *slot
+    }
+
+    fn bump_existing_thread(&mut self, id: &ThreadId) {
+        if !self.threads.contains_key(id) {
+            return;
+        }
+        let rev = self.next_thread_rev(id);
+        if let Some(view) = self.threads.get_mut(id) {
+            Arc::make_mut(view).thread_rev = rev;
+        }
+    }
+
     /// Latest server workspace snapshot, once connected.
     #[must_use]
     pub fn snapshot(&self) -> Option<&WorkspaceSnapshot> {
@@ -488,12 +481,14 @@ impl Workspace {
     pub(crate) fn apply_subscriptions(&mut self, subscriptions: Vec<SubscriptionUsage>) {
         if let Some(snapshot) = &mut self.snapshot {
             Arc::make_mut(snapshot).subscriptions = subscriptions;
+            self.bump_workspace();
         }
     }
 
     pub(crate) fn apply_harnesses(&mut self, harnesses: Vec<HarnessInfo>) {
         if let Some(snapshot) = &mut self.snapshot {
             Arc::make_mut(snapshot).harnesses = harnesses;
+            self.bump_workspace();
         }
     }
 
@@ -508,17 +503,18 @@ impl Workspace {
         if let Some(view) = self.threads.get_mut(&summary.id) {
             Arc::make_mut(view).adopt_summary(&summary);
         }
-        let Some(snapshot) = &mut self.snapshot else {
-            return;
-        };
-        let threads = &mut Arc::make_mut(snapshot).threads;
-        match threads
-            .iter_mut()
-            .find(|existing| existing.id == summary.id)
-        {
-            Some(existing) => *existing = summary,
-            None => threads.push(summary),
+        self.bump_existing_thread(&summary.id);
+        if let Some(snapshot) = &mut self.snapshot {
+            let threads = &mut Arc::make_mut(snapshot).threads;
+            match threads
+                .iter_mut()
+                .find(|existing| existing.id == summary.id)
+            {
+                Some(existing) => *existing = summary,
+                None => threads.push(summary),
+            }
         }
+        self.bump_workspace();
     }
 
     /// Summary for one thread from the latest snapshot.
@@ -600,23 +596,33 @@ impl Workspace {
 
     pub(crate) fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
         let snapshot = Arc::new(snapshot);
-        self.threads.retain(|thread_id, view| {
+        let ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
+        for thread_id in ids {
             let Some(summary) = snapshot
                 .threads
                 .iter()
-                .find(|summary| &summary.id == thread_id)
+                .find(|summary| summary.id == thread_id)
             else {
-                return false;
+                self.threads.remove(&thread_id);
+                continue;
             };
-            Arc::make_mut(view).adopt_summary(summary);
-            true
-        });
+            let rev = self.next_thread_rev(&thread_id);
+            if let Some(view) = self.threads.get_mut(&thread_id) {
+                let view = Arc::make_mut(view);
+                view.adopt_summary(summary);
+                view.thread_rev = rev;
+            }
+        }
         self.snapshot = Some(snapshot);
+        self.bump_workspace();
     }
 
     /// Installs a thread view from a fresh subscription baseline, reconciling
     /// its workspace summary with the baseline's live detail.
     pub(crate) fn insert_thread(&mut self, id: ThreadId, view: ThreadView) {
+        let rev = self.next_thread_rev(&id);
+        let mut view = view;
+        view.thread_rev = rev;
         let summary = view.detail.summary.clone();
         if let Some(snapshot) = &mut self.snapshot {
             let threads = &mut Arc::make_mut(snapshot).threads;
@@ -626,37 +632,62 @@ impl Workspace {
             }
         }
         self.threads.insert(id, Arc::new(view));
+        self.bump_workspace();
     }
 
     pub(crate) fn remove_thread(&mut self, id: &ThreadId) {
-        self.threads.remove(id);
+        let removed = self.threads.remove(id).is_some();
+        self.thread_revs.remove(id);
         if let Some(snapshot) = &mut self.snapshot {
             let snapshot = Arc::make_mut(snapshot);
             snapshot.threads.retain(|summary| &summary.id != id);
         }
+        if removed || self.snapshot.is_some() {
+            self.bump_workspace();
+        }
     }
 
     pub(crate) fn unload_thread(&mut self, id: &ThreadId) {
-        self.threads.remove(id);
+        if self.threads.remove(id).is_some() {
+            self.bump_workspace();
+        }
     }
 
     pub(crate) fn update_detail(&mut self, id: &ThreadId, detail: ThreadDetail) {
+        if !self.threads.contains_key(id) {
+            return;
+        }
+        let rev = self.next_thread_rev(id);
         if let Some(view) = self.threads.get_mut(id) {
-            Arc::make_mut(view).update_detail(detail);
+            let view = Arc::make_mut(view);
+            view.thread_rev = rev;
+            view.update_detail(detail);
         }
     }
 
     pub(crate) fn apply_turn(&mut self, turn: &TurnSummary) -> bool {
+        if !self.threads.contains_key(&turn.thread_id) {
+            return false;
+        }
+        let rev = self.next_thread_rev(&turn.thread_id);
         let Some(view) = self.threads.get_mut(&turn.thread_id) else {
             return false;
         };
-        Arc::make_mut(view).apply_turn(turn);
+        let view = Arc::make_mut(view);
+        view.thread_rev = rev;
+        view.apply_turn(turn);
         true
     }
 
     pub(crate) fn prepend_page(&mut self, id: &ThreadId, page: EntryPage) {
+        if !self.threads.contains_key(id) {
+            return;
+        }
+        let rev = self.next_thread_rev(id);
         if let Some(view) = self.threads.get_mut(id) {
-            Arc::make_mut(view).prepend_page(page);
+            let view = Arc::make_mut(view);
+            view.thread_rev = rev;
+            view.prepend_page(page);
         }
     }
 
@@ -669,17 +700,32 @@ impl Workspace {
         revision: u64,
         change: ThreadEvent,
     ) -> ThreadSync {
-        let Some(view) = self.threads.get_mut(thread_id) else {
-            return ThreadSync::Ignored;
+        let outcome = {
+            let Some(view) = self.threads.get_mut(thread_id) else {
+                return ThreadSync::Ignored;
+            };
+            Arc::make_mut(view).apply_event(subscription, revision, change)
         };
-        Arc::make_mut(view).apply_event(subscription, revision, change)
+        if outcome == ThreadSync::Applied {
+            self.bump_existing_thread(thread_id);
+        }
+        outcome
     }
 
     pub(crate) fn clear_overlays(&mut self) {
-        for view in self.threads.values_mut() {
-            let view = Arc::make_mut(view);
-            if !view.overlay.is_empty() {
-                view.overlay.clear();
+        let ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
+        for id in ids {
+            let changed = self.threads.get_mut(&id).is_some_and(|view| {
+                let view = Arc::make_mut(view);
+                if view.overlay.is_empty() {
+                    false
+                } else {
+                    view.overlay.clear();
+                    true
+                }
+            });
+            if changed {
+                self.bump_existing_thread(&id);
             }
         }
     }

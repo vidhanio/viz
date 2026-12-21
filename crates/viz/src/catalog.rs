@@ -1,8 +1,8 @@
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 use clap::Subcommand;
 use serde::Serialize;
-use viz_config::{Component, Environment};
+use viz_protocol::methods;
 
 use crate::{
     context::Context,
@@ -11,18 +11,19 @@ use crate::{
 };
 #[derive(Debug, Subcommand)]
 pub enum HarnessCommand {
-    /// List configured harnesses and their options.
+    /// List configured harnesses, models, thinking levels, and options.
     List,
+    /// Re-probe configured harnesses and print the refreshed catalog.
+    Refresh,
 }
 impl HarnessCommand {
     pub async fn run(self, context: &Context) -> Result<Exit> {
-        match self {
-            Self::List => {
-                let snapshot = context.snapshot().await?;
-                context.print(snapshot.harnesses.as_slice())?;
-                Ok(Exit::Success)
-            }
-        }
+        let harnesses = match self {
+            Self::List => context.snapshot().await?.harnesses,
+            Self::Refresh => context.call(methods::HarnessesRefresh).await?,
+        };
+        context.print(harnesses.as_slice())?;
+        Ok(Exit::Success)
     }
 }
 #[derive(Debug, Subcommand)]
@@ -38,26 +39,14 @@ impl EnvCommand {
     }
 
     fn list(config: Option<&Path>, json: bool) -> Result<Exit> {
-        let local = viz_client::Endpoint::resolve(None, config)?;
-        let mut entries = vec![EnvironmentEntry {
-            name: "local".to_owned(),
-            endpoint: local.to_string(),
-            local: true,
-        }];
-        let configured: BTreeMap<String, Environment> = Component::Environments.load(config)?;
-        entries.extend(
-            configured
-                .into_iter()
-                .filter(|(name, _)| name != "local")
-                .map(|(name, environment)| {
-                    let local = matches!(&environment.endpoint, viz_config::Endpoint::Local);
-                    EnvironmentEntry {
-                        endpoint: environment.endpoint.to_string(),
-                        name,
-                        local,
-                    }
-                }),
-        );
+        let entries: Vec<EnvironmentEntry> = viz_client::ClientConfig::endpoints(config)?
+            .into_iter()
+            .map(|target| EnvironmentEntry {
+                name: target.id.to_string(),
+                endpoint: target.endpoint.to_string(),
+                local: target.local,
+            })
+            .collect();
         Output::new(json).print(entries.as_slice())?;
         Ok(Exit::Success)
     }

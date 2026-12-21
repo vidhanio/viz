@@ -3,7 +3,8 @@ use std::io::{self, Write as _};
 use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
-    ChildSummary, Entry, EntryData, EntryPage, HarnessInfo, PlanStatus, Question, SearchHit,
+    ChildSummary, Entry, EntryData, EntryPage, HarnessInfo, HarnessOption, HarnessProbeState,
+    Knowledge, OptionCategory, OptionChoice, OptionKind, PlanStatus, Question, SearchHit,
     SendOutcome, SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary,
     UsageStatus, WaitOutcome,
 };
@@ -228,8 +229,130 @@ impl Text for WaitOutcome {
 impl Text for HarnessInfo {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let default = if self.default { " (default)" } else { "" };
-        writeln!(out, "{:<16} {}{default}", self.id, self.name)
+        writeln!(out, "{:<16} {}{default}", self.id, self.name)?;
+        writeln!(out, "  state: {}", probe_state_label(&self.probe_state))?;
+        write_harness_models(out, self)?;
+        write_harness_options(out, self)
     }
+}
+
+fn probe_state_label(state: &HarnessProbeState) -> String {
+    match state {
+        HarnessProbeState::Unprobed => "unprobed".to_owned(),
+        HarnessProbeState::Probing => "probing".to_owned(),
+        HarnessProbeState::Ready => "ready".to_owned(),
+        HarnessProbeState::Stale { message } => format!("stale: {message}"),
+        HarnessProbeState::NeedsAuth { message } => format!("needs_auth: {message}"),
+        HarnessProbeState::Unavailable { message } => format!("unavailable: {message}"),
+    }
+}
+
+fn is_model_option(option: &HarnessOption) -> bool {
+    matches!(option.category, Some(OptionCategory::Model))
+        || (option.category.is_none() && option.id == "model")
+}
+
+fn is_thinking_option(option: &HarnessOption) -> bool {
+    matches!(option.category, Some(OptionCategory::ThoughtLevel))
+        || (option.category.is_none()
+            && matches!(
+                option.id.as_str(),
+                "thought_level" | "reasoning_effort" | "effort" | "thinking"
+            ))
+}
+
+fn is_mode_option(option: &HarnessOption) -> bool {
+    matches!(option.category, Some(OptionCategory::Mode))
+        || (option.category.is_none() && option.id == "mode")
+}
+
+fn choice_label(choice: &OptionChoice) -> String {
+    if choice.name.is_empty() || choice.name == choice.value {
+        choice.value.clone()
+    } else {
+        format!("{} ({})", choice.value, choice.name)
+    }
+}
+
+fn write_harness_models(out: &mut dyn io::Write, harness: &HarnessInfo) -> io::Result<()> {
+    let model_option = harness
+        .options
+        .iter()
+        .find(|option| is_model_option(option));
+    let mut models: Vec<(String, String)> = Vec::new();
+    if let Some(option) = model_option
+        && let OptionKind::Select { choices, .. } = &option.kind
+    {
+        for choice in choices {
+            let label = if choice.name.is_empty() || choice.name == choice.value {
+                String::new()
+            } else {
+                format!(" ({})", choice.name)
+            };
+            models.push((choice.value.clone(), label));
+        }
+    }
+    for model in harness.model_thinking.keys() {
+        if !models.iter().any(|(value, _)| value == model) {
+            models.push((model.clone(), String::new()));
+        }
+    }
+    if models.is_empty() {
+        return Ok(());
+    }
+    let default_model = model_option.and_then(|option| match &option.kind {
+        OptionKind::Select { value, .. } => Some(value.as_str()),
+        OptionKind::Boolean { .. } => None,
+    });
+    writeln!(out, "  models:")?;
+    for (model, label) in models {
+        let default = if default_model == Some(model.as_str()) {
+            " (default)"
+        } else {
+            ""
+        };
+        let thinking = match harness.model_thinking.get(&model) {
+            Some(Knowledge::Known(choices)) if choices.is_empty() => "none".to_owned(),
+            Some(Knowledge::Known(choices)) => choices
+                .iter()
+                .map(choice_label)
+                .collect::<Vec<_>>()
+                .join(", "),
+            Some(Knowledge::Unknown) | None => "unknown".to_owned(),
+            Some(Knowledge::Unsupported) => "unsupported".to_owned(),
+        };
+        writeln!(out, "    {model}{label}{default}  thinking: {thinking}")?;
+    }
+    Ok(())
+}
+
+fn write_harness_options(out: &mut dyn io::Write, harness: &HarnessInfo) -> io::Result<()> {
+    let options: Vec<&HarnessOption> = harness
+        .options
+        .iter()
+        .filter(|option| {
+            !is_model_option(option) && !is_thinking_option(option) && !is_mode_option(option)
+        })
+        .collect();
+    if options.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "  options:")?;
+    for option in options {
+        let value = match &option.kind {
+            OptionKind::Select { value, choices } => {
+                let choices = choices
+                    .iter()
+                    .map(choice_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{value} (choices: {choices})")
+            }
+            OptionKind::Boolean { value } => format!("{value} (boolean)"),
+        };
+        writeln!(out, "    {} {}: {value}", option.id, option.name)?;
+    }
+    Ok(())
 }
 impl Text for Timer {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
@@ -312,7 +435,12 @@ fn reset_label(resets_at: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{EntryData, PlanEntry, PlanPriority, PlanStatus};
+    use std::collections::BTreeMap;
+
+    use viz_protocol::{
+        EntryData, HarnessCapabilities, HarnessInfo, HarnessOption, HarnessProbeState, Knowledge,
+        OptionCategory, OptionChoice, OptionKind, PlanEntry, PlanPriority, PlanStatus,
+    };
 
     use super::Text as _;
 
@@ -336,5 +464,92 @@ mod tests {
             String::from_utf8(out).expect("UTF-8"),
             "[plan]\n  [x] read the spec\n  [~] write the code\n  [ ] ship it\n"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture renders the complete harness catalog shape"
+    )]
+    fn harness_info_renders_state_models_thinking_and_custom_options() {
+        let choice = |value: &str, name: &str| OptionChoice {
+            value: value.into(),
+            name: name.into(),
+            description: None,
+            group: None,
+        };
+        let mut model_thinking = BTreeMap::new();
+        model_thinking.insert("echo".to_owned(), Knowledge::Unsupported);
+        model_thinking.insert(
+            "deep".to_owned(),
+            Knowledge::Known(vec![choice("low", "Low"), choice("high", "High")]),
+        );
+        let harness = HarnessInfo {
+            id: "echo".into(),
+            name: "Echo".into(),
+            default: true,
+            options: vec![
+                HarnessOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: None,
+                    category: Some(OptionCategory::Model),
+                    kind: OptionKind::Select {
+                        value: "echo".into(),
+                        choices: vec![choice("echo", "Echo"), choice("deep", "Deep")],
+                    },
+                },
+                HarnessOption {
+                    id: "mode".into(),
+                    name: "Access".into(),
+                    description: None,
+                    category: Some(OptionCategory::Mode),
+                    kind: OptionKind::Select {
+                        value: "full-access".into(),
+                        choices: vec![choice("full-access", "Full access")],
+                    },
+                },
+                HarnessOption {
+                    id: "speed".into(),
+                    name: "Speed".into(),
+                    description: None,
+                    category: None,
+                    kind: OptionKind::Select {
+                        value: "standard".into(),
+                        choices: vec![choice("standard", "Standard"), choice("fast", "Fast")],
+                    },
+                },
+                HarnessOption {
+                    id: "verbose".into(),
+                    name: "Verbose".into(),
+                    description: None,
+                    category: None,
+                    kind: OptionKind::Boolean { value: false },
+                },
+            ],
+            commands: Vec::new(),
+            probe_state: HarnessProbeState::NeedsAuth {
+                message: "sign in first".into(),
+            },
+            capabilities: HarnessCapabilities::default(),
+            model_thinking,
+        };
+        let mut out = Vec::new();
+        harness.write_text(&mut out).expect("render harness");
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert!(text.contains("echo             Echo (default)"), "{text}");
+        assert!(text.contains("state: needs_auth: sign in first"), "{text}");
+        assert!(
+            text.contains("echo (Echo) (default)  thinking: unsupported"),
+            "{text}"
+        );
+        assert!(
+            text.contains("deep (Deep)  thinking: low (Low), high (High)"),
+            "{text}"
+        );
+        assert!(text.contains("speed Speed: standard"), "{text}");
+        assert!(text.contains("fast (Fast)"), "{text}");
+        assert!(text.contains("verbose Verbose: false (boolean)"), "{text}");
+        assert!(!text.contains("mode Access"), "{text}");
     }
 }

@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 use viz_client::{
@@ -64,6 +64,12 @@ pub struct SyncPoint {
 )]
 type Subscriptions = Arc<std::sync::Mutex<BTreeMap<ThreadId, SyncPoint>>>;
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a brief synchronous lock tracking active test connections; never held across .await"
+)]
+type ActiveConnections = Arc<std::sync::Mutex<Vec<broadcast::Sender<()>>>>;
+
 /// Tags `change` with the thread's subscription and its next revision.
 fn next_thread_event(
     subscriptions: &Subscriptions,
@@ -90,6 +96,7 @@ fn next_thread_event(
 /// Mutable server behavior read by each connection handler.
 #[derive(Debug, Clone)]
 pub struct ServerData {
+    pub environment: String,
     pub snapshot: WorkspaceSnapshot,
     pub threads: BTreeMap<ThreadId, ThreadData>,
     pub page_size: usize,
@@ -99,6 +106,8 @@ pub struct ServerData {
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
     pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
     pub send_gate: Option<watch::Receiver<bool>>,
+    pub entries_gate: Option<watch::Receiver<bool>>,
+    pub snapshot_gate: Option<watch::Receiver<bool>>,
     pub wait_gate: Option<watch::Receiver<bool>>,
     pub unsubscribe_gate: Option<watch::Receiver<bool>>,
     pub log: Option<mpsc::UnboundedSender<Request>>,
@@ -111,6 +120,7 @@ impl ServerData {
         let id = thread.id.clone();
         threads.insert(id, ThreadData::new(thread));
         Self {
+            environment: "test".into(),
             snapshot,
             threads,
             page_size: 100,
@@ -120,6 +130,8 @@ impl ServerData {
             subscribe_errors: BTreeMap::new(),
             subscribe_events: BTreeMap::new(),
             send_gate: None,
+            entries_gate: None,
+            snapshot_gate: None,
             wait_gate: None,
             unsubscribe_gate: None,
             log: None,
@@ -283,7 +295,7 @@ pub const fn sample_entry(
 /// Connection controls for the currently accepted server connection.
 pub struct ConnectionControl {
     events: EventSender,
-    close: oneshot::Sender<()>,
+    close: broadcast::Sender<()>,
     subscriptions: Subscriptions,
 }
 
@@ -334,9 +346,12 @@ impl ConnectionControl {
 /// Unix-socket in-process viz-rpc server.
 pub struct TestServer {
     endpoint: Endpoint,
+    socket: std::path::PathBuf,
     data: watch::Sender<ServerData>,
     ready: mpsc::UnboundedReceiver<ConnectionControl>,
-    accept_task: JoinHandle<()>,
+    ready_tx: mpsc::UnboundedSender<ConnectionControl>,
+    accept_task: Option<JoinHandle<()>>,
+    connections: ActiveConnections,
     _directory: tempfile::TempDir,
 }
 
@@ -345,23 +360,25 @@ impl TestServer {
         let directory = tempfile::tempdir().expect("temporary directory");
         let socket = directory.path().join("viz.sock");
         let listener = UnixListener::bind(&socket).expect("bind test socket");
-        let endpoint = Endpoint::Unix(SocketPath::new(socket).expect("socket path"));
+        let endpoint = Endpoint::Unix(SocketPath::new(socket.clone()).expect("socket path"));
         let (data_tx, data_rx) = watch::channel(data);
+        drop(data_rx);
         let (ready_tx, ready_rx) = mpsc::unbounded_channel();
-        let accept_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let data_rx = data_rx.clone();
-                let ready_tx = ready_tx.clone();
-                tokio::spawn(async move {
-                    serve_connection(stream, data_rx, ready_tx).await;
-                });
-            }
-        });
+        let connections: ActiveConnections = Arc::default();
+        let accept_task = spawn_accept(
+            listener,
+            data_tx.subscribe(),
+            ready_tx.clone(),
+            Arc::clone(&connections),
+        );
         Self {
             endpoint,
+            socket,
             data: data_tx,
             ready: ready_rx,
-            accept_task,
+            ready_tx,
+            accept_task: Some(accept_task),
+            connections,
             _directory: directory,
         }
     }
@@ -374,17 +391,76 @@ impl TestServer {
         self.data.send_replace(data);
     }
 
+    pub fn snapshot_data(&self) -> ServerData {
+        self.data.borrow().clone()
+    }
+
     pub async fn next_connection(&mut self) -> ConnectionControl {
         tokio::time::timeout(Duration::from_secs(5), self.ready.recv())
             .await
             .expect("connection accepted before timeout")
             .expect("accept loop alive")
     }
+
+    /// Stops accepting and closes every active connection while keeping the
+    /// socket path available for [`Self::restart`].
+    pub async fn stop(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _joined = task.await;
+        }
+        let _removed = std::fs::remove_file(&self.socket);
+        let senders = {
+            let mut active = self.connections.lock().expect("connections lock");
+            std::mem::take(&mut *active)
+        };
+        for close in senders {
+            let _sent = close.send(());
+        }
+    }
+
+    /// Binds the same socket path again after [`Self::stop`].
+    pub fn restart(&mut self) {
+        let listener = UnixListener::bind(&self.socket).expect("rebind test socket");
+        self.accept_task = Some(spawn_accept(
+            listener,
+            self.data.subscribe(),
+            self.ready_tx.clone(),
+            Arc::clone(&self.connections),
+        ));
+    }
+}
+
+fn spawn_accept(
+    listener: UnixListener,
+    data_rx: watch::Receiver<ServerData>,
+    ready_tx: mpsc::UnboundedSender<ConnectionControl>,
+    connections: ActiveConnections,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let data_rx = data_rx.clone();
+            let ready_tx = ready_tx.clone();
+            let connections = Arc::clone(&connections);
+            tokio::spawn(async move {
+                serve_connection(stream, data_rx, ready_tx, connections).await;
+            });
+        }
+    })
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        self.accept_task.abort();
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+        let senders = {
+            let mut active = self.connections.lock().expect("connections lock");
+            std::mem::take(&mut *active)
+        };
+        for close in senders {
+            let _sent = close.send(());
+        }
     }
 }
 
@@ -392,11 +468,16 @@ async fn serve_connection(
     stream: UnixStream,
     data_rx: watch::Receiver<ServerData>,
     ready_tx: mpsc::UnboundedSender<ConnectionControl>,
+    connections: ActiveConnections,
 ) {
     let (connection, driver) = Connection::split(stream);
     tokio::spawn(driver);
     let (mut requests, responder, events) = connection.into_parts();
-    let (close_tx, mut close_rx) = oneshot::channel();
+    let (close_tx, mut close_rx) = broadcast::channel(1);
+    connections
+        .lock()
+        .expect("connections lock")
+        .push(close_tx.clone());
     let subscriptions = Subscriptions::default();
     if ready_tx
         .send(ConnectionControl {
@@ -411,7 +492,7 @@ async fn serve_connection(
     let mut handlers = JoinSet::new();
     loop {
         tokio::select! {
-            _ = &mut close_rx => break,
+            _ = close_rx.recv() => break,
             incoming = requests.recv() => {
                 let Some(incoming) = incoming else { break; };
                 let data = data_rx.borrow().clone();
@@ -451,11 +532,12 @@ async fn reply(
     let result = match incoming.request {
         Request::Hello(methods::Hello { .. }) => Ok(Response::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
-            environment: "test".into(),
+            environment: data.environment.clone(),
             version: "0.5.0".into(),
             server_instance_id: "test-instance".into(),
         })),
         Request::WorkspaceSnapshot(methods::WorkspaceSnapshot) => {
+            wait_gate(data.snapshot_gate.as_ref()).await;
             Ok(Response::WorkspaceSnapshot(data.snapshot.clone()))
         }
         Request::SubscriptionsRefresh(methods::SubscriptionsRefresh) => {
@@ -463,6 +545,9 @@ async fn reply(
                 subscriptions: data.snapshot.subscriptions.clone(),
             })
         }
+        Request::HarnessesRefresh(methods::HarnessesRefresh) => Ok(Response::Harnesses {
+            harnesses: data.snapshot.harnesses.clone(),
+        }),
         Request::ThreadGet(methods::ThreadGet { id: thread_id }) => {
             data.threads.get(&thread_id).map_or_else(
                 || Err(RpcError::not_found("missing thread")),
@@ -473,15 +558,18 @@ async fn reply(
             id: thread_id,
             cursor,
             limit,
-        }) => data.threads.get(&thread_id).map_or_else(
-            || Err(RpcError::not_found("missing thread")),
-            |thread| {
-                let limit = limit.map_or(data.page_size, |limit| {
-                    usize::try_from(limit).unwrap_or(usize::MAX)
-                });
-                Ok(page_response(thread, cursor, limit))
-            },
-        ),
+        }) => {
+            wait_gate(data.entries_gate.as_ref()).await;
+            data.threads.get(&thread_id).map_or_else(
+                || Err(RpcError::not_found("missing thread")),
+                |thread| {
+                    let limit = limit.map_or(data.page_size, |limit| {
+                        usize::try_from(limit).unwrap_or(usize::MAX)
+                    });
+                    Ok(page_response(thread, cursor, limit))
+                },
+            )
+        }
         Request::ThreadSubscribe(methods::ThreadSubscribe { id: thread_id }) => {
             wait_gate(data.subscribe_gate.as_ref()).await;
             if let Some(error) = data.subscribe_errors.get(&thread_id) {

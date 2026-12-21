@@ -9,7 +9,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::{Component, SocketPath};
+use crate::{Component, EnvId, SocketPath};
 
 /// A configured environment.
 #[derive(Debug, Deserialize)]
@@ -19,8 +19,19 @@ pub struct Environment {
     pub endpoint: Endpoint,
 }
 
+/// One resolved environment endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredEndpoint {
+    /// Environment identifier (`"local"` for this machine).
+    pub id: EnvId,
+    /// Connectable endpoint after applying server defaults.
+    pub endpoint: Endpoint,
+    /// Whether this endpoint reaches this machine's daemon.
+    pub local: bool,
+}
+
 /// A server endpoint.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub enum Endpoint {
     /// This machine's server.
@@ -53,7 +64,7 @@ impl Default for Tailnet {
 }
 
 /// TCP authority and the local socket used to authenticate it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailnetAddr {
     authority: String,
     localapi: SocketPath,
@@ -73,6 +84,29 @@ impl TailnetAddr {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct ServerSettings {
+    socket: Option<SocketPath>,
+    tailnet: Option<Tailnet>,
+}
+
+impl ServerSettings {
+    fn load(config: Option<&Path>) -> Result<Self, ResolveEndpointError> {
+        Ok(Component::Server.load(config)?)
+    }
+
+    fn resolve(&self, endpoint: Endpoint) -> Result<Endpoint, ResolveEndpointError> {
+        match endpoint {
+            Endpoint::Local => Ok(Endpoint::Unix(
+                self.socket.clone().map_or_else(crate::default_socket, Ok)?,
+            )),
+            Endpoint::Unix(_) | Endpoint::Tailnet(_) => {
+                Ok(endpoint.with_localapi(self.tailnet.as_ref()))
+            }
+        }
+    }
+}
+
 impl Endpoint {
     /// Resolves the endpoint for `environment` from configuration, defaulting
     /// to this machine when `None`.
@@ -83,13 +117,8 @@ impl Endpoint {
         environment: Option<&str>,
         config: Option<&Path>,
     ) -> Result<Self, ResolveEndpointError> {
-        #[derive(Default, Deserialize)]
-        struct Settings {
-            socket: Option<SocketPath>,
-            tailnet: Option<Tailnet>,
-        }
-        let settings: Settings = Component::Server.load(config)?;
-        let endpoint = if let Some(name) = environment {
+        let settings = ServerSettings::load(config)?;
+        let endpoint = if let Some(name) = environment.filter(|name| *name != "local") {
             let mut environments: BTreeMap<String, Environment> =
                 Component::Environments.load(config)?;
             environments
@@ -99,14 +128,42 @@ impl Endpoint {
         } else {
             Self::Local
         };
-        match endpoint {
-            Self::Local => Ok(Self::Unix(
-                settings.socket.map_or_else(crate::default_socket, Ok)?,
-            )),
-            Self::Unix(_) | Self::Tailnet(_) => {
-                Ok(endpoint.with_localapi(settings.tailnet.as_ref()))
+        settings.resolve(endpoint)
+    }
+
+    /// Resolves this machine and every configured `[environments.<name>]`
+    /// into connectable endpoints, with the built-in `local` entry first.
+    /// Configured entries keep their configured names in sorted order; a
+    /// configured `[environments.local]` table is ignored since the built-in
+    /// local endpoint always owns `"local"`.
+    ///
+    /// # Errors
+    /// Returns configuration, socket resolution, or environment name errors.
+    pub fn resolve_all(
+        config: Option<&Path>,
+    ) -> Result<Vec<ConfiguredEndpoint>, ResolveEndpointError> {
+        let settings = ServerSettings::load(config)?;
+        let mut endpoints = vec![ConfiguredEndpoint {
+            id: EnvId::local(),
+            endpoint: settings.resolve(Self::Local)?,
+            local: true,
+        }];
+        let environments: BTreeMap<String, Environment> = Component::Environments.load(config)?;
+        for (name, environment) in environments {
+            if name == "local" {
+                continue;
             }
+            let id = EnvId::parse(&name)
+                .map_err(|_error| ResolveEndpointError::InvalidEnvironment(name))?;
+            let local = matches!(environment.endpoint, Self::Local);
+            let endpoint = settings.resolve(environment.endpoint)?;
+            endpoints.push(ConfiguredEndpoint {
+                id,
+                endpoint,
+                local,
+            });
         }
+        Ok(endpoints)
     }
 
     /// Bind a TCP destination to this machine's identity service.
@@ -204,4 +261,7 @@ pub enum ResolveEndpointError {
     /// Unknown client target.
     #[error("unknown environment {0}")]
     Unknown(String),
+    /// Configured environment name is empty or contains invalid characters.
+    #[error("invalid environment name {0:?}")]
+    InvalidEnvironment(String),
 }
