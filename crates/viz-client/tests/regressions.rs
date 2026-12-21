@@ -41,6 +41,10 @@ async fn wait_request(
         if matches(&request) {
             return;
         }
+        assert!(
+            !matches!(request, Request::WorkspaceSnapshot(_)),
+            "unexpected workspace snapshot refresh: {request:?}"
+        );
     }
 }
 
@@ -127,6 +131,95 @@ async fn workspace_invalidated_accepts_snapshot_across_local_open_and_close() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario covers a gated snapshot plus close/reopen with a new subscription"
+)]
+async fn reopened_thread_during_refresh_preserves_new_subscription_baseline() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Before"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let _ = drain_requests(&mut log_rx);
+
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = server.snapshot_data();
+    gated.snapshot_gate = Some(gate_rx);
+    server.update(gated);
+    control.push(Event::WorkspaceInvalidated).await;
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::WorkspaceSnapshot(_))
+    })
+    .await;
+
+    let after = sample_thread(thread_id.clone(), "After");
+    let mut updated = server.snapshot_data();
+    updated.snapshot = sample_snapshot(vec![after.clone()], Vec::new());
+    updated.thread_mut(&thread_id).detail = sample_detail(after.clone());
+    server.update(updated);
+
+    client
+        .close_thread(thread_id.clone())
+        .await
+        .expect("close thread");
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("reopen thread");
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.detail().summary.title == "After")
+    })
+    .await;
+
+    let _sent = gate_tx.send(true);
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadGet(methods::ThreadGet { id }) if id == &thread_id
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requests = drain_requests(&mut log_rx);
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, Request::WorkspaceSnapshot(_))),
+        "reopening during refresh must not trigger a refetch: {requests:?}"
+    );
+    let state = client.snapshot();
+    assert_eq!(
+        state
+            .workspace
+            .thread(&thread_id)
+            .map(|view| view.detail().summary.title.as_str()),
+        Some("After")
+    );
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| summary.title.as_str()),
+        Some("After")
+    );
+}
+
+#[tokio::test]
 async fn stale_buffered_summary_does_not_regress_fresh_baseline() {
     let thread_id = ThreadId::new();
     let mut fresh = sample_thread(thread_id.clone(), "Fresh");
@@ -141,6 +234,7 @@ async fn stale_buffered_summary_does_not_regress_fresh_baseline() {
     let client = WorkspaceClient::connect(server.endpoint(), fast_options());
     client.wait_connected().await.expect("connect");
     let control = server.next_connection().await;
+    let _ = drain_requests(&mut log_rx);
     let open_client = client.clone();
     let open_thread = thread_id.clone();
     let open_task = tokio::spawn(async move { open_client.open_thread(open_thread).await });
@@ -198,6 +292,7 @@ async fn equal_timestamp_summary_preserves_active_baseline_status() {
     let client = WorkspaceClient::connect(server.endpoint(), fast_options());
     client.wait_connected().await.expect("connect");
     let control = server.next_connection().await;
+    let _ = drain_requests(&mut log_rx);
     let open_client = client.clone();
     let open_thread = thread_id.clone();
     let open_task = tokio::spawn(async move { open_client.open_thread(open_thread).await });

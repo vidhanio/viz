@@ -8,10 +8,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::{ExitStatus, Output, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     process::{Child, ChildStderr, ChildStdout, Command},
@@ -180,9 +180,26 @@ impl Drop for GracefulChild {
     }
 }
 
+fn leader_exited(pid: Option<u32>) -> bool {
+    let Some(pid) = pid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(Pid::from_raw)
+    else {
+        return true;
+    };
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    matches!(waitid(WaitId::Pid(pid), options), Ok(Some(_)))
+}
+
 async fn reap(mut child: Child, mut group: ProcessGroup) {
+    let deadline = Instant::now() + TERMINATE_GRACE;
+    while !leader_exited(child.id()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Escalate while the leader is unreaped (or still running) so its zombie
+    // pins the process group id until the group-wide SIGKILL is sent.
+    group.kill();
     if timeout(TERMINATE_GRACE, child.wait()).await.is_err() {
-        group.kill();
         drop(child.start_kill());
         drop(child.wait().await);
     }

@@ -112,3 +112,48 @@ fn probe_hello_is_bounded_when_peer_does_not_answer() {
     );
     server.join().expect("join fake daemon");
 }
+
+#[test]
+fn probe_hello_enforces_absolute_deadline_against_slow_drip_peer() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let socket = directory.path().join("rpc.sock");
+    let listener = UnixListener::bind(&socket).expect("bind socket");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept probe");
+        let WireMessage::Request { id, .. } = read_wire(&mut stream) else {
+            panic!("expected hello request");
+        };
+        let response = WireMessage::Response {
+            id,
+            result: Ok(Response::Hello(Hello {
+                protocol_version: PROTOCOL_VERSION,
+                environment: "test".into(),
+                version: "0.1.0".into(),
+                server_instance_id: "instance".into(),
+            })),
+        };
+        let payload = serde_json::to_vec(&response).expect("encode response");
+        let length = u32::try_from(payload.len()).expect("frame length");
+        let mut frame = length.to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        for byte in frame {
+            if stream.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    });
+    let started = Instant::now();
+    let error =
+        probe_hello(&socket, Duration::from_millis(100)).expect_err("slow drip must time out");
+    assert!(
+        error.to_string().contains("timed out"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "slow drip bypassed the absolute deadline: {:?}",
+        started.elapsed()
+    );
+    server.join().expect("join slow drip peer");
+}

@@ -14,6 +14,8 @@ use viz_protocol::{
 
 use crate::overlay::{OverlayEntry, StreamOverlay};
 
+mod live;
+
 /// Committed transcript payload loaded for a thread.
 #[derive(Debug, Clone)]
 struct Transcript {
@@ -582,6 +584,13 @@ impl Workspace {
         self.threads.keys().cloned().collect()
     }
 
+    pub(crate) fn loaded_subscriptions(&self) -> Vec<(ThreadId, SubscriptionId)> {
+        self.threads
+            .iter()
+            .map(|(id, view)| (id.clone(), view.subscription_id().clone()))
+            .collect()
+    }
+
     pub(crate) fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
         self.replace_snapshot_preserving(snapshot, &[]);
     }
@@ -732,54 +741,6 @@ impl Workspace {
             self.bump_existing_thread(thread_id);
         }
         outcome
-    }
-
-    /// Clears ephemeral live state so a dead daemon leaves no ghost state.
-    pub(crate) fn clear_ephemeral_live_state(&mut self) {
-        let ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
-        for id in ids {
-            let changed = self.threads.get_mut(&id).is_some_and(|view| {
-                let view = Arc::make_mut(view);
-                let overlay_changed = if view.overlay.is_empty() {
-                    false
-                } else {
-                    view.overlay.clear();
-                    true
-                };
-                let detail = Arc::make_mut(&mut view.detail);
-                let question_changed = detail.pending_question.take().is_some();
-                let turn_changed = detail.running_turn.take().is_some();
-                let presence_changed = detail.presence != HarnessPresence::Closed;
-                if presence_changed {
-                    detail.presence = HarnessPresence::Closed;
-                }
-                let status_changed = detail.summary.status != ThreadStatus::Idle;
-                if status_changed {
-                    detail.summary.status = ThreadStatus::Idle;
-                }
-                overlay_changed
-                    || question_changed
-                    || turn_changed
-                    || presence_changed
-                    || status_changed
-            });
-            if changed {
-                self.bump_existing_thread(&id);
-            }
-        }
-        if let Some(snapshot) = &mut self.snapshot {
-            let snapshot = Arc::make_mut(snapshot);
-            let mut changed = false;
-            for summary in &mut snapshot.threads {
-                if summary.status != ThreadStatus::Idle {
-                    summary.status = ThreadStatus::Idle;
-                    changed = true;
-                }
-            }
-            if changed {
-                self.bump_workspace();
-            }
-        }
     }
 }
 

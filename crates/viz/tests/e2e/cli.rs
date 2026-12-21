@@ -369,6 +369,11 @@ fn answers_cover_empty_forms_typed_json_and_validation() -> Result<()> {
         "--decline",
     ])?;
     ensure!(!conflicting.status.success(), "conflicting modes must fail");
+    ensure!(
+        String::from_utf8_lossy(&conflicting.stderr).contains("contradictory answer choices"),
+        "conflicting stderr: {}",
+        String::from_utf8_lossy(&conflicting.stderr)
+    );
     Ok(())
 }
 

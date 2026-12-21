@@ -5,6 +5,7 @@ use std::{
     error::Error as StdError,
     path::{Path, PathBuf},
     process::{Command, Output},
+    time::{Duration, Instant},
 };
 
 use tokio_util::sync::CancellationToken;
@@ -191,6 +192,23 @@ async fn main_root_resolves_submodules_separate_git_dirs_and_bare_worktrees() ->
         Repository::main_root(&separate_repo).await?,
         Some(separate_repo.canonicalize()?)
     );
+    let separate_worktree = outer.path().join("separate-worktree");
+    let separate_worktree_arg = separate_worktree.to_string_lossy();
+    git(
+        &separate_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &separate_worktree_arg,
+            "-b",
+            "separate-feat",
+        ],
+    )?;
+    assert_eq!(
+        Repository::main_root(&separate_worktree).await?,
+        Some(separate_git.canonicalize()?)
+    );
 
     let bare = outer.path().join("bare.git");
     let bare_arg = bare.to_string_lossy();
@@ -355,5 +373,92 @@ async fn commit_all_cancellable_commits_changes() -> TestResult<()> {
         .await
         .expect_err("a cancelled commit must stop");
     assert!(matches!(error, GitError::Cancelled), "{error}");
+    Ok(())
+}
+
+fn process_alive(pid: u32) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -0 {pid} 2>/dev/null"))
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one cancellation scenario configures a TERM-resistant clean filter and checks both descendants"
+)]
+async fn cancelling_git_command_kills_term_resistant_descendants() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let root = outer.path().join("repo");
+    std::fs::create_dir_all(&root)?;
+    let repository = Repository::init(&root).await?;
+    git(&root, &["config", "user.name", "Test"])?;
+    git(&root, &["config", "user.email", "test@example.com"])?;
+
+    let script = outer.path().join("hang-filter.sh");
+    let pids = outer.path().join("filter.pids");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' \"$$\" > \"$1\"\nsleep 60 &\nprintf '%s\\n' \"$!\" >> \"$1\"\nwait\n",
+    )?;
+    let clean = format!("sh '{}' '{}'", script.display(), pids.display());
+    git(&root, &["config", "filter.hang.clean", &clean])?;
+    git(&root, &["config", "filter.hang.required", "true"])?;
+    write(&root, ".gitattributes", "data.txt filter=hang\n")?;
+    write(&root, "data.txt", "content\n")?;
+
+    let cancel = CancellationToken::new();
+    let cancel_clone = cancel.clone();
+    let repo_clone = repository.clone();
+    let task = tokio::spawn(async move {
+        repo_clone
+            .commit_all_cancellable("hang", &cancel_clone)
+            .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pids_text = loop {
+        if let Ok(text) = std::fs::read_to_string(&pids) {
+            let parsed = text
+                .lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .count();
+            if parsed >= 2 {
+                break text;
+            }
+        }
+        if Instant::now() >= deadline {
+            break String::new();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let parsed = pids_text
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect::<Vec<_>>();
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancel task")
+        .expect("join task");
+    assert!(
+        parsed.len() >= 2,
+        "clean filter did not start before cancellation: {pids_text:?}"
+    );
+    assert!(
+        matches!(result, Err(GitError::Cancelled)),
+        "expected cancellation error, got {result:?}"
+    );
+    for pid in parsed {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_alive(pid),
+            "TERM-resistant descendant {pid} survived cancellation"
+        );
+    }
     Ok(())
 }

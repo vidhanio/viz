@@ -19,7 +19,7 @@ impl ConnectionTask {
         self.refreshing_workspace = true;
         let generation = self.generation;
         let start_server_rev = self.workspace.server_rev();
-        let start_loaded = self.workspace.loaded_thread_ids();
+        let start_loaded = self.workspace.loaded_subscriptions();
         let rpc_tx = self.rpc_tx.clone();
         tokio::spawn(async move {
             let result = client.call(methods::WorkspaceSnapshot).await;
@@ -36,7 +36,7 @@ impl ConnectionTask {
         &mut self,
         generation: u64,
         start_server_rev: u64,
-        start_loaded: &[ThreadId],
+        start_loaded: &[(ThreadId, SubscriptionId)],
         result: Result<WorkspaceSnapshot, viz_rpc::Error>,
     ) {
         if generation != self.generation {
@@ -61,9 +61,16 @@ impl ConnectionTask {
                 }
                 let preserve: Vec<ThreadId> = self
                     .workspace
-                    .loaded_thread_ids()
+                    .loaded_subscriptions()
                     .into_iter()
-                    .filter(|id| !start_loaded.contains(id))
+                    .filter(|(id, subscription)| {
+                        !start_loaded
+                            .iter()
+                            .any(|(started_id, started_subscription)| {
+                                started_id == id && started_subscription == subscription
+                            })
+                    })
+                    .map(|(id, _subscription)| id)
                     .collect();
                 self.workspace
                     .replace_snapshot_preserving(snapshot, &preserve);

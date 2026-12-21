@@ -106,7 +106,7 @@ enum RpcEvent {
     WorkspaceSnapshot {
         generation: u64,
         start_server_rev: u64,
-        start_loaded: Vec<ThreadId>,
+        start_loaded: Vec<(ThreadId, SubscriptionId)>,
         result: std::result::Result<WorkspaceSnapshot, viz_rpc::Error>,
     },
     ThreadDetail {

@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     os::unix::{net::UnixStream, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -251,14 +251,10 @@ impl DaemonProcess {
 /// Returns an error if the socket cannot be reached, the peer does not answer
 /// within `timeout`, or the reply is not a matching `Hello`.
 pub fn probe_hello(socket: &Path, timeout: Duration) -> Result<Hello> {
+    let deadline = Instant::now() + timeout;
+    let _initial = remaining(deadline)?;
     let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("connect to daemon socket {}", socket.display()))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .context("set daemon hello read timeout")?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .context("set daemon hello write timeout")?;
     let request = WireMessage::Request {
         id: 1,
         request: Request::Hello(methods::Hello {
@@ -267,24 +263,16 @@ pub fn probe_hello(socket: &Path, timeout: Duration) -> Result<Hello> {
     };
     let payload = serde_json::to_vec(&request).context("encode daemon hello request")?;
     let length = u32::try_from(payload.len()).context("daemon hello request length")?;
-    stream
-        .write_all(&length.to_be_bytes())
-        .context("write daemon hello length")?;
-    stream
-        .write_all(&payload)
-        .context("write daemon hello payload")?;
+    write_all_until(&mut stream, &length.to_be_bytes(), deadline)?;
+    write_all_until(&mut stream, &payload, deadline)?;
     let mut length = [0_u8; 4];
-    stream
-        .read_exact(&mut length)
-        .context("read daemon hello length")?;
+    read_exact_until(&mut stream, &mut length, deadline)?;
     let length = usize::try_from(u32::from_be_bytes(length)).context("daemon hello length")?;
     if length == 0 || length > MAX_HELLO_FRAME_BYTES {
         bail!("invalid daemon hello response length {length}");
     }
     let mut payload = vec![0_u8; length];
-    stream
-        .read_exact(&mut payload)
-        .context("read daemon hello payload")?;
+    read_exact_until(&mut stream, &mut payload, deadline)?;
     let message: WireMessage =
         serde_json::from_slice(&payload).context("decode daemon hello response")?;
     let WireMessage::Response { id: 1, result } = message else {
@@ -302,6 +290,69 @@ pub fn probe_hello(socket: &Path, timeout: Duration) -> Result<Hello> {
         );
     }
     Ok(hello)
+}
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("daemon hello timed out");
+    }
+    Ok(remaining)
+}
+
+fn write_all_until(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> Result<()> {
+    while !bytes.is_empty() {
+        let timeout = remaining(deadline)?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .context("set daemon hello write timeout")?;
+        match stream.write(bytes) {
+            Ok(0) => bail!("daemon closed connection during hello write"),
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                bail!("daemon hello timed out");
+            }
+            Err(error) => return Err(error).context("write daemon hello"),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_until(
+    stream: &mut UnixStream,
+    mut buffer: &mut [u8],
+    deadline: Instant,
+) -> Result<()> {
+    while !buffer.is_empty() {
+        let timeout = remaining(deadline)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .context("set daemon hello read timeout")?;
+        match stream.read(buffer) {
+            Ok(0) => bail!("daemon closed connection during hello read"),
+            Ok(read) => {
+                let (_, rest) = buffer.split_at_mut(read);
+                buffer = rest;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                bail!("daemon hello timed out");
+            }
+            Err(error) => return Err(error).context("read daemon hello"),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for DaemonProcess {
