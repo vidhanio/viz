@@ -1584,7 +1584,7 @@ async fn spontaneous_leader_exit_kills_background_descendant_before_reaping() {
     let leader = read_pid(&leader_pidfile);
     let child = read_pid(&child_pidfile);
     wait_for_reaped(leader).await;
-    wait_for_reaped(child).await;
+    wait_for_exit(&[child]).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1623,7 +1623,7 @@ async fn sigterm_leader_exit_kills_background_descendant_before_reaping() {
     );
     drop(harnessed);
     wait_for_reaped(leader).await;
-    wait_for_reaped(child).await;
+    wait_for_exit(&[child]).await;
 }
 
 #[cfg(target_os = "linux")]

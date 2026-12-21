@@ -11,6 +11,8 @@ use std::{
 #[cfg(unix)]
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde::Deserialize;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::{
     io::AsyncReadExt as _,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
@@ -262,11 +264,14 @@ impl Process {
             .group
             .pid()
             .ok_or_else(|| std::io::Error::other("harness has no pid"))?;
+        let mut child_signals = signal(SignalKind::child())?;
         loop {
             if Self::leader_has_exited(pid)? {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if child_signals.recv().await.is_none() {
+                return Err(std::io::Error::other("child signal stream closed"));
+            }
         }
     }
 
@@ -291,9 +296,11 @@ impl Process {
     /// grace) while keeping the leader unreaped until every group signal has
     /// been sent, then reaps the leader and describes how it ended.
     pub async fn finish(mut self) -> String {
-        let Some(mut child) = self.child.take() else {
+        if self.child.is_none() {
+            #[cfg(unix)]
+            self.group.disarm();
             return "harness already reaped".to_owned();
-        };
+        }
         let status = {
             #[cfg(unix)]
             {
@@ -308,8 +315,11 @@ impl Process {
                     Err(_elapsed) => {}
                 }
                 self.group.kill();
-                let reaped = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
                 self.group.disarm();
+                let Some(child) = self.child.as_mut() else {
+                    return "harness already reaped".to_owned();
+                };
+                let reaped = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
                 match reaped {
                     Ok(Ok(status)) => format!("harness exited ({status})"),
                     Ok(Err(error)) => format!("harness could not be reaped: {error}"),
@@ -318,9 +328,14 @@ impl Process {
             }
             #[cfg(not(unix))]
             {
-                if let Err(error) = child.start_kill() {
+                if let Some(child) = self.child.as_mut()
+                    && let Err(error) = child.start_kill()
+                {
                     tracing::debug!(%error, "harness process was already gone");
                 }
+                let Some(child) = self.child.as_mut() else {
+                    return "harness already reaped".to_owned();
+                };
                 match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
                     Ok(Ok(status)) => format!("harness exited ({status})"),
                     Ok(Err(error)) => format!("harness could not be reaped: {error}"),

@@ -9,7 +9,13 @@
 
 mod common;
 
-use std::{fmt::Write as _, fs, os::unix::fs::PermissionsExt as _, path::Path, time::Duration};
+use std::{
+    fmt::Write as _,
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use common::{
     Daemon, call, completed_answer, echo_harness, init_home_repo, launch, rpc_ok, secret_file,
@@ -310,7 +316,7 @@ async fn archiving_busy_thread_closes_warm_harness_when_turn_ends() {
     )
     .await;
     wait_for_file(
-        &std::path::PathBuf::from(format!("{}.started", gate.display())),
+        &PathBuf::from(format!("{}.started", gate.display())),
         Duration::from_secs(10),
     )
     .await;
@@ -361,6 +367,42 @@ async fn bot_home_thread(client: &Client, handle: &str) -> ThreadId {
         .home_thread
 }
 
+struct StalledBotHome {
+    commit_gate: PathBuf,
+    commit_started: PathBuf,
+}
+
+fn setup_stalled_bot_home(daemon: &Daemon, home_path: &Path) -> StalledBotHome {
+    init_home_repo(home_path);
+    let commit_gate = daemon.root.join("commit-gate");
+    let commit_started = daemon.root.join("commit-started");
+    let filter = daemon.root.join("stall-filter.sh");
+    fs::write(
+        &filter,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\ncat\n",
+            commit_started.display(),
+            commit_gate.display()
+        ),
+    )
+    .expect("write filter");
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod filter");
+    common::git(
+        home_path,
+        &[
+            "config",
+            "filter.stall.clean",
+            filter.to_str().expect("filter path UTF-8"),
+        ],
+    );
+    fs::write(home_path.join(".gitattributes"), "MEMORY.md filter=stall\n")
+        .expect("write gitattributes");
+    StalledBotHome {
+        commit_gate,
+        commit_started,
+    }
+}
+
 #[tokio::test]
 async fn stalled_bot_settlement_defers_idle_registration_and_eviction() {
     let extra = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
@@ -370,29 +412,7 @@ async fn stalled_bot_settlement_defers_idle_registration_and_eviction() {
     let (server, client) = daemon.start().await;
     let home = bot_home_thread(&client, "keeper").await;
     let home_path = daemon.state.join("bots/keeper");
-    init_home_repo(&home_path);
-    let commit_gate = daemon.root.join("commit-gate");
-    let commit_started = daemon.root.join("commit-started");
-    let filter = daemon.root.join("stall-filter.sh");
-    fs::write(
-        &filter,
-        format!(
-            "#!/bin/sh\ntouch {commit_started:?}\nwhile [ ! -f {commit_gate:?} ]; \
-             do sleep 0.01; done\ncat\n"
-        ),
-    )
-    .expect("write filter");
-    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod filter");
-    common::git(
-        &home_path,
-        &[
-            "config",
-            "filter.stall.clean",
-            filter.to_str().expect("filter path UTF-8"),
-        ],
-    );
-    fs::write(home_path.join(".gitattributes"), "MEMORY.md filter=stall\n")
-        .expect("write gitattributes");
+    let stalled = setup_stalled_bot_home(&daemon, &home_path);
 
     let first = launch(&client, &work).await;
     let second = launch(&client, &work).await;
@@ -403,7 +423,7 @@ async fn stalled_bot_settlement_defers_idle_registration_and_eviction() {
 
     let bot_turn = send_turn(&client, &home, "remember blocked", Vec::new()).await;
     let _ = common::completed_answer_from(wait_turn(&client, &home, &bot_turn.id, 20_000).await);
-    wait_for_file(&commit_started, Duration::from_secs(10)).await;
+    wait_for_file(&stalled.commit_started, Duration::from_secs(10)).await;
     let _ = thread_detail(&client, &home).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -419,7 +439,7 @@ async fn stalled_bot_settlement_defers_idle_registration_and_eviction() {
 
     let mut events = client.subscribe_events().expect("events");
     subscribe_thread(&client, &first).await;
-    fs::write(&commit_gate, "go").expect("release home commit");
+    fs::write(&stalled.commit_gate, "go").expect("release home commit");
     wait_live_presence(&mut events, &first, HarnessPresence::Closed).await;
     assert_eq!(
         thread_detail(&client, &second).await.presence,
@@ -428,6 +448,56 @@ async fn stalled_bot_settlement_defers_idle_registration_and_eviction() {
     assert_eq!(
         thread_detail(&client, &home).await.presence,
         HarnessPresence::Ready
+    );
+    server.shutdown().await;
+}
+
+fn session_id_from_answer(answer: &str) -> &str {
+    answer
+        .split_once("session=")
+        .expect("session id in answer")
+        .1
+}
+
+#[tokio::test]
+async fn stalled_settlement_releases_zero_retention_harness_and_reopens_fresh_session() {
+    let extra = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
+    let daemon = Daemon::new_with_limits(&extra, None, Some(0));
+    let (server, client) = daemon.start().await;
+    let home = bot_home_thread(&client, "keeper").await;
+    let home_path = daemon.state.join("bots/keeper");
+    let stalled = setup_stalled_bot_home(&daemon, &home_path);
+    fs::write(home_path.join("MEMORY.md"), "pending change\n").expect("write memory");
+    let mut events = client.subscribe_events().expect("events");
+    subscribe_thread(&client, &home).await;
+
+    let first_turn = send_turn(&client, &home, "session-id", Vec::new()).await;
+    let first_answer =
+        common::completed_answer_from(wait_turn(&client, &home, &first_turn.id, 20_000).await);
+    let first_session = session_id_from_answer(&first_answer).to_owned();
+    wait_for_file(&stalled.commit_started, Duration::from_secs(10)).await;
+    let _ = thread_detail(&client, &home).await;
+    assert!(!stalled.commit_gate.exists(), "settlement is still stalled");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_live_presence(&mut events, &home, HarnessPresence::Closed),
+    )
+    .await
+    .expect("zero-retention harness closes before stalled settlement finishes");
+    assert_eq!(
+        thread_detail(&client, &home).await.presence,
+        HarnessPresence::Closed
+    );
+    assert!(!stalled.commit_gate.exists(), "settlement is still stalled");
+
+    fs::write(&stalled.commit_gate, "go").expect("release home commit");
+    let second_turn = send_turn(&client, &home, "session-id", Vec::new()).await;
+    let second_answer =
+        common::completed_answer_from(wait_turn(&client, &home, &second_turn.id, 20_000).await);
+    let second_session = session_id_from_answer(&second_answer);
+    assert_ne!(
+        second_session, first_session,
+        "subsequent send must open a fresh harness session"
     );
     server.shutdown().await;
 }
@@ -525,7 +595,7 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
     .await;
     let answer = common::completed_answer_from(wait_turn(&client, &warm, &turn.id, 20_000).await);
     wait_for_file(
-        &std::path::PathBuf::from(format!("{}.stalled", stall_gate.display())),
+        &PathBuf::from(format!("{}.stalled", stall_gate.display())),
         Duration::from_secs(10),
     )
     .await;
@@ -552,7 +622,7 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
     )
     .await;
     wait_for_file(
-        &std::path::PathBuf::from(format!("{}.started", gate.display())),
+        &PathBuf::from(format!("{}.started", gate.display())),
         Duration::from_secs(10),
     )
     .await;
@@ -566,7 +636,7 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
     let opening = launch_harness(&client, &work, "opening").await;
     let _opening_turn = send_turn(&client, &opening, "open-session", Vec::new()).await;
     wait_for_file(
-        &std::path::PathBuf::from(format!("{}.started", open_gate.display())),
+        &PathBuf::from(format!("{}.started", open_gate.display())),
         Duration::from_secs(10),
     )
     .await;

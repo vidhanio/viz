@@ -133,6 +133,10 @@ impl IdleRegistration {
     pub(super) const fn ticket(&self) -> IdleTicket {
         self.ticket
     }
+
+    pub(super) fn matches(&self, ticket: IdleTicket) -> bool {
+        self.ticket() == ticket
+    }
 }
 
 impl Drop for IdleRegistration {
@@ -175,6 +179,14 @@ impl Warm {
         drop(pending);
         drop(idle);
         harness
+    }
+
+    pub(super) fn evictable_by(&self, ticket: IdleTicket) -> bool {
+        self.pending.is_none()
+            && self
+                .idle
+                .as_ref()
+                .is_some_and(|registration| registration.matches(ticket))
     }
 }
 
@@ -236,7 +248,10 @@ impl Actor {
             self.clear_idle_registration();
             return;
         }
-        if self.archived && self.pending_child.is_none() {
+        let timeout = self.effective_idle_timeout(&harness_id);
+        if self.pending_child.is_none()
+            && (self.archived || timeout.is_zero() || self.settings.max_idle_harnesses == 0)
+        {
             self.drop_idle_harness().await;
             return;
         }
@@ -245,11 +260,6 @@ impl Actor {
             return;
         }
         if matches!(&self.execution, Execution::Warm(Warm { idle: Some(_), .. })) {
-            return;
-        }
-        let timeout = self.effective_idle_timeout(&harness_id);
-        if timeout.is_zero() || self.settings.max_idle_harnesses == 0 {
-            self.drop_idle_harness().await;
             return;
         }
         let Some(registration) =
@@ -266,14 +276,7 @@ impl Actor {
     }
 
     pub(super) async fn on_evict_idle(&mut self, ticket: IdleTicket) {
-        let matches = matches!(
-            &self.execution,
-            Execution::Warm(Warm {
-                pending: None,
-                idle: Some(registration),
-                ..
-            }) if registration.ticket() == ticket
-        );
+        let matches = matches!(&self.execution, Execution::Warm(warm) if warm.evictable_by(ticket));
         if matches {
             self.drop_idle_harness().await;
         }
@@ -487,15 +490,11 @@ mod tests {
             .register(first_thread, generation, first_tx)
             .expect("same session re-registers in idle interval two");
         assert_ne!(second_guard.ticket(), delayed_ticket);
-        // The actor's eviction guard only drops when the current registration
-        // carries the delivered ticket.
-        let would_evict =
-            |registration: &IdleRegistration, ticket: IdleTicket| registration.ticket() == ticket;
         assert!(
-            !would_evict(&second_guard, delayed_ticket),
+            !second_guard.matches(delayed_ticket),
             "interval one's delayed ticket must not evict interval two"
         );
-        assert!(would_evict(&second_guard, second_guard.ticket()));
+        assert!(second_guard.matches(second_guard.ticket()));
         assert_eq!(eviction(&mut other_rx), other_guard.ticket());
         assert_ne!(second_guard.ticket(), other_guard.ticket());
         drop(other_guard);
