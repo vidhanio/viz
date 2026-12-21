@@ -423,6 +423,101 @@ fn expire_question_exits_cleanly_on_stdin_eof_before_gate() {
 }
 
 #[test]
+fn expire_question_cancels_promptly_and_later_prompts_succeed() {
+    let dir = TempDir::new().expect("temp dir");
+    let first_gate = dir.path().join("never-created");
+    let second_gate = dir.path().join("second-gate");
+    let mut mock = Mock::start(dir.path(), &[]);
+    let session = mock.open_session(dir.path());
+
+    mock.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session,
+            "prompt": [{"type": "text", "text": format!("expire-question {}", first_gate.display())}],
+        },
+    }));
+    let first_question = mock.wait_method("elicitation/create");
+    mock.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": session},
+    }));
+    mock.send(&json!({
+        "jsonrpc": "2.0",
+        "id": first_question["id"],
+        "result": {"action": "cancel"},
+    }));
+    mock.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session,
+            "prompt": [{"type": "text", "text": format!("expire-question {}", second_gate.display())}],
+        },
+    }));
+
+    let first_response = loop {
+        let message = mock.recv("first cancelled prompt response");
+        if message["id"] == json!(10) {
+            break message;
+        }
+    };
+    assert_eq!(
+        first_response["result"]["stopReason"],
+        json!("cancelled"),
+        "expire-question cancelled before its gate: {first_response}"
+    );
+    let second_question = mock.wait_method("elicitation/create");
+    assert_ne!(
+        first_question["id"], second_question["id"],
+        "each form request uses a unique request id"
+    );
+    fs::write(&second_gate, "open").expect("open second gate");
+    let cancel_request = mock.wait_method("$/cancel_request");
+    assert_eq!(
+        cancel_request["params"]["requestId"], second_question["id"],
+        "withdraw request targets the second form"
+    );
+    mock.send(&json!({
+        "jsonrpc": "2.0",
+        "id": second_question["id"],
+        "result": {"action": "cancel"},
+    }));
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut second_response = None;
+    let mut echoes = Vec::new();
+    while second_response.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "second prompt response before timeout"
+        );
+        let message = mock.recv("expire cancellation responses");
+        if message["method"] == json!("session/update") {
+            if let Some(text) = message["params"]["update"]["content"]["text"].as_str()
+                && text.starts_with("echo:")
+            {
+                echoes.push(text.to_owned());
+            }
+        } else if message["id"] == json!(11) {
+            second_response = Some(message);
+        }
+    }
+    let second_response = second_response.expect("second response");
+    assert_eq!(
+        second_response["result"]["stopReason"],
+        json!("end_turn"),
+        "later prompt succeeds after a cancelled form response: {second_response}"
+    );
+    assert_eq!(echoes, ["echo: expired outcome=cancel"]);
+    mock.wait_success();
+}
+
+#[test]
 fn hold_ignores_cancel_but_exits_on_stdin_eof() {
     let dir = TempDir::new().expect("temp dir");
     let gate = dir.path().join("release");

@@ -53,6 +53,8 @@ impl Envelope {
 pub enum PollOutcome {
     /// One inbound message was read and queued.
     Message,
+    /// A `session/cancel` notification for the active session arrived.
+    Cancelled,
     /// The poll timed out without input.
     Timeout,
     /// Stdin reached EOF.
@@ -114,17 +116,30 @@ impl Connection {
         }
     }
 
-    fn store_message(&mut self, body: MessageBody) {
-        match body {
-            MessageBody::Request(request) => self.queued_requests.push_back(request),
-            MessageBody::Response(response) => {
-                self.deferred.push_back(MessageBody::Response(response));
-            }
-            MessageBody::Notification(notification) => {
-                self.deferred
-                    .push_back(MessageBody::Notification(notification));
+    fn poll_next(&mut self, timeout: Duration) -> Result<Polled, Error> {
+        if self.eof {
+            return Ok(Polled::Eof);
+        }
+        if self.reader.buffer().is_empty() {
+            let stdin = io::stdin();
+            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+            let tv_nsec = i64::try_from(timeout.as_nanos().min(999_999_999)).unwrap_or(999_999_999);
+            let timespec = Timespec { tv_sec: 0, tv_nsec };
+            loop {
+                match poll(&mut fds, Some(&timespec)) {
+                    Ok(0) => return Ok(Polled::Timeout),
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => {
+                        return Err(Error::new(-32603, format!("poll stdin: {error}")));
+                    }
+                }
             }
         }
+        let Some(body) = self.read_line_message()? else {
+            return Ok(Polled::Eof);
+        };
+        Ok(Polled::Message(body))
     }
 
     pub fn next_waiter_message(&mut self) -> Result<Option<MessageBody>, Error> {
@@ -171,37 +186,64 @@ impl Connection {
         }
     }
 
-    /// Polls stdin for up to `timeout`, queueing any inbound message and
-    /// reporting EOF without blocking.
+    /// Polls stdin for up to `timeout`, queueing requests and surfacing a
+    /// matching `session/cancel` immediately.
     ///
     /// # Errors
     ///
     /// Returns an internal error when stdin fails or carries invalid JSON.
-    pub fn poll_message(&mut self, timeout: Duration) -> Result<PollOutcome, Error> {
-        if self.eof {
-            return Ok(PollOutcome::Eof);
-        }
-        if self.reader.buffer().is_empty() {
-            let stdin = io::stdin();
-            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-            let tv_nsec = i64::try_from(timeout.as_nanos().min(999_999_999)).unwrap_or(999_999_999);
-            let timespec = Timespec { tv_sec: 0, tv_nsec };
-            loop {
-                match poll(&mut fds, Some(&timespec)) {
-                    Ok(0) => return Ok(PollOutcome::Timeout),
-                    Ok(_) => break,
-                    Err(rustix::io::Errno::INTR) => {}
-                    Err(error) => {
-                        return Err(Error::new(-32603, format!("poll stdin: {error}")));
+    pub fn poll_message(
+        &mut self,
+        timeout: Duration,
+        session: &SessionId,
+    ) -> Result<PollOutcome, Error> {
+        match self.poll_next(timeout)? {
+            Polled::Timeout => Ok(PollOutcome::Timeout),
+            Polled::Eof => Ok(PollOutcome::Eof),
+            Polled::Message(body) => match body {
+                MessageBody::Request(request) => {
+                    self.queued_requests.push_back(request);
+                    Ok(PollOutcome::Message)
+                }
+                MessageBody::Response(response) => {
+                    self.deferred.push_back(MessageBody::Response(response));
+                    Ok(PollOutcome::Message)
+                }
+                MessageBody::Notification(notification) => {
+                    if let Some(cancel) = cancellation_session(&notification) {
+                        if &cancel == session {
+                            Ok(PollOutcome::Cancelled)
+                        } else {
+                            Ok(PollOutcome::Message)
+                        }
+                    } else {
+                        self.deferred
+                            .push_back(MessageBody::Notification(notification));
+                        Ok(PollOutcome::Message)
                     }
                 }
+            },
+        }
+    }
+
+    /// Polls stdin for up to `timeout`, ignoring cancellation notifications
+    /// while still queueing unrelated requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when stdin fails or carries invalid JSON.
+    pub fn poll_ignoring_cancel(&mut self, timeout: Duration) -> Result<PollOutcome, Error> {
+        match self.poll_next(timeout)? {
+            Polled::Timeout => Ok(PollOutcome::Timeout),
+            Polled::Eof => Ok(PollOutcome::Eof),
+            Polled::Message(MessageBody::Request(request)) => {
+                self.queued_requests.push_back(request);
+                Ok(PollOutcome::Message)
+            }
+            Polled::Message(MessageBody::Response(_) | MessageBody::Notification(_)) => {
+                Ok(PollOutcome::Message)
             }
         }
-        let Some(body) = self.read_line_message()? else {
-            return Ok(PollOutcome::Eof);
-        };
-        self.store_message(body);
-        Ok(PollOutcome::Message)
     }
 
     fn send(&mut self, body: MessageBody) -> Result<(), Error> {
@@ -298,8 +340,8 @@ impl Connection {
         )
     }
 
-    /// Waits for the response to request `expected`, recording cancellation
-    /// notifications for `session` that arrive in the meantime.
+    /// Waits for the response to request `expected`, stopping immediately as
+    /// cancelled when a matching `session/cancel` arrives in the meantime.
     ///
     /// Unrelated requests are queued for the main loop instead of being
     /// discarded.
@@ -313,18 +355,20 @@ impl Connection {
         expected: &RequestId,
         session: &SessionId,
     ) -> Result<Awaited<T>, Error> {
-        let mut cancelled = false;
         loop {
             let Some(body) = self.next_waiter_message()? else {
                 return Ok(Awaited {
                     value: None,
-                    cancelled,
+                    cancelled: false,
                 });
             };
             match body {
                 MessageBody::Notification(notification) => {
                     if is_cancel_for(&notification, session) {
-                        cancelled = true;
+                        return Ok(Awaited {
+                            value: None,
+                            cancelled: true,
+                        });
                     }
                 }
                 MessageBody::Response(Response::Result { id, result }) if id == *expected => {
@@ -332,13 +376,13 @@ impl Connection {
                         .map_err(|error| Error::new(-32603, format!("decode response: {error}")))?;
                     return Ok(Awaited {
                         value: Some(value),
-                        cancelled,
+                        cancelled: false,
                     });
                 }
                 MessageBody::Response(Response::Error { id, .. }) if id == *expected => {
                     return Ok(Awaited {
                         value: None,
-                        cancelled,
+                        cancelled: false,
                     });
                 }
                 MessageBody::Response(_) | MessageBody::Request(_) => {}
@@ -371,13 +415,21 @@ impl Connection {
 /// Returns whether `notification` cancels operations for `session`.
 #[must_use]
 pub fn is_cancel_for(notification: &Notification<Value>, session: &SessionId) -> bool {
-    let Some(params) = notification.params.clone() else {
-        return false;
-    };
+    cancellation_session(notification).is_some_and(|target| &target == session)
+}
+
+fn cancellation_session(notification: &Notification<Value>) -> Option<SessionId> {
+    let params = notification.params.clone()?;
     match ClientNotification::from_method_and_params(&notification.method, &params) {
-        Ok(ClientNotification::CancelNotification(cancel)) => &cancel.session_id == session,
-        _ => false,
+        Ok(ClientNotification::CancelNotification(cancel)) => Some(cancel.session_id),
+        _ => None,
     }
+}
+
+enum Polled {
+    Message(MessageBody),
+    Timeout,
+    Eof,
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, Error> {

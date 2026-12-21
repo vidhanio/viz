@@ -1,6 +1,10 @@
 //! Typed ACP elicitation forms and permission requests.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use agent_client_protocol_schema::v1::{
     CancelRequestNotification, CreateElicitationRequest, CreateElicitationResponse,
@@ -12,6 +16,15 @@ use agent_client_protocol_schema::v1::{
 };
 
 use crate::rpc::{Awaited, Connection, PollOutcome};
+
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id(label: &str) -> RequestId {
+    RequestId::Str(format!(
+        "{label}-{}",
+        NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
+    ))
+}
 
 /// Result of a harness-initiated interaction, with cancellation observed while
 /// waiting for the client's response.
@@ -95,7 +108,7 @@ fn send_form(
     schema: ElicitationSchema,
 ) -> Result<Awaited<CreateElicitationResponse>, Error> {
     let request = form_request(session_id, message, schema);
-    let request_id = RequestId::Str(id.to_owned());
+    let request_id = next_request_id(id);
     conn.send_request(request_id.clone(), "elicitation/create", &request)?;
     conn.wait_response(&request_id, session_id)
 }
@@ -144,13 +157,24 @@ fn send_cancel_request(conn: &mut Connection, request_id: &RequestId) -> Result<
     )
 }
 
-fn wait_for_gate(conn: &mut Connection, gate: &str) -> Result<bool, Error> {
+enum GateWait {
+    Ready,
+    Cancelled,
+    Eof,
+}
+
+fn wait_for_gate(
+    conn: &mut Connection,
+    gate: &str,
+    session_id: &SessionId,
+) -> Result<GateWait, Error> {
     loop {
         if Path::new(gate).exists() {
-            return Ok(true);
+            return Ok(GateWait::Ready);
         }
-        match conn.poll_message(Duration::from_millis(10))? {
-            PollOutcome::Eof => return Ok(false),
+        match conn.poll_message(Duration::from_millis(10), session_id)? {
+            PollOutcome::Cancelled => return Ok(GateWait::Cancelled),
+            PollOutcome::Eof => return Ok(GateWait::Eof),
             PollOutcome::Message | PollOutcome::Timeout => {}
         }
     }
@@ -165,20 +189,21 @@ pub fn question_outcome(
     withdraw: Withdraw<'_>,
 ) -> Result<Outcome, Error> {
     let request = form_request(session_id, "Go ahead?", ElicitationSchema::new());
-    let request_id = RequestId::Str(id.to_owned());
+    let request_id = next_request_id(id);
     conn.send_request(request_id.clone(), "elicitation/create", &request)?;
     match withdraw {
         Withdraw::None => {}
         Withdraw::Immediate => send_cancel_request(conn, &request_id)?,
-        Withdraw::AfterGate(gate) => {
-            if !wait_for_gate(conn, gate)? {
+        Withdraw::AfterGate(gate) => match wait_for_gate(conn, gate, session_id)? {
+            GateWait::Ready => send_cancel_request(conn, &request_id)?,
+            GateWait::Cancelled => return Ok(Outcome::cancelled()),
+            GateWait::Eof => {
                 return Err(Error::new(
                     -32603,
                     "stdin closed while waiting for withdraw gate",
                 ));
             }
-            send_cancel_request(conn, &request_id)?;
-        }
+        },
     }
     let waited = conn.wait_response::<CreateElicitationResponse>(&request_id, session_id)?;
     Ok(Outcome {
@@ -274,7 +299,7 @@ pub fn form_scroll(conn: &mut Connection, session_id: &SessionId) -> Result<Outc
 /// Sends a fire-and-forget form question, as a harness answering before the
 /// user replies does.
 pub fn ask_then_end(conn: &mut Connection, session_id: &SessionId) -> Result<(), Error> {
-    let id = RequestId::Str("fixture-unanswered".to_owned());
+    let id = next_request_id("fixture-unanswered");
     let request = form_request(session_id, "Go ahead?", ElicitationSchema::new());
     conn.send_request(id, "elicitation/create", &request)
 }
@@ -289,7 +314,7 @@ pub fn permission_outcome(
     tool_call: ToolCallUpdate,
 ) -> Result<Outcome, Error> {
     let request = RequestPermissionRequest::new(session_id.clone(), tool_call, options);
-    let request_id = RequestId::Str(id.to_owned());
+    let request_id = next_request_id(id);
     conn.send_request(request_id.clone(), "session/request_permission", &request)?;
     let waited = conn.wait_response::<RequestPermissionResponse>(&request_id, session_id)?;
     let value = waited.value.as_ref().map_or_else(

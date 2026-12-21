@@ -25,14 +25,14 @@ use crate::rpc::{Connection, PollOutcome};
 pub fn hold(conn: &mut Connection, path: &str) -> Result<(), Error> {
     drop(fs::write(format!("{path}.started"), ""));
     while !std::path::Path::new(path).exists() {
-        match conn.poll_message(Duration::from_millis(10))? {
+        match conn.poll_ignoring_cancel(Duration::from_millis(10))? {
             PollOutcome::Eof => {
                 return Err(Error::new(
                     -32603,
                     format!("stdin closed while waiting for gate {path}"),
                 ));
             }
-            PollOutcome::Message | PollOutcome::Timeout => {}
+            PollOutcome::Message | PollOutcome::Cancelled | PollOutcome::Timeout => {}
         }
     }
     Ok(())
