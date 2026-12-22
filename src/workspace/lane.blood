@@ -1,0 +1,69 @@
+/// Decides when a thread's prompts run. Knows nothing of processes, storage or clients.
+namespace viz.workspace
+
+/// One thread's turn in progress, and the prompt waiting to replace it.
+@derive(Eq, Hash, Show)
+pub enum Lane {
+    Idle
+    Running
+    /// Asked to stop. `next` runs once it has.
+    Stopping { next: Option<str> }
+}
+
+/// What the owner of a lane must do next.
+@derive(Eq, Hash, Show)
+pub enum Order {
+    Start { prompt: str }
+    Stop
+}
+
+/// The thread is busy, and the sender didn't ask to interrupt it.
+@derive(Copy, Eq, Show)
+pub struct Occupied {}
+
+/// Sends a prompt. With `interrupt`, it replaces the running turn and any prompt already waiting.
+pub fn Lane.send(mut lane: Lane, prompt: str, interrupt: bool) -> Option<Order> fails { Occupied } {
+    match lane {
+        .Idle => {
+            lane = .Running
+            .Some(.Start { prompt: prompt.clone() })
+        }
+        _ if !interrupt => fail Occupied {}
+        .Running => {
+            lane = .Stopping { next: .Some(prompt.clone()) }
+            .Some(.Stop)
+        }
+        .Stopping { .. } => {
+            lane = .Stopping { next: .Some(prompt.clone()) }
+            .None
+        }
+    }
+}
+
+/// Stops the running turn and forgets any prompt waiting behind it.
+pub fn Lane.stop(mut lane: Lane) -> Option<Order> {
+    match lane {
+        .Idle => .None
+        .Running => {
+            lane = .Stopping { next: .None }
+            .Some(.Stop)
+        }
+        .Stopping { .. } => {
+            lane = .Stopping { next: .None }
+            .None
+        }
+    }
+}
+
+/// The running turn is over, however it ended.
+pub fn Lane.ended(mut lane: Lane) -> Option<Order> {
+    let next: Option<str> = match lane {
+        .Stopping { next } => next.clone()
+        _ => .None
+    }
+    lane = if next is .Some { .Running } else { .Idle }
+    match next {
+        .Some(prompt) => .Some(.Start { prompt: prompt.clone() })
+        .None => .None
+    }
+}

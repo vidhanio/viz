@@ -1,0 +1,105 @@
+namespace viz.workspace
+
+/// A lane together with the one process it controls, as the outside world would see them.
+@derive(Eq, Hash, Show)
+priv struct World {
+    lane: Lane
+    /// Turns running at once. Anything above one is the bug this guards against.
+    alive: u64
+    told_to_stop: bool
+    /// The last prompt accepted and not yet started or withdrawn.
+    owed: Option<str>
+    wrong: Option<str>
+}
+
+@derive(Eq, Hash, Show)
+priv enum Act {
+    Send { prompt: str, interrupt: bool }
+    Stop
+    End
+}
+
+/// `forgetful` plants a bug: the prompt waiting behind an interrupted turn is dropped.
+priv struct Lanes { forgetful: bool }
+
+priv fn World.obey(mut w: World, order: Option<Order>) {
+    match order {
+        .Some(.Start { prompt }) => {
+            if w.owed != .Some(prompt.clone()) { w.wrong = .Some("started a prompt nobody is owed") }
+            w.owed = .None
+            w.alive += 1
+            w.told_to_stop = false
+        }
+        .Some(.Stop) => w.told_to_stop = true
+        .None => {}
+    }
+}
+
+impl verify.Model<World, Act> for Lanes {
+    fn init(_m: Lanes, mut out: Vec<World>) {
+        out.push(World { lane: .Idle, alive: 0, told_to_stop: false, owed: .None, wrong: .None })
+    }
+    fn actions(_m: Lanes, w: World, mut out: Vec<Act>) {
+        for prompt in ["a", "b"] {
+            for interrupt in [false, true] { out.push(.Send { prompt: prompt.clone(), interrupt }) }
+        }
+        out.push(.Stop)
+        if w.alive > 0 { out.push(.End) }
+    }
+    fn step(m: Lanes, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Send { prompt, interrupt } => {
+                let sent: Option<Option<Order>> = try { .Some(next.lane.send(prompt, interrupt)?) } catch { Occupied {} => .None }
+                if sent is .Some(order) {
+                    next.owed = .Some(prompt.clone())
+                    next.obey(order)
+                }
+            }
+            .Stop => {
+                let order = next.lane.stop()
+                next.owed = .None
+                next.obey(order)
+            }
+            .End => {
+                next.alive -= 1
+                next.told_to_stop = false
+                if m.forgetful { next.lane = .Running }
+                let order = next.lane.ended()
+                next.obey(order)
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Lanes, w: World, mut broken: Vec<verify.FailureId>) {
+        let rules: Vec<(str, bool)> = [
+            ("one turn at a time", w.alive <= 1),
+            ("the lane knows whether a turn is running", (w.lane is .Idle) == (w.alive == 0)),
+            ("a stopping turn was told to stop", !(w.lane is .Stopping { .. }) || w.told_to_stop),
+            ("an accepted prompt runs or waits behind a stopping turn", w.owed is .None || w.told_to_stop),
+            ("only accepted prompts start", w.wrong is .None),
+        ]
+        for (rule, holds) in rules {
+            if !holds { broken.push(verify.FailureId.invariant("state", .Custom(rule.clone()))) }
+        }
+    }
+}
+
+impl verify.Named<Act> for Lanes {
+    fn action_name(_m: Lanes, a: Act) -> str { "$a" }
+}
+
+test "no order of sends, stops and endings overlaps turns or loses a prompt" {
+    verify.spec<Lanes, World, Act>(Lanes { forgetful: false }).try_explore(.{ name: "lane", deadlock: true }).verdict.assert_proved()
+}
+
+test "the check notices a lane that forgets a waiting prompt" {
+    let proof = verify.spec<Lanes, World, Act>(Lanes { forgetful: true }).try_explore(.{ name: "lane" }).verdict
+    proof.assert_violated()
+}
+
+test "a busy thread refuses a prompt that doesn't interrupt" {
+    let lane = Lane.Running
+    assert (try lane.send("b", false)).ok() is .None
+    assert lane == .Running
+}
