@@ -1,0 +1,6 @@
+/// The client side of the Agent Client Protocol, without any I/O.
+Package {
+    name: "acp"
+    caps: []
+    deps: [Dep { name: "jsonrpc", source: .Blood, caps: [] }]
+}

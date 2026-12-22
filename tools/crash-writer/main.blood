@@ -1,0 +1,24 @@
+/// Writes turns until it is killed, printing each id once it is committed. `tools/crash` kills it.
+namespace crash_writer
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open("${std.os.args()[0]}/viz.db", .{}) } { write_turns()? }
+    } catch {
+        viz.store.Busy {} => std.sys.Stdio.eprintln("crash writer: the thread was busy")
+        e => std.sys.Stdio.eprintln("crash writer: $e")
+    }
+    1
+}
+
+priv fn write_turns() needs { sql.Db, std.sys.Stdio } fails { sql.Error, viz.store.Busy } {
+    viz.store.migrate()?
+    let _ = viz.store.interrupt_turns(1)?
+    let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: "h" }, 1)?
+    for _ in 0..1_000_000_000 {
+        let turn = viz.store.start_turn(thread, "prompt", .None, 2)?
+        viz.store.save_entry(turn, 0, .Text { text: "some words that take a little room in the page, turn $turn" })?
+        viz.store.end_turn(turn, .Completed, 3)?
+        let _ = std.sys.Stdio.write_out("done $turn\n") ?? ()
+    }
+}

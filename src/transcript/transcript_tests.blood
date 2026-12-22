@@ -1,6 +1,6 @@
 namespace viz.transcript
 
-priv fn fold(events: [viz.acp.Event]) -> (Vec<u64>, Vec<Entry>) {
+priv fn fold(events: [acp.Event]) -> (Vec<u64>, Vec<Entry>) {
     let t = Transcript.new()
     let touched: Vec<u64> = []
     for event in events {
@@ -26,7 +26,7 @@ test "a tool update changes the entry it started and keeps what it leaves out" {
 }
 
 test "a turn keeps only the latest plan" {
-    let step = viz.acp.PlanStep { content: "x", status: "pending" }
+    let step = acp.PlanStep { content: "x", status: "pending" }
     let (touched, entries) = fold([.Plan([step]), .Text("t"), .Plan([])])
     assert touched == [0, 1, 0]
     assert entries[0] == .Plan { steps: [] }

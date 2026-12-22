@@ -24,9 +24,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         if reason == "end_turn" { 0 } else { std.sys.Stdio.eprintln("viz: stopped: $reason"); 1 }
     } catch {
         std.sys.IoError { kind, path } => report("$path: ${kind.message()}")
-        viz.acp.Error.Refused { method, message } => report("harness refused $method: $message")
-        viz.acp.Error.Protocol { message } => report("harness broke the protocol: $message")
-        viz.acp.Error.Busy => report("harness is busy")
+        acp.Error.Refused { method, message } => report("harness refused $method: $message")
+        acp.Error.Protocol { message } => report("harness broke the protocol: $message")
+        acp.Error.Busy => report("harness is busy")
         viz.run.Exited {} => report("harness exited before finishing")
         usage => cli.report(usage)
     }
@@ -38,7 +38,7 @@ priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Prints one event. Questions wait for the daemon and its clients to exist.
-priv fn print(event: viz.acp.Event) needs { std.sys.Stdio } {
+priv fn print(event: acp.Event) needs { std.sys.Stdio } {
     let text = match event {
         .Text(text) => text.clone()
         .Tool { title: .Some(title), .. } => "\n[$title]\n"

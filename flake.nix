@@ -35,6 +35,7 @@
             packages = [
               self'.packages.blood-bin
               config.treefmt.build.wrapper
+              pkgs.sqlite
             ];
           };
 

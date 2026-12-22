@@ -1,0 +1,5 @@
+/// Discord bots: the gateway, the REST calls that go with it, and message formatting.
+namespace discord
+
+/// Where Discord's REST API lives.
+pub const API: str = "https://discord.com/api/v10"

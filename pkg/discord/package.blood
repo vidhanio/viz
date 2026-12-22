@@ -1,0 +1,6 @@
+/// Discord bots: the gateway, the REST calls that go with it, and message formatting.
+Package {
+    name: "discord"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

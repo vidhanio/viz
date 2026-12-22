@@ -7,7 +7,7 @@ pub enum Entry {
     Text { text: str }
     Thought { text: str }
     Tool { id: str, title: str, status: str }
-    Plan { steps: Vec<viz.acp.PlanStep> }
+    Plan { steps: Vec<acp.PlanStep> }
 }
 
 /// The words of an entry that search should find.
@@ -27,7 +27,7 @@ pub fn Transcript.new() -> Transcript { Transcript { entries: [] } }
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
 /// Folds in one event and returns the index of the entry it added or changed.
-pub fn Transcript.apply(mut t: Transcript, event: viz.acp.Event) -> Option<u64> {
+pub fn Transcript.apply(mut t: Transcript, event: acp.Event) -> Option<u64> {
     match event {
         .Text(more) => .Some(t.say(.Text { text: more.clone() }))
         .Thought(more) => .Some(t.say(.Thought { text: more.clone() }))
@@ -75,7 +75,7 @@ priv fn Transcript.update_tool(mut t: Transcript, id: str, title: Option<str>, s
 }
 
 /// A harness resends its whole plan each time, so a turn keeps one.
-priv fn Transcript.replace_plan(mut t: Transcript, move steps: Vec<viz.acp.PlanStep>) -> u64 {
+priv fn Transcript.replace_plan(mut t: Transcript, move steps: Vec<acp.PlanStep>) -> u64 {
     for i in 0..t.entries.len() {
         if t.entries[i] is .Plan { .. } {
             t.entries[i] = .Plan { steps }

@@ -13,7 +13,7 @@ pub enum Command {
 pub struct Spec {
     pub argv: Vec<str>
     pub cwd: str
-    pub origin: viz.acp.Origin
+    pub origin: acp.Origin
     pub prompt: str
 }
 
@@ -26,8 +26,8 @@ pub struct Exited {}
 priv const READ_SLICE_NS: u64 = 20_000_000
 
 /// Runs one turn, passing each event to `on`, and returns why the harness stopped.
-pub fn run(spec: Spec, commands: std.sync.Channel<Command>, on: viz.acp.Event -> ()) -> str
-    needs { std.sys.Process } fails { viz.acp.Error, std.sys.IoError, Exited }
+pub fn run(spec: Spec, commands: std.sync.Channel<Command>, on: acp.Event -> ()) -> str
+    needs { std.sys.Process } fails { acp.Error, std.sys.IoError, Exited }
 {
     let command = std.sys.argv_command(spec.argv)
     std.sys.in_dir(mut command, spec.cwd)
@@ -35,7 +35,7 @@ pub fn run(spec: Spec, commands: std.sync.Channel<Command>, on: viz.acp.Event ->
     let child = std.sys.spawn_io(command, options)?
     defer std.sys.IoChild.abort(move child)
 
-    let client = viz.acp.Client.new(spec.cwd, spec.origin.clone())?
+    let client = acp.Client.new(spec.cwd, spec.origin.clone())?
     let input = std.bytes.Bytes.new()
     loop {
         while commands.try_recv() is .Ok(next) { apply(mut client, next)? }
@@ -53,7 +53,7 @@ pub fn run(spec: Spec, commands: std.sync.Channel<Command>, on: viz.acp.Event ->
     }
 }
 
-priv fn apply(mut client: viz.acp.Client, command: Command) fails { viz.acp.Error } {
+priv fn apply(mut client: acp.Client, command: Command) fails { acp.Error } {
     match command {
         .Cancel => client.cancel()?
         .Choose { id, choice } => client.choose(id, choice)

@@ -4,8 +4,10 @@ Package {
     version: "0.2.0"
     src: "src"
     entry: "viz.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "acp", source: .Path { path: "pkg/acp" }, caps: [] },
+        Dep { name: "discord", source: .Path { path: "pkg/discord" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "jsonrpc", source: .Blood, caps: [] },
         Dep { name: "schedule", source: .Blood, caps: [.Clock] },
         Dep { name: "sql", source: .Blood, caps: [.Clock] },
@@ -13,9 +15,5 @@ Package {
         Dep { name: "time", source: .Blood, caps: [.Fs] },
         Dep { name: "toml", source: .Blood },
     ]
-    grants: [
-        Grant { via: ["http", "tls"], caps: [.Fs] },
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
-    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -1,5 +1,5 @@
 /// An ACP client without I/O: feed it lines from the harness, send what `take_output` returns.
-namespace viz.acp
+namespace acp
 
 /// Something the harness did, in the order it did it.
 @derive(Eq, Show)

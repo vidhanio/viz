@@ -15,7 +15,7 @@ priv fn harness(script: str) -> Spec {
 }
 
 /// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
-priv fn play(script: str, cancel_on: str) -> (str, Vec<str>) needs { std.sys.Process } fails { viz.acp.Error, std.sys.IoError, Exited } {
+priv fn play(script: str, cancel_on: str) -> (str, Vec<str>) needs { std.sys.Process } fails { acp.Error, std.sys.IoError, Exited } {
     let commands = std.sync.Channel.new<Command>(8)
     defer std.sync.Channel.release(move commands)
     let said: Vec<str> = []

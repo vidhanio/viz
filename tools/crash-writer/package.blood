@@ -1,0 +1,10 @@
+/// The process `tools/crash` kills.
+Package {
+    name: "crash_writer"
+    entry: "crash_writer.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "viz", source: .Path { path: "../.." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] },
+    ]
+}

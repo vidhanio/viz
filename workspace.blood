@@ -1,0 +1,9 @@
+/// viz, and the libraries it needed that know nothing about it.
+Workspace {
+    members: [".", "pkg/*", "tools/*"]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

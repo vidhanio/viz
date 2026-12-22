@@ -1,4 +1,4 @@
-namespace viz.acp
+namespace acp
 
 priv const INITIALIZED: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"auth":{}}}}"#
 

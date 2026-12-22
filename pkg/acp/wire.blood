@@ -1,5 +1,5 @@
 /// The slice of the Agent Client Protocol viz speaks, as JSON shapes.
-namespace viz.acp
+namespace acp
 
 @derive(Copy, std.Json)
 priv struct FormCapability {}
