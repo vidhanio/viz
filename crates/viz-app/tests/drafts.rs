@@ -102,6 +102,32 @@ fn edits_bump_revision_and_preserve_attachments() {
 }
 
 #[test]
+fn attachment_edits_do_not_mark_a_saved_draft_dirty() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = StateRoot::new(Some(directory.path().to_owned())).expect("state root");
+    let thread = thread_target("local", 1);
+    let mut drafts = Drafts::new();
+    let _text = drafts.set_text(&thread, "persisted");
+    drafts.save(&state).expect("save text");
+    let file =
+        Drafts::path_for(&state).join("thread-local-thr_01900000-0000-7000-8000-000000000001.json");
+    let saved = std::fs::read_to_string(&file).expect("saved draft");
+    let _attach = drafts.add_attachment(&thread, attachment("a.txt"));
+    assert!(
+        !drafts.is_dirty(),
+        "memory-only attachments must not mark the persisted text dirty"
+    );
+    drafts.save(&state).expect("no-op save");
+    assert_eq!(std::fs::read_to_string(&file).expect("draft"), saved);
+    let _removed = drafts
+        .remove_attachment(&thread, 0)
+        .expect("attachment removed");
+    assert!(!drafts.is_dirty());
+    let _edited = drafts.set_text(&thread, "persisted again");
+    assert!(drafts.is_dirty(), "text edits still mark the draft dirty");
+}
+
+#[test]
 fn new_draft_targets_share_the_same_attachment_edit_api() {
     let mut drafts = Drafts::new();
     let env = DraftTarget::New(EnvId::local());
@@ -298,7 +324,7 @@ fn attachment_only_drafts_are_never_written_to_disk() {
     let mut drafts = Drafts::new();
     let _attached = drafts.add_attachment(&thread, attachment("clipboard.png"));
     assert!(drafts.has_draft(&thread));
-    assert!(drafts.is_dirty());
+    assert!(!drafts.is_dirty());
     drafts.save(&state).expect("save");
     assert!(!drafts.is_dirty());
     assert_eq!(drafts.attachments(&thread).len(), 1);
@@ -306,9 +332,7 @@ fn attachment_only_drafts_are_never_written_to_disk() {
     assert!(!loaded.has_draft(&thread));
     assert!(loaded.is_empty());
     assert!(
-        !Drafts::path_for(&state)
-            .join("thread-local-thr_01900000-0000-7000-8000-000000000001.json")
-            .exists(),
+        !Drafts::path_for(&state).exists(),
         "attachment-only drafts create no JSON file"
     );
 }

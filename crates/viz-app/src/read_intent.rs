@@ -13,21 +13,9 @@ pub enum ReadIntent {
 }
 
 impl ReadIntent {
-    /// Resets state for a genuine focus change to a new visit.
-    pub const fn on_focus_change(&mut self) {
-        *self = Self::Fresh;
-    }
-
     /// Marks the active visit explicitly unread by the user.
     pub const fn mark_manual_unread(&mut self) {
         *self = Self::ManuallyUnread;
-    }
-
-    /// Clears explicit manual-unread state when the user marks the thread read.
-    pub const fn clear_manual_unread(&mut self) {
-        if matches!(self, Self::ManuallyUnread) {
-            *self = Self::Fresh;
-        }
     }
 
     /// Re-arms automatic read clearing after an observed read transition,
@@ -38,11 +26,9 @@ impl ReadIntent {
         }
     }
 
-    /// Clears both attempt and manual-unread state after a confirmed read.
+    /// Resets focus-scoped state after a confirmed read or focus change.
     pub const fn mark_read(&mut self) {
-        if matches!(self, Self::ManuallyUnread | Self::AutoReadAttempted) {
-            *self = Self::Fresh;
-        }
+        *self = Self::Fresh;
     }
 
     /// Attempts one automatic read for the active visit, returning whether
@@ -84,7 +70,7 @@ mod tests {
         assert!(!intent.begin_auto_read());
         intent.rearm();
         assert_eq!(intent, ReadIntent::ManuallyUnread);
-        intent.clear_manual_unread();
+        intent.mark_read();
         assert_eq!(intent, ReadIntent::Fresh);
         assert!(intent.begin_auto_read());
         intent.mark_read();
@@ -92,9 +78,12 @@ mod tests {
     }
 
     #[test]
-    fn focus_change_resets_even_manual_unread() {
+    fn mark_read_resets_even_manual_unread() {
         let mut intent = ReadIntent::ManuallyUnread;
-        intent.on_focus_change();
+        intent.mark_read();
+        assert_eq!(intent, ReadIntent::Fresh);
+        let mut intent = ReadIntent::AutoReadAttempted;
+        intent.mark_read();
         assert_eq!(intent, ReadIntent::Fresh);
     }
 }

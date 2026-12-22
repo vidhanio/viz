@@ -1,14 +1,15 @@
 //! Per-thread subscription operations owned by the connection task.
 
-use viz_protocol::{EntryCursor, EntryPage, SubscriptionId, ThreadEvent, ThreadId, methods};
+use viz_protocol::{
+    EntryCursor, EntryPage, NoticeLevel, SubscriptionId, ThreadEvent, ThreadId, methods,
+};
 
 use super::{ConnectionTask, PendingSubscribe, Reply, RpcEvent, SubscribeOrigin, WireOp};
 use crate::{
-    client::Notice,
+    client::{Notice, NoticeKind},
     error::Error,
     workspace::{ThreadSync, older_cursor},
 };
-
 impl ConnectionTask {
     #[expect(
         clippy::too_many_arguments,
@@ -257,6 +258,7 @@ impl ConnectionTask {
                 level: *level,
                 message: message.clone(),
                 thread_id: Some(thread_id.clone()),
+                kind: NoticeKind::Message,
             })
         } else {
             None
@@ -270,5 +272,14 @@ impl ConnectionTask {
             let _sent = self.notices.send(notice);
         }
         outcome
+    }
+
+    pub(super) fn note_thread_missing(&self, id: &ThreadId) {
+        let _sent = self.notices.send(Notice {
+            level: NoticeLevel::Warning,
+            message: format!("thread {id} no longer exists"),
+            thread_id: Some(id.clone()),
+            kind: NoticeKind::ThreadMissing,
+        });
     }
 }

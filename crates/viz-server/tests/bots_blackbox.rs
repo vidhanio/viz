@@ -519,7 +519,7 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     await_completion(&client, &keeper, &first.id).await;
     wait_until(Duration::from_secs(10), || {
         let home = keeper_home.clone();
-        let expected = format!("Home turn {}", first.id);
+        let expected = format!("Best-effort bot home snapshot after turn {}", first.id);
         async move { commit_exists(&home, &expected) }
     })
     .await;
@@ -527,7 +527,7 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     await_completion(&client, &keeper, &second.id).await;
     wait_until(Duration::from_secs(10), || {
         let home = keeper_home.clone();
-        let expected = format!("Home turn {}", second.id);
+        let expected = format!("Best-effort bot home snapshot after turn {}", second.id);
         async move { commit_exists(&home, &expected) }
     })
     .await;
@@ -539,11 +539,15 @@ async fn home_commit_ordering_clean_homes_and_failure() {
         .collect();
     let first_commit = entries
         .iter()
-        .find(|(_, subject)| subject == &format!("Home turn {}", first.id))
+        .find(|(_, subject)| {
+            subject == &format!("Best-effort bot home snapshot after turn {}", first.id)
+        })
         .expect("first home commit");
     let second_commit = entries
         .iter()
-        .find(|(_, subject)| subject == &format!("Home turn {}", second.id))
+        .find(|(_, subject)| {
+            subject == &format!("Best-effort bot home snapshot after turn {}", second.id)
+        })
         .expect("second home commit");
     let first_memory = common::git(
         &keeper_home,
@@ -556,12 +560,11 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     assert!(first_memory.contains("one") && !first_memory.contains("two"));
     assert!(second_memory.contains("one") && second_memory.contains("two"));
     assert!(
-        entries
-            .iter()
-            .position(|(_, subject)| subject == &format!("Home turn {}", second.id))
-            < entries
-                .iter()
-                .position(|(_, subject)| subject == &format!("Home turn {}", first.id)),
+        entries.iter().position(|(_, subject)| {
+            subject == &format!("Best-effort bot home snapshot after turn {}", second.id)
+        }) < entries.iter().position(|(_, subject)| {
+            subject == &format!("Best-effort bot home snapshot after turn {}", first.id)
+        }),
         "second commit must be newer than first"
     );
 
@@ -589,7 +592,10 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     let detail = thread_detail(&client, &keeper).await;
     assert_eq!(detail.summary.status, viz_protocol::ThreadStatus::Idle);
     assert!(
-        !commit_exists(&keeper_home, &format!("Home turn {}", blocked.id)),
+        !commit_exists(
+            &keeper_home,
+            &format!("Best-effort bot home snapshot after turn {}", blocked.id)
+        ),
         "blocked turn is not committed when its commit attempt fails"
     );
     fs::remove_file(&fail_hook).expect("remove failing hook");
@@ -597,7 +603,7 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     await_completion(&client, &keeper, &recovered.id).await;
     wait_until(Duration::from_secs(10), || {
         let home = keeper_home.clone();
-        let expected = format!("Home turn {}", recovered.id);
+        let expected = format!("Best-effort bot home snapshot after turn {}", recovered.id);
         async move { commit_exists(&home, &expected) }
     })
     .await;

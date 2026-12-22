@@ -1,4 +1,4 @@
-//! Repository initialization and bot-home commits.
+//! Repository initialization and best-effort bot-home snapshot commits.
 
 use std::path::Path;
 
@@ -18,9 +18,9 @@ impl Repository {
         Self::open(path).await
     }
 
-    /// Commits every change in the checkout, untracked files included, with
-    /// `message`, stopping Git gracefully when `cancel` fires. Returns
-    /// whether a new commit was created.
+    /// Commits every change in the checkout, untracked files included, as a
+    /// best-effort snapshot with `message`, stopping Git gracefully when
+    /// `cancel` fires. Returns whether a new commit was created.
     ///
     /// # Errors
     /// Returns [`Error::Cancelled`] after terminating Git when cancelled, or

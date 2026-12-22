@@ -145,7 +145,6 @@ pub struct Drafts {
     revisions: BTreeMap<DraftTarget, u64>,
     submissions: BTreeMap<DraftTarget, PendingSubmission>,
     dirty: BTreeSet<DraftTarget>,
-    removed: BTreeSet<DraftTarget>,
 }
 
 impl Drafts {
@@ -244,7 +243,7 @@ impl Drafts {
     /// Returns encoding or write errors.
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> Result<(), DraftsError> {
         let root = path.as_ref();
-        if self.dirty.is_empty() && self.removed.is_empty() {
+        if self.dirty.is_empty() {
             return Ok(());
         }
         fs::create_dir_all(root).map_err(|source| DraftsError::Save {
@@ -271,10 +270,6 @@ impl Drafts {
                 remove_draft(&file)?;
             }
             self.dirty.remove(&target);
-        }
-        for target in self.removed.clone() {
-            remove_draft(&draft_path(root, &target))?;
-            self.removed.remove(&target);
         }
         Ok(())
     }
@@ -314,7 +309,7 @@ impl Drafts {
     /// Whether any draft change is pending persistence.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        !self.dirty.is_empty() || !self.removed.is_empty()
+        !self.dirty.is_empty()
     }
 
     /// Iterates over all stored drafts in target order.
@@ -341,17 +336,7 @@ impl Drafts {
     }
 
     fn mark(&mut self, target: &DraftTarget) {
-        let has_text = self
-            .drafts
-            .get(target)
-            .is_some_and(|draft| !draft.text.is_empty());
-        if has_text {
-            self.removed.remove(target);
-            self.dirty.insert(target.clone());
-        } else {
-            self.dirty.remove(target);
-            self.removed.insert(target.clone());
-        }
+        let _inserted = self.dirty.insert(target.clone());
     }
 
     /// Replaces `target`'s draft text, bumping its revision and returning it.
@@ -403,7 +388,6 @@ impl Drafts {
         });
         draft.attachments.push(attachment);
         draft.revision = revision;
-        self.mark(target);
         revision
     }
 
@@ -426,19 +410,22 @@ impl Drafts {
                 self.drafts.remove(target);
             }
         }
-        self.mark(target);
         Some(revision)
     }
 
     /// Discards `target`'s draft (text and attachments), bumps its revision,
     /// and invalidates any pending submission; returns whether a draft existed.
     pub fn clear(&mut self, target: &DraftTarget) -> bool {
+        let had_text = self
+            .drafts
+            .get(target)
+            .is_some_and(|draft| !draft.text.is_empty());
         let existed = self.drafts.remove(target).is_some();
         let pending = self.submissions.remove(target).is_some();
         if existed || pending {
             let _revision = self.next_revision(target);
         }
-        if existed {
+        if had_text {
             self.mark(target);
         }
         existed
@@ -496,8 +483,14 @@ impl Drafts {
             .get(target)
             .is_some_and(|draft| draft.revision == revision);
         if matches {
+            let had_text = self
+                .drafts
+                .get(target)
+                .is_some_and(|draft| !draft.text.is_empty());
             self.drafts.remove(target);
-            self.mark(target);
+            if had_text {
+                self.mark(target);
+            }
         }
         matches
     }

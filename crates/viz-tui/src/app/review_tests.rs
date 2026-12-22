@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crossterm::event::{Event, KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use ratatui::{Terminal, backend::TestBackend};
 use viz_app::{
-    ConnectionStatus, Drafts, Fixture, Workspace,
+    ConnectionStatus, DraftTarget, Drafts, Fixture, Workspace,
     protocol::{
         FileEntry, FileEntryKind, HarnessOption, Knowledge, OptionCategory, OptionChoice,
         OptionKind, Patch, SubscriptionId, ThreadBaseline, ThreadSettings, ThreadStatus,
@@ -18,11 +18,7 @@ use viz_app::{
 
 use super::App;
 use crate::{
-    Effect, Msg,
-    app::Focus,
-    attach::AttachmentMeta,
-    pickers::{DraftTarget, PickerAction},
-    popup::InlinePopup,
+    Effect, Msg, app::Focus, attach::AttachmentMeta, pickers::PickerAction, popup::InlinePopup,
 };
 
 fn fixture_app() -> (Fixture, App) {

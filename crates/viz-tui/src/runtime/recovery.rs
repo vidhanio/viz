@@ -6,7 +6,7 @@ use viz_app::{
     DraftTarget, EnvId, ThreadKey,
     protocol::{TurnId, WaitOutcome, methods},
 };
-use viz_client::Error as ClientError;
+use viz_client::{Error as ClientError, FleetClient};
 
 use super::{Runtime, jobs::Done};
 
@@ -14,16 +14,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
     pub(super) fn spawn_steer_watcher(&mut self, key: ThreadKey, turn_id: TurnId) {
         let fleet = self.fleet.clone();
         self.spawn(async move {
-            let outcome = fleet
-                .call(
-                    &key.env,
-                    methods::ThreadWaitTurn {
-                        id: key.id.clone(),
-                        turn_id: turn_id.clone(),
-                        timeout_ms: None,
-                    },
-                )
-                .await;
+            let outcome = wait_turn(&fleet, &key, &turn_id).await;
             Done::Steer {
                 key,
                 turn_id,
@@ -55,9 +46,12 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 WaitOutcome::Completed { .. }
                 | WaitOutcome::WaitingQuestion { .. }
                 | WaitOutcome::Timeout,
-            )
-            | Err(_) => {
+            ) => {
                 let _removed = self.pending_steers.remove(key);
+            }
+            Err(error) => {
+                let _removed = self.pending_steers.remove(key);
+                self.app.notice = format!("steer status unknown: {error}");
             }
         }
     }
@@ -68,7 +62,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         let merged = merge_new_thread_draft(&existing, text);
         if merged != existing {
             let _revision = self.drafts.set_text(&target, merged.clone());
-            self.persist_now();
+            self.flush_drafts();
         }
         if self.app.active().is_none() && &self.app.env == env {
             if self.app.composing_local_command() {
@@ -78,6 +72,34 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             } else {
                 self.restore();
             }
+        }
+    }
+}
+
+async fn wait_turn(
+    fleet: &FleetClient,
+    key: &ThreadKey,
+    turn_id: &TurnId,
+) -> Result<WaitOutcome, ClientError> {
+    loop {
+        let result = fleet
+            .call(
+                &key.env,
+                methods::ThreadWaitTurn {
+                    id: key.id.clone(),
+                    turn_id: turn_id.clone(),
+                    timeout_ms: None,
+                },
+            )
+            .await;
+        match result {
+            Err(error) if error.is_disconnected() => {
+                let _hello = fleet.wait_connected(&key.env).await?;
+            }
+            Err(error) if error.is_not_found() => {
+                return Ok(WaitOutcome::Discarded { error: None });
+            }
+            other => return other,
         }
     }
 }

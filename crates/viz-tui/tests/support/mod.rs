@@ -339,6 +339,23 @@ impl TestDaemon {
             server.shutdown().await;
         }
     }
+
+    pub async fn restart(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
+        let server = Server::start(Some(&self.config))
+            .await
+            .expect("restart daemon");
+        self.server = Some(server);
+    }
+
+    pub async fn wait_connected(&self) {
+        timeout(PATIENCE, self.client.wait_connected())
+            .await
+            .expect("connect timeout")
+            .expect("connected");
+    }
 }
 
 impl Drop for TestDaemon {

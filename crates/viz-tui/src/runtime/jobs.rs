@@ -84,11 +84,17 @@ pub(super) struct LaunchSpec {
     pub cwd: LaunchCwd,
     pub title: Option<String>,
     pub worktree_branch: Option<String>,
-    pub thread_id: Option<ThreadId>,
-    pub turn_id: Option<TurnId>,
     pub prompt: Option<String>,
+    pub submission: Option<SubmissionCapture>,
+}
+
+/// Draft submission fields captured for a launch retry.
+pub(super) struct SubmissionCapture {
+    pub thread_id: ThreadId,
+    pub turn_id: TurnId,
+    pub prompt: String,
     pub attachments: Vec<AttachmentInput>,
-    pub revision: Option<u64>,
+    pub revision: u64,
 }
 
 impl LaunchSpec {
@@ -99,11 +105,8 @@ impl LaunchSpec {
             cwd: LaunchCwd::Auto,
             title: None,
             worktree_branch: None,
-            thread_id: None,
-            turn_id: None,
             prompt: None,
-            attachments: Vec::new(),
-            revision: None,
+            submission: None,
         }
     }
 }
@@ -158,13 +161,15 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                         continue;
                     };
                     let revision = submission.revision;
-                    let thread_id = Some(self.launch_ids.entry(env.clone()).or_default().clone());
+                    let thread_id = self.launch_ids.entry(env.clone()).or_default().clone();
                     let mut spec = LaunchSpec::new(env, origin);
-                    spec.thread_id = thread_id;
-                    spec.turn_id = Some(submission.turn_id);
-                    spec.prompt = Some(submission.text);
-                    spec.attachments = submission.attachments;
-                    spec.revision = Some(revision);
+                    spec.submission = Some(SubmissionCapture {
+                        thread_id,
+                        turn_id: submission.turn_id,
+                        prompt: submission.text,
+                        attachments: submission.attachments,
+                        revision,
+                    });
                     self.launch(spec)?;
                 }
                 Effect::Answer(key, request_id, answer) => {
@@ -268,7 +273,9 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                                 not_found: true,
                             })?;
                         }
-                        self.app.notice = format!("open thread: {error}");
+                        if !matches!(&error, ClientError::ThreadNotOpen(_)) {
+                            self.app.notice = format!("open thread: {error}");
+                        }
                     }
                 }
                 Err(error) => {
@@ -294,7 +301,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     if self.app.active() == Some(&key) {
                         self.restore();
                     }
-                    self.persist_now();
+                    self.flush_drafts();
                 }
                 self.flush_drafts_if_dirty();
                 if let Some(turn_id) = steering {
@@ -327,7 +334,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                                 .drafts
                                 .ack_submission(&DraftTarget::New(env.clone()), revision)
                         {
-                            self.persist_now();
+                            self.flush_drafts();
                         }
                         if revision.is_some() {
                             let _removed = self.launch_ids.remove(&env);
@@ -463,9 +470,18 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         reason = "one launch resolves cwd, settings, wait-for-connect, and the async request"
     )]
     pub(super) fn launch(&mut self, spec: LaunchSpec) -> Result<()> {
+        let LaunchSpec {
+            env,
+            origin,
+            cwd,
+            title,
+            worktree_branch,
+            prompt,
+            submission,
+        } = spec;
         let state = self.fleet.state();
-        let resolved = match &spec.cwd {
-            LaunchCwd::Auto => launch_target(&self.app, &state, &spec.env),
+        let resolved = match &cwd {
+            LaunchCwd::Auto => launch_target(&self.app, &state, &env),
             LaunchCwd::Explicit(cwd) => {
                 let fallback = self
                     .app
@@ -479,38 +495,46 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             Ok(target) => target,
             Err(error) => {
                 let _quit = self.dispatch(Msg::Launched {
-                    env: spec.env,
-                    origin: spec.origin,
+                    env,
+                    origin,
                     result: Err(error),
                 })?;
                 return Ok(());
             }
         };
-        let (harness, settings) = self.app.launch_settings(&spec.env, fallback_harness);
+        let (harness, settings) = self.app.launch_settings(&env, fallback_harness);
+        let (thread_id, turn_id, prompt, attachments, revision) = match submission {
+            Some(capture) => (
+                Some(capture.thread_id),
+                Some(capture.turn_id),
+                Some(capture.prompt),
+                capture.attachments,
+                Some(capture.revision),
+            ),
+            None => (None, None, prompt, Vec::new(), None),
+        };
+        let wait = origin == LaunchOrigin::Startup;
         let fleet = self.fleet.clone();
-        let wait = spec.origin == LaunchOrigin::Startup;
         self.spawn(async move {
-            let env = spec.env;
-            let origin = spec.origin;
             if wait && let Err(error) = fleet.wait_connected(&env).await {
                 return Done::Launched {
                     env,
                     origin,
                     key: Err(error.to_string()),
-                    revision: spec.revision,
+                    revision,
                 };
             }
             let request = methods::ThreadLaunch {
                 cwd,
                 parent: None,
-                thread_id: spec.thread_id,
-                turn_id: spec.turn_id,
-                title: spec.title,
-                worktree_branch: spec.worktree_branch,
+                thread_id,
+                turn_id,
+                title,
+                worktree_branch,
                 harness,
                 settings,
-                prompt: spec.prompt,
-                attachments: spec.attachments,
+                prompt,
+                attachments,
             };
             let key = fleet
                 .call(&env, request)
@@ -521,7 +545,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 env,
                 origin,
                 key,
-                revision: spec.revision,
+                revision,
             }
         });
         Ok(())

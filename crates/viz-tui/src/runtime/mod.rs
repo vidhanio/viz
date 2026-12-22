@@ -26,7 +26,7 @@ use viz_app::{
     DraftTarget, Drafts, EnvId, ThreadKey,
     protocol::{AttachmentInput, ThreadId, TurnId},
 };
-use viz_client::FleetClient;
+use viz_client::{FleetClient, NoticeKind};
 use viz_config::StateRoot;
 
 pub use self::startup::{run, run_with, run_with_images};
@@ -152,10 +152,6 @@ impl<B: Backend<Error = io::Error>> Runtime<B> {
             self.flush_drafts();
         }
     }
-
-    fn persist_now(&mut self) {
-        self.flush_drafts();
-    }
 }
 
 impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
@@ -181,7 +177,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 && let Some(merged) = startup::merge_prompt(&existing, &prompt)
             {
                 let _revision = self.drafts.set_text(&target, merged);
-                self.persist_now();
+                self.flush_drafts();
                 if !existing.is_empty() {
                     self.app.notice = "CLI prompt merged with existing draft".into();
                 }
@@ -199,11 +195,11 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         let fresh = !self.drafts.has_draft(&target);
         let merged = if fresh {
             let _revision = self.drafts.set_text(&target, prompt.clone());
-            self.persist_now();
+            self.flush_drafts();
             prompt
         } else if let Some(merged) = startup::merge_prompt(&existing, &prompt) {
             let _revision = self.drafts.set_text(&target, merged.clone());
-            self.persist_now();
+            self.flush_drafts();
             self.app.notice = "CLI prompt merged with existing draft".into();
             merged
         } else {
@@ -275,7 +271,19 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                     LoopEvent::Changed
                 }
                 notice = notices.recv(), if notices_open => match notice {
-                    Ok(notice) => LoopEvent::Notice(Msg::Notice(notice.notice.message)),
+                    Ok(notice) => {
+                        let msg = if notice.notice.kind == NoticeKind::ThreadMissing
+                            && let Some(id) = notice.notice.thread_id
+                        {
+                            Msg::ThreadMissing {
+                                key: ThreadKey::new(notice.env, id),
+                                message: notice.notice.message,
+                            }
+                        } else {
+                            Msg::Notice(notice.notice.message)
+                        };
+                        LoopEvent::Notice(msg)
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         LoopEvent::Notice(Msg::Refresh)
                     }
@@ -375,7 +383,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         for attachment in capture.attachments {
             let _revision = self.drafts.add_attachment(&target, attachment);
         }
-        self.persist_now();
+        self.flush_drafts();
         if self.app.active() == Some(key) {
             self.restore();
         }

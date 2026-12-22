@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use viz_app::{
-    EnvId, ThreadKey,
+    DraftTarget, EnvId, ThreadKey,
     protocol::{
         HarnessCapabilities, HarnessInfo, HarnessOption, HarnessProbeState, Knowledge,
         OptionCategory, OptionChoice, OptionKind, OptionValue, ThreadId, ThreadSettings,
@@ -9,10 +9,9 @@ use viz_app::{
 };
 
 use super::{
-    DraftTarget, NewThreadSettings, PickerAction, attachment_picker_items, effective_harness,
-    effective_model, harness_picker_items, model_option_in, model_picker_items,
-    option_choice_items, option_picker_items, probe_badge, thinking_choices, thinking_option_in,
-    thinking_picker_items,
+    NewThreadSettings, PickerAction, attachment_picker_items, effective_harness, effective_model,
+    harness_picker_items, model_option_in, model_picker_items, option_choice_items,
+    option_picker_items, probe_badge, thinking_choices, thinking_option_in, thinking_picker_items,
 };
 use crate::attach::AttachmentMeta;
 

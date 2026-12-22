@@ -132,4 +132,9 @@ pub enum Msg {
         key: ThreadKey,
         not_found: bool,
     },
+    /// A subscribed thread definitively disappeared from its environment.
+    ThreadMissing {
+        key: ThreadKey,
+        message: String,
+    },
 }

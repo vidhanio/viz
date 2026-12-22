@@ -241,6 +241,10 @@ impl Bots {
         }
     }
 
+    /// Commits the bot home as a best-effort snapshot after `turn_id` ends.
+    ///
+    /// The commit is queued in the background; concurrent or later turns may
+    /// already have changed the home, so it is not a strict per-turn record.
     async fn commit_home(
         &self,
         handle: &str,
@@ -255,9 +259,12 @@ impl Bots {
         else {
             return Ok(());
         };
-        home.commit(&format!("Home turn {turn_id}"), cancel)
-            .await
-            .map_err(|error| Error::bot(handle, format!("committing home: {error}")))?;
+        home.commit(
+            &format!("Best-effort bot home snapshot after turn {turn_id}"),
+            cancel,
+        )
+        .await
+        .map_err(|error| Error::bot(handle, format!("committing home: {error}")))?;
         Ok(())
     }
 

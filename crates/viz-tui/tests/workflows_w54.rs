@@ -523,8 +523,11 @@ async fn rename_archive_unarchive_unread_and_delete_with_confirmation() -> Resul
     app.wait_frame(|frame| frame.text.contains("permanently deletes"))
         .await;
     app.key(KeyCode::Char('y'));
-    app.wait_frame(|frame| frame.text.contains("thread deleted"))
-        .await;
+    app.wait_frame(|frame| {
+        frame.text.contains("Start a thread")
+            && (frame.text.contains("thread deleted") || frame.text.contains("no longer exists"))
+    })
+    .await;
     let keys = daemon.wait_thread_count(0).await;
     assert!(keys.is_empty());
     wait_drafts_empty(&client_config, &key).await;

@@ -11,8 +11,8 @@ use support::{
 };
 use tokio::sync::{mpsc, watch};
 use viz_client::{
-    ConnectionStatus, Endpoint, EnvId, EnvState, FleetState, ThreadKey, ThreadView, Workspace,
-    WorkspaceClient,
+    ConnectionStatus, Endpoint, EnvId, EnvState, FleetState, NoticeKind, ThreadKey, ThreadView,
+    Workspace, WorkspaceClient,
     protocol::{
         EntryData, EntryId, Event, HarnessPresence, Hello, NoticeLevel, PROTOCOL_VERSION, Question,
         Request, RequestId, SubscriptionId, ThreadBaseline, ThreadEvent, ThreadId, ThreadStatus,
@@ -276,6 +276,46 @@ async fn open_thread_while_offline_subscribes_after_reconnect() {
     })
     .await;
     assert!(state.workspace.thread(&thread_id).is_some());
+}
+
+#[tokio::test]
+async fn offline_open_missing_thread_emits_thread_missing_notice() {
+    let existing = ThreadId::new();
+    let missing = ThreadId::new();
+    let mut server = TestServer::start(ServerData::new(sample_thread(existing, "Existing")));
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let mut notices = client.subscribe_notices();
+    let control = server.next_connection().await;
+    drop(control);
+    server.stop().await;
+    wait_for(&client, |state| {
+        matches!(state.connection, ConnectionStatus::Reconnecting { .. })
+    })
+    .await;
+    client
+        .open_thread(missing.clone())
+        .await
+        .expect("offline open is remembered");
+    server.restart();
+    let _control = server.next_connection().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let notice = loop {
+        let notice = tokio::time::timeout_at(deadline, notices.recv())
+            .await
+            .expect("notice before timeout")
+            .expect("notices open");
+        if notice.kind == NoticeKind::ThreadMissing {
+            break notice;
+        }
+    };
+    assert_eq!(notice.thread_id, Some(missing.clone()));
+    assert!(notice.message.contains("no longer exists"));
+    wait_for(&client, |state| {
+        matches!(state.connection, ConnectionStatus::Connected { .. })
+            && state.workspace.thread(&missing).is_none()
+    })
+    .await;
 }
 
 #[tokio::test]

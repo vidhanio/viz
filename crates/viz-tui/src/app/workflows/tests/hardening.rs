@@ -52,6 +52,36 @@ fn delete_confirmation_requires_explicit_unmodified_press() {
 }
 
 #[test]
+fn thread_missing_closes_pending_tab_and_clears_its_draft() {
+    let (fixture, mut app) = fixture_app();
+    let missing = ThreadKey::new(fixture.local_env.clone(), ThreadId::new());
+    let effects = app.reduce(Msg::Open(missing.clone()), &fixture.fleet);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Open(key) if key == &missing))
+    );
+    assert!(app.tabs.contains(&missing));
+    let effects = app.reduce(
+        Msg::ThreadMissing {
+            key: missing.clone(),
+            message: "thread missing".into(),
+        },
+        &fixture.fleet,
+    );
+    assert!(!app.tabs.contains(&missing));
+    assert_eq!(app.notice, "thread missing");
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::ClearDraft { key } if key == &missing
+    )));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Close(key) if key == &missing
+    )));
+}
+
+#[test]
 fn delete_confirmation_buttons_are_clickable_and_warn_about_ignored_files() {
     let (fixture, mut app) = fixture_app();
     let _ignored = app.action(Action::DeleteThread, &fixture.fleet);

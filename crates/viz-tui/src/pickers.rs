@@ -3,9 +3,8 @@
 
 use std::collections::BTreeMap;
 
-pub use viz_app::DraftTarget;
 use viz_app::{
-    EnvId,
+    DraftTarget, EnvId,
     protocol::{
         HarnessInfo, HarnessOption, HarnessProbeState, Knowledge, OptionChoice, OptionKind,
         OptionValue, ThreadSettings,

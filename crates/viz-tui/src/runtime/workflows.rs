@@ -5,7 +5,7 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
     DraftTarget, EnvId, ThreadKey,
-    protocol::{EntryId, GitTarget, Patch, ThreadDeleted, methods},
+    protocol::{EntryId, GitTarget, Patch, methods},
 };
 
 use super::{Runtime, jobs::Done};
@@ -166,22 +166,10 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
     pub(super) fn delete_thread(&mut self, key: ThreadKey) {
         let fleet = self.fleet.clone();
         self.spawn(async move {
-            let request = methods::ThreadDelete { id: key.id.clone() };
-            let result = match fleet.call(&key.env, request.clone()).await {
-                Ok(outcome) => Ok(outcome),
-                Err(error) if error.is_disconnected() => {
-                    if let Err(error) = fleet.wait_connected(&key.env).await {
-                        Err(error.to_string())
-                    } else {
-                        match fleet.call(&key.env, request).await {
-                            Ok(outcome) => Ok(outcome),
-                            Err(error) if error.is_not_found() => Ok(ThreadDeleted::NoWorktree),
-                            Err(error) => Err(error.to_string()),
-                        }
-                    }
-                }
-                Err(error) => Err(error.to_string()),
-            };
+            let result = fleet
+                .call(&key.env, methods::ThreadDelete { id: key.id.clone() })
+                .await
+                .map_err(|error| error.to_string());
             Done::Msg(Msg::ThreadDeleted { key, result })
         });
     }
@@ -212,7 +200,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     pub(super) fn clear_draft(&mut self, key: &ThreadKey) {
         if self.drafts.clear(&DraftTarget::Thread(key.clone())) {
-            self.persist_now();
+            self.flush_drafts();
         }
     }
 

@@ -151,7 +151,7 @@ fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
             && worktree_branch.as_deref() == Some("feature/x")
     ));
 
-    let target = crate::pickers::DraftTarget::New(fixture.local_env.clone());
+    let target = viz_app::DraftTarget::New(fixture.local_env.clone());
     let _effects = app.dispatch_picker_action(
         crate::pickers::PickerAction::ChooseModel {
             target,

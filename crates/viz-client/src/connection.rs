@@ -16,7 +16,7 @@ use viz_protocol::{
 use viz_rpc::Client;
 
 use crate::{
-    client::{ClientState, ConnectionStatus, LiveConnection, Notice, ThreadOpenBatch},
+    client::{ClientState, ConnectionStatus, LiveConnection, Notice, NoticeKind, ThreadOpenBatch},
     error::{Error, Result},
     link::{Link, LinkEvent},
     workspace::{ThreadSync, ThreadView, Workspace},
@@ -435,6 +435,7 @@ impl ConnectionTask {
                 if not_found {
                     self.open_threads.remove(&id);
                 }
+                let waiter_count = pending.waiters.len();
                 match pending.origin {
                     SubscribeOrigin::Open => {
                         self.unload_failed_thread(&id, not_found);
@@ -454,7 +455,7 @@ impl ConnectionTask {
                         if !closed {
                             self.unload_failed_thread(&id, not_found);
                             self.publish();
-                            self.note_recovery_failure(&id, &error, not_found);
+                            self.note_recovery_failure(&id, &error, not_found, waiter_count);
                         }
                         let error = Error::from(error);
                         for waiter in pending.waiters {
@@ -471,14 +472,25 @@ impl ConnectionTask {
         }
     }
 
-    fn note_recovery_failure(&self, id: &ThreadId, error: &viz_rpc::Error, not_found: bool) {
-        if !not_found {
-            let _sent = self.notices.send(Notice {
-                level: NoticeLevel::Warning,
-                message: format!("resubscribing thread {id} failed: {error}"),
-                thread_id: Some(id.clone()),
-            });
+    fn note_recovery_failure(
+        &self,
+        id: &ThreadId,
+        error: &viz_rpc::Error,
+        not_found: bool,
+        waiter_count: usize,
+    ) {
+        if not_found {
+            if waiter_count == 0 {
+                self.note_thread_missing(id);
+            }
+            return;
         }
+        let _sent = self.notices.send(Notice {
+            level: NoticeLevel::Warning,
+            message: format!("resubscribing thread {id} failed: {error}"),
+            thread_id: Some(id.clone()),
+            kind: NoticeKind::Message,
+        });
     }
 
     fn unload_failed_thread(&mut self, id: &ThreadId, not_found: bool) {

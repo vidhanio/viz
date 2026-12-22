@@ -21,12 +21,24 @@ use crate::{
 const NOTICE_CAPACITY: usize = 64;
 const DEFAULT_PAGE_SIZE: u32 = 100;
 
-/// Out-of-band server notice forwarded to interested frontends.
+/// Nature of an out-of-band client notice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// A general server or runtime message to surface to the user.
+    #[default]
+    Message,
+    /// A desired thread subscription definitively failed because the thread
+    /// no longer exists.
+    ThreadMissing,
+}
+
+/// Out-of-band notice forwarded to interested frontends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub level: NoticeLevel,
     pub message: String,
     pub thread_id: Option<ThreadId>,
+    pub kind: NoticeKind,
 }
 
 /// One prompt submission to a thread. Create it once per prompt and resend

@@ -61,7 +61,8 @@ impl BotHome {
         Ok(sections.join("\n\n"))
     }
 
-    /// Commits every home change when `.git` exists.
+    /// Commits the current home checkout as a best-effort snapshot when
+    /// `.git` exists.
     pub(super) async fn commit(
         &self,
         message: &str,

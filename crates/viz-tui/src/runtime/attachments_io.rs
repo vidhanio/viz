@@ -73,7 +73,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                     let _invalidated = self.launch_ids.remove(env);
                 }
                 let _revision = self.drafts.add_attachment(target, input);
-                self.persist_now();
+                self.flush_drafts();
                 if self.target_is_current(target) {
                     self.sync_attachments_to_app();
                 }
@@ -95,7 +95,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             let _invalidated = self.launch_ids.remove(env);
         }
         if revision.is_some() {
-            self.persist_now();
+            self.flush_drafts();
             if self.target_is_current(target) {
                 self.sync_attachments_to_app();
             }

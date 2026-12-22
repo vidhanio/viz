@@ -450,6 +450,9 @@ impl App {
                     self.tabs.resolve_pending(&key);
                 }
             }
+            Msg::ThreadMissing { key, message } => {
+                return self.thread_missing(&key, &message, fleet);
+            }
             Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.notice.clear();
                 return self.key(key, fleet);

@@ -80,7 +80,7 @@ impl App {
         if next {
             self.read_intent.mark_manual_unread();
         } else {
-            self.read_intent.clear_manual_unread();
+            self.read_intent.mark_read();
         }
         vec![Effect::UpdateMetadata {
             key,

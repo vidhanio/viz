@@ -7,7 +7,7 @@ use base64::Engine as _;
 use crossterm::event::{Event, KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use ratatui::{Terminal, backend::TestBackend};
 use viz_app::{
-    Drafts, Fixture,
+    DraftTarget, Drafts, Fixture,
     protocol::{AttachmentInput, FileEntry, FileEntryKind, OptionValue, Patch, ThreadSettings},
     theme::{Appearance, Scheme},
 };
@@ -17,7 +17,7 @@ use crate::{
     Effect, Msg,
     attach::AttachmentMeta,
     dialog::Dialog,
-    pickers::{DraftTarget, NewThreadSettings, PickerAction},
+    pickers::{NewThreadSettings, PickerAction},
     popup::InlinePopup,
 };
 

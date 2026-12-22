@@ -37,7 +37,7 @@ impl App {
         self.dismissed_popup = None;
         let mut effects = vec![Effect::Restore];
         if previous != active.as_ref() {
-            self.read_intent.on_focus_change();
+            self.read_intent.mark_read();
             if let Some(key) = &active {
                 self.clear_unread_on_focus(key, fleet, &mut effects);
             }
@@ -172,6 +172,21 @@ impl App {
             effects.extend(self.switched(Some(key), fleet));
         }
         effects.push(Effect::Close(key.clone()));
+        effects
+    }
+
+    pub(crate) fn thread_missing(
+        &mut self,
+        key: &ThreadKey,
+        message: &str,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        message.clone_into(&mut self.notice);
+        self.tabs.resolve_pending(key);
+        let mut effects = vec![Effect::ClearDraft { key: key.clone() }];
+        if self.tabs.contains(key) {
+            effects.extend(self.close_tab_by_key(key, fleet));
+        }
         effects
     }
 
