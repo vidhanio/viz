@@ -1,0 +1,66 @@
+/// What clients and the daemon say to each other: one JSON value per line.
+namespace viz.protocol
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Request {
+    Threads
+    Create { cwd: str, harness: str, title: str }
+    Open { thread: i64 }
+    /// With `interrupt`, stops the running turn and runs this once it has stopped.
+    Send { thread: i64, prompt: str, interrupt: bool }
+    Stop { thread: i64 }
+    /// Answers a question. No `answer` declines it.
+    Answer { thread: i64, question: u64, answer: Option<str> }
+    Rename { thread: i64, title: str }
+    Archive { thread: i64, archived: bool }
+    Delete { thread: i64 }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum Reply {
+    Done
+    Threads { threads: Vec<viz.store.Thread> }
+    Created { thread: i64 }
+    Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
+    Refused { why: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PastTurn { pub turn: viz.store.Turn, pub entries: Vec<viz.transcript.Entry> }
+
+/// Something a harness asked its owner. `id` is unique within the thread's running turn.
+@derive(Eq, Show, std.Json)
+pub struct Question { pub id: u64, pub text: str, pub kind: QuestionKind }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum QuestionKind {
+    /// Answer with the id of a choice.
+    Choice { choices: Vec<acp.Choice> }
+    /// Answer with a JSON object that fits the schema.
+    Form { schema: str }
+}
+
+/// Something changed. Applying every update to an opened thread keeps it current.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "changed", rename_all: "snake_case")
+pub enum Update {
+    Thread { thread: viz.store.Thread }
+    Deleted { thread: i64 }
+    Turn { thread: i64, turn: viz.store.Turn }
+    /// The entry at `place` in the turn is now this.
+    Entry { thread: i64, turn: i64, place: u64, entry: viz.transcript.Entry }
+    Questions { thread: i64, questions: Vec<Question> }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Call { pub id: u64, pub request: Request }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Message {
+    Reply { id: u64, reply: Reply }
+    Update { update: Update }
+}

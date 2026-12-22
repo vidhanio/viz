@@ -20,6 +20,7 @@ priv enum Act {
 }
 
 /// `forgetful` plants a bug: the prompt waiting behind an interrupted turn is dropped.
+@derive(Copy)
 priv struct Lanes { forgetful: bool }
 
 priv fn World.obey(mut w: World, order: Option<Order>) {

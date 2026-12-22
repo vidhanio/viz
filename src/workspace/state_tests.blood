@@ -1,0 +1,135 @@
+namespace viz.workspace
+
+/// A workspace with one thread, and that thread's id.
+priv fn begin() -> (Workspace, i64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    viz.store.migrate()?
+    let w = Workspace.new([Harness { name: "claude", command: ["claude-acp"] }])
+    let made = w.handle(.Create { cwd: "/r", harness: "claude", title: "t" }, 1)?
+    assert made is .Created { .. }
+    let id: i64 = match made { .Created { thread } => thread, _ => 0 }
+    let _ = w.take_updates()
+    (w, id)
+}
+
+/// Sends a prompt and returns the turn it started, or 0 if it started none.
+priv fn send(mut w: Workspace, thread: i64, prompt: str, interrupt: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt }, 2)?
+    started(w.take_effects())
+}
+
+priv fn started(effects: [Effect]) -> i64 {
+    for effect in effects { if effect is .Start { turn, .. } { return turn } }
+    0
+}
+
+priv fn cancels(effects: [Effect]) -> u64 {
+    let n: u64 = 0
+    for effect in effects { if effect is .Tell { command: .Cancel, .. } { n += 1 } }
+    n
+}
+
+test "an interrupting prompt starts only once the running turn has ended" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let first = send(mut w, thread, "one", false)?
+        let _ = w.handle(.Send { thread, prompt: "two", interrupt: true }, 3)?
+        let effects = w.take_effects()
+        assert cancels(effects) == 1
+        assert started(effects) == 0
+        w.ended(first, .Cancelled, 4)?
+        let second = started(w.take_effects())
+        assert second > first
+        let turns = viz.store.turns(thread, .None, 10)?
+        assert [t.status.clone() for t in turns] == ["cancelled", "running"]
+        assert turns[1].prompt == "two"
+    }
+}
+
+test "a busy thread refuses a prompt and stores nothing" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let _ = send(mut w, thread, "one", false)?
+        assert w.handle(.Send { thread, prompt: "two", interrupt: false }, 3)? is .Refused { .. }
+        assert viz.store.turns(thread, .None, 10)?.len() == 1
+    }
+}
+
+test "opening a running thread shows words that aren't stored yet" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        w.heard(turn, .Text("hel"))?
+        w.heard(turn, .Text("lo"))?
+        assert viz.store.entries(turn)?.is_empty()
+        let opened = w.handle(.Open { thread }, 3)?
+        let shown: Vec<viz.transcript.Entry> = match opened {
+            .Opened { turns, .. } => turns[0].entries.clone()
+            _ => []
+        }
+        assert shown == [.Text { text: "hello" }]
+    }
+}
+
+test "everything said is stored once the turn ends, however it ended" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        w.heard(turn, .Text("a"))?
+        w.heard(turn, .Tool { id: "1", title: .Some("Read"), status: .Some("pending") })?
+        w.heard(turn, .Text("b"))?
+        w.heard(turn, .Tool { id: "1", title: .None, status: .Some("completed") })?
+        w.ended(turn, .Failed { error: "harness exited" }, 3)?
+        assert viz.store.entries(turn)? == [
+            .Text { text: "a" }, .Tool { id: "1", title: "Read", status: "completed" }, .Text { text: "b" },
+        ]
+    }
+}
+
+test "clients hear a streamed entry once per round, whole" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        let _ = w.take_updates()
+        for part in ["a", "b", "c"] { w.heard(turn, .Text(part.clone()))? }
+        assert w.take_updates() == [.Entry { thread, turn, place: 0, entry: .Text { text: "abc" } }]
+        assert w.take_updates().is_empty()
+    }
+}
+
+test "an answer reaches the harness once" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        w.heard(turn, .Permission { id: .Int(7), title: "Run ls?", choices: [] })?
+        let answer = viz.protocol.Request.Answer { thread, question: 1, answer: .Some("allow") }
+        assert w.handle(answer, 3)? == .Done
+        let effects = w.take_effects()
+        assert effects.len() == 1
+        assert effects[0] is .Tell { command: .Choose { choice: .Some("allow"), .. }, .. }
+        assert w.handle(answer, 3)? is .Refused { .. }
+    }
+}
+
+test "the next turn resumes the harness's session" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "one", false)?
+        w.heard(turn, .Ready { session: "abc" })?
+        w.ended(turn, .Completed, 3)?
+        let _ = w.handle(.Send { thread, prompt: "two", interrupt: false }, 4)?
+        let effects = w.take_effects()
+        assert effects.len() == 1
+        assert effects[0] is .Start { spec, .. } && spec.origin == .Resume("abc")
+    }
+}
+
+test "a running thread can't be deleted" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "one", false)?
+        assert w.handle(.Delete { thread }, 3)? is .Refused { .. }
+        w.ended(turn, .Completed, 3)?
+        assert w.handle(.Delete { thread }, 4)? == .Done
+        assert viz.store.thread(thread)? is .None
+    }
+}

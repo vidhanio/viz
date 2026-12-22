@@ -11,6 +11,7 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
   Plant a bug and watch the check catch it before trusting it.
 - A crash marks a running turn interrupted and the owner retries. Don't build recovery for anything rarer.
 - Search `blood map --sig 'std.*word*'` and `blood guide packages` before writing a helper.
+- Never name a source file `workspace.blood` or `package.blood`: Blood silently skips it.
 - Never touch `~/.local/state/viz` or a running viz.
 
 ## Tools
