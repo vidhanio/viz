@@ -1,0 +1,116 @@
+/// The TOML config as parsed and as loaded: harnesses, bots, secrets, instructions and schedules.
+namespace viz.config
+
+/// One problem with the config, already formatted as a single line.
+@derive(Eq)
+pub struct Error {
+    pub message: str
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message)
+    }
+}
+
+/// Where a secret lives. Parsing records the source; loading reads it.
+@derive(Eq, Show)
+pub enum Secret {
+    File(str)
+    Env(str)
+}
+
+/// A bot's instructions: inline text, or a file read when the config loads.
+@derive(Eq, Show)
+pub enum Instructions {
+    Text(str)
+    File(str)
+}
+
+/// One scheduled prompt for a bot.
+@derive(Eq, Show)
+pub struct Schedule {
+    pub name: str
+    pub cron: str
+    pub prompt: str
+}
+
+/// A Discord connector before its secret is read.
+@derive(Eq, Show)
+pub struct DiscordSpec {
+    pub token: Secret
+    pub owner: str
+}
+
+/// A harness before its secrets are read.
+@derive(Eq, Show)
+pub struct HarnessSpec {
+    pub command: Vec<str>
+    pub env: Map<str, Secret>
+}
+
+/// A bot before its secrets and instructions are read.
+@derive(Eq, Show)
+pub struct BotSpec {
+    pub name: str
+    pub harness: str
+    pub instructions: Option<Instructions>
+    pub discord: Option<DiscordSpec>
+    pub schedule: Vec<Schedule>
+}
+
+/// What `parse` returns: the config with secrets and files still unread.
+@derive(Eq, Show)
+pub struct File {
+    pub default_harness: Option<str>
+    pub harnesses: Map<str, HarnessSpec>
+    pub bots: Vec<BotSpec>
+}
+
+/// A harness ready to launch.
+pub struct Harness {
+    pub command: Vec<str>
+    pub env: Map<str, std.Redacted<str>>
+}
+
+impl std.Show for Harness {
+    fn show(x: Self, mut s: str) {
+        s.push("Harness { command: ${x.command}, env: ${x.env} }")
+    }
+}
+
+/// A bot ready to run: secrets read, instructions loaded, connectors built.
+pub struct Bot {
+    pub name: str
+    pub harness: str
+    pub instructions: Option<str>
+    pub connectors: Vec<viz.connector.Config>
+    pub schedule: Vec<Schedule>
+    /// Why this bot could not be fully loaded, if anything.
+    pub problem: Option<str>
+}
+
+impl std.Show for Bot {
+    fn show(x: Self, mut s: str) {
+        s.push("Bot { name: ${x.name}, harness: ${x.harness}, instructions: ${x.instructions}, schedule: ${x.schedule}, problem: ${x.problem}, connectors: [")
+        let first: bool = true
+        for connector in x.connectors {
+            if !first { s.push(", ") }
+            first = false
+            match connector {
+                viz.connector.Config.Discord(d) => {
+                    s.push("Discord { token: ${d.token}, owner: ${d.owner} }")
+                }
+            }
+        }
+        s.push("] }")
+    }
+}
+
+/// The loaded config: everything resolved except what individual bots could not read.
+@derive(Show)
+pub struct Config {
+    pub default_harness: Option<str>
+    pub harnesses: Map<str, Harness>
+    pub bots: Vec<Bot>
+}

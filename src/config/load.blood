@@ -1,0 +1,157 @@
+/// Loads the config file, reading secrets and instruction files.
+namespace viz.config
+
+/// Reads `path` (a missing file is an empty config), resolves secrets and `~/` against `home`,
+/// and reads instruction files. A bot whose secret or instructions fail keeps its problem as text.
+pub fn load(path: str, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" },
+    }
+    let text: str = if exists {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" },
+            std.Malformed { .. } => fail Error { message: "${path}: not valid UTF-8" },
+        }
+    } else {
+        ""
+    }
+    let file = parse(text)?
+    resolve_file(move file, home)?
+}
+
+priv fn resolve_file(move file: File, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let File { default_harness, harnesses, bots } = move file
+    let harnesses = resolve_harnesses(move harnesses, home)?
+    let bots = resolve_bots(move bots, home)
+    Config { default_harness, harnesses, bots }
+}
+
+priv fn resolve_harnesses(move specs: Map<str, HarnessSpec>, home: str) -> Map<str, Harness> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let out: Map<str, Harness> = Map.new<str, Harness>()
+    for (name, spec) in move specs.into_entries() {
+        let HarnessSpec { command, env } = move spec
+        let resolved_env: Map<str, std.Redacted<str>> = Map.new<str, std.Redacted<str>>()
+        for (key, secret) in move env.into_entries() {
+            let location = "harnesses.${name}.env.${key}"
+            let value = resolve_secret(move secret, home, location)?
+            resolved_env.insert(key, value)
+        }
+        out.insert(name, Harness { command, env: resolved_env })
+    }
+    out
+}
+
+priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Bot> = Vec.with_capacity(specs.len())
+    for spec in move specs {
+        let BotSpec { name, harness, instructions, discord, schedule } = move spec
+        let problems: Vec<str> = []
+        let instructions: Option<str> = match move instructions {
+            .None => .None,
+            .Some(spec) => {
+                let location = "bots.${name}.instructions"
+                try {
+                    .Some(resolve_instructions(move spec, home, location)?)
+                } catch {
+                    Error { message } => {
+                        problems.push(message)
+                        .None
+                    }
+                }
+            },
+        }
+        let connectors: Vec<viz.connector.Config> = []
+        match move discord {
+            .None => (),
+            .Some(spec) => {
+                let DiscordSpec { token, owner } = move spec
+                let location = "bots.${name}.discord.token"
+                let token: Option<std.Redacted<str>> = try {
+                    .Some(resolve_secret(move token, home, location)?)
+                } catch {
+                    Error { message } => {
+                        problems.push(message)
+                        .None
+                    }
+                }
+                match move token {
+                    .Some(token) => connectors.push(viz.connector.Config.Discord(viz.connector.discord.Config { token, owner })),
+                    .None => (),
+                }
+            },
+        }
+        let problem: Option<str> = if problems.is_empty() {
+            .None
+        } else {
+            .Some(std.text.join(problems, "; "))
+        }
+        out.push(Bot { name, harness, instructions, connectors, schedule, problem })
+    }
+    out
+}
+
+priv fn resolve_instructions(move instructions: Instructions, home: str, location: str) -> str needs { std.sys.Fs } fails { Error } {
+    match move instructions {
+        .Text(text) => text,
+        .File(raw) => {
+            let file_path = expand_home(raw, home)
+            try {
+                std.sys.Fs.read_text(file_path)?
+            } catch {
+                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" },
+                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" },
+            }
+        },
+    }
+}
+
+priv fn resolve_secret(move secret: Secret, home: str, location: str) -> std.Redacted<str> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let raw: str = match move secret {
+        .File(raw_path) => {
+            let file_path = expand_home(raw_path, home)
+            try {
+                std.sys.Fs.read_text(file_path)?
+            } catch {
+                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" },
+                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" },
+            }
+        },
+        .Env(name) => {
+            let found: Option<str> = std.sys.Env.var_strict(name) catch {
+                std.Malformed { .. } => fail Error { message: "${location}: environment variable ${name} is not valid UTF-8" }
+            }
+            match move found {
+                .Some(value) => value,
+                .None => fail Error { message: "${location}: environment variable ${name} is not set" },
+            }
+        },
+    }
+    let value = drop_one_newline(move raw)
+    if value.len == 0u64 {
+        fail Error { message: "${location}: secret is empty" }
+    }
+    std.Redacted.new<str>(value)
+}
+
+priv fn expand_home(path: str, home: str) -> str {
+    if path.starts_with("~/") {
+        let rest: str = path[2..path.len()].clone()
+        std.path.join(home, rest)
+    } else {
+        path.clone()
+    }
+}
+
+/// Drops one trailing `\n`, keeping any others.
+priv fn drop_one_newline(move text: str) -> str {
+    if text.ends_with("\n") {
+        let cut: u64 = text.len() - 1u64
+        text[0..cut].clone()
+    } else {
+        text
+    }
+}

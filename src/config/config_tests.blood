@@ -1,0 +1,545 @@
+namespace viz.config
+
+priv fn parse_error(text: str) -> str {
+    try {
+        let _ = parse(text)?
+        "accepted"
+    } catch {
+        Error { message } => message,
+    }
+}
+
+priv fn parse_error_show(text: str) -> str {
+    try {
+        let _ = parse(text)?
+        "accepted"
+    } catch {
+        e => std.text.show(e),
+    }
+}
+
+priv fn load_error(path: str, home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let _ = load(path, home)?
+        "accepted"
+    } catch {
+        Error { message } => message,
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn discord_token(bot: Bot) -> Option<str> {
+    if bot.connectors.is_empty() { return .None }
+    match bot.connectors[0] {
+        viz.connector.Config.Discord(d) => .Some(d.token.expose().to_owned()),
+    }
+}
+
+priv fn discord_owner(bot: Bot) -> Option<str> {
+    if bot.connectors.is_empty() { return .None }
+    match bot.connectors[0] {
+        viz.connector.Config.Discord(d) => .Some(d.owner.clone()),
+    }
+}
+
+test "a full config parses into typed values" {
+    let file = parse(r#"
+default_harness = "claude"
+
+[harnesses.claude]
+command = ["claude-agent-acp", "--verbose"]
+env.ANTHROPIC_API_KEY = { env = "ANTHROPIC_API_KEY" }
+env.EXTRA = { file = "~/extra" }
+
+[bots.keeper]
+harness = "claude"
+instructions = { file = "~/keeper.md" }
+
+[bots.keeper.discord]
+token = { file = "/run/secrets/discord-bot" }
+owner = "123456789012345678"
+
+[[bots.keeper.schedule]]
+name = "morning"
+cron = "0 9 * * *"
+prompt = "Summarise my inbox"
+
+[[bots.keeper.schedule]]
+name = "evening"
+cron = "0 21 * * *"
+prompt = "Plan tomorrow"
+"#)?
+    assert file.default_harness == .Some("claude")
+    let harness = file.harnesses.get_str("claude")?
+    assert harness.command == ["claude-agent-acp", "--verbose"]
+    assert harness.env.get_str("ANTHROPIC_API_KEY")? == Secret.Env("ANTHROPIC_API_KEY")
+    assert harness.env.get_str("EXTRA")? == Secret.File("~/extra")
+    assert file.bots.len() == 1u64
+    let bot = file.bots.get(0)?
+    assert bot.name == "keeper"
+    assert bot.harness == "claude"
+    assert bot.instructions == .Some(Instructions.File("~/keeper.md"))
+    assert bot.schedule.len() == 2u64
+    assert bot.schedule[0].name == "morning"
+    assert bot.schedule[0].cron == "0 9 * * *"
+    assert bot.schedule[0].prompt == "Summarise my inbox"
+    assert bot.schedule[1].name == "evening"
+    let discord = bot.discord.get()?
+    assert discord.token == Secret.File("/run/secrets/discord-bot")
+    assert discord.owner == "123456789012345678"
+}
+
+test "a lone harness is the default when default_harness is absent" {
+    let file = parse(r#"
+[harnesses.solo]
+command = ["solo"]
+
+[bots.keeper]
+"#)?
+    assert file.default_harness == .Some("solo")
+    let bot = file.bots.get(0)?
+    assert bot.harness == "solo"
+}
+
+test "a bot may name its harness when there is no default" {
+    let file = parse(r#"
+[harnesses.one]
+command = ["one"]
+
+[harnesses.two]
+command = ["two"]
+
+[bots.keeper]
+harness = "two"
+"#)?
+    assert file.default_harness is .None
+    let bot = file.bots.get(0)?
+    assert bot.harness == "two"
+}
+
+test "a bot without a harness fails when no default can be chosen" {
+    let multiple = parse_error(r#"
+[harnesses.a]
+command = ["a"]
+
+[harnesses.b]
+command = ["b"]
+
+[bots.keeper]
+"#)
+    assert multiple.contains("bots.keeper.harness: must be set when there is no default harness")
+    let none = parse_error("[bots.keeper]\n")
+    assert none.contains("bots.keeper.harness: must be set when there is no default harness")
+}
+
+test "harness references must name a defined harness" {
+    let default_missing = parse_error("default_harness = \"nope\"\n")
+    assert default_missing.contains("default_harness: undefined harness \"nope\"")
+    let bot_missing = parse_error(r#"
+default_harness = "a"
+
+[harnesses.a]
+command = ["a"]
+
+[bots.keeper]
+harness = "nope"
+"#)
+    assert bot_missing.contains("bots.keeper.harness: undefined harness \"nope\"")
+}
+
+test "bot and harness names must be 1-64 letters, digits, dashes or underscores" {
+    let valid = parse(r#"
+[harnesses.A-b_9]
+command = ["x"]
+
+[bots.a-b_9]
+harness = "A-b_9"
+"#)?
+    assert valid.harnesses.contains_str("A-b_9")
+    let max_name = std.text.repeat("a", 64u64)
+    let longest = parse("[harnesses.${max_name}]\ncommand = [\"x\"]\n")?
+    assert longest.harnesses.contains_str(max_name)
+    let too_long_name = std.text.repeat("a", 65u64)
+    let too_long = parse_error("[harnesses.${too_long_name}]\ncommand = [\"x\"]\n")
+    assert too_long.contains("harnesses.${too_long_name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'")
+    let bad_harness = parse_error("[harnesses.\"bad name\"]\ncommand = [\"x\"]\n")
+    assert bad_harness.contains("harnesses.bad name: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'")
+    let bad_bot = parse_error("[bots.\"bad name\"]\n")
+    assert bad_bot.contains("bots.bad name: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'")
+    let empty_harness = parse_error("[harnesses.\"\"]\ncommand = [\"x\"]\n")
+    assert empty_harness.contains("harnesses.: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'")
+}
+
+test "unknown keys are rejected and named" {
+    let cases: Vec<(str, str)> = [
+        ("extra = 1\n", "extra: unknown key"),
+        ("[harnesses.a]\ncommand = [\"x\"]\nextra = 1\n", "harnesses.a.extra: unknown key"),
+        ("[harnesses.a]\ncommand = [\"x\"]\nenv.KEY = { file = \"/x\", extra = 1 }\n", "harnesses.a.env.KEY.extra: unknown key"),
+        ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\nextra = 1\n", "bots.b.extra: unknown key"),
+        ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b.discord]\ntoken = { file = \"/x\" }\nowner = \"1\"\nextra = 1\n", "bots.b.discord.extra: unknown key"),
+        ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\ninstructions = { file = \"/x\", extra = 1 }\n", "bots.b.instructions.extra: unknown key"),
+        ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.b.schedule]]\nname = \"m\"\ncron = \"* * * * *\"\nprompt = \"p\"\nextra = 1\n", "bots.b.schedule[0].extra: unknown key"),
+    ]
+    for (text, expected) in cases {
+        let message = parse_error(text)
+        assert message.contains(expected)
+    }
+}
+
+test "command must be a non-empty array of strings" {
+    let missing = parse_error("[harnesses.a]\n")
+    assert missing.contains("harnesses.a.command: required")
+    let empty = parse_error("[harnesses.a]\ncommand = []\n")
+    assert empty.contains("harnesses.a.command: must be a non-empty array of strings")
+    let scalar = parse_error("[harnesses.a]\ncommand = \"x\"\n")
+    assert scalar.contains("harnesses.a.command: must be a non-empty array of strings")
+    let element = parse_error("[harnesses.a]\ncommand = [\"x\", 1]\n")
+    assert element.contains("harnesses.a.command[1]: must be a string")
+}
+
+test "secrets keep their source and inline strings never leak" {
+    let file = parse(r#"
+[harnesses.a]
+command = ["x"]
+env.KEY = { env = "KEY_VAR" }
+env.PATH = { file = "/secret/file" }
+"#)?
+    let harness = file.harnesses.get_str("a")?
+    assert harness.env.get_str("KEY")? == Secret.Env("KEY_VAR")
+    assert harness.env.get_str("PATH")? == Secret.File("/secret/file")
+    let leaked = "SUPER_SECRET_INLINE_VALUE"
+    let message = parse_error("[bots.b.discord]\ntoken = \"${leaked}\"\nowner = \"1\"\n")
+    assert message.contains("bots.b.discord.token: must be { file = \"..\" } or { env = \"..\" }")
+    assert !message.contains(leaked)
+    let env_message = parse_error("[harnesses.a]\ncommand = [\"x\"]\nenv.KEY = \"${leaked}\"\n")
+    assert env_message.contains("harnesses.a.env.KEY: must be { file = \"..\" } or { env = \"..\" }")
+    assert !env_message.contains(leaked)
+}
+
+test "a secret must name exactly one of file or env" {
+    let neither = parse_error("[harnesses.a]\ncommand = [\"x\"]\nenv.K = {}\n")
+    assert neither.contains("harnesses.a.env.K: must be { file = \"..\" } or { env = \"..\" }")
+    let both = parse_error("[harnesses.a]\ncommand = [\"x\"]\nenv.K = { file = \"/x\", env = \"K\" }\n")
+    assert both.contains("harnesses.a.env.K: must have only one of file or env")
+    let bad_file = parse_error("[harnesses.a]\ncommand = [\"x\"]\nenv.K = { file = 1 }\n")
+    assert bad_file.contains("harnesses.a.env.K.file: must be a string")
+    let bad_env = parse_error("[harnesses.a]\ncommand = [\"x\"]\nenv.K = { env = 1 }\n")
+    assert bad_env.contains("harnesses.a.env.K.env: must be a string")
+}
+
+test "instructions are inline text or a file" {
+    let inline = parse(r#"
+default_harness = "a"
+[harnesses.a]
+command = ["x"]
+[bots.b]
+instructions = "Be kind."
+"#)?
+    assert inline.bots[0].instructions == .Some(Instructions.Text("Be kind."))
+    let from_file = parse(r#"
+default_harness = "a"
+[harnesses.a]
+command = ["x"]
+[bots.b]
+instructions = { file = "~/b.md" }
+"#)?
+    assert from_file.bots[0].instructions == .Some(Instructions.File("~/b.md"))
+    let bad = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\ninstructions = 1\n")
+    assert bad.contains("bots.b.instructions: must be a string or { file = \"..\" }")
+    let bad_file = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\ninstructions = { file = 1 }\n")
+    assert bad_file.contains("bots.b.instructions.file: must be a string")
+}
+
+test "a Discord owner must be 1-20 ASCII digits" {
+    let base = "default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper.discord]\ntoken = { file = \"/t\" }\nowner = "
+    let one = parse("${base}\"1\"\n")?
+    let one_bot = one.bots.get(0)?
+    assert one_bot.discord.get()?.owner == "1"
+    let twenty = parse("${base}\"12345678901234567890\"\n")?
+    let twenty_bot = twenty.bots.get(0)?
+    assert twenty_bot.discord.get()?.owner == "12345678901234567890"
+    let bad_values = ["\"\"", "\"123456789012345678901\"", "\"12a\"", "123"]
+    for bad in bad_values {
+        let message = parse_error("${base}${bad}\n")
+        assert message == "bots.keeper.discord.owner: must be a Discord user id"
+    }
+}
+
+test "schedules keep cron text and require unique non-empty names and prompts" {
+    let file = parse(r#"
+default_harness = "a"
+[harnesses.a]
+command = ["x"]
+[bots.keeper]
+[[bots.keeper.schedule]]
+name = "morning"
+cron = "not parsed here"
+prompt = "go"
+"#)?
+    assert file.bots[0].schedule.len() == 1u64
+    assert file.bots[0].schedule[0].cron == "not parsed here"
+    let duplicate = parse_error(r#"
+default_harness = "a"
+[harnesses.a]
+command = ["x"]
+[bots.keeper]
+[[bots.keeper.schedule]]
+name = "same"
+cron = "x"
+prompt = "one"
+[[bots.keeper.schedule]]
+name = "same"
+cron = "y"
+prompt = "two"
+"#)
+    assert duplicate.contains("bots.keeper.schedule[1].name: duplicate schedule name \"same\"")
+    let across_bots = parse(r#"
+default_harness = "a"
+[harnesses.a]
+command = ["x"]
+[bots.one]
+[[bots.one.schedule]]
+name = "same"
+cron = "x"
+prompt = "one"
+[bots.two]
+[[bots.two.schedule]]
+name = "same"
+cron = "y"
+prompt = "two"
+"#)?
+    assert across_bots.bots.len() == 2u64
+    let empty_name = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"\"\ncron = \"x\"\nprompt = \"p\"\n")
+    assert empty_name.contains("bots.keeper.schedule[0].name: must not be empty")
+    let empty_prompt = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"n\"\ncron = \"x\"\nprompt = \"\"\n")
+    assert empty_prompt.contains("bots.keeper.schedule[0].prompt: must not be empty")
+    let missing_cron = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"n\"\nprompt = \"p\"\n")
+    assert missing_cron.contains("bots.keeper.schedule[0].cron: required")
+    let not_table = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper]\nschedule = \"x\"\n")
+    assert not_table.contains("bots.keeper.schedule: must be an array of tables")
+}
+
+test "errors print one readable line" {
+    let message = parse_error_show("bogus = 1\n")
+    assert message == "bogus: unknown key"
+    assert !message.contains("\n")
+    let syntax = parse_error("x = [\n")
+    assert syntax.contains("line ") && syntax.contains("column ")
+    assert !syntax.contains("\n")
+    let owner = parse_error_show("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper.discord]\ntoken = { file = \"/t\" }\nowner = \"abc\"\n")
+    assert owner == "bots.keeper.discord.owner: must be a Discord user id"
+}
+
+test "loading reads secrets, expands home paths and builds connectors" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/home/me")?
+        std.sys.Fs.make_dir_all("/run")?
+        put("/cfg/viz.toml", r#"
+default_harness = "claude"
+
+[harnesses.claude]
+command = ["claude-agent-acp", "--flag"]
+env.API = { env = "API_TOKEN" }
+env.FILE = { file = "~/secret.txt" }
+env.ABS = { file = "/run/abs-secret" }
+
+[bots.keeper]
+instructions = { file = "~/keeper.md" }
+
+[bots.keeper.discord]
+token = { file = "~/discord-token" }
+owner = "123456789012345678"
+
+[[bots.keeper.schedule]]
+name = "morning"
+cron = "0 9 * * *"
+prompt = "Summarise my inbox"
+"#)?
+        put("/home/me/secret.txt", "file-secret")?
+        put("/run/abs-secret", "abs-secret\n")?
+        put("/home/me/keeper.md", "Be kind.\n")?
+        put("/home/me/discord-token", "discord-secret\n\n")?
+        std.sys.Env.Test.set("API_TOKEN", "env-secret\n")
+        let config = load("/cfg/viz.toml", "/home/me")?
+        assert config.default_harness == .Some("claude")
+        let harness = config.harnesses.get_str("claude")?
+        assert harness.command == ["claude-agent-acp", "--flag"]
+        let api = harness.env.get_str("API")?
+        let file = harness.env.get_str("FILE")?
+        let abs = harness.env.get_str("ABS")?
+        assert api.expose() == "env-secret"
+        assert file.expose() == "file-secret"
+        assert abs.expose() == "abs-secret"
+        assert config.bots.len() == 1u64
+        let bot = config.bots.get(0)?
+        assert bot.name == "keeper"
+        assert bot.harness == "claude"
+        assert bot.instructions == .Some("Be kind.\n")
+        assert bot.problem is .None
+        assert discord_token(bot) == .Some("discord-secret\n")
+        assert discord_owner(bot) == .Some("123456789012345678")
+        assert bot.schedule.len() == 1u64
+        assert bot.schedule[0].name == "morning"
+        assert bot.schedule[0].cron == "0 9 * * *"
+        assert bot.schedule[0].prompt == "Summarise my inbox"
+    }
+}
+
+test "a missing config file loads as an empty config" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let config = load("/missing.toml", "/home/me")?
+        assert config.default_harness is .None
+        assert config.harnesses.is_empty()
+        assert config.bots.is_empty()
+    }
+}
+
+test "loading rejects empty or missing secrets" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        put("/cfg/empty.toml", "[harnesses.a]\ncommand = [\"x\"]\nenv.K = { file = \"/empty\" }\n")?
+        put("/empty", "")?
+        assert load_error("/cfg/empty.toml", "/home/me") == "harnesses.a.env.K: secret is empty"
+        put("/empty", "\n")?
+        assert load_error("/cfg/empty.toml", "/home/me") == "harnesses.a.env.K: secret is empty"
+        put("/cfg/env.toml", "[harnesses.a]\ncommand = [\"x\"]\nenv.K = { env = \"MISSING_VAR\" }\n")?
+        let missing = load_error("/cfg/env.toml", "/home/me")
+        assert missing == "harnesses.a.env.K: environment variable MISSING_VAR is not set"
+        std.sys.Env.Test.set("EMPTY_VAR", "\n")
+        put("/cfg/empty_env.toml", "[harnesses.a]\ncommand = [\"x\"]\nenv.K = { env = \"EMPTY_VAR\" }\n")?
+        assert load_error("/cfg/empty_env.toml", "/home/me") == "harnesses.a.env.K: secret is empty"
+        put("/cfg/missing_file.toml", "[harnesses.a]\ncommand = [\"x\"]\nenv.K = { file = \"/no/such/file\" }\n")?
+        let missing_file = load_error("/cfg/missing_file.toml", "/home/me")
+        assert missing_file == "harnesses.a.env.K: /no/such/file: No such file or directory"
+    }
+}
+
+test "one bot's unreadable token or instructions does not break the others" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/home/me")?
+        put("/cfg/viz.toml", r#"
+[harnesses.a]
+command = ["x"]
+
+[bots.good]
+instructions = { file = "/home/me/good.md" }
+[bots.good.discord]
+token = { file = "/home/me/good-token" }
+owner = "1"
+
+[bots.bad_token]
+instructions = "still here"
+[bots.bad_token.discord]
+token = { file = "/missing/token" }
+owner = "2"
+
+[bots.bad_instructions]
+instructions = { file = "/missing/instructions" }
+[bots.bad_instructions.discord]
+token = { file = "/home/me/good-token" }
+owner = "3"
+
+[bots.both]
+instructions = { file = "/missing/instructions-2" }
+[bots.both.discord]
+token = { file = "/missing/token-2" }
+owner = "4"
+"#)?
+        put("/home/me/good.md", "good instructions")?
+        put("/home/me/good-token", "good-token\n")?
+        let config = load("/cfg/viz.toml", "/home/me")?
+        assert config.bots.len() == 4u64
+        assert config.bots[0].name == "good"
+        assert config.bots[1].name == "bad_token"
+        assert config.bots[2].name == "bad_instructions"
+        assert config.bots[3].name == "both"
+        let good = config.bots.get(0)?
+        assert good.problem is .None
+        assert good.instructions == .Some("good instructions")
+        assert discord_token(good) == .Some("good-token")
+        assert discord_owner(good) == .Some("1")
+        let bad_token = config.bots.get(1)?
+        let token_problem = bad_token.problem.clone().get()?
+        assert token_problem.contains("bots.bad_token.discord.token")
+        assert token_problem.contains("/missing/token")
+        assert token_problem.contains("No such file or directory")
+        assert bad_token.instructions == .Some("still here")
+        assert discord_token(bad_token) is .None
+        let bad_instructions = config.bots.get(2)?
+        let instructions_problem = bad_instructions.problem.clone().get()?
+        assert instructions_problem.contains("bots.bad_instructions.instructions")
+        assert instructions_problem.contains("/missing/instructions")
+        assert bad_instructions.instructions is .None
+        assert discord_token(bad_instructions) == .Some("good-token")
+        assert discord_owner(bad_instructions) == .Some("3")
+        let both = config.bots.get(3)?
+        let both_problem = both.problem.clone().get()?
+        assert both_problem.contains("bots.both.instructions")
+        assert both_problem.contains("bots.both.discord.token")
+        assert both.instructions is .None
+        assert discord_token(both) is .None
+    }
+}
+
+test "a malformed file is an error for the whole file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        put("/cfg/bad.toml", "[harnesses.a\ncommand = [\"x\"]\n")?
+        let syntax = load_error("/cfg/bad.toml", "/home/me")
+        assert syntax.contains("line 1") && syntax.contains("column")
+        put("/cfg/schema.toml", r#"
+default_harness = "a"
+[harnesses.a]
+command = ["x"]
+[bots.good]
+[bots.bad.discord]
+token = { file = "/t" }
+owner = "not-digits"
+"#)?
+        let schema = load_error("/cfg/schema.toml", "/home/me")
+        assert schema == "bots.bad.discord.owner: must be a Discord user id"
+    }
+}
+
+test "no secret appears in Show output or error text" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/home/me")?
+        put("/cfg/viz.toml", r#"
+default_harness = "a"
+[harnesses.a]
+command = ["x"]
+env.KEY = { env = "SHOW_ENV_SECRET" }
+env.FILE = { file = "/home/me/show-secret" }
+[bots.keeper.discord]
+token = { file = "/home/me/show-token" }
+owner = "1"
+"#)?
+        put("/home/me/show-secret", "SHOW_FILE_SECRET\n")?
+        put("/home/me/show-token", "SHOW_TOKEN_SECRET\n")?
+        std.sys.Env.Test.set("SHOW_ENV_SECRET", "SHOW_ENV_SECRET_VALUE")
+        let config = load("/cfg/viz.toml", "/home/me")?
+        let shown = std.text.show(config)
+        assert !shown.contains("SHOW_ENV_SECRET_VALUE")
+        assert !shown.contains("SHOW_FILE_SECRET")
+        assert !shown.contains("SHOW_TOKEN_SECRET")
+        assert shown.contains("<REDACTED>")
+        let harness = config.harnesses.get_str("a")?
+        let harness_shown = std.text.show(harness)
+        assert !harness_shown.contains("SHOW_ENV_SECRET_VALUE")
+        assert !harness_shown.contains("SHOW_FILE_SECRET")
+        let bot = config.bots.get(0)?
+        let bot_shown = std.text.show(bot)
+        assert !bot_shown.contains("SHOW_TOKEN_SECRET")
+        assert bot_shown.contains("<REDACTED>")
+        let inline = "INLINE_SECRET_VALUE"
+        let message = parse_error_show("[bots.keeper.discord]\ntoken = \"${inline}\"\nowner = \"1\"\n")
+        assert !message.contains(inline)
+        assert message.contains("bots.keeper.discord.token: must be { file = \"..\" } or { env = \"..\" }")
+    }
+}
