@@ -193,11 +193,15 @@ impl<B: Backend<Error = io::Error>> Runtime<B> {
     }
 
     fn flush_drafts(&mut self) {
-        let result = self.drafts.save(&self.root);
-        self.drafts_dirty = false;
-        self.draft_flush_at = None;
-        if let Err(error) = result {
-            self.app.notice = error.to_string();
+        match self.drafts.save(&self.root) {
+            Ok(()) => {
+                self.drafts_dirty = false;
+                self.draft_flush_at = None;
+            }
+            Err(error) => {
+                self.draft_flush_at = None;
+                self.app.notice = error.to_string();
+            }
         }
     }
 

@@ -43,6 +43,14 @@ pub struct WorkflowState {
 }
 
 impl super::App {
+    pub(crate) fn thread_unread(fleet: &FleetState, key: &ThreadKey) -> bool {
+        fleet
+            .thread(key)
+            .map(|view| view.detail().summary.unread)
+            .or_else(|| fleet.summary(key).map(|summary| summary.unread))
+            .unwrap_or(false)
+    }
+
     #[must_use]
     pub(crate) fn action_context(&self, fleet: &FleetState) -> ActionContext {
         let active = self.active();

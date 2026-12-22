@@ -20,8 +20,8 @@ use viz_protocol::{AttachmentInput, ThreadId, TurnId};
 mod storage;
 
 use storage::{
-    StoredDraft, attachment_digest, new_path, remove_draft, resolve_attachments, store_attachments,
-    thread_path, write_draft,
+    StoredDraft, attachment_digest, new_path, prune_attachments, remove_draft, resolve_attachments,
+    thread_path, write_attachments, write_draft,
 };
 
 const DRAFTS_DIR: &str = "drafts";
@@ -270,20 +270,21 @@ impl Drafts {
             source,
         })?;
         for key in self.dirty_threads.clone() {
+            let file = thread_path(root, &key);
             let stored = {
                 let Some(draft) = self.drafts.get(&key) else {
                     self.dirty_threads.remove(&key);
                     continue;
                 };
-                let file = thread_path(root, &key);
                 StoredDraft::Thread {
                     key: key.clone(),
                     text: draft.text.clone(),
-                    attachments: store_attachments(&file, draft)?,
+                    attachments: write_attachments(&file, draft)?,
                     revision: draft.revision,
                 }
             };
-            write_draft(&thread_path(root, &key), &stored)?;
+            write_draft(&file, &stored)?;
+            prune_attachments(&file, stored.attachments())?;
             self.dirty_threads.remove(&key);
         }
         for key in self.removed_threads.clone() {
@@ -291,20 +292,21 @@ impl Drafts {
             self.removed_threads.remove(&key);
         }
         for env in self.dirty_new.clone() {
+            let file = new_path(root, &env);
             let stored = {
                 let Some(draft) = self.new_drafts.get(&env) else {
                     self.dirty_new.remove(&env);
                     continue;
                 };
-                let file = new_path(root, &env);
                 StoredDraft::New {
                     env: env.clone(),
                     text: draft.text.clone(),
-                    attachments: store_attachments(&file, draft)?,
+                    attachments: write_attachments(&file, draft)?,
                     revision: draft.revision,
                 }
             };
-            write_draft(&new_path(root, &env), &stored)?;
+            write_draft(&file, &stored)?;
+            prune_attachments(&file, stored.attachments())?;
             self.dirty_new.remove(&env);
         }
         for env in self.removed_new.clone() {

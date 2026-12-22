@@ -123,6 +123,45 @@ fn delete_confirmation_buttons_are_clickable_and_warn_about_ignored_files() {
 }
 
 #[test]
+fn inherited_worktree_delete_confirmation_warns_about_checkout_and_ignored_files() {
+    let fixture = Fixture::new();
+    let key = fixture.active_key.clone();
+    let forked_cwd = "/home/viz/.local/state/viz/worktrees/viz/forked-branch";
+    let mut fleet = fixture.fleet.clone();
+    let env = fleet
+        .envs
+        .iter_mut()
+        .find(|env| env.id == fixture.local_env)
+        .expect("local env");
+    let mut snapshot = env.workspace.snapshot().expect("snapshot").clone();
+    let summary = snapshot
+        .threads
+        .iter_mut()
+        .find(|summary| summary.id == key.id)
+        .expect("active summary");
+    summary.worktree = None;
+    summary.cwd = forked_cwd.into();
+    summary.repo = "/home/viz/work/viz".into();
+    env.workspace = viz_app::Workspace::from_snapshot(snapshot);
+    env.workspace_rev = env.workspace.workspace_rev();
+    let fixture = Fixture { fleet, ..fixture };
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let _ignored = app.reduce(Msg::Open(key.clone()), &fixture.fleet);
+    let _ignored = app.action(Action::DeleteThread, &fixture.fleet);
+    let Some(Dialog::Confirm(confirm)) = app.dialogs.top() else {
+        panic!("confirm dialog");
+    };
+    assert_eq!(confirm.worktree.as_deref(), Some(forked_cwd));
+    let text = render(&app, &fixture);
+    assert!(text.contains("worktree"), "{text}");
+    assert!(text.contains(forked_cwd), "{text}");
+    assert!(text.contains(".env"), "ignored files warning:\n{text}");
+}
+
+#[test]
 fn search_request_ids_remain_monotonic_across_reopen() {
     let (fixture, mut app) = fixture_app();
     let _ignored = app.reduce(key(Code::Char('f'), Mods::CONTROL), &fixture.fleet);

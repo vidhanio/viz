@@ -307,6 +307,104 @@ fn failed_save_preserves_existing_draft_file() {
     assert_eq!(loaded.text(&thread), "keep me");
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_manifest_write_preserves_blobs_referenced_by_existing_manifest() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("client").join("drafts");
+    let mut drafts = Drafts::new();
+    let thread = key("local", 1);
+    let _text = drafts.set_text(&thread, "keep attachment");
+    let _attached = drafts.add_attachment(&thread, attachment("old.txt"));
+    drafts.save_to(&path).expect("initial save");
+    let file = path.join("thread-local-thr_01900000-0000-7000-8000-000000000001.json");
+    let blobs = file.with_extension("blobs");
+    let old_blob = std::fs::read_dir(&blobs)
+        .expect("blobs")
+        .flatten()
+        .map(|entry| entry.path())
+        .next()
+        .expect("old blob");
+    assert!(old_blob.is_file());
+
+    let _removed = drafts.remove_attachment(&thread, 0);
+    let _added = drafts.add_attachment(
+        &thread,
+        AttachmentInput {
+            name: "new.txt".into(),
+            mime: "text/plain".into(),
+            data_base64: "bmV3".into(),
+        },
+    );
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700))
+        .expect("blobs writable");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500))
+        .expect("drafts manifest dir read-only");
+    let failed = drafts.save_to(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("restore drafts dir");
+    assert!(failed.is_err(), "manifest write must fail");
+    assert!(
+        old_blob.is_file(),
+        "failed manifest write must not delete a blob referenced by the existing manifest"
+    );
+    let loaded = Drafts::load_from(&path).expect("load preserved draft");
+    assert_eq!(loaded.text(&thread), "keep attachment");
+    assert_eq!(loaded.attachments(&thread).len(), 1);
+    assert_eq!(loaded.attachments(&thread)[0].name, "old.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_new_manifest_write_preserves_blobs_referenced_by_existing_manifest() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("client").join("drafts");
+    let mut drafts = Drafts::new();
+    let env = EnvId::local();
+    let _text = drafts.set_new_text(&env, "keep new attachment");
+    let _attached = drafts.add_new_attachment(&env, attachment("old.txt"));
+    drafts.save_to(&path).expect("initial save");
+    let file = path.join("new-local.json");
+    let blobs = file.with_extension("blobs");
+    let old_blob = std::fs::read_dir(&blobs)
+        .expect("blobs")
+        .flatten()
+        .map(|entry| entry.path())
+        .next()
+        .expect("old blob");
+    assert!(old_blob.is_file());
+
+    let _removed = drafts.remove_new_attachment(&env, 0);
+    let _added = drafts.add_new_attachment(
+        &env,
+        AttachmentInput {
+            name: "new.txt".into(),
+            mime: "text/plain".into(),
+            data_base64: "bmV3".into(),
+        },
+    );
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700))
+        .expect("blobs writable");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500))
+        .expect("drafts manifest dir read-only");
+    let failed = drafts.save_to(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("restore drafts dir");
+    assert!(failed.is_err(), "manifest write must fail");
+    assert!(
+        old_blob.is_file(),
+        "failed manifest write must not delete a blob referenced by the existing manifest"
+    );
+    let loaded = Drafts::load_from(&path).expect("load preserved new draft");
+    assert_eq!(loaded.new_text(&env), "keep new attachment");
+    assert_eq!(loaded.new_attachments(&env).len(), 1);
+    assert_eq!(loaded.new_attachments(&env)[0].name, "old.txt");
+}
+
 #[test]
 fn draft_submission_turn_id_is_stable_and_prefix_valid() {
     let turn_id = TurnId::new();

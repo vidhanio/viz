@@ -549,7 +549,7 @@ pub(super) fn confirm(
             &[
                 Span::styled("! ", Style::new().fg(ink.warning).bold()),
                 Span::styled(
-                    format!("Isolated managed worktree: {worktree}"),
+                    format!("Managed worktree checkout: {worktree}"),
                     Style::new().fg(ink.warning).bold(),
                 ),
             ],
@@ -568,7 +568,7 @@ pub(super) fn confirm(
         }
         for line in wrap_spans(
             &[Span::styled(
-                "Ignored files such as .env inside the worktree will be removed.",
+                "Removing a worktree deletes ignored files such as .env.",
                 Style::new().fg(ink.warning),
             )],
             usize::from(content_width),

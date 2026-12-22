@@ -75,6 +75,7 @@ struct ProxyState {
     attachment_failures: usize,
     update_failures: usize,
     launch_failures: usize,
+    subscribe_failures: usize,
     disconnect_next: Option<ProxyMethod>,
 }
 
@@ -112,6 +113,7 @@ impl Proxy {
             attachment_failures: spec.attachment_failures,
             update_failures: spec.update_failures,
             launch_failures: spec.launch_failures,
+            subscribe_failures: 0,
             disconnect_next: spec.disconnect_next,
         }));
         let accept_requests = Arc::clone(&requests);
@@ -156,6 +158,10 @@ impl Proxy {
             .lock()
             .expect("proxy request holds")
             .push_back((method, gate));
+    }
+
+    pub fn fail_next_subscribe(&self, count: usize) {
+        self.state.lock().expect("proxy state").subscribe_failures = count;
     }
 }
 
@@ -241,6 +247,10 @@ async fn relay(
                                 state.launch_failures -= 1;
                                 forward = false;
                             }
+                            Request::ThreadSubscribe(_) if state.subscribe_failures > 0 => {
+                                state.subscribe_failures -= 1;
+                                forward = false;
+                            }
                             Request::QuestionAnswer(_) if state.answer_failures > 0 => {
                                 state.answer_failures -= 1;
                                 forward = false;
@@ -293,6 +303,8 @@ async fn relay(
                                 ErrorCode::Unavailable,
                                 if matches!(request, Request::AttachmentGet(_)) {
                                     "injected attachment failure"
+                                } else if matches!(request, Request::ThreadSubscribe(_)) {
+                                    "injected subscribe failure"
                                 } else if matches!(request, Request::ThreadUpdate(_)) {
                                     "injected update rejection"
                                 } else if matches!(request, Request::ThreadLaunch(_)) {

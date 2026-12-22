@@ -483,6 +483,9 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     fn open(&mut self, key: &ThreadKey) {
         let _inserted = self.desired.insert(key.clone());
+        if self.fleet.state().thread(key).is_none() {
+            let _removed = self.opened.remove(key);
+        }
         self.clear_attachment_failures(key);
         self.kick_thread_sync(key);
     }

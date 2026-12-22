@@ -215,34 +215,13 @@ impl App {
         self.composer = area;
     }
 
-    fn switched(&mut self, fleet: &FleetState) -> Vec<Effect> {
-        let active = self.active().cloned();
-        if let Some(key) = &active {
-            self.env = key.env.clone();
-        }
-        self.focus = Focus::Composer;
-        self.workflow.focus = None;
-        self.composer_touched = false;
-        self.scroll = 0;
-        self.context_scroll = 0;
-        self.selected_entry = None;
-        self.popup = None;
-        self.dismissed_popup = None;
-        let mut effects = vec![Effect::Restore];
-        if let Some(key) = active {
-            self.workflow.manual_unread.remove(&key);
-            self.clear_unread_on_focus(&key, fleet, &mut effects);
-        }
-        self.clamp_sidebar_index(fleet);
-        effects
-    }
-
     fn open(&mut self, key: &ThreadKey, fleet: &FleetState) -> Vec<Effect> {
         if Self::summary(fleet, key).is_none() && fleet.thread(key).is_none() {
             let _inserted = self.pending_open_tabs.insert(key.clone());
         }
+        let previous = self.active().cloned();
         let opened = self.tabs.open_or_focus(key);
-        let mut effects = self.switched(fleet);
+        let mut effects = self.switched(previous.as_ref(), fleet);
         if opened || fleet.thread(key).is_none() {
             effects.push(Effect::Open(key.clone()));
         }
@@ -370,6 +349,9 @@ impl App {
                 self.geometry = geometry;
             }
             Msg::Refresh => {
+                self.workflow
+                    .unread_clearing
+                    .retain(|key| Self::thread_unread(fleet, key));
                 self.pending_open_tabs
                     .retain(|key| fleet.summary(key).is_none() && fleet.thread(key).is_none());
                 let active_before = self.active().cloned();
@@ -398,7 +380,7 @@ impl App {
                     && removed.contains(active)
                 {
                     self.selected_entry = None;
-                    effects.extend(self.switched(fleet));
+                    effects.extend(self.switched(active_before.as_ref(), fleet));
                 }
                 self.refresh(fleet);
                 if let Some(active) = self.active().cloned() {
@@ -760,8 +742,9 @@ impl App {
     fn command(&mut self, command: Command, fleet: &FleetState) -> Vec<Effect> {
         match command {
             Command::Tab(index) => {
+                let previous = self.active().cloned();
                 if self.tabs.select_index(index).is_some() {
-                    return self.switched(fleet);
+                    return self.switched(previous.as_ref(), fleet);
                 }
             }
             Command::Newline => {

@@ -6,7 +6,10 @@ use viz_app::{
     protocol::{ThreadDeleted, ThreadSummary},
 };
 
-use super::{super::App, PendingFocus};
+use super::{
+    super::{App, Focus, connected},
+    PendingFocus,
+};
 use crate::{
     Effect, Geometry,
     dialog::{Dialog, SearchHitRow},
@@ -15,14 +18,43 @@ use crate::{
 };
 
 impl App {
+    pub(crate) fn switched(
+        &mut self,
+        previous: Option<&ThreadKey>,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        let active = self.active().cloned();
+        if let Some(key) = &active {
+            self.env = key.env.clone();
+        }
+        self.focus = Focus::Composer;
+        self.workflow.focus = None;
+        self.composer_touched = false;
+        self.scroll = 0;
+        self.context_scroll = 0;
+        self.selected_entry = None;
+        self.popup = None;
+        self.dismissed_popup = None;
+        let mut effects = vec![Effect::Restore];
+        if previous != active.as_ref()
+            && let Some(key) = active
+        {
+            self.workflow.manual_unread.remove(&key);
+            self.clear_unread_on_focus(&key, fleet, &mut effects);
+        }
+        self.clamp_sidebar_index(fleet);
+        effects
+    }
+
     pub(crate) fn jump_to_search_hit(
         &mut self,
         row: SearchHitRow,
         fleet: &FleetState,
     ) -> Vec<Effect> {
         let key = row.key();
+        let previous = self.active().cloned();
         let opened = self.tabs.open_or_focus(&key);
-        let mut effects = self.switched(fleet);
+        let mut effects = self.switched(previous.as_ref(), fleet);
         self.selected_entry = Some(row.entry_id.clone());
         self.workflow.focus = Some(PendingFocus {
             key: key.clone(),
@@ -100,14 +132,14 @@ impl App {
         fleet: &FleetState,
         effects: &mut Vec<Effect>,
     ) {
+        if !connected(fleet, &key.env) {
+            self.workflow.unread_clearing.remove(key);
+            return;
+        }
         if self.workflow.manual_unread.contains(key) {
             return;
         }
-        let unread = fleet
-            .thread(key)
-            .map(|view| view.detail().summary.unread)
-            .or_else(|| fleet.summary(key).map(|summary| summary.unread))
-            .unwrap_or(false);
+        let unread = Self::thread_unread(fleet, key);
         if !unread {
             self.workflow.unread_clearing.remove(key);
             return;
@@ -144,7 +176,7 @@ impl App {
         }
         let mut effects = Vec::new();
         if was_active {
-            effects.extend(self.switched(fleet));
+            effects.extend(self.switched(Some(key), fleet));
         }
         effects.push(Effect::Close(key.clone()));
         effects
@@ -248,12 +280,7 @@ impl App {
                 self.workflow.manual_unread.remove(key);
             }
             MetadataChange::AutoRead => {
-                let still_unread = fleet
-                    .thread(key)
-                    .map(|view| view.detail().summary.unread)
-                    .or_else(|| fleet.summary(key).map(|summary| summary.unread))
-                    .unwrap_or(false);
-                if result.is_err() || !still_unread {
+                if result.is_ok() && !Self::thread_unread(fleet, key) {
                     self.workflow.unread_clearing.remove(key);
                 }
             }
@@ -292,6 +319,7 @@ impl App {
                     }
                 };
                 let was_active = self.active() == Some(&key);
+                let previous = was_active.then(|| key.clone());
                 let existed = self.tabs.close(&key);
                 let _removed_pending = self.pending_open_tabs.remove(&key);
                 self.steering.remove(&key);
@@ -313,7 +341,7 @@ impl App {
                     effects.push(Effect::Close(key));
                 }
                 if was_active {
-                    effects.extend(self.switched(fleet));
+                    effects.extend(self.switched(previous.as_ref(), fleet));
                 }
                 effects
             }

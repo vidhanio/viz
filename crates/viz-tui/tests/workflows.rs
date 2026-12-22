@@ -1096,3 +1096,77 @@ async fn reconnect_resumes_steer_watcher_and_recovers_discarded_prompt() -> Resu
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_after_failed_recovery_resubscribe_reloads_unloaded_tab() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon
+        .launch(
+            &daemon.work.clone(),
+            "UnloadedRecover",
+            Some("loaded prompt"),
+        )
+        .await;
+    daemon.wait_prompts(&thread, 1).await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            disconnect_next: Some(ProxyMethod::Send),
+            ..ProxySpec::default()
+        },
+    );
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(
+        client_config,
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        130,
+        40,
+    );
+    app.wait_frame(|frame| frame.text.contains("loaded prompt"))
+        .await;
+    proxy.fail_next_subscribe(1);
+    app.paste("trigger reconnect");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame.text.contains("resubscribing thread") && !frame.text.contains("loaded prompt")
+    })
+    .await;
+    assert!(
+        proxy
+            .requests()
+            .iter()
+            .filter(|request| matches!(request, Request::ThreadSubscribe(_)))
+            .count()
+            >= 2,
+        "recovery must attempt a resubscribe"
+    );
+
+    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    app.wait_frame(|frame| frame.text.contains("Command palette"))
+        .await;
+    app.paste("UnloadedRecover");
+    app.wait_frame(|frame| frame.text.contains("UnloadedRecover"))
+        .await;
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame.text.contains("loaded prompt") && !frame.text.contains("Command palette")
+    })
+    .await;
+    assert!(
+        proxy
+            .requests()
+            .iter()
+            .filter(|request| matches!(request, Request::ThreadSubscribe(_)))
+            .count()
+            >= 3,
+        "reopening an unloaded tab must resubscribe it"
+    );
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

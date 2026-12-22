@@ -46,6 +46,14 @@ pub(super) enum StoredDraft {
     },
 }
 
+impl StoredDraft {
+    pub(super) fn attachments(&self) -> &[StoredAttachment] {
+        match self {
+            Self::Thread { attachments, .. } | Self::New { attachments, .. } => attachments,
+        }
+    }
+}
+
 pub(super) fn attachment_digest(data_base64: &str) -> String {
     blake3::hash(data_base64.as_bytes()).to_hex().to_string()
 }
@@ -90,7 +98,7 @@ pub(super) fn resolve_attachments(
     (attachments, digests)
 }
 
-pub(super) fn store_attachments(
+pub(super) fn write_attachments(
     draft_file: &Path,
     draft: &Draft,
 ) -> Result<Vec<StoredAttachment>, DraftsError> {
@@ -129,7 +137,15 @@ pub(super) fn store_attachments(
             digest: digest.clone(),
         });
     }
-    prune_blobs(&blobs, &stored)?;
+    Ok(stored)
+}
+
+pub(super) fn prune_attachments(
+    draft_file: &Path,
+    stored: &[StoredAttachment],
+) -> Result<(), DraftsError> {
+    let blobs = blob_dir(draft_file);
+    prune_blobs(&blobs, stored)?;
     if stored.is_empty() {
         match fs::remove_dir_all(&blobs) {
             Ok(()) => {}
@@ -142,7 +158,7 @@ pub(super) fn store_attachments(
             }
         }
     }
-    Ok(stored)
+    Ok(())
 }
 
 fn prune_blobs(blobs: &Path, stored: &[StoredAttachment]) -> Result<(), DraftsError> {

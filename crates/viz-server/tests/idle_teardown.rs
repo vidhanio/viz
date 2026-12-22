@@ -524,6 +524,17 @@ fn assert_reaped(pid: u32) {
     );
 }
 
+async fn wait_process_exited(pid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while process_alive(pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SIGTERM-ignoring warm harness descendant {pid} survived shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn harness_with_env(id: &str, env: &[(&str, &Path)]) -> String {
     let mut text = viz_testkit::mock_acp_harness(id, "Fixture", &[])
         .to_toml()
@@ -662,9 +673,5 @@ async fn shutdown_awaits_tracked_process_group_teardown_and_reaping() {
     assert_reaped(warm_pid);
     assert_reaped(busy_pid);
     assert_reaped(opening_pid);
-    assert!(
-        !process_alive(pids[1]),
-        "SIGTERM-ignoring warm harness descendant {} survived shutdown",
-        pids[1]
-    );
+    wait_process_exited(pids[1]).await;
 }

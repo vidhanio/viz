@@ -24,10 +24,10 @@ expression: text
  ⌄ infra                    │  @local  ·  thread thr_01900000-0000-7000-8000-000000000001              │
   · Studio deployment       │  This permanently deletes the transcript and attachments.                │
                             │                                                                          │
-                            │  ! Isolated managed worktree:                                            │
+                            │  ! Managed worktree checkout:                                            │
                             │  /home/viz/.local/state/viz/worktrees/viz/refactor-session-resolver      │
                             │  Deleting removes it when clean; local changes keep the worktree.        │                    ✓ done
-                            │  Ignored files such as .env inside the worktree will be removed.         │
+                            │  Removing a worktree deletes ignored files such as .env.                 │
                             │                                                                          │
                             │    [ Delete ]      [ Cancel ]                                            │
                             │  y/Enter confirm    Esc/n cancel    ←→ focus                             │

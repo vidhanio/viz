@@ -580,3 +580,157 @@ fn opening_unread_thread_auto_marks_read_without_clobbering_manual_unread() {
     assert_eq!(app.notice, "marked unread");
     assert!(app.reduce(Msg::Refresh, &read_fleet).is_empty());
 }
+
+fn unread_idle_key(fixture: &Fixture) -> ThreadKey {
+    ThreadKey::new(
+        fixture.local_env.clone(),
+        ThreadId::parse("thr_01900000-0000-7000-8000-000000000006").expect("fixture id"),
+    )
+}
+
+fn has_auto_read(effects: &[Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::UpdateMetadata {
+                change: MetadataChange::AutoRead,
+                ..
+            }
+        )
+    })
+}
+
+#[test]
+fn offline_unread_focus_emits_zero_auto_read_effects_and_does_not_spin() {
+    let fixture = Fixture::new();
+    let idle_key = unread_idle_key(&fixture);
+    let mut offline = fixture.fleet.clone();
+    let env = offline
+        .envs
+        .iter_mut()
+        .find(|env| env.id == fixture.local_env)
+        .expect("local env");
+    env.status = viz_app::ConnectionStatus::Reconnecting {
+        error: "offline".into(),
+        retry_in: Some(std::time::Duration::from_secs(5)),
+    };
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    for _ in 0..3 {
+        let effects = app.reduce(Msg::Refresh, &offline);
+        assert!(!has_auto_read(&effects), "{effects:?}");
+    }
+    let effects = app.reduce(Msg::Open(idle_key.clone()), &offline);
+    assert!(
+        !has_auto_read(&effects),
+        "offline focus must not emit AutoRead: {effects:?}"
+    );
+    assert!(!app.workflow.unread_clearing.contains(&idle_key));
+    for _ in 0..3 {
+        let effects = app.reduce(Msg::Refresh, &offline);
+        assert!(
+            !has_auto_read(&effects),
+            "offline refresh must not spin AutoRead: {effects:?}"
+        );
+    }
+}
+
+#[test]
+fn failed_auto_read_rpc_does_not_retrigger_on_refresh() {
+    let fixture = Fixture::new();
+    let idle_key = unread_idle_key(&fixture);
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
+    assert!(has_auto_read(&effects), "{effects:?}");
+    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    let _ignored = app.reduce(
+        Msg::MetadataUpdated {
+            key: idle_key.clone(),
+            change: MetadataChange::AutoRead,
+            result: Err("injected offline failure".into()),
+        },
+        &fixture.fleet,
+    );
+    assert!(app.notice.contains("unread: injected offline failure"));
+    assert!(
+        app.workflow.unread_clearing.contains(&idle_key),
+        "failed AutoRead must not clear its clearing guard"
+    );
+    let effects = app.reduce(Msg::Refresh, &fixture.fleet);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::UpdateMetadata { .. })),
+        "failed AutoRead must not re-trigger on Refresh: {effects:?}"
+    );
+}
+
+#[test]
+fn refresh_prunes_unread_clearing_after_switching_away_before_summary_arrives() {
+    let fixture = Fixture::new();
+    let idle_key = unread_idle_key(&fixture);
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
+    assert!(has_auto_read(&effects), "{effects:?}");
+    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    let mut read_fleet = fixture.fleet.clone();
+    let env = read_fleet
+        .envs
+        .iter_mut()
+        .find(|env| env.id == fixture.local_env)
+        .expect("local env");
+    let mut snapshot = env.workspace.snapshot().expect("snapshot").clone();
+    for summary in &mut snapshot.threads {
+        if summary.id == idle_key.id {
+            summary.unread = false;
+        }
+    }
+    env.workspace = viz_app::Workspace::from_snapshot(snapshot);
+    env.workspace_rev = env.workspace.workspace_rev();
+    let effects = app.reduce(Msg::Refresh, &read_fleet);
+    assert!(!has_auto_read(&effects), "{effects:?}");
+    assert!(
+        !app.workflow.unread_clearing.contains(&idle_key),
+        "Refresh must prune unread_clearing once the summary is read"
+    );
+}
+
+#[test]
+fn reselecting_active_or_closing_other_tab_preserves_manual_unread() {
+    let (fixture, mut app) = fixture_app();
+    let _ignored = app.reduce(Msg::Open(fixture.studio_child_key.clone()), &fixture.fleet);
+    let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    let _ignored = app.action(Action::ToggleUnread, &fixture.fleet);
+    assert!(
+        app.workflow.manual_unread.contains(&fixture.active_key),
+        "marking unread records manual_unread"
+    );
+    let effects = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    assert!(
+        app.workflow.manual_unread.contains(&fixture.active_key),
+        "re-selecting the active tab must preserve manual_unread: {effects:?}"
+    );
+    let _ignored = app.action(Action::CloseOtherTabs, &fixture.fleet);
+    assert_eq!(app.active(), Some(&fixture.active_key));
+    assert_eq!(app.tabs.len(), 1);
+    assert!(
+        app.workflow.manual_unread.contains(&fixture.active_key),
+        "closing an unrelated tab must preserve manual_unread"
+    );
+    let _ignored = app.action(Action::NextTab, &fixture.fleet);
+    let _ignored = app.action(Action::PrevTab, &fixture.fleet);
+    assert!(
+        app.workflow.manual_unread.contains(&fixture.active_key),
+        "cycling a single tab must preserve manual_unread"
+    );
+}

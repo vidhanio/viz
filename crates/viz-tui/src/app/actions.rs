@@ -196,13 +196,15 @@ impl App {
                 return vec![Effect::Editor(self.composer.lines().join("\n"))];
             }
             Action::NextTab => {
+                let previous = active.as_ref();
                 if self.tabs.next().is_some() {
-                    return self.switched(fleet);
+                    return self.switched(previous, fleet);
                 }
             }
             Action::PrevTab => {
+                let previous = active.as_ref();
                 if self.tabs.prev().is_some() {
-                    return self.switched(fleet);
+                    return self.switched(previous, fleet);
                 }
             }
             Action::CloseTab => {
@@ -277,7 +279,7 @@ impl App {
             self.workflow.unread_clearing.remove(closed_key);
         }
         self.selected_entry = None;
-        let mut effects = self.switched(fleet);
+        let mut effects = self.switched(Some(&key), fleet);
         effects.extend(closed.into_iter().map(Effect::Close));
         effects
     }
