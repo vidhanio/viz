@@ -67,12 +67,15 @@ priv layer ForDesk(turn: i64): viz.run.Owner needs { Desk } {
 
 priv fn play(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Owner, std.sys.Process } {
     try {
-        if viz.run.run(spec)? == "cancelled" { .Cancelled } else { .Completed }
+        if viz.run.run(spec)? is .Cancelled { .Cancelled } else { .Completed }
     } catch {
         std.sys.IoError { kind, path } => .Failed { error: "$path: ${kind.message()}" }
         acp.Error.Refused { method, message } => .Failed { error: "the harness refused $method: $message" }
         acp.Error.Protocol { message } => .Failed { error: "the harness broke the protocol: $message" }
         acp.Error.Busy => .Failed { error: "the harness was still busy" }
+        acp.Error.ImageUnsupported => .Failed { error: "the harness doesn't accept images" }
+        acp.Error.AuthRequired { methods } =>
+            .Failed { error: "the harness needs you to log in: ${std.text.join([m.name() for m in methods], ", ")}" }
         viz.run.Exited {} => .Failed { error: "the harness exited before finishing" }
         e => .Failed { error: "could not save what the harness said: $e" }
     }

@@ -33,7 +33,7 @@ pub service Owner {
 priv const READ_SLICE_NS: u64 = 20_000_000
 
 /// Runs one turn and returns why the harness stopped.
-pub fn run(spec: Spec) -> str
+pub fn run(spec: Spec) -> acp.StopReason
     needs { Owner, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
     let command = std.sys.argv_command(spec.argv)

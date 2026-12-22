@@ -3,4 +3,5 @@ Package {
     name: "acp"
     caps: []
     deps: [Dep { name: "jsonrpc", source: .Blood, caps: [] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

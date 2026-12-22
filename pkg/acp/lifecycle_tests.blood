@@ -1,0 +1,197 @@
+namespace acp
+
+@derive(Copy, Eq, Hash)
+priv enum LifePhase { Starting, Idle, Prompting, Cancelling, QuestionPending, Dead }
+
+@derive(Copy, Eq)
+priv enum LifeBug { None, SecondPrompt, CancelEndsTurn, DoubleAnswer }
+
+@derive(Copy, Eq, Hash)
+priv enum LifeAction { Open, Prompt, Cancel, Ask, Answer, Ended, Die }
+
+@derive(Copy, Eq, Hash)
+priv struct LifeState {
+    priv phase: LifePhase
+    priv in_flight: u8
+    priv asked: u8
+    priv pending: u8
+    priv answered: u8
+    priv return_phase: LifePhase
+    priv cancelled: bool
+}
+
+@derive(Copy)
+priv struct LifeModel { priv bug: LifeBug }
+
+impl verify.Model<LifeState, LifeAction> for LifeModel {
+    fn init(_m: Self, mut out: Vec<LifeState>) {
+        out.push(LifeState {
+            phase: .Starting
+            in_flight: 0u8
+            asked: 0u8
+            pending: 0u8
+            answered: 0u8
+            return_phase: .Prompting
+            cancelled: false
+        })
+    }
+
+    fn actions(m: Self, s: LifeState, mut out: Vec<LifeAction>) {
+        if s.phase is .Dead { return }
+        if s.phase is .Starting { out.push(.Open) }
+        if s.phase is .Idle { out.push(.Prompt) }
+        if s.phase is .Prompting { out.push(.Cancel) }
+        if s.phase is .Prompting || s.phase is .Cancelling {
+            if s.pending == 0u8 && s.asked < 2u8 { out.push(.Ask) }
+            out.push(.Ended)
+        }
+        if s.phase is .QuestionPending && s.pending > 0u8 { out.push(.Answer) }
+        if m.bug is .SecondPrompt && s.phase is .Prompting && s.in_flight == 1u8 {
+            out.push(.Prompt)
+        }
+        if m.bug is .DoubleAnswer && s.answered > 0u8 && s.pending == 0u8 && s.answered == s.asked {
+            out.push(.Answer)
+        }
+        out.push(.Die)
+    }
+
+    fn step(m: Self, s: LifeState, a: LifeAction) -> Option<LifeState> {
+        match a {
+            .Open => if s.phase is .Starting {
+                .Some(LifeState { phase: .Idle, ..s })
+            } else {
+                .None
+            }
+            .Prompt => if s.phase is .Idle {
+                .Some(LifeState { phase: .Prompting, in_flight: s.in_flight + 1u8, ..s })
+            } else if m.bug is .SecondPrompt && s.phase is .Prompting && s.in_flight == 1u8 {
+                .Some(LifeState { phase: .Prompting, in_flight: s.in_flight + 1u8, ..s })
+            } else {
+                .None
+            }
+            .Cancel => if s.phase is .Prompting {
+                if m.bug is .CancelEndsTurn {
+                    .Some(LifeState { phase: .Idle, in_flight: 0u8, cancelled: true, ..s })
+                } else {
+                    .Some(LifeState { phase: .Cancelling, cancelled: true, ..s })
+                }
+            } else {
+                .None
+            }
+            .Ask => if (s.phase is .Prompting || s.phase is .Cancelling) && s.pending == 0u8 && s.asked < 2u8 {
+                .Some(LifeState {
+                    phase: .QuestionPending
+                    asked: s.asked + 1u8
+                    pending: s.pending + 1u8
+                    return_phase: s.phase
+                    ..s
+                })
+            } else {
+                .None
+            }
+            .Answer => if s.pending > 0u8 {
+                .Some(LifeState {
+                    phase: s.return_phase
+                    pending: s.pending - 1u8
+                    answered: s.answered + 1u8
+                    ..s
+                })
+            } else if m.bug is .DoubleAnswer && s.answered > 0u8 && s.answered == s.asked {
+                .Some(LifeState { answered: s.answered + 1u8, ..s })
+            } else {
+                .None
+            }
+            .Ended => if s.phase is .Prompting || s.phase is .Cancelling {
+                .Some(LifeState { phase: .Idle, in_flight: 0u8, cancelled: false, ..s })
+            } else {
+                .None
+            }
+            .Die => if !(s.phase is .Dead) {
+                .Some(LifeState { phase: .Dead, ..s })
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LifeState, mut broken: Vec<verify.FailureId>) {
+        if s.in_flight > 1u8 {
+            broken.push(verify.FailureId.invariant("prompt", .Custom("at most one prompt in flight")))
+        }
+        if s.answered > s.asked || s.pending + s.answered != s.asked || s.pending > 1u8 {
+            broken.push(verify.FailureId.invariant("request", .Custom("every agent request answered exactly once")))
+        }
+        if s.cancelled && s.in_flight == 0u8 {
+            broken.push(verify.FailureId.invariant("cancel", .Custom("a cancelled turn waits for its stop reason")))
+        }
+    }
+}
+
+impl verify.Named<LifeAction> for LifeModel {
+    fn action_name(_m: Self, a: LifeAction) -> str {
+        match a {
+            .Open => "open"
+            .Prompt => "prompt"
+            .Cancel => "cancel"
+            .Ask => "ask"
+            .Answer => "answer"
+            .Ended => "ended"
+            .Die => "die"
+        }
+    }
+}
+
+test "the session lifecycle holds exhaustively and catches planted bugs" {
+    let space = verify.spec<LifeModel, LifeState, LifeAction>(LifeModel { bug: .None }).explore(
+        verify.ExploreOptions { name: "acp_session_lifecycle", deadlock: false },
+    )
+    assert space.is_exhausted()
+    assert space.states_len() > 8u64
+    let seen_starting = false
+    let seen_idle = false
+    let seen_prompting = false
+    let seen_cancelling = false
+    let seen_question = false
+    let seen_dead = false
+    for i in 0..space.states_len() {
+        match space.get_cloned(i) {
+            .Some(s) => match s.phase {
+                .Starting => { seen_starting = true }
+                .Idle => { seen_idle = true }
+                .Prompting => { seen_prompting = true }
+                .Cancelling => { seen_cancelling = true }
+                .QuestionPending => { seen_question = true }
+                .Dead => { seen_dead = true }
+            }
+            .None => ()
+        }
+    }
+    assert seen_starting && seen_idle && seen_prompting && seen_cancelling && seen_question && seen_dead
+
+    let options = verify.ExploreOptions { name: "acp_session_lifecycle_mutant", deadlock: false }
+    let second_prompt = verify.spec<LifeModel, LifeState, LifeAction>(LifeModel { bug: .SecondPrompt }).try_explore(options).verdict
+    verify.breaks(
+        "second prompt while busy"
+        second_prompt
+        op: .Some("prompt")
+        kind: .Some(.Custom("at most one prompt in flight"))
+    ).assert_caught()
+    let ends_on_cancel = verify.spec<LifeModel, LifeState, LifeAction>(LifeModel { bug: .CancelEndsTurn }).try_explore(
+        verify.ExploreOptions { name: "acp_session_lifecycle_mutant", deadlock: false },
+    ).verdict
+    verify.breaks(
+        "cancel clears the running prompt"
+        ends_on_cancel
+        op: .Some("cancel")
+        kind: .Some(.Custom("a cancelled turn waits for its stop reason"))
+    ).assert_caught()
+    let double_answer = verify.spec<LifeModel, LifeState, LifeAction>(LifeModel { bug: .DoubleAnswer }).try_explore(
+        verify.ExploreOptions { name: "acp_session_lifecycle_mutant", deadlock: false },
+    ).verdict
+    verify.breaks(
+        "answer twice"
+        double_answer
+        op: .Some("request")
+        kind: .Some(.Custom("every agent request answered exactly once"))
+    ).assert_caught()
+}

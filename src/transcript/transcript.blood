@@ -31,9 +31,12 @@ pub fn Transcript.apply(mut t: Transcript, event: acp.Event) -> Option<u64> {
     match event {
         .Text(more) => .Some(t.say(.Text { text: more.clone() }))
         .Thought(more) => .Some(t.say(.Thought { text: more.clone() }))
-        .Tool { id, title, status } => .Some(t.update_tool(id, title, status))
+        .Tool(call) => {
+            let status: str = call.status.as_str()
+            .Some(t.update_tool(call.id, call.title, status))
+        }
         .Plan(steps) => .Some(t.replace_plan(steps.clone()))
-        .Ready { .. } | .Form { .. } | .Permission { .. } | .Ended { .. } => .None
+        .Ready { .. } | .Config(_) | .Modes(_) | .Usage(_) | .Commands(_) | .Title(_) | .Form { .. } | .Permission { .. } | .Ended { .. } => .None
     }
 }
 
@@ -59,11 +62,11 @@ priv fn Transcript.say(mut t: Transcript, move next: Entry) -> u64 {
     t.push(next)
 }
 
-priv fn Transcript.update_tool(mut t: Transcript, id: str, title: Option<str>, status: Option<str>) -> u64 {
+priv fn Transcript.update_tool(mut t: Transcript, id: view str, title: view str, status: view str) -> u64 {
     for i in 0..t.entries.len() {
         let changed: Option<Entry> = match t.entries[i] {
-            .Tool { id: known, title: old, status: was } if known == id =>
-                .Some(.Tool { id: id.clone(), title: title.clone() ?? old.clone(), status: status.clone() ?? was.clone() })
+            .Tool { id: known, .. } if known == id =>
+                .Some(.Tool { id: id.to_owned(), title: title.to_owned(), status: status.to_owned() })
             _ => .None
         }
         if changed is .Some(entry) {
@@ -71,7 +74,7 @@ priv fn Transcript.update_tool(mut t: Transcript, id: str, title: Option<str>, s
             return i
         }
     }
-    t.push(.Tool { id: id.clone(), title: title.clone() ?? id.clone(), status: status.clone() ?? "pending" })
+    t.push(.Tool { id: id.to_owned(), title: title.to_owned(), status: status.to_owned() })
 }
 
 /// A harness resends its whole plan each time, so a turn keeps one.

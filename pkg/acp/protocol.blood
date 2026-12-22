@@ -1,0 +1,411 @@
+/// The ACP values a client sees and sends, independent of JSON shapes.
+namespace acp
+
+/// Why the agent stopped processing a prompt turn.
+@derive(Eq, Show)
+pub enum StopReason {
+    EndTurn,
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+    Cancelled,
+    Other(str),
+}
+
+/// The wire spelling of `reason`.
+pub fn StopReason.as_str(reason: StopReason) -> str {
+    match reason {
+        .EndTurn => "end_turn"
+        .MaxTokens => "max_tokens"
+        .MaxTurnRequests => "max_turn_requests"
+        .Refusal => "refusal"
+        .Cancelled => "cancelled"
+        .Other(name) => name.clone()
+    }
+}
+
+priv fn stop_reason_from(name: str) -> StopReason {
+    match name {
+        "end_turn" => .EndTurn
+        "max_tokens" => .MaxTokens
+        "max_turn_requests" => .MaxTurnRequests
+        "refusal" => .Refusal
+        "cancelled" => .Cancelled
+        _ => .Other(name.clone())
+    }
+}
+
+impl std.Json for StopReason {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, StopReason.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> StopReason fails { std.json.Bad } {
+        StopReason.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> StopReason fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        stop_reason_from(name)
+    }
+    fn absent() -> StopReason fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "StopReason", found: .Missing }
+    }
+}
+
+/// What kind of action a tool performs.
+@derive(Eq, Show)
+pub enum ToolKind {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Execute,
+    Think,
+    Fetch,
+    SwitchMode,
+    Other(str),
+}
+
+/// The wire spelling of `kind`.
+pub fn ToolKind.as_str(kind: ToolKind) -> str {
+    match kind {
+        .Read => "read"
+        .Edit => "edit"
+        .Delete => "delete"
+        .Move => "move"
+        .Search => "search"
+        .Execute => "execute"
+        .Think => "think"
+        .Fetch => "fetch"
+        .SwitchMode => "switch_mode"
+        .Other(name) => name.clone()
+    }
+}
+
+priv fn tool_kind_from(name: str) -> ToolKind {
+    match name {
+        "read" => .Read
+        "edit" => .Edit
+        "delete" => .Delete
+        "move" => .Move
+        "search" => .Search
+        "execute" => .Execute
+        "think" => .Think
+        "fetch" => .Fetch
+        "switch_mode" => .SwitchMode
+        _ => .Other(name.clone())
+    }
+}
+
+impl std.Json for ToolKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, ToolKind.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ToolKind fails { std.json.Bad } {
+        ToolKind.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ToolKind fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        tool_kind_from(name)
+    }
+    fn absent() -> ToolKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "ToolKind", found: .Missing }
+    }
+}
+
+/// How far a tool call has got.
+@derive(Eq, Show)
+pub enum ToolStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Other(str),
+}
+
+/// The wire spelling of `status`.
+pub fn ToolStatus.as_str(status: ToolStatus) -> str {
+    match status {
+        .Pending => "pending"
+        .InProgress => "in_progress"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Other(name) => name.clone()
+    }
+}
+
+priv fn tool_status_from(name: str) -> ToolStatus {
+    match name {
+        "pending" => .Pending
+        "in_progress" => .InProgress
+        "completed" => .Completed
+        "failed" => .Failed
+        _ => .Other(name.clone())
+    }
+}
+
+impl std.Json for ToolStatus {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, ToolStatus.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ToolStatus fails { std.json.Bad } {
+        ToolStatus.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ToolStatus fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        tool_status_from(name)
+    }
+    fn absent() -> ToolStatus fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "ToolStatus", found: .Missing }
+    }
+}
+
+/// The broad purpose of a session configuration option.
+@derive(Eq, Show)
+pub enum ConfigCategory {
+    Mode,
+    Model,
+    ModelConfig,
+    Speed,
+    ThoughtLevel,
+    Other(str),
+}
+
+/// The wire spelling of `category`.
+pub fn ConfigCategory.as_str(category: ConfigCategory) -> str {
+    match category {
+        .Mode => "mode"
+        .Model => "model"
+        .ModelConfig => "model_config"
+        .Speed => "speed"
+        .ThoughtLevel => "thought_level"
+        .Other(name) => name.clone()
+    }
+}
+
+priv fn config_category_from(name: str) -> ConfigCategory {
+    match name {
+        "mode" => .Mode
+        "model" => .Model
+        "model_config" => .ModelConfig
+        "speed" => .Speed
+        "thought_level" => .ThoughtLevel
+        _ => .Other(name.clone())
+    }
+}
+
+impl std.Json for ConfigCategory {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, ConfigCategory.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ConfigCategory fails { std.json.Bad } {
+        ConfigCategory.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ConfigCategory fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        config_category_from(name)
+    }
+    fn absent() -> ConfigCategory fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "ConfigCategory", found: .Missing }
+    }
+}
+
+/// One content block sent in a prompt.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ContentBlock {
+    Text {
+        text: str,
+    },
+    Image {
+        data: str,
+        @std.Json(rename: "mimeType")
+        mime_type: str,
+        @std.Json(omit_empty: true)
+        uri: Option<str> = .None,
+    },
+    ResourceLink {
+        name: str,
+        uri: str,
+        @std.Json(omit_empty: true)
+        description: Option<str> = .None,
+        @std.Json(rename: "mimeType", omit_empty: true)
+        mime_type: Option<str> = .None,
+        @std.Json(omit_empty: true)
+        title: Option<str> = .None,
+        @std.Json(omit_empty: true)
+        size: Option<i64> = .None,
+    },
+}
+
+/// The value written by `set_config_option`.
+@derive(Eq, Show)
+pub enum ConfigValue {
+    Value(str),
+    Boolean(bool),
+}
+
+/// One variable set when a terminal authentication method runs.
+@derive(Eq, Show)
+pub struct EnvVariable {
+    pub name: str,
+    pub value: str,
+}
+
+/// One way the agent offers to authenticate.
+@derive(Eq, Show)
+pub enum AuthMethod {
+    Agent { id: str, name: str, description: Option<str> },
+    Terminal {
+        id: str,
+        name: str,
+        description: Option<str>,
+        args: Vec<str>,
+        env: Vec<EnvVariable>,
+    },
+}
+
+/// The identifier to pass to `authenticate`.
+pub fn AuthMethod.id(method: AuthMethod) -> str {
+    match method {
+        .Agent { id, .. } | .Terminal { id, .. } => id.clone()
+    }
+}
+
+/// The human-readable name of `method`.
+pub fn AuthMethod.name(method: AuthMethod) -> str {
+    match method {
+        .Agent { name, .. } | .Terminal { name, .. } => name.clone()
+    }
+}
+
+/// The optional description of `method`.
+pub fn AuthMethod.description(method: AuthMethod) -> Option<str> {
+    match method {
+        .Agent { description, .. } | .Terminal { description, .. } => description.clone()
+    }
+}
+
+/// One entry of an agent's plan.
+@derive(std.Json, Eq, Show)
+pub struct PlanStep {
+    pub content: str,
+    pub status: str,
+}
+
+/// One way to answer a permission request.
+@derive(std.Json, Eq, Show)
+pub struct Choice {
+    @std.Json(rename: "optionId")
+    pub id: str,
+    pub name: str,
+}
+
+/// One file a tool call touched.
+@derive(Eq, Show)
+pub struct ToolLocation {
+    pub path: str,
+    pub line: Option<u32>,
+}
+
+/// Content a tool call produced.
+@derive(Eq, Show)
+pub enum ToolContent {
+    Text(str),
+    Diff { path: str, old: Option<str>, new: str },
+    Terminal(str),
+}
+
+/// A tool call as it currently stands.
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub id: str,
+    pub title: str,
+    pub name: Option<str>,
+    pub kind: ToolKind,
+    pub status: ToolStatus,
+    pub content: Vec<ToolContent>,
+    pub locations: Vec<ToolLocation>,
+    /// The tool input as raw JSON text.
+    pub raw_input: Option<str>,
+    /// The tool output as raw JSON text.
+    pub raw_output: Option<str>,
+}
+
+/// One selectable value of a session configuration option.
+@derive(Eq, Show)
+pub struct ConfigChoice {
+    pub value: str,
+    pub name: str,
+    pub description: Option<str>,
+}
+
+/// A named group of configuration choices.
+@derive(Eq, Show)
+pub struct ConfigGroup {
+    pub id: str,
+    pub name: str,
+    pub options: Vec<ConfigChoice>,
+}
+
+/// The choices a select option offers, flat or grouped as the agent sent them.
+@derive(Eq, Show)
+pub enum ConfigChoices {
+    Ungrouped(Vec<ConfigChoice>),
+    Grouped(Vec<ConfigGroup>),
+}
+
+/// The kind and current value of a configuration option.
+@derive(Eq, Show)
+pub enum ConfigKind {
+    Select { current: str, options: ConfigChoices },
+    Boolean { current: bool },
+}
+
+/// One session configuration option and its current value.
+@derive(Eq, Show)
+pub struct ConfigOption {
+    pub id: str,
+    pub name: str,
+    pub description: Option<str>,
+    pub category: Option<ConfigCategory>,
+    pub kind: ConfigKind,
+}
+
+/// One mode the agent can work in.
+@derive(Eq, Show)
+pub struct Mode {
+    pub id: str,
+    pub name: str,
+    pub description: Option<str>,
+}
+
+/// The agent's modes and which one is current.
+@derive(Eq, Show)
+pub struct Modes {
+    pub current: str,
+    pub available: Vec<Mode>,
+}
+
+/// Money or credits spent in a session.
+@derive(Eq, Show)
+pub struct Cost {
+    pub amount: f64,
+    pub currency: str,
+}
+
+/// How full the context window is and what the session has cost.
+@derive(Eq, Show)
+pub struct Usage {
+    pub used: u64,
+    pub size: u64,
+    pub cost: Option<Cost>,
+}
+
+/// A command the agent can run.
+@derive(Eq, Show)
+pub struct AvailableCommand {
+    pub name: str,
+    pub description: str,
+    pub hint: Option<str>,
+}

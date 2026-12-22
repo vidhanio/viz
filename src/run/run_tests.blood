@@ -32,7 +32,7 @@ priv layer Listener(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_on: st
 }
 
 /// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
-priv fn play(script: str, cancel_on: str) -> (str, Vec<str>)
+priv fn play(script: str, cancel_on: str) -> (acp.StopReason, Vec<str>)
     needs { std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
     let heard = std.sync.Shared.new_mutex(Heard { said: [], cancelling: false })
@@ -54,7 +54,7 @@ priv fn is_gone_within(pid: u64, tries: u64) -> bool needs { std.sys.Process, st
 test "a turn delivers its events in order and returns why it ended" {
     provide { std.sys.Host } {
         let (reason, said) = play(r#"say one; say two; end end_turn"#, "")?
-        assert reason == "end_turn"
+        assert reason is .EndTurn
         assert said == ["one", "two"]
     }
 }
@@ -69,7 +69,7 @@ test "a line split across writes is read whole" {
 test "cancelling a running turn reaches the harness" {
     provide { std.sys.Host } {
         let (reason, _) = play(r#"say started; read -r next; case $next in *session/cancel*) end cancelled;; *) end wrong;; esac"#, "started")?
-        assert reason == "cancelled"
+        assert reason is .Cancelled
     }
 }
 

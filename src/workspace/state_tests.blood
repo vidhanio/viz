@@ -19,6 +19,13 @@ priv fn send(mut w: Workspace, thread: i64, prompt: str, interrupt: bool) -> i64
 
 priv fn started(starts: [Start]) -> i64 { if starts.is_empty() { 0 } else { starts[0].turn } }
 
+priv fn read_file(move status: acp.ToolStatus) -> acp.Event {
+    .Tool(acp.ToolCall {
+        id: "1", title: "Read", name: .None, kind: .Read, status, content: [], locations: [],
+        raw_input: .None, raw_output: .None,
+    })
+}
+
 test "an interrupting prompt starts only once the running turn has ended" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = begin()?
@@ -65,9 +72,9 @@ test "everything said is stored once the turn ends, however it ended" {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Text("a"))?
-        w.heard(turn, .Tool { id: "1", title: .Some("Read"), status: .Some("pending") })?
+        w.heard(turn, read_file(.Pending))?
         w.heard(turn, .Text("b"))?
-        w.heard(turn, .Tool { id: "1", title: .None, status: .Some("completed") })?
+        w.heard(turn, read_file(.Completed))?
         w.ended(turn, .Failed { error: "harness exited" }, 3)?
         assert viz.store.entries(turn)? == [
             .Text { text: "a" }, .Tool { id: "1", title: "Read", status: "completed" }, .Text { text: "b" },
@@ -103,7 +110,7 @@ test "the next turn resumes the harness's session" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
-        w.heard(turn, .Ready { session: "abc" })?
+        w.heard(turn, .Ready { session: "abc", modes: .None, options: [] })?
         w.ended(turn, .Completed, 3)?
         let _ = w.handle(.Send { thread, prompt: "two", interrupt: false }, 4)?
         let starts = w.take_starts()

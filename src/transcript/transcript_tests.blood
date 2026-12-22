@@ -15,11 +15,25 @@ test "streamed text becomes one entry until something interrupts it" {
     assert entries == [.Text { text: "ab" }, .Thought { text: "hm" }, .Text { text: "c" }]
 }
 
-test "a tool update changes the entry it started and keeps what it leaves out" {
+priv fn tool(id: str, title: str, move status: acp.ToolStatus) -> acp.Event {
+    .Tool(acp.ToolCall {
+        id: id.clone()
+        title: title.clone()
+        name: .None
+        kind: .Execute
+        status
+        content: []
+        locations: []
+        raw_input: .None
+        raw_output: .None
+    })
+}
+
+test "a tool event replaces the entry it started" {
     let (touched, entries) = fold([
-        .Tool { id: "1", title: .Some("Read a file"), status: .None },
+        tool("1", "Read a file", .Pending),
         .Text("meanwhile"),
-        .Tool { id: "1", title: .None, status: .Some("completed") },
+        tool("1", "Read a file", .Completed),
     ])
     assert touched == [0, 1, 0]
     assert entries[0] == .Tool { id: "1", title: "Read a file", status: "completed" }
@@ -33,7 +47,7 @@ test "a turn keeps only the latest plan" {
 }
 
 test "questions and endings leave no entry" {
-    let (touched, _) = fold([.Ready { session: "s" }, .Ended { reason: "end_turn" }])
+    let (touched, _) = fold([.Ready { session: "s", modes: .None, options: [] }, .Ended { reason: .EndTurn }])
     assert touched.is_empty()
 }
 

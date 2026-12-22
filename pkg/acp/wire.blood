@@ -1,5 +1,8 @@
-/// The slice of the Agent Client Protocol viz speaks, as JSON shapes.
+/// The ACP JSON shapes, and the decoding of the agent's updates into typed values.
 namespace acp
+
+/// The JSON-RPC error code an agent uses to say it needs authentication first.
+priv const AUTH_REQUIRED: i32 = -32000i32
 
 @derive(Copy, std.Json)
 priv struct FormCapability {}
@@ -8,21 +11,152 @@ priv struct FormCapability {}
 priv struct Elicitation { form: FormCapability }
 
 @derive(Copy, std.Json)
-priv struct ClientCapabilities { elicitation: Elicitation }
+@std.Json(rename_all: "camelCase")
+priv struct FileSystemCapability { read_text_file: bool, write_text_file: bool }
+
+@derive(Copy, std.Json)
+priv struct BooleanConfigCapability {}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SessionConfigCapability { boolean: BooleanConfigCapability }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ClientSessionCapability { config_options: SessionConfigCapability }
+
+@derive(Copy, std.Json)
+priv struct AuthCapability { terminal: bool }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ClientCapabilities {
+    fs: FileSystemCapability
+    terminal: bool
+    auth: AuthCapability
+    elicitation: Elicitation
+    session: ClientSessionCapability
+}
 
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct InitializeParams { protocol_version: u64, client_capabilities: ClientCapabilities }
 
 @derive(Copy, std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct AgentCapabilities { load_session: bool = false }
+priv struct EmptyCapability {}
 
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct InitializeResult {
-    protocol_version: u64
-    agent_capabilities: AgentCapabilities = AgentCapabilities {}
+priv struct PromptCapabilitiesWire { image: bool = false }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SessionCapabilitiesWire { resume: Option<EmptyCapability> = .None }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AgentCapabilitiesWire {
+    load_session: bool = false
+    prompt_capabilities: PromptCapabilitiesWire = PromptCapabilitiesWire {}
+    session_capabilities: SessionCapabilitiesWire = SessionCapabilitiesWire {}
+}
+
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitializeResultWire {
+    protocol_version: u64 = 1
+    agent_capabilities: AgentCapabilitiesWire = AgentCapabilitiesWire {}
+    @std.Json(raw: true)
+    auth_methods: str = "null"
+}
+
+priv fn auth_methods_of(raw: str) -> Vec<AuthMethod> fails { std.json.Bad } {
+    let text = std.text.trim(raw)
+    if text.len() == 0u64 || text == "null" { return [] }
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind: std.json.Kind = cursor.kind()?
+    if !(kind is .Array) { return [] }
+    let out: Vec<AuthMethod> = []
+    let iter = cursor
+    while iter.next_elem()? is .Some(item) {
+        let parsed: Option<AuthMethod> = try {
+            Option.Some(auth_method_of(item)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        match move parsed {
+            .Some(method) => out.push(method)
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn auth_method_of(item: std.json.Cursor) -> AuthMethod fails { std.json.Bad } {
+    let id: str = item.field("id").as_str()?
+    let name: str = item.field("name").as_str()?
+    let description: Option<str> = try {
+        item.opt_str("description")?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let tag: Option<str> = match item.opt_field("type")? {
+        .Some(value) => .Some(value.as_str()?)
+        .None => .None
+    }
+    let terminal: bool = match tag {
+        .Some(name) if name == "terminal" => true
+        _ => false
+    }
+    if terminal {
+        let args: Vec<str> = string_list_field(item, "args")?
+        let env: Vec<EnvVariable> = env_field(item)?
+        .Terminal { id, name, description, args, env }
+    } else {
+        .Agent { id, name, description }
+    }
+}
+
+priv fn string_list_field(item: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    match item.get_field(key)? {
+        .None => []
+        .Some(field) => {
+            match field.kind()? {
+                .Null => []
+                _ => {
+                    let out: Vec<str> = []
+                    let iter = field
+                    while iter.next_elem()? is .Some(elem) {
+                        out.push(elem.as_str()?)
+                    }
+                    out
+                }
+            }
+        }
+    }
+}
+
+priv fn env_field(item: std.json.Cursor) -> Vec<EnvVariable> fails { std.json.Bad } {
+    match item.get_field("env")? {
+        .None => []
+        .Some(field) => {
+            match field.kind()? {
+                .Null => []
+                _ => {
+                    let out: Vec<EnvVariable> = []
+                    let iter = field
+                    while iter.next_field()? is .Some(entry) {
+                        let name: str = entry.key_str()?
+                        let value: str = entry.value.as_str()?
+                        out.push(EnvVariable { name, value })
+                    }
+                    out
+                }
+            }
+        }
+    }
 }
 
 @derive(Copy, std.Json)
@@ -38,27 +172,143 @@ priv struct LoadSessionParams { session_id: str, cwd: str, mcp_servers: Vec<McpS
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct NewSessionResult { session_id: str }
+priv struct ResumeParams { session_id: str, cwd: str }
 
-/// A text block; other kinds decode with empty `text`.
 @derive(std.Json)
-priv struct Content {
-    @std.Json(rename: "type")
-    kind: str
-    text: str = ""
+@std.Json(rename_all: "camelCase")
+priv struct ModeWire { id: str, name: str, description: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ModesWire { current_mode_id: str, available_modes: Vec<ModeWire> }
+
+priv fn modes_of(move wire: ModesWire) -> Modes {
+    let available: Vec<Mode> = []
+    for mode in move wire.available_modes {
+        available.push(Mode { id: mode.id, name: mode.name, description: mode.description })
+    }
+    Modes { current: wire.current_mode_id, available }
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct PromptParams { session_id: str, prompt: Vec<Content> }
+priv struct NewSessionResultWire {
+    session_id: str
+    modes: Option<ModesWire> = .None
+    @std.Json(raw: true)
+    config_options: str = ""
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct PromptResult { stop_reason: str }
+priv struct RestoreResultWire {
+    modes: Option<ModesWire> = .None
+    @std.Json(raw: true)
+    config_options: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PromptResultWire { stop_reason: StopReason }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PromptParams { session_id: str, prompt: Vec<ContentBlock> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct CancelParams { session_id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuthenticateParams { method_id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SetConfigValueParams { session_id: str, config_id: str, value: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SetConfigBoolParams {
+    session_id: str
+    config_id: str
+    @std.Json(rename: "type")
+    kind: str
+    value: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SetModeParams { session_id: str, mode_id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ConfigOptionsResultWire {
+    @std.Json(raw: true)
+    config_options: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ConfigOptionsUpdateWire {
+    @std.Json(raw: true)
+    config_options: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CurrentModeWire { current_mode_id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CostWire { amount: f64, currency: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UsageUpdateWire { used: u64, size: u64, cost: Option<CostWire> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CommandInputWire { hint: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AvailableCommandWire {
+    name: str
+    description: str
+    input: Option<CommandInputWire> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AvailableCommandsUpdateWire { available_commands: Vec<AvailableCommandWire> }
+
+priv fn commands_of(move wire: Vec<AvailableCommandWire>) -> Vec<AvailableCommand> {
+    let out: Vec<AvailableCommand> = []
+    for command in move wire {
+        let hint: Option<str> = match command.input {
+            .Some(input) => .Some(input.hint)
+            .None => .None
+        }
+        out.push(AvailableCommand { name: command.name, description: command.description, hint })
+    }
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SessionInfoWire {
+    @std.Json(raw: true)
+    title: str = ""
+}
+
+/// The title change an update carries: absent, cleared, or set.
+priv fn title_change(raw: str) -> Option<Option<str>> fails { std.json.Bad } {
+    if raw.len() == 0u64 { return .None }
+    if raw == "null" { return .Some(.None) }
+    let title: str = std.json.decode<str>(raw)?
+    .Some(.Some(title))
+}
 
 @derive(std.Json)
 priv struct UpdateParams {
@@ -71,21 +321,7 @@ priv struct UpdateParams {
 priv struct UpdateKind { session_update: str }
 
 @derive(std.Json)
-priv struct Chunk { content: Content }
-
-@derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ToolFields {
-    tool_call_id: str
-    title: Option<str>
-    status: Option<str>
-}
-
-/// One step of an agent's plan.
-@derive(std.Json, Eq, Show)
-pub struct PlanStep { pub content: str, pub status: str }
-
-@derive(std.Json)
 priv struct PlanFields { entries: Vec<PlanStep> }
 
 @derive(std.Json)
@@ -95,12 +331,12 @@ priv struct ElicitationParams {
     schema: str = "null"
 }
 
-/// One way to answer a permission request.
-@derive(std.Json, Eq, Show)
-pub struct Choice {
-    @std.Json(rename: "optionId")
-    pub id: str
-    pub name: str
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolFields {
+    tool_call_id: str
+    title: Option<str> = .None
+    status: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -119,4 +355,221 @@ priv struct FormResult {
     action: str
     @std.Json(raw: true, omit_empty: true)
     content: str = ""
+}
+
+/// The config options an agent sends, decoded from their raw JSON array.
+priv fn config_options_of(raw: str) -> Vec<ConfigOption> fails { std.json.Bad } {
+    let text = std.text.trim(raw)
+    if text.len() == 0u64 || text == "null" { return [] }
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let options: Vec<ConfigOption> = []
+    let iter = cursor
+    while iter.next_elem()? is .Some(item) {
+        let parsed: Option<ConfigOption> = try {
+            Option.Some(config_option_of(item)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        match move parsed {
+            .Some(option) => options.push(option)
+            .None => ()
+        }
+    }
+    options
+}
+
+priv fn config_option_of(item: std.json.Cursor) -> ConfigOption fails { std.json.Bad } {
+    let id: str = item.field("id").as_str()?
+    let name: str = item.field("name").as_str()?
+    let description: Option<str> = item.opt_str("description")?
+    let category: Option<ConfigCategory> = match item.opt_str("category")? {
+        .Some(text) => .Some(config_category_from(text))
+        .None => .None
+    }
+    let kind_name: str = item.field("type").as_str()?
+    let kind: ConfigKind = if kind_name == "select" {
+        let current: str = item.field("currentValue").as_str()?
+        let options: ConfigChoices = config_choices_of(item.field("options"))?
+        ConfigKind.Select { current, options }
+    } else if kind_name == "boolean" {
+        let current: bool = item.field("currentValue").as_bool()?
+        ConfigKind.Boolean { current }
+    } else {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "select or boolean", found: .Other }
+    }
+    ConfigOption { id, name, description, category, kind }
+}
+
+priv fn config_choices_of(options: std.json.Cursor) -> ConfigChoices fails { std.json.Bad } {
+    let probe = options
+    let first = probe.next_elem()?
+    match first {
+        .None => .Ungrouped([]),
+        .Some(item) => {
+            let grouped: bool = match item.get_field("group")? {
+                .Some(_) => true
+                .None => false
+            }
+            let out = options
+            if grouped {
+                let groups: Vec<ConfigGroup> = []
+                while out.next_elem()? is .Some(group) {
+                    groups.push(config_group_of(group)?)
+                }
+                .Grouped(groups)
+            } else {
+                let choices: Vec<ConfigChoice> = []
+                while out.next_elem()? is .Some(choice) {
+                    choices.push(config_choice_of(choice)?)
+                }
+                .Ungrouped(choices)
+            }
+        }
+    }
+}
+
+priv fn config_choice_of(item: std.json.Cursor) -> ConfigChoice fails { std.json.Bad } {
+    let value: str = item.field("value").as_str()?
+    let name: str = item.field("name").as_str()?
+    let description: Option<str> = item.opt_str("description")?
+    ConfigChoice { value, name, description }
+}
+
+priv fn config_group_of(item: std.json.Cursor) -> ConfigGroup fails { std.json.Bad } {
+    let group: str = item.field("group").as_str()?
+    let name: str = item.field("name").as_str()?
+    let options: Vec<ConfigChoice> = []
+    let iter = item.field("options")?
+    while iter.next_elem()? is .Some(choice) {
+        options.push(config_choice_of(choice)?)
+    }
+    ConfigGroup { id: group, name, options }
+}
+
+/// One tool call's changed fields; absent ones were not in the update.
+priv struct ToolChanges {
+    id: str
+    title: Option<str>
+    name: Option<str>
+    kind: Option<ToolKind>
+    status: Option<ToolStatus>
+    content: Option<Vec<ToolContent>>
+    locations: Option<Vec<ToolLocation>>
+    raw_input: Option<str>
+    raw_output: Option<str>
+}
+
+priv fn tool_changes_of(body: str) -> ToolChanges fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let id: str = root.field("toolCallId").as_str()?
+    let title: Option<str> = root.opt_str("title")?
+    let name: Option<str> = root.opt_str("name")?
+    let kind: Option<ToolKind> = match root.opt_str("kind")? {
+        .Some(text) => .Some(tool_kind_from(text))
+        .None => .None
+    }
+    let status: Option<ToolStatus> = match root.opt_str("status")? {
+        .Some(text) => .Some(tool_status_from(text))
+        .None => .None
+    }
+    let content: Option<Vec<ToolContent>> = match root.opt_field("content")? {
+        .Some(list) => .Some(tool_content_of(list)?)
+        .None => .None
+    }
+    let locations: Option<Vec<ToolLocation>> = match root.opt_field("locations")? {
+        .Some(list) => .Some(tool_locations_of(list)?)
+        .None => .None
+    }
+    let raw_input: Option<str> = cursor_opt_raw(root, "rawInput")?
+    let raw_output: Option<str> = cursor_opt_raw(root, "rawOutput")?
+    ToolChanges { id, title, name, kind, status, content, locations, raw_input, raw_output }
+}
+
+priv fn cursor_opt_raw(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => .None,
+        .Some(value) => {
+            let raw: [u8] = value.raw()?
+            let text: str = try { std.bytes.to_str(raw)? } catch {
+                std.Malformed { .. } => fail std.json.Bad { at: 0u64, field: .Some(key.clone()), expected: "UTF-8 JSON", found: .Other }
+            }
+            .Some(text)
+        }
+    }
+}
+
+priv fn tool_content_of(list: std.json.Cursor) -> Vec<ToolContent> fails { std.json.Bad } {
+    let out: Vec<ToolContent> = []
+    let iter = list
+    while iter.next_elem()? is .Some(item) {
+        let parsed: Option<ToolContent> = try { tool_content_item(item)? } catch {
+            std.json.Bad { .. } => .None
+        }
+        match move parsed {
+            .Some(content) => out.push(content)
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn tool_content_item(item: std.json.Cursor) -> Option<ToolContent> fails { std.json.Bad } {
+    let kind: str = item.field("type").as_str()?
+    if kind == "content" {
+        let block = item.field("content")?
+        let block_kind: str = block.field("type").as_str()?
+        if block_kind == "text" {
+            return .Some(.Text(block.field("text").as_str()?))
+        }
+        return .None
+    }
+    if kind == "diff" {
+        let path: str = item.field("path").as_str()?
+        let old: Option<str> = item.opt_str("oldText")?
+        let new: str = item.field("newText").as_str()?
+        return .Some(.Diff { path, old, new })
+    }
+    if kind == "terminal" {
+        let id: str = item.field("terminalId").as_str()?
+        return .Some(.Terminal(id))
+    }
+    .None
+}
+
+priv fn tool_locations_of(list: std.json.Cursor) -> Vec<ToolLocation> fails { std.json.Bad } {
+    let out: Vec<ToolLocation> = []
+    let iter = list
+    while iter.next_elem()? is .Some(item) {
+        let parsed: Option<ToolLocation> = try { tool_location_item(item)? } catch {
+            std.json.Bad { .. } => .None
+        }
+        match move parsed {
+            .Some(location) => out.push(location)
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn tool_location_item(item: std.json.Cursor) -> Option<ToolLocation> fails { std.json.Bad } {
+    let path: str = item.field("path").as_str()?
+    let line: Option<u32> = match item.opt_field("line")? {
+        .Some(value) => .Some(value.decode<u32>()?)
+        .None => .None
+    }
+    .Some(ToolLocation { path, line })
+}
+
+/// The text of a streamed content chunk, or nothing when it is not text.
+priv fn chunk_text(body: str) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let content = root.field("content")?
+    let kind: str = content.field("type").as_str()?
+    if kind == "text" {
+        return .Some(content.field("text").as_str()?)
+    }
+    .None
 }
