@@ -80,18 +80,16 @@ async fn full_text_search_opens_and_jumps_to_matching_thread() -> Result<()> {
         140,
         42,
     );
-    app.wait_frame(|frame| {
-        frame.text.contains("Type a message…") && frame.text.contains("echo: alpha prompt")
-    })
-    .await;
+    app.wait_frame(|frame| frame.idle_thread() && frame.text.contains("echo: alpha prompt"))
+        .await;
 
-    app.key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Search transcripts"))
+    app.leader('f');
+    app.wait_frame(|frame| frame.text.contains("Search messages"))
         .await;
     app.type_text("quartzmatrix");
     let results = app
         .wait_frame(|frame| {
-            frame.text.contains("Search transcripts") && frame.text.contains("echo: quartzmatrix")
+            frame.text.contains("Search messages") && frame.text.contains("echo: quartzmatrix")
         })
         .await;
     assert!(
@@ -99,15 +97,10 @@ async fn full_text_search_opens_and_jumps_to_matching_thread() -> Result<()> {
         "search results must name the matching thread:\n{}",
         results.text
     );
-    assert!(
-        results.text.contains("matches"),
-        "search dialog must show match count:\n{}",
-        results.text
-    );
     app.key(KeyCode::Enter);
     let jumped = app
         .wait_frame(|frame| {
-            !frame.text.contains("Search transcripts")
+            !frame.text.contains("Search messages")
                 && frame.text.contains("echo: quartzmatrix")
                 && !frame.text.contains("echo: alpha prompt")
         })
@@ -149,20 +142,16 @@ async fn fork_thread_opens_new_tab_with_copied_transcript() -> Result<()> {
         140,
         42,
     );
-    app.wait_frame(|frame| {
-        frame.text.contains("Type a message…") && frame.text.contains("echo: fork seed")
-    })
-    .await;
-    app.key_mod(KeyCode::Char('f'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.idle_thread() && frame.text.contains("echo: fork seed"))
+        .await;
+    app.leader('y');
     app.wait_frame(|frame| frame.text.contains("Fork thread"))
         .await;
     app.key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL);
     app.type_text("Forked thread");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| {
-        frame.text.contains("Fork worktree") && frame.text.contains("Same checkout")
-    })
-    .await;
+    app.wait_frame(|frame| frame.text.contains("Same checkout"))
+        .await;
     app.key(KeyCode::Enter);
     let titles = timeout(PATIENCE, async {
         loop {
@@ -251,43 +240,36 @@ async fn new_thread_worktree_and_existing_worktree_flows_launch_with_pending_set
         None,
     );
     let mut app = TuiHarness::start(client_config, EnvId::local(), None, None, 140, 42);
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread")
-            && frame.text.contains("new thread · echo · echo · auto")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home() && frame.text.contains("Echo fixture"))
+        .await;
     app.paste("/model");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model") && frame.text.contains("Deep"))
+    app.wait_frame(|frame| frame.text.contains("Switch model") && frame.text.contains("Deep"))
         .await;
     app.type_text("Deep");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("new thread · echo · deep"))
+    app.wait_frame(|frame| frame.text.contains("Deep") && !frame.text.contains("Switch model"))
         .await;
 
-    app.key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("New thread"))
+    app.leader('N');
+    app.wait_frame(|frame| frame.text.contains("New thread in"))
         .await;
     let work_text = daemon.work.to_string_lossy().into_owned();
     app.paste("Enter directory");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("New thread directory"))
+    app.wait_frame(|frame| frame.text.contains("Absolute path"))
         .await;
     app.paste(&work_text);
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| {
-        frame.text.contains("Worktree") && frame.text.contains("New branch / worktree")
-    })
-    .await;
+    app.wait_frame(|frame| frame.text.contains("Worktree") && frame.text.contains("New worktree…"))
+        .await;
     app.key(KeyCode::Down);
     app.key(KeyCode::Down);
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| {
-        frame.text.contains("New worktree branch") && frame.text.contains("Enter branch name")
-    })
-    .await;
+    app.wait_frame(|frame| frame.text.contains("New branch…"))
+        .await;
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("New branch name"))
+    app.wait_frame(|frame| frame.text.contains("Branch, created if missing"))
         .await;
     app.type_text("feature/tui-flow");
     app.key(KeyCode::Enter);
@@ -320,13 +302,13 @@ async fn new_thread_worktree_and_existing_worktree_flows_launch_with_pending_set
         .wait_frame(|frame| frame.text.contains("feature-tui-flow"))
         .await;
     assert!(
-        frame.text.contains("Type a message"),
+        frame.idle_thread(),
         "launched worktree thread opens in a tab:\n{}",
         frame.text
     );
 
-    app.key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("New thread"))
+    app.leader('N');
+    app.wait_frame(|frame| frame.text.contains("New thread in"))
         .await;
     app.paste(&work_text);
     app.key(KeyCode::Enter);
@@ -340,7 +322,7 @@ async fn new_thread_worktree_and_existing_worktree_flows_launch_with_pending_set
         .wait_frame(|frame| {
             frame.text.contains("Existing worktree")
                 && frame.text.contains("main")
-                && frame.text.contains("1 match")
+                && !frame.text.contains("Current checkout")
         })
         .await;
     app.key(KeyCode::Enter);
@@ -403,90 +385,66 @@ async fn rename_archive_unarchive_unread_and_delete_with_confirmation() -> Resul
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
 
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
+    app.run_command("Rename thread").await;
+    app.wait_frame(|frame| frame.text.contains("Rename thread") && frame.text.contains("Original"))
         .await;
-    app.paste("Rename thread");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| {
-        frame.text.contains("Enter save · Esc cancel") && frame.text.contains("Original")
-    })
-    .await;
     app.key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL);
     app.type_text("Renamed");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("thread renamed"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Renamed")).await;
     daemon
         .wait_thread(&thread, "renamed", |detail| {
             detail.summary.title == "Renamed"
         })
         .await;
 
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("Toggle unread");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("marked unread"))
+    app.run_command("Toggle unread").await;
+    app.wait_frame(|frame| frame.text.contains("Marked unread"))
         .await;
     daemon
         .wait_thread(&thread, "unread", |detail| detail.summary.unread)
         .await;
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("Toggle unread");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("marked read"))
+    app.run_command("Toggle unread").await;
+    app.wait_frame(|frame| frame.text.contains("Marked read"))
         .await;
     daemon
         .wait_thread(&thread, "read", |detail| !detail.summary.unread)
         .await;
 
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("Archive thread");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("thread archived"))
+    app.run_command("Archive thread").await;
+    app.wait_frame(|frame| frame.text.contains("Archived"))
         .await;
     daemon
         .wait_thread(&thread, "archived", |detail| detail.summary.archived)
         .await;
-    app.key_mod(KeyCode::Char('x'), KeyModifiers::ALT);
+    app.run_command("Toggle archived").await;
     app.wait_frame(|frame| {
-        frame.text.contains("showing archived threads") && frame.text.contains("Renamed (archived)")
+        frame.text.contains("Archived threads shown") && frame.text.contains("Renamed (archived)")
     })
     .await;
-    app.key_mod(KeyCode::Char('x'), KeyModifiers::ALT);
+    app.run_command("Toggle archived").await;
     app.wait_frame(|frame| {
-        frame.text.contains("hiding archived threads") && !frame.text.contains("Renamed (archived)")
+        frame.text.contains("Archived threads hidden") && !frame.text.contains("Renamed (archived)")
     })
     .await;
 
-    app.key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Search transcripts"))
+    app.leader('f');
+    app.wait_frame(|frame| frame.text.contains("Search messages"))
         .await;
     app.type_text("archive me");
     app.wait_frame(|frame| {
-        frame.text.contains("Search transcripts") && frame.text.contains("echo: archive me")
+        frame.text.contains("Search messages") && frame.text.contains("echo: archive me")
     })
     .await;
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        !frame.text.contains("Search transcripts") && frame.text.contains("echo: archive me")
+        !frame.text.contains("Search messages") && frame.text.contains("echo: archive me")
     })
     .await;
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("Unarchive thread");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("thread unarchived"))
+    app.run_command("Unarchive thread").await;
+    app.wait_frame(|frame| frame.text.contains("Unarchived"))
         .await;
     daemon
         .wait_thread(&thread, "unarchived", |detail| !detail.summary.archived)
@@ -494,44 +452,29 @@ async fn rename_archive_unarchive_unread_and_delete_with_confirmation() -> Resul
 
     app.type_text("temporary draft");
     wait_drafts_contains(&client_config, &key, "temporary draft").await;
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("Delete thread");
-    app.key(KeyCode::Enter);
+    app.run_command("Delete thread").await;
     let confirm = app
-        .wait_frame(|frame| {
-            frame.text.contains("Delete thread")
-                && frame.text.contains("Delete \"Renamed\"?")
-                && frame.text.contains("permanently deletes")
-        })
+        .wait_frame(|frame| frame.text.contains("Delete thread") && frame.text.contains("Renamed"))
         .await;
     assert!(
-        confirm.text.contains("[ Delete ]") && confirm.text.contains("[ Cancel ]"),
+        confirm.text.contains(" Delete ") && confirm.text.contains(" Cancel "),
         "confirmation modal must show explicit buttons:\n{}",
         confirm.text
     );
     app.key(KeyCode::Esc);
-    app.wait_frame(|frame| !frame.text.contains("permanently deletes"))
+    app.wait_frame(|frame| !frame.text.contains("Delete thread?"))
         .await;
     assert_eq!(daemon.thread_count(), 1, "Esc cancels deletion");
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("Delete thread");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("permanently deletes"))
+    app.run_command("Delete thread").await;
+    app.wait_frame(|frame| frame.text.contains("Delete thread?"))
         .await;
     app.key(KeyCode::Char('y'));
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread") && frame.text.contains("thread deleted")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home() && frame.text.contains("Deleted"))
+        .await;
     let keys = daemon.wait_thread_count(0).await;
     assert!(keys.is_empty());
     wait_drafts_empty(&client_config, &key).await;
-    app.wait_frame(|frame| frame.text.contains("Start a thread"))
-        .await;
+    app.wait_frame(|frame| frame.home()).await;
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())
@@ -578,13 +521,12 @@ async fn usage_overlay_refreshes_via_rpc_and_renders_provider_state() -> Result<
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
     let mut app = TuiHarness::start(client_config, EnvId::local(), Some(thread), None, 132, 44);
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
-    app.key_mod(KeyCode::Char('u'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.idle_thread()).await;
+    app.leader('u');
     app.wait_frame(|frame| {
-        frame.text.contains("Subscription usage")
+        frame.text.contains("Usage")
             && frame.text.contains("Claude")
-            && frame.text.contains("Unsupported")
+            && frame.text.contains("not supported")
             && frame.text.contains("credentials were not found")
     })
     .await;
@@ -613,9 +555,9 @@ async fn usage_overlay_refreshes_via_rpc_and_renders_provider_state() -> Result<
     .await
     .expect("r must invoke subscriptions.refresh");
     app.wait_frame(|frame| {
-        frame.text.contains("Subscription usage")
+        frame.text.contains("Usage")
             && frame.text.contains("Claude")
-            && frame.text.contains("Unsupported")
+            && frame.text.contains("not supported")
             && !frame.text.contains("Refreshing usage…")
     })
     .await;
@@ -669,39 +611,32 @@ async fn search_jumps_to_hit_on_final_older_history_page() -> Result<()> {
         42,
     );
     let initial = app
-        .wait_frame(|frame| {
-            frame.text.contains("Type a message…") && frame.text.contains("filler 51")
-        })
+        .wait_frame(|frame| frame.idle_thread() && frame.text.contains("filler 51"))
         .await;
     assert!(
         !initial.text.contains(marker),
         "oldest prompt must start beyond the first loaded page"
     );
-    app.key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Search transcripts"))
+    app.leader('f');
+    app.wait_frame(|frame| frame.text.contains("Search messages"))
         .await;
     app.type_text(marker);
-    let query_line = format!("⌕  {marker}");
     let results = app
         .wait_frame(|frame| {
-            frame.text.contains("Search transcripts")
-                && frame.text.contains(&query_line)
-                && (frame.text.contains("1 match") || frame.text.contains("matches"))
+            frame.text.contains("Search messages") && frame.text.contains("History Target")
         })
         .await;
     assert!(results.text.contains("History Target"), "{}", results.text);
     app.key(KeyCode::Enter);
     let focused = app
-        .wait_frame(|frame| {
-            !frame.text.contains("Search transcripts") && frame.text.contains(marker)
-        })
+        .wait_frame(|frame| !frame.text.contains("Search messages") && frame.text.contains(marker))
         .await;
     assert!(
         focused.text.contains(marker),
         "hit on final older page must load and focus: {}",
         focused.text
     );
-    assert!(!focused.text.contains("no longer in the loaded transcript"));
+    assert!(!focused.text.contains("That message"));
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())

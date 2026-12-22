@@ -142,6 +142,7 @@ impl App {
             })
             .flatten();
         let commands = harness_commands(fleet, active.as_ref(), &env, new_harness.as_deref());
+        let new_cwd = self.new_thread_cwd(fleet).to_owned();
         let current = self.popup.take();
         let (next, sync) = crate::popup::sync_popup(
             current,
@@ -151,7 +152,7 @@ impl App {
             fleet,
             active.as_ref(),
             &env,
-            &self.default_cwd,
+            &new_cwd,
             &commands,
             &mut self.mention_request_next,
         );
@@ -228,7 +229,7 @@ impl App {
             }
         }
         if let Some(message) = error {
-            self.notice = format!("mention: {message}");
+            self.notice = message;
         }
     }
 
@@ -359,8 +360,12 @@ impl App {
                 select.append_query(text);
                 vec![]
             }
-            Some(Dialog::Catalog(select)) => {
+            Some(Dialog::Threads(select)) => {
                 select.append_query(text);
+                vec![]
+            }
+            Some(Dialog::Catalog(catalog)) => {
+                catalog.select.append_query(text);
                 vec![]
             }
             Some(Dialog::Search(_)) => self.search_paste(text, fleet),
@@ -397,26 +402,31 @@ impl App {
             return self.run_local_command(parsed, fleet);
         }
         if self.command_base.is_some() && text != self.persisted_text {
-            self.notice = format!("unrecognized command {text:?} — press Esc to cancel");
+            self.notice = format!("Unknown command {text}");
             return vec![];
         }
         let has_text = !text.trim().is_empty();
         let has_attachments = !self.draft_attachments.is_empty();
         if !has_text && !has_attachments {
+            let waiting = self
+                .pending_question(fleet)
+                .is_some_and(|(key, question)| !self.question_suppressed(&key, &question));
+            if waiting {
+                return self.open_question_form(fleet);
+            }
             return vec![];
         }
         let mut effects = Vec::new();
         if let Some(key) = self.active().cloned() {
             if self.in_flight.contains(&key) {
-                self.notice = "send already in progress".into();
-                return vec![];
-            }
-            if self.settings_update_in_flight(&key) {
-                self.notice = "Applying settings…".into();
                 return vec![];
             }
             if !connected(fleet, &key.env) {
-                self.notice = format!("send failed: @{} is disconnected", key.env);
+                self.notice = format!("@{} is offline", key.env);
+                return vec![];
+            }
+            if self.settings_update_in_flight(&key) {
+                self.queued_sends.insert(key);
                 return vec![];
             }
             self.popup = None;
@@ -427,11 +437,10 @@ impl App {
             effects.push(Effect::Send(key));
         } else {
             if self.launching.is_some() {
-                self.notice = "new thread launch already in progress".into();
                 return vec![];
             }
             if !connected(fleet, &self.env) {
-                self.notice = format!("new thread: @{} is disconnected", self.env);
+                self.notice = format!("@{} is offline", self.env);
                 return vec![];
             }
             self.popup = None;
@@ -445,19 +454,6 @@ impl App {
             });
         }
         effects
-    }
-
-    pub(crate) fn create_empty_thread(&mut self, fleet: &FleetState) -> Vec<Effect> {
-        if self.launching.is_some() {
-            self.notice = "new thread launch already in progress".into();
-            return vec![];
-        }
-        if !connected(fleet, &self.env) {
-            self.notice = format!("new thread: @{} is disconnected", self.env);
-            return vec![];
-        }
-        self.launching = Some(LaunchOrigin::NewThread);
-        vec![Effect::CreateEmptyThread(self.env.clone())]
     }
 
     pub(crate) fn composer_input_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {

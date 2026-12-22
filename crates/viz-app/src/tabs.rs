@@ -111,6 +111,11 @@ impl Tabs {
         true
     }
 
+    /// Keeps every tab open but activates none, as on the new-thread screen.
+    pub fn deactivate(&mut self) {
+        self.active = None;
+    }
+
     fn remove_tab(&mut self, key: &ThreadKey) -> bool {
         let Some(index) = self.open.iter().position(|open| open == key) else {
             return false;

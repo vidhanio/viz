@@ -11,7 +11,7 @@ mod support;
 use std::{fs, path::Path, time::Duration};
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::KeyCode;
 use support::{
     PATIENCE, Proxy, ProxySpec, TestDaemon, TuiHarness, load_drafts, proxy::ProxyMethod,
     write_client_config,
@@ -85,6 +85,9 @@ async fn wait_catalog_thinking(daemon: &TestDaemon, harness_id: &str, model: &st
     .expect("timed out waiting for thinking catalog discovery");
 }
 
+/// The size on the attachment chip for `notes.txt`.
+const CHIP: &str = "notes.txt 12 B";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
     let mut daemon = TestDaemon::start("local").await;
@@ -106,31 +109,29 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
 
     app.paste(&format!("/attach {}", file.display()));
     app.wait_frame(|frame| frame.text.contains("/attach")).await;
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("notes.txt") && frame.text.contains("12 B"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains(CHIP)).await;
 
     app.key(KeyCode::Enter);
     wait_prompt_attachment(&daemon, &thread, "notes.txt").await;
-    app.wait_frame(|frame| !frame.text.contains("📎")).await;
+    app.wait_frame(|frame| !frame.text.contains(CHIP)).await;
 
     let missing = daemon.work.join("missing.bin");
     app.paste(&format!("/attach {}", missing.display()));
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| frame.text.contains("attach:") && frame.text.contains("not found"))
         .await;
-    assert!(!app.snapshot().contains("📎"));
+    assert!(!app.snapshot().contains(CHIP));
 
     app.paste(&format!("/attach {}", daemon.work.display()));
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| frame.text.contains("is a directory"))
         .await;
-    assert!(!app.snapshot().contains("📎"));
+    assert!(!app.snapshot().contains(CHIP));
 
     #[cfg(unix)]
     {
@@ -141,7 +142,7 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
         app.key(KeyCode::Enter);
         app.wait_frame(|frame| frame.text.contains("is not a regular file"))
             .await;
-        assert!(!app.snapshot().contains("📎"));
+        assert!(!app.snapshot().contains(CHIP));
         if Path::new("/dev/zero").exists() {
             app.paste("/attach /dev/zero");
             app.key(KeyCode::Enter);
@@ -149,7 +150,7 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
                 frame.text.contains("/dev/zero") && frame.text.contains("is not a regular file")
             })
             .await;
-            assert!(!app.snapshot().contains("📎"));
+            assert!(!app.snapshot().contains(CHIP));
         }
     }
 
@@ -164,7 +165,7 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
             && frame.text.contains("attachment limit")
     })
     .await;
-    assert!(!app.snapshot().contains("📎"));
+    assert!(!app.snapshot().contains(CHIP));
     assert!(daemon.prompt_texts(&thread).await.len() <= 1);
 
     app.finish().await?;
@@ -192,10 +193,9 @@ async fn mention_popup_browses_real_files_and_inserts_selected_path() -> Result<
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.type_text("@hello");
-    app.wait_frame(|frame| frame.text.contains("Mentions") && frame.text.contains("hello.rs"))
+    app.wait_frame(|frame| frame.text.contains("hello.rs"))
         .await;
     let canonical_work = daemon.work.canonicalize()?;
     assert!(proxy.requests().iter().any(|request| matches!(
@@ -247,12 +247,11 @@ async fn pickers_update_thread_persist_options_refresh_catalog_and_surface_error
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
 
     app.paste("/model");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model") && frame.text.contains("Deep"))
+    app.wait_frame(|frame| frame.text.contains("Switch model") && frame.text.contains("Deep"))
         .await;
     app.type_text("Deep");
     app.key(KeyCode::Enter);
@@ -263,12 +262,10 @@ async fn pickers_update_thread_persist_options_refresh_catalog_and_surface_error
 
     app.paste("/model");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model"))
+    app.wait_frame(|frame| frame.text.contains("Switch model"))
         .await;
     app.type_text("Deep");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("settings updated"))
-        .await;
     daemon
         .wait_thread(&thread, "model deep", |detail| {
             detail.summary.settings.model.as_deref() == Some("deep")
@@ -297,29 +294,25 @@ async fn pickers_update_thread_persist_options_refresh_catalog_and_surface_error
         .await;
     app.type_text("Low");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("settings updated"))
-        .await;
     daemon
         .wait_thread(&thread, "thinking low", |detail| {
             detail.summary.settings.thinking.as_deref() == Some("low")
         })
         .await;
 
-    app.key_mod(KeyCode::Char('o'), KeyModifiers::ALT);
+    app.run_command("Model options").await;
     app.wait_frame(|frame| {
-        frame.text.contains("Custom options")
+        frame.text.contains("Model options")
             && frame.text.contains("Speed")
             && frame.text.contains("Verbose")
     })
     .await;
     app.type_text("Speed");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Option value") && frame.text.contains("Fast"))
+    app.wait_frame(|frame| frame.text.contains("Model options") && frame.text.contains("Fast"))
         .await;
     app.type_text("Fast");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("settings updated"))
-        .await;
     app.key(KeyCode::Esc);
     wait_thread_options(&daemon, &thread, |options| {
         options.get("speed") == Some(&OptionValue::Select("fast".into()))
@@ -327,8 +320,8 @@ async fn pickers_update_thread_persist_options_refresh_catalog_and_surface_error
     .await;
     sleep(Duration::from_millis(120)).await;
 
-    app.key_mod(KeyCode::Char('o'), KeyModifiers::ALT);
-    app.wait_frame(|frame| frame.text.contains("Custom options"))
+    app.run_command("Model options").await;
+    app.wait_frame(|frame| frame.text.contains("Model options"))
         .await;
     app.type_text("Verbose");
     app.key(KeyCode::Enter);
@@ -339,12 +332,8 @@ async fn pickers_update_thread_persist_options_refresh_catalog_and_surface_error
     })
     .await;
 
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.type_text("Refresh catalog");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("catalog refreshed"))
+    app.run_command("Refresh catalog").await;
+    app.wait_frame(|frame| frame.text.contains("Models refreshed"))
         .await;
     assert!(
         proxy
@@ -410,19 +399,16 @@ async fn new_thread_composer_applies_pending_settings_on_launch() -> Result<()> 
         None,
     );
     let mut app = TuiHarness::start(client_config, EnvId::local(), None, None, 140, 42);
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread")
-            && frame.text.contains("new thread · echo · echo · auto")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home() && frame.text.contains("Echo fixture"))
+        .await;
 
     app.paste("/model");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model"))
+    app.wait_frame(|frame| frame.text.contains("Switch model"))
         .await;
     app.type_text("Deep");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("new thread · echo · deep"))
+    app.wait_frame(|frame| frame.text.contains("Deep") && !frame.text.contains("Switch model"))
         .await;
 
     app.paste("/thinking");
@@ -431,7 +417,7 @@ async fn new_thread_composer_applies_pending_settings_on_launch() -> Result<()> 
         .await;
     app.type_text("Low");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("new thread · echo · deep · low"))
+    app.wait_frame(|frame| frame.text.contains("Echo fixture · low"))
         .await;
 
     app.paste("launch with pending settings");
@@ -480,12 +466,11 @@ async fn rapid_picker_selections_serialize_and_both_survive() -> Result<()> {
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
 
     app.paste("/model");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model"))
+    app.wait_frame(|frame| frame.text.contains("Switch model"))
         .await;
     app.type_text("Deep");
     app.key(KeyCode::Enter);
@@ -507,8 +492,8 @@ async fn rapid_picker_selections_serialize_and_both_survive() -> Result<()> {
     .await
     .expect("first update request reached proxy");
 
-    app.key_mod(KeyCode::Char('o'), KeyModifiers::ALT);
-    app.wait_frame(|frame| frame.text.contains("Custom options"))
+    app.run_command("Model options").await;
+    app.wait_frame(|frame| frame.text.contains("Model options"))
         .await;
     app.type_text("Verbose");
     app.key(KeyCode::Enter);
@@ -584,10 +569,7 @@ async fn attach_action_preserves_non_local_slash_draft() -> Result<()> {
         140,
         42,
     );
-    app.wait_frame(|frame| {
-        frame.text.contains("Type a message…") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.paste("/compact review the changes");
     app.wait_frame(|frame| frame.text.contains("/compact review the changes"))
         .await;
@@ -596,17 +578,15 @@ async fn attach_action_preserves_non_local_slash_draft() -> Result<()> {
     })
     .await;
 
-    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.run_command("Attach file").await;
     app.wait_frame(|frame| frame.text.contains("/attach "))
         .await;
-    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
-    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.run_command("Attach file").await;
+    app.run_command("Attach file").await;
     app.type_text(&file.display().to_string());
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        frame.text.contains("/compact review the changes")
-            && frame.text.contains("📎")
-            && frame.text.contains("notes.txt")
+        frame.text.contains("/compact review the changes") && frame.text.contains(CHIP)
     })
     .await;
     wait_drafts(
@@ -647,12 +627,11 @@ async fn delayed_harness_switch_survives_model_selection_while_inflight() -> Res
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
 
     app.paste("/model");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model"))
+    app.wait_frame(|frame| frame.text.contains("Switch model"))
         .await;
     app.type_text("Deep");
     app.key(KeyCode::Enter);
@@ -674,20 +653,15 @@ async fn delayed_harness_switch_survives_model_selection_while_inflight() -> Res
     .await
     .expect("first update request reached proxy");
 
-    app.key_mod(KeyCode::Char('h'), KeyModifiers::ALT);
-    app.wait_frame(|frame| frame.text.contains("Choose harness") && frame.text.contains("Codex"))
+    app.wait_frame(|frame| !frame.text.contains("Switch model"))
         .await;
-    app.type_text("Codex");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| !frame.text.contains("Choose harness"))
+    app.key(KeyCode::Esc);
+    app.leader('m');
+    app.wait_frame(|frame| frame.text.contains("Switch model") && frame.text.contains("Codex"))
         .await;
-    app.paste("/model");
+    app.type_text("Codex Deep");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model"))
-        .await;
-    app.type_text("Deep");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| !frame.text.contains("Choose model"))
+    app.wait_frame(|frame| !frame.text.contains("Switch model"))
         .await;
     sleep(Duration::from_millis(120)).await;
     let update_requests = |proxy: &Proxy| {
@@ -733,7 +707,7 @@ async fn delayed_harness_switch_survives_model_selection_while_inflight() -> Res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn submit_and_fork_wait_for_inflight_settings_update() -> Result<()> {
+async fn submit_queues_and_fork_waits_for_inflight_settings_update() -> Result<()> {
     let mut daemon = TestDaemon::start("local").await;
     let thread = daemon
         .launch(&daemon.work.clone(), "Delayed settings", None)
@@ -752,11 +726,10 @@ async fn submit_and_fork_wait_for_inflight_settings_update() -> Result<()> {
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.paste("/model");
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("Choose model"))
+    app.wait_frame(|frame| frame.text.contains("Switch model"))
         .await;
     app.type_text("Deep");
     app.key(KeyCode::Enter);
@@ -790,25 +763,12 @@ async fn submit_and_fork_wait_for_inflight_settings_update() -> Result<()> {
             .any(|request| matches!(request, Request::ThreadSend(_))),
         "submit must not race an unresolved thread.update"
     );
-    let blocked = app
-        .wait_frame(|frame| {
-            frame.text.contains("Applying settings…") && frame.text.contains("waiting prompt")
-        })
-        .await;
-    assert!(blocked.text.contains("waiting prompt"));
-    app.key_mod(KeyCode::Char('f'), KeyModifiers::ALT);
-    sleep(Duration::from_millis(150)).await;
-    let fork_blocked = app
-        .wait_frame(|frame| {
-            frame.text.contains("Applying settings…") && !frame.text.contains("Fork thread")
-        })
-        .await;
-    assert!(!fork_blocked.text.contains("Fork thread"));
+    app.leader('y');
+    let blocked = app.wait_text("Settings are still being applied").await;
+    assert!(!blocked.text.contains("Fork thread"));
 
+    // The held prompt goes out by itself once the update lands.
     let _ignored = gate_tx.send(true);
-    app.wait_frame(|frame| frame.text.contains("settings updated"))
-        .await;
-    app.key(KeyCode::Enter);
     daemon.wait_prompts(&thread, 1).await;
     assert_eq!(daemon.prompt_texts(&thread).await, vec!["waiting prompt"]);
     let sends = proxy
@@ -816,7 +776,7 @@ async fn submit_and_fork_wait_for_inflight_settings_update() -> Result<()> {
         .iter()
         .filter(|request| matches!(request, Request::ThreadSend(_)))
         .count();
-    assert_eq!(sends, 1, "only the post-settings submit reached the wire");
+    assert_eq!(sends, 1, "the queued prompt is sent exactly once");
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())
@@ -844,15 +804,14 @@ async fn slash_command_backspace_never_overwrites_saved_draft_on_disk() -> Resul
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.type_text("saved draft");
     wait_drafts(&client_config, "saved base", |drafts| {
         drafts.text(&key) == "saved draft"
     })
     .await;
 
-    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.run_command("Attach file").await;
     app.wait_frame(|frame| frame.text.contains("/attach "))
         .await;
     app.key(KeyCode::Backspace);
@@ -895,29 +854,28 @@ async fn partial_slash_command_never_submits_or_wipes_saved_draft() -> Result<()
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.type_text("saved draft");
     wait_drafts(&client_config, "saved base", |drafts| {
         drafts.text(&key) == "saved draft"
     })
     .await;
 
-    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.run_command("Attach file").await;
     app.wait_frame(|frame| frame.text.contains("/attach "))
         .await;
     app.key(KeyCode::Backspace);
     app.key(KeyCode::Backspace);
     app.wait_frame(|frame| frame.text.contains("/attac")).await;
-    app.key_mod(KeyCode::Char('m'), KeyModifiers::ALT);
-    app.wait_frame(|frame| frame.text.contains("Choose model"))
+    app.leader('m');
+    app.wait_frame(|frame| frame.text.contains("Switch model"))
         .await;
     app.key(KeyCode::Esc);
-    app.wait_frame(|frame| !frame.text.contains("Choose model"))
+    app.wait_frame(|frame| !frame.text.contains("Switch model"))
         .await;
     app.key(KeyCode::Enter);
     let blocked = app
-        .wait_frame(|frame| frame.text.contains("unrecognized command"))
+        .wait_frame(|frame| frame.text.contains("Unknown command"))
         .await;
     assert!(blocked.text.contains("/attac"));
     sleep(Duration::from_millis(150)).await;
@@ -931,7 +889,7 @@ async fn partial_slash_command_never_submits_or_wipes_saved_draft() -> Result<()
     app.wait_frame(|frame| frame.text.contains("saved draft") && !frame.text.contains("/attac"))
         .await;
 
-    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.run_command("Attach file").await;
     app.wait_frame(|frame| frame.text.contains("/attach "))
         .await;
     for _ in 0.."/attach ".len() {
@@ -979,10 +937,7 @@ async fn failed_new_prompt_after_tab_switch_saves_to_new_thread_draft() -> Resul
         140,
         42,
     );
-    app.wait_frame(|frame| {
-        frame.text.contains("Type a message…") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.paste("/new recover this launch");
     app.wait_frame(|frame| frame.text.contains("/new recover this launch"))
         .await;
@@ -1001,20 +956,11 @@ async fn failed_new_prompt_after_tab_switch_saves_to_new_thread_draft() -> Resul
     })
     .await
     .expect("launch reached proxy");
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("Second tab");
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| {
-        !frame.text.contains("Command palette") && frame.text.contains("Second tab")
-    })
-    .await;
+    app.open_thread("Second tab").await;
     let _ignored = gate_tx.send(true);
     let frame = app
         .wait_frame(|frame| {
-            frame.text.contains("prompt saved in new-thread draft")
-                && frame.text.contains("Second tab")
+            frame.text.contains("Your prompt was kept") && frame.text.contains("Second tab")
         })
         .await;
     assert!(frame.text.contains("Second tab"));
@@ -1052,10 +998,7 @@ async fn failed_new_prompt_syncs_visible_new_thread_composer_and_submits_once() 
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
     let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 140, 42);
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home()).await;
     app.paste("/new first prompt");
     app.wait_frame(|frame| frame.text.contains("/new first prompt"))
         .await;
@@ -1082,7 +1025,7 @@ async fn failed_new_prompt_syncs_visible_new_thread_composer_and_submits_once() 
     let _ignored = gate_tx.send(true);
     let recovered = app
         .wait_frame(|frame| {
-            frame.text.contains("prompt saved in new-thread draft")
+            frame.text.contains("Your prompt was kept")
                 && frame.text.contains("/new first prompt")
                 && frame.text.contains("second prompt")
         })
@@ -1142,10 +1085,7 @@ async fn failed_new_prompt_preserves_second_new_command_and_completion_restores_
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
     let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 140, 42);
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home()).await;
     app.paste("/new first prompt");
     app.wait_frame(|frame| frame.text.contains("/new first prompt"))
         .await;
@@ -1172,8 +1112,7 @@ async fn failed_new_prompt_preserves_second_new_command_and_completion_restores_
     let _ignored = first_tx.send(true);
     let failed = app
         .wait_frame(|frame| {
-            frame.text.contains("prompt saved in new-thread draft")
-                && frame.text.contains("/new second prompt")
+            frame.text.contains("Your prompt was kept") && frame.text.contains("/new second prompt")
         })
         .await;
     assert!(
@@ -1249,10 +1188,7 @@ async fn failed_new_prompt_preserves_second_new_command_until_cancel_restores_ba
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
     let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 140, 42);
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home()).await;
     app.paste("/new first prompt");
     app.wait_frame(|frame| frame.text.contains("/new first prompt"))
         .await;
@@ -1278,8 +1214,7 @@ async fn failed_new_prompt_preserves_second_new_command_until_cancel_restores_ba
         .await;
     let _ignored = first_tx.send(true);
     app.wait_frame(|frame| {
-        frame.text.contains("prompt saved in new-thread draft")
-            && frame.text.contains("/new second prompt")
+        frame.text.contains("Your prompt was kept") && frame.text.contains("/new second prompt")
     })
     .await;
     app.key(KeyCode::Esc);

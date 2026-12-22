@@ -2,51 +2,51 @@
 source: crates/viz-tui/tests/scenes.rs
 expression: text
 ---
-  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │ Module   │ State  │ Tests │
-                             │  ├──────────┼────────┼───────┤
- ⌄ @local ?1 ●2 •2           │  │ parser   │ ready  │    12 │
- BOTS                        │  │ executor │ active │     4 │
-  • Maya                     │  └──────────┴────────┴───────┘
- REPOSITORIES                │
- ⌄ viz ?1 ●2                 │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
-  ? Refactor session resolver│  │ fn step(state: State) -> Action {                                                              │
-   ├● @studio Peer review re…│  │     let note = "idle";                                                                         │
-   └· Extract parser state m…│  │     // choose next transition                                                                  │
-     └· Write parser tests   │  │     match state {                                                                              │
-  ● Fix flaky steering test  │  │         State::Idle => Action::Wait,                                                           │
- ⌄ rune                      │  │         _ => Action::Step,                                                                     │
- ⌄ notes •1                  │  │     }                                                                                          │
-  • Document context panel   │  │ }                                                                                              │
- ⌄ @studio                   │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
- REPOSITORIES                │
- ⌄ infra                    ╭ Fork worktree ───────────────────────────────────────────────────────────╮
-  · Studio deployment       │                                                                          │
-                            │   ⌕  ▏                                                       2 matches   │
-                            │                                                                          │
-                            │  ─ WORKTREE ──                                                           │
-                            │  ›  Same checkout                                   /home/viz/work/viz   │                    ✓ done
-                            │     New worktree…                  create an isolated managed worktree   │
-                            │  ↑ ↓ navigate    Enter select    Esc close                               │
-                            │                                                                          │
-                            ╰──────────────────────────────────────────────────────────────────────────╯
-                             │  ▎ ↳ Extract parser state machine  @thr_00000002                                        ✓ completed
-                             │  ▎ Parser state machine extracted with tests passing.
-                             │
-                             │  ▌ Run the migration check  ·  failed
-                             │
-                             │  ! harness exited with status 1
-                             │
-                             │  ▌ Continue with resolver wiring
-                             │
-                             │  ▸ · Next I will wire the actor to the extracted state machine.
-                             │
-                             │  I'm wiring the actor into the resolver and checking the event loop.▌
-                             │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │ ? Question waiting — press Alt+Q to answer                                                     │
-                             │  │  Answer the question above, or type a follow-up…                                               │
-                             │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
-                             │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
-                             │
- @local  viz / refactor-session-resolver  │  Composer                                 Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+       }
+                                                                                            Refactor session resolver
+
+     │ Keep the transition table pure.                                                      Context
+                                                                                            96.0k tokens
+     ☑ extract parser                                                                       48% used
+     ☐ wire executor                                                                        $0.42 spent
+
+  ┃                                                                                         Todo
+  ┃  # Run tests                                                                            [✓] Inspect the resolver
+  ┃  $ cargo test -p viz-server --lib                                                       [•] Extract the pure state machine
+  ┃                                                                                             Add regression tests
+  ┃  running 14 tests                  Fork worktree                                      esc
+  ┃  test result: ok. 14 passed; 0 f                                                            gents
+  ┃                                    Search                                                   tract parser state machine
+                                                                                                er review resolver @studio
+     ◉ Extract parser state machine    Same checkout                       /home/viz/work/viz
+       ↳ Parser state machine extrac   New worktree…
+
+     ▣ 199ms
+
+  ┃
+  ┃  Run the migration check
+  ┃
+
+  ┃
+  ┃  harness exited with status 1
+  ┃
+
+     ▣ 10ms · failed
+
+  ┃
+  ┃  Continue with resolver wiring
+  ┃
+
+     + Thought: Next I will wire the actor to the extracted state machine.
+
+     I'm wiring the actor into the resolver and checking the event loop.
+
+  ┃
+  ┃  How should the resolver handle a cancelled turn during steering?  enter to answer
+  ┃
+  ┃
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                   ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

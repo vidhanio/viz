@@ -280,6 +280,20 @@ impl WorkspaceClient {
         self.call(methods::HarnessesRefresh).await
     }
 
+    /// Learns which thinking levels `model` offers on `harness`. The server
+    /// also pushes the updated catalog to every connection.
+    ///
+    /// # Errors
+    /// Returns transport, server, or connection-state errors.
+    pub async fn discover_thinking(
+        &self,
+        harness: String,
+        model: String,
+    ) -> Result<Vec<HarnessInfo>> {
+        self.call(methods::HarnessesThinking { harness, model })
+            .await
+    }
+
     /// Sends one typed RPC directly over a cloned live connection. Fails fast
     /// with [`Error::NotConnected`] while disconnected. Plain RPCs run
     /// concurrently with the state task and streaming events. Only

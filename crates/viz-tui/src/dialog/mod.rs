@@ -2,29 +2,27 @@ mod form;
 mod select;
 mod workflows;
 pub use form::Form;
-pub use select::{Item, SelectDialog};
+pub use select::{Item, Mark, SelectDialog, Status};
 use viz_app::{
     FleetState, ThreadKey,
-    actions::{ACTIONS as SHARED_ACTIONS, ActionContext},
+    actions::{ACTIONS as SHARED_ACTIONS, Action, ActionContext},
 };
 pub use workflows::{
     ConfirmChoice, ConfirmDialog, GitKind, GitLoading, GitOrigin, PromptPurpose, SearchDialog,
     SearchHitRow, TextInput, TextPrompt, UsageDialog, WorkflowChoice, WorkflowDialog, single_line,
 };
 
-use crate::{keymap::ACTIONS, pickers::PickerAction};
-
-#[derive(Debug, Clone)]
-pub enum Choice {
-    Run(crate::keymap::Command),
-    Open(ThreadKey),
-}
+use crate::{
+    keymap::{BINDINGS, Command},
+    pickers::CatalogDialog,
+};
 
 #[derive(Debug)]
 pub enum Dialog {
-    Picker(SelectDialog<Choice>),
+    Picker(SelectDialog<Command>),
     Help(SelectDialog<()>),
-    Catalog(SelectDialog<PickerAction>),
+    Threads(SelectDialog<ThreadKey>),
+    Catalog(CatalogDialog),
     Form(Form),
     Search(SearchDialog),
     Usage(UsageDialog),
@@ -34,84 +32,62 @@ pub enum Dialog {
 }
 
 impl Dialog {
-    pub fn picker(
-        title: &'static str,
-        fleet: Option<&FleetState>,
-        context: Option<&ActionContext>,
-    ) -> Self {
-        let mut items = ACTIONS
+    /// Everything runnable right now, grouped, with its shortcut.
+    pub fn palette(context: &ActionContext) -> Self {
+        let mut commands = SHARED_ACTIONS
             .iter()
-            .filter(|binding| match (&binding.command, context) {
-                (crate::keymap::Command::Shared(action), Some(context)) => {
-                    action.spec().is_available(context)
-                }
-                _ => true,
+            .filter(|spec| {
+                spec.is_available(context)
+                    && !matches!(
+                        spec.action,
+                        // Keys that only make sense typed, or this very dialog.
+                        Action::SubmitPrompt
+                            | Action::DeclineQuestion
+                            | Action::LoadOlder
+                            | Action::OpenCommandPalette
+                    )
             })
-            .map(|binding| Item {
-                group: binding.group(),
-                label: binding.title(),
-                hint: binding.hint.into(),
-                value: Choice::Run(binding.command),
-            })
+            .map(|spec| Command::Shared(spec.action))
             .collect::<Vec<_>>();
-        for spec in SHARED_ACTIONS {
-            if ACTIONS
-                .iter()
-                .any(|binding| binding.command == crate::keymap::Command::Shared(spec.action))
-            {
-                continue;
-            }
-            if context.is_some_and(|context| !spec.is_available(context)) {
-                continue;
-            }
-            items.push(Item {
-                group: spec.category.title(),
-                label: spec.title.into(),
-                hint: spec.slash.unwrap_or("").into(),
-                value: Choice::Run(crate::keymap::Command::Shared(spec.action)),
-            });
+        if context.has_thread {
+            commands.extend([Command::Subagents, Command::JumpToParent]);
         }
-        items.sort_by_key(|item| (item.group == "Navigation", item.group));
-        if let Some(state) = fleet {
-            for env in state.envs() {
-                for thread in env.workspace.threads() {
-                    items.push(Item {
-                        group: "Threads",
-                        label: format!("@{}  {}", env.id, thread.title),
-                        hint: thread.id.to_string(),
-                        value: Choice::Open(ThreadKey::new(env.id.clone(), thread.id.clone())),
-                    });
-                }
-            }
-        }
-        Self::Picker(SelectDialog::new(title, items))
+        commands.push(Command::ToggleArchived);
+        commands.sort_by_key(|command| command.group());
+        let items = commands
+            .into_iter()
+            .map(|command| {
+                let slash = match command {
+                    Command::Shared(action) => action.spec().slash.unwrap_or_default(),
+                    _ => "",
+                };
+                let hint = match command.hint() {
+                    "" => slash,
+                    chord => chord,
+                };
+                Item::new(command.group().title(), command.title(), command).hint(hint)
+            })
+            .collect();
+        Self::Picker(SelectDialog::new("Commands", items))
+    }
+
+    /// Every thread worth jumping to.
+    pub fn threads(fleet: &FleetState, active: Option<&ThreadKey>) -> Self {
+        let items = crate::threads::items(fleet, active);
+        let status = items.is_empty().then_some(Status::Empty("No threads yet"));
+        Self::Threads(SelectDialog::new("Threads", items).with_status(status))
     }
 
     pub fn help() -> Self {
-        let mut items = ACTIONS
-            .iter()
-            .map(|binding| Item {
-                group: binding.group(),
-                label: binding.title(),
-                hint: binding.hint.into(),
-                value: (),
+        let mut bindings = BINDINGS.iter().collect::<Vec<_>>();
+        bindings.sort_by_key(|binding| binding.command.group());
+        let items = bindings
+            .into_iter()
+            .map(|binding| {
+                Item::new(binding.command.group().title(), binding.command.title(), ())
+                    .hint(binding.hint)
             })
-            .collect::<Vec<_>>();
-        for spec in SHARED_ACTIONS {
-            if ACTIONS
-                .iter()
-                .any(|binding| binding.command == crate::keymap::Command::Shared(spec.action))
-            {
-                continue;
-            }
-            items.push(Item {
-                group: spec.category.title(),
-                label: spec.title.into(),
-                hint: spec.slash.unwrap_or("").into(),
-                value: (),
-            });
-        }
-        items.sort_by_key(|item| (item.group == "Navigation", item.group));
+            .collect();
         Self::Help(SelectDialog::new("Keybindings", items))
     }
 }
@@ -128,6 +104,25 @@ impl DialogStack {
 
     pub fn pop(&mut self) {
         self.0.pop();
+    }
+
+    /// Whether the open dialog is waiting for something.
+    pub fn loading(&self) -> bool {
+        match self.top() {
+            Some(Dialog::Catalog(catalog)) => catalog.select.status() == Some(&Status::Loading),
+            Some(Dialog::Workflow(workflow)) => workflow.loading.is_some(),
+            Some(Dialog::Search(search)) => search.loading(),
+            Some(Dialog::Usage(usage)) => usage.loading(),
+            Some(Dialog::Form(form)) => form.submitting,
+            Some(
+                Dialog::Picker(_)
+                | Dialog::Threads(_)
+                | Dialog::Help(_)
+                | Dialog::Confirm(_)
+                | Dialog::Prompt(_),
+            )
+            | None => false,
+        }
     }
 
     pub fn top(&self) -> Option<&Dialog> {
@@ -149,11 +144,11 @@ mod tests {
     fn bounded_stack_restores_previous_focus() {
         let mut stack = DialogStack::default();
         for _ in 0..6 {
-            stack.push(Dialog::picker("help", None, None));
+            stack.push(Dialog::help());
         }
         assert_eq!(stack.0.len(), 4);
         stack.pop();
-        assert!(matches!(stack.top(), Some(Dialog::Picker(_))));
+        assert!(matches!(stack.top(), Some(Dialog::Help(_))));
     }
 
     #[test]
@@ -162,12 +157,7 @@ mod tests {
             "tools",
             ["First", "Second"]
                 .into_iter()
-                .map(|name| Item {
-                    group: "test",
-                    label: name.into(),
-                    hint: String::new(),
-                    value: name,
-                })
+                .map(|name| Item::new("test", name, name))
                 .collect(),
         );
         select.key(KeyEvent::new(Code::Char('p'), Mods::CONTROL));
@@ -188,11 +178,11 @@ mod tests {
         for _ in 0..4 {
             select.key(KeyEvent::new(Code::Backspace, Mods::NONE));
         }
-        assert_eq!(select.matched_count(), 2);
+        assert_eq!(select.visible().count(), 2);
         assert!(select.select_match(1));
         assert_eq!(select.selected(), 1);
         select.append_query("second");
-        assert_eq!(select.matched_count(), 1);
+        assert_eq!(select.visible().count(), 1);
     }
 
     #[test]
@@ -202,8 +192,7 @@ mod tests {
             panic!("expected help dialog");
         };
         assert_eq!(select.title(), "Keybindings");
-        assert!(select.matched_count() > 0);
-        assert_eq!(select.visible().count(), select.matched_count());
+        assert!(select.visible().count() > 0);
         let selected = select.select_match(0);
         assert!(selected);
         assert!(select.key(KeyEvent::new(Code::Enter, Mods::NONE)).is_some());
@@ -227,7 +216,7 @@ mod tests {
             has_tabs: true,
             ..viz_app::actions::ActionContext::default()
         };
-        let mut picker = Dialog::picker("Command palette", None, Some(&context));
+        let mut picker = Dialog::palette(&context);
         let Dialog::Picker(select) = &mut picker else {
             panic!("picker");
         };

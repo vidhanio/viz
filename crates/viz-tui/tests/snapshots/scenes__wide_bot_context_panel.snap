@@ -2,51 +2,51 @@
 source: crates/viz-tui/tests/scenes.rs
 expression: "buffer_text(&buffer, 180)"
 ---
-  viz  │ @local  ! Refactor session resolver   │ @studio    Peer review resolver       ▌ @local  • Maya                                                     Closed  │  ● 2/2 online
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B                 │  No messages yet — type a prompt below and press Enter.                                                    │ CONTEXT
-                                   │                                                                                                            │
- ⌄ @local ?1 ●2 •2                 │                                                                                                            │ PLAN  0/0
- BOTS                              │                                                                                                            │ No plan yet
-  • Maya                           │                                                                                                            │
- REPOSITORIES                      │                                                                                                            │ SUBAGENTS
- ⌄ viz ?1 ●2                       │                                                                                                            │ No subagents
-  ? Refactor session resolver      │                                                                                                            │
-   ├● @studio Peer review resolver │                                                                                                            │ CONTEXT & COST
-   └· Extract parser state machine │                                                                                                            │ No usage yet
-     └· Write parser tests         │                                                                                                            │
-  ● Fix flaky steering test        │                                                                                                            │ SESSION
- ⌄ rune                            │                                                                                                            │ Status     Idle
- ⌄ notes •1                        │                                                                                                            │ Harness    ✳  Claude Code
-  • Document context panel         │                                                                                                            │ Presence   ○ Closed
- ⌄ @studio                         │                                                                                                            │ Probe      ✓ Ready
- REPOSITORIES                      │                                                                                                            │ Model      default
- ⌄ infra                           │                                                                                                            │ Thinking   auto
-  · Studio deployment              │                                                                                                            │ Options    —
-                                   │                                                                                                            │ Ctrl+P  /model  /thinking
-                                   │                                                                                                            │ Cwd        /home/viz/.local/
-                                   │                                                                                                            │            state/viz/bots/maya
-                                   │                                                                                                            │
-                                   │                                                                                                            │ BOT
-                                   │                                                                                                            │ Name       Maya (maya)
-                                   │                                                                                                            │ Discord    ● online
-                                   │                                                                                                            │ Home       /home/viz/.local/
-                                   │                                                                                                            │            state/viz/bots/maya
-                                   │                                                                                                            │ Next timer Check the deployment
-                                   │                                                                                                            │            one-shot · 2023-11-14
-                                   │                                                                                                            │            23:13 UTC
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │                                                                                                            │
-                                   │  ╭ Prompt ──────────────────────────────────────────────────────────────────────────────────────────────╮  │
-                                   │  │  Type a message…                                                                                     │  │
-                                   │  │ claude · default · auto   Closed                                         Enter  send   Ctrl+P    F1  │  │
-                                   │  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯  │
-                                   │                                                                                                            │
- @local  maya  │  Composer                                                                                                            Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio  ● Maya @local
+
+                                                                                                                                            Maya
+
+                                                                                                                                            Bot
+                                                                                                                                            Discord connected
+                                                                                                                                            Next Nov 14 23:13 UTC
+                                                                                                                                            Check the deployment
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Claude Opus 4  Claude Code
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ~/.local/state/viz/bots/maya  @local                                                                                   ctrl+p commands

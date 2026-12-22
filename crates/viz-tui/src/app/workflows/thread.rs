@@ -11,7 +11,7 @@ use crate::{
     Effect,
     dialog::{
         ConfirmDialog, Dialog, Item, PromptPurpose, SearchDialog, TextInput, TextPrompt,
-        UsageDialog, WorkflowChoice,
+        UsageDialog, WorkflowChoice, WorkflowDialog,
     },
     effect::MetadataChange,
 };
@@ -19,17 +19,17 @@ use crate::{
 impl App {
     pub(crate) fn open_rename(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
-            self.notice = "rename: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let Some(summary) = Self::summary(fleet, &key) else {
-            self.notice = "rename: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let title = summary.title;
         self.dialogs.push(Dialog::Prompt(TextPrompt::new(
             "Rename thread",
-            "Enter save · Esc cancel",
+            "",
             TextInput::new(title.clone()),
             PromptPurpose::RenameThread {
                 key,
@@ -41,18 +41,18 @@ impl App {
 
     pub(crate) fn archive_active(&mut self, archived: bool, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
-            self.notice = "no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let Some(summary) = Self::summary(fleet, &key) else {
-            self.notice = "no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         if summary.archived == archived {
             return vec![];
         }
         if !connected(fleet, &key.env) {
-            self.notice = format!("archive: @{} is disconnected", key.env);
+            self.notice = format!("@{} is offline", key.env);
             return vec![];
         }
         let change = if archived {
@@ -65,15 +65,15 @@ impl App {
 
     pub(crate) fn toggle_unread_active(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
-            self.notice = "unread: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let Some(summary) = Self::summary(fleet, &key) else {
-            self.notice = "unread: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         if !connected(fleet, &key.env) {
-            self.notice = format!("unread: @{} is disconnected", key.env);
+            self.notice = format!("@{} is offline", key.env);
             return vec![];
         }
         let next = !summary.unread;
@@ -90,18 +90,14 @@ impl App {
 
     pub(crate) fn open_delete_confirm(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
-            self.notice = "delete: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let Some(summary) = Self::summary(fleet, &key) else {
-            self.notice = "delete: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
-        let title = if summary.title.trim().is_empty() {
-            short_thread_id(&summary.id)
-        } else {
-            summary.title.trim().to_owned()
-        };
+        let title = crate::threads::title(&summary);
         self.dialogs.push(Dialog::Confirm(ConfirmDialog::new(
             key,
             title,
@@ -112,21 +108,21 @@ impl App {
 
     pub(crate) fn open_fork(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(source) = self.active().cloned() else {
-            self.notice = "fork: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let Some(summary) = Self::summary(fleet, &source) else {
-            self.notice = "fork: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         if self.settings_update_in_flight(&source) {
-            self.notice = "Applying settings…".into();
+            self.notice = "Settings are still being applied".into();
             return vec![];
         }
         let title = summary.title;
         self.dialogs.push(Dialog::Prompt(TextPrompt::new(
             "Fork thread",
-            "Optional title · Enter continue · Esc cancel",
+            "",
             TextInput::new(title.clone()),
             PromptPurpose::ForkTitle {
                 source,
@@ -152,7 +148,7 @@ impl App {
     )]
     pub(crate) fn open_subagents(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
-            self.notice = "subagents: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let mut items = Vec::new();
@@ -166,63 +162,43 @@ impl App {
                 .unwrap_or_else(|| key.env.clone());
             let parent_key = ThreadKey::new(parent_env.clone(), parent.thread_id.clone());
             let parent_summary = Self::summary(fleet, &parent_key);
-            let title = parent_summary.as_ref().map_or_else(
-                || short_thread_id(&parent.thread_id),
-                |parent| {
-                    if parent.title.trim().is_empty() {
-                        short_thread_id(&parent.id)
-                    } else {
-                        parent.title.trim().to_owned()
-                    }
-                },
-            );
+            let title = parent_summary
+                .as_ref()
+                .map_or_else(|| short_thread_id(&parent.thread_id), crate::threads::title);
             let status = parent_summary
                 .as_ref()
                 .map_or(ThreadStatus::Idle, |parent| parent.status);
-            items.push(Item {
-                group: "Parent",
-                label: format!("{} Jump to parent thread — {title}", status_glyph(status)),
-                hint: format!("@{parent_env}"),
-                value: WorkflowChoice::OpenThread(parent_key),
-            });
+            items.push(Item::new(
+                "Parent",
+                format!("{} {title}", status_glyph(status)),
+                WorkflowChoice::OpenThread(parent_key),
+            ));
         }
         if let Some(context) = ThreadContext::project(fleet, &key, &[]) {
             for child in context.subagents {
-                let hint = child.env_badge.as_ref().map_or_else(
-                    || short_thread_id(&child.key.id),
-                    |badge| format!("{badge} · {}", short_thread_id(&child.key.id)),
+                let hint = child.env_badge.unwrap_or_default();
+                items.push(
+                    Item::new(
+                        "Subagents",
+                        format!("{} {}", status_glyph(child.status), child.title),
+                        WorkflowChoice::OpenThread(child.key),
+                    )
+                    .hint(hint),
                 );
-                items.push(Item {
-                    group: "Subagents",
-                    label: format!("{} {}", status_glyph(child.status), child.title),
-                    hint,
-                    value: WorkflowChoice::OpenThread(child.key),
-                });
             }
         }
-        if items.is_empty() {
-            items.push(Item {
-                group: "Subagents",
-                label: "No subagents".into(),
-                hint: "agents spawn subagents via the CLI".into(),
-                value: WorkflowChoice::Noop,
-            });
-        }
         self.dialogs
-            .push(Dialog::Workflow(crate::dialog::WorkflowDialog::new(
-                "Subagents",
-                items,
-            )));
+            .push(Dialog::Workflow(WorkflowDialog::new("Subagents", items)));
         vec![]
     }
 
     pub(crate) fn jump_to_parent(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
-            self.notice = "parent: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let Some(parent) = Self::summary(fleet, &key).and_then(|summary| summary.parent) else {
-            self.notice = "parent: this thread has no parent".into();
+            self.notice = "No parent thread".into();
             return vec![];
         };
         let env = fleet
@@ -237,9 +213,9 @@ impl App {
     pub(crate) fn toggle_archived(&mut self) -> Vec<Effect> {
         self.sidebar.show_archived = !self.sidebar.show_archived;
         self.notice = if self.sidebar.show_archived {
-            "showing archived threads".into()
+            "Archived threads shown".into()
         } else {
-            "hiding archived threads".into()
+            "Archived threads hidden".into()
         };
         vec![]
     }
@@ -345,7 +321,7 @@ impl App {
             .map(|env| env.id.clone())
             .collect::<Vec<_>>();
         if envs.is_empty() {
-            search.fail_without_search("no connected environments");
+            search.fail_without_search("Everything is offline");
             return vec![];
         }
         self.workflow.search_next = self.workflow.search_next.saturating_add(1);
@@ -378,7 +354,7 @@ impl App {
                     .collect::<Vec<_>>();
                 if envs.is_empty() {
                     if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
-                        usage.fail_without_envs("no connected environments");
+                        usage.fail_without_envs("Everything is offline");
                     }
                     return vec![];
                 }
@@ -450,7 +426,7 @@ impl App {
             }
             Code::Char('y' | 'Y') if key.modifiers == Mods::NONE => {
                 if unsafe_geometry {
-                    self.notice = "terminal too small for the delete confirmation".into();
+                    self.notice = "Terminal too small".into();
                     return vec![];
                 }
                 self.confirm_delete(fleet)
@@ -462,7 +438,7 @@ impl App {
                 );
                 if confirmed {
                     if unsafe_geometry {
-                        self.notice = "terminal too small for the delete confirmation".into();
+                        self.notice = "Terminal too small".into();
                         return vec![];
                     }
                     self.confirm_delete(fleet)
@@ -489,7 +465,7 @@ impl App {
 
     pub(crate) fn confirm_delete(&mut self, fleet: &FleetState) -> Vec<Effect> {
         if self.geometry.form_safe == Some(false) {
-            self.notice = "terminal too small for the delete confirmation".into();
+            self.notice = "Terminal too small".into();
             return vec![];
         }
         let Some(Dialog::Confirm(confirm)) = self.dialogs.current() else {
@@ -498,7 +474,7 @@ impl App {
         let key = confirm.key.clone();
         self.dialogs.pop();
         if !connected(fleet, &key.env) {
-            self.notice = format!("delete: @{} is disconnected", key.env);
+            self.notice = format!("@{} is offline", key.env);
             return vec![];
         }
         vec![Effect::DeleteThread { key }]

@@ -1,5 +1,5 @@
-//! Catalog-validated picker construction for harness, model, thinking,
-//! custom harness options, and pending draft attachments.
+//! Catalog-validated picker rows for models, thinking levels, harness options,
+//! and pending draft attachments.
 
 use std::collections::BTreeMap;
 
@@ -13,10 +13,10 @@ use viz_app::{
 
 use crate::{
     attach::{AttachmentMeta, format_size},
-    dialog::Item,
+    dialog::{Item, SelectDialog},
 };
 
-/// Pending settings applied to the next `thread.launch` from a new draft.
+/// Settings carried by new threads in one environment until changed again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewThreadSettings {
     pub harness: Option<String>,
@@ -40,12 +40,9 @@ impl NewThreadSettings {
 /// Action selected from one catalog picker dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerAction {
-    ChooseHarness {
-        target: DraftTarget,
-        harness: String,
-    },
     ChooseModel {
         target: DraftTarget,
+        harness: String,
         model: Option<String>,
     },
     ChooseThinking {
@@ -56,15 +53,6 @@ pub enum PickerAction {
         target: DraftTarget,
         id: String,
         value: OptionValue,
-    },
-    OpenHarnessPicker {
-        target: DraftTarget,
-    },
-    OpenThinkingPicker {
-        target: DraftTarget,
-    },
-    OpenOptionsPicker {
-        target: DraftTarget,
     },
     OpenOptionChoices {
         target: DraftTarget,
@@ -77,7 +65,43 @@ pub enum PickerAction {
         target: DraftTarget,
         index: usize,
     },
-    Noop,
+}
+
+/// What a catalog dialog lists, so it can be projected again when the catalog
+/// changes underneath it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogKind {
+    Models(DraftTarget),
+    Thinking {
+        target: DraftTarget,
+        /// Why the last discovery failed, if it did.
+        failure: Option<String>,
+    },
+    Options(DraftTarget),
+    OptionChoices {
+        target: DraftTarget,
+        id: String,
+    },
+    Attachments(DraftTarget),
+}
+
+impl CatalogKind {
+    #[must_use]
+    pub const fn target(&self) -> &DraftTarget {
+        match self {
+            Self::Models(target)
+            | Self::Options(target)
+            | Self::Attachments(target)
+            | Self::Thinking { target, .. }
+            | Self::OptionChoices { target, .. } => target,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CatalogDialog {
+    pub kind: CatalogKind,
+    pub select: SelectDialog<PickerAction>,
 }
 
 /// The active harness from a catalog, falling back to the default harness.
@@ -90,12 +114,6 @@ pub fn effective_harness<'a>(
         .and_then(|id| harnesses.iter().find(|harness| harness.id == id))
         .or_else(|| harnesses.iter().find(|harness| harness.default))
         .or_else(|| harnesses.first())
-}
-
-/// The model-category option advertised by `harness`.
-#[must_use]
-pub fn model_option(harness: &HarnessInfo) -> Option<&HarnessOption> {
-    model_option_in(&harness.options)
 }
 
 /// The model option in a raw option list, matching by category first and
@@ -112,25 +130,46 @@ pub fn thinking_option_in(options: &[HarnessOption]) -> Option<&HarnessOption> {
     HarnessOption::find_thinking_option(options)
 }
 
+fn model_choices(harness: &HarnessInfo) -> &[OptionChoice] {
+    match model_option_in(&harness.options).map(|option| &option.kind) {
+        Some(OptionKind::Select { choices, .. }) => choices,
+        Some(OptionKind::Boolean { .. }) | None => &[],
+    }
+}
+
 /// Effective model for a harness and optional explicit override.
 #[must_use]
 pub fn effective_model(harness: Option<&HarnessInfo>, explicit: Option<&str>) -> Option<String> {
-    explicit.map(str::to_owned).or_else(|| {
-        let option = model_option(harness?)?;
-        match &option.kind {
-            OptionKind::Select { value, .. } => Some(value.clone()),
-            OptionKind::Boolean { .. } => None,
-        }
-    })
+    explicit
+        .map(str::to_owned)
+        .or_else(|| live_active_model(&harness?.options))
 }
 
 /// Live session's active model from its advertised config options.
 #[must_use]
 pub fn live_active_model(live_options: &[HarnessOption]) -> Option<String> {
-    let option = model_option_in(live_options)?;
-    match &option.kind {
+    match &model_option_in(live_options)?.kind {
         OptionKind::Select { value, .. } => Some(value.clone()),
         OptionKind::Boolean { .. } => None,
+    }
+}
+
+/// Human name of `model` on `harness`, falling back to its raw ID.
+#[must_use]
+pub fn model_name(harness: Option<&HarnessInfo>, model: &str) -> String {
+    harness
+        .into_iter()
+        .flat_map(model_choices)
+        .find(|choice| choice.value == model)
+        .map_or_else(|| model.to_owned(), choice_label)
+}
+
+/// Human name of `harness`.
+#[must_use]
+pub fn harness_name(harness: &HarnessInfo) -> &str {
+    match harness.name.trim() {
+        "" => &harness.id,
+        name => name,
     }
 }
 
@@ -162,373 +201,163 @@ pub fn thinking_choices(
         .unwrap_or(Knowledge::Unknown)
 }
 
-/// Human-readable probe badge with failure/auth reason when present.
+/// Why `state` keeps a harness from being used, in two or three words.
 #[must_use]
-pub fn probe_badge(state: &HarnessProbeState) -> String {
+pub const fn harness_problem(state: &HarnessProbeState) -> Option<&'static str> {
     match state {
-        HarnessProbeState::Unprobed => "Unprobed".into(),
-        HarnessProbeState::Probing => "Probing".into(),
-        HarnessProbeState::Ready => "✓ Ready".into(),
-        HarnessProbeState::Stale { message } => format!("! Stale: {}", message.trim()),
-        HarnessProbeState::NeedsAuth { message } => format!("? NeedsAuth: {}", message.trim()),
-        HarnessProbeState::Unavailable { message } => {
-            format!("✗ Unavailable: {}", message.trim())
-        }
+        HarnessProbeState::Unprobed
+        | HarnessProbeState::Probing
+        | HarnessProbeState::Ready
+        | HarnessProbeState::Stale { .. } => None,
+        HarnessProbeState::NeedsAuth { .. } => Some("Sign in required"),
+        HarnessProbeState::Unavailable { .. } => Some("Unavailable"),
     }
 }
 
-/// Harness picker rows with probe badges, reasons, current check, and a
-/// catalog refresh action.
+/// Every harness's models in one list, the current harness first. A harness
+/// that cannot offer models gets one row that retries it.
 #[must_use]
-pub fn harness_picker_items(
-    harnesses: &[HarnessInfo],
-    current: Option<&str>,
-    target: &DraftTarget,
-    env: &EnvId,
-) -> Vec<Item<PickerAction>> {
-    let effective_current = current.or_else(|| {
-        harnesses
-            .iter()
-            .find(|harness| harness.default)
-            .map(|harness| harness.id.as_str())
-    });
-    let mut items = Vec::new();
-    for harness in harnesses {
-        let is_current = effective_current == Some(harness.id.as_str());
-        let name = if harness.name.trim().is_empty() {
-            harness.id.clone()
-        } else {
-            format!("{} ({})", harness.name.trim(), harness.id)
-        };
-        let badge = probe_badge(&harness.probe_state);
-        let hint = if is_current {
-            format!("✓ current · {badge}")
-        } else {
-            badge
-        };
-        items.push(Item {
-            group: "Harnesses",
-            label: name,
-            hint,
-            value: PickerAction::ChooseHarness {
-                target: target.clone(),
-                harness: harness.id.clone(),
-            },
-        });
-    }
-    items.push(Item {
-        group: "Catalog",
-        label: "Refresh catalog".into(),
-        hint: "re-probe configured harnesses".into(),
-        value: PickerAction::RefreshCatalog { env: env.clone() },
-    });
-    items
-}
-
-/// Model picker rows for the selected harness, plus harness switch, thinking,
-/// and custom option entry points.
-#[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "model picker rows include default, choices with descriptions, and subpicker entries"
-)]
 pub fn model_picker_items(
-    harness: Option<&HarnessInfo>,
+    harnesses: &[HarnessInfo],
+    current: Option<&HarnessInfo>,
     current_model: Option<&str>,
     target: &DraftTarget,
 ) -> Vec<Item<PickerAction>> {
-    let default_model = harness.and_then(|info| {
-        let option = model_option(info)?;
-        match &option.kind {
-            OptionKind::Select { value, .. } => Some(value.as_str()),
-            OptionKind::Boolean { .. } => None,
-        }
-    });
-    let effective = current_model.or(default_model);
-    let default_hint = match (current_model, default_model) {
-        (None, Some(value)) => format!("✓ current · harness default {value}"),
-        (None, None) => "✓ current · harness default".into(),
-        (Some(_), Some(value)) => format!("clear override · default {value}"),
-        (Some(_), None) => "clear explicit override".into(),
-    };
-    let mut items = vec![Item {
-        group: "Models",
-        label: "Default".into(),
-        hint: default_hint,
-        value: PickerAction::ChooseModel {
-            target: target.clone(),
-            model: None,
-        },
-    }];
-    let choices = harness
-        .and_then(model_option)
-        .and_then(|option| match &option.kind {
-            OptionKind::Select { choices, .. } => Some(choices.clone()),
-            OptionKind::Boolean { .. } => None,
-        })
-        .unwrap_or_default();
-    if choices.is_empty() {
-        items.push(Item {
-            group: "Models",
-            label: "No models advertised".into(),
-            hint: "harness catalog offers no model choices".into(),
-            value: PickerAction::Noop,
-        });
-    }
-    for choice in choices {
-        let label = choice_label(&choice);
-        let mut hint_parts = Vec::new();
-        if effective == Some(choice.value.as_str()) {
-            hint_parts.push("✓ current".to_owned());
-        }
-        if label != choice.value {
-            hint_parts.push(choice.value.clone());
-        }
-        if let Some(description) = choice
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            hint_parts.push(description.to_owned());
-        }
-        items.push(Item {
-            group: "Models",
-            label,
-            hint: hint_parts.join(" · "),
-            value: PickerAction::ChooseModel {
-                target: target.clone(),
-                model: Some(choice.value),
-            },
-        });
-    }
-    items.extend([
-        Item {
-            group: "Harness",
-            label: "Switch harness…".into(),
-            hint: "choose a different harness".into(),
-            value: PickerAction::OpenHarnessPicker {
-                target: target.clone(),
-            },
-        },
-        Item {
-            group: "Harness",
-            label: "Thinking level…".into(),
-            hint: "choose the thinking level".into(),
-            value: PickerAction::OpenThinkingPicker {
-                target: target.clone(),
-            },
-        },
-        Item {
-            group: "Harness",
-            label: "Custom options…".into(),
-            hint: "configure harness-specific options".into(),
-            value: PickerAction::OpenOptionsPicker {
-                target: target.clone(),
-            },
-        },
-    ]);
-    items
-}
-
-/// Thinking-level rows from catalog knowledge or live session options.
-#[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "thinking picker rows cover known choices, unsupported status, and unknown refresh state"
-)]
-pub fn thinking_picker_items(
-    harness: Option<&HarnessInfo>,
-    model: Option<&str>,
-    current_thinking: Option<&str>,
-    live_options: &[HarnessOption],
-    target: &DraftTarget,
-) -> Vec<Item<PickerAction>> {
-    match thinking_choices(harness, model, live_options) {
-        Knowledge::Known(choices) => {
-            let mut items = vec![Item {
-                group: "Thinking",
-                label: "Default".into(),
-                hint: if current_thinking.is_none() {
-                    "✓ current · model default".into()
-                } else {
-                    "clear explicit override".into()
-                },
-                value: PickerAction::ChooseThinking {
-                    target: target.clone(),
-                    thinking: None,
-                },
-            }];
-            for choice in choices {
-                let label = choice_label(&choice);
-                let mut hint_parts = Vec::new();
-                if current_thinking == Some(choice.value.as_str()) {
-                    hint_parts.push("✓ current".to_owned());
-                }
-                if label != choice.value {
-                    hint_parts.push(choice.value.clone());
-                }
-                if let Some(description) = choice
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    hint_parts.push(description.to_owned());
-                }
-                items.push(Item {
-                    group: "Thinking",
-                    label,
-                    hint: hint_parts.join(" · "),
-                    value: PickerAction::ChooseThinking {
-                        target: target.clone(),
-                        thinking: Some(choice.value),
-                    },
-                });
-            }
-            items
-        }
-        Knowledge::Unsupported => vec![Item {
-            group: "Thinking",
-            label: "No thinking levels".into(),
-            hint: format!(
-                "model {} does not expose thinking levels",
-                model.unwrap_or("(default)")
-            ),
-            value: PickerAction::Noop,
-        }],
-        Knowledge::Unknown => vec![
-            Item {
-                group: "Status",
-                label: "Thinking level unknown".into(),
-                hint: model.map_or_else(
-                    || "no model selected".to_owned(),
-                    |value| format!("model {value} is not discovered yet"),
-                ),
-                value: PickerAction::Noop,
-            },
-            Item {
-                group: "Catalog",
-                label: "Refresh catalog".into(),
-                hint: "re-probe harnesses (HarnessesRefresh)".into(),
-                value: PickerAction::RefreshCatalog {
+    let effective = effective_model(current, current_model);
+    let is_current = |harness: &HarnessInfo| current.is_some_and(|info| info.id == harness.id);
+    let mut ordered: Vec<&HarnessInfo> = harnesses.iter().collect();
+    ordered.sort_by_key(|harness| !is_current(harness));
+    let mut items = Vec::new();
+    for harness in ordered {
+        let group = harness_name(harness).to_owned();
+        let choices = model_choices(harness);
+        let retry = |label: &'static str| {
+            Item::new(
+                group.clone(),
+                label,
+                PickerAction::RefreshCatalog {
                     env: target.env().clone(),
                 },
-            },
-        ],
-    }
-}
-
-/// Non-reserved custom option rows for the target harness.
-#[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "custom option rows format select, boolean, and text fallback entries in one builder"
-)]
-pub fn option_picker_items(
-    harness: Option<&HarnessInfo>,
-    current_options: &BTreeMap<String, OptionValue>,
-    live_options: &[HarnessOption],
-    target: &DraftTarget,
-    env: &EnvId,
-) -> Vec<Item<PickerAction>> {
-    let options = harness
-        .filter(|info| !info.options.is_empty())
-        .map_or(live_options, |info| info.options.as_slice());
-    let mut items = Vec::new();
-    let mut custom_count = 0_usize;
-    for option in options.iter().filter(|option| !option.is_reserved()) {
-        custom_count = custom_count.saturating_add(1);
-        let label = if option.name.trim().is_empty() {
-            option.id.clone()
-        } else {
-            option.name.trim().to_owned()
+            )
+            .hint("retry")
         };
-        let description = option
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let (hint, action) = match &option.kind {
-            OptionKind::Select { value, choices } => {
-                let current = current_options.get(&option.id).map_or_else(
-                    || value.clone(),
-                    |explicit| match explicit {
-                        OptionValue::Select(selected) => selected.clone(),
-                        OptionValue::Boolean(enabled) => enabled.to_string(),
-                    },
-                );
-                let mut hint = if choices.is_empty() {
-                    format!("{}={} · no choices", option.id, current)
-                } else {
-                    format!("{}={} · choose", option.id, current)
-                };
-                if let Some(description) = description {
-                    hint.push_str(" · ");
-                    hint.push_str(description);
-                }
-                let action = if choices.is_empty() {
-                    PickerAction::Noop
-                } else {
-                    PickerAction::OpenOptionChoices {
-                        target: target.clone(),
-                        id: option.id.clone(),
-                    }
-                };
-                (hint, action)
-            }
-            OptionKind::Boolean { value } => {
-                let enabled =
-                    current_options
-                        .get(&option.id)
-                        .map_or(*value, |explicit| match explicit {
-                            OptionValue::Boolean(enabled) => *enabled,
-                            OptionValue::Select(_) => *value,
-                        });
-                let mut hint = format!(
-                    "{}={} · toggle",
-                    option.id,
-                    if enabled { "on" } else { "off" }
-                );
-                if let Some(description) = description {
-                    hint.push_str(" · ");
-                    hint.push_str(description);
-                }
-                (
-                    hint,
-                    PickerAction::ChooseOption {
-                        target: target.clone(),
-                        id: option.id.clone(),
-                        value: OptionValue::Boolean(!enabled),
-                    },
-                )
-            }
+        if let Some(problem) = harness_problem(&harness.probe_state) {
+            items.push(retry(problem));
+            continue;
+        }
+        let choose = |model: Option<String>| PickerAction::ChooseModel {
+            target: target.clone(),
+            harness: harness.id.clone(),
+            model,
         };
-        items.push(Item {
-            group: "Options",
-            label,
-            hint,
-            value: action,
-        });
+        if choices.is_empty() {
+            items.push(match &harness.probe_state {
+                HarnessProbeState::Unprobed | HarnessProbeState::Probing => retry("Loading…"),
+                HarnessProbeState::Stale { .. } => retry("Unavailable"),
+                _ => {
+                    Item::new(group, "Default model", choose(None)).current_if(is_current(harness))
+                }
+            });
+            continue;
+        }
+        items.extend(choices.iter().map(|choice| {
+            Item::new(
+                group.clone(),
+                choice_label(choice),
+                choose(Some(choice.value.clone())),
+            )
+            .hint(description(choice.description.as_deref()))
+            .current_if(is_current(harness) && effective.as_deref() == Some(choice.value.as_str()))
+        }));
     }
-    if custom_count == 0 {
-        items.push(Item {
-            group: "Options",
-            label: "No custom options".into(),
-            hint: "harness exposes no extra options".into(),
-            value: PickerAction::Noop,
-        });
-    }
-    items.push(Item {
-        group: "Catalog",
-        label: "Refresh catalog".into(),
-        hint: "re-probe configured harnesses".into(),
-        value: PickerAction::RefreshCatalog { env: env.clone() },
-    });
     items
 }
 
-/// Nested choice rows for one select custom option.
+/// The model's default plus each level it offers.
+#[must_use]
+pub fn thinking_picker_items(
+    choices: &[OptionChoice],
+    current: Option<&str>,
+    target: &DraftTarget,
+) -> Vec<Item<PickerAction>> {
+    let choose = |thinking: Option<String>| PickerAction::ChooseThinking {
+        target: target.clone(),
+        thinking,
+    };
+    let mut items = vec![Item::new("", "Default", choose(None)).current_if(current.is_none())];
+    items.extend(choices.iter().map(|choice| {
+        Item::new("", choice_label(choice), choose(Some(choice.value.clone())))
+            .hint(description(choice.description.as_deref()))
+            .current_if(current == Some(choice.value.as_str()))
+    }));
+    items
+}
+
+/// The level after `current`, wrapping back to the model's default.
+#[must_use]
+pub fn next_thinking(choices: &[OptionChoice], current: Option<&str>) -> Option<String> {
+    let next = current.map_or(0, |current| {
+        choices
+            .iter()
+            .position(|choice| choice.value == current)
+            .map_or(0, |index| index + 1)
+    });
+    choices.get(next).map(|choice| choice.value.clone())
+}
+
+/// Non-reserved options the target harness exposes, with their live values.
+#[must_use]
+pub fn option_picker_items(
+    options: &[HarnessOption],
+    current_options: &BTreeMap<String, OptionValue>,
+    target: &DraftTarget,
+) -> Vec<Item<PickerAction>> {
+    options
+        .iter()
+        .filter(|option| !option.is_reserved())
+        .filter_map(|option| {
+            let label = match option.name.trim() {
+                "" => option.id.clone(),
+                name => name.to_owned(),
+            };
+            let current = current_options.get(&option.id);
+            let (hint, action) = match &option.kind {
+                OptionKind::Select { choices, .. } if choices.is_empty() => return None,
+                OptionKind::Select { value, choices } => {
+                    let selected = selected_choice(current, value);
+                    let name = choices
+                        .iter()
+                        .find(|choice| choice.value == selected)
+                        .map_or_else(|| selected.to_owned(), choice_label);
+                    (
+                        name,
+                        PickerAction::OpenOptionChoices {
+                            target: target.clone(),
+                            id: option.id.clone(),
+                        },
+                    )
+                }
+                OptionKind::Boolean { value } => {
+                    let enabled = match current {
+                        Some(OptionValue::Boolean(enabled)) => *enabled,
+                        Some(OptionValue::Select(_)) | None => *value,
+                    };
+                    (
+                        if enabled { "on" } else { "off" }.to_owned(),
+                        PickerAction::ChooseOption {
+                            target: target.clone(),
+                            id: option.id.clone(),
+                            value: OptionValue::Boolean(!enabled),
+                        },
+                    )
+                }
+            };
+            Some(Item::new("", label, action).hint(hint))
+        })
+        .collect()
+}
+
+/// Choice rows for one select option.
 #[must_use]
 pub fn option_choice_items(
     option: &HarnessOption,
@@ -538,41 +367,21 @@ pub fn option_choice_items(
     let OptionKind::Select { value, choices } = &option.kind else {
         return Vec::new();
     };
-    let current_value = current
-        .and_then(|current| match current {
-            OptionValue::Select(selected) => Some(selected.as_str()),
-            OptionValue::Boolean(_) => None,
-        })
-        .unwrap_or(value.as_str());
+    let current = selected_choice(current, value);
     choices
         .iter()
         .map(|choice| {
-            let label = choice_label(choice);
-            let mut hint_parts = Vec::new();
-            if current_value == choice.value {
-                hint_parts.push("✓ current".to_owned());
-            }
-            if label != choice.value {
-                hint_parts.push(choice.value.clone());
-            }
-            if let Some(description) = choice
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-            {
-                hint_parts.push(description.to_owned());
-            }
-            Item {
-                group: "Values",
-                label,
-                hint: hint_parts.join(" · "),
-                value: PickerAction::ChooseOption {
+            Item::new(
+                "",
+                choice_label(choice),
+                PickerAction::ChooseOption {
                     target: target.clone(),
                     id: option.id.clone(),
                     value: OptionValue::Select(choice.value.clone()),
                 },
-            }
+            )
+            .hint(description(choice.description.as_deref()))
+            .current_if(current == choice.value)
         })
         .collect()
 }
@@ -586,23 +395,35 @@ pub fn attachment_picker_items(
     attachments
         .iter()
         .enumerate()
-        .map(|(index, attachment)| Item {
-            group: "Attachments",
-            label: attachment.name.clone(),
-            hint: format!("{} · {}", format_size(attachment.size), attachment.mime),
-            value: PickerAction::DetachAttachment {
-                target: target.clone(),
-                index,
-            },
+        .map(|(index, attachment)| {
+            Item::new(
+                "",
+                attachment.name.clone(),
+                PickerAction::DetachAttachment {
+                    target: target.clone(),
+                    index,
+                },
+            )
+            .hint(format_size(attachment.size))
         })
         .collect()
 }
 
+fn selected_choice<'a>(current: Option<&'a OptionValue>, default: &'a str) -> &'a str {
+    match current {
+        Some(OptionValue::Select(selected)) => selected,
+        Some(OptionValue::Boolean(_)) | None => default,
+    }
+}
+
+fn description(text: Option<&str>) -> &str {
+    text.unwrap_or_default().trim()
+}
+
 fn choice_label(choice: &OptionChoice) -> String {
-    if choice.name.trim().is_empty() {
-        choice.value.clone()
-    } else {
-        choice.name.trim().to_owned()
+    match choice.name.trim() {
+        "" => choice.value.clone(),
+        name => name.to_owned(),
     }
 }
 

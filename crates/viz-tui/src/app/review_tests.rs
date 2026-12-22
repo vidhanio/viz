@@ -167,6 +167,7 @@ fn switching_from_live_known_clears_incompatible_thinking() {
         let effects = app.dispatch_picker_action(
             PickerAction::ChooseModel {
                 target: DraftTarget::Thread(fixture.active_key.clone()),
+                harness: "claude".into(),
                 model: Some(destination.into()),
             },
             &fleet,
@@ -174,7 +175,7 @@ fn switching_from_live_known_clears_incompatible_thinking() {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::UpdateThread { settings, .. }]
+                [Effect::UpdateThread { settings, .. }, ..]
                     if settings.model.as_deref() == Some(destination)
                         && settings.thinking.is_none()
             ),
@@ -239,7 +240,7 @@ fn empty_and_failed_mention_popups_do_not_trap_keys() {
         },
         &fixture.fleet,
     );
-    assert!(failed.notice.contains("mention: disconnected"));
+    assert!(failed.notice.contains("disconnected"));
     let Some(InlinePopup::Mention(mention)) = failed.popup.as_ref() else {
         panic!("mention popup");
     };
@@ -313,7 +314,7 @@ fn disconnected_mention_popup_does_not_trap_keys() {
     );
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fleet);
     assert!(effects.is_empty());
-    assert!(app.notice.contains("disconnected"));
+    assert!(app.notice.contains("offline"));
 }
 
 #[test]
@@ -346,7 +347,7 @@ fn failed_new_command_keeps_visible_composer_and_draft_in_sync() {
         &fixture.fleet,
     );
     assert!(effects.is_empty());
-    assert!(app.notice.contains("new thread: rejected"));
+    assert!(app.notice.contains("Couldn't start thread: rejected"));
     assert_eq!(app.composer_text(), "/new fix the build");
     assert_eq!(app.persisted_text, "saved draft");
     assert_eq!(app.command_base.as_deref(), Some("saved draft"));
@@ -397,9 +398,10 @@ fn new_draft_slash_suggestions_follow_pending_harness() {
     );
     let target = DraftTarget::New(fixture.local_env.clone());
     let _effects = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
+        PickerAction::ChooseModel {
             target: target.clone(),
             harness: "codex".into(),
+            model: None,
         },
         &fixture.fleet,
     );
@@ -412,53 +414,17 @@ fn new_draft_slash_suggestions_follow_pending_harness() {
     );
 
     let _effects = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
+        PickerAction::ChooseModel {
             target,
             harness: "codex".into(),
+            model: None,
         },
         &fixture.fleet,
     );
     assert_eq!(
-        app.pending_new_settings(&fixture.local_env)
-            .harness
-            .as_deref(),
+        app.new_settings[&fixture.local_env].harness.as_deref(),
         Some("codex")
     );
-}
-
-#[test]
-fn reselecting_effective_new_thread_harness_preserves_pending_settings() {
-    let fixture = Fixture::new();
-    let mut app = App::new(
-        fixture.local_env.clone(),
-        &Scheme::default_for(Appearance::Dark),
-    );
-    let target = DraftTarget::New(fixture.local_env.clone());
-    let _effects = app.dispatch_picker_action(
-        PickerAction::ChooseModel {
-            target: target.clone(),
-            model: Some("claude-opus-4".into()),
-        },
-        &fixture.fleet,
-    );
-    let _effects = app.dispatch_picker_action(
-        PickerAction::ChooseThinking {
-            target: target.clone(),
-            thinking: Some("high".into()),
-        },
-        &fixture.fleet,
-    );
-    let effects = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
-            target,
-            harness: "claude".into(),
-        },
-        &fixture.fleet,
-    );
-    assert!(effects.is_empty());
-    let pending = app.pending_new_settings(&fixture.local_env);
-    assert_eq!(pending.model.as_deref(), Some("claude-opus-4"));
-    assert_eq!(pending.thinking.as_deref(), Some("high"));
 }
 
 #[test]
@@ -468,6 +434,7 @@ fn rapid_thread_updates_queue_and_merge_until_accepted() {
     let first = app.dispatch_picker_action(
         PickerAction::ChooseModel {
             target: active.clone(),
+            harness: "claude".into(),
             model: Some("claude-sonnet-4".into()),
         },
         &fixture.fleet,
@@ -529,7 +496,6 @@ fn rapid_thread_updates_queue_and_merge_until_accepted() {
         &fixture.fleet,
     );
     assert!(settled.is_empty());
-    assert_eq!(app.notice, "settings updated");
 }
 
 #[test]
@@ -551,9 +517,9 @@ fn completion_popup_renders_only_when_composer_is_focused() {
             .map(ratatui::buffer::Cell::symbol)
             .collect()
     };
-    assert!(render(&app).contains("Commands ·"));
+    assert!(render(&app).contains("/thinking"));
     app.focus = Focus::Sidebar;
-    assert!(!render(&app).contains("Commands ·"));
+    assert!(!render(&app).contains("/thinking"));
 }
 
 #[test]
@@ -563,14 +529,14 @@ fn attach_action_captures_non_local_slash_draft_as_command_base() {
     let _ignored = app.reduce(paste("compact review the changes"), &fixture.fleet);
     assert_eq!(app.composer_text(), "/compact review the changes");
     assert_eq!(app.persisted_text, "/compact review the changes");
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     assert_eq!(app.composer_text(), "/attach ");
     assert_eq!(
         app.command_base.as_deref(),
         Some("/compact review the changes")
     );
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     assert_eq!(
         app.command_base.as_deref(),
         Some("/compact review the changes")
@@ -595,9 +561,9 @@ fn repeated_attach_action_preserves_original_draft_base() {
     let (fixture, mut app) = fixture_app();
     let _ignored = app.reduce(paste("draft base"), &fixture.fleet);
     assert_eq!(app.composer_text(), "draft base");
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     assert_eq!(app.command_base.as_deref(), Some("draft base"));
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     assert_eq!(app.composer_text(), "/attach ");
     assert_eq!(app.command_base.as_deref(), Some("draft base"));
     let _ignored = app.reduce(paste("notes.txt"), &fixture.fleet);
@@ -652,9 +618,9 @@ fn late_launch_failure_does_not_touch_switched_tab_composer() {
     );
     assert_eq!(app.composer_text(), "/attach ");
     assert_eq!(app.persisted_text, "studio draft");
-    assert!(app.notice.contains("new thread: late failure"));
+    assert!(app.notice.contains("Couldn't start thread: late failure"));
     assert!(
-        app.notice.contains("prompt saved in new-thread draft"),
+        app.notice.contains("Your prompt was kept"),
         "{}",
         app.notice
     );
@@ -682,21 +648,28 @@ fn queued_harness_switch_is_preserved_when_selecting_model_before_first_ack() {
         [Effect::UpdateThread { settings, .. }] if settings.thinking.as_deref() == Some("low")
     ));
     let harness = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
+        PickerAction::ChooseModel {
             target: active.clone(),
             harness: "codex".into(),
+            model: None,
         },
         &fleet,
     );
-    assert!(harness.is_empty());
+    let updates = |effects: &[Effect]| {
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::UpdateThread { .. }))
+    };
+    assert!(!updates(&harness), "{harness:?}");
     let model = app.dispatch_picker_action(
         PickerAction::ChooseModel {
             target: active,
+            harness: "codex".into(),
             model: Some("gpt-6.3-astra".into()),
         },
         &fleet,
     );
-    assert!(model.is_empty());
+    assert!(!updates(&model), "{model:?}");
 
     let mut accepted_low = fleet.summary(&fixture.active_key).expect("summary").clone();
     accepted_low.harness = Some("claude".into());

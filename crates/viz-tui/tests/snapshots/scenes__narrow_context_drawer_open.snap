@@ -1,34 +1,34 @@
 ---
 source: crates/viz-tui/tests/scenes.rs
-expression: "scene(92, 30, Some(ctrl(']')))"
+expression: "scene(92, 30, leader('b'))"
 ---
-  viz  ▌ @local  ! Refactor session … │ @studio    Peer review reso… Ready  │  ● 2/2 online
-────────────────────────────────────────────────────────────────────────────────────────────
-                                                      │ CONTEXT                          ┃
-  ☑ extract parser                                    │                                  ┃
-  ☐ wire executor                                     │ PLAN  1/3                        ┃
-                                                      │ ✓ [H] Inspect the resolver       ┃
-  ▎ ▸ ❯ Bash  Run tests                               │ ● [H] Extract the pure state     ┃
-  ▎ $ cargo test -p viz-server --lib                  │       machine                    ┃
-  ▎ running 14 tests                                  │ ○ [M] Add regression tests       ┃
-  ▎ test result: ok. 14 passed; 0 failed              │                                  ┃
-                                                      │ SUBAGENTS                        ┃
-  ▎ ↳ Extract parser state machine  @thr_00000002     │ ✓ Extract parser state machine   ┃
-  ▎ Parser state machine extracted with tests passing.│ ● Peer review resolver @studio   ┃
-                                                      │                                  ┃
-  ▌ Run the migration check  ·  failed                │ CONTEXT & COST                   ┃
-                                                      │ █████████████░░░░░░░░░░░░░░░  48%┃
-  ! harness exited with status 1                      │ 96.0k / 200.0k tokens            ┃
-                                                      │ in 12.0k  ·  out 2.4k            ┃
-  ▌ Continue with resolver wiring                     │ cached 48.0k                     ┃
-                                                      │ Cost  $0.4200                    ┃
-  ▸ · Next I will wire the actor to the extracted stat│                                  ┃
-                                                      │ SESSION                          ┃
-  I'm wiring the actor into the resolver and checking │ Status     Needs input           ┃
-  ╭ Steer ────────────────────────────────────────────│ Harness    ✳  Claude Code        ┃
-  │ ? Question waiting — press Alt+Q to answer        │ Presence   ● Ready               │
-  │  Answer the question above, or type a follow-up…  │ Probe      ✓ Ready               │
-  │ claude · claude-opus-4 · high   Ready             │ Model      claude-opus-4         │
-  ╰───────────────────────────────────────────────────│ Thinking   high                  │
-                                                      │ Options    mode=code             │
- @local  viz / refactor-session-resolver  │  Context        ^B Sidebar  ^] Context  ^Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+
+     ▣ 199ms                                            Refactor session resolver
+
+  ┃                                                     Context
+  ┃  Run the migration check                            96.0k tokens
+  ┃                                                     48% used
+                                                        $0.42 spent
+  ┃
+  ┃  harness exited with status 1                       Todo
+  ┃                                                     [✓] Inspect the resolver
+                                                        [•] Extract the pure state machine
+     ▣ 10ms · failed                                    [ ] Add regression tests
+
+  ┃                                                     Subagents
+  ┃  Continue with resolver wiring                      ✓ Extract parser state machine
+  ┃                                                     ● Peer review resolver @studio
+
+     + Thought: Next I will wire the actor to the extr
+
+     I'm wiring the actor into the resolver and checki
+
+  ┃
+  ┃  How should the resolver handle a cancelled turn d
+  ┃
+  ┃
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                     ◉ 1   9

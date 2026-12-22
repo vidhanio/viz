@@ -585,9 +585,11 @@ async fn reply(
                 subscriptions: data.snapshot.subscriptions.clone(),
             })
         }
-        Request::HarnessesRefresh(methods::HarnessesRefresh) => Ok(Response::Harnesses {
-            harnesses: data.snapshot.harnesses.clone(),
-        }),
+        Request::HarnessesRefresh(methods::HarnessesRefresh) | Request::HarnessesThinking(_) => {
+            Ok(Response::Harnesses {
+                harnesses: data.snapshot.harnesses.clone(),
+            })
+        }
         Request::ThreadGet(methods::ThreadGet { id: thread_id }) => {
             wait_gate(data.thread_get_gate.as_ref()).await;
             if let Some(error) = data.thread_get_errors.get(&thread_id) {

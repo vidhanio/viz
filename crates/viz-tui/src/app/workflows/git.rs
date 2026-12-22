@@ -3,7 +3,6 @@
 use viz_app::{
     EnvId, FleetState, ThreadKey,
     protocol::{GitBranch, GitWorktree, ThreadSummary},
-    short_thread_id,
 };
 
 use crate::{
@@ -29,11 +28,8 @@ impl App {
             path: path.clone(),
         };
         self.dialogs.pop();
-        self.dialogs.push(Dialog::Workflow(WorkflowDialog::loading(
-            title,
-            vec![loading_item("Loading worktrees…")],
-            loading,
-        )));
+        self.dialogs
+            .push(Dialog::Workflow(WorkflowDialog::loading(title, loading)));
         vec![Effect::LoadWorktrees {
             request_id,
             env,
@@ -58,8 +54,7 @@ impl App {
         };
         self.dialogs.pop();
         self.dialogs.push(Dialog::Workflow(WorkflowDialog::loading(
-            "New worktree branch",
-            vec![loading_item("Loading branches…")],
+            "New worktree",
             loading,
         )));
         vec![Effect::LoadBranches {
@@ -91,7 +86,7 @@ impl App {
         let worktrees = match result {
             Ok(worktrees) => worktrees,
             Err(error) => {
-                self.notice = format!("worktrees: {error}");
+                self.notice = format!("Couldn't list worktrees: {error}");
                 if matches!(pending.origin, GitOrigin::WorktreePicker) {
                     self.dialogs.pop();
                     return vec![];
@@ -134,35 +129,33 @@ impl App {
         let branches = match result {
             Ok(branches) => branches,
             Err(error) => {
-                self.notice = format!("branches: {error}");
+                self.notice = format!("Couldn't list branches: {error}");
                 return self.open_worktree_mode(pending.env, pending.path, "Worktree");
             }
         };
-        let mut items = vec![Item {
-            group: "Branch",
-            label: "Enter branch name…".into(),
-            hint: "create from HEAD or check out a local branch".into(),
-            value: WorkflowChoice::EnterNewThreadBranch {
+        let mut items = vec![Item::new(
+            "",
+            "New branch…",
+            WorkflowChoice::EnterNewThreadBranch {
                 env: pending.env.clone(),
                 cwd: pending.path.clone(),
             },
-        }];
+        )];
         for branch in branches
             .into_iter()
             .filter(|branch| !branch.remote && !branch.current)
         {
-            items.push(Item {
-                group: "Branch",
-                label: branch.name.clone(),
-                hint: "local branch".into(),
-                value: WorkflowChoice::LaunchIn {
+            items.push(Item::new(
+                "",
+                branch.name.clone(),
+                WorkflowChoice::LaunchIn {
                     env: pending.env.clone(),
                     cwd: pending.path.clone(),
                     worktree_branch: Some(branch.name),
                 },
-            });
+            ));
         }
-        self.replace_dialog_workflow("New worktree branch", items);
+        self.replace_dialog_workflow("New worktree", items);
         vec![]
     }
 
@@ -180,36 +173,18 @@ impl App {
     }
 }
 
-fn loading_item(label: &str) -> Item<WorkflowChoice> {
-    Item {
-        group: "Status",
-        label: label.to_owned(),
-        hint: "Esc cancel".into(),
-        value: WorkflowChoice::Noop,
-    }
-}
-
 fn new_thread_worktree_items(
     worktrees: &[GitWorktree],
     fleet: &FleetState,
     env: &EnvId,
 ) -> Vec<Item<WorkflowChoice>> {
-    let mut items = worktrees
+    worktrees
         .iter()
         .filter(|worktree| {
             !worktree.bare && App::thread_for_worktree(fleet, env, &worktree.path).is_none()
         })
         .map(|worktree| worktree_launch_item(env, worktree))
-        .collect::<Vec<_>>();
-    if items.is_empty() {
-        items.push(Item {
-            group: "Worktrees",
-            label: "No available existing worktrees".into(),
-            hint: "create a new branch / worktree instead".into(),
-            value: WorkflowChoice::Noop,
-        });
-    }
-    items
+        .collect()
 }
 
 fn picker_worktree_items(
@@ -224,27 +199,24 @@ fn picker_worktree_items(
             items.push(worktree_launch_item(env, worktree));
             continue;
         };
-        let title = if thread.title.trim().is_empty() {
-            short_thread_id(&thread.id)
-        } else {
-            thread.title.trim().to_owned()
-        };
-        items.push(Item {
-            group: "Worktrees",
-            label: worktree_label(worktree),
-            hint: format!("open · {title} · {}", worktree.path),
-            value: WorkflowChoice::OpenThread(ThreadKey::new(env.clone(), thread.id.clone())),
-        });
+        let title = crate::threads::title(thread);
+        items.push(
+            Item::new(
+                "",
+                worktree_label(worktree),
+                WorkflowChoice::OpenThread(ThreadKey::new(env.clone(), thread.id.clone())),
+            )
+            .hint(title),
+        );
     }
-    items.push(Item {
-        group: "New worktree",
-        label: "New branch / worktree…".into(),
-        hint: "create an isolated managed worktree".into(),
-        value: WorkflowChoice::WorktreeNewBranch {
+    items.push(Item::new(
+        "",
+        "New worktree…",
+        WorkflowChoice::WorktreeNewBranch {
             env: env.clone(),
             cwd: path.to_owned(),
         },
-    });
+    ));
     items
 }
 
@@ -260,15 +232,15 @@ fn worktree_label(worktree: &GitWorktree) -> String {
 }
 
 fn worktree_launch_item(env: &EnvId, worktree: &GitWorktree) -> Item<WorkflowChoice> {
-    let marker = if worktree.main { "main" } else { "worktree" };
-    Item {
-        group: "Worktrees",
-        label: worktree_label(worktree),
-        hint: format!("{marker} · {}", worktree.path),
-        value: WorkflowChoice::LaunchIn {
+    let marker = if worktree.main { "main checkout" } else { "" };
+    Item::new(
+        "",
+        worktree_label(worktree),
+        WorkflowChoice::LaunchIn {
             env: env.clone(),
             cwd: worktree.path.clone(),
             worktree_branch: None,
         },
-    }
+    )
+    .hint(marker)
 }

@@ -18,7 +18,7 @@ pub enum MetadataChange {
 pub enum LaunchOrigin {
     /// An explicit CLI prompt launched with no pre-existing new-thread draft.
     Startup,
-    /// Interactive composer submission or explicit empty-thread creation.
+    /// Interactive composer submission or a launch into a chosen worktree.
     NewThread,
 }
 
@@ -36,8 +36,6 @@ pub enum Effect {
         env: EnvId,
         bot: String,
     },
-    /// Create a new empty thread without touching any draft.
-    CreateEmptyThread(EnvId),
     /// Launch a new thread from the active new-thread draft. Only explicit
     /// submission (or a fresh startup prompt) may consume the draft.
     LaunchDraft {
@@ -73,6 +71,12 @@ pub enum Effect {
     /// Re-probe the harness catalog on one environment.
     RefreshHarnesses {
         env: EnvId,
+    },
+    /// Learn which thinking levels one model offers.
+    DiscoverThinking {
+        env: EnvId,
+        harness: String,
+        model: String,
     },
     /// Search transcripts across the connected environments.
     Search {

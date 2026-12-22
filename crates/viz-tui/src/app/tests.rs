@@ -21,7 +21,7 @@ use super::{App, DockPreference, Focus, Hit};
 use crate::{
     Effect, Geometry, Msg,
     images::{AttachmentKey, Images, decode_attachment_data},
-    view::dock_visible,
+    tests::leader,
 };
 
 fn shell(fixture: &Fixture) -> App {
@@ -64,6 +64,17 @@ fn draw_geometry(app: &App, fixture: &Fixture, width: u16, height: u16) -> Geome
     geometry.expect("geometry")
 }
 
+/// Screen text without the prompt's bottom edge, which is drawn with the same
+/// half blocks as inline images.
+fn transcript_text(buffer: &ratatui::buffer::Buffer) -> String {
+    buffer
+        .content
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
+        .filter(|row: &String| !row.contains('╹'))
+        .collect()
+}
+
 fn click_msg(column: u16, row: u16) -> Msg {
     Msg::Input(Event::Mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -87,86 +98,32 @@ fn wheel_msg(up: bool, column: u16, row: u16) -> Msg {
 }
 
 #[test]
-fn responsive_docking_enforces_mutual_exclusion_below_140() {
+fn panel_toggles_share_the_space_below_140_columns() {
     let fixture = Fixture::new();
-    let scheme = Scheme::default_for(Appearance::Dark);
-    for width in [110_u16, 125, 139] {
-        let mut app = App::new(fixture.local_env.clone(), &scheme);
-        let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    for width in [120_u16, 139] {
+        let mut app = shell(&fixture);
         let _ignored = app.reduce(rendered(width, 40), &fixture.fleet);
-        assert_eq!(
-            dock_visible(width, app.context, app.sidebar_dock),
-            (true, false)
-        );
-        let _ignored = app.reduce(
-            press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-            &fixture.fleet,
-        );
-        assert_eq!(app.context, DockPreference::Shown);
-        assert_eq!(app.sidebar_dock, DockPreference::Auto);
-        let (left, right) = dock_visible(width, app.context, app.sidebar_dock);
-        assert_eq!((left, right), (false, true));
-        assert!(width - 30 >= 80, "context dock leaves chat >= 80 cols");
-
-        let _ignored = app.reduce(
-            press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            &fixture.fleet,
-        );
+        assert_eq!(app.docks().visible(width), (false, true));
+        let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
+        assert_eq!(app.docks().visible(width), (true, false));
+        assert_eq!(app.focus, Focus::Sidebar);
+        let _ignored = leader(&mut app, KeyCode::Char('b'), &fixture.fleet);
+        assert_eq!(app.docks().visible(width), (false, true));
+        assert_ne!(app.focus, Focus::Sidebar, "hidden panels lose focus");
+        let _ignored = leader(&mut app, KeyCode::Char('b'), &fixture.fleet);
         assert_eq!(app.context, DockPreference::Hidden);
-        assert_eq!(app.sidebar_dock, DockPreference::Shown);
         assert_eq!(
-            dock_visible(width, app.context, app.sidebar_dock),
-            (true, false)
+            app.docks().visible(width),
+            (true, false),
+            "closing the context panel uncovers the sidebar"
         );
-
-        let _ignored = app.reduce(
-            press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-            &fixture.fleet,
-        );
-        let _ignored = app.reduce(
-            press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-            &fixture.fleet,
-        );
-        assert_eq!(
-            dock_visible(width, app.context, app.sidebar_dock),
-            (true, false)
-        );
+        let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
+        assert_eq!(app.docks().visible(width), (false, false));
     }
-    assert_eq!(
-        dock_visible(140, DockPreference::Auto, DockPreference::Auto),
-        (true, false)
-    );
-    assert_eq!(
-        dock_visible(140, DockPreference::Shown, DockPreference::Auto),
-        (true, true)
-    );
-    assert_eq!(
-        dock_visible(168, DockPreference::Auto, DockPreference::Auto),
-        (true, true)
-    );
-    assert_eq!(
-        dock_visible(168, DockPreference::Hidden, DockPreference::Auto),
-        (true, false)
-    );
-    assert_eq!(
-        dock_visible(168, DockPreference::Shown, DockPreference::Hidden),
-        (false, true)
-    );
-    let mut wide = App::new(fixture.local_env.clone(), &scheme);
-    let _ignored = wide.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    let mut wide = shell(&fixture);
     let _ignored = wide.reduce(rendered(180, 48), &fixture.fleet);
-    assert_eq!(
-        dock_visible(180, wide.context, wide.sidebar_dock),
-        (true, true)
-    );
-    let _ignored = wide.reduce(
-        press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
-    assert_eq!(
-        dock_visible(180, wide.context, wide.sidebar_dock),
-        (true, false)
-    );
+    let _ignored = leader(&mut wide, KeyCode::Char('s'), &fixture.fleet);
+    assert_eq!(wide.docks().visible(180), (true, true));
 }
 
 #[test]
@@ -174,15 +131,9 @@ fn narrow_drawers_are_mutually_exclusive_and_trap_clicks() {
     let fixture = Fixture::new();
     let mut app = shell(&fixture);
     let _ignored = app.reduce(rendered(92, 30), &fixture.fleet);
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
     assert_eq!(app.focus, Focus::Sidebar);
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _ignored = leader(&mut app, KeyCode::Char('b'), &fixture.fleet);
     assert_eq!(
         app.focus,
         Focus::Context,
@@ -221,10 +172,7 @@ fn narrow_drawers_are_mutually_exclusive_and_trap_clicks() {
         }),
         &fixture.fleet,
     );
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _ignored = leader(&mut app, KeyCode::Char('b'), &fixture.fleet);
     let _ignored = app.reduce(click(60), &fixture.fleet);
     assert_eq!(app.active(), Some(&fixture.studio_child_key));
 }
@@ -308,39 +256,17 @@ fn fleet_with_image_attachment_named(fixture: &Fixture, name: &str) -> (FleetSta
 }
 
 #[test]
-fn context_opening_below_140_hands_off_sidebar_focus_and_resize_restores_it() {
+fn a_panel_hidden_by_resizing_gives_up_focus_and_returns_when_there_is_room() {
     let fixture = Fixture::new();
     let mut app = shell(&fixture);
-    let _ignored = app.reduce(rendered(130, 40), &fixture.fleet);
-    app.focus = Focus::Sidebar;
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
-    assert_eq!(app.context, DockPreference::Shown);
-    assert_eq!(app.sidebar_dock, DockPreference::Auto);
-    assert_ne!(
-        app.focus,
-        Focus::Sidebar,
-        "hidden sidebar must not keep focus"
-    );
-    assert_eq!(
-        dock_visible(130, app.context, app.sidebar_dock),
-        (false, true)
-    );
     let _ignored = app.reduce(rendered(180, 48), &fixture.fleet);
-    assert_eq!(
-        dock_visible(180, app.context, app.sidebar_dock),
-        (true, true),
-        "auto-hiding at 130 must not persist as user-hidden at 180"
-    );
-    app.focus = Focus::Sidebar;
+    let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
+    app.context = DockPreference::Shown;
+    assert_eq!(app.focus, Focus::Sidebar);
     let _ignored = app.reduce(rendered(130, 40), &fixture.fleet);
-    assert_ne!(
-        app.focus,
-        Focus::Sidebar,
-        "resizing below 140 with context open must not keep focus on hidden sidebar"
-    );
+    assert_eq!(app.docks().visible(130), (false, true));
+    assert_ne!(app.focus, Focus::Sidebar);
+    assert_eq!(app.docks().visible(180), (true, true));
 }
 
 #[test]
@@ -349,11 +275,11 @@ fn context_panel_keyboard_wheel_scroll_and_translated_subagent_clicks() {
         let fixture = Fixture::new();
         let mut app = shell(&fixture);
         let initial = draw_geometry(&app, &fixture, width, height);
+        let docked = !initial.context_rect.is_empty();
         let _ignored = app.reduce(Msg::Rendered(initial), &fixture.fleet);
-        let _ignored = app.reduce(
-            press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-            &fixture.fleet,
-        );
+        if !docked {
+            let _ignored = leader(&mut app, KeyCode::Char('b'), &fixture.fleet);
+        }
         let geometry = draw_geometry(&app, &fixture, width, height);
         let panel = geometry.context_rect;
         assert!(
@@ -384,15 +310,16 @@ fn context_panel_keyboard_wheel_scroll_and_translated_subagent_clicks() {
             press_mod(KeyCode::PageDown, KeyModifiers::NONE),
             &fixture.fleet,
         );
-        let _ignored = app.reduce(press_mod(KeyCode::Down, KeyModifiers::NONE), &fixture.fleet);
-        assert_eq!(app.context_scroll, after_page + 1);
         let _ignored = app.reduce(press_mod(KeyCode::Up, KeyModifiers::NONE), &fixture.fleet);
+        assert_eq!(app.context_scroll, after_page - 1);
+        let _ignored = app.reduce(press_mod(KeyCode::Down, KeyModifiers::NONE), &fixture.fleet);
         assert_eq!(app.context_scroll, after_page);
+        app.context_scroll = 0;
         let _ignored = app.reduce(
             wheel_msg(false, panel.x.saturating_add(4), panel.y.saturating_add(1)),
             &fixture.fleet,
         );
-        assert!(app.context_scroll > after_page);
+        assert!(app.context_scroll > 0);
         let before_wheel_up = app.context_scroll;
         let _ignored = app.reduce(
             wheel_msg(true, panel.x.saturating_add(4), panel.y.saturating_add(1)),
@@ -469,18 +396,11 @@ fn partially_scrolled_inline_image_falls_back_to_single_line_frame() {
                 let _geometry = app.view_with(frame, &fleet, &Drafts::new(), &images);
             })
             .expect("render");
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect();
-        text
+        transcript_text(terminal.backend().buffer())
     };
     let partial = render(12);
     assert!(
-        partial.contains("[image: screenshot.png]"),
+        partial.contains("screenshot.png"),
         "partially visible image must show fallback: {partial}"
     );
     assert!(
@@ -492,7 +412,7 @@ fn partially_scrolled_inline_image_falls_back_to_single_line_frame() {
         full.contains('▀') || full.contains('▄'),
         "fully visible image paints halfblock protocol: {full}"
     );
-    assert!(!full.contains("[image: screenshot.png]"));
+    assert!(!full.contains("screenshot.png"));
 }
 
 #[test]
@@ -584,10 +504,8 @@ fn bot_timers_refresh_on_open_context_and_state_change_while_deduping_inflight()
     assert!(app.reduce(Msg::Refresh, &advanced_again).is_empty());
 
     let _ignored = app.reduce(rendered(160, 40), &fixture.fleet);
-    let open_context = app.reduce(
-        press_mod(KeyCode::Char(']'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _closed = leader(&mut app, KeyCode::Char('b'), &fixture.fleet);
+    let open_context = leader(&mut app, KeyCode::Char('b'), &fixture.fleet);
     assert!(
         has_load(&open_context),
         "opening the Context Panel refreshes bot timers"
@@ -624,18 +542,11 @@ fn horizontally_clipped_inline_image_falls_back_to_frame() {
                 let _geometry = app.view_with(frame, &fleet, &Drafts::new(), &images);
             })
             .expect("render");
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect();
-        text
+        transcript_text(terminal.backend().buffer())
     };
     let narrow = render(22, 12);
     assert!(
-        narrow.contains("[image: w.png]"),
+        narrow.contains("w.png"),
         "horizontally clipped image must show fallback: {narrow}"
     );
     assert!(
@@ -647,7 +558,7 @@ fn horizontally_clipped_inline_image_falls_back_to_frame() {
         wide.contains('▀') || wide.contains('▄'),
         "image fitting both axes paints halfblocks: {wide}"
     );
-    assert!(!wide.contains("[image: w.png]"));
+    assert!(!wide.contains("w.png"));
 }
 
 #[test]
@@ -686,9 +597,10 @@ fn refresh_prunes_deleted_tabs_and_clamps_sidebar_selection() {
 fn mouse_wheel_over_docked_sidebar_scrolls_sidebar_not_transcript() {
     let fixture = Fixture::new();
     let mut app = shell(&fixture);
+    app.sidebar_dock = DockPreference::Shown;
     let geometry = draw_geometry(&app, &fixture, 140, 40);
     let sidebar = geometry.sidebar_rect;
-    assert!(!sidebar.is_empty(), "140-column layout docks the sidebar");
+    assert!(!sidebar.is_empty(), "140 columns fit both panels");
     let _ignored = app.reduce(Msg::Rendered(geometry), &fixture.fleet);
     app.sidebar.index = 0;
     app.scroll = 0;
@@ -755,10 +667,7 @@ fn unfocused_enter_and_modifier_chars_do_not_edit_composer_or_queries() {
     };
     assert_eq!(prompt.input.text(), "hello world");
     let _ignored = app.reduce(press_mod(KeyCode::Esc, KeyModifiers::NONE), &fixture.fleet);
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char('f'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _ignored = leader(&mut app, KeyCode::Char('f'), &fixture.fleet);
     let _ignored = app.reduce(
         Msg::Input(Event::Paste("alpha\nbeta".into())),
         &fixture.fleet,

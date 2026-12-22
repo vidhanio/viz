@@ -12,7 +12,7 @@ use viz_protocol::{
 use super::{
     HarnessCatalog, HarnessEntry, ResolvedSettings, SettingsError, Slot, ThinkingReceiver,
     ThinkingSender, merge_model_defaults, merge_model_thinking, offered_models,
-    resolve::{DiscoveryKind, Resolution, invalid, resolve_entry},
+    resolve::{DiscoveryKind, Resolution, invalid, resolve_entry, validate_model},
 };
 
 const PROBE_CONCURRENCY: usize = 2;
@@ -249,6 +249,25 @@ impl HarnessCatalog {
         let harness_id = self.select_harness(harness)?;
         let deadline = Instant::now() + self.inner.timing.admission_wait;
         self.resolve_selected(harness_id, desired, deadline).await
+    }
+
+    /// Learns `model`'s thinking levels when they are not known yet, sharing
+    /// any targeted probe already in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::Invalid`] for an unknown harness or model, and
+    /// the probe's failure when the harness cannot answer.
+    pub async fn learn_thinking(&self, harness: &str, model: &str) -> Result<(), SettingsError> {
+        let harness_id = self.select_harness(Some(harness))?;
+        let deadline = Instant::now() + self.inner.timing.admission_wait;
+        let slot = &self.inner.harnesses[&harness_id];
+        let entry = self.wait_ready(&harness_id, slot, deadline).await?;
+        validate_model(&harness_id, &entry.info.options, model)?;
+        let _knowledge = self
+            .discover_thinking(&harness_id, model, deadline, DiscoveryKind::ThinkingChoices)
+            .await?;
+        Ok(())
     }
 
     async fn resolve_selected(

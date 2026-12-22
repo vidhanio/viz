@@ -54,7 +54,7 @@ impl Sidebar {
             }
             if !env.bots.is_empty() {
                 rows.push(Row {
-                    text: "BOTS".into(),
+                    text: "Bots".into(),
                     target: Target::Heading,
                     steering: false,
                 });
@@ -77,11 +77,6 @@ impl Sidebar {
                 });
                 children(&mut rows, &bot.children, "  ", steering);
             }
-            rows.push(Row {
-                text: "REPOSITORIES".into(),
-                target: Target::Heading,
-                steering: false,
-            });
             for repo in env.repos {
                 if !self.section(
                     &mut rows,

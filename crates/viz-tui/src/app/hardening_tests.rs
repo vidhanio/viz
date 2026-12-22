@@ -6,7 +6,7 @@ use viz_app::{
 };
 
 use super::App;
-use crate::{Effect, Msg, pickers::PickerAction};
+use crate::{Effect, Msg, pickers::PickerAction, tests::leader};
 
 fn fixture_app() -> (Fixture, App) {
     let fixture = Fixture::new();
@@ -56,10 +56,7 @@ fn incoming_question_does_not_steal_composer_typing() {
         "an incoming question must not hijack mid-typing focus"
     );
     let rendered = render_text(&app, &fixture);
-    assert!(
-        rendered.contains("Question waiting — press Alt+Q to answer"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("ctrl+x a to answer"), "{rendered}");
     let _ignored = app.reduce(paste("tests"), &fixture.fleet);
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
     assert!(
@@ -73,10 +70,10 @@ fn incoming_question_does_not_steal_composer_typing() {
         "typed prompt must not be swallowed as a question answer"
     );
     assert!(app.dialogs.top().is_none());
-    let _ignored = app.reduce(key(Code::Char('q'), Mods::ALT), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Char('a'), &fixture.fleet);
     assert!(
         matches!(app.dialogs.top(), Some(crate::dialog::Dialog::Form(_))),
-        "Alt+Q opens the pending question explicitly"
+        "the keyboard opens the pending question explicitly"
     );
 }
 
@@ -84,7 +81,7 @@ fn incoming_question_does_not_steal_composer_typing() {
 fn slash_command_backspace_keeps_base_draft_and_esc_restores_it() {
     let (fixture, mut app) = fixture_app();
     let _ignored = app.reduce(Msg::Restore("saved draft".into()), &fixture.fleet);
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     assert_eq!(app.composer_text(), "/attach ");
     assert_eq!(app.command_base.as_deref(), Some("saved draft"));
     let _ignored = app.reduce(key(Code::Backspace, Mods::NONE), &fixture.fleet);
@@ -105,7 +102,7 @@ fn slash_command_backspace_keeps_base_draft_and_esc_restores_it() {
     assert_eq!(app.composer_text(), "saved draft");
     assert!(app.command_base.is_none());
 
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     let effects = app.reduce(paste("notes.txt"), &fixture.fleet);
     assert!(
         effects
@@ -130,7 +127,7 @@ fn new_command_recovers_prompt_when_disconnected() {
     let _ignored = app.composer_changed(&fixture.fleet);
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
     assert!(effects.is_empty());
-    assert!(app.notice.contains("disconnected"));
+    assert!(app.notice.contains("offline"));
     assert_eq!(app.composer_text(), "/new fix the build");
     assert_eq!(app.command_base.as_deref(), Some(""));
     let _ignored = app.reduce(key(Code::Esc, Mods::NONE), &fixture.fleet);
@@ -144,6 +141,7 @@ fn external_fleet_update_clears_stale_accepted_settings() {
     let effects = app.dispatch_picker_action(
         PickerAction::ChooseModel {
             target,
+            harness: "claude".into(),
             model: Some("claude-sonnet-4".into()),
         },
         &fixture.fleet,
@@ -230,7 +228,7 @@ fn rename_preserves_auto_read_attempt() {
 fn partial_slash_command_cannot_submit_hidden_saved_draft() {
     let (fixture, mut app) = fixture_app();
     let _ignored = app.reduce(Msg::Restore("saved draft".into()), &fixture.fleet);
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     assert_eq!(app.composer_text(), "/attach ");
     let _ignored = app.reduce(key(Code::Backspace, Mods::NONE), &fixture.fleet);
     let _ignored = app.reduce(key(Code::Backspace, Mods::NONE), &fixture.fleet);
@@ -246,11 +244,7 @@ fn partial_slash_command_cannot_submit_hidden_saved_draft() {
     );
     assert_eq!(app.composer_text(), "/attac");
     assert_eq!(app.persisted_text, "saved draft");
-    assert!(
-        app.notice.contains("unrecognized command"),
-        "{}",
-        app.notice
-    );
+    assert!(app.notice.contains("Unknown command"), "{}", app.notice);
     let effects = app.reduce(key(Code::Esc, Mods::NONE), &fixture.fleet);
     assert!(effects.is_empty());
     assert_eq!(app.composer_text(), "saved draft");
@@ -261,7 +255,7 @@ fn partial_slash_command_cannot_submit_hidden_saved_draft() {
 fn backspacing_transient_slash_command_to_empty_restores_base_draft() {
     let (fixture, mut app) = fixture_app();
     let _ignored = app.reduce(Msg::Restore("saved draft".into()), &fixture.fleet);
-    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.action(viz_app::actions::Action::AttachFile, &fixture.fleet);
     assert_eq!(app.composer_text(), "/attach ");
     for _ in 0..8 {
         let effects = app.reduce(key(Code::Backspace, Mods::NONE), &fixture.fleet);

@@ -14,7 +14,7 @@ use super::{App, DockPreference, Focus, Hit};
 use crate::{
     Effect,
     dialog::{ConfirmChoice, Dialog, Form},
-    view::dock_visible,
+    pickers::CatalogKind,
 };
 
 impl App {
@@ -31,7 +31,17 @@ impl App {
             .find(|(rect, _)| rect.contains(pos))
             .map(|(_, hit)| hit.clone());
         match (self.dialogs.current(), hit) {
+            // Escape declines a question, which a stray click must never do.
+            (Some(Dialog::Form(_)), None | Some(Hit::Backdrop)) => {}
+            (Some(_), None | Some(Hit::Backdrop | Hit::CloseDialog)) => {
+                return self.dialog_key(KeyEvent::new(Code::Esc, Mods::NONE), fleet);
+            }
             (Some(Dialog::Picker(select)), Some(Hit::Pick(index))) => {
+                if select.select_match(index) {
+                    return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
+                }
+            }
+            (Some(Dialog::Threads(select)), Some(Hit::Pick(index))) => {
                 if select.select_match(index) {
                     return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
                 }
@@ -39,8 +49,8 @@ impl App {
             (Some(Dialog::Help(select)), Some(Hit::Pick(index))) => {
                 let _selected = select.select_match(index);
             }
-            (Some(Dialog::Catalog(select)), Some(Hit::Pick(index))) => {
-                if select.select_match(index) {
+            (Some(Dialog::Catalog(catalog)), Some(Hit::Pick(index))) => {
+                if catalog.select.select_match(index) {
                     return self.key(KeyEvent::new(Code::Enter, Mods::NONE), fleet);
                 }
             }
@@ -69,13 +79,14 @@ impl App {
                     }
                     ConfirmChoice::Delete => {
                         if self.geometry.form_safe == Some(false) {
-                            self.notice = "terminal too small for the delete confirmation".into();
+                            self.notice = "Terminal too small".into();
                         } else {
                             return self.confirm_delete(fleet);
                         }
                     }
                 }
             }
+            (None, Some(Hit::Run(command))) => return self.command(command, fleet),
             (None, Some(Hit::Filter)) => self.focus = Focus::Sidebar,
             (None, Some(Hit::Detach(index))) => {
                 let target = self.current_target();
@@ -146,36 +157,27 @@ impl App {
             Action::ToggleSidebar => self.toggle_panel(action),
             Action::OpenCommandPalette => {
                 let context = self.action_context(fleet);
-                self.dialogs.push(Dialog::picker(
-                    "Command palette",
-                    Some(fleet),
-                    Some(&context),
-                ));
+                self.dialogs.push(Dialog::palette(&context));
             }
-            Action::OpenKeybindings | Action::OpenHelp => self.dialogs.push(Dialog::help()),
+            Action::SwitchThread => {
+                self.dialogs.push(Dialog::threads(fleet, active.as_ref()));
+            }
+            Action::OpenKeybindings => self.dialogs.push(Dialog::help()),
             Action::OpenModelPicker => {
-                self.popup = None;
                 let target = self.current_target();
-                return self.open_model_picker(&target, fleet);
+                return self.open_catalog(CatalogKind::Models(target), fleet);
             }
             Action::OpenThinkingPicker => {
-                self.popup = None;
                 let target = self.current_target();
                 return self.open_thinking_picker(&target, fleet);
             }
-            Action::OpenHarnessPicker => {
-                self.popup = None;
-                let target = self.current_target();
-                return self.open_harness_picker(&target, fleet);
-            }
             Action::OpenOptionsPicker => {
-                self.popup = None;
                 let target = self.current_target();
-                return self.open_options_picker(&target, fleet);
+                return self.open_catalog(CatalogKind::Options(target), fleet);
             }
+            Action::CycleThinking => return self.cycle_thinking(fleet),
             Action::RefreshCatalog => {
                 let env = self.current_target().env().clone();
-                self.notice = format!("refreshing harness catalog · @{env}");
                 return vec![Effect::RefreshHarnesses { env }];
             }
             Action::AttachFile => {
@@ -190,7 +192,7 @@ impl App {
                 self.set_composer("/attach ", "/attach ".len());
                 return self.composer_changed(fleet);
             }
-            Action::DetachFile => return self.detach_from_action(),
+            Action::DetachFile => return self.detach_from_action(fleet),
             Action::Quit => return vec![Effect::Quit],
             Action::EditInEditor => {
                 return vec![Effect::Editor(self.composer.lines().join("\n"))];
@@ -215,25 +217,16 @@ impl App {
             Action::CloseOtherTabs => {
                 return self.close_other_tabs(fleet, active);
             }
-            Action::FocusSidebar => self.focus = Focus::Sidebar,
-            Action::FocusTimeline | Action::FocusComposer => self.focus = Focus::Composer,
             Action::ToggleExpanded => self.toggle_expanded(fleet),
             Action::SubmitPrompt => return self.submit(fleet),
-            Action::NewThread => return self.open_new_thread_flow(fleet),
+            Action::NewThread => return self.go_home(fleet),
+            Action::NewThreadIn => return self.open_new_thread_flow(fleet),
             Action::StopTurn => {
                 if self.busy(fleet)
                     && let Some(key) = active
                 {
                     return vec![Effect::Stop(key)];
                 }
-            }
-            Action::Interrupt => {
-                if self.busy(fleet)
-                    && let Some(key) = active
-                {
-                    return vec![Effect::Stop(key)];
-                }
-                return vec![Effect::Quit];
             }
             Action::LoadOlder => {
                 if let Some(key) = active {
@@ -284,12 +277,12 @@ impl App {
 
     fn answer_form(&mut self, accept: bool) -> Vec<Effect> {
         if !matches!(self.dialogs.top(), Some(Dialog::Form(_))) {
-            self.notice = "no pending question".into();
+            self.notice = "Nothing to answer".into();
             return vec![];
         }
         let clipped = self.geometry.form_safe == Some(false);
         if accept && clipped {
-            self.notice = "terminal too small for the question form".into();
+            self.notice = "Terminal too small".into();
             return vec![];
         }
         let Some(Dialog::Form(form)) = self.dialogs.current() else {
@@ -319,17 +312,17 @@ impl App {
         }
     }
 
-    fn open_question_form(&mut self, fleet: &FleetState) -> Vec<Effect> {
+    pub(super) fn open_question_form(&mut self, fleet: &FleetState) -> Vec<Effect> {
         if self.dialogs.top().is_some() {
-            self.notice = "close the open dialog to answer".into();
+            self.notice = "Close this dialog first".into();
             return vec![];
         }
         let Some((key, question)) = self.pending_question(fleet) else {
-            self.notice = "no pending question".into();
+            self.notice = "Nothing to answer".into();
             return vec![];
         };
         if self.question_suppressed(&key, &question) {
-            self.notice = "no pending question".into();
+            self.notice = "Nothing to answer".into();
             return vec![];
         }
         self.dialogs.push(Dialog::Form(Form::new(key, question)));
@@ -391,7 +384,7 @@ impl App {
             }
             return;
         }
-        let (left, right) = dock_visible(width, self.context, self.sidebar_dock);
+        let (left, right) = self.docks().visible(width);
         if action == Action::ToggleSidebar {
             if left {
                 self.sidebar_dock = DockPreference::Hidden;
@@ -400,11 +393,9 @@ impl App {
                 }
             } else {
                 self.sidebar_dock = DockPreference::Shown;
-                if width < 140 {
-                    self.context = DockPreference::Hidden;
-                    if self.focus == Focus::Context {
-                        self.focus = Focus::Composer;
-                    }
+                self.focus = Focus::Sidebar;
+                if width < 140 && self.context == DockPreference::Shown {
+                    self.context = DockPreference::Auto;
                 }
             }
         } else if right {
@@ -425,7 +416,7 @@ impl App {
         if width < 110 {
             return self.focus == Focus::Context;
         }
-        dock_visible(width, self.context, self.sidebar_dock).1
+        self.docks().visible(width).1
     }
 }
 

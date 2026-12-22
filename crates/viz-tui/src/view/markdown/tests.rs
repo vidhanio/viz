@@ -213,7 +213,6 @@ fn fenced_code_blocks_highlight_and_fall_back_cleanly() {
     let lines = render(source, 52, &ink);
     assert_bounded(&lines, 52);
     let rendered = texts(&lines);
-    assert!(rendered[0].contains("rust"), "{rendered:?}");
     assert!(rendered.iter().any(|line| line.contains("fn main")));
     assert!(rendered.iter().any(|line| line.contains("// comment")));
     let has_color = |expected: Color| {
@@ -225,8 +224,6 @@ fn fenced_code_blocks_highlight_and_fall_back_cleanly() {
     assert!(has_color(ink.syntax.keyword), "keyword color missing");
     assert!(has_color(ink.syntax.string), "string color missing");
     assert!(has_color(ink.syntax.comment), "comment color missing");
-    assert!(rendered.iter().any(|line| line.starts_with("│ ")));
-    assert!(rendered.last().is_some_and(|line| line.starts_with('╰')));
 
     let unknown = "```not-a-real-language\nplain text line\n```\n";
     let plain_lines = render(unknown, 30, &ink);

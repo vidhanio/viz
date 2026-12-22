@@ -292,6 +292,46 @@ async fn lazy_targeted_thinking_discovery_is_single_flight_and_restores_model() 
 }
 
 #[tokio::test]
+async fn harnesses_thinking_learns_a_non_default_model_once() {
+    let fixture = Fixture::new();
+    let model_log = fixture.root.join("models.log");
+    let model_log_path = fixture.secret("model-log-path", &model_log.to_string_lossy());
+    let echo = mock_acp_harness("echo", "Echo fixture", &[]);
+    let env = Fixture::env_block("echo", &[("VIZ_MOCK_ACP_MODEL_LOG", &model_log_path)]);
+    fixture.configure(
+        &[echo],
+        &env,
+        Timing {
+            harness_wait_ms: 2_000,
+            probe_settle_ms: 20,
+        },
+    );
+    let (server, client) = fixture.start().await;
+    let request = |model: &str| methods::HarnessesThinking {
+        harness: "echo".to_owned(),
+        model: model.to_owned(),
+    };
+    for _ in 0..2 {
+        let harnesses = client.call(request("deep")).await.expect("learn thinking");
+        let known = find_harness(&harnesses, "echo").model_thinking.get("deep");
+        assert!(
+            matches!(known, Some(Knowledge::Known(choices)) if choices.len() == 2),
+            "{known:?}"
+        );
+    }
+    assert_eq!(
+        model_log_lines(&model_log),
+        ["deep", "echo"],
+        "known levels are not probed again"
+    );
+    client
+        .call(request("missing"))
+        .await
+        .expect_err("a model the harness does not offer is rejected");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn slow_startup_probe_admits_after_discovery_and_bounds_waits() {
     let fixture = Fixture::new();
     let open_gate = fixture.root.join("open-gate");

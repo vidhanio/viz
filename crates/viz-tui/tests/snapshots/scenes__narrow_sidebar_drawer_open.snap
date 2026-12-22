@@ -1,34 +1,34 @@
 ---
 source: crates/viz-tui/tests/scenes.rs
-expression: "scene(92, 30, Some(ctrl('b')))"
+expression: "scene(92, 30, leader('s'))"
 ---
-  viz  ▌ @local  ! Refactor session … │ @studio    Peer review reso… Ready  │  ● 2/2 online
-────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ ▏                                 │
-                                     │
- ⌄ @local ?1 ●2 •2                   │
- BOTS                                │
-  • Maya                             │                                              ✓ done
- REPOSITORIES                        │
- ⌄ viz ?1 ●2                         │
-  ? Refactor session resolver        │ed
-   ├● @studio Peer review resolver   │
-   └· Extract parser state machine   │hr_00000002                              ✓ completed
-     └· Write parser tests           │h tests passing.
-  ● Fix flaky steering test          │
- ⌄ rune                              │
- ⌄ notes •1                          │
-  • Document context panel           │
- ⌄ @studio                           │
- REPOSITORIES                        │
- ⌄ infra                             │
-  · Studio deployment                │e extracted state machine.
-                                     │
-                                     │er and checking the event loop.▌
-                                     │───────────────────────────────────────────────────╮
-                                     │o answer                                           │
-                                     │e a follow-up…                                     │
-                                     │ady                   Enter  steer   Ctrl+P    F1  │
-                                     │───────────────────────────────────────────────────╯
-                                     │
- @local  viz / refactor-session-resolver  │  Sidebar        ^B Sidebar  ^] Context  ^Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+
+  Filter
+
+  ⌄ @local ?1 ●2 •2
+  Bots
+   • Maya
+  ⌄ viz ?1 ●2
+   ? Refactor session resolver
+    ├● @studio Peer review resolver
+    └· Extract parser state machine
+      └· Write parser tests
+   ● Fix flaky steering test
+  ⌄ rune
+  ⌄ notes •1
+   • Document context panel
+  ⌄ @studio
+  ⌄ infra
+   · Studio deployment                ctor to the extracted state machine.
+
+                                      olver and checking the event loop.
+
+
+                                      cancelled turn during steering?    enter to answer
+
+
+
+
+                                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                               ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

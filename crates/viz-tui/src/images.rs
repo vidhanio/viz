@@ -1,25 +1,20 @@
-//! Inline terminal images: multiplexer-safe protocol detection, cached brand
-//! mark rasterization through `usvg` + `resvg`, and a bounded attachment LRU.
+//! Inline terminal images: multiplexer-safe protocol detection and a bounded
+//! attachment LRU.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fmt,
     sync::Arc,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{DynamicImage, RgbaImage};
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
-use viz_app::{EnvId, ThreadKey, brand::Brand, protocol::ThreadId, theme::Appearance};
+use viz_app::{EnvId, ThreadKey, protocol::ThreadId};
 
 use crate::probe::{ProbePlan, Tty, startup_probe};
 
 /// Maximum decoded image attachments retained in memory.
 pub const ATTACHMENT_CAPACITY: usize = 16;
-/// Pixel edge length of a normalized square brand raster.
-const BRAND_PIXELS: u32 = 20;
-/// Requested cell footprint of a brand mark.
-const BRAND_CELLS: ratatui::layout::Size = ratatui::layout::Size::new(2, 1);
 /// Requested cell footprint of an inline attachment thumbnail.
 const THUMBNAIL_CELLS: ratatui::layout::Size = ratatui::layout::Size::new(24, 8);
 
@@ -84,19 +79,6 @@ impl AttachmentAsset {
     }
 }
 
-/// Cached brand mark protocol for one `(brand, appearance)` pair.
-struct BrandAsset {
-    protocol: Option<Protocol>,
-}
-
-impl fmt::Debug for BrandAsset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BrandAsset")
-            .field("inline", &self.protocol.is_some())
-            .finish()
-    }
-}
-
 struct AttachmentCache {
     capacity: usize,
     entries: BTreeMap<AttachmentKey, Arc<AttachmentAsset>>,
@@ -137,35 +119,6 @@ impl AttachmentCache {
     }
 }
 
-/// Rasterizes a brand SVG into a normalized transparent square RGBA image.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "brand SVG dimensions and pixel target are tiny UI values"
-)]
-pub fn rasterize_brand(brand: Brand, appearance: Appearance, size: u32) -> Option<RgbaImage> {
-    if size == 0 {
-        return None;
-    }
-    let tree = usvg::Tree::from_str(brand.svg(appearance), &usvg::Options::default()).ok()?;
-    let source = tree.size();
-    let source_width = source.width();
-    let source_height = source.height();
-    if source_width <= 0.0 || source_height <= 0.0 {
-        return None;
-    }
-    let target = size as f32;
-    let scale = (target / source_width).min(target / source_height);
-    let scaled_width = source_width * scale;
-    let scaled_height = source_height * scale;
-    let translate_x = (target - scaled_width) / 2.0;
-    let translate_y = (target - scaled_height) / 2.0;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
-    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale)
-        .post_translate(translate_x, translate_y);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    RgbaImage::from_raw(size, size, pixmap.take_demultiplied())
-}
-
 /// Decodes a base64 attachment payload and prepares an inline protocol.
 ///
 /// # Errors
@@ -199,7 +152,6 @@ pub fn decode_attachment_data(
 /// In-memory image cache shared by rendering and the async runtime.
 pub struct Images {
     picker: Option<Picker>,
-    brands: HashMap<(Brand, bool), BrandAsset>,
     attachments: AttachmentCache,
     layout_rev: u64,
 }
@@ -208,7 +160,6 @@ impl fmt::Debug for Images {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Images")
             .field("inline", &self.picker.is_some())
-            .field("brands", &self.brands.len())
             .field("attachments", &self.attachments.entries.len())
             .field("layout_rev", &self.layout_rev)
             .finish()
@@ -222,28 +173,24 @@ impl Default for Images {
 }
 
 impl Images {
-    /// Text-only fallback with no terminal queries or inline protocols.
-    #[must_use]
-    pub fn headless() -> Self {
+    fn new(picker: Option<Picker>) -> Self {
         Self {
-            picker: None,
-            brands: HashMap::new(),
+            picker,
             attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
             layout_rev: 0,
         }
     }
 
+    /// Text-only fallback with no terminal queries or inline protocols.
+    #[must_use]
+    pub fn headless() -> Self {
+        Self::new(None)
+    }
+
     /// Halfblocks protocol with no terminal querying (multiplexer-safe).
     #[must_use]
     pub fn halfblocks() -> Self {
-        let mut images = Self {
-            picker: Some(Picker::halfblocks()),
-            brands: HashMap::new(),
-            attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
-            layout_rev: 0,
-        };
-        images.warm_brands();
-        images
+        Self::new(Some(Picker::halfblocks()))
     }
 
     /// Builds the image cache for a unified startup probe decision.
@@ -252,18 +199,9 @@ impl Images {
         match plan {
             ProbePlan::TextOnly => Self::headless(),
             ProbePlan::Halfblocks => Self::halfblocks(),
-            ProbePlan::Query => {
-                let picker =
-                    Picker::from_query_stdio().unwrap_or_else(|_error| Picker::halfblocks());
-                let mut images = Self {
-                    picker: Some(picker),
-                    brands: HashMap::new(),
-                    attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
-                    layout_rev: 0,
-                };
-                images.warm_brands();
-                images
-            }
+            ProbePlan::Query => Self::new(Some(
+                Picker::from_query_stdio().unwrap_or_else(|_error| Picker::halfblocks()),
+            )),
         }
     }
 
@@ -271,30 +209,6 @@ impl Images {
     #[must_use]
     pub fn detect() -> Self {
         Self::from_probe(startup_probe(|name| std::env::var_os(name), Tty::current()))
-    }
-
-    fn warm_brands(&mut self) {
-        let Some(picker) = self.picker.clone() else {
-            return;
-        };
-        for brand in Brand::ALL {
-            for appearance in [Appearance::Dark, Appearance::Light] {
-                let protocol =
-                    rasterize_brand(brand, appearance, BRAND_PIXELS).and_then(|raster| {
-                        picker
-                            .new_protocol(
-                                DynamicImage::ImageRgba8(raster),
-                                BRAND_CELLS,
-                                Resize::Fit(None),
-                            )
-                            .ok()
-                    });
-                self.brands.insert(
-                    (brand, matches!(appearance, Appearance::Light)),
-                    BrandAsset { protocol },
-                );
-            }
-        }
     }
 
     /// Whether inline graphics are enabled for this render session.
@@ -307,13 +221,6 @@ impl Images {
     #[must_use]
     pub fn picker_clone(&self) -> Option<Picker> {
         self.picker.clone()
-    }
-
-    /// Inline protocol for `brand` on `appearance`, when graphics are active.
-    pub(super) fn brand_protocol(&self, brand: Brand, appearance: Appearance) -> Option<&Protocol> {
-        self.brands
-            .get(&(brand, matches!(appearance, Appearance::Light)))
-            .and_then(|asset| asset.protocol.as_ref())
     }
 
     /// Copies an attachment into the bounded LRU cache.
@@ -340,20 +247,6 @@ impl Images {
         self.attachments.touch(key)
     }
 
-    /// Fallback glyph used when inline graphics are unavailable.
-    #[must_use]
-    pub const fn brand_glyph(brand: Brand) -> &'static str {
-        match brand {
-            Brand::Antigravity => "✦",
-            Brand::Claude => "✳",
-            Brand::DeepSeek => "◆",
-            Brand::OhMyPi => "◈",
-            Brand::OpenAi => "✺",
-            Brand::OpenCode => "▣",
-            Brand::Pi => "π",
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn attachment_count(&self) -> usize {
         self.attachments.entries.len()
@@ -367,11 +260,10 @@ mod tests {
     use base64::Engine as _;
     use image::{ImageFormat, RgbImage};
     use ratatui_image::picker::Picker;
-    use viz_app::{ThreadKey, brand::Brand, protocol::ThreadId, theme::Appearance};
+    use viz_app::{ThreadKey, protocol::ThreadId};
 
     use super::{
         ATTACHMENT_CAPACITY, AttachmentCache, AttachmentKey, Images, decode_attachment_data,
-        rasterize_brand,
     };
     use crate::probe::{ProbePlan, Tty, startup_probe};
 
@@ -430,35 +322,6 @@ mod tests {
                 "empty {variable} presence still suppresses probing"
             );
         }
-    }
-
-    #[test]
-    fn brand_marks_rasterize_to_normalized_squares_and_cache_protocols() {
-        for brand in Brand::ALL {
-            for appearance in [Appearance::Dark, Appearance::Light] {
-                let raster = rasterize_brand(brand, appearance, 20).expect("brand raster");
-                assert_eq!(raster.dimensions(), (20, 20));
-                assert!(
-                    raster.pixels().any(|pixel| pixel[3] > 0),
-                    "{brand:?}/{appearance:?} raster is empty"
-                );
-            }
-        }
-        let images = Images::halfblocks();
-        assert!(images.inline_enabled());
-        for brand in Brand::ALL {
-            assert!(
-                images.brand_protocol(brand, Appearance::Dark).is_some(),
-                "{brand:?} protocol missing"
-            );
-        }
-        let headless = Images::headless();
-        assert!(!headless.inline_enabled());
-        assert!(
-            headless
-                .brand_protocol(Brand::Claude, Appearance::Dark)
-                .is_none()
-        );
     }
 
     fn encoded_png() -> String {

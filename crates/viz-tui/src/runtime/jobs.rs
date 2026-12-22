@@ -145,9 +145,6 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     self.flush_drafts_if_dirty();
                     self.close(&key);
                 }
-                Effect::CreateEmptyThread(env) => {
-                    self.launch(LaunchSpec::new(env, LaunchOrigin::NewThread))?;
-                }
                 Effect::LaunchDraft { env, origin } => {
                     self.flush_drafts_if_dirty();
                     let Some(submission) =
@@ -196,6 +193,11 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     settings,
                 } => self.update_thread(key, harness, settings),
                 Effect::RefreshHarnesses { env } => self.refresh_harnesses(env),
+                Effect::DiscoverThinking {
+                    env,
+                    harness,
+                    model,
+                } => self.discover_thinking(env, harness, model),
                 Effect::Search {
                     request_id,
                     query,
@@ -274,12 +276,12 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                             })?;
                         }
                         if !matches!(&error, ClientError::ThreadNotOpen(_)) {
-                            self.app.notice = format!("open thread: {error}");
+                            self.app.notice = format!("Couldn't open thread: {error}");
                         }
                     }
                 }
                 Err(error) => {
-                    self.app.notice = format!("open thread: {error}");
+                    self.app.notice = format!("Couldn't open thread: {error}");
                 }
             },
             Done::Sent {
@@ -397,7 +399,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             let _quit = self.dispatch(Msg::Sent {
                 key: key.clone(),
                 revision: 0,
-                outcome: Err(format!("@{} is disconnected", key.env)),
+                outcome: Err(format!("@{} is offline", key.env)),
             })?;
             return Ok(());
         }
@@ -461,7 +463,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     Done::ThreadsSynced { env, result }
                 });
             }
-            Err(error) => self.app.notice = format!("open thread: {error}"),
+            Err(error) => self.app.notice = format!("Couldn't open thread: {error}"),
         }
     }
 
@@ -587,7 +589,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 .await
             {
                 Ok(()) => Done::Msg(Msg::Refresh),
-                Err(error) => Done::Msg(Msg::Notice(format!("stop turn: {error}"))),
+                Err(error) => Done::Msg(Msg::Notice(format!("Couldn't interrupt: {error}"))),
             }
         });
     }
@@ -597,7 +599,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         self.spawn(async move {
             match fleet.load_older(&key).await {
                 Ok(_has_more) => Done::Msg(Msg::Refresh),
-                Err(error) => Done::Msg(Msg::Notice(format!("load older: {error}"))),
+                Err(error) => Done::Msg(Msg::Notice(format!("Couldn't load history: {error}"))),
             }
         });
     }

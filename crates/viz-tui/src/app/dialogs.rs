@@ -5,10 +5,7 @@ use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use viz_app::{FleetState, protocol::QuestionAnswer};
 
 use super::App;
-use crate::{
-    Effect,
-    dialog::{Choice, Dialog},
-};
+use crate::{Effect, dialog::Dialog, pickers::CatalogDialog};
 
 impl App {
     #[expect(
@@ -46,16 +43,24 @@ impl App {
                     self.dialogs.pop();
                     return vec![];
                 }
-                let Some(choice) = select.key(key).cloned() else {
+                let Some(command) = select.key(key).copied() else {
                     return vec![];
                 };
                 self.dialogs.pop();
-                match choice {
-                    Choice::Open(thread) => self.open(&thread, fleet),
-                    Choice::Run(command) => self.command(command, fleet),
-                }
+                self.command(command, fleet)
             }
-            Some(Dialog::Catalog(select)) => {
+            Some(Dialog::Threads(select)) => {
+                if key.code == Code::Esc {
+                    self.dialogs.pop();
+                    return vec![];
+                }
+                let Some(thread) = select.key(key).cloned() else {
+                    return vec![];
+                };
+                self.dialogs.pop();
+                self.open(&thread, fleet)
+            }
+            Some(Dialog::Catalog(CatalogDialog { select, .. })) => {
                 if key.code == Code::Esc {
                     self.dialogs.pop();
                     return vec![];

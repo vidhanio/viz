@@ -50,9 +50,9 @@ async fn failed_elicitation_preserves_edits_and_shows_error() -> Result<()> {
         40,
     );
     app.wait_frame(|frame| {
-        frame.text.contains("Input requested")
+        frame.text.contains("Question")
             && frame.text.contains("Which color?")
-            && frame.text.contains("Enter accept")
+            && frame.text.contains("enter send")
     })
     .await;
     app.type_text("blue");
@@ -61,7 +61,7 @@ async fn failed_elicitation_preserves_edits_and_shows_error() -> Result<()> {
     app.wait_frame(|frame| {
         frame.text.contains("injected answer failure")
             && frame.text.contains("blue")
-            && frame.text.contains("Input requested")
+            && frame.text.contains("Question")
             && frame.text.contains("Which color?")
     })
     .await;
@@ -129,12 +129,8 @@ async fn clipped_question_shows_resize_and_only_cancels() -> Result<()> {
         24,
         6,
     );
-    let frame = app
-        .wait_frame(|frame| {
-            frame.text.contains("resize") || frame.text.contains("terminal too small")
-        })
+    app.wait_frame(|frame| frame.text.contains("too small"))
         .await;
-    assert!(frame.text.contains("resize"), "{}", frame.text);
     for key in [
         KeyCode::Char('y'),
         KeyCode::Char('1'),

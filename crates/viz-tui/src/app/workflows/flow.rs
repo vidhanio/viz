@@ -26,12 +26,14 @@ impl App {
     pub(crate) fn open_new_thread_flow(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let env = self.current_target().env().clone();
         if !connected(fleet, &env) {
-            self.notice = format!("new thread: @{env} is disconnected");
+            self.notice = format!("@{env} is offline");
             return vec![];
         }
         let items = self.new_thread_target_items(&env, fleet);
-        self.dialogs
-            .push(Dialog::Workflow(WorkflowDialog::new("New thread", items)));
+        self.dialogs.push(Dialog::Workflow(WorkflowDialog::new(
+            "New thread in",
+            items,
+        )));
         vec![]
     }
 
@@ -61,36 +63,37 @@ impl App {
         }
         let mut items = directories
             .into_iter()
-            .map(|(path, hint)| Item {
-                group: "Directories",
-                label: path.clone(),
-                hint,
-                value: WorkflowChoice::NewThreadTarget {
-                    env: env.clone(),
-                    cwd: path,
-                },
+            .map(|(path, hint)| {
+                Item::new(
+                    "",
+                    path.clone(),
+                    WorkflowChoice::NewThreadTarget {
+                        env: env.clone(),
+                        cwd: path,
+                    },
+                )
+                .hint(hint)
             })
             .collect::<Vec<_>>();
-        items.push(Item {
-            group: "Directories",
-            label: "Enter directory…".into(),
-            hint: "absolute path".into(),
-            value: WorkflowChoice::EnterNewThreadDirectory { env: env.clone() },
-        });
+        items.push(Item::new(
+            "",
+            "Enter directory…",
+            WorkflowChoice::EnterNewThreadDirectory { env: env.clone() },
+        ));
         items
     }
 
     pub(crate) fn open_worktree_picker(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
-            self.notice = "worktrees: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         let Some(summary) = Self::summary(fleet, &key) else {
-            self.notice = "worktrees: no active thread".into();
+            self.notice = "No thread open".into();
             return vec![];
         };
         if !connected(fleet, &key.env) {
-            self.notice = format!("worktrees: @{} is disconnected", key.env);
+            self.notice = format!("@{} is offline", key.env);
             return vec![];
         }
         self.begin_load_worktrees(key.env, summary.cwd, GitOrigin::WorktreePicker, "Worktrees")
@@ -103,30 +106,28 @@ impl App {
         title: &'static str,
     ) -> Vec<Effect> {
         let items = vec![
-            Item {
-                group: "Worktree",
-                label: "Current checkout".into(),
-                hint: cwd.clone(),
-                value: WorkflowChoice::WorktreeCurrent {
+            Item::new(
+                "",
+                "Current checkout",
+                WorkflowChoice::WorktreeCurrent {
                     env: env.clone(),
                     cwd: cwd.clone(),
                 },
-            },
-            Item {
-                group: "Worktree",
-                label: "Existing worktree…".into(),
-                hint: "choose from git worktrees".into(),
-                value: WorkflowChoice::WorktreeExisting {
+            )
+            .hint(cwd.clone()),
+            Item::new(
+                "",
+                "Existing worktree…",
+                WorkflowChoice::WorktreeExisting {
                     env: env.clone(),
                     cwd: cwd.clone(),
                 },
-            },
-            Item {
-                group: "Worktree",
-                label: "New branch / worktree…".into(),
-                hint: "create an isolated managed worktree".into(),
-                value: WorkflowChoice::WorktreeNewBranch { env, cwd },
-            },
+            ),
+            Item::new(
+                "",
+                "New worktree…",
+                WorkflowChoice::WorktreeNewBranch { env, cwd },
+            ),
         ];
         self.replace_dialog_workflow(title, items);
         vec![]
@@ -145,11 +146,11 @@ impl App {
         fleet: &FleetState,
     ) -> Vec<Effect> {
         if !connected(fleet, &env) {
-            self.notice = format!("new thread: @{env} is disconnected");
+            self.notice = format!("@{env} is offline");
             return vec![];
         }
         if self.launching.is_some() {
-            self.notice = "new thread launch already in progress".into();
+            self.notice = "Already starting a thread".into();
             return vec![];
         }
         self.launching = Some(LaunchOrigin::NewThread);
@@ -170,11 +171,11 @@ impl App {
         fleet: &FleetState,
     ) -> Vec<Effect> {
         if !connected(fleet, &source.env) {
-            self.notice = format!("fork: @{} is disconnected", source.env);
+            self.notice = format!("@{} is offline", source.env);
             return vec![];
         }
         if self.settings_update_in_flight(&source) {
-            self.notice = "Applying settings…".into();
+            self.notice = "Settings are still being applied".into();
             return vec![];
         }
         vec![Effect::ForkThread {
@@ -209,15 +210,14 @@ impl App {
         fleet: &FleetState,
     ) -> Vec<Effect> {
         match choice {
-            WorkflowChoice::Noop => vec![],
             WorkflowChoice::NewThreadTarget { env, cwd } => {
                 self.open_worktree_mode(env, cwd, "Worktree")
             }
             WorkflowChoice::EnterNewThreadDirectory { env } => {
                 self.dialogs.pop();
                 self.dialogs.push(Dialog::Prompt(TextPrompt::new(
-                    "New thread directory",
-                    "Absolute path on the target environment",
+                    "New thread in",
+                    "Absolute path",
                     TextInput::default(),
                     PromptPurpose::NewThreadDirectory { env },
                 )));
@@ -244,8 +244,8 @@ impl App {
             WorkflowChoice::EnterNewThreadBranch { env, cwd } => {
                 self.dialogs.pop();
                 self.dialogs.push(Dialog::Prompt(TextPrompt::new(
-                    "New branch name",
-                    "Managed worktree branch, created from HEAD if absent",
+                    "New worktree",
+                    "Branch, created if missing",
                     TextInput::default(),
                     PromptPurpose::NewThreadBranch { env, cwd },
                 )));
@@ -258,8 +258,8 @@ impl App {
             WorkflowChoice::ForkNewWorktree { source, title } => {
                 self.dialogs.pop();
                 self.dialogs.push(Dialog::Prompt(TextPrompt::new(
-                    "Fork branch name",
-                    "Isolated managed worktree branch for the fork",
+                    "Fork into worktree",
+                    "Branch, created if missing",
                     TextInput::default(),
                     PromptPurpose::ForkBranch { source, title },
                 )));
@@ -281,21 +281,20 @@ impl App {
         let cwd = Self::summary(fleet, &source).map(|summary| summary.cwd);
         let hint = cwd.unwrap_or_default();
         let items = vec![
-            Item {
-                group: "Worktree",
-                label: "Same checkout".into(),
-                hint,
-                value: WorkflowChoice::ForkSameCheckout {
+            Item::new(
+                "",
+                "Same checkout",
+                WorkflowChoice::ForkSameCheckout {
                     source: source.clone(),
                     title: title.clone(),
                 },
-            },
-            Item {
-                group: "Worktree",
-                label: "New worktree…".into(),
-                hint: "create an isolated managed worktree".into(),
-                value: WorkflowChoice::ForkNewWorktree { source, title },
-            },
+            )
+            .hint(hint),
+            Item::new(
+                "",
+                "New worktree…",
+                WorkflowChoice::ForkNewWorktree { source, title },
+            ),
         ];
         self.replace_dialog_workflow("Fork worktree", items);
         vec![]
@@ -373,11 +372,10 @@ impl App {
                 }
                 if text == original.trim() {
                     self.dialogs.pop();
-                    self.notice = "rename: title unchanged".into();
                     return vec![];
                 }
                 if !connected(fleet, &key.env) {
-                    self.fail_current_prompt(format!("@{} is disconnected", key.env));
+                    self.fail_current_prompt(format!("@{} is offline", key.env));
                     return vec![];
                 }
                 self.dialogs.pop();
@@ -404,7 +402,7 @@ impl App {
                     return vec![];
                 }
                 if !connected(fleet, &env) {
-                    self.fail_current_prompt(format!("@{env} is disconnected"));
+                    self.fail_current_prompt(format!("@{env} is offline"));
                     return vec![];
                 }
                 self.open_worktree_mode(env, text, "Worktree")
@@ -414,7 +412,7 @@ impl App {
                     return vec![];
                 }
                 if !connected(fleet, &env) {
-                    self.fail_current_prompt(format!("@{env} is disconnected"));
+                    self.fail_current_prompt(format!("@{env} is offline"));
                     return vec![];
                 }
                 self.dialogs.pop();
@@ -425,7 +423,7 @@ impl App {
                     return vec![];
                 }
                 if !connected(fleet, &source.env) {
-                    self.fail_current_prompt(format!("@{} is disconnected", source.env));
+                    self.fail_current_prompt(format!("@{} is offline", source.env));
                     return vec![];
                 }
                 self.dialogs.pop();

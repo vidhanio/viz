@@ -109,7 +109,7 @@ impl App {
             }];
         }
         self.workflow.focus = None;
-        self.notice = "search match is no longer in the loaded transcript".into();
+        self.notice = "That message is gone".into();
         vec![]
     }
 
@@ -207,17 +207,8 @@ impl App {
         request_id: u64,
         result: Result<(), String>,
     ) -> Vec<Effect> {
-        let error = if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
-            if usage.finish(request_id, result) {
-                usage.error.clone()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(error) = error {
-            self.notice = format!("usage refresh: {error}");
+        if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
+            let _applied = usage.finish(request_id, result);
         }
         vec![]
     }
@@ -247,17 +238,17 @@ impl App {
             Ok(HistoryOutcome::Found) => vec![],
             Ok(HistoryOutcome::Exhausted) => {
                 self.workflow.focus = None;
-                self.notice = "search match is no longer in the loaded transcript".into();
+                self.notice = "That message is gone".into();
                 vec![]
             }
             Ok(HistoryOutcome::PageLimit) => {
                 self.workflow.focus = None;
-                self.notice = "search match is beyond the history loading limit".into();
+                self.notice = "That message is too far back to load".into();
                 vec![]
             }
             Err(error) => {
                 self.workflow.focus = None;
-                self.notice = format!("load history: {error}");
+                self.notice = format!("Couldn't load history: {error}");
                 vec![]
             }
         }
@@ -304,7 +295,7 @@ impl App {
             }
             Err(error) => {
                 let label = Self::metadata_error_label(change);
-                self.notice = format!("{label}: {error}");
+                self.notice = format!("Couldn't {label}: {error}");
                 vec![]
             }
         }
@@ -319,10 +310,10 @@ impl App {
         match result {
             Ok(outcome) => {
                 self.notice = match outcome {
-                    ThreadDeleted::NoWorktree => "thread deleted".into(),
-                    ThreadDeleted::Removed { .. } => "thread deleted · worktree removed".into(),
+                    ThreadDeleted::NoWorktree => "Deleted".into(),
+                    ThreadDeleted::Removed { .. } => "Deleted with its worktree".into(),
                     ThreadDeleted::Kept { reason, .. } => {
-                        format!("thread deleted · worktree kept: {reason}")
+                        format!("Deleted, worktree kept: {reason}")
                     }
                 };
                 let was_active = self.active() == Some(&key);
@@ -351,7 +342,7 @@ impl App {
                 effects
             }
             Err(error) => {
-                self.notice = format!("delete thread: {error}");
+                self.notice = format!("Couldn't delete: {error}");
                 vec![]
             }
         }
@@ -363,12 +354,9 @@ impl App {
         fleet: &FleetState,
     ) -> Vec<Effect> {
         match result {
-            Ok(key) => {
-                self.notice = "thread forked".into();
-                self.open(&key, fleet)
-            }
+            Ok(key) => self.open(&key, fleet),
             Err(error) => {
-                self.notice = format!("fork: {error}");
+                self.notice = format!("Couldn't fork: {error}");
                 vec![]
             }
         }

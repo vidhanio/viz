@@ -416,6 +416,13 @@ fn all_requests_responses_and_events_roundtrip() {
             "harnesses.refresh",
         ),
         (
+            Request::HarnessesThinking(methods::HarnessesThinking {
+                harness: "claude".into(),
+                model: "opus".into(),
+            }),
+            "harnesses.thinking",
+        ),
+        (
             Request::ThreadLaunch(methods::ThreadLaunch {
                 thread_id: None,
                 turn_id: None,

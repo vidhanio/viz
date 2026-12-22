@@ -12,6 +12,7 @@ mod probe;
 mod runtime;
 mod sidebar;
 mod terminal;
+mod threads;
 mod view;
 pub use app::App;
 pub use dialog::SearchHitRow;

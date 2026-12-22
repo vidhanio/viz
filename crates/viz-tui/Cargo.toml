@@ -22,7 +22,6 @@ pulldown-cmark.workspace = true
 ratatui-image = { version = "=13.0.0-rc.2", default-features = false, features = [
   "crossterm",
 ] }
-resvg = { version = "0.50", default-features = false }
 rustix.workspace = true
 shlex.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste", "event-stream"] }
@@ -49,7 +48,6 @@ tokio = { workspace = true, features = [
 tui-textarea = { package = "tui-textarea-2", version = "0.14" }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
-usvg.workspace = true
 viz-app.workspace = true
 viz-client.workspace = true
 viz-config.workspace = true

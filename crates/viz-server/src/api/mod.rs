@@ -131,6 +131,7 @@ impl Rpc {
                 self.subscriptions_refresh().await
             }
             Request::HarnessesRefresh(methods::HarnessesRefresh) => self.harnesses_refresh().await,
+            Request::HarnessesThinking(params) => self.harnesses_thinking(params).await,
             Request::ThreadLaunch(params) => self.thread_launch(params).await,
             Request::ThreadGet(params) => self.thread_get(params).await,
             Request::ThreadEntries(params) => self.thread_entries(params).await,

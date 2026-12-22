@@ -1,18 +1,18 @@
 use ratatui::{
     Frame,
-    layout::{Margin, Rect},
+    layout::Rect,
     style::{Modifier, Style, Stylize as _},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
+    widgets::{Block, Clear, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use viz_app::{FleetState, protocol::QuestionFieldKind};
 
-use super::{Geometry, Ink, label, pair, row};
+use super::{Geometry, Ink, label, pair, panel, row, spinner};
 use crate::{
     App,
     app::Hit,
-    dialog::{Dialog, Form, Item, SelectDialog},
+    dialog::{Dialog, Form, Item, Mark, SelectDialog, Status},
 };
 
 struct FieldBlock {
@@ -22,12 +22,6 @@ struct FieldBlock {
 }
 
 impl App {
-    pub(super) fn dim(&self, frame: &mut Frame) {
-        for cell in &mut frame.buffer_mut().content {
-            cell.set_fg(self.roles.faint).set_bg(self.roles.scrim);
-        }
-    }
-
     pub(super) fn overlay(&self, frame: &mut Frame, fleet: &FleetState, geometry: &mut Geometry) {
         geometry.form_safe = None;
         let Some(dialog) = self.dialogs.top() else {
@@ -36,167 +30,162 @@ impl App {
         self.dim(frame);
         geometry.hits.clear();
         let ink = &self.roles;
+        let tick = self.frame;
         match dialog {
-            Dialog::Picker(select) => {
-                picker(
-                    frame,
-                    select,
-                    ink,
-                    geometry,
-                    "↑ ↓ navigate    Enter select    Esc close",
-                );
-            }
-            Dialog::Help(select) => {
-                picker(
-                    frame,
-                    select,
-                    ink,
-                    geometry,
-                    "↑ ↓ navigate    Enter/Esc close",
-                );
-            }
-            Dialog::Catalog(select) => {
-                picker(
-                    frame,
-                    select,
-                    ink,
-                    geometry,
-                    "↑ ↓ navigate    Enter select    Esc close",
-                );
-            }
-            Dialog::Workflow(select) => {
-                picker(
-                    frame,
-                    select,
-                    ink,
-                    geometry,
-                    "↑ ↓ navigate    Enter select    Esc close",
-                );
-            }
-            Dialog::Form(form) => form_view(frame, form, ink, geometry),
+            Dialog::Picker(select) => picker(frame, select, ink, geometry, tick),
+            Dialog::Threads(select) => picker(frame, select, ink, geometry, tick),
+            Dialog::Help(select) => picker(frame, select, ink, geometry, tick),
+            Dialog::Catalog(catalog) => picker(frame, &catalog.select, ink, geometry, tick),
+            Dialog::Workflow(workflow) => picker(frame, &workflow.select, ink, geometry, tick),
+            Dialog::Form(form) => form_view(frame, form, ink, geometry, tick),
             Dialog::Search(search) => {
-                super::workflows::search(frame, search, fleet, ink, geometry);
+                super::workflows::search(frame, search, fleet, ink, geometry, tick);
             }
             Dialog::Usage(usage) => {
-                super::workflows::usage(frame, usage, fleet, ink);
+                super::workflows::usage(frame, usage, fleet, ink, geometry, tick);
             }
             Dialog::Confirm(confirm) => {
                 super::workflows::confirm(frame, confirm, ink, geometry);
             }
-            Dialog::Prompt(prompt) => {
-                super::workflows::prompt(frame, prompt, ink);
-            }
+            Dialog::Prompt(prompt) => super::workflows::prompt(frame, prompt, ink, geometry),
         }
     }
 }
 
-fn overlay_area(frame: &Frame, height: u16) -> Rect {
-    let width = frame.area().width.saturating_sub(4).min(76);
-    let height = frame.area().height.saturating_sub(2).min(height);
-    Rect::new(
-        (frame.area().width.saturating_sub(width)) / 2,
-        (frame.area().height.saturating_sub(height)) / 2,
-        width,
-        height,
-    )
+enum PickerRow<'a, T> {
+    Gap,
+    Heading(&'a str),
+    Item(usize, &'a Item<T>),
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "picker paints search, grouped matches, hints, and footer together"
-)]
+/// Lays matches out under their group headings. A typed query ranks across
+/// groups, so rows then stand alone and name their group themselves.
+fn picker_rows<T>(select: &SelectDialog<T>) -> Vec<PickerRow<'_, T>> {
+    let mut rows = Vec::new();
+    let mut group = "";
+    for (index, item) in select.visible().enumerate() {
+        if select.query().is_empty() && item.group != group {
+            group = &item.group;
+            if !rows.is_empty() {
+                rows.push(PickerRow::Gap);
+            }
+            rows.push(PickerRow::Heading(group));
+        }
+        rows.push(PickerRow::Item(index, item));
+    }
+    rows
+}
+
 fn picker<T>(
     frame: &mut Frame,
     select: &SelectDialog<T>,
     ink: &Ink,
     geometry: &mut Geometry,
-    footer: &str,
+    tick: usize,
 ) {
-    enum RowRef<'a, T> {
-        Header(&'a str),
-        Item(usize, &'a Item<T>),
-    }
-    let mut rows: Vec<RowRef<'_, T>> = Vec::new();
-    let mut selected_row = 0_usize;
-    let mut group = "";
-    for (index, item) in select.visible().enumerate() {
-        if item.group != group {
-            group = item.group;
-            rows.push(RowRef::Header(group));
-        }
-        if index == select.selected() {
-            selected_row = rows.len();
-        }
-        rows.push(RowRef::Item(index, item));
-    }
-    let inner_needed = 3_usize.saturating_add(rows.len());
-    let desired = u16::try_from(inner_needed.saturating_add(4))
-        .unwrap_or(u16::MAX)
-        .max(6);
-    let area = overlay_area(frame, desired);
-    if area.width < 4 || area.height < 6 {
+    let rows = picker_rows(select);
+    // Leave some of the screen visible behind long lists.
+    let most = usize::from(frame.area().height) * 2 / 3;
+    let wanted = rows.len().max(1).min(most) + 2;
+    let Some(area) = panel::open(frame, select.title(), panel::NARROW, wanted, ink, geometry)
+    else {
+        return;
+    };
+    frame.render_widget(
+        panel::field(select.query(), "", "Search", ink),
+        row(area, 0),
+    );
+    let list = Rect {
+        y: area.y + 2,
+        height: area.height.saturating_sub(2),
+        ..area
+    };
+    if rows.is_empty() {
+        let line = match select.status() {
+            Some(Status::Loading) => Line::from(spinner(tick)).fg(ink.muted),
+            Some(Status::Error(error)) => Line::from(error.as_str()).fg(ink.danger),
+            Some(Status::Empty(message)) => Line::from(*message).fg(ink.muted),
+            None => Line::from("No results").fg(ink.muted),
+        };
+        label(frame, row(list, 0), line);
         return;
     }
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", select.title()).bold().fg(ink.accent_text))
-        .border_style(ink.border_control)
-        .fg(ink.text)
-        .bg(ink.surface_raised);
-    let inner = block.inner(area).inner(Margin::new(2, 1));
-    if inner.width == 0 || inner.height < 3 {
-        return;
+    let selected = rows
+        .iter()
+        .position(|entry| matches!(entry, PickerRow::Item(index, _) if *index == select.selected()))
+        .unwrap_or_default();
+    let available = usize::from(list.height);
+    let start = selected
+        .saturating_sub(available / 2)
+        .min(rows.len().saturating_sub(available));
+    for (offset, entry) in rows.iter().skip(start).take(available).enumerate() {
+        let slot = row(list, u16::try_from(offset).unwrap_or(u16::MAX));
+        match entry {
+            PickerRow::Gap => {}
+            PickerRow::Heading(group) => {
+                frame.render_widget(Line::from(*group).fg(ink.accent_text).bold(), slot);
+            }
+            PickerRow::Item(index, item) => {
+                // The highlight reaches past the text on both sides.
+                let bar = Rect {
+                    x: slot.x - 2,
+                    width: slot.width + 4,
+                    ..slot
+                };
+                let named = !select.query().is_empty();
+                item_row(frame, bar, item, *index == select.selected(), named, ink);
+                geometry.hits.push((bar, Hit::Pick(*index)));
+            }
+        }
     }
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    let search = row(inner, 0);
-    frame.render_widget(Block::new().bg(ink.surface_recessed), search);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "a row is painted from its item, two independent states, and the palette"
+)]
+fn item_row<T>(
+    frame: &mut Frame,
+    bar: Rect,
+    item: &Item<T>,
+    highlighted: bool,
+    named: bool,
+    ink: &Ink,
+) {
+    let current = item.mark == Mark::Current;
+    let (text, hint) = if highlighted {
+        frame.render_widget(Block::new().bg(ink.accent), bar);
+        let style = Style::new().fg(ink.on_accent);
+        (style.add_modifier(Modifier::BOLD), style)
+    } else if current {
+        (Style::new().fg(ink.accent_text), Style::new().fg(ink.muted))
+    } else {
+        (Style::new().fg(ink.text), Style::new().fg(ink.muted))
+    };
+    let mut spans = vec![
+        Span::styled(if current { "● " } else { "  " }, text),
+        Span::styled(item.label.as_str(), text),
+    ];
+    if named && !item.group.is_empty() {
+        spans.push(Span::styled(format!("  {}", item.group), hint));
+    }
+    let taken = Line::from(spans.clone()).width() + 5;
+    let room = usize::from(bar.width).saturating_sub(taken);
+    let hint_text = if room < 6 {
+        String::new()
+    } else {
+        truncate_hint(&item.hint, room)
+    };
+    let inner = Rect {
+        width: bar.width - 2,
+        ..bar
+    };
     pair(
         frame,
-        search,
-        Line::from(format!(" ⌕  {}▏", select.query())).fg(ink.accent_text),
-        Line::from(super::workflows::match_count(select.matched_count())).fg(ink.muted),
-    );
-    let max_hint = usize::from(inner.width).saturating_sub(24).clamp(12, 40);
-    let available = usize::from(inner.height.saturating_sub(3)).max(1);
-    let start = if rows.len() > available {
-        selected_row
-            .saturating_sub(available / 2)
-            .min(rows.len().saturating_sub(available))
-    } else {
-        0
-    };
-    for (offset, entry) in rows.iter().skip(start).take(available).enumerate() {
-        let slot = row(inner, u16::try_from(2 + offset).unwrap_or(u16::MAX));
-        match entry {
-            RowRef::Header(group) => {
-                frame.render_widget(
-                    Line::from(format!("─ {} ──", group.to_uppercase())).fg(ink.muted),
-                    slot,
-                );
-            }
-            RowRef::Item(index, item) => {
-                let active = *index == select.selected();
-                if active {
-                    frame.render_widget(Block::new().bg(ink.selected), slot);
-                }
-                let text = format!("{}  {}", if active { "›" } else { " " }, item.label);
-                let hint = truncate_hint(&item.hint, max_hint);
-                pair(
-                    frame,
-                    slot,
-                    Line::from(text).fg(if active { ink.accent_text } else { ink.text }),
-                    Line::from(format!(" {hint} "))
-                        .bg(ink.chip_fill)
-                        .fg(ink.text_secondary),
-                );
-                geometry.hits.push((slot, Hit::Pick(*index)));
-            }
-        }
-    }
-    frame.render_widget(
-        Line::from(footer).fg(ink.muted),
-        row(inner, inner.height.saturating_sub(1)),
+        inner,
+        Line::from(spans),
+        Line::from(Span::styled(hint_text, hint)),
     );
 }
 
@@ -230,11 +219,7 @@ fn field_blocks(form: &Form, ink: &Ink, width: u16) -> Vec<FieldBlock> {
         .enumerate()
         .map(|(index, field)| {
             let active = index == active_index && !form.submitting;
-            let base = Style::new().bg(if active {
-                ink.selected
-            } else {
-                ink.surface_recessed
-            });
+            let base = Style::new().bg(ink.surface_raised);
             let marker_style = if active {
                 Style::new()
                     .fg(ink.accent_text)
@@ -250,7 +235,7 @@ fn field_blocks(form: &Form, ink: &Ink, width: u16) -> Vec<FieldBlock> {
                 Style::new().fg(ink.text_secondary)
             };
             let mut spans = vec![
-                Span::styled(if active { "› " } else { "  " }, marker_style),
+                Span::styled(if active { "┃ " } else { "  " }, marker_style),
                 Span::styled(field.label.clone(), label_style),
             ];
             if field.required {
@@ -260,13 +245,9 @@ fn field_blocks(form: &Form, ink: &Ink, width: u16) -> Vec<FieldBlock> {
             let display = form.values.display(index);
             match &field.kind {
                 QuestionFieldKind::Text { .. } => {
-                    if display.is_empty() {
-                        spans.push(Span::styled("…", Style::new().fg(ink.faint)));
-                    } else {
-                        spans.push(Span::styled(display, Style::new().fg(ink.text_strong)));
-                    }
+                    spans.push(Span::styled(display, Style::new().fg(ink.text_strong)));
                     if active {
-                        spans.push(Span::styled("▌", Style::new().fg(ink.accent_text)));
+                        spans.push(Span::styled(" ", Style::new().bg(ink.text_strong)));
                     }
                 }
                 QuestionFieldKind::Select { .. } => {
@@ -291,7 +272,7 @@ fn field_blocks(form: &Form, ink: &Ink, width: u16) -> Vec<FieldBlock> {
             {
                 lines.push(
                     Line::from(Span::styled(
-                        format!("    {}", description.trim()),
+                        format!("  {}", description.trim()),
                         Style::new().fg(ink.muted),
                     ))
                     .style(base),
@@ -317,19 +298,10 @@ fn field_blocks(form: &Form, ink: &Ink, width: u16) -> Vec<FieldBlock> {
     clippy::too_many_lines,
     reason = "form layout measures message, fields, error, and footer in one pass"
 )]
-fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry) {
+fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry, tick: usize) {
     let viewport = frame.area();
     let width = viewport.width.saturating_sub(4).min(76);
-    let max_height = viewport
-        .height
-        .saturating_sub(2)
-        .max(2)
-        .min(viewport.height);
-    if width < 2 || max_height < 2 {
-        geometry.form_safe = Some(false);
-        return;
-    }
-    let content_width = width.saturating_sub(6).max(1);
+    let content_width = width.saturating_sub(panel::PAD * 2).max(1);
     let message = form.question.message();
     let message_h = u16::try_from(
         Paragraph::new(message)
@@ -343,63 +315,33 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
         .iter()
         .fold(0_u16, |total, block| total.saturating_add(block.height));
     let fixed = message_h.saturating_add(3);
-    let desired_inner = fixed.saturating_add(total_fields);
-    let panel_height = desired_inner.saturating_add(4).min(max_height).max(2);
-    let area = Rect::new(
-        viewport.x + viewport.width.saturating_sub(width) / 2,
-        viewport.y + viewport.height.saturating_sub(panel_height) / 2,
-        width,
-        panel_height,
-    );
-    frame.render_widget(Clear, area);
-    let title = if form.submitting {
-        " Input requested  ·  submitting… "
-    } else {
-        " Input requested "
-    };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .title(title.bold().fg(ink.accent_text))
-        .border_style(ink.border_control)
-        .fg(ink.text)
-        .bg(ink.surface_raised);
-    let body = block.inner(area);
-    frame.render_widget(block, area);
-
-    let pad_y = u16::from(body.height >= desired_inner.saturating_add(2));
-    let content_x = if body.width >= 4 { body.x + 2 } else { body.x };
-    let content_width = body.width.saturating_sub(4);
-    let content_height = body.height.saturating_sub(pad_y.saturating_mul(2));
-    let capacity = content_height.saturating_sub(fixed);
+    let wanted = usize::from(fixed.saturating_add(total_fields));
+    let content = panel::open(frame, "Question", width, wanted, ink, geometry);
     let focused_height = blocks
         .iter()
         .find(|block| block.index == form.index)
         .map_or(0, |block| block.height);
-    let safe = content_width >= 12
-        && content_height >= fixed
-        && (blocks.is_empty() || (capacity > 0 && focused_height <= capacity));
-    geometry.form_safe = Some(safe);
-    if !safe {
-        let lines = vec![
-            Line::from(Span::styled(
-                "terminal too small",
-                Style::new().fg(ink.warning).bold(),
-            )),
-            Line::from(Span::styled("resize/Esc cancel", Style::new().fg(ink.text))),
-        ];
-        let message_area = if body.height >= 2 { body } else { viewport };
+    let content = content.filter(|content| {
+        let capacity = content.height.saturating_sub(fixed);
+        content.width >= 12
+            && content.height >= fixed
+            && (blocks.is_empty() || (capacity > 0 && focused_height <= capacity))
+    });
+    geometry.form_safe = Some(content.is_some());
+    let Some(content) = content else {
+        let notice = Rect {
+            height: viewport.height.min(2),
+            ..viewport
+        };
+        frame.render_widget(Clear, notice);
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: true }),
-            message_area,
+            Paragraph::new("Terminal too small\nesc to cancel")
+                .style(Style::new().fg(ink.warning).bg(ink.surface_raised)),
+            notice,
         );
         return;
-    }
-    let content = Rect::new(
-        content_x,
-        body.y.saturating_add(pad_y),
-        content_width,
-        content_height,
-    );
+    };
+    let capacity = content.height.saturating_sub(fixed);
     let message_rect = Rect::new(content.x, content.y, content.width, message_h);
     frame.render_widget(
         Paragraph::new(Line::styled(
@@ -472,34 +414,17 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
         geometry.hits.push((rect, Hit::Field(block.index)));
     }
     if !form.error.is_empty() {
-        let line = Line::from(vec![
-            Span::styled("! ", Style::new().fg(ink.danger).bold()),
-            Span::styled(form.error.as_str(), Style::new().fg(ink.danger)),
-        ]);
+        let line = Line::from(form.error.as_str()).fg(ink.danger);
         label(frame, error_row, line);
     }
     let footer = if form.submitting {
-        Line::from(Span::styled(
-            " Submitting answer… ",
-            Style::new().fg(ink.warning).bold(),
-        ))
+        Line::from(spinner(tick)).fg(ink.muted)
     } else {
         Line::from(vec![
-            Span::styled(
-                " Enter ",
-                Style::new().bg(ink.chip_fill).fg(ink.text_secondary),
-            ),
-            Span::styled("accept  ", Style::new().fg(ink.text_secondary)),
-            Span::styled(
-                " ^D ",
-                Style::new().bg(ink.chip_fill).fg(ink.text_secondary),
-            ),
-            Span::styled("decline  ", Style::new().fg(ink.text_secondary)),
-            Span::styled(
-                " Esc ",
-                Style::new().bg(ink.chip_fill).fg(ink.text_secondary),
-            ),
-            Span::styled("cancel", Style::new().fg(ink.text_secondary)),
+            "enter".fg(ink.text),
+            " send   ".fg(ink.muted),
+            "ctrl+d".fg(ink.text),
+            " decline".fg(ink.muted),
         ])
     };
     label(frame, footer_row, footer);
@@ -534,7 +459,7 @@ mod tests {
             fields: vec![QuestionField {
                 id: "boundary".into(),
                 label: "Boundary".into(),
-                description: Some("Z".repeat(67)),
+                description: Some("Z".repeat(69)),
                 kind: QuestionFieldKind::Text {
                     default: Some("value".into()),
                 },
@@ -545,7 +470,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
         let mut geometry = Geometry::default();
         terminal
-            .draw(|frame| form_view(frame, &form, &app.roles, &mut geometry))
+            .draw(|frame| form_view(frame, &form, &app.roles, &mut geometry, 0))
             .expect("render");
         let buffer = terminal.backend().buffer();
         let lines: Vec<String> = (0..24).map(|row| row_text(buffer, 80, row)).collect();
@@ -581,6 +506,6 @@ mod tests {
             .iter()
             .find_map(|(rect, hit)| matches!(hit, Hit::Field(0)).then_some(*rect))
             .expect("field hit rect");
-        assert!(field_rect.height >= 3);
+        assert_eq!(field_rect.height, 3);
     }
 }

@@ -18,7 +18,7 @@ use std::{
 
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::KeyCode;
 use image::{ImageFormat, RgbImage};
 use support::{
     PATIENCE, Proxy, ProxySpec, TestDaemon, TuiHarness, proxy::ProxyMethod, write_client_config,
@@ -77,7 +77,10 @@ fn future_deadline_ms() -> i64 {
 }
 
 fn has_image_glyph(text: &str) -> bool {
-    text.contains('▀') || text.contains('▄')
+    // The prompt's bottom edge is drawn with half blocks too.
+    text.lines()
+        .filter(|line| !line.contains('╹'))
+        .any(|line| line.contains('▀') || line.contains('▄'))
 }
 
 async fn wait_for<F>(label: &str, mut condition: F)
@@ -214,7 +217,7 @@ async fn late_thread_baseline_loads_image_attachment_automatically() -> Result<(
     })
     .await;
     app.wait_frame(|frame| {
-        frame.text.contains("inspect baseline") && !frame.text.contains("[image: baseline.png]")
+        frame.text.contains("inspect baseline") && !frame.text.contains(" baseline.png ")
     })
     .await;
     app.finish().await?;
@@ -233,7 +236,7 @@ async fn failed_attachment_fetch_retries_after_switching_back() -> Result<()> {
             vec![png_attachment("fail.png")],
         )
         .await;
-    let second = daemon
+    let _second = daemon
         .launch(&daemon.work.clone(), "Second thread", None)
         .await;
     daemon.wait_prompts(&first, 1).await;
@@ -262,22 +265,16 @@ async fn failed_attachment_fetch_retries_after_switching_back() -> Result<()> {
     })
     .await;
     app.wait_frame(|frame| {
-        frame.text.contains("first prompt") && frame.text.contains("[image: fail.png]")
+        frame.text.contains("first prompt") && frame.text.contains(" fail.png ")
     })
     .await;
     sleep(Duration::from_millis(120)).await;
     assert_eq!(attachment_requests(&proxy), 1);
 
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste(second.as_ref());
-    app.wait_frame(|frame| frame.text.contains(second.as_ref()))
-        .await;
-    app.key(KeyCode::Enter);
+    app.open_thread("Second thread").await;
     app.wait_frame(|frame| frame.text.contains("Second thread"))
         .await;
-    app.key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    app.leader('w');
     app.wait_frame(|frame| frame.text.contains("first prompt"))
         .await;
     wait_for("retried attachment request", || {
@@ -285,7 +282,7 @@ async fn failed_attachment_fetch_retries_after_switching_back() -> Result<()> {
     })
     .await;
     app.wait_frame(|frame| {
-        frame.text.contains("first prompt") && !frame.text.contains("[image: fail.png]")
+        frame.text.contains("first prompt") && !frame.text.contains(" fail.png ")
     })
     .await;
     app.finish().await?;
@@ -311,7 +308,7 @@ async fn many_images_transcript_reaches_attachment_idle_state() -> Result<()> {
         Images::halfblocks(),
     );
     app.wait_frame(|frame| {
-        frame.text.contains("prompt-16") && !frame.text.contains("[image: img-16.png]")
+        frame.text.contains("prompt-16") && !frame.text.contains(" img-16.png ")
     })
     .await;
     let settled = wait_attachment_idle(&proxy, Duration::from_millis(300)).await;
@@ -420,7 +417,7 @@ async fn evicted_image_reloads_when_scrolled_back_into_view() -> Result<()> {
         Images::halfblocks(),
     );
     app.wait_frame(|frame| {
-        frame.text.contains("prompt-16") && !frame.text.contains("[image: img-16.png]")
+        frame.text.contains("prompt-16") && !frame.text.contains(" img-16.png ")
     })
     .await;
     for _ in 0..40 {
@@ -449,7 +446,7 @@ async fn evicted_image_reloads_when_scrolled_back_into_view() -> Result<()> {
     );
     app.wait_frame(|frame| {
         frame.text.contains("prompt-16")
-            && !frame.text.contains("[image: img-16.png]")
+            && !frame.text.contains(" img-16.png ")
             && has_image_glyph(&frame.text)
     })
     .await;
@@ -488,16 +485,10 @@ async fn close_and_reopen_during_inflight_fetch_keeps_new_load() -> Result<()> {
         Images::halfblocks(),
     );
     wait_for("initial held fetch", || attachment_requests(&proxy) == 1).await;
-    app.key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    app.leader('w');
     app.wait_frame(|frame| !frame.text.contains("reopen prompt"))
         .await;
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste(thread.as_ref());
-    app.wait_frame(|frame| frame.text.contains(thread.as_ref()))
-        .await;
-    app.key(KeyCode::Enter);
+    app.open_thread("Reopen image").await;
     app.wait_frame(|frame| frame.text.contains("reopen prompt"))
         .await;
     wait_for("reopened held fetch", || attachment_requests(&proxy) == 2).await;
@@ -507,7 +498,7 @@ async fn close_and_reopen_during_inflight_fetch_keeps_new_load() -> Result<()> {
     let stale = app.snapshot();
     assert!(stale.contains("reopen prompt"));
     assert!(
-        stale.contains("[image: reopen.png]"),
+        stale.contains(" reopen.png "),
         "stale completion must not populate the newer request: {stale}"
     );
     assert!(
@@ -517,7 +508,7 @@ async fn close_and_reopen_during_inflight_fetch_keeps_new_load() -> Result<()> {
     let _ignored = gate_two_tx.send(true);
     app.wait_frame(|frame| {
         frame.text.contains("reopen prompt")
-            && !frame.text.contains("[image: reopen.png]")
+            && !frame.text.contains(" reopen.png ")
             && has_image_glyph(&frame.text)
     })
     .await;
@@ -551,8 +542,8 @@ async fn real_bot_timers_render_in_context_panel() -> Result<()> {
     );
     let mut app = TuiHarness::start(client_config, EnvId::local(), Some(home), None, 180, 48);
     app.wait_frame(|frame| {
-        frame.text.contains("BOT")
-            && frame.text.contains("Next timer")
+        frame.text.contains("Bot")
+            && frame.text.contains("Next ")
             && frame.text.contains("Check the deployment")
     })
     .await;
@@ -580,11 +571,9 @@ async fn bot_timers_refresh_when_context_panel_reopens() -> Result<()> {
         None,
     );
     let mut app = TuiHarness::start(client_config, EnvId::local(), Some(home), None, 160, 48);
-    app.wait_frame(|frame| frame.text.contains("@local")).await;
-    app.key_mod(KeyCode::Char(']'), KeyModifiers::CONTROL);
     app.wait_frame(|frame| {
-        frame.text.contains("BOT")
-            && frame.text.contains("Next timer")
+        frame.text.contains("Bot")
+            && frame.text.contains("Next ")
             && frame.text.contains("Initial timer")
     })
     .await;
@@ -592,10 +581,9 @@ async fn bot_timers_refresh_when_context_panel_reopens() -> Result<()> {
     let _updated = daemon
         .remind("maya", future_deadline_ms(), "Updated timer")
         .await;
-    app.key_mod(KeyCode::Char(']'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| !frame.text.contains("Next timer"))
-        .await;
-    app.key_mod(KeyCode::Char(']'), KeyModifiers::CONTROL);
+    app.leader('b');
+    app.wait_frame(|frame| !frame.text.contains("Next ")).await;
+    app.leader('b');
     app.wait_frame(|frame| {
         frame.text.contains("Updated timer") && !frame.text.contains("Initial timer")
     })
@@ -622,7 +610,7 @@ async fn text_only_images_skip_attachment_fetch_entirely() -> Result<()> {
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
     let mut app = TuiHarness::start(client_config, EnvId::local(), Some(thread), None, 140, 32);
     app.wait_frame(|frame| {
-        frame.text.contains("fallback prompt") && frame.text.contains("[image: fallback.png]")
+        frame.text.contains("fallback prompt") && frame.text.contains(" fallback.png ")
     })
     .await;
     sleep(Duration::from_millis(150)).await;

@@ -103,10 +103,6 @@ fn delete_confirmation_buttons_are_clickable_and_warn_about_ignored_files() {
         text.contains("@local"),
         "delete modal must show environment:\n{text}"
     );
-    assert!(
-        text.contains(&fixture.active_key.id.to_string()),
-        "delete modal must show the full thread identity:\n{text}"
-    );
     let delete_rect = geometry
         .hits
         .iter()
@@ -165,7 +161,7 @@ fn delete_confirmation_warns_only_for_owned_managed_worktrees() {
         Some("/home/viz/.local/state/viz/worktrees/viz/refactor-session-resolver")
     );
     let text = render(&app, &fixture);
-    assert!(text.contains("Managed worktree checkout"), "{text}");
+    assert!(text.contains("goes too unless"), "{text}");
     assert!(text.contains(".env"), "ignored files warning:\n{text}");
 
     let fixture = Fixture::new();
@@ -200,18 +196,18 @@ fn delete_confirmation_warns_only_for_owned_managed_worktrees() {
     };
     assert_eq!(confirm.worktree, None);
     let text = render(&app, &fixture);
-    assert!(!text.contains("Managed worktree checkout"), "{text}");
+    assert!(!text.contains("goes too unless"), "{text}");
     assert!(!text.contains(".env"), "{text}");
 }
 
 #[test]
 fn search_request_ids_remain_monotonic_across_reopen() {
     let (fixture, mut app) = fixture_app();
-    let _ignored = app.reduce(key(Code::Char('f'), Mods::CONTROL), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Char('f'), &fixture.fleet);
     let first = app.reduce(paste("resolver"), &fixture.fleet);
     let (first_id, _, _) = search_effect(&first);
     let _ignored = app.reduce(press(Code::Esc), &fixture.fleet);
-    let _ignored = app.reduce(key(Code::Char('f'), Mods::CONTROL), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Char('f'), &fixture.fleet);
     let second = app.reduce(paste("resolver"), &fixture.fleet);
     let (second_id, _, _) = search_effect(&second);
     assert!(second_id > first_id, "reopening search must not reset ids");
@@ -254,7 +250,6 @@ fn search_request_ids_remain_monotonic_across_reopen() {
     let text = render(&app, &fixture);
     assert!(text.contains("@studio: offline"), "{text}");
     assert!(text.contains("Refactor session resolver"), "{text}");
-    assert!(text.contains("1 match"), "{text}");
 }
 
 #[test]
@@ -270,7 +265,7 @@ fn worktree_picker_errors_do_not_morph_and_closed_dialogs_ignore_results() {
         .expect("load worktrees effect");
     let _ignored = app.reduce(press(Code::Esc), &fixture.fleet);
     assert!(app.dialogs.top().is_none());
-    let _ignored = app.action(Action::NewThread, &fixture.fleet);
+    let _ignored = app.action(Action::NewThreadIn, &fixture.fleet);
     let before = workflow_labels(&app);
     let _ignored = app.reduce(
         Msg::WorktreesLoaded {
@@ -284,7 +279,7 @@ fn worktree_picker_errors_do_not_morph_and_closed_dialogs_ignore_results() {
         },
         &fixture.fleet,
     );
-    assert_eq!(workflow_title(&app), "New thread");
+    assert_eq!(workflow_title(&app), "New thread in");
     assert_eq!(workflow_labels(&app), before);
 
     let (fixture2, mut second) = fixture_app();
@@ -305,7 +300,9 @@ fn worktree_picker_errors_do_not_morph_and_closed_dialogs_ignore_results() {
     );
     assert!(second.dialogs.top().is_none());
     assert!(
-        second.notice.contains("worktrees: not a git repository"),
+        second
+            .notice
+            .contains("Couldn't list worktrees: not a git repository"),
         "{}",
         second.notice
     );
@@ -332,7 +329,7 @@ fn history_results_resolve_pending_focus_and_tab_switch_clears_it() {
     );
     assert!(effects.is_empty());
     assert!(app.pending_focus_entry(&fixture.active_key).is_none());
-    assert!(app.notice.contains("no longer in the loaded transcript"));
+    assert!(app.notice.contains("That message is gone"));
 
     let pending = crate::app::workflows::PendingFocus {
         key: fixture.active_key.clone(),
@@ -357,7 +354,7 @@ fn history_results_resolve_pending_focus_and_tab_switch_clears_it() {
 #[test]
 fn stale_usage_refresh_does_not_mutate_reopened_dialog() {
     let (fixture, mut app) = fixture_app();
-    let _ignored = app.reduce(key(Code::Char('u'), Mods::ALT), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Char('u'), &fixture.fleet);
     let effects = app.reduce(press(Code::Char('r')), &fixture.fleet);
     let first = effects
         .iter()
@@ -367,7 +364,7 @@ fn stale_usage_refresh_does_not_mutate_reopened_dialog() {
         })
         .expect("refresh usage effect");
     let _ignored = app.reduce(press(Code::Esc), &fixture.fleet);
-    let _ignored = app.reduce(key(Code::Char('u'), Mods::ALT), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Char('u'), &fixture.fleet);
     let effects = app.reduce(press(Code::Char('r')), &fixture.fleet);
     let second = effects
         .iter()

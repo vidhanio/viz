@@ -15,7 +15,7 @@ use crate::{
     App, Effect, Geometry, LaunchOrigin, Msg,
     app::{Focus, Hit},
     dialog::Dialog,
-    keymap,
+    keymap::{self, Chord},
     sidebar::Target,
 };
 
@@ -40,6 +40,13 @@ fn press_mod(code: KeyCode, modifiers: KeyModifiers) -> Msg {
     Msg::Input(Event::Key(KeyEvent::new(code, modifiers)))
 }
 
+/// Types `ctrl+x`, then `code`.
+pub fn leader(app: &mut App, code: KeyCode, fleet: &FleetState) -> Vec<Effect> {
+    let effects = app.reduce(press_mod(KeyCode::Char('x'), KeyModifiers::CONTROL), fleet);
+    assert!(effects.is_empty(), "the leader alone does nothing");
+    app.reduce(press(code), fleet)
+}
+
 fn rendered(width: u16, height: u16, form_safe: Option<bool>) -> Msg {
     Msg::Rendered(Geometry {
         area: Rect::new(0, 0, width, height),
@@ -52,6 +59,17 @@ fn rendered(width: u16, height: u16, form_safe: Option<bool>) -> Msg {
         visible_attachments: Vec::new(),
         focus_scroll: None,
     })
+}
+
+fn studio_thread(fixture: &Fixture) -> ThreadKey {
+    let env = fixture.fleet.env(&fixture.studio_env).expect("studio env");
+    let summary = env
+        .workspace
+        .threads()
+        .iter()
+        .find(|thread| thread.title == "Studio deployment")
+        .expect("studio thread");
+    ThreadKey::new(env.id.clone(), summary.id.clone())
 }
 
 fn fleet_with_status(fixture: &Fixture, status: ThreadStatus) -> FleetState {
@@ -74,31 +92,37 @@ fn fleet_with_status(fixture: &Fixture, status: ThreadStatus) -> FleetState {
 
 #[test]
 fn chords_are_unique_and_intercept_composer_input() {
-    for (index, binding) in keymap::ACTIONS.iter().enumerate() {
-        let key = KeyEvent::new(binding.code, binding.modifiers);
-        assert_eq!(keymap::lookup(key), Some(binding.command));
+    for (index, binding) in keymap::BINDINGS.iter().enumerate() {
+        let found = match binding.chord {
+            Chord::Key(code, modifiers) => keymap::lookup(KeyEvent::new(code, modifiers)),
+            Chord::Leader(code) => keymap::lookup_leader(code.into()),
+        };
+        assert_eq!(found, Some(binding.command), "{}", binding.hint);
         assert!(
-            !keymap::ACTIONS[..index]
+            !keymap::BINDINGS[..index]
                 .iter()
-                .any(|other| other.modifiers == key.modifiers && other.code == key.code)
+                .any(|other| other.chord == binding.chord),
+            "{} is bound twice",
+            binding.hint
         );
     }
     let fixture = Fixture::new();
     let mut app = shell(&fixture);
-    let palette = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    let switcher = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
     assert!(
-        app.reduce(Msg::Input(Event::Key(palette)), &fixture.fleet)
+        app.reduce(Msg::Input(Event::Key(switcher)), &fixture.fleet)
             .is_empty()
     );
-    let id = fixture.studio_child_key.id.to_string();
+    let studio = studio_thread(&fixture);
     assert!(
-        app.reduce(Msg::Input(Event::Paste(id)), &fixture.fleet)
-            .is_empty()
+        app.reduce(
+            Msg::Input(Event::Paste("Studio deployment".into())),
+            &fixture.fleet
+        )
+        .is_empty()
     );
     let effects = app.reduce(press(KeyCode::Enter), &fixture.fleet);
-    assert!(
-        matches!(effects.as_slice(),[Effect::Restore,Effect::Open(key)] if *key==fixture.studio_child_key)
-    );
+    assert!(matches!(effects.as_slice(),[Effect::Restore,Effect::Open(key)] if *key==studio));
     assert_eq!(app.composer.lines(), [""]);
 }
 
@@ -128,7 +152,6 @@ fn busy_enter_preserves_later_edits_and_peer_draft() {
     // Competing submissions for the same target are rejected while in flight.
     let duplicate = app.reduce(press(KeyCode::Enter), &fixture.fleet);
     assert!(duplicate.is_empty());
-    assert!(app.notice.contains("already in progress"));
     let _ignored = app.reduce(
         Msg::Sent {
             key: fixture.active_key.clone(),
@@ -137,7 +160,7 @@ fn busy_enter_preserves_later_edits_and_peer_draft() {
         },
         &fixture.fleet,
     );
-    assert!(app.notice.contains("send failed"));
+    assert!(app.notice.contains("offline"));
     assert!(
         matches!(app.reduce(press(KeyCode::Enter), &fixture.fleet).as_slice(),[Effect::Send(thread)] if thread==&fixture.active_key)
     );
@@ -157,7 +180,7 @@ fn disconnected_interactive_submissions_fail_fast_and_preserve_drafts() {
     let _ignored = app.reduce(Msg::Input(Event::Paste("keep me".into())), &fixture.fleet);
     let effects = app.reduce(press(KeyCode::Enter), &fixture.fleet);
     assert!(effects.is_empty());
-    assert!(app.notice.contains("disconnected"));
+    assert!(app.notice.contains("offline"));
     assert_eq!(app.composer.lines(), ["keep me"]);
 
     let mut fresh = App::new(fixture.studio_env.clone(), &scheme);
@@ -167,17 +190,7 @@ fn disconnected_interactive_submissions_fail_fast_and_preserve_drafts() {
             .reduce(press(KeyCode::Enter), &fixture.fleet)
             .is_empty()
     );
-    assert!(fresh.notice.contains("disconnected"));
-    assert_eq!(fresh.composer.lines(), ["draft"]);
-    assert!(
-        fresh
-            .reduce(
-                press_mod(KeyCode::Char('n'), KeyModifiers::CONTROL),
-                &fixture.fleet
-            )
-            .is_empty()
-    );
-    assert!(fresh.notice.contains("disconnected"));
+    assert!(fresh.notice.contains("offline"));
     assert_eq!(fresh.composer.lines(), ["draft"]);
 }
 
@@ -187,10 +200,7 @@ fn new_thread_and_submit_are_distinct_and_only_submit_consumes_draft() {
     let scheme = Scheme::default_for(Appearance::Light);
     let mut app = App::new(fixture.local_env.clone(), &scheme);
     let _ignored = app.reduce(Msg::Input(Event::Paste("unsent".into())), &fixture.fleet);
-    let effects = app.reduce(
-        press_mod(KeyCode::Char('n'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let effects = leader(&mut app, KeyCode::Char('N'), &fixture.fleet);
     assert!(effects.is_empty());
     assert!(matches!(app.dialogs.top(), Some(Dialog::Workflow(_))));
     let _effects = app.reduce(press(KeyCode::Enter), &fixture.fleet);
@@ -236,7 +246,7 @@ fn new_thread_and_submit_are_distinct_and_only_submit_consumes_draft() {
         },
         &fixture.fleet,
     );
-    assert!(launch.notice.contains("new thread: offline"));
+    assert!(launch.notice.contains("Couldn't start thread: offline"));
     assert!(matches!(
         launch
             .reduce(press(KeyCode::Enter), &fixture.fleet)
@@ -360,7 +370,7 @@ fn form_keeps_edits_on_refresh_and_submits_with_typed_ack() {
     assert_eq!(form.values.display(0), "Cancel and re-prompt");
     assert_eq!(form.values.display(1), "Preserve the steer slot!");
     assert_eq!(form.values.display(2), "no");
-    assert!(app.notice.contains("answer: connection lost"));
+    assert!(app.notice.contains("Couldn't answer: connection lost"));
 
     let effects = app.reduce(press(KeyCode::Enter), &fixture.fleet);
     assert!(matches!(
@@ -410,11 +420,11 @@ fn clipped_question_shows_resize_and_only_cancels() {
 }
 
 #[test]
-fn help_is_display_only_and_ctrl_b_toggles_sidebar() {
+fn help_is_display_only_and_the_sidebar_toggles() {
     let fixture = Fixture::new();
     let mut app = shell(&fixture);
     let _ignored = app.reduce(rendered(130, 40, None), &fixture.fleet);
-    let effects = app.reduce(press(KeyCode::F(1)), &fixture.fleet);
+    let effects = leader(&mut app, KeyCode::Char('?'), &fixture.fleet);
     assert!(effects.is_empty());
     assert!(matches!(app.dialogs.top(), Some(Dialog::Help(_))));
     let _ignored = app.reduce(Msg::Input(Event::Paste("quit".into())), &fixture.fleet);
@@ -422,28 +432,17 @@ fn help_is_display_only_and_ctrl_b_toggles_sidebar() {
     assert!(effects.is_empty());
     assert!(app.dialogs.top().is_none(), "help closes without executing");
 
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
+    assert_eq!(app.sidebar_dock, crate::app::DockPreference::Shown);
+    assert_eq!(app.focus, Focus::Sidebar);
+    let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
     assert_eq!(app.sidebar_dock, crate::app::DockPreference::Hidden);
     assert_eq!(app.focus, Focus::Composer);
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
-    assert_eq!(app.sidebar_dock, crate::app::DockPreference::Shown);
 
     let _ignored = app.reduce(rendered(92, 30, None), &fixture.fleet);
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
     assert_eq!(app.focus, Focus::Sidebar);
-    let _ignored = app.reduce(
-        press_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
-        &fixture.fleet,
-    );
+    let _ignored = leader(&mut app, KeyCode::Char('s'), &fixture.fleet);
     assert_eq!(app.focus, Focus::Composer);
 }
 
@@ -479,17 +478,19 @@ fn modal_ignores_background_clicks_and_selects_with_the_mouse() {
 
     let fixture = Fixture::new();
     let mut app = shell(&fixture);
-    let palette = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    let _effects = app.reduce(Msg::Input(Event::Key(palette)), &fixture.fleet);
-    let id = fixture.studio_child_key.id.to_string();
-    let _effects = app.reduce(Msg::Input(Event::Paste(id)), &fixture.fleet);
+    let switcher = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let _effects = app.reduce(Msg::Input(Event::Key(switcher)), &fixture.fleet);
+    let studio = studio_thread(&fixture);
+    let _effects = app.reduce(
+        Msg::Input(Event::Paste("Studio deployment".into())),
+        &fixture.fleet,
+    );
     let geometry = Geometry {
         area: Rect::new(0, 0, 130, 40),
         hits: vec![
-            (
-                Rect::new(0, 0, 32, 1),
-                Hit::Open(fixture.studio_child_key.clone()),
-            ),
+            (Rect::new(0, 0, 32, 1), Hit::Open(studio.clone())),
+            (Rect::new(0, 0, 130, 40), Hit::Backdrop),
+            (Rect::new(20, 8, 50, 20), Hit::Dialog),
             (Rect::new(20, 10, 50, 1), Hit::Pick(0)),
         ],
         max_scroll: 0,
@@ -509,10 +510,17 @@ fn modal_ignores_background_clicks_and_selects_with_the_mouse() {
             modifiers: KeyModifiers::NONE,
         }))
     };
-    assert!(app.reduce(click(0), &fixture.fleet).is_empty());
+    let _effects = app.reduce(click(9), &fixture.fleet);
+    assert!(app.dialogs.top().is_some(), "the panel swallows clicks");
     assert_eq!(app.active(), Some(&fixture.active_key));
     let _effects = app.reduce(click(10), &fixture.fleet);
-    assert_eq!(app.active(), Some(&fixture.studio_child_key));
+    assert_eq!(app.active(), Some(&studio));
+
+    let switcher = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let _effects = app.reduce(Msg::Input(Event::Key(switcher)), &fixture.fleet);
+    let _effects = app.reduce(click(0), &fixture.fleet);
+    assert!(app.dialogs.top().is_none(), "clicking away closes a dialog");
+    assert_eq!(app.active(), Some(&studio), "and does nothing else");
 }
 
 #[test]
@@ -565,14 +573,89 @@ fn steering_shadow_clears_on_close_and_live_transition() {
         &working,
     );
     assert!(closed.steering.contains_key(&fixture.active_key));
-    let _ignored = closed.reduce(
-        press_mod(KeyCode::Char('w'), KeyModifiers::CONTROL),
-        &working,
-    );
+    let _ignored = leader(&mut closed, KeyCode::Char('w'), &working);
     assert!(closed.tabs.is_empty());
     assert!(closed.steering.is_empty());
     let _ignored = closed.reduce(Msg::Refresh, &steering_fleet);
     assert!(row(&closed, &steering_fleet).steering);
     let _ignored = closed.reduce(Msg::Refresh, &working);
     assert!(!row(&closed, &working).steering);
+}
+
+#[test]
+fn clicking_away_never_answers_a_question() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let fixture = Fixture::new();
+    let mut app = shell(&fixture);
+    let _ignored = leader(&mut app, KeyCode::Char('a'), &fixture.fleet);
+    assert!(matches!(app.dialogs.top(), Some(Dialog::Form(_))));
+    let _ignored = app.reduce(
+        Msg::Rendered(Geometry {
+            hits: vec![(Rect::new(0, 0, 130, 40), Hit::Backdrop)],
+            ..Geometry::default()
+        }),
+        &fixture.fleet,
+    );
+    let click = Msg::Input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.reduce(click, &fixture.fleet).is_empty());
+    assert!(matches!(app.dialogs.top(), Some(Dialog::Form(_))));
+}
+
+#[test]
+fn escape_interrupts_only_when_pressed_twice() {
+    let fixture = Fixture::new();
+    let working = fleet_with_status(&fixture, ThreadStatus::Working);
+    let mut app = shell(&fixture);
+    assert!(app.reduce(press(KeyCode::Esc), &working).is_empty());
+    let _typed = app.reduce(press(KeyCode::Char('a')), &working);
+    assert!(
+        app.reduce(press(KeyCode::Esc), &working).is_empty(),
+        "another key in between starts over"
+    );
+    let effects = app.reduce(press(KeyCode::Esc), &working);
+    assert!(
+        matches!(effects.as_slice(), [Effect::Stop(key)] if *key == fixture.active_key),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn ctrl_c_clears_the_prompt_before_it_quits() {
+    let fixture = Fixture::new();
+    let mut app = shell(&fixture);
+    let interrupt = || press_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let _typed = app.reduce(Msg::Input(Event::Paste("draft".into())), &fixture.fleet);
+    let effects = app.reduce(interrupt(), &fixture.fleet);
+    assert!(matches!(effects.as_slice(), [Effect::Save(text)] if text.is_empty()));
+    assert_eq!(app.composer.lines(), [""]);
+    assert!(matches!(
+        app.reduce(interrupt(), &fixture.fleet).as_slice(),
+        [Effect::Quit]
+    ));
+}
+
+#[test]
+fn a_new_thread_starts_empty_where_the_last_one_was() {
+    let fixture = Fixture::new();
+    let mut app = shell(&fixture);
+    let _ignored = leader(&mut app, KeyCode::Char('n'), &fixture.fleet);
+    assert_eq!(app.active(), None);
+    assert!(
+        app.tabs.contains(&fixture.active_key),
+        "the thread stays open"
+    );
+    let summary = fixture
+        .fleet
+        .summary(&fixture.active_key)
+        .expect("active summary");
+    assert_eq!(app.new_thread_cwd(&fixture.fleet), summary.cwd);
+    let (harness, settings) = app.launch_settings(&fixture.local_env, None);
+    assert_eq!(harness, summary.harness);
+    assert_eq!(settings, summary.settings);
 }

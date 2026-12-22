@@ -417,6 +417,21 @@ pub struct Frame {
     pub text: String,
 }
 
+impl Frame {
+    /// An open thread, connected and not running a turn.
+    pub fn idle_thread(&self) -> bool {
+        self.text.contains("ctrl+p commands")
+            && !self.text.contains("offline")
+            && !self.text.contains("interrupt")
+            && !self.text.contains("Ask anything…")
+    }
+
+    /// The home screen, connected.
+    pub fn home(&self) -> bool {
+        self.text.contains("Ask anything…") && !self.text.contains("offline")
+    }
+}
+
 pub struct TuiHarness {
     events: Option<mpsc::UnboundedSender<io::Result<Event>>>,
     frames: mpsc::UnboundedReceiver<Frame>,
@@ -534,6 +549,31 @@ impl TuiHarness {
             .as_ref()
             .expect("events closed")
             .send(Ok(Event::Key(KeyEvent::new(code, modifiers))));
+    }
+
+    /// Types `ctrl+x`, then `ch`.
+    pub fn leader(&self, ch: char) {
+        self.key_mod(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        self.key(KeyCode::Char(ch));
+    }
+
+    /// Runs the command titled `title` from the palette.
+    pub async fn run_command(&mut self, title: &str) {
+        self.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        self.wait_text("Commands").await;
+        self.paste(title);
+        self.key(KeyCode::Enter);
+    }
+
+    /// Opens the thread titled `title` from the thread switcher.
+    pub async fn open_thread(&mut self, title: &str) {
+        self.key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        self.wait_text("Threads").await;
+        self.paste(title);
+        self.wait_text(title).await;
+        self.key(KeyCode::Enter);
+        self.wait_frame(|frame| !frame.text.contains("Threads"))
+            .await;
     }
 
     pub fn type_text(&self, text: &str) {

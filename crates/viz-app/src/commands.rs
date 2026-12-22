@@ -69,35 +69,35 @@ const NEW: CommandSpec = CommandSpec {
     slash: "new",
     title: "New thread",
     args: Some("[prompt]"),
-    description: "Start a new thread",
+    description: "New thread",
 };
 const MODEL: CommandSpec = CommandSpec {
     command: LocalCommand::Model,
     slash: "model",
-    title: "Choose model",
+    title: "Switch model",
     args: None,
-    description: "Choose the harness and model",
+    description: "Switch model",
 };
 const THINKING: CommandSpec = CommandSpec {
     command: LocalCommand::Thinking,
     slash: "thinking",
-    title: "Choose thinking level",
+    title: "Thinking level",
     args: None,
-    description: "Choose the thinking level",
+    description: "Thinking level",
 };
 const ATTACH: CommandSpec = CommandSpec {
     command: LocalCommand::Attach,
     slash: "attach",
     title: "Attach file",
     args: Some("<path>"),
-    description: "Attach a local file to the next prompt",
+    description: "Attach file",
 };
 const DETACH: CommandSpec = CommandSpec {
     command: LocalCommand::Detach,
     slash: "detach",
     title: "Remove attachment",
     args: None,
-    description: "Remove a pending attachment",
+    description: "Remove attachment",
 };
 
 /// The exact five local slash commands, in completion order.

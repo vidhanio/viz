@@ -3,10 +3,10 @@
 
 use ratatui::{
     Frame,
-    layout::{Margin, Rect},
-    style::{Modifier, Style, Stylize as _},
+    layout::Rect,
+    style::{Style, Stylize as _},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear},
+    widgets::{Block, Clear, Paragraph},
 };
 use viz_app::{
     EnvId, FleetState,
@@ -14,194 +14,94 @@ use viz_app::{
     short_thread_id,
 };
 
-use super::{Geometry, Ink, label, row, text::wrap_spans};
+use super::{Geometry, Ink, label, panel, row, text::wrap_lines};
 use crate::{
     app::Hit,
     dialog::{ConfirmChoice, ConfirmDialog, SearchDialog, SearchHitRow, TextPrompt, UsageDialog},
 };
 
-fn modal_area(frame: &Frame<'_>, max_width: u16, height: u16) -> Rect {
-    let width = frame.area().width.saturating_sub(4).min(max_width);
-    let height = frame.area().height.saturating_sub(2).min(height);
-    Rect::new(
-        (frame.area().width.saturating_sub(width)) / 2,
-        (frame.area().height.saturating_sub(height)) / 2,
-        width,
-        height,
-    )
-}
-
-fn modal_block<'a>(title: &'a str, ink: &Ink) -> Block<'a> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .title(format!(" {title} ").bold().fg(ink.accent_text))
-        .border_style(ink.border_control)
-        .fg(ink.text)
-        .bg(ink.surface_raised)
-}
-
-pub(super) fn match_count(count: usize) -> String {
-    if count == 1 {
-        "1 match ".to_owned()
-    } else {
-        format!("{count} matches ")
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "search overlay paints query, status, snippet hits, highlighting, and footer together"
-)]
 pub(super) fn search(
     frame: &mut Frame<'_>,
     search: &SearchDialog,
     fleet: &FleetState,
     ink: &Ink,
     geometry: &mut Geometry,
+    tick: usize,
 ) {
-    let extra = u16::try_from(search.hits().len().saturating_mul(2)).unwrap_or(u16::MAX);
-    let desired = 8_u16.saturating_add(extra);
-    let area = modal_area(frame, 96, desired);
-    if area.width < 8 || area.height < 8 {
+    const ROWS_PER_HIT: usize = 3;
+    let most = usize::from(frame.area().height) * 2 / 3;
+    let wanted = (search.hits().len() * ROWS_PER_HIT).clamp(1, most) + 2;
+    let Some(area) = panel::open(frame, "Search messages", panel::WIDE, wanted, ink, geometry)
+    else {
         return;
-    }
-    let block = modal_block("Search transcripts", ink);
-    let inner = block.inner(area).inner(Margin::new(2, 1));
-    if inner.width == 0 || inner.height < 4 {
-        return;
-    }
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    let query_row = row(inner, 0);
-    frame.render_widget(Block::new().bg(ink.surface_recessed), query_row);
-    let right = if search.loading() {
-        Line::from("searching… ").fg(ink.warning)
-    } else if search.error().is_some() {
-        Line::from("error ").fg(ink.danger)
-    } else if search.searched() {
-        Line::from(match_count(search.hits().len())).fg(ink.muted)
-    } else {
-        Line::from("")
     };
-    super::pair(
-        frame,
-        query_row,
-        Line::from(format!(" ⌕  {}▏", search.query())).fg(ink.accent_text),
-        right,
-    );
-    let status_row = row(inner, 1);
-    if let Some(error) = search.error() {
-        label(
-            frame,
-            status_row,
-            Line::from(vec![
-                Span::styled("! ", Style::new().fg(ink.danger).bold()),
-                Span::styled(error.to_owned(), Style::new().fg(ink.danger)),
-            ]),
-        );
-    } else if let Some(warning) = search.warning() {
-        label(
-            frame,
-            status_row,
-            Line::from(vec![
-                Span::styled("! ", Style::new().fg(ink.warning).bold()),
-                Span::styled(warning.to_owned(), Style::new().fg(ink.warning)),
-            ]),
-        );
-    } else if search.query().trim().is_empty() {
-        let envs = fleet
-            .envs()
-            .iter()
-            .filter(|env| env.is_connected())
-            .map(|env| format!("@{}", env.id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let hint = if envs.is_empty() {
-            "No connected environments".to_owned()
+    let field = panel::field(search.query(), "", "Search", ink);
+    frame.render_widget(field, row(area, 0));
+    let list = Rect {
+        y: area.y + 2,
+        height: area.height.saturating_sub(2),
+        ..area
+    };
+    if search.hits().is_empty() {
+        let line = if let Some(error) = search.error().or_else(|| search.warning()) {
+            Line::from(error).fg(ink.danger)
+        } else if search.loading() {
+            Line::from(super::spinner(tick)).fg(ink.muted)
+        } else if search.searched() {
+            Line::from("No results").fg(ink.muted)
         } else {
-            format!("Type to search across {envs}")
+            Line::default()
         };
-        label(frame, status_row, Line::from(hint).fg(ink.muted));
-    } else if search.loading() && search.hits().is_empty() {
-        label(
-            frame,
-            status_row,
-            Line::from("◐ Searching…").fg(ink.warning),
-        );
-    } else if search.searched() && search.hits().is_empty() {
-        label(frame, status_row, Line::from("No matches").fg(ink.muted));
+        label(frame, row(list, 0), line);
+        return;
     }
-    let list_height = usize::from(inner.height.saturating_sub(4));
-    let per_item = 2_usize;
-    let visible = (list_height / per_item).max(1);
-    let selected = search.selected();
-    let start = selected.saturating_sub(visible / 2);
+    if let Some(warning) = search.warning() {
+        label(frame, row(area, 1), Line::from(warning).fg(ink.warning));
+    }
+    let visible = (usize::from(list.height) / ROWS_PER_HIT).max(1);
+    let start = search
+        .selected()
+        .saturating_sub(visible / 2)
+        .min(search.hits().len().saturating_sub(visible));
     let multi_env = fleet.envs().len() > 1;
-    let list_top = inner.y.saturating_add(3);
-    for (offset, index) in (start..search.hits().len()).take(visible).enumerate() {
-        let Some(hit) = search.hits().get(index) else {
-            break;
-        };
-        let active = index == selected;
-        let title_slot = Rect::new(
-            inner.x,
-            list_top.saturating_add(u16::try_from(offset * per_item).unwrap_or(u16::MAX)),
-            inner.width,
-            1,
-        );
-        let snippet_slot = Rect::new(inner.x, title_slot.y.saturating_add(1), inner.width, 1);
-        if active {
-            frame.render_widget(Block::new().bg(ink.selected), title_slot);
-            frame.render_widget(Block::new().bg(ink.selected), snippet_slot);
-        } else {
-            frame.render_widget(Block::new().bg(ink.surface_raised), title_slot);
-            frame.render_widget(Block::new().bg(ink.surface_raised), snippet_slot);
+    for (offset, (index, hit)) in search
+        .hits()
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .enumerate()
+    {
+        let top = u16::try_from(offset * ROWS_PER_HIT).unwrap_or(u16::MAX);
+        let slot = Rect {
+            x: list.x - 2,
+            y: list.y.saturating_add(top),
+            width: list.width + 4,
+            height: 2,
         }
-        let title = hit_title(hit);
-        let mut title_spans = vec![
-            Span::styled(
-                if active { "› " } else { "  " },
+        .intersection(frame.area());
+        let highlighted = index == search.selected();
+        let (title, snippet, matched) = if highlighted {
+            frame.render_widget(Block::new().bg(ink.accent), slot);
+            let style = Style::new().fg(ink.on_accent);
+            (style.bold(), style, style.bold().underlined())
+        } else {
+            (
+                Style::new().fg(ink.text_strong),
+                Style::new().fg(ink.muted),
                 Style::new().fg(ink.accent_text).bold(),
-            ),
-            Span::styled(
-                title,
-                Style::new()
-                    .fg(if active {
-                        ink.accent_text
-                    } else {
-                        ink.text_strong
-                    })
-                    .bold(),
-            ),
-        ];
+            )
+        };
+        let mut heading = vec![Span::styled(hit_title(hit), title)];
         if multi_env {
-            title_spans.push(Span::styled(
-                format!(" @{} ", hit.env),
-                Style::new().fg(ink.info).bg(ink.chip_fill),
-            ));
+            heading.push(Span::styled(format!("  @{}", hit.env), snippet));
         }
-        label(frame, title_slot, Line::from(title_spans));
-        let snippet_style = Style::new().fg(if active {
-            ink.text_strong
-        } else {
-            ink.text_secondary
-        });
-        let match_style = Style::new()
-            .fg(ink.accent_text)
-            .add_modifier(Modifier::BOLD);
-        let mut snippet_spans = vec![Span::styled("  ", snippet_style)];
-        snippet_spans.extend(highlight_snippet(
-            &hit.snippet,
-            search.query(),
-            snippet_style,
-            match_style,
-        ));
-        label(frame, snippet_slot, Line::from(snippet_spans));
-        geometry.hits.push((title_slot, Hit::Pick(index)));
-        geometry.hits.push((snippet_slot, Hit::Pick(index)));
+        let text = super::inset(slot, 2);
+        label(frame, row(text, 0), Line::from(heading));
+        let excerpt = highlight_snippet(&hit.snippet, search.query(), snippet, matched);
+        label(frame, row(text, 1), Line::from(excerpt));
+        geometry.hits.push((slot, Hit::Pick(index)));
     }
-    let footer = Line::from("↑ ↓ navigate    Enter jump    Esc close").fg(ink.muted);
-    label(frame, row(inner, inner.height.saturating_sub(1)), footer);
 }
 
 fn hit_title(hit: &SearchHitRow) -> String {
@@ -267,54 +167,36 @@ pub(super) fn highlight_snippet(
     spans
 }
 
-pub fn usage_area_height(viewport: Rect, content_rows: usize) -> u16 {
-    if viewport.width < 8 || viewport.height < 8 {
-        return 0;
-    }
-    let desired = u16::try_from(content_rows.saturating_add(5)).unwrap_or(u16::MAX);
-    desired.max(6).min(viewport.height.saturating_sub(2))
-}
-
+/// Usage rows visible at once, above the footer.
 pub fn usage_visible_rows(viewport: Rect, content_rows: usize) -> usize {
-    let height = usage_area_height(viewport, content_rows);
-    if height < 6 {
-        return content_rows;
-    }
-    usize::from(height.saturating_sub(4).saturating_sub(1))
+    usize::from(panel::content_height(viewport, content_rows + 2).saturating_sub(2))
 }
 
-pub(super) fn usage(frame: &mut Frame<'_>, usage: &UsageDialog, fleet: &FleetState, ink: &Ink) {
+pub(super) fn usage(
+    frame: &mut Frame<'_>,
+    usage: &UsageDialog,
+    fleet: &FleetState,
+    ink: &Ink,
+    geometry: &mut Geometry,
+    tick: usize,
+) {
     let content_rows = usage.content_rows(fleet);
-    let height = usage_area_height(frame.area(), content_rows);
-    if height == 0 {
+    let visible = usage_visible_rows(frame.area(), content_rows);
+    let Some(area) = panel::open(frame, "Usage", panel::WIDE, content_rows + 2, ink, geometry)
+    else {
         return;
+    };
+    let lines = usage_lines(usage, fleet, ink, usize::from(area.width));
+    let scroll = usage.scroll.min(lines.len().saturating_sub(visible));
+    for (index, line) in lines.into_iter().skip(scroll).take(visible).enumerate() {
+        frame.render_widget(line, row(area, u16::try_from(index).unwrap_or(u16::MAX)));
     }
-    let area = modal_area(frame, 96, height);
-    if area.width < 8 || area.height < 6 {
-        return;
-    }
-    let block = modal_block("Subscription usage", ink);
-    let inner = block.inner(area).inner(Margin::new(2, 1));
-    if inner.width == 0 || inner.height < 2 {
-        return;
-    }
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    let lines = usage_lines(usage, fleet, ink, usize::from(inner.width));
-    let visible_height = usize::from(inner.height.saturating_sub(1));
-    let max_scroll = lines.len().saturating_sub(visible_height);
-    let scroll = usage.scroll.min(max_scroll);
-    for (index, line) in lines.iter().skip(scroll).take(visible_height).enumerate() {
-        frame.render_widget(
-            line.clone(),
-            row(inner, u16::try_from(index).unwrap_or(u16::MAX)),
-        );
-    }
-    label(
-        frame,
-        row(inner, inner.height.saturating_sub(1)),
-        Line::from("r refresh    ↑↓ scroll    Esc close").fg(ink.muted),
-    );
+    let footer = if usage.loading() {
+        Line::from(super::spinner(tick)).fg(ink.muted)
+    } else {
+        Line::from(vec!["r".fg(ink.text), " refresh".fg(ink.muted)])
+    };
+    frame.render_widget(footer, row(area, area.height.saturating_sub(1)));
 }
 
 fn usage_lines(
@@ -324,17 +206,8 @@ fn usage_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if usage.loading() {
-        lines.push(Line::from(Span::styled(
-            "◐ Refreshing usage…",
-            Style::new().fg(ink.warning).bold(),
-        )));
-    }
     if let Some(error) = &usage.error {
-        lines.push(Line::from(vec![
-            Span::styled("! ", Style::new().fg(ink.danger).bold()),
-            Span::styled(error.clone(), Style::new().fg(ink.danger)),
-        ]));
+        lines.push(Line::from(error.clone()).fg(ink.danger));
     }
     let multi_env = fleet.envs().len() > 1;
     let mut reported = 0_usize;
@@ -347,7 +220,7 @@ fn usage_lines(
     }
     if reported == 0 {
         lines.push(Line::from(Span::styled(
-            "No subscription providers configured.",
+            "No subscriptions",
             Style::new().fg(ink.muted),
         )));
     }
@@ -373,14 +246,14 @@ fn provider_lines(
         .filter(|plan| !plan.is_empty())
     {
         header.push(Span::styled(
-            format!(" · {plan}"),
-            Style::new().fg(ink.text_secondary),
+            format!("  {plan}"),
+            Style::new().fg(ink.muted),
         ));
     }
     if multi_env {
         header.push(Span::styled(
-            format!("  @{env} "),
-            Style::new().fg(ink.info).bg(ink.chip_fill),
+            format!("  @{env}"),
+            Style::new().fg(ink.faint),
         ));
     }
     header.push(Span::raw("  "));
@@ -391,7 +264,7 @@ fn provider_lines(
         UsageStatus::Available => {}
         UsageStatus::Stale { message } | UsageStatus::Unavailable { message } => {
             lines.push(Line::from(Span::styled(
-                format!("  ! {}", message.trim()),
+                message.trim().to_owned(),
                 Style::new().fg(ink.danger),
             )));
         }
@@ -402,7 +275,7 @@ fn provider_lines(
                 .filter(|message| !message.is_empty())
             {
                 lines.push(Line::from(Span::styled(
-                    format!("  · {message}"),
+                    message.to_owned(),
                     Style::new().fg(ink.muted),
                 )));
             }
@@ -410,7 +283,7 @@ fn provider_lines(
     }
     if subscription.windows.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  no usage windows reported",
+            "No limits reported",
             Style::new().fg(ink.muted),
         )));
     } else {
@@ -421,16 +294,13 @@ fn provider_lines(
     lines
 }
 
-fn usage_status(status: &UsageStatus, ink: &Ink) -> (String, Style) {
+/// Names only the states that explain missing or old numbers.
+fn usage_status(status: &UsageStatus, ink: &Ink) -> (&'static str, Style) {
     match status {
-        UsageStatus::Available => ("✓ Available".into(), Style::new().fg(ink.success).bold()),
-        UsageStatus::Stale { .. } => ("! Stale".into(), Style::new().fg(ink.warning).bold()),
-        UsageStatus::Unsupported { .. } => {
-            ("— Unsupported".into(), Style::new().fg(ink.muted).bold())
-        }
-        UsageStatus::Unavailable { .. } => {
-            ("✗ Unavailable".into(), Style::new().fg(ink.danger).bold())
-        }
+        UsageStatus::Available => ("", Style::new()),
+        UsageStatus::Stale { .. } => ("stale", Style::new().fg(ink.warning)),
+        UsageStatus::Unsupported { .. } => ("not supported", Style::new().fg(ink.muted)),
+        UsageStatus::Unavailable { .. } => ("unavailable", Style::new().fg(ink.danger)),
     }
 }
 
@@ -458,13 +328,13 @@ fn window_line(window: &UsageWindow, ink: &Ink, width: usize) -> Line<'static> {
     };
     let mut spans = vec![
         Span::styled(
-            format!("  {:<9}", window.label),
+            format!("{:<9}", window.label),
             Style::new().fg(ink.text_strong),
         ),
-        Span::styled("█".repeat(filled), Style::new().fg(color)),
+        Span::styled("━".repeat(filled), Style::new().fg(color)),
         Span::styled(
-            "░".repeat(bar_width.saturating_sub(filled)),
-            Style::new().fg(ink.faint),
+            "━".repeat(bar_width.saturating_sub(filled)),
+            Style::new().fg(ink.hairline),
         ),
         Span::styled(
             format!(" {:>5}", format_percent(window.used_percent)),
@@ -497,206 +367,100 @@ pub(super) fn format_percent(percent: f32) -> String {
 pub(super) fn format_reset(timestamp_ms: i64) -> String {
     jiff::Timestamp::from_millisecond(timestamp_ms).map_or_else(
         |_error| "unknown".to_owned(),
-        |timestamp| timestamp.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+        |timestamp| timestamp.strftime("%b %-d %H:%M UTC").to_string(),
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "confirmation modal lays out title, warning, wrapped body, buttons, and footer together"
-)]
 pub(super) fn confirm(
     frame: &mut Frame<'_>,
     confirm: &ConfirmDialog,
     ink: &Ink,
     geometry: &mut Geometry,
 ) {
-    let viewport = frame.area();
-    let max_width = 76_u16;
-    let width = viewport.width.saturating_sub(4).min(max_width);
-    if width < 8 || viewport.height < 6 {
-        geometry.form_safe = Some(false);
-        return;
-    }
-    let content_width = width.saturating_sub(6).max(1);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let title = format!("Delete \"{}\"?", confirm.title);
-    for line in wrap_spans(
-        &[Span::styled(title, Style::new().fg(ink.text_strong).bold())],
-        usize::from(content_width),
-    ) {
-        lines.push(Line::from(line));
-    }
-    let identity = format!("@{}  ·  thread {}", confirm.key.env, confirm.key.id);
-    for line in wrap_spans(
-        &[Span::styled(identity, Style::new().fg(ink.muted))],
-        usize::from(content_width),
-    ) {
-        lines.push(Line::from(line));
-    }
-    for line in wrap_spans(
-        &[Span::styled(
-            "This permanently deletes the transcript and attachments.",
-            Style::new().fg(ink.text_secondary),
-        )],
-        usize::from(content_width),
-    ) {
-        lines.push(Line::from(line));
-    }
-    if let Some(worktree) = &confirm.worktree {
-        lines.push(Line::default());
-        for line in wrap_spans(
-            &[
-                Span::styled("! ", Style::new().fg(ink.warning).bold()),
-                Span::styled(
-                    format!("Managed worktree checkout: {worktree}"),
-                    Style::new().fg(ink.warning).bold(),
-                ),
-            ],
-            usize::from(content_width),
-        ) {
-            lines.push(Line::from(line));
-        }
-        for line in wrap_spans(
-            &[Span::styled(
-                "Deleting removes it when clean; local changes keep the worktree.",
-                Style::new().fg(ink.muted),
-            )],
-            usize::from(content_width),
-        ) {
-            lines.push(Line::from(line));
-        }
-        for line in wrap_spans(
-            &[Span::styled(
-                "Removing a worktree deletes ignored files such as .env.",
-                Style::new().fg(ink.warning),
-            )],
-            usize::from(content_width),
-        ) {
-            lines.push(Line::from(line));
-        }
-    }
-    lines.push(Line::default());
-    let buttons_row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let required_inner = buttons_row.saturating_add(2);
-    let desired_height = required_inner.saturating_add(4);
-    let height = desired_height.min(viewport.height.saturating_sub(2)).max(6);
-    let area = modal_area(frame, max_width, height);
-    if area.width < 4 || area.height < 4 {
-        geometry.form_safe = Some(false);
-        return;
-    }
-    frame.render_widget(Clear, area);
-    let block = modal_block("Delete thread", ink);
-    let inner = block.inner(area).inner(Margin::new(2, 1));
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        geometry.form_safe = Some(false);
-        return;
-    }
-    let long_footer = "y/Enter confirm    Esc/n cancel    ←→ focus";
-    let short_footer = "Esc/n cancel";
-    let footer = if Line::from(long_footer).width() <= usize::from(inner.width) {
-        long_footer
-    } else if Line::from(short_footer).width() <= usize::from(inner.width) {
-        short_footer
-    } else {
-        ""
-    };
-    let buttons_width = 30_u16;
-    let safe = inner.width >= buttons_width
-        && inner.height >= required_inner
-        && buttons_row < inner.height.saturating_sub(1)
-        && !footer.is_empty();
-    geometry.form_safe = Some(safe);
-    if !safe {
-        label(
-            frame,
-            row(inner, 0),
-            Line::from("terminal too small — Esc/n cancel").fg(ink.warning),
-        );
-        return;
-    }
-    for (index, line) in lines.into_iter().enumerate() {
-        frame.render_widget(line, row(inner, u16::try_from(index).unwrap_or(u16::MAX)));
-    }
-    let buttons_y = inner.y.saturating_add(buttons_row);
-    let delete_rect = Rect::new(inner.x, buttons_y, 14, 1);
-    let cancel_rect = Rect::new(inner.x.saturating_add(16), buttons_y, 14, 1);
-    geometry
-        .hits
-        .push((delete_rect, Hit::Confirm(ConfirmChoice::Delete)));
-    geometry
-        .hits
-        .push((cancel_rect, Hit::Confirm(ConfirmChoice::Cancel)));
-    let buttons = confirm_buttons(confirm, ink);
-    label(frame, row(inner, buttons_row), buttons);
-    label(
-        frame,
-        row(inner, inner.height.saturating_sub(1)),
-        Line::from(footer).fg(ink.muted),
+    let width = usize::from(frame.area().width.saturating_sub(4).min(panel::NARROW))
+        .saturating_sub(usize::from(panel::PAD) * 2)
+        .max(1);
+    let mut lines = wrap_lines(
+        &[
+            confirm.title.clone().fg(ink.text_strong),
+            format!("  @{}", confirm.key.env).fg(ink.faint),
+        ],
+        width,
     );
+    if let Some(worktree) = &confirm.worktree {
+        let warning = format!(
+            "{worktree} goes too unless it has local changes. Ignored files like .env are lost."
+        );
+        lines.push(Line::default());
+        lines.extend(wrap_lines(&[warning.fg(ink.warning)], width));
+    }
+    let needed = lines.len() + 2;
+    let content = panel::open(
+        frame,
+        "Delete thread?",
+        panel::NARROW,
+        needed,
+        ink,
+        geometry,
+    )
+    .filter(|area| usize::from(area.height) >= needed && area.width >= 20);
+    geometry.form_safe = Some(content.is_some());
+    let Some(area) = content else {
+        let notice = Rect {
+            height: frame.area().height.min(1),
+            ..frame.area()
+        };
+        frame.render_widget(Clear, notice);
+        let text = Line::from("Terminal too small, esc to cancel");
+        frame.render_widget(text.fg(ink.warning).bg(ink.surface_raised), notice);
+        return;
+    };
+    let buttons = row(area, area.height - 1);
+    for (index, line) in lines.into_iter().enumerate() {
+        frame.render_widget(line, row(area, u16::try_from(index).unwrap_or(u16::MAX)));
+    }
+    let mut right = buttons.right();
+    for (choice, text) in [
+        (ConfirmChoice::Delete, " Delete "),
+        (ConfirmChoice::Cancel, " Cancel "),
+    ] {
+        let style = match (choice == confirm.selected, choice) {
+            (false, _) => Style::new().fg(ink.muted),
+            (true, ConfirmChoice::Delete) => Style::new().bg(ink.danger).fg(ink.canvas).bold(),
+            (true, ConfirmChoice::Cancel) => Style::new().bg(ink.accent).fg(ink.on_accent).bold(),
+        };
+        right = right.saturating_sub(8);
+        let slot = Rect::new(right, buttons.y, 8, 1);
+        frame.render_widget(Line::styled(text, style), slot);
+        geometry.hits.push((slot, Hit::Confirm(choice)));
+        right = right.saturating_sub(1);
+    }
 }
 
-fn confirm_buttons(confirm: &ConfirmDialog, ink: &Ink) -> Line<'static> {
-    let delete_style = if confirm.confirmed() {
-        Style::new().bg(ink.danger).fg(ink.canvas).bold()
-    } else {
-        Style::new().bg(ink.chip_fill).fg(ink.text_secondary)
-    };
-    let cancel_style = if confirm.confirmed() {
-        Style::new().bg(ink.chip_fill).fg(ink.text_secondary)
-    } else {
-        Style::new().bg(ink.accent).fg(ink.on_accent).bold()
-    };
-    Line::from(vec![
-        Span::styled("  [ Delete ]  ", delete_style),
-        Span::raw("  "),
-        Span::styled("  [ Cancel ]  ", cancel_style),
-    ])
-}
-
-pub(super) fn prompt(frame: &mut Frame<'_>, prompt: &TextPrompt, ink: &Ink) {
-    let height = if prompt.error.is_some() { 9 } else { 8 };
-    let area = modal_area(frame, 72, height);
-    if area.width < 4 || area.height < 4 {
+pub(super) fn prompt(
+    frame: &mut Frame<'_>,
+    prompt: &TextPrompt,
+    ink: &Ink,
+    geometry: &mut Geometry,
+) {
+    let rows = if prompt.error.is_some() { 3 } else { 1 };
+    let Some(area) = panel::open(frame, prompt.title, panel::NARROW, rows, ink, geometry) else {
         return;
-    }
-    let block = modal_block(prompt.title, ink);
-    let inner = block.inner(area).inner(Margin::new(2, 1));
-    if inner.width == 0 || inner.height < 4 {
-        return;
-    }
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    label(frame, row(inner, 0), Line::from(prompt.hint).fg(ink.muted));
-    let input_slot = row(inner, 1);
-    frame.render_widget(Block::new().bg(ink.surface_recessed), input_slot);
+    };
     let text = prompt.input.text();
-    let cursor = prompt.input.cursor().min(text.len());
-    let before = text.get(..cursor).unwrap_or_default();
-    let after = text.get(cursor..).unwrap_or_default();
-    let input = Line::from(vec![
-        Span::styled(before.to_owned(), Style::new().fg(ink.text_strong)),
-        Span::styled("▌", Style::new().fg(ink.accent_text)),
-        Span::styled(after.to_owned(), Style::new().fg(ink.text_strong)),
-    ]);
-    label(frame, input_slot, input);
+    let (before, after) = text.split_at(prompt.input.cursor().min(text.len()));
+    // Keep the caret in view when the text outgrows the field.
+    let field = panel::field(before, after, prompt.hint, ink);
+    let caret = u16::try_from(Line::from(before).width()).unwrap_or(u16::MAX);
+    let scroll = caret.saturating_sub(area.width.saturating_sub(1));
+    frame.render_widget(Paragraph::new(field).scroll((0, scroll)), row(area, 0));
     if let Some(error) = &prompt.error {
         label(
             frame,
-            row(inner, 2),
-            Line::from(vec![
-                Span::styled("! ", Style::new().fg(ink.danger).bold()),
-                Span::styled(error.clone(), Style::new().fg(ink.danger)),
-            ]),
+            row(area, 2),
+            Line::from(error.as_str()).fg(ink.danger),
         );
     }
-    label(
-        frame,
-        row(inner, inner.height.saturating_sub(1)),
-        Line::from("Enter accept    Esc cancel").fg(ink.muted),
-    );
 }
 
 #[cfg(test)]

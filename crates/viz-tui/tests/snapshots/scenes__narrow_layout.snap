@@ -1,34 +1,34 @@
 ---
 source: crates/viz-tui/tests/scenes.rs
-expression: "scene(92, 30, None)"
+expression: "scene(92, 30, [])"
 ---
-  viz  ▌ @local  ! Refactor session … │ @studio    Peer review reso… Ready  │  ● 2/2 online
-────────────────────────────────────────────────────────────────────────────────────────────
+ ● Refactor session resolver @…  ● Peer review resolver @studio
 
-  ☑ extract parser
-  ☐ wire executor
+     ▣ 199ms
 
-  ▎ ▸ ❯ Bash  Run tests                                                             ✓ done
-  ▎ $ cargo test -p viz-server --lib
-  ▎ running 14 tests
-  ▎ test result: ok. 14 passed; 0 failed
+  ┃
+  ┃  Run the migration check
+  ┃
 
-  ▎ ↳ Extract parser state machine  @thr_00000002                              ✓ completed
-  ▎ Parser state machine extracted with tests passing.
+  ┃
+  ┃  harness exited with status 1
+  ┃
 
-  ▌ Run the migration check  ·  failed
+     ▣ 10ms · failed
 
-  ! harness exited with status 1
+  ┃
+  ┃  Continue with resolver wiring
+  ┃
 
-  ▌ Continue with resolver wiring
+     + Thought: Next I will wire the actor to the extracted state machine.
 
-  ▸ · Next I will wire the actor to the extracted state machine.
+     I'm wiring the actor into the resolver and checking the event loop.
 
-  I'm wiring the actor into the resolver and checking the event loop.▌
-  ╭ Steer ───────────────────────────────────────────────────────────────────────────────╮
-  │ ? Question waiting — press Alt+Q to answer                                           │
-  │  Answer the question above, or type a follow-up…                                     │
-  │ claude · claude-opus-4 · high   Ready                   Enter  steer   Ctrl+P    F1  │
-  ╰──────────────────────────────────────────────────────────────────────────────────────╯
-
- @local  viz / refactor-session-resolver  │  Composer       ^B Sidebar  ^] Context  ^Q Quit
+  ┃
+  ┃  How should the resolver handle a cancelled turn during steering?    enter to answer
+  ┃
+  ┃  Steer…
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                     ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

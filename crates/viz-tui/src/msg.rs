@@ -85,6 +85,14 @@ pub enum Msg {
         env: EnvId,
         result: Result<(), String>,
     },
+    /// Typed completion for one thinking-level discovery. The levels
+    /// themselves arrive with the pushed catalog.
+    ThinkingDiscovered {
+        env: EnvId,
+        harness: String,
+        model: String,
+        result: Result<(), String>,
+    },
     /// Typed completion for one full-text search request.
     SearchResults {
         request_id: u64,

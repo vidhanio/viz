@@ -125,4 +125,24 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             Done::Msg(Msg::HarnessesRefreshed { env, result })
         });
     }
+
+    pub(super) fn discover_thinking(&mut self, env: EnvId, harness: String, model: String) {
+        let client = self.fleet.client(&env);
+        self.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .discover_thinking(harness.clone(), model.clone())
+                    .await
+                    .map(|_catalog| ())
+                    .map_err(|error| error.to_string()),
+                None => Err(format!("unknown environment {env}")),
+            };
+            Done::Msg(Msg::ThinkingDiscovered {
+                env,
+                harness,
+                model,
+                result,
+            })
+        });
+    }
 }

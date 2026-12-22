@@ -51,7 +51,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             }
             Err(error) => {
                 let _removed = self.pending_steers.remove(key);
-                self.app.notice = format!("steer status unknown: {error}");
+                self.app.notice = format!("Steer may not have gone through: {error}");
             }
         }
     }

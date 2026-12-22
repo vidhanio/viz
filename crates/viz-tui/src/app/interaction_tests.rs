@@ -17,7 +17,7 @@ use crate::{
     Effect, Msg,
     attach::AttachmentMeta,
     dialog::Dialog,
-    pickers::{NewThreadSettings, PickerAction},
+    pickers::{CatalogDialog, NewThreadSettings, PickerAction},
     popup::InlinePopup,
 };
 
@@ -121,17 +121,17 @@ fn slash_enter_dispatches_local_commands_and_passes_harness_commands() {
     assert!(matches!(app.popup.as_ref(), Some(InlinePopup::Slash(_))));
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
     assert!(effects.is_empty());
-    let Some(Dialog::Catalog(select)) = app.dialogs.top() else {
+    let Some(Dialog::Catalog(CatalogDialog { select, .. })) = app.dialogs.top() else {
         panic!("model picker dialog");
     };
-    assert_eq!(select.title(), "Choose model");
+    assert_eq!(select.title(), "Switch model");
     assert!(select.visible().any(|item| item.label == "Claude Opus 4"));
     assert!(select.visible().any(|item| item.label == "Claude Sonnet 4"));
     let _ignored = app.reduce(key(Code::Esc, Mods::NONE), &fixture.fleet);
 
     app.set_composer("/thinking", 9);
     let _effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
-    let Some(Dialog::Catalog(select)) = app.dialogs.top() else {
+    let Some(Dialog::Catalog(CatalogDialog { select, .. })) = app.dialogs.top() else {
         panic!("thinking picker dialog");
     };
     assert_eq!(select.title(), "Thinking level");
@@ -154,7 +154,7 @@ fn slash_enter_dispatches_local_commands_and_passes_harness_commands() {
     app.set_composer("/attach", 7);
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
     assert!(effects.is_empty());
-    assert!(app.notice.contains("usage /attach <path>"));
+    assert!(app.notice.contains("/attach needs a path"));
 
     app.set_composer("/new fix the build", 18);
     let persisted = app.persisted_text.clone();
@@ -174,22 +174,7 @@ fn slash_enter_dispatches_local_commands_and_passes_harness_commands() {
         },
         &fixture.fleet,
     );
-    assert!(app.notice.contains("new thread: launch failed"));
-
-    let (empty_fixture, mut empty) = {
-        let fixture = Fixture::new();
-        let app = App::new(
-            fixture.local_env.clone(),
-            &Scheme::default_for(Appearance::Dark),
-        );
-        (fixture, app)
-    };
-    empty.set_composer("/new", 4);
-    let effects = empty.reduce(key(Code::Enter, Mods::NONE), &empty_fixture.fleet);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::CreateEmptyThread(env)] if *env == empty_fixture.local_env
-    ));
+    assert!(app.notice.contains("Couldn't start thread: launch failed"));
 
     app.set_composer("/compact now", 12);
     let _saved = app.reduce(paste(""), &fixture.fleet);
@@ -214,7 +199,7 @@ fn detach_command_handles_single_multiple_name_index_and_picker() {
     );
     app.set_composer("/detach", 7);
     let _effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
-    let Some(Dialog::Catalog(select)) = app.dialogs.top() else {
+    let Some(Dialog::Catalog(CatalogDialog { select, .. })) = app.dialogs.top() else {
         panic!("detach picker");
     };
     assert_eq!(select.title(), "Remove attachment");
@@ -245,7 +230,7 @@ fn detach_command_handles_single_multiple_name_index_and_picker() {
     app.set_composer("/detach missing", 15);
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
     assert!(effects.is_empty());
-    assert!(app.notice.contains("detach: no attachment matches"));
+    assert!(app.notice.contains("No attachment matches"));
 
     let _ignored = app.reduce(
         Msg::DraftAttachments(vec![meta("only.png")]),
@@ -394,6 +379,11 @@ fn attachment_only_drafts_submit_and_chips_detach_through_pointer_hits() {
         app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet)
             .is_empty()
     );
+    assert!(
+        matches!(app.dialogs.top(), Some(Dialog::Form(_))),
+        "enter on an empty prompt answers the waiting question"
+    );
+    let (fixture, mut app) = fixture_app();
     let meta = AttachmentMeta {
         name: "shot.png".into(),
         mime: "image/png".into(),
@@ -447,10 +437,7 @@ fn attachment_only_drafts_submit_and_chips_detach_through_pointer_hits() {
         .iter()
         .map(ratatui::buffer::Cell::symbol)
         .collect();
-    assert!(
-        rendered.contains("📎") && rendered.contains("shot.png · 12 KB"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("shot.png 12 KB"), "{rendered}");
     let (rect, _) = geometry
         .hits
         .iter()
@@ -483,6 +470,7 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
     let effects = app.dispatch_picker_action(
         PickerAction::ChooseModel {
             target: active.clone(),
+            harness: "claude".into(),
             model: Some("claude-sonnet-4".into()),
         },
         &fixture.fleet,
@@ -532,9 +520,10 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
     ));
 
     let effects = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
+        PickerAction::ChooseModel {
             target: active.clone(),
             harness: "codex".into(),
+            model: None,
         },
         &fixture.fleet,
     );
@@ -542,33 +531,32 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
         effects.is_empty(),
         "busy active thread blocks harness switch"
     );
-    assert!(app.notice.contains("cannot switch harness"));
+    assert!(app.notice.contains("Can't switch harness"));
 
     let effects = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
+        PickerAction::ChooseModel {
             target: active,
             harness: "dsh".into(),
+            model: None,
         },
         &fixture.fleet,
     );
     assert!(effects.is_empty());
-    assert!(app.notice.contains("unavailable"));
+    assert!(app.notice.contains("Unavailable"));
 
     let new_target = DraftTarget::New(fixture.local_env.clone());
     let effects = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
-            target: new_target.clone(),
-            harness: "claude".into(),
-        },
-        &fixture.fleet,
-    );
-    assert!(effects.is_empty());
-    let _ignored = app.dispatch_picker_action(
         PickerAction::ChooseModel {
             target: new_target.clone(),
+            harness: "claude".into(),
             model: Some("claude-opus-4".into()),
         },
         &fixture.fleet,
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::UpdateThread { .. }))
     );
     let _ignored = app.dispatch_picker_action(
         PickerAction::ChooseThinking {
@@ -585,10 +573,11 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
         },
         &fixture.fleet,
     );
-    let pending = app.pending_new_settings(&fixture.local_env);
-    assert!(
-        pending.harness.is_none(),
-        "reselecting the effective default harness preserves pending settings"
+    let pending = &app.new_settings[&fixture.local_env];
+    assert_eq!(
+        pending.harness.as_deref(),
+        Some("claude"),
+        "a chosen model pins its harness"
     );
     assert_eq!(pending.model.as_deref(), Some("claude-opus-4"));
     assert_eq!(pending.thinking.as_deref(), Some("high"));
@@ -599,22 +588,24 @@ fn picker_actions_validate_and_update_active_and_new_draft_targets() {
     let _ignored = app.dispatch_picker_action(
         PickerAction::ChooseModel {
             target: new_target.clone(),
+            harness: "claude".into(),
             model: Some("missing-model".into()),
         },
         &fixture.fleet,
     );
-    let pending = app.pending_new_settings(&fixture.local_env);
+    let pending = &app.new_settings[&fixture.local_env];
     assert!(pending.thinking.is_none(), "incompatible thinking reset");
     let _ignored = app.dispatch_picker_action(
-        PickerAction::ChooseHarness {
+        PickerAction::ChooseModel {
             target: new_target,
             harness: "codex".into(),
+            model: None,
         },
         &fixture.fleet,
     );
-    let pending = app.pending_new_settings(&fixture.local_env);
+    let pending = &app.new_settings[&fixture.local_env];
     assert_eq!(
-        pending,
+        *pending,
         NewThreadSettings {
             harness: Some("codex".into()),
             ..NewThreadSettings::default()

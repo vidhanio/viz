@@ -1,0 +1,34 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: "render_synced(&mut app, &fixture, 130, 40)"
+---
+
+
+
+
+
+
+
+
+
+
+
+
+                                                            █ █ ▀ ▀▀█
+                                                            █ █ █ ▄▀
+                                                             ▀  ▀ ▀▀▀
+
+
+                           ┃
+                           ┃  Ask anything…
+                           ┃
+                           ┃  Claude Opus 4  Claude Code
+                           ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                           ~/work/viz  @local                                          ctrl+p commands
+
+
+                             ●  Refactor session resolver                                 viz @local
+                             ●  Document context panel                                  notes @local
+                             ●  Fix flaky steering test                                   viz @local
+                             ·  Studio deployment                                      infra @studio
+                             ●  Maya                                                     maya @local

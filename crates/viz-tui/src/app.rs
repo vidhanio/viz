@@ -54,6 +54,17 @@ pub enum Focus {
     Context,
 }
 
+/// A key that changes what the next one means.
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Armed {
+    #[default]
+    None,
+    /// `ctrl+x` was typed; the next key names a command.
+    Leader,
+    /// Esc was typed on a working thread; a second one interrupts it.
+    Interrupt,
+}
+
 #[derive(Debug, Clone)]
 pub enum Hit {
     Open(ThreadKey),
@@ -66,6 +77,12 @@ pub enum Hit {
     Composer,
     Question,
     Confirm(ConfirmChoice),
+    Run(Command),
+    /// Everything behind an open dialog.
+    Backdrop,
+    /// The dialog panel itself, which swallows clicks.
+    Dialog,
+    CloseDialog,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -84,6 +101,9 @@ pub struct App {
     pub(crate) appearance: Appearance,
     pub(crate) composer: TextArea<'static>,
     pub(crate) dialogs: DialogStack,
+    pub(crate) armed: Armed,
+    /// Animation frame counter, advanced only while something is running.
+    pub(crate) frame: usize,
     pub(crate) sidebar: Sidebar,
     pub(crate) focus: Focus,
     pub(crate) context: DockPreference,
@@ -94,7 +114,11 @@ pub struct App {
     pub(crate) notice: String,
     suppressed: BTreeSet<(ThreadKey, String)>,
     in_flight: BTreeSet<ThreadKey>,
-    launching: Option<LaunchOrigin>,
+    pub(crate) launching: Option<LaunchOrigin>,
+    /// Threads whose prompt goes out once their settings are applied.
+    pub(crate) queued_sends: BTreeSet<ThreadKey>,
+    /// Directory the next thread in an environment starts in.
+    pub(crate) new_cwds: BTreeMap<EnvId, String>,
     pub(crate) steering: BTreeMap<ThreadKey, TurnId>,
     pub(crate) expanded: BTreeMap<ThreadKey, BTreeSet<EntryId>>,
     pub(crate) selected_entry: Option<EntryId>,
@@ -131,6 +155,8 @@ impl App {
             tabs: Tabs::new(),
             composer: TextArea::default(),
             dialogs: DialogStack::default(),
+            armed: Armed::None,
+            frame: 0,
             sidebar: Sidebar::default(),
             focus: Focus::Composer,
             context: DockPreference::Auto,
@@ -142,6 +168,8 @@ impl App {
             suppressed: BTreeSet::new(),
             in_flight: BTreeSet::new(),
             launching: None,
+            queued_sends: BTreeSet::new(),
+            new_cwds: BTreeMap::new(),
             steering: BTreeMap::new(),
             expanded: BTreeMap::new(),
             selected_entry: None,
@@ -207,7 +235,11 @@ impl App {
     fn restore(&mut self, text: &str) {
         let mut area = TextArea::default();
         area.set_cursor_line_style(Style::default());
-        area.set_cursor_style(Style::new().bg(self.roles.accent).fg(self.roles.on_accent));
+        area.set_cursor_style(
+            Style::new()
+                .bg(self.roles.text_strong)
+                .fg(self.roles.canvas),
+        );
         area.set_selection_style(Style::new().bg(self.roles.selected));
         area.set_placeholder_style(Style::new().fg(self.roles.muted));
         area.set_wrap_mode(WrapMode::Word);
@@ -234,6 +266,12 @@ impl App {
         self.reap_steering(fleet);
         self.sync_form(fleet);
         self.clamp_sidebar_index(fleet);
+        self.refresh_catalog_dialog(fleet);
+    }
+
+    /// Whether anything on screen moves right now.
+    pub(crate) fn animating(&self, fleet: &FleetState) -> bool {
+        self.launching.is_some() || self.busy(fleet) || self.dialogs.loading()
     }
 
     fn clamp_sidebar_index(&mut self, fleet: &FleetState) {
@@ -331,12 +369,7 @@ impl App {
                 }
                 let sidebar_hidden = self.focus == Focus::Sidebar
                     && geometry.area.width >= 110
-                    && !crate::view::dock_visible(
-                        geometry.area.width,
-                        self.context,
-                        self.sidebar_dock,
-                    )
-                    .0;
+                    && !self.docks().visible(geometry.area.width).0;
                 if sidebar_hidden {
                     let context_visible =
                         geometry.context_rect.width > 0 && geometry.context_rect.height > 0;
@@ -430,9 +463,15 @@ impl App {
             } => self.mention_files_loaded(request_id, &env, &root, &query, result, fleet),
             Msg::ThreadUpdated { key, result } => return self.thread_updated(&key, result),
             Msg::HarnessesRefreshed { env, result } => match result {
-                Ok(()) => self.notice = format!("catalog refreshed · @{env}"),
-                Err(error) => self.notice = format!("catalog refresh: {error}"),
+                Ok(()) => self.notice = "Models refreshed".into(),
+                Err(error) => self.notice = format!("Couldn't refresh models on @{env}: {error}"),
             },
+            Msg::ThinkingDiscovered {
+                env,
+                harness,
+                model,
+                result,
+            } => self.thinking_discovered(&env, &harness, &model, result, fleet),
             msg @ (Msg::SearchResults { .. }
             | Msg::UsageRefreshed { .. }
             | Msg::MetadataUpdated { .. }
@@ -516,7 +555,7 @@ impl App {
                 {
                     form.fail(error.clone());
                 }
-                self.notice = format!("answer: {error}");
+                self.notice = format!("Couldn't answer: {error}");
             }
         }
         vec![]
@@ -527,12 +566,9 @@ impl App {
         match outcome {
             Ok(SendOutcome::Steering { turn_id }) => {
                 self.steering.insert(key.clone(), turn_id);
-                if self.active() == Some(key) {
-                    self.notice = "◆ Steering current turn".into();
-                }
             }
             Ok(SendOutcome::Started(_)) => {}
-            Err(error) => self.notice = format!("send failed: {error}"),
+            Err(error) => self.notice = format!("Couldn't send: {error}"),
         }
         vec![]
     }
@@ -595,13 +631,58 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
+        let armed = std::mem::take(&mut self.armed);
         if key.code == Code::Char('q') && key.modifiers == Mods::CONTROL {
             return vec![Effect::Quit];
         }
+        let cancel = key.code == Code::Char('c') && key.modifiers == Mods::CONTROL;
         if self.dialogs.top().is_some() {
+            let key = if cancel {
+                KeyEvent::new(Code::Esc, Mods::NONE)
+            } else {
+                key
+            };
             return self.dialog_key(key, fleet);
         }
-        self.workspace_key(key, fleet)
+        if armed == Armed::Leader {
+            return keymap::lookup_leader(key)
+                .map_or_else(Vec::new, |command| self.keyed_command(command, fleet));
+        }
+        if keymap::is_leader(key) {
+            self.armed = Armed::Leader;
+            return vec![];
+        }
+        if cancel {
+            return self.clear_or_quit(fleet);
+        }
+        self.workspace_key(key, armed, fleet)
+    }
+
+    /// Clears the prompt, or leaves when there is nothing to clear.
+    fn clear_or_quit(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        if self.composer_text().is_empty() {
+            return vec![Effect::Quit];
+        }
+        if self.command_base.is_some() {
+            return self.restore_after_local_command();
+        }
+        self.set_composer("", 0);
+        self.composer_changed(fleet)
+    }
+
+    /// Runs a command typed as a shortcut. A focused narrow drawer covers the
+    /// chat, so only panel toggles and quitting reach past it.
+    fn keyed_command(&mut self, command: Command, fleet: &FleetState) -> Vec<Effect> {
+        let covered = self.geometry.area.width < 110 && self.focus != Focus::Composer;
+        if covered
+            && !matches!(
+                command,
+                Command::Shared(Action::ToggleSidebar | Action::ToggleContextPanel | Action::Quit)
+            )
+        {
+            return vec![];
+        }
+        self.command(command, fleet)
     }
 
     #[expect(
@@ -612,7 +693,7 @@ impl App {
         clippy::too_many_lines,
         reason = "workspace key dispatch covers popup, focus, command bindings, and sidebar input"
     )]
-    fn workspace_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
+    fn workspace_key(&mut self, key: KeyEvent, armed: Armed, fleet: &FleetState) -> Vec<Effect> {
         if self.focus == Focus::Composer
             && key.code == Code::Esc
             && key.modifiers == Mods::NONE
@@ -641,18 +722,14 @@ impl App {
             return vec![];
         }
         if let Some(command) = keymap::lookup(key) {
-            if self.geometry.area.width < 110
-                && self.focus != Focus::Composer
-                && !matches!(
-                    command,
-                    Command::Shared(
-                        Action::ToggleSidebar | Action::ToggleContextPanel | Action::Quit
-                    )
-                )
+            if command == Command::Shared(Action::StopTurn)
+                && armed != Armed::Interrupt
+                && self.busy(fleet)
             {
+                self.armed = Armed::Interrupt;
                 return vec![];
             }
-            return self.command(command, fleet);
+            return self.keyed_command(command, fleet);
         }
         match self.focus {
             Focus::Composer => return self.composer_input_key(key, fleet),

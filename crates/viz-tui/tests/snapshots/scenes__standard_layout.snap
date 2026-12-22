@@ -1,44 +1,44 @@
 ---
 source: crates/viz-tui/tests/scenes.rs
-expression: "scene(130, 40, None)"
+expression: "scene(130, 40, [])"
 ---
-  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │     let note = "idle";                                                                       │
-                             │  │     // choose next transition                                                                │
- ⌄ @local ?1 ●2 •2           │  │     match state {                                                                            │
- BOTS                        │  │         State::Idle => Action::Wait,                                                         │
-  • Maya                     │  │         _ => Action::Step,                                                                   │
- REPOSITORIES                │  │     }                                                                                        │
- ⌄ viz ?1 ●2                 │  │ }                                                                                            │
-  ? Refactor session resolver│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
-   ├● @studio Peer review re…│
-   └· Extract parser state m…│  │ Keep the transition table pure.
-     └· Write parser tests   │
-  ● Fix flaky steering test  │  ☑ extract parser
- ⌄ rune                      │  ☐ wire executor
- ⌄ notes •1                  │
-  • Document context panel   │  ▎ ▸ ❯ Bash  Run tests                                                                     ✓ done
- ⌄ @studio                   │  ▎ $ cargo test -p viz-server --lib
- REPOSITORIES                │  ▎ running 14 tests
- ⌄ infra                     │  ▎ test result: ok. 14 passed; 0 failed
-  · Studio deployment        │
-                             │  ▎ ↳ Extract parser state machine  @thr_00000002                                      ✓ completed
-                             │  ▎ Parser state machine extracted with tests passing.
-                             │
-                             │  ▌ Run the migration check  ·  failed
-                             │
-                             │  ! harness exited with status 1
-                             │
-                             │  ▌ Continue with resolver wiring
-                             │
-                             │  ▸ · Next I will wire the actor to the extracted state machine.
-                             │
-                             │  I'm wiring the actor into the resolver and checking the event loop.▌
-                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │ ? Question waiting — press Alt+Q to answer                                                   │
-                             │  │  Answer the question above, or type a follow-up…                                             │
-                             │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
-                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
-                             │
- @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+  ┃
+  ┃  # Run tests                                                                          Refactor session resolver
+  ┃  $ cargo test -p viz-server --lib
+  ┃                                                                                       Context
+  ┃  running 14 tests                                                                     96.0k tokens
+  ┃  test result: ok. 14 passed; 0 failed                                                 48% used
+  ┃                                                                                       $0.42 spent
+
+     ◉ Extract parser state machine                                                       Todo
+       ↳ Parser state machine extracted with tests passing.                               [✓] Inspect the resolver
+                                                                                          [•] Extract the pure state machine
+     ▣ 199ms                                                                              [ ] Add regression tests
+
+  ┃                                                                                       Subagents
+  ┃  Run the migration check                                                              ✓ Extract parser state machine
+  ┃                                                                                       ● Peer review resolver @studio
+
+  ┃
+  ┃  harness exited with status 1
+  ┃
+
+     ▣ 10ms · failed
+
+  ┃
+  ┃  Continue with resolver wiring
+  ┃
+
+     + Thought: Next I will wire the actor to the extracted state machine.
+
+     I'm wiring the actor into the resolver and checking the event loop.
+
+  ┃
+  ┃  How should the resolver handle a cancelled turn during steerin… enter to answer
+  ┃
+  ┃  Steer…
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                 ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

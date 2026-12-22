@@ -21,7 +21,7 @@ use std::{
 };
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::KeyCode;
 use support::{
     PATIENCE, Proxy, ProxySpec, TestDaemon, TuiHarness, load_drafts, proxy::ProxyMethod,
     seed_drafts, write_client_config,
@@ -75,7 +75,7 @@ async fn startup_cli_prompt_merges_draft_without_submitting_or_duplicating() -> 
     app.wait_frame(|frame| {
         frame.text.contains("cli prompt")
             && frame.text.contains("saved work")
-            && frame.text.contains("CLI prompt merged")
+            && frame.text.contains("Added to your saved draft")
     })
     .await;
     sleep(Duration::from_millis(150)).await;
@@ -101,7 +101,7 @@ async fn startup_cli_prompt_merges_draft_without_submitting_or_duplicating() -> 
         .wait_frame(|frame| {
             frame.text.contains("cli prompt")
                 && frame.text.contains("saved work")
-                && !frame.text.contains("CLI prompt merged")
+                && !frame.text.contains("Added to your saved draft")
         })
         .await;
     sleep(Duration::from_millis(150)).await;
@@ -219,14 +219,11 @@ async fn dropped_send_ack_and_unchanged_editor_preserve_turn_id() -> Result<()> 
             Ok(Ok(text.to_owned()))
         },
     );
-    app.wait_frame(|frame| {
-        frame.text.contains("Type a message…") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.type_text("retry once");
     app.key(KeyCode::Enter);
-    app.wait_text("send failed").await;
-    app.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    app.wait_text("Couldn't send").await;
+    app.leader('e');
     wait_until("unchanged editor invocation", || {
         let edits = Arc::clone(&edits);
         async move { edits.load(Ordering::SeqCst) == 1 }
@@ -245,8 +242,7 @@ async fn dropped_send_ack_and_unchanged_editor_preserve_turn_id() -> Result<()> 
     .await
     .expect("retry send reached the wire");
     daemon.wait_entry_text(&thread, "echo: retry once").await;
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     let prompts = daemon.prompt_texts(&thread).await;
     assert_eq!(prompts, vec!["retry once".to_owned()]);
     let turn_ids = send_turn_ids(&proxy.requests());
@@ -327,14 +323,11 @@ async fn dropped_launch_ack_and_unchanged_editor_preserve_launch_identity() -> R
             Ok(Ok(text.to_owned()))
         },
     );
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home()).await;
     app.type_text("launch once");
     app.key(KeyCode::Enter);
-    app.wait_text("new thread:").await;
-    app.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    app.wait_text("Couldn't start thread").await;
+    app.leader('e');
     wait_until("unchanged editor invocation", || {
         let edits = Arc::clone(&edits);
         async move { edits.load(Ordering::SeqCst) == 1 }
@@ -381,25 +374,22 @@ async fn dropped_launch_ack_with_attachment_edit_uses_fresh_identity() -> Result
     let attachment = daemon.work.join("launch-attach.txt");
     fs::write(&attachment, "attachment payload")?;
     let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 130, 40);
-    app.wait_frame(|frame| {
-        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
-    })
-    .await;
+    app.wait_frame(|frame| frame.home()).await;
     app.type_text("launch with attachment");
     app.key(KeyCode::Enter);
-    app.wait_text("new thread:").await;
+    app.wait_text("Couldn't start thread").await;
     wait_until("first dropped launch reached the wire", || {
         let proxy = &proxy;
         async move { launch_identities(&proxy.requests()).len() == 1 }
     })
     .await;
 
-    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.run_command("Attach file").await;
     app.wait_frame(|frame| frame.text.contains("/attach "))
         .await;
     app.type_text(&attachment.display().to_string());
     app.key(KeyCode::Enter);
-    app.wait_frame(|frame| frame.text.contains("📎") && frame.text.contains("launch-attach.txt"))
+    app.wait_frame(|frame| frame.text.contains("launch-attach.txt"))
         .await;
 
     app.key(KeyCode::Enter);
@@ -457,8 +447,7 @@ async fn edits_during_inflight_send_survive_revision_checked_ack() -> Result<()>
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     app.type_text("first");
     app.key(KeyCode::Enter);
     daemon.wait_prompts(&thread, 1).await;
@@ -523,21 +512,12 @@ async fn switching_env_and_thread_during_ack_preserves_newer_draft() -> Result<(
         130,
         40,
     );
-    app.wait_frame(|frame| {
-        frame.text.contains("LocalThread")
-            && frame.text.contains("StudioThread")
-            && frame.text.contains("Type a message…")
-    })
-    .await;
+    app.wait_frame(|frame| frame.text.contains("LocalThread") && frame.idle_thread())
+        .await;
     app.type_text("local first");
     app.key(KeyCode::Enter);
     local.wait_prompts(&local_thread, 1).await;
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.type_text("StudioThread");
-    app.wait_frame(|frame| frame.text.contains("matches")).await;
-    app.key(KeyCode::Enter);
+    app.open_thread("StudioThread").await;
     app.wait_frame(|frame| {
         frame.text.contains("studio draft") && frame.text.contains("StudioThread")
     })
@@ -596,13 +576,13 @@ async fn real_busy_steering_shows_live_badge_only_after_steer() -> Result<()> {
     );
     let frame = app
         .wait_frame(|frame| {
-            frame.text.contains("Steer the running turn…")
+            frame.text.contains("Steer…")
                 && frame.text.contains("Busy")
                 && frame.text.contains("Steer tool")
         })
         .await;
     assert!(
-        !frame.text.contains("◆ Steering"),
+        !frame.text.contains("steering"),
         "busy working turn must not claim live steering:\n{}",
         frame.text
     );
@@ -611,22 +591,13 @@ async fn real_busy_steering_shows_live_badge_only_after_steer() -> Result<()> {
         .wait_frame(|frame| frame.text.contains("steered prompt"))
         .await;
     assert!(
-        !typed.text.contains("◆ Steering"),
+        !typed.text.contains("steering"),
         "typing in a busy composer must not mark steering:\n{}",
         typed.text
     );
     app.key(KeyCode::Enter);
-    let steering = app
-        .wait_frame(|frame| frame.text.contains("◆ Steering"))
+    app.wait_frame(|frame| frame.text.contains("steering"))
         .await;
-    assert!(
-        steering
-            .text
-            .lines()
-            .any(|line| line.contains("◆") && line.contains("Busy")),
-        "sidebar thread is not marked steering:\n{}",
-        steering.text
-    );
     let detail = daemon
         .wait_thread(&thread, "live steering status", |detail| {
             detail.summary.status == viz_app::protocol::ThreadStatus::Steering
@@ -667,7 +638,8 @@ async fn closing_tab_while_open_in_flight_unsubscribes_stale_subscribe() -> Resu
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Raced")).await;
+    app.wait_frame(|frame| frame.text.contains("ctrl+p commands"))
+        .await;
     timeout(PATIENCE, async {
         loop {
             if proxy
@@ -682,9 +654,8 @@ async fn closing_tab_while_open_in_flight_unsubscribes_stale_subscribe() -> Resu
     })
     .await
     .expect("open reached the wire");
-    app.key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Start a thread"))
-        .await;
+    app.leader('w');
+    app.wait_frame(|frame| frame.home()).await;
     let _ignored = gate_tx.send(true);
     timeout(PATIENCE, async {
         loop {
@@ -704,8 +675,7 @@ async fn closing_tab_while_open_in_flight_unsubscribes_stale_subscribe() -> Resu
     .await
     .expect("stale open unsubscribed after close");
     app.wait_quiet().await;
-    assert!(app.snapshot().contains("Start a thread"));
-    assert!(app.snapshot().contains("New thread"));
+    assert!(app.snapshot().contains("Ask anything…"));
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())
@@ -754,12 +724,11 @@ async fn discarded_pending_steer_restores_prompt_to_composer_and_draft() -> Resu
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Steer…")).await;
     app.type_text("recover steer");
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        frame.text.contains("◆ Steering") && !frame.text.contains("recover steer")
+        frame.text.contains("steering") && !frame.text.contains("recover steer")
     })
     .await;
     daemon
@@ -767,6 +736,7 @@ async fn discarded_pending_steer_restores_prompt_to_composer_and_draft() -> Resu
             detail.summary.status == viz_app::protocol::ThreadStatus::Steering
         })
         .await;
+    app.key(KeyCode::Esc);
     app.key(KeyCode::Esc);
     daemon
         .wait_thread(&thread, "stopped idle", |detail| {
@@ -776,7 +746,7 @@ async fn discarded_pending_steer_restores_prompt_to_composer_and_draft() -> Resu
         .await;
     let restored = app
         .wait_frame(|frame| {
-            frame.text.contains("recover steer") && frame.text.contains("restored to draft")
+            frame.text.contains("recover steer") && frame.text.contains("back in the prompt")
         })
         .await;
     assert!(restored.text.contains("recover steer"));
@@ -821,17 +791,17 @@ async fn discarded_pending_steer_does_not_overwrite_newer_draft() -> Result<()> 
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Steer…")).await;
     app.type_text("recover steer");
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        frame.text.contains("◆ Steering") && !frame.text.contains("recover steer")
+        frame.text.contains("steering") && !frame.text.contains("recover steer")
     })
     .await;
     app.type_text("newer draft");
     app.wait_frame(|frame| frame.text.contains("newer draft"))
         .await;
+    app.key(KeyCode::Esc);
     app.key(KeyCode::Esc);
     daemon
         .wait_thread(&thread, "stopped idle", |detail| {
@@ -840,7 +810,7 @@ async fn discarded_pending_steer_does_not_overwrite_newer_draft() -> Result<()> 
         })
         .await;
     let frame = app
-        .wait_frame(|frame| frame.text.contains("newer draft kept"))
+        .wait_frame(|frame| frame.text.contains("newer draft is still here"))
         .await;
     assert!(frame.text.contains("newer draft"));
     assert!(!frame.text.contains("recover steer"), "{}", frame.text);
@@ -880,12 +850,11 @@ async fn closing_tab_during_pending_steer_preserves_capture_without_restore() ->
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Steer…")).await;
     app.type_text("tab close steer");
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        frame.text.contains("◆ Steering") && !frame.text.contains("tab close steer")
+        frame.text.contains("steering") && !frame.text.contains("tab close steer")
     })
     .await;
     daemon
@@ -893,12 +862,11 @@ async fn closing_tab_during_pending_steer_preserves_capture_without_restore() ->
             detail.summary.status == viz_app::protocol::ThreadStatus::Steering
         })
         .await;
-    app.key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Start a thread"))
-        .await;
+    app.leader('w');
+    app.wait_frame(|frame| frame.home()).await;
     sleep(Duration::from_millis(300)).await;
     assert!(
-        !app.snapshot().contains("restored to draft"),
+        !app.snapshot().contains("back in the prompt"),
         "closing a tab must not restore an unresolved steer"
     );
     assert_eq!(load_drafts(&client_config).text(&key), "");
@@ -907,17 +875,11 @@ async fn closing_tab_during_pending_steer_preserves_capture_without_restore() ->
     daemon
         .wait_entry_text(&thread, "echo: tab close steer")
         .await;
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
-        .await;
-    app.paste("SteerTabClose");
-    app.key(KeyCode::Enter);
+    app.open_thread("SteerTabClose").await;
     let frame = app
-        .wait_frame(|frame| {
-            !frame.text.contains("Command palette") && frame.text.contains("SteerTabClose")
-        })
+        .wait_frame(|frame| frame.text.contains("SteerTabClose"))
         .await;
-    assert!(!frame.text.contains("restored to draft"));
+    assert!(!frame.text.contains("back in the prompt"));
     assert_eq!(load_drafts(&client_config).text(&key), "");
     app.finish().await?;
     daemon.shutdown().await;
@@ -958,8 +920,7 @@ async fn disconnecting_during_pending_steer_preserves_capture_without_restore() 
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Steer…")).await;
     app.type_text("disconnect steer");
     app.key(KeyCode::Enter);
     timeout(PATIENCE, async {
@@ -983,7 +944,7 @@ async fn disconnecting_during_pending_steer_preserves_capture_without_restore() 
         .await;
     sleep(Duration::from_millis(500)).await;
     assert!(
-        !app.snapshot().contains("restored to draft"),
+        !app.snapshot().contains("back in the prompt"),
         "a transient disconnect must not restore an unresolved steer"
     );
     assert_eq!(load_drafts(&client_config).text(&key), "");
@@ -994,7 +955,7 @@ async fn disconnecting_during_pending_steer_preserves_capture_without_restore() 
         .await;
     app.wait_frame(|frame| frame.text.contains("echo: disconnect steer"))
         .await;
-    assert!(!app.snapshot().contains("restored to draft"));
+    assert!(!app.snapshot().contains("back in the prompt"));
     assert_eq!(load_drafts(&client_config).text(&key), "");
     app.finish().await?;
     daemon.shutdown().await;
@@ -1035,8 +996,7 @@ async fn reconnect_resumes_steer_watcher_and_recovers_discarded_prompt() -> Resu
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Steer…")).await;
     app.type_text("reconnect recover steer");
     app.key(KeyCode::Enter);
     timeout(PATIENCE, async {
@@ -1074,10 +1034,11 @@ async fn reconnect_resumes_steer_watcher_and_recovers_discarded_prompt() -> Resu
     .await
     .expect("reconnect must resume the steer watcher and resubscribe the thread");
     app.wait_quiet().await;
-    if !app.snapshot().contains("◆ Steering") {
-        app.wait_frame(|frame| frame.text.contains("◆ Steering"))
+    if !app.snapshot().contains("steering") {
+        app.wait_frame(|frame| frame.text.contains("steering"))
             .await;
     }
+    app.key(KeyCode::Esc);
     app.key(KeyCode::Esc);
     daemon
         .wait_thread(&thread, "stopped idle", |detail| {
@@ -1086,7 +1047,7 @@ async fn reconnect_resumes_steer_watcher_and_recovers_discarded_prompt() -> Resu
         })
         .await;
     app.wait_frame(|frame| {
-        frame.text.contains("reconnect recover steer") && frame.text.contains("restored to draft")
+        frame.text.contains("reconnect recover steer") && frame.text.contains("back in the prompt")
     })
     .await;
     wait_draft_text(&client_config, &key, "reconnect recover steer").await;
@@ -1134,12 +1095,11 @@ async fn discarded_steer_error_surfaces_in_notice_and_restores_draft() -> Result
         190,
         44,
     );
-    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Steer…")).await;
     app.type_text("auth blocked steer");
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        frame.text.contains("◆ Steering") && !frame.text.contains("auth blocked steer")
+        frame.text.contains("steering") && !frame.text.contains("auth blocked steer")
     })
     .await;
     daemon
@@ -1159,7 +1119,7 @@ async fn discarded_steer_error_surfaces_in_notice_and_restores_draft() -> Result
     let frame = app
         .wait_frame(|frame| {
             frame.text.contains("auth blocked steer")
-                && frame.text.contains("could not start steer turn")
+                && frame.text.contains("Steer didn't go through")
                 && frame.text.contains("Authentication required")
         })
         .await;
@@ -1205,12 +1165,11 @@ async fn daemon_restart_discards_pending_steer_and_restores_draft() -> Result<()
         130,
         40,
     );
-    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
-        .await;
+    app.wait_frame(|frame| frame.text.contains("Steer…")).await;
     app.type_text("restart recover steer");
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        frame.text.contains("◆ Steering") && !frame.text.contains("restart recover steer")
+        frame.text.contains("steering") && !frame.text.contains("restart recover steer")
     })
     .await;
     daemon
@@ -1222,7 +1181,8 @@ async fn daemon_restart_discards_pending_steer_and_restores_draft() -> Result<()
     daemon.wait_connected().await;
     let frame = app
         .wait_frame(|frame| {
-            frame.text.contains("restart recover steer") && frame.text.contains("restored to draft")
+            frame.text.contains("restart recover steer")
+                && frame.text.contains("back in the prompt")
         })
         .await;
     assert!(frame.text.contains("restart recover steer"));
@@ -1253,16 +1213,13 @@ async fn offline_startup_reconnect_closes_missing_pending_tab() -> Result<()> {
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| frame.idle_thread()).await;
     let _proxy = Proxy::start(&daemon.socket, root.path(), ProxySpec::default());
     let frame = app
-        .wait_frame(|frame| {
-            frame.text.contains("no longer exists") && frame.text.contains("Start a thread")
-        })
+        .wait_frame(|frame| frame.text.contains("is gone") && frame.home())
         .await;
-    assert!(frame.text.contains("Start a thread"));
-    assert!(!frame.text.contains("Type a message…"));
+    assert!(frame.home());
+    assert!(!frame.idle_thread());
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())
@@ -1304,7 +1261,7 @@ async fn reopen_after_failed_recovery_resubscribe_reloads_unloaded_tab() -> Resu
     app.paste("trigger reconnect");
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| {
-        frame.text.contains("resubscribing thread") && !frame.text.contains("loaded prompt")
+        frame.text.contains("Couldn't open thread") && !frame.text.contains("loaded prompt")
     })
     .await;
     assert!(
@@ -1317,17 +1274,9 @@ async fn reopen_after_failed_recovery_resubscribe_reloads_unloaded_tab() -> Resu
         "recovery must attempt a resubscribe"
     );
 
-    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.wait_frame(|frame| frame.text.contains("Command palette"))
+    app.open_thread("UnloadedRecover").await;
+    app.wait_frame(|frame| frame.text.contains("loaded prompt"))
         .await;
-    app.paste("UnloadedRecover");
-    app.wait_frame(|frame| frame.text.contains("UnloadedRecover"))
-        .await;
-    app.key(KeyCode::Enter);
-    app.wait_frame(|frame| {
-        frame.text.contains("loaded prompt") && !frame.text.contains("Command palette")
-    })
-    .await;
     assert!(
         proxy
             .requests()

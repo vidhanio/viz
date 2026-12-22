@@ -22,6 +22,7 @@ use crate::{
     Effect, Geometry, Msg,
     dialog::{Dialog, SearchHitRow},
     effect::MetadataChange,
+    tests::leader,
 };
 
 fn fixture_app() -> (Fixture, App) {
@@ -145,7 +146,7 @@ mod more;
 #[test]
 fn search_request_ids_drop_stale_results_and_jump_focuses_entry() {
     let (fixture, mut app) = fixture_app();
-    let _ignored = app.reduce(key(Code::Char('f'), Mods::CONTROL), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Char('f'), &fixture.fleet);
     assert!(matches!(app.dialogs.top(), Some(Dialog::Search(_))));
     let first = app.reduce(paste("resolver"), &fixture.fleet);
     let (first_id, query, envs) = search_effect(&first);
@@ -266,7 +267,7 @@ fn search_can_jump_to_another_environment_and_load_history() {
     let mut workspace = viz_app::Workspace::from_snapshot(snapshot);
     workspace.insert_view(thread_id, view);
     env.workspace = workspace;
-    let _ignored = app.reduce(key(Code::Char('f'), Mods::CONTROL), &fleet);
+    let _ignored = leader(&mut app, Code::Char('f'), &fleet);
     let effects = app.reduce(paste("peer"), &fleet);
     let (request_id, _, _) = search_effect(&effects);
     let entry_id = EntryId::parse("ent_01900000-0000-7000-8000-000000000099").expect("entry id");
@@ -320,7 +321,7 @@ fn rename_rejects_empty_and_unchanged_without_touching_drafts() {
     let effects = app.reduce(press(Code::Enter), &fixture.fleet);
     assert!(effects.is_empty());
     assert!(app.dialogs.top().is_none());
-    assert_eq!(app.notice, "rename: title unchanged");
+    assert_eq!(app.notice, "");
     assert_eq!(app.composer_text(), "draft stays");
 
     let _ignored = app.action(Action::RenameThread, &fixture.fleet);
@@ -351,7 +352,7 @@ fn rename_rejects_empty_and_unchanged_without_touching_drafts() {
         },
         &fixture.fleet,
     );
-    assert_eq!(app.notice, "thread renamed");
+    assert_eq!(app.notice, "", "the new title says enough");
 }
 
 #[test]
@@ -380,13 +381,13 @@ fn archive_unarchive_unread_and_delete_confirmation_state_machines() {
         &fixture.fleet,
     );
     assert!(app.tabs.is_empty(), "archiving closes the tab");
-    assert_eq!(app.notice, "thread archived");
+    assert_eq!(app.notice, "Archived");
     assert!(
         effects
             .iter()
             .any(|effect| matches!(effect, Effect::Close(_)))
     );
-    let _ignored = app.reduce(key(Code::Char('x'), Mods::ALT), &fixture.fleet);
+    let _ignored = app.command(crate::keymap::Command::ToggleArchived, &fixture.fleet);
     assert!(app.sidebar.show_archived);
     let shown = app.sidebar.rows(&fixture.fleet, &app.steering);
     assert!(
@@ -434,7 +435,7 @@ fn archive_unarchive_unread_and_delete_confirmation_state_machines() {
         },
         &archived_fleet,
     );
-    assert_eq!(archived_app.notice, "thread unarchived");
+    assert_eq!(archived_app.notice, "Unarchived");
 
     let mut unread_app = App::new(
         fixture.local_env.clone(),
@@ -463,7 +464,7 @@ fn archive_unarchive_unread_and_delete_confirmation_state_machines() {
         },
         &fixture.fleet,
     );
-    assert_eq!(unread_app.notice, "marked unread");
+    assert_eq!(unread_app.notice, "Marked unread");
     // Refresh never auto-clears a manually marked unread thread.
     assert!(
         !unread_app
@@ -518,7 +519,7 @@ fn archive_unarchive_unread_and_delete_confirmation_state_machines() {
                 .is_none_or(|restore| draft < restore)),
         "draft is cleared before restore: {effects:?}"
     );
-    assert!(delete_app.notice.contains("worktree removed"));
+    assert!(delete_app.notice.contains("Deleted with its worktree"));
 }
 
 #[test]
@@ -577,7 +578,7 @@ fn opening_unread_thread_auto_marks_read_without_clobbering_manual_unread() {
         },
         &read_fleet,
     );
-    assert_eq!(app.notice, "marked unread");
+    assert_eq!(app.notice, "Marked unread");
     assert!(app.reduce(Msg::Refresh, &read_fleet).is_empty());
 }
 
@@ -656,7 +657,7 @@ fn failed_auto_read_rpc_does_not_retrigger_on_refresh() {
         },
         &fixture.fleet,
     );
-    assert!(app.notice.contains("unread: injected offline failure"));
+    assert!(app.notice.contains("injected offline failure"));
     assert_eq!(
         app.read_intent,
         ReadIntent::AutoReadAttempted,

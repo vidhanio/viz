@@ -12,7 +12,7 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 use viz_app::{
-    EntrylessTurnItem, Fixture, PromptItem, SubagentLink, ToolView,
+    Fixture, PromptItem, SubagentLink, ToolView,
     presentation::{DiffPreview, ToolOutputPreview},
     protocol::{
         AttachmentRef, EntryId, PlanEntry, PlanPriority, PlanStatus, ThreadId, ThreadRef, ToolKind,
@@ -22,12 +22,11 @@ use viz_app::{
     timeline::{PlanCard, TimelineItem},
 };
 
-use super::{Build, Document, VisualRow, style::kind_look};
+use super::{Build, Document, SPINNER, VisualRow, duration};
 use crate::{
     App, Geometry, Msg,
     app::Hit,
     images::{AttachmentKey, Images, decode_attachment_data},
-    keymap::{self, Command},
     view::text::test_ink,
 };
 
@@ -42,7 +41,6 @@ fn build<'a>(
         fleet: &fixture.fleet,
         key: Some(&fixture.active_key),
         expanded,
-        selected: None,
         images,
         ink,
         width,
@@ -68,72 +66,33 @@ fn fixture_entry_id(number: u64) -> EntryId {
 }
 
 #[test]
-fn single_pass_layout_records_header_targets_and_cross_env_subagent_card() {
+fn transcript_rows_fit_and_link_tools_thoughts_and_subagents() {
     let fixture = Fixture::new();
     let ink = test_ink(Appearance::Dark);
     let images = Images::headless();
-    let model = fixture.timeline();
-    let edit_entry = model
-        .iter_items()
-        .find_map(|item| match item {
-            TimelineItem::Tool(tool) if tool.kind == ToolKind::Edit => Some(tool.entry_id.clone()),
-            _ => None,
-        })
-        .expect("fixture edit tool");
-    let thought_entry = model
-        .iter_items()
-        .find_map(|item| match item {
-            TimelineItem::Thought(thought) => Some(thought.entry_id.clone()),
-            _ => None,
-        })
-        .expect("fixture thought");
-    let document = Document::build(&build(&fixture, None, &images, &ink, 80));
+    let context = build(&fixture, None, &images, &ink, 80);
+    let document = Document::build(&context);
     let rendered = texts(&document);
-    let tool_header_row = rendered
-        .iter()
-        .position(|line| line.contains("✎ Edit") && line.contains("Edit executor.rs"))
-        .expect("edit card header");
-    let tool_hit = document
-        .hits
-        .iter()
-        .find(|hit| matches!(&hit.hit, Hit::Toggle(id) if *id == edit_entry))
-        .expect("edit header hit");
-    assert_eq!(tool_hit.start, tool_header_row);
-    assert_eq!(tool_hit.end, tool_header_row + 1);
-    let thought_row = rendered
-        .iter()
-        .position(|line| line.contains("Let me inspect the resolver first."))
-        .expect("thought row");
-    let thought_hit = document
-        .hits
-        .iter()
-        .find(|hit| matches!(&hit.hit, Hit::Toggle(id) if *id == thought_entry))
-        .expect("thought header hit");
-    assert_eq!(thought_hit.start, thought_row);
-    assert_eq!(thought_hit.end, thought_row + 1);
-
-    assert!(rendered.iter().any(|line| line.contains("Plan  1/3")));
-    assert!(rendered.iter().any(|line| line.contains("[H]")));
-    assert!(rendered.iter().any(|line| line.contains("[M]")));
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line.contains("↳ Extract parser state machine"))
-    );
-    assert!(rendered.iter().any(|line| line.contains("✎ Edit")));
-    assert!(rendered.iter().any(|line| line.contains("✓ done")));
-    assert!(rendered.iter().any(|line| line.contains("❯ Bash")));
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line.contains("$ cargo test -p viz-server --lib"))
-    );
-    assert!(
-        document
+    for item in fixture.timeline().iter_items() {
+        let (entry, marker) = match item {
+            TimelineItem::Tool(tool) => (&tool.entry_id, ""),
+            TimelineItem::Thought(thought) => (&thought.entry_id, "Thought"),
+            _ => continue,
+        };
+        let hit = document
             .hits
             .iter()
-            .any(|hit| matches!(hit.hit, Hit::Open(_))),
-        "subagent card must be clickable"
+            .find(|hit| matches!(&hit.hit, Hit::Toggle(id) if id == entry))
+            .expect("collapsible item is clickable");
+        assert!(
+            rendered[hit.start..hit.end].join("\n").contains(marker),
+            "{rendered:#?}"
+        );
+    }
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("◉ Extract parser state machine"))
     );
     for line in &rendered {
         assert!(
@@ -154,7 +113,7 @@ fn single_pass_layout_records_header_targets_and_cross_env_subagent_card() {
         outcome: TurnOutcome::Completed,
         summary: "Reviewed.".into(),
     };
-    synthetic.push_subagent(&build(&fixture, None, &images, &ink, 80), &subagent);
+    synthetic.push_subagent(&context, &subagent);
     assert!(synthetic.hits.iter().any(|hit| matches!(
         &hit.hit,
         Hit::Open(key)
@@ -181,11 +140,7 @@ fn thought_and_tool_cards_expand_and_collapse_from_hit_targets_and_keyboard() {
     let thought = tests_support::thought(&long_thought, "line one\nline two\nline three");
     synthetic.push_item(&context, &TimelineItem::Thought(thought));
     let collapsed_rows = texts(&synthetic);
-    assert!(
-        collapsed_rows
-            .iter()
-            .any(|line| line.contains("more lines") || line.contains("lines"))
-    );
+    assert_eq!(collapsed_rows, ["   + Thought: line one"]);
     let mut expanded = BTreeSet::new();
     let _ignored = expanded.insert(long_thought.clone());
     let mut open = Document::default();
@@ -199,14 +154,7 @@ fn thought_and_tool_cards_expand_and_collapse_from_hit_targets_and_keyboard() {
     let expanded_rows = texts(&open);
     assert!(expanded_rows.len() > collapsed_rows.len());
     assert!(expanded_rows.iter().any(|line| line.contains("line three")));
-    assert!(collapsed_rows.iter().any(|line| line.contains("▸")));
-    assert!(expanded_rows.iter().any(|line| line.contains("▾")));
-
-    let collapsed_edit = Document::build(&build(&fixture, None, &images, &ink, 80));
-    let _ignored = expanded.insert(tool_entry.clone());
-    let expanded_edit = Document::build(&build(&fixture, Some(&expanded), &images, &ink, 80));
-    assert!(texts(&collapsed_edit).iter().any(|line| line.contains("▸")));
-    assert!(texts(&expanded_edit).iter().any(|line| line.contains("▾")));
+    assert_eq!(expanded_rows[0], "   - Thought");
 
     let fixture2 = Fixture::new();
     let mut app = App::new(
@@ -258,107 +206,144 @@ fn thought_and_tool_cards_expand_and_collapse_from_hit_targets_and_keyboard() {
             .is_some_and(|set| set.contains(&tool_entry))
     );
 
-    let _ignored = app.reduce(
-        Msg::Input(Event::Key(KeyEvent::new(
-            KeyCode::Char('e'),
-            KeyModifiers::CONTROL,
-        ))),
-        &fixture2.fleet,
-    );
-    assert_eq!(
-        keymap::lookup(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
-        Some(Command::Shared(viz_app::actions::Action::ToggleExpanded))
-    );
-    assert_eq!(
-        viz_app::actions::Action::ToggleExpanded.spec().title,
-        "Toggle details"
-    );
+    for (code, modifiers) in [
+        (KeyCode::Char('x'), KeyModifiers::CONTROL),
+        (KeyCode::Char('x'), KeyModifiers::NONE),
+    ] {
+        let _ignored = app.reduce(
+            Msg::Input(Event::Key(KeyEvent::new(code, modifiers))),
+            &fixture2.fleet,
+        );
+    }
     assert_eq!(app.selected_entry, Some(tool_entry.clone()));
     assert!(
         app.expanded
             .get(&fixture2.active_key)
             .is_some_and(|set| set.contains(&tool_entry)),
-        "Ctrl+E expands the last selected tool card"
+        "the keyboard expands the last selected tool"
+    );
+}
+
+fn tool(kind: ToolKind, title: &str) -> ToolView {
+    ToolView {
+        entry_id: EntryId::new(),
+        title: title.into(),
+        kind,
+        status: ToolStatus::Completed,
+        command: None,
+        path: None,
+        output: ToolOutputPreview::default(),
+        diff: DiffPreview::default(),
+    }
+}
+
+fn tool_rows(tool: &ToolView, expanded: Option<&BTreeSet<EntryId>>, width: usize) -> Vec<String> {
+    let fixture = Fixture::new();
+    let ink = test_ink(Appearance::Dark);
+    let images = Images::headless();
+    let mut document = Document::default();
+    document.push_tool(&build(&fixture, expanded, &images, &ink, width), tool);
+    texts(&document)
+}
+
+#[test]
+fn a_tool_without_output_worth_showing_is_one_line() {
+    for (kind, title, path, expected) in [
+        (
+            ToolKind::Read,
+            "",
+            Some("src/lib.rs"),
+            "   → Read src/lib.rs",
+        ),
+        (
+            ToolKind::Read,
+            "lib.rs",
+            Some("src/lib.rs"),
+            "   → Read lib.rs",
+        ),
+        (
+            ToolKind::Edit,
+            "Edit executor.rs",
+            Some("src/a.rs"),
+            "   ← Edit executor.rs src/a.rs",
+        ),
+        (ToolKind::Search, "Find `foo`", None, "   ✱ Find foo"),
+        (ToolKind::Fetch, "", None, "   % Fetch"),
+        (ToolKind::Other, "browser", None, "   ⚙ Tool browser"),
+    ] {
+        let mut view = tool(kind, title);
+        view.path = path.map(ToOwned::to_owned);
+        view.output.lines = vec!["noise".into()];
+        assert_eq!(tool_rows(&view, None, 60), [expected]);
+        let expanded = BTreeSet::from([view.entry_id.clone()]);
+        assert_eq!(
+            tool_rows(&view, Some(&expanded), 60),
+            [expected, "     noise"]
+        );
+    }
+}
+
+#[test]
+fn running_and_failed_tools_stand_out_without_labels() {
+    let mut view = tool(ToolKind::Read, "Read config");
+    view.status = ToolStatus::Running;
+    assert_eq!(
+        tool_rows(&view, None, 60),
+        [format!("   {SPINNER} Read config")]
+    );
+    view.status = ToolStatus::Failed;
+    view.output.lines = (1..=5).map(|line| format!("why {line}")).collect();
+    assert_eq!(
+        tool_rows(&view, None, 60),
+        ["   → Read config", "     why 1", "     why 2", "     why 3"],
+        "a failure shows its reason unasked"
     );
 }
 
 #[test]
-fn every_tool_kind_status_and_preview_has_distinct_card_styling() {
-    let fixture = Fixture::new();
-    let ink = test_ink(Appearance::Dark);
-    let images = Images::headless();
-    let context = build(&fixture, None, &images, &ink, 60);
-    let kinds = [
-        (ToolKind::Read, "Read", "▤"),
-        (ToolKind::Edit, "Edit", "✎"),
-        (ToolKind::Write, "Write", "✚"),
-        (ToolKind::Bash, "Bash", "❯"),
-        (ToolKind::Search, "Search", "⌕"),
-        (ToolKind::Fetch, "Fetch", "↯"),
-        (ToolKind::Plan, "Plan", "☰"),
-        (ToolKind::Other, "Tool", "◇"),
-    ];
-    for (kind, label, glyph) in kinds {
-        assert_eq!(kind_look(kind, &ink).label, label);
-        assert_eq!(kind_look(kind, &ink).glyph, glyph);
-        let tool = ToolView {
-            entry_id: EntryId::new(),
-            title: format!("{label} preview"),
-            kind,
-            status: ToolStatus::Running,
-            command: (kind == ToolKind::Bash).then(|| "cargo test\nsecond line".into()),
-            path: (kind != ToolKind::Bash).then(|| "src/lib.rs".into()),
-            output: ToolOutputPreview {
-                lines: vec!["first".into(), "second".into(), "third".into()],
-                omitted: 2,
-                truncated: false,
-            },
-            diff: DiffPreview::default(),
-        };
-        let mut document = Document::default();
-        document.push_tool(&context, &tool);
-        let rendered = texts(&document);
-        assert!(
-            rendered[0].contains(glyph) && rendered[0].contains(label),
-            "{rendered:?}"
-        );
-        assert!(rendered[0].contains("● running"), "{rendered:?}");
-        if kind == ToolKind::Bash {
-            assert!(rendered.iter().any(|line| line.contains("$ cargo test")));
-        } else {
-            assert!(rendered.iter().any(|line| line.contains("src/lib.rs")));
-        }
-        assert!(rendered.iter().any(|line| line.contains("… 3 more lines")));
-        let header_bg = match &document.rows[0] {
-            VisualRow::Text { background, .. } => *background,
-            VisualRow::Image { .. } => None,
-        };
-        assert_eq!(header_bg, Some(ink.surface));
-    }
-    for (status, glyph, label) in [
-        (ToolStatus::Running, "●", "running"),
-        (ToolStatus::Completed, "✓", "done"),
-        (ToolStatus::Failed, "✗", "error"),
+fn commands_show_a_short_block_that_expands() {
+    let mut view = tool(ToolKind::Bash, "Run the tests");
+    view.command = Some("cargo test".into());
+    assert_eq!(tool_rows(&view, None, 60), ["   $ cargo test"]);
+    view.output = ToolOutputPreview {
+        lines: (1..=8).map(|line| format!("out {line}")).collect(),
+        omitted: 2,
+        truncated: false,
+    };
+    let collapsed = tool_rows(&view, None, 60);
+    assert_eq!(collapsed[1], "┃  # Run the tests");
+    assert_eq!(collapsed[2], "┃  $ cargo test");
+    assert!(collapsed.contains(&"┃  out 6".to_owned()));
+    assert!(!collapsed.contains(&"┃  out 7".to_owned()));
+    assert!(collapsed.contains(&"┃  … +4 lines".to_owned()));
+
+    let expanded = BTreeSet::from([view.entry_id.clone()]);
+    let open = tool_rows(&view, Some(&expanded), 60);
+    assert!(open.contains(&"┃  out 8".to_owned()));
+    assert!(open.contains(&"┃  … +2 lines".to_owned()));
+
+    view.title = "`cargo test`".into();
+    assert!(
+        !tool_rows(&view, None, 60).join("\n").contains('#'),
+        "a title repeating the command is dropped"
+    );
+}
+
+#[test]
+fn durations_read_at_a_glance() {
+    for (milliseconds, expected) in [
+        (-5, "0ms"),
+        (850, "850ms"),
+        (12_400, "12s"),
+        (184_000, "3m 4s"),
+        (3_720_000, "1h 2m"),
     ] {
-        let tool = ToolView {
-            entry_id: EntryId::new(),
-            title: "Status".into(),
-            kind: ToolKind::Other,
-            status,
-            command: None,
-            path: None,
-            output: ToolOutputPreview::default(),
-            diff: DiffPreview::default(),
-        };
-        let mut document = Document::default();
-        document.push_tool(&context, &tool);
-        let header = row_text(&document.rows[0]);
-        assert!(header.contains(glyph) && header.contains(label), "{header}");
+        assert_eq!(duration(milliseconds), expected);
     }
 }
 
 #[test]
-fn plan_card_renders_glyphs_priorities_and_subagent_outcome() {
+fn plans_render_as_a_checklist() {
     let fixture = Fixture::new();
     let ink = test_ink(Appearance::Dark);
     let images = Images::headless();
@@ -390,23 +375,10 @@ fn plan_card_renders_glyphs_priorities_and_subagent_outcome() {
             in_progress: 1,
         },
     );
-    let rendered = texts(&document).join("\n");
-    assert!(rendered.contains("Plan  1/3"), "{rendered}");
-    assert!(rendered.contains("✓ [H] Finished"), "{rendered}");
-    assert!(rendered.contains("● [M] Active"), "{rendered}");
-    assert!(rendered.contains("○ [L] Later"), "{rendered}");
-    let status_glyphs: Vec<char> = document
-        .rows
-        .iter()
-        .filter_map(|row| match row {
-            VisualRow::Text { spans, .. } => spans
-                .iter()
-                .flat_map(|span| span.content.chars())
-                .find(|character| matches!(character, '✓' | '●' | '○')),
-            VisualRow::Image { .. } => None,
-        })
-        .collect();
-    assert_eq!(status_glyphs, vec!['✓', '●', '○']);
+    assert_eq!(
+        texts(&document),
+        ["   [✓] Finished", "   [•] Active", "   [ ] Later"]
+    );
 }
 
 #[test]
@@ -436,7 +408,7 @@ fn prompt_image_attachments_show_fallback_or_inline_rows() {
         "uncached image keeps a stable placeholder row below the prompt"
     );
     assert_eq!(document.attachments.len(), 1);
-    assert_eq!(document.attachments[0].start, 1);
+    assert_eq!(document.attachments[0].start, 3);
 
     let mut png = Vec::new();
     image::RgbImage::from_pixel(3, 2, image::Rgb([10, 20, 30]))
@@ -459,87 +431,18 @@ fn prompt_image_attachments_show_fallback_or_inline_rows() {
     );
     assert!(inline.total_height > 1);
     assert_eq!(inline.attachments.len(), 1);
-    assert_eq!(inline.attachments[0].start, 1);
+    assert_eq!(inline.attachments[0].start, 3);
 }
 
 #[test]
-fn entryless_turn_and_styles_remain_bounded() {
-    let fixture = Fixture::new();
-    let ink = test_ink(Appearance::Light);
-    let images = Images::headless();
-    let context = build(&fixture, None, &images, &ink, 30);
-    let mut document = Document::default();
-    document.push_entryless(
-        &context,
-        &EntrylessTurnItem {
-            turn_id: viz_app::protocol::TurnId::new(),
-            prompt: PromptItem {
-                entry_id: None,
-                text: "Run the migration check".into(),
-                attachments: Vec::new(),
-                origin: TurnOrigin::User,
-            },
-            outcome: TurnOutcome::Failed,
-            error: Some("harness exited with status 1".into()),
-        },
+fn long_tool_titles_are_clipped_to_the_transcript() {
+    let view = tool(
+        ToolKind::Edit,
+        &format!("Edit {}", "very-long-file-name-".repeat(10)),
     );
-    let rendered = texts(&document).join("\n");
-    assert!(rendered.contains("failed"));
-}
-
-#[test]
-fn tool_card_honors_diff_path_title_dedupe_and_reserves_status_width() {
-    let fixture = Fixture::new();
-    let ink = test_ink(Appearance::Dark);
-    let images = Images::headless();
-    let context = build(&fixture, None, &images, &ink, 80);
-    let tool = ToolView {
-        entry_id: EntryId::new(),
-        title: "Edit executor.rs".into(),
-        kind: ToolKind::Edit,
-        status: ToolStatus::Completed,
-        command: None,
-        path: Some("src/a.rs".into()),
-        output: ToolOutputPreview::default(),
-        diff: DiffPreview {
-            path: Some("src/b.rs".into()),
-            ..DiffPreview::default()
-        },
-    };
-    let mut document = Document::default();
-    document.push_tool(&context, &tool);
-    let rendered = texts(&document);
-    let header = rendered.first().expect("header");
-    assert!(
-        header.contains("✎ Edit executor.rs") && !header.contains("Edit  Edit"),
-        "title verb duplication removed: {header:?}"
-    );
-    assert!(rendered.iter().any(|line| line.contains("src/a.rs")));
-    assert!(
-        rendered.iter().any(|line| line.contains("diff: src/b.rs")),
-        "secondary diff path rendered: {rendered:?}"
-    );
-
-    let long_title = format!("Edit {}", "very-long-file-name-".repeat(10));
-    let long_tool = ToolView {
-        entry_id: EntryId::new(),
-        title: long_title,
-        kind: ToolKind::Edit,
-        status: ToolStatus::Failed,
-        command: None,
-        path: None,
-        output: ToolOutputPreview::default(),
-        diff: DiffPreview::default(),
-    };
-    let narrow = build(&fixture, None, &images, &ink, 40);
-    let mut long_document = Document::default();
-    long_document.push_tool(&narrow, &long_tool);
-    let long_header = texts(&long_document)[0].clone();
-    assert!(long_header.contains("✗ error"), "{long_header:?}");
-    assert!(
-        unicode_width::UnicodeWidthStr::width(long_header.as_str()) <= 40,
-        "{long_header:?}"
-    );
+    let rows = tool_rows(&view, None, 40);
+    assert_eq!(rows.len(), 1);
+    assert!(unicode_width::UnicodeWidthStr::width(rows[0].as_str()) <= 40);
 }
 
 mod tests_support {

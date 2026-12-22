@@ -8,7 +8,7 @@ use viz_app::{
     protocol::{EntryId, SearchHit, ThreadId, UsageStatus},
 };
 
-use super::{Item, SelectDialog};
+use super::{Item, SelectDialog, Status};
 
 /// Normalizes bracketed-paste text for single-line inputs, replacing line
 /// breaks with single spaces and stripping leading/trailing breaks.
@@ -476,7 +476,6 @@ impl TextPrompt {
 /// Selection values for workflow [`crate::dialog::SelectDialog`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowChoice {
-    Noop,
     NewThreadTarget {
         env: EnvId,
         cwd: String,
@@ -549,19 +548,16 @@ pub struct WorkflowDialog {
 
 impl WorkflowDialog {
     pub fn new(title: &'static str, items: Vec<Item<WorkflowChoice>>) -> Self {
+        let status = items.is_empty().then_some(Status::Empty("None"));
         Self {
-            select: SelectDialog::new(title, items),
+            select: SelectDialog::new(title, items).with_status(status),
             loading: None,
         }
     }
 
-    pub fn loading(
-        title: &'static str,
-        items: Vec<Item<WorkflowChoice>>,
-        loading: GitLoading,
-    ) -> Self {
+    pub fn loading(title: &'static str, loading: GitLoading) -> Self {
         Self {
-            select: SelectDialog::new(title, items),
+            select: SelectDialog::new(title, Vec::new()).with_status(Some(Status::Loading)),
             loading: Some(loading),
         }
     }

@@ -1,0 +1,44 @@
+---
+source: crates/viz-tui/tests/scenes.rs
+expression: "scene(130, 40, [ctrl('x')])"
+---
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+  ┃
+  ┃  # Run tests                                                                          Refactor session resolver
+  ┃  $ cargo test -p viz-server --lib
+  ┃                                                                                       Context
+  ┃  running 14 tests                                                                     96.0k tokens
+  ┃  test result: ok. 14 passed; 0 failed                                                 48% used
+  ┃                                                                                       $0.42 spent
+
+     ◉ Extract parser state machine                                                       Todo
+       ↳ Parser state machine extracted with tests passing.                               [✓] Inspect the resolver
+                                                                                          [•] Extract the pure state machine
+     ▣ 199ms                                                                              [ ] Add regression tests
+
+  ┃                                                                                       Subagents
+  ┃  Run the migration check                                                              ✓ Extract parser state machine
+  ┃                                                                                       ● Peer review resolver @studio
+
+  ┃
+  ┃  harness exited with status 1
+
+    n    New thread             y    Fork thread
+    N    New thread in…         w    Close tab
+    l    Switch thread          b    Toggle context panel
+    m    Switch model           s    Toggle thread tree
+    t    Thinking level         u    View usage
+    a    Answer question        down Subagents
+    f    Search messages        up   Parent thread
+    e    Open editor            ?    Keybindings
+    x    Expand last block      q    Quit
+    r    Rename thread
+
+  ┃
+  ┃  How should the resolver handle a cancelled turn during steerin… enter to answer
+  ┃
+  ┃  Steer…
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                 ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

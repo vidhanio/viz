@@ -37,6 +37,8 @@ use crate::{
 };
 
 const DRAFT_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Spinner frame time.
+const FRAME: Duration = Duration::from_millis(100);
 
 type BoxedEvents = Pin<Box<dyn Stream<Item = io::Result<Event>> + Send>>;
 
@@ -94,6 +96,7 @@ enum LoopEvent {
     Notice(Msg),
     Job(Result<(Id, Done), JoinError>),
     DraftTimer,
+    Tick,
 }
 
 struct Runtime<B: Backend<Error = io::Error>> {
@@ -179,7 +182,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 let _revision = self.drafts.set_text(&target, merged);
                 self.flush_drafts();
                 if !existing.is_empty() {
-                    self.app.notice = "CLI prompt merged with existing draft".into();
+                    self.app.notice = "Added to your saved draft".into();
                 }
             }
             let _quit = self.dispatch(Msg::Open(key))?;
@@ -200,7 +203,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         } else if let Some(merged) = startup::merge_prompt(&existing, &prompt) {
             let _revision = self.drafts.set_text(&target, merged.clone());
             self.flush_drafts();
-            self.app.notice = "CLI prompt merged with existing draft".into();
+            self.app.notice = "Added to your saved draft".into();
             merged
         } else {
             existing
@@ -232,6 +235,8 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         let mut notices = self.fleet.subscribe_notices();
         let mut notices_open = true;
         let mut dirty = true;
+        let mut next_tick = tokio::time::Instant::now();
+        let mut animating = false;
         loop {
             if dirty {
                 let state = changes.borrow_and_update().clone();
@@ -251,6 +256,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                     break;
                 }
                 dirty = false;
+                animating = self.app.animating(&state);
             }
             let draft_deadline = self.draft_flush_at;
             let draft_dirty = self.drafts.is_dirty();
@@ -294,6 +300,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 },
                 Some(result) = self.jobs.join_next_with_id() => LoopEvent::Job(result),
                 () = &mut draft_timer, if draft_dirty => LoopEvent::DraftTimer,
+                () = tokio::time::sleep_until(next_tick), if animating => LoopEvent::Tick,
             };
             match event {
                 LoopEvent::Input(event) => {
@@ -324,6 +331,10 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 LoopEvent::DraftTimer => {
                     self.flush_drafts();
                     continue;
+                }
+                LoopEvent::Tick => {
+                    self.app.frame = self.app.frame.wrapping_add(1);
+                    next_tick = tokio::time::Instant::now() + FRAME;
                 }
             }
             if self.handle_pending_editor().await? {
@@ -373,8 +384,10 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         if self.drafts.has_draft(&target) {
             if self.app.active() == Some(key) {
                 self.app.notice = error.map_or_else(
-                    || "steer was not applied — newer draft kept".into(),
-                    |error| format!("steer was not applied ({error}) — newer draft kept"),
+                    || "Steer didn't go through; your newer draft is still here".into(),
+                    |error| {
+                        format!("Steer didn't go through ({error}); your newer draft is still here")
+                    },
                 );
             }
             return;
@@ -388,8 +401,8 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             self.restore();
         }
         self.app.notice = error.map_or_else(
-            || "steer was not applied — prompt restored to draft".into(),
-            |error| format!("steer was not applied ({error}) — prompt restored to draft"),
+            || "Steer didn't go through; it's back in the prompt".into(),
+            |error| format!("Steer didn't go through ({error}); it's back in the prompt"),
         );
     }
 }

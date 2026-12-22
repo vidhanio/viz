@@ -147,7 +147,8 @@ pub enum Response {
         /// Latest subscription usage limits.
         subscriptions: Vec<SubscriptionUsage>,
     },
-    /// Reply to [`Request::HarnessesRefresh`].
+    /// Reply to [`Request::HarnessesRefresh`] and
+    /// [`Request::HarnessesThinking`].
     Harnesses {
         /// Current harness catalog.
         harnesses: Vec<HarnessInfo>,

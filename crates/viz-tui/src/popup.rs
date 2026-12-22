@@ -212,7 +212,7 @@ pub fn sync_popup(
     fleet: &FleetState,
     active: Option<&ThreadKey>,
     env: &EnvId,
-    default_cwd: &str,
+    new_cwd: &str,
     commands: &[SlashCommand],
     next_request_id: &mut u64,
 ) -> (Option<InlinePopup>, PopupSync) {
@@ -249,13 +249,7 @@ pub fn sync_popup(
                 .map(|view| view.detail().summary.cwd.clone())
                 .or_else(|| fleet.summary(key).map(|summary| summary.cwd.clone()))
         })
-        .unwrap_or_else(|| {
-            if fleet.env(&env).is_some_and(|state| state.local) {
-                default_cwd.to_owned()
-            } else {
-                String::new()
-            }
-        });
+        .unwrap_or_else(|| new_cwd.to_owned());
     let mut popup = match current {
         Some(InlinePopup::Mention(popup))
             if popup.key() == key && popup.root == root && popup.env == env =>

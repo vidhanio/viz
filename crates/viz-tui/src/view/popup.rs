@@ -1,128 +1,83 @@
-//! Inline slash-command and `@` mention completion popup above the composer.
+//! Inline slash-command and `@` mention completions above the prompt.
 
 use ratatui::{
     Frame,
-    layout::{Margin, Rect},
+    layout::Rect,
     style::{Style, Stylize as _},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear},
+    widgets::{Block, Clear},
 };
+use unicode_width::UnicodeWidthStr;
 
-use super::{Ink, pair, row};
+use super::{Ink, inset, label, row};
 use crate::popup::InlinePopup;
 
 const MAX_VISIBLE_ROWS: usize = 10;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the inline popup paints windowing, slash rows, and mention badges in one compact renderer"
-)]
 pub(super) fn render_popup(frame: &mut Frame<'_>, popup: &InlinePopup, composer: Rect, ink: &Ink) {
-    let item_count = match popup {
-        InlinePopup::Slash(slash) => slash.items().len(),
-        InlinePopup::Mention(mention) => mention.items().len(),
-    };
-    if item_count == 0 || composer.y < 3 || composer.width < 8 {
-        return;
-    }
-    let rows = item_count.min(MAX_VISIBLE_ROWS);
-    let height = u16::try_from(rows.saturating_add(2))
-        .unwrap_or(u16::MAX)
-        .min(composer.y);
-    if height < 3 {
-        return;
-    }
-    let area = Rect::new(
-        composer.x,
-        composer.y.saturating_sub(height),
-        composer.width,
-        height,
-    );
-    frame.render_widget(Clear, area);
-    let (title, selected) = match popup {
+    let (rows, selected): (Vec<(String, String)>, usize) = match popup {
         InlinePopup::Slash(slash) => (
-            " Commands · ↑↓ move · Tab/Enter insert · Esc close ",
+            slash
+                .items()
+                .iter()
+                .map(|item| (item.label.clone(), item.detail.clone().unwrap_or_default()))
+                .collect(),
             slash.selected(),
         ),
         InlinePopup::Mention(mention) => (
-            " Mentions · ↑↓ move · Tab/Enter insert · Esc close ",
+            mention
+                .items()
+                .iter()
+                .map(|item| (item.label.clone(), item.detail.clone().unwrap_or_default()))
+                .collect(),
             mention.selected(),
         ),
     };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .title(title.bold().fg(ink.accent_text))
-        .border_style(ink.border_control)
-        .fg(ink.text)
-        .bg(ink.surface_raised);
-    let inner = block.inner(area).inner(Margin::new(1, 0));
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
+    let height = u16::try_from(rows.len().min(MAX_VISIBLE_ROWS))
+        .unwrap_or(u16::MAX)
+        .min(composer.y);
+    if height == 0 || composer.width < 8 {
         return;
     }
-    let visible = usize::from(inner.height);
-    let start = selected.saturating_add(1).saturating_sub(visible);
-    for (offset, index) in (start..item_count).take(visible).enumerate() {
-        let Ok(y) = u16::try_from(offset) else {
-            break;
+    let area = Rect {
+        y: composer.y - height,
+        height,
+        ..composer
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().bg(ink.surface_raised).fg(ink.text), area);
+    let visible = usize::from(height);
+    let start = (selected + 1).saturating_sub(visible);
+    let label_width = rows
+        .iter()
+        .map(|(name, _)| name.width())
+        .max()
+        .unwrap_or_default()
+        .min(usize::from(area.width) / 2);
+    for (offset, (index, (name, detail))) in rows
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .enumerate()
+    {
+        let slot = row(area, u16::try_from(offset).unwrap_or(u16::MAX));
+        let (name_style, detail_style) = if index == selected {
+            frame.render_widget(Block::new().bg(ink.accent), slot);
+            let style = Style::new().fg(ink.on_accent);
+            (style.bold(), style)
+        } else {
+            (Style::new().fg(ink.text), Style::new().fg(ink.muted))
         };
-        let slot = row(inner, y);
-        let active = index == selected;
-        if active {
-            frame.render_widget(Block::new().bg(ink.selected), slot);
-        }
-        match popup {
-            InlinePopup::Slash(slash) => {
-                let Some(item) = slash.items().get(index) else {
-                    continue;
-                };
-                let marker = if active { "› " } else { "  " };
-                let label = Line::from(vec![
-                    Span::styled(marker, Style::new().fg(ink.accent_text)),
-                    Span::styled(
-                        item.label.clone(),
-                        Style::new()
-                            .fg(if active { ink.accent_text } else { ink.text })
-                            .bold(),
-                    ),
-                ]);
-                let detail = Line::from(item.detail.clone().unwrap_or_default()).fg(if active {
-                    ink.text_secondary
-                } else {
-                    ink.muted
-                });
-                pair(frame, slot, label, detail);
-            }
-            InlinePopup::Mention(mention) => {
-                let Some(item) = mention.items().get(index) else {
-                    continue;
-                };
-                let marker = if active { "› " } else { "  " };
-                let label = Line::from(vec![
-                    Span::styled(marker, Style::new().fg(ink.accent_text)),
-                    Span::styled(
-                        format!(" {} ", item.badge()),
-                        Style::new().bg(ink.chip_fill).fg(if active {
-                            ink.accent_text
-                        } else {
-                            ink.text_secondary
-                        }),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(
-                        item.label.clone(),
-                        Style::new()
-                            .fg(if active { ink.accent_text } else { ink.text })
-                            .bold(),
-                    ),
-                ]);
-                let detail = Line::from(item.detail.clone().unwrap_or_default()).fg(if active {
-                    ink.text_secondary
-                } else {
-                    ink.muted
-                });
-                pair(frame, slot, label, detail);
-            }
-        }
+        let gap = label_width.saturating_sub(name.width()) + 2;
+        label(
+            frame,
+            inset(slot, 2),
+            Line::from(vec![
+                Span::styled(name, name_style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(detail, detail_style),
+            ]),
+        );
     }
 }

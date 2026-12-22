@@ -2,51 +2,51 @@
 source: crates/viz-tui/tests/scenes.rs
 expression: text
 ---
-  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │ Module   │ State  │ Tests │
-                             │  ├──────────┼────────┼───────┤
- ⌄ @local ?1 ●2 •2           │  │ parser   │ ready  │    12 │
- BOTS                        │  │ executor │ active │     4 │
-  • Maya                     │  └──────────┴────────┴───────┘
- REPOSITORIES                │
- ⌄ viz ?1 ●2                 │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
-  ? Refactor session resolver│  │ fn step(state: State) -> Action {                                                              │
-   ├● @studio Peer review re…│  │     let note = "idle";                                                                         │
-   └· Extract parser state m…│  │     // choose next transition                                                                  │
-     └· Write parser tests   │  │     match state {                                                                              │
-  ● Fix flaky steering test  │  │         State::Idle => Action::Wait,                                                           │
- ⌄ rune                      │  │         _ => Action::Step,                                                                     │
- ⌄ notes •1                  │  │     }                                                                                          │
-  • Document context panel   │  │ }                                                                                              │
- ⌄ @studio        ╭ Subscription usage ──────────────────────────────────────────────────────────────────────────╮───────────────╯
- REPOSITORIES     │                                                                                              │
- ⌄ infra          │  Claude · Max  @local   ✓ Available                                                          │
-  · Studio deploym│    5h       ████████████░░░░░░░░░░░░░░░░   42%  resets 2023-11-14 23:13 UTC                  │
-                  │    weekly   █████░░░░░░░░░░░░░░░░░░░░░░░ 18.5%  resets 2023-11-15 22:13 UTC                  │
-                  │                                                                                              │
-                  │  OpenAI · Plus  @local   ! Stale                                                             │
-                  │    ! probe timed out                                                                         │          ✓ done
-                  │    weekly   ██████████████████░░░░░░░░░░   63%                                               │
-                  │                                                                                              │
-                  │  r refresh    ↑↓ scroll    Esc close                                                         │
-                  │                                                                                              │
-                  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯     ✓ completed
-                             │  ▎ Parser state machine extracted with tests passing.
-                             │
-                             │  ▌ Run the migration check  ·  failed
-                             │
-                             │  ! harness exited with status 1
-                             │
-                             │  ▌ Continue with resolver wiring
-                             │
-                             │  ▸ · Next I will wire the actor to the extracted state machine.
-                             │
-                             │  I'm wiring the actor into the resolver and checking the event loop.▌
-                             │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │ ? Question waiting — press Alt+Q to answer                                                     │
-                             │  │  Answer the question above, or type a follow-up…                                               │
-                             │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
-                             │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
-                             │
- @local  viz / refactor-session-resolver  │  Composer                                 Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+       }
+                                                                                            Refactor session resolver
+
+     │ Keep the transition table pure.                                                      Context
+                                                                                            96.0k tokens
+     ☑ extract parser                                                                       48% used
+     ☐ wire executor                                                                        $0.42 spent
+
+  ┃                                                                                         Todo
+  ┃  # Run tests                                                                            [✓] Inspect the resolver
+  ┃  $ cargo test -p viz-server --lib                                                       [•] Extract the pure state machine
+  ┃                                                                                                            tests
+  ┃  running 14 tests    Usage                                                                          esc
+  ┃  test result: ok.
+  ┃                      Claude  Max  @local                                                                  tate machine
+                         5h       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━   42%  resets Nov 14 23:13 UTC                 lver @studio
+     ◉ Extract parser    weekly   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 18.5%  resets Nov 15 22:13 UTC
+       ↳ Parser state
+                         OpenAI  Plus  @local  stale
+     ▣ 199ms             probe timed out
+                         weekly   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━   63%
+  ┃
+  ┃  Run the migration
+  ┃                      r refresh
+
+  ┃
+  ┃  harness exited with status 1
+  ┃
+
+     ▣ 10ms · failed
+
+  ┃
+  ┃  Continue with resolver wiring
+  ┃
+
+     + Thought: Next I will wire the actor to the extracted state machine.
+
+     I'm wiring the actor into the resolver and checking the event loop.
+
+  ┃
+  ┃  How should the resolver handle a cancelled turn during steering?  enter to answer
+  ┃
+  ┃
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                   ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

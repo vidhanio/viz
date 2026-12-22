@@ -96,19 +96,11 @@ fn render_synced(app: &mut App, fixture: &Fixture, width: u16, height: u16) -> S
     buffer_text(&buffer, width)
 }
 
-fn scene(width: u16, height: u16, overlay: Option<Msg>) -> String {
-    scene_with_appearance(width, height, overlay, Appearance::Dark)
-}
-
-fn scene_with_appearance(
-    width: u16,
-    height: u16,
-    overlay: Option<Msg>,
-    appearance: Appearance,
-) -> String {
+/// The fixture's open thread after `input`.
+fn scene(width: u16, height: u16, input: impl IntoIterator<Item = Msg>) -> String {
     let fixture = Fixture::new();
-    let mut app = fixture_app(&fixture, appearance);
-    if let Some(msg) = overlay {
+    let mut app = fixture_app(&fixture, Appearance::Dark);
+    for msg in input {
         let _effects = app.reduce(msg, &fixture.fleet);
     }
     let buffer = render_buffer(&app, &fixture, width, height);
@@ -122,11 +114,19 @@ const fn ctrl(ch: char) -> Msg {
     )))
 }
 
-const fn alt(ch: char) -> Msg {
-    Msg::Input(Event::Key(KeyEvent::new(
-        KeyCode::Char(ch),
-        KeyModifiers::ALT,
-    )))
+fn press(code: KeyCode) -> Msg {
+    Msg::Input(Event::Key(code.into()))
+}
+
+/// `ctrl+x`, then `ch`.
+fn leader(ch: char) -> [Msg; 2] {
+    [ctrl('x'), press(KeyCode::Char(ch))]
+}
+
+fn type_leader(app: &mut App, fixture: &Fixture, ch: char) {
+    for msg in leader(ch) {
+        let _effects = app.reduce(msg, &fixture.fleet);
+    }
 }
 
 fn fixture_thread_id(number: u64) -> ThreadId {
@@ -145,12 +145,12 @@ fn dense_roles(appearance: Appearance) -> Roles<Color> {
 
 #[test]
 fn rich_transcript() {
-    insta::assert_snapshot!(scene(132, 72, None));
+    insta::assert_snapshot!(scene(132, 72, []));
 }
 
 #[test]
 fn wide_dual_dock() {
-    insta::assert_snapshot!(scene(180, 48, None));
+    insta::assert_snapshot!(scene(180, 48, []));
 }
 
 #[test]
@@ -173,88 +173,80 @@ fn wide_bot_context_panel() {
 
 #[test]
 fn standard_layout() {
-    insta::assert_snapshot!(scene(130, 40, None));
+    insta::assert_snapshot!(scene(130, 40, []));
 }
 
 #[test]
 fn narrow_layout() {
-    insta::assert_snapshot!(scene(92, 30, None));
+    insta::assert_snapshot!(scene(92, 30, []));
 }
 
 #[test]
 fn narrow_sidebar_drawer_open() {
-    insta::assert_snapshot!(scene(92, 30, Some(ctrl('b'))));
+    insta::assert_snapshot!(scene(92, 30, leader('s')));
 }
 
 #[test]
 fn narrow_context_drawer_open() {
-    insta::assert_snapshot!(scene(92, 30, Some(ctrl(']'))));
+    insta::assert_snapshot!(scene(92, 30, leader('b')));
 }
 
 #[test]
-fn ctrl_b_toggles_docked_sidebar_visibility() {
+fn home() {
     let fixture = Fixture::new();
-    let mut app = fixture_app(&fixture, Appearance::Dark);
-    let visible = render_synced(&mut app, &fixture, 130, 40);
-    assert!(visible.contains("REPOSITORIES"));
-    assert!(visible.contains("BOTS"));
-    let _effects = app.reduce(ctrl('b'), &fixture.fleet);
-    let hidden = render_synced(&mut app, &fixture, 130, 40);
-    assert!(!hidden.contains("REPOSITORIES"));
-    assert!(!hidden.contains("BOTS"));
-    let _effects = app.reduce(ctrl('b'), &fixture.fleet);
-    let restored = render_synced(&mut app, &fixture, 130, 40);
-    assert!(restored.contains("REPOSITORIES"));
-    assert!(restored.contains("BOTS"));
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let _effects = app.reduce(
+        Msg::WorkspaceCwd("/home/viz/work/viz".into()),
+        &fixture.fleet,
+    );
+    insta::assert_snapshot!(render_synced(&mut app, &fixture, 130, 40));
 }
 
 #[test]
-fn standard_context_panel_auto_hides_sidebar() {
+fn thread_switcher_open() {
+    insta::assert_snapshot!(scene(130, 40, [ctrl('o')]));
+}
+
+#[test]
+fn leader_keys_open() {
+    insta::assert_snapshot!(scene(130, 40, [ctrl('x')]));
+}
+
+#[test]
+fn sidebar_takes_the_place_of_the_context_panel() {
     let fixture = Fixture::new();
     let mut app = fixture_app(&fixture, Appearance::Dark);
     let before = render_synced(&mut app, &fixture, 130, 40);
-    assert!(before.contains("REPOSITORIES"));
-    assert!(!before.contains("CONTEXT & COST"));
-    let _effects = app.reduce(ctrl(']'), &fixture.fleet);
+    assert!(before.contains("Todo") && !before.contains("viz-relay"));
+    type_leader(&mut app, &fixture, 's');
     let after = render_synced(&mut app, &fixture, 130, 40);
-    assert!(!after.contains("REPOSITORIES"));
-    assert!(!after.contains("BOTS"));
-    assert!(after.contains("CONTEXT"));
-    assert!(after.contains("PLAN"));
-    assert!(after.contains("SUBAGENTS"));
-    assert!(after.contains("CONTEXT & COST"));
-    assert!(after.contains("SESSION"));
+    assert!(!after.contains("Todo"));
     insta::assert_snapshot!(after);
-    let _effects = app.reduce(ctrl(']'), &fixture.fleet);
-    let restored = render_synced(&mut app, &fixture, 130, 40);
-    assert!(restored.contains("REPOSITORIES"));
-    assert!(!restored.contains("CONTEXT & COST"));
 }
 
 #[test]
 fn command_palette_open() {
-    insta::assert_snapshot!(scene(130, 40, Some(ctrl('p'))));
+    insta::assert_snapshot!(scene(130, 40, [ctrl('p')]));
 }
 
 #[test]
 fn elicitation_form_open() {
-    insta::assert_snapshot!(scene(130, 40, Some(Msg::Refresh)));
+    insta::assert_snapshot!(scene(130, 40, [Msg::Refresh]));
 }
 
 #[test]
 fn keybindings_help_open() {
-    insta::assert_snapshot!(scene(
-        130,
-        40,
-        Some(Msg::Input(Event::Key(KeyCode::F(1).into())))
-    ));
+    insta::assert_snapshot!(scene(130, 40, leader('?')));
 }
 
 #[test]
 fn search_dialog_open() {
     let fixture = Fixture::new();
     let mut app = fixture_app(&fixture, Appearance::Dark);
-    let _ignored = app.reduce(ctrl('f'), &fixture.fleet);
+    type_leader(&mut app, &fixture, 'f');
     let effects = app.reduce(Msg::Input(Event::Paste("resolver".into())), &fixture.fleet);
     let request_id = effects
         .iter()
@@ -309,7 +301,7 @@ fn search_dialog_open() {
 fn usage_overlay_open() {
     let fixture = Fixture::new();
     let mut app = fixture_app(&fixture, Appearance::Dark);
-    let _ignored = app.reduce(alt('u'), &fixture.fleet);
+    type_leader(&mut app, &fixture, 'u');
     let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
     insta::assert_snapshot!(text);
 }
@@ -338,7 +330,7 @@ fn delete_confirmation_dialog_open() {
 fn fork_title_prompt_open() {
     let fixture = Fixture::new();
     let mut app = fixture_app(&fixture, Appearance::Dark);
-    let _ignored = app.reduce(alt('f'), &fixture.fleet);
+    type_leader(&mut app, &fixture, 'y');
     let text = render_with_drafts(&app, &fixture, &Drafts::new(), 132, 48);
     insta::assert_snapshot!(text);
 }
@@ -347,7 +339,7 @@ fn fork_title_prompt_open() {
 fn fork_worktree_picker_open() {
     let fixture = Fixture::new();
     let mut app = fixture_app(&fixture, Appearance::Dark);
-    let _ignored = app.reduce(alt('f'), &fixture.fleet);
+    type_leader(&mut app, &fixture, 'y');
     let _ignored = app.reduce(
         Msg::Input(Event::Key(KeyEvent::new(
             KeyCode::Enter,
@@ -363,7 +355,7 @@ fn fork_worktree_picker_open() {
 fn new_thread_worktree_picker_open() {
     let fixture = Fixture::new();
     let mut app = fixture_app(&fixture, Appearance::Dark);
-    let _ignored = app.reduce(ctrl('n'), &fixture.fleet);
+    type_leader(&mut app, &fixture, 'N');
     let _ignored = app.reduce(
         Msg::Input(Event::Key(KeyEvent::new(
             KeyCode::Enter,
@@ -454,34 +446,19 @@ fn catalog_model_picker_open() {
 }
 
 #[test]
-fn catalog_harness_picker_open() {
-    let fixture = Fixture::new();
-    let mut app = fixture_app(&fixture, Appearance::Dark);
-    let _ignored = app.reduce(
-        Msg::Input(Event::Key(KeyEvent::new(
-            KeyCode::Char('h'),
-            KeyModifiers::ALT,
-        ))),
-        &fixture.fleet,
-    );
-    let text = render_with_drafts(&app, &fixture, &Drafts::new(), 130, 40);
-    insta::assert_snapshot!(text);
-}
-
-#[test]
 fn light_and_dark_labels_meet_legible_contrast() {
     for appearance in [Appearance::Light, Appearance::Dark] {
         let fixture = Fixture::new();
         let scheme = Scheme::default_for(appearance);
         let idle = App::new(fixture.local_env.clone(), &scheme);
         let buffer = render_buffer(&idle, &fixture, 130, 40);
-        assert_label_contrast(&buffer, "send", appearance);
-        assert_label_contrast(&buffer, "Start", appearance);
+        assert_label_contrast(&buffer, "anything", appearance);
+        assert_label_contrast(&buffer, "commands", appearance);
 
         let busy = fixture_app(&fixture, appearance);
         let buffer = render_buffer(&busy, &fixture, 130, 40);
-        assert_label_contrast(&buffer, "steer", appearance);
-        assert_label_contrast(&buffer, "Steer", appearance);
+        assert_label_contrast(&buffer, "interrupt", appearance);
+        assert_label_contrast(&buffer, "teer…", appearance);
     }
 }
 
@@ -497,10 +474,9 @@ fn light_and_dark_syntax_diff_and_context_roles_meet_legible_contrast() {
             "Module",
             "fn step",
             "choose next transition",
-            "PLAN",
-            "SUBAGENTS",
-            "CONTEXT & COST",
-            "SESSION",
+            "Todo",
+            "Subagents",
+            "Context",
         ] {
             assert!(text.contains(needle), "{appearance:?} missing {needle:?}");
         }
@@ -521,10 +497,9 @@ fn light_and_dark_syntax_diff_and_context_roles_meet_legible_contrast() {
         let bot_buffer = render_buffer(&bot_app, &fixture, 180, 48);
         let bot_text = buffer_text(&bot_buffer, 180);
         for needle in [
-            "BOT",
-            "Maya (maya)",
-            "online",
-            "Next timer",
+            "Bot",
+            "Discord connected",
+            "Next Nov 14",
             "Check the deployment",
         ] {
             assert!(
@@ -637,7 +612,7 @@ fn assert_context_contrast(
         }
     }
     assert!(
-        checked > 40,
+        checked > 30,
         "{appearance:?} checked only {checked} context cells"
     );
 }

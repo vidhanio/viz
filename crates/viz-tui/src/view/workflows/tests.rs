@@ -15,7 +15,7 @@ fn formats_usage_percentages_and_reset_times() {
     assert_eq!(format_percent(128.0), "100%");
     assert_eq!(format_percent(f32::NAN), "0%");
     let reset = format_reset(1_700_000_000_000);
-    assert!(reset.contains("2023-11-14"), "{reset}");
+    assert!(reset.contains("Nov 14"), "{reset}");
     assert!(reset.ends_with("UTC"), "{reset}");
     assert_eq!(format_reset(i64::MAX), "unknown");
 }
@@ -41,20 +41,17 @@ fn snippet_highlighting_cleans_whitespace_and_marks_query_terms() {
 }
 
 #[test]
-fn text_prompt_validation_error_and_footer_both_render() {
+fn text_prompt_shows_its_input_and_validation_error() {
     use ratatui::{Terminal, backend::TestBackend};
-    use viz_app::{
-        EnvId,
-        theme::{Appearance, Scheme},
-    };
+    use viz_app::{EnvId, theme::Appearance};
 
     use super::prompt;
     use crate::{
-        App,
+        Geometry,
         dialog::{PromptPurpose, TextInput, TextPrompt},
+        view::text::test_ink,
     };
 
-    let app = App::new(EnvId::local(), &Scheme::default_for(Appearance::Dark));
     let mut text_prompt = TextPrompt::new(
         "New branch name",
         "Managed worktree branch, created from HEAD if absent",
@@ -67,7 +64,15 @@ fn text_prompt_validation_error_and_footer_both_render() {
     text_prompt.fail("branch name cannot contain whitespace");
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
     terminal
-        .draw(|frame| prompt(frame, &text_prompt, &app.roles))
+        .draw(|frame| {
+            let mut geometry = Geometry::default();
+            prompt(
+                frame,
+                &text_prompt,
+                &test_ink(Appearance::Dark),
+                &mut geometry,
+            );
+        })
         .expect("render");
     let buffer = terminal.backend().buffer();
     let row_text = |row: u16| -> String {
@@ -78,17 +83,10 @@ fn text_prompt_validation_error_and_footer_both_render() {
             .to_owned()
     };
     let lines: Vec<String> = (0..24).map(row_text).collect();
-    let error_row = lines
-        .iter()
-        .position(|line| line.contains("! branch name cannot contain whitespace"))
-        .expect("validation error must be visible");
-    let footer_row = lines
-        .iter()
-        .position(|line| line.contains("Enter accept"))
-        .expect("footer must be visible");
-    assert_ne!(
-        error_row, footer_row,
-        "error and footer occupy distinct rows"
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("branch name cannot contain whitespace"))
     );
     assert!(lines.iter().any(|line| line.contains("bad branch")));
 }

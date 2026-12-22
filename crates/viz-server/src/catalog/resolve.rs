@@ -49,14 +49,7 @@ pub fn resolve_entry(
         .or_else(|| model_option.and_then(current_select_value));
     effective.model = effective.model.or(advertised_model);
     if let Some(model) = effective.model.as_deref() {
-        let option = model_option.ok_or_else(|| {
-            invalid(
-                "model",
-                format!("harness {harness_id} does not offer model selection"),
-                Vec::new(),
-            )
-        })?;
-        validate_select_offer("model", option, model)?;
+        validate_model(harness_id, &info.options, model)?;
     }
     validate_options(&info.options, &effective.options)?;
     populate_option_defaults(&info.options, &mut effective.options);
@@ -154,6 +147,22 @@ fn needs_default_thinking_discovery(info: &viz_protocol::HarnessInfo, model: &st
 fn default_thinking(entry: &HarnessEntry, model: Option<&str>) -> Option<String> {
     let model = model?;
     entry.valid_default_thinking(model).map(str::to_owned)
+}
+
+/// Checks that the harness offers `model`.
+pub fn validate_model(
+    harness_id: &str,
+    options: &[HarnessOption],
+    model: &str,
+) -> Result<(), SettingsError> {
+    let option = HarnessOption::find_model_option(options).ok_or_else(|| {
+        invalid(
+            "model",
+            format!("harness {harness_id} does not offer model selection"),
+            Vec::new(),
+        )
+    })?;
+    validate_select_offer("model", option, model)
 }
 
 fn validate_select_offer(

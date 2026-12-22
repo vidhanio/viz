@@ -1,44 +1,44 @@
 ---
 source: crates/viz-tui/tests/scenes.rs
-expression: "scene(130, 40, Some(ctrl('p')))"
+expression: "scene(130, 40, [ctrl('p')])"
 ---
-  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
-───────────────────────────╭ Command palette ─────────────────────────────────────────────────────────╮───────────────────────────
- ⌕ Filter   Ctrl+B         │                                                                          │                        │
-                           │   ⌕  ▏                                                      61 matches   │                        │
- ⌄ @local ?1 ●2 •2         │                                                                          │                        │
- BOTS                      │  ─ HELP ──                                                               │                        │
-  • Maya                   │  ›  Keybindings                                                     F1   │                        │
- REPOSITORIES              │     Help                                                                 │                        │
- ⌄ viz ?1 ●2               │  ─ PALETTE ──                                                            │                        │
-  ? Refactor session resolv│     Command palette                                             Ctrl+P   │────────────────────────╯
-   ├● @studio Peer review r│  ─ PANEL ──                                                              │
-   └· Extract parser state │     Toggle sidebar                                              Ctrl+B   │
-     └· Write parser tests │     Toggle context panel                                        Ctrl+]   │
-  ● Fix flaky steering test│     Show/hide archived threads                                   Alt+X   │
- ⌄ rune                    │  ─ PICKER ──                                                             │
- ⌄ notes •1                │     Search transcripts                                          Ctrl+F   │
-  • Document context panel │     Choose model                                                 Alt+M   │                   ✓ done
- ⌄ @studio                 │     Choose thinking level                                        Alt+T   │
- REPOSITORIES              │     Choose harness                                               Alt+H   │
- ⌄ infra                   │     Custom options                                               Alt+O   │
-  · Studio deployment      │     Refresh catalog                                              Alt+R   │
-                           │     Usage limits                                                 Alt+U   │              ✓ completed
-                           │     Attach file                                                  Alt+A   │
-                           │     Switch worktree                                                      │
-                           │  ─ TAB ──                                                                │
-                           │     Close tab                                                   Ctrl+W   │
-                           │     Next tab                                                  Ctrl+Tab   │
-                           │     Close other tabs                                                     │
-                           │     Previous tab                                                         │
-                           │  ─ THREAD ──                                                             │
-                           │     Load older entries                                          Ctrl+L   │
-                           │     Toggle details                                              Ctrl+E   │
-                           │     Stop response                                                  Esc   │
-                           │     Fork thread                                                  Alt+F   │────────────────────────╮
-                           │     Answer question                                              Alt+Q   │                        │
-                           │     Switch subagents                                             Alt+S   │                        │
-                           │  ↑ ↓ navigate    Enter select    Esc close                               │  steer   Ctrl+P    F1  │
-                           │                                                                          │────────────────────────╯
-                           ╰──────────────────────────────────────────────────────────────────────────╯
- @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+  ┃
+  ┃  # Run tests                                                                          Refactor session resolver
+  ┃  $ cargo test -p viz-server --lib
+  ┃                                                                                            xt
+  ┃  running 14 tests                 Commands                                           esc    tokens
+  ┃  test result: ok. 14 passed; 0                                                             sed
+  ┃                                   Search                                                    spent
+
+     ◉ Extract parser state machine   Threads
+       ↳ Parser state machine extra   New thread                                    ctrl+x n   nspect the resolver
+                                      New thread in…                                ctrl+x N   xtract the pure state machine
+     ▣ 199ms                          Worktrees                                                dd regression tests
+                                      Switch thread                                   ctrl+o
+  ┃                                   Search messages                               ctrl+x f   ents
+  ┃  Run the migration check                                                                   ract parser state machine
+  ┃                                   Model                                                    r review resolver @studio
+                                      Switch model                                  ctrl+x m
+  ┃                                   Thinking level                                ctrl+x t
+  ┃  harness exited with status 1     Cycle thinking level                            ctrl+t
+  ┃                                   Model options
+                                      Refresh models
+     ▣ 10ms · failed
+                                      Prompt
+  ┃                                   Open editor                                   ctrl+x e
+  ┃  Continue with resolver wiring    Interrupt                                      esc esc
+  ┃                                   Answer question                               ctrl+x a
+                                      Attach file                                    /attach
+     + Thought: Next I will wire th
+                                      This thread
+     I'm wiring the actor into the    Rename thread                                 ctrl+x r
+                                      Archive thread
+  ┃                                   Toggle unread
+  ┃  How should the resolver handle   Delete thread
+  ┃                                   Fork thread                                   ctrl+x y
+  ┃
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                 ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

@@ -7,24 +7,18 @@
 /// One discrete client action offered by viz UIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
-    /// Start a new thread.
+    /// Start a new thread from an empty prompt.
     NewThread,
+    /// Start a new thread in another directory or worktree.
+    NewThreadIn,
     /// Submit the composer prompt.
     SubmitPrompt,
-    /// Focus the workspace sidebar.
-    FocusSidebar,
-    /// Focus the transcript timeline.
-    FocusTimeline,
-    /// Focus the composer.
-    FocusComposer,
     /// Edit the composer in `$VISUAL`/`$EDITOR`.
     EditInEditor,
     /// Quit the client.
     Quit,
     /// Stop the running turn.
     StopTurn,
-    /// Interrupt the running turn or leave the client.
-    Interrupt,
     /// Load older transcript entries.
     LoadOlder,
     /// Expand or collapse the focused tool or thought block.
@@ -57,12 +51,12 @@ pub enum Action {
     ToggleSidebar,
     /// Toggle the right context panel.
     ToggleContextPanel,
-    /// Open the harness and model picker.
+    /// Open the model picker spanning every harness.
     OpenModelPicker,
     /// Open the thinking-level picker.
     OpenThinkingPicker,
-    /// Open the harness picker.
-    OpenHarnessPicker,
+    /// Step to the next thinking level.
+    CycleThinking,
     /// Open the custom harness options picker.
     OpenOptionsPicker,
     /// Re-probe the configured harness catalog.
@@ -71,6 +65,8 @@ pub enum Action {
     OpenWorktreePicker,
     /// Open subscription usage limits.
     OpenUsage,
+    /// Switch to another thread.
+    SwitchThread,
     /// Search every thread's transcript.
     SearchThreads,
     /// Attach a local file to the next prompt.
@@ -79,8 +75,6 @@ pub enum Action {
     DetachFile,
     /// Open the fuzzy command palette.
     OpenCommandPalette,
-    /// Open the searchable keybindings/help overlay.
-    OpenHelp,
     /// Open the searchable keybindings overlay.
     OpenKeybindings,
 }
@@ -243,6 +237,14 @@ pub const ACTIONS: &[ActionSpec] = &[
         always,
     ),
     spec(
+        Action::NewThreadIn,
+        "New thread in…",
+        ActionCategory::Workspace,
+        "Start a new thread in another directory or worktree",
+        None,
+        always,
+    ),
+    spec(
         Action::SubmitPrompt,
         "Send prompt",
         ActionCategory::Workspace,
@@ -251,32 +253,8 @@ pub const ACTIONS: &[ActionSpec] = &[
         always,
     ),
     spec(
-        Action::FocusSidebar,
-        "Focus sidebar",
-        ActionCategory::Workspace,
-        "Move focus to the workspace sidebar",
-        None,
-        always,
-    ),
-    spec(
-        Action::FocusTimeline,
-        "Focus timeline",
-        ActionCategory::Workspace,
-        "Move focus to the transcript timeline",
-        None,
-        always,
-    ),
-    spec(
-        Action::FocusComposer,
-        "Focus composer",
-        ActionCategory::Workspace,
-        "Move focus to the prompt composer",
-        None,
-        always,
-    ),
-    spec(
         Action::EditInEditor,
-        "Edit in editor",
+        "Open editor",
         ActionCategory::Workspace,
         "Edit the composer in $VISUAL or $EDITOR",
         None,
@@ -292,19 +270,11 @@ pub const ACTIONS: &[ActionSpec] = &[
     ),
     spec(
         Action::StopTurn,
-        "Stop response",
+        "Interrupt",
         ActionCategory::Thread,
         "Stop the running turn",
         None,
         needs_working,
-    ),
-    spec(
-        Action::Interrupt,
-        "Interrupt",
-        ActionCategory::Thread,
-        "Stop a running turn or quit when idle",
-        None,
-        always,
     ),
     spec(
         Action::LoadOlder,
@@ -316,7 +286,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     ),
     spec(
         Action::ToggleExpanded,
-        "Toggle details",
+        "Expand last block",
         ActionCategory::Thread,
         "Expand or collapse the focused tool or thought block",
         None,
@@ -420,7 +390,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     ),
     spec(
         Action::ToggleSidebar,
-        "Toggle sidebar",
+        "Toggle thread tree",
         ActionCategory::Panel,
         "Show or hide the workspace sidebar",
         None,
@@ -436,31 +406,31 @@ pub const ACTIONS: &[ActionSpec] = &[
     ),
     spec(
         Action::OpenModelPicker,
-        "Choose model",
+        "Switch model",
         ActionCategory::Picker,
-        "Choose the harness and model",
+        "Choose the model, across every harness",
         Some("/model"),
         always,
     ),
     spec(
         Action::OpenThinkingPicker,
-        "Choose thinking level",
+        "Thinking level",
         ActionCategory::Picker,
         "Choose the thinking level",
         Some("/thinking"),
         always,
     ),
     spec(
-        Action::OpenHarnessPicker,
-        "Choose harness",
+        Action::CycleThinking,
+        "Cycle thinking level",
         ActionCategory::Picker,
-        "Choose the harness for this thread",
+        "Step to the next thinking level",
         None,
         always,
     ),
     spec(
         Action::OpenOptionsPicker,
-        "Custom options",
+        "Model options",
         ActionCategory::Picker,
         "Configure harness-specific options",
         None,
@@ -468,7 +438,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     ),
     spec(
         Action::RefreshCatalog,
-        "Refresh catalog",
+        "Refresh models",
         ActionCategory::Picker,
         "Re-probe configured harnesses",
         None,
@@ -476,7 +446,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     ),
     spec(
         Action::OpenWorktreePicker,
-        "Switch worktree",
+        "Worktrees",
         ActionCategory::Picker,
         "Switch to a thread's worktree or create a worktree for a new thread",
         None,
@@ -484,15 +454,23 @@ pub const ACTIONS: &[ActionSpec] = &[
     ),
     spec(
         Action::OpenUsage,
-        "Usage limits",
+        "View usage",
         ActionCategory::Picker,
         "Show subscription usage limits",
         None,
         always,
     ),
     spec(
+        Action::SwitchThread,
+        "Switch thread",
+        ActionCategory::Picker,
+        "Jump to another thread",
+        None,
+        always,
+    ),
+    spec(
         Action::SearchThreads,
-        "Search transcripts",
+        "Search messages",
         ActionCategory::Picker,
         "Search every thread's transcript",
         None,
@@ -519,14 +497,6 @@ pub const ACTIONS: &[ActionSpec] = &[
         "Command palette",
         ActionCategory::Palette,
         "Search and run any action",
-        None,
-        always,
-    ),
-    spec(
-        Action::OpenHelp,
-        "Help",
-        ActionCategory::Help,
-        "Open searchable keybindings and actions",
         None,
         always,
     ),

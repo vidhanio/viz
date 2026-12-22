@@ -12,31 +12,34 @@ use ratatui::{
 };
 use viz_app::{FleetState, ThreadKey};
 
-use super::{Build, VisualRow};
+use super::{Build, INDENT, SPINNER, VisualRow};
 use crate::{
     App, Geometry,
     images::Images,
-    view::text::{Ink, clip_spans, push_text, width_of},
+    view::text::{Ink, clip_spans},
 };
 
 fn image_fallback_line(name: &str, width: usize, ink: &Ink) -> Line<'static> {
-    if width == 0 {
-        return Line::default();
-    }
-    let border = Style::new().fg(ink.hairline);
-    let label = format!(" [image: {name}] ");
-    let mut spans = vec![
-        Span::styled("╭─", border),
-        Span::styled(label.clone(), Style::new().fg(ink.info)),
-    ];
-    let used = width_of(&[
-        Span::styled("╭─", border),
-        Span::styled(label, Style::new()),
-    ]);
-    let fill = width.saturating_sub(1).saturating_sub(used);
-    push_text(&mut spans, &"─".repeat(fill), border);
-    push_text(&mut spans, "╮", border);
-    Line::from(clip_spans(&spans, width))
+    let chip = Span::styled(
+        format!(" {name} "),
+        Style::new().bg(ink.chip_fill).fg(ink.text_secondary),
+    );
+    Line::from(clip_spans(&[chip], width))
+}
+
+/// Swaps the spinner placeholder for the current animation frame.
+fn animated(spans: &[Span<'static>], frame: usize) -> Line<'static> {
+    spans
+        .iter()
+        .map(|span| {
+            if span.content == SPINNER {
+                Span::styled(crate::view::spinner(frame), span.style)
+            } else {
+                span.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 impl App {
@@ -60,7 +63,6 @@ impl App {
             fleet,
             key,
             expanded,
-            selected: self.selected_entry.as_ref(),
             images,
             ink: &self.roles,
             width: usize::from(area.width),
@@ -123,9 +125,15 @@ impl App {
                     if let Some(background) = background {
                         frame.render_widget(Block::new().bg(*background), rect);
                     }
-                    frame.render_widget(Line::from(spans.clone()), rect);
+                    frame.render_widget(animated(spans, self.frame), rect);
                 }
                 VisualRow::Image { key, name, height } => {
+                    let indent = u16::try_from(INDENT).unwrap_or_default().min(rect.width);
+                    let rect = Rect {
+                        x: rect.x + indent,
+                        width: rect.width - indent,
+                        ..rect
+                    };
                     let full_height = usize::from(*height);
                     let full_visible =
                         start >= offset && start.saturating_add(full_height) <= viewport_end;

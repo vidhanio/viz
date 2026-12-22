@@ -1,44 +1,44 @@
 ---
 source: crates/viz-tui/tests/scenes.rs
-expression: "scene(130, 40, Some(Msg::Refresh))"
+expression: "scene(130, 40, [Msg::Refresh])"
 ---
-  viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
-                             │  │     let note = "idle";                                                                       │
- ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
- BOTS                        │  │     match state {                                                                            │
-  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
- REPOSITORIES                │  │         _ => Action::Step,                                                                   │
- ⌄ viz ?1 ●2                 │  │     }                                                                                        │
-  ? Refactor session resolver│  │ }                                                                                            │
-   ├● @studio Peer review re…│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
-   └· Extract parser state m…│
-     └· Write parser tests   │  │ Keep the transition table pure.
-  ● Fix flaky steering test  │
- ⌄ rune                    ╭ Input requested ─────────────────────────────────────────────────────────╮
- ⌄ notes •1                │                                                                          │
-  • Document context panel │  How should the resolver handle a cancelled turn during steering?        │
- ⌄ @studio                 │                                                                          │                   ✓ done
- REPOSITORIES              │  › Strategy *   ‹ Wait for safe boundary ›                               │
- ⌄ infra                   │      Choose how to reconcile the steer                                   │
-  · Studio deployment      │    Note   Preserve the steer slot                                        │
-                           │    Notify on completion   ● yes                                          │
-                           │                                                                          │              ✓ completed
-                           │   Enter accept   ^D decline   Esc cancel                                 │
-                           │                                                                          │
-                           ╰──────────────────────────────────────────────────────────────────────────╯
-                             │
-                             │  ! harness exited with status 1
-                             │
-                             │  ▌ Continue with resolver wiring
-                             │
-                             │  ▸ · Next I will wire the actor to the extracted state machine.
-                             │
-                             │  I'm wiring the actor into the resolver and checking the event loop.▌
-                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Question waiting — Alt+Q                                                                    │
-                             │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
-                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
-                             │
- @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit
+ ● Refactor session resolver @…  ● Peer review resolver @studio
+     ☐ wire executor
+                                                                                          Refactor session resolver
+  ┃
+  ┃  # Run tests                                                                          Context
+  ┃  $ cargo test -p viz-server --lib                                                     96.0k tokens
+  ┃                                                                                       48% used
+  ┃  running 14 tests                                                                     $0.42 spent
+  ┃  test result: ok. 14 passed; 0 failed
+  ┃                                                                                       Todo
+                                                                                                       he resolver
+     ◉ Extract parser state   Question                                                           esc   he pure state machine
+       ↳ Parser state machi                                                                            ssion tests
+                              How should the resolver handle a cancelled turn during steering?
+     ▣ 199ms
+                              ┃ Strategy *   ‹ Wait for safe boundary ›                                ser state machine
+  ┃                             Choose how to reconcile the steer                                       resolver @studio
+  ┃  Run the migration chec     Note   Preserve the steer slot
+  ┃                             Notify on completion   ● yes
+
+  ┃                           enter send   ctrl+d decline
+  ┃  harness exited with st
+  ┃
+
+     ▣ 10ms · failed
+
+  ┃
+  ┃  Continue with resolver wiring
+  ┃
+
+     + Thought: Next I will wire the actor to the extracted state machine.
+
+     I'm wiring the actor into the resolver and checking the event loop.
+
+  ┃
+  ┃
+  ┃
+  ┃  Claude Opus 4  Claude Code · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ⠋  esc interrupt  @local                 ◉ 1   96.0k (48%) · $0.42   ctrl+p commands

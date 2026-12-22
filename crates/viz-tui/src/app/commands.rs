@@ -4,8 +4,8 @@ use viz_app::{
     DraftTarget, EnvId, FleetState, ThreadKey,
     commands::{LocalCommand, ParsedCommand},
     protocol::{
-        HarnessInfo, HarnessOption, HarnessProbeState, Knowledge, OptionValue, Patch,
-        ThreadSettings, ThreadStatus, ThreadSummary,
+        HarnessInfo, HarnessOption, Knowledge, OptionValue, Patch, ThreadSettings, ThreadStatus,
+        ThreadSummary,
     },
 };
 
@@ -13,18 +13,40 @@ use super::{App, LaunchOrigin, connected};
 use crate::{
     Effect,
     attach::AttachmentMeta,
-    dialog::{Dialog, SelectDialog},
+    dialog::{Dialog, SelectDialog, Status},
     pickers::{
-        NewThreadSettings, PickerAction, attachment_picker_items, effective_harness,
-        effective_model, harness_picker_items, model_picker_items, option_choice_items,
-        option_picker_items, thinking_choices, thinking_picker_items,
+        CatalogDialog, CatalogKind, NewThreadSettings, PickerAction, attachment_picker_items,
+        effective_harness, effective_model, harness_name, harness_problem, model_name,
+        model_picker_items, next_thinking, option_choice_items, option_picker_items,
+        thinking_choices, thinking_picker_items,
     },
 };
 
+/// Settings a draft target will run with, including updates still on their way.
 struct TargetSnapshot {
     harness: Option<String>,
     settings: ThreadSettings,
     live_options: Vec<HarnessOption>,
+}
+
+impl TargetSnapshot {
+    fn harness<'a>(&self, harnesses: &'a [HarnessInfo]) -> Option<&'a HarnessInfo> {
+        effective_harness(harnesses, self.harness.as_deref())
+    }
+
+    fn options<'a>(&'a self, harness: Option<&'a HarnessInfo>) -> &'a [HarnessOption] {
+        harness
+            .filter(|info| !info.options.is_empty())
+            .map_or(&self.live_options, |info| &info.options)
+    }
+}
+
+/// The model line shown under the prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelLine {
+    pub model: String,
+    pub harness: String,
+    pub thinking: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +83,7 @@ impl App {
             LocalCommand::Model => {
                 let mut effects = self.restore_after_local_command();
                 let target = self.current_target();
-                effects.extend(self.open_model_picker(&target, fleet));
+                effects.extend(self.open_catalog(CatalogKind::Models(target), fleet));
                 effects
             }
             LocalCommand::Thinking => {
@@ -74,9 +96,7 @@ impl App {
                 let mut effects = self.restore_after_local_command();
                 let path = single_arg(&args);
                 if path.is_empty() {
-                    self.notice =
-                        "attach: usage /attach <path> · relative to the thread working directory"
-                            .into();
+                    self.notice = "/attach needs a path".into();
                     return effects;
                 }
                 let target = self.current_target();
@@ -86,7 +106,7 @@ impl App {
             LocalCommand::Detach => {
                 let mut effects = self.restore_after_local_command();
                 let arg = single_arg(&args);
-                effects.extend(self.detach_command(&arg));
+                effects.extend(self.detach_command(&arg, fleet));
                 effects
             }
         }
@@ -96,16 +116,16 @@ impl App {
         let mut effects = self.restore_after_local_command();
         let base = self.composer_text();
         if prompt.is_empty() {
-            effects.extend(self.create_empty_thread(fleet));
+            effects.extend(self.go_home(fleet));
             return effects;
         }
         if self.launching.is_some() {
-            self.notice = "new thread launch already in progress".into();
+            self.notice = "Already starting a thread".into();
             self.restore_new_prompt(prompt, &base);
             return effects;
         }
         if !connected(fleet, &self.env) {
-            self.notice = format!("new thread: @{} is disconnected", self.env);
+            self.notice = format!("@{} is offline", self.env);
             self.restore_new_prompt(prompt, &base);
             return effects;
         }
@@ -145,7 +165,6 @@ impl App {
         match result {
             Ok(key) => {
                 self.pending_new_prompt = None;
-                let _cleared = self.new_settings.remove(env);
                 self.open(&key, fleet)
             }
             Err(error) => {
@@ -159,18 +178,17 @@ impl App {
                         && self.persisted_text == pending.base
                     {
                         self.restore_new_prompt(&pending.prompt, &pending.base);
-                        self.notice = format!("new thread: {error}");
+                        self.notice = format!("Couldn't start thread: {error}");
                     } else {
                         effects.push(Effect::RecoverNewThreadDraft {
                             env: pending.env.clone(),
                             text: format!("/new {}", pending.prompt),
                         });
-                        self.notice = format!(
-                            "new thread: {error} — Launch failed — prompt saved in new-thread draft"
-                        );
+                        self.notice =
+                            format!("Couldn't start thread: {error}. Your prompt was kept.");
                     }
                 } else {
-                    self.notice = format!("new thread: {error}");
+                    self.notice = format!("Couldn't start thread: {error}");
                 }
                 effects
             }
@@ -183,49 +201,67 @@ impl App {
             .is_some_and(|state| state.inflight.is_some())
     }
 
-    pub(super) fn detach_from_action(&mut self) -> Vec<Effect> {
+    /// Leaves the open threads behind for an empty prompt that continues in the
+    /// same directory with the same model.
+    pub(crate) fn go_home(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        let Some(key) = self.active().cloned() else {
+            return vec![];
+        };
+        if let Some(summary) = Self::summary(fleet, &key) {
+            let snapshot = self.target_snapshot(&DraftTarget::Thread(key.clone()), fleet);
+            self.new_cwds.insert(key.env.clone(), summary.cwd);
+            self.new_settings.insert(
+                key.env.clone(),
+                NewThreadSettings {
+                    harness: snapshot.harness,
+                    model: snapshot.settings.model,
+                    thinking: snapshot.settings.thinking,
+                    options: snapshot.settings.options,
+                },
+            );
+        }
+        self.tabs.deactivate();
+        self.switched(Some(&key), fleet)
+    }
+
+    /// Where a new thread in the current environment starts, if known.
+    pub(crate) fn new_thread_cwd(&self, fleet: &FleetState) -> &str {
+        match self.new_cwds.get(&self.env) {
+            Some(cwd) => cwd,
+            None if fleet.env(&self.env).is_some_and(|env| env.local) => &self.default_cwd,
+            None => "",
+        }
+    }
+
+    pub(super) fn detach_from_action(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let target = self.current_target();
         if self.draft_attachments.is_empty() {
-            self.notice = "detach: no pending attachments".into();
+            self.notice = "No attachments".into();
             return vec![];
         }
         if self.draft_attachments.len() == 1 {
             return vec![Effect::DetachAttachment { target, index: 0 }];
         }
-        self.open_attachment_picker(&target);
-        vec![]
+        self.open_catalog(CatalogKind::Attachments(target), fleet)
     }
 
-    fn detach_command(&mut self, arg: &str) -> Vec<Effect> {
+    fn detach_command(&mut self, arg: &str, fleet: &FleetState) -> Vec<Effect> {
         let target = self.current_target();
         if self.draft_attachments.is_empty() {
-            self.notice = "detach: no pending attachments".into();
+            self.notice = "No attachments".into();
             return vec![];
         }
         if arg.is_empty() {
             if self.draft_attachments.len() == 1 {
                 return vec![Effect::DetachAttachment { target, index: 0 }];
             }
-            self.open_attachment_picker(&target);
-            return vec![];
+            return self.open_catalog(CatalogKind::Attachments(target), fleet);
         }
         if let Some(index) = match_attachment(&self.draft_attachments, arg) {
             return vec![Effect::DetachAttachment { target, index }];
         }
-        self.notice = format!("detach: no attachment matches {arg:?}");
+        self.notice = format!("No attachment matches {arg:?}");
         vec![]
-    }
-
-    fn open_attachment_picker(&mut self, target: &DraftTarget) {
-        let items = attachment_picker_items(&self.draft_attachments, target);
-        if items.is_empty() {
-            self.notice = "detach: no pending attachments".into();
-            return;
-        }
-        self.dialogs.push(Dialog::Catalog(SelectDialog::new(
-            "Remove attachment",
-            items,
-        )));
     }
 
     fn target_snapshot(&self, target: &DraftTarget, fleet: &FleetState) -> TargetSnapshot {
@@ -280,32 +316,117 @@ impl App {
             .map_or(&[], |state| state.workspace.harnesses())
     }
 
-    pub(super) fn open_harness_picker(
-        &mut self,
-        target: &DraftTarget,
-        fleet: &FleetState,
-    ) -> Vec<Effect> {
+    /// Model, harness, and thinking level `target` will run with.
+    pub(crate) fn model_line(&self, target: &DraftTarget, fleet: &FleetState) -> Option<ModelLine> {
+        let snapshot = self.target_snapshot(target, fleet);
+        let harness = snapshot.harness(Self::env_harnesses(fleet, target.env()));
+        let harness_label = harness
+            .map(|info| harness_name(info).to_owned())
+            .or_else(|| snapshot.harness.clone())?;
+        let model = effective_model(harness, snapshot.settings.model.as_deref())
+            .map(|model| model_name(harness, &model));
+        Some(ModelLine {
+            model: model.unwrap_or_else(|| "Default model".into()),
+            harness: harness_label,
+            thinking: snapshot.settings.thinking,
+        })
+    }
+
+    /// Projects one catalog dialog from the live catalog.
+    fn catalog_select(&self, kind: &CatalogKind, fleet: &FleetState) -> SelectDialog<PickerAction> {
+        let target = kind.target();
         let snapshot = self.target_snapshot(target, fleet);
         let harnesses = Self::env_harnesses(fleet, target.env());
-        let items =
-            harness_picker_items(harnesses, snapshot.harness.as_deref(), target, target.env());
+        let harness = snapshot.harness(harnesses);
+        let settings = &snapshot.settings;
+        match kind {
+            CatalogKind::Models(target) => {
+                let items =
+                    model_picker_items(harnesses, harness, settings.model.as_deref(), target);
+                let status = items.is_empty().then_some(Status::Empty("No harnesses"));
+                SelectDialog::new("Switch model", items).with_status(status)
+            }
+            CatalogKind::Thinking { target, failure } => {
+                let model = effective_model(harness, settings.model.as_deref());
+                let (items, status) =
+                    match thinking_choices(harness, model.as_deref(), &snapshot.live_options) {
+                        Knowledge::Known(choices) => (
+                            thinking_picker_items(&choices, settings.thinking.as_deref(), target),
+                            None,
+                        ),
+                        Knowledge::Unsupported => {
+                            (Vec::new(), Some(Status::Empty("No thinking levels")))
+                        }
+                        Knowledge::Unknown => (
+                            Vec::new(),
+                            Some(failure.clone().map_or(Status::Loading, Status::Error)),
+                        ),
+                    };
+                SelectDialog::new("Thinking level", items).with_status(status)
+            }
+            CatalogKind::Options(target) => {
+                let items =
+                    option_picker_items(snapshot.options(harness), &settings.options, target);
+                let status = items.is_empty().then_some(Status::Empty("No options"));
+                SelectDialog::new("Model options", items).with_status(status)
+            }
+            CatalogKind::OptionChoices { target, id } => {
+                let items = snapshot
+                    .options(harness)
+                    .iter()
+                    .find(|option| &option.id == id)
+                    .map(|option| option_choice_items(option, settings.options.get(id), target))
+                    .unwrap_or_default();
+                let status = items.is_empty().then_some(Status::Empty("No values"));
+                SelectDialog::new("Model options", items).with_status(status)
+            }
+            CatalogKind::Attachments(target) => SelectDialog::new(
+                "Remove attachment",
+                attachment_picker_items(&self.draft_attachments, target),
+            ),
+        }
+    }
+
+    pub(super) fn open_catalog(&mut self, kind: CatalogKind, fleet: &FleetState) -> Vec<Effect> {
+        self.popup = None;
+        let select = self.catalog_select(&kind, fleet);
         self.dialogs
-            .push(Dialog::Catalog(SelectDialog::new("Choose harness", items)));
+            .push(Dialog::Catalog(CatalogDialog { kind, select }));
         vec![]
     }
 
-    pub(super) fn open_model_picker(
-        &mut self,
+    /// Re-projects the open catalog dialog so late results appear in place.
+    pub(super) fn refresh_catalog_dialog(&mut self, fleet: &FleetState) {
+        let Some(Dialog::Catalog(dialog)) = self.dialogs.top() else {
+            return;
+        };
+        let kind = dialog.kind.clone();
+        let next = self.catalog_select(&kind, fleet);
+        if let Some(Dialog::Catalog(dialog)) = self.dialogs.current() {
+            dialog.select.refresh(next);
+        }
+    }
+
+    /// What is known about the levels of the model `target` will run with,
+    /// and the request that learns them when nothing is.
+    fn thinking_knowledge(
+        &self,
         target: &DraftTarget,
         fleet: &FleetState,
-    ) -> Vec<Effect> {
+    ) -> (Knowledge<Vec<viz_app::protocol::OptionChoice>>, Vec<Effect>) {
         let snapshot = self.target_snapshot(target, fleet);
-        let harnesses = Self::env_harnesses(fleet, target.env());
-        let harness = effective_harness(harnesses, snapshot.harness.as_deref());
-        let items = model_picker_items(harness, snapshot.settings.model.as_deref(), target);
-        self.dialogs
-            .push(Dialog::Catalog(SelectDialog::new("Choose model", items)));
-        vec![]
+        let harness = snapshot.harness(Self::env_harnesses(fleet, target.env()));
+        let model = effective_model(harness, snapshot.settings.model.as_deref());
+        let knowledge = thinking_choices(harness, model.as_deref(), &snapshot.live_options);
+        let effects = match (&knowledge, harness, model) {
+            (Knowledge::Unknown, Some(harness), Some(model)) => vec![Effect::DiscoverThinking {
+                env: target.env().clone(),
+                harness: harness.id.clone(),
+                model,
+            }],
+            _ => Vec::new(),
+        };
+        (knowledge, effects)
     }
 
     pub(super) fn open_thinking_picker(
@@ -313,69 +434,64 @@ impl App {
         target: &DraftTarget,
         fleet: &FleetState,
     ) -> Vec<Effect> {
-        let snapshot = self.target_snapshot(target, fleet);
-        let harnesses = Self::env_harnesses(fleet, target.env());
-        let harness = effective_harness(harnesses, snapshot.harness.as_deref());
-        let model = effective_model(harness, snapshot.settings.model.as_deref());
-        let items = thinking_picker_items(
-            harness,
-            model.as_deref(),
-            snapshot.settings.thinking.as_deref(),
-            &snapshot.live_options,
-            target,
-        );
-        self.dialogs
-            .push(Dialog::Catalog(SelectDialog::new("Thinking level", items)));
-        vec![]
-    }
-
-    pub(super) fn open_options_picker(
-        &mut self,
-        target: &DraftTarget,
-        fleet: &FleetState,
-    ) -> Vec<Effect> {
-        let snapshot = self.target_snapshot(target, fleet);
-        let harnesses = Self::env_harnesses(fleet, target.env());
-        let harness = effective_harness(harnesses, snapshot.harness.as_deref());
-        let items = option_picker_items(
-            harness,
-            &snapshot.settings.options,
-            &snapshot.live_options,
-            target,
-            target.env(),
-        );
-        self.dialogs
-            .push(Dialog::Catalog(SelectDialog::new("Custom options", items)));
-        vec![]
-    }
-
-    fn open_option_choices(
-        &mut self,
-        target: &DraftTarget,
-        id: &str,
-        fleet: &FleetState,
-    ) -> Vec<Effect> {
-        let snapshot = self.target_snapshot(target, fleet);
-        let harnesses = Self::env_harnesses(fleet, target.env());
-        let harness = effective_harness(harnesses, snapshot.harness.as_deref());
-        let options = harness
-            .filter(|info| !info.options.is_empty())
-            .map_or(snapshot.live_options.as_slice(), |info| {
-                info.options.as_slice()
-            });
-        let Some(option) = options.iter().find(|option| option.id == id).cloned() else {
-            self.notice = format!("option {id:?} is not advertised by this harness");
-            return vec![];
+        let (_knowledge, mut effects) = self.thinking_knowledge(target, fleet);
+        let kind = CatalogKind::Thinking {
+            target: target.clone(),
+            failure: None,
         };
-        let current = snapshot.settings.options.get(id);
-        let items = option_choice_items(&option, current, target);
-        if items.is_empty() {
-            self.notice = format!("option {id:?} has no selectable values");
-            return vec![];
+        effects.extend(self.open_catalog(kind, fleet));
+        effects
+    }
+
+    /// Steps to the next level, or asks for the levels when they are unknown.
+    pub(super) fn cycle_thinking(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        let target = self.current_target();
+        match self.thinking_knowledge(&target, fleet).0 {
+            Knowledge::Known(choices) => {
+                let current = self.target_snapshot(&target, fleet).settings.thinking;
+                let next = next_thinking(&choices, current.as_deref());
+                self.apply_thinking(&target, next, fleet)
+            }
+            Knowledge::Unsupported => {
+                self.notice = "No thinking levels for this model".into();
+                vec![]
+            }
+            Knowledge::Unknown => self.open_thinking_picker(&target, fleet),
         }
-        self.dialogs
-            .push(Dialog::Catalog(SelectDialog::new("Option value", items)));
-        vec![]
+    }
+
+    pub(super) fn thinking_discovered(
+        &mut self,
+        env: &EnvId,
+        harness: &str,
+        model: &str,
+        result: Result<(), String>,
+        fleet: &FleetState,
+    ) {
+        let Err(error) = result else {
+            return;
+        };
+        let Some(Dialog::Catalog(CatalogDialog {
+            kind: CatalogKind::Thinking { target, .. },
+            ..
+        })) = self.dialogs.top()
+        else {
+            return;
+        };
+        let snapshot = self.target_snapshot(target, fleet);
+        let info = snapshot.harness(Self::env_harnesses(fleet, target.env()));
+        let still_wanted = target.env() == env
+            && info.is_some_and(|info| info.id == harness)
+            && effective_model(info, snapshot.settings.model.as_deref()).as_deref() == Some(model);
+        if still_wanted
+            && let Some(Dialog::Catalog(CatalogDialog {
+                kind: CatalogKind::Thinking { failure, .. },
+                ..
+            })) = self.dialogs.current()
+        {
+            *failure = Some(error);
+            self.refresh_catalog_dialog(fleet);
+        }
     }
 
     pub(crate) fn dispatch_picker_action(
@@ -384,219 +500,150 @@ impl App {
         fleet: &FleetState,
     ) -> Vec<Effect> {
         match action {
-            PickerAction::RefreshCatalog { env } => {
-                self.dialogs.pop();
-                self.notice = format!("refreshing harness catalog · @{env}");
-                vec![Effect::RefreshHarnesses { env }]
-            }
-            PickerAction::OpenHarnessPicker { target } => {
-                self.dialogs.pop();
-                self.open_harness_picker(&target, fleet)
-            }
-            PickerAction::OpenThinkingPicker { target } => {
-                self.dialogs.pop();
-                self.open_thinking_picker(&target, fleet)
-            }
-            PickerAction::OpenOptionsPicker { target } => {
-                self.dialogs.pop();
-                self.open_options_picker(&target, fleet)
-            }
+            PickerAction::RefreshCatalog { env } => vec![Effect::RefreshHarnesses { env }],
             PickerAction::OpenOptionChoices { target, id } => {
-                self.open_option_choices(&target, &id, fleet)
+                self.open_catalog(CatalogKind::OptionChoices { target, id }, fleet)
             }
-            PickerAction::ChooseHarness { target, harness } => {
+            PickerAction::ChooseModel {
+                target,
+                harness,
+                model,
+            } => {
                 self.dialogs.pop();
-                self.apply_harness(target, &harness, fleet)
-            }
-            PickerAction::ChooseModel { target, model } => {
-                self.dialogs.pop();
-                self.apply_model(target, model, fleet)
+                self.choose_model(&target, &harness, model, fleet)
             }
             PickerAction::ChooseThinking { target, thinking } => {
                 self.dialogs.pop();
-                self.apply_thinking(target, thinking, fleet)
+                self.apply_thinking(&target, thinking, fleet)
             }
             PickerAction::ChooseOption { target, id, value } => {
                 self.dialogs.pop();
-                self.apply_option(target, &id, value, fleet)
+                self.apply_option(&target, &id, value, fleet)
             }
             PickerAction::DetachAttachment { target, index } => {
                 self.dialogs.pop();
                 vec![Effect::DetachAttachment { target, index }]
             }
-            PickerAction::Noop => {
-                self.dialogs.pop();
-                vec![]
-            }
         }
     }
 
-    fn apply_harness(
+    /// Applies a model, moving to its harness when it belongs to another one,
+    /// and learns or offers its thinking levels next.
+    fn choose_model(
         &mut self,
-        target: DraftTarget,
+        target: &DraftTarget,
         harness: &str,
+        model: Option<String>,
         fleet: &FleetState,
     ) -> Vec<Effect> {
         let harnesses = Self::env_harnesses(fleet, target.env());
         let Some(info) = harnesses.iter().find(|info| info.id == harness) else {
-            self.notice = format!("unknown harness {harness:?}");
+            self.notice = format!("{harness} is gone");
             return vec![];
         };
-        match &info.probe_state {
-            HarnessProbeState::NeedsAuth { message } => {
-                self.notice = format!("harness {harness} needs authentication: {}", message.trim());
-                return vec![];
-            }
-            HarnessProbeState::Unavailable { message } => {
-                self.notice = format!("harness {harness} is unavailable: {}", message.trim());
-                return vec![];
-            }
-            HarnessProbeState::Unprobed
-            | HarnessProbeState::Probing
-            | HarnessProbeState::Ready
-            | HarnessProbeState::Stale { .. } => {}
-        }
-        let snapshot = self.target_snapshot(&target, fleet);
-        let current =
-            effective_harness(harnesses, snapshot.harness.as_deref()).map(|info| info.id.as_str());
-        if current == Some(harness) {
+        if let Some(problem) = harness_problem(&info.probe_state) {
+            self.notice = format!("{}: {problem}", harness_name(info));
             return vec![];
         }
-        match target {
-            DraftTarget::Thread(key) => {
-                if thread_busy(fleet, &key) {
-                    self.notice = "cannot switch harness while the thread is active".into();
-                    return vec![];
-                }
-                self.submit_thread_update(
-                    &key,
-                    PendingThreadUpdate {
-                        harness: Patch::Set(harness.to_owned()),
-                        settings: ThreadSettings::default(),
-                    },
-                    fleet,
-                )
-            }
-            DraftTarget::New(env) => {
-                let pending = self.new_settings.entry(env).or_default();
-                pending.harness = Some(harness.to_owned());
-                pending.model = None;
-                pending.thinking = None;
-                pending.options.clear();
-                vec![]
-            }
+        let snapshot = self.target_snapshot(target, fleet);
+        let switching = snapshot.harness(harnesses).map(|info| info.id.as_str()) != Some(harness);
+        if switching
+            && let DraftTarget::Thread(key) = target
+            && thread_busy(fleet, key)
+        {
+            self.notice = "Can't switch harness while it's working".into();
+            return vec![];
         }
+        let settings = if switching {
+            ThreadSettings {
+                model,
+                ..ThreadSettings::default()
+            }
+        } else {
+            let mut settings = snapshot.settings.clone();
+            settings.model = model;
+            let effective = effective_model(Some(info), settings.model.as_deref());
+            let levels = thinking_choices(Some(info), effective.as_deref(), &snapshot.live_options);
+            settings.thinking = settings.thinking.filter(|thinking| {
+                matches!(&levels, Knowledge::Known(choices)
+                    if choices.iter().any(|choice| &choice.value == thinking))
+            });
+            settings
+        };
+        let mut effects = self.apply_settings(
+            target,
+            if switching {
+                Patch::Set(harness.to_owned())
+            } else {
+                Patch::Unchanged
+            },
+            settings,
+            fleet,
+        );
+        let (knowledge, discover) = self.thinking_knowledge(target, fleet);
+        effects.extend(discover);
+        if matches!(&knowledge, Knowledge::Known(choices) if !choices.is_empty()) {
+            effects.extend(self.open_thinking_picker(target, fleet));
+        }
+        effects
     }
 
-    fn apply_model(
+    /// Records settings for the next thread, or sends them to an existing one.
+    fn apply_settings(
         &mut self,
-        target: DraftTarget,
-        model: Option<String>,
+        target: &DraftTarget,
+        harness: Patch<String>,
+        settings: ThreadSettings,
         fleet: &FleetState,
     ) -> Vec<Effect> {
-        let snapshot = self.target_snapshot(&target, fleet);
-        let harnesses = Self::env_harnesses(fleet, target.env());
-        let harness = effective_harness(harnesses, snapshot.harness.as_deref());
-        let mut settings = snapshot.settings.clone();
-        settings.model = model;
-        let effective = effective_model(harness, settings.model.as_deref());
-        let mut reset_thinking = false;
-        if let Some(thinking) = settings.thinking.as_deref() {
-            let knowledge = thinking_choices(harness, effective.as_deref(), &snapshot.live_options);
-            let compatible = matches!(
-                &knowledge,
-                Knowledge::Known(choices)
-                    if choices.iter().any(|choice| choice.value == thinking)
-            );
-            if !compatible {
-                settings.thinking = None;
-                reset_thinking = true;
+        match target {
+            DraftTarget::New(env) => {
+                // A model only means something on its harness, so pin both.
+                let current = self
+                    .target_snapshot(target, fleet)
+                    .harness(Self::env_harnesses(fleet, env))
+                    .map(|info| info.id.clone());
+                let pending = self.new_settings.entry(env.clone()).or_default();
+                pending.harness = harness.apply(current);
+                pending.model = settings.model;
+                pending.thinking = settings.thinking;
+                pending.options = settings.options;
+                vec![]
+            }
+            DraftTarget::Thread(key) => {
+                if matches!(harness, Patch::Unchanged)
+                    && settings == self.target_snapshot(target, fleet).settings
+                {
+                    return vec![];
+                }
+                self.submit_thread_update(key, PendingThreadUpdate { harness, settings }, fleet)
             }
         }
-        if reset_thinking {
-            self.notice = "thinking reset for selected model".into();
-        }
-        if let DraftTarget::New(env) = target {
-            let pending = self.new_settings.entry(env).or_default();
-            pending.model = settings.model;
-            pending.thinking = settings.thinking;
-            return vec![];
-        }
-        if settings == snapshot.settings {
-            return vec![];
-        }
-        let DraftTarget::Thread(key) = target else {
-            return vec![];
-        };
-        self.submit_thread_update(
-            &key,
-            PendingThreadUpdate {
-                harness: Patch::Unchanged,
-                settings,
-            },
-            fleet,
-        )
     }
 
     fn apply_thinking(
         &mut self,
-        target: DraftTarget,
+        target: &DraftTarget,
         thinking: Option<String>,
         fleet: &FleetState,
     ) -> Vec<Effect> {
-        let snapshot = self.target_snapshot(&target, fleet);
-        let mut settings = snapshot.settings.clone();
-        settings.thinking = thinking;
-        if let DraftTarget::New(env) = target {
-            let pending = self.new_settings.entry(env).or_default();
-            pending.thinking = settings.thinking;
-            return vec![];
-        }
-        if settings == snapshot.settings {
-            return vec![];
-        }
-        let DraftTarget::Thread(key) = target else {
-            return vec![];
+        let settings = ThreadSettings {
+            thinking,
+            ..self.target_snapshot(target, fleet).settings
         };
-        self.submit_thread_update(
-            &key,
-            PendingThreadUpdate {
-                harness: Patch::Unchanged,
-                settings,
-            },
-            fleet,
-        )
+        self.apply_settings(target, Patch::Unchanged, settings, fleet)
     }
 
     fn apply_option(
         &mut self,
-        target: DraftTarget,
+        target: &DraftTarget,
         id: &str,
         value: OptionValue,
         fleet: &FleetState,
     ) -> Vec<Effect> {
-        if let DraftTarget::New(env) = target {
-            let pending = self.new_settings.entry(env).or_default();
-            let _previous = pending.options.insert(id.to_owned(), value);
-            return vec![];
-        }
-        let snapshot = self.target_snapshot(&target, fleet);
-        let mut settings = snapshot.settings.clone();
+        let mut settings = self.target_snapshot(target, fleet).settings;
         let _previous = settings.options.insert(id.to_owned(), value);
-        if settings == snapshot.settings {
-            return vec![];
-        }
-        let DraftTarget::Thread(key) = target else {
-            return vec![];
-        };
-        self.submit_thread_update(
-            &key,
-            PendingThreadUpdate {
-                harness: Patch::Unchanged,
-                settings,
-            },
-            fleet,
-        )
+        self.apply_settings(target, Patch::Unchanged, settings, fleet)
     }
 
     fn submit_thread_update(
@@ -619,7 +666,6 @@ impl App {
         if state.desired.as_ref() == Some(&request) {
             return vec![];
         }
-        self.notice = "Applying settings…".into();
         state.desired = Some(request.clone());
         if state.inflight.is_some() {
             return vec![];
@@ -639,7 +685,6 @@ impl App {
     ) -> Vec<Effect> {
         match result {
             Ok(summary) => {
-                self.notice = "settings updated".into();
                 let Some(state) = self.thread_updates.get_mut(key) else {
                     return vec![];
                 };
@@ -657,7 +702,7 @@ impl App {
                 let target_harness = next_harness.clone().apply(summary.harness.clone());
                 if target_harness == summary.harness && desired.settings == summary.settings {
                     state.desired = None;
-                    return vec![];
+                    return self.send_queued(key);
                 }
                 let next = PendingThreadUpdate {
                     harness: next_harness,
@@ -665,7 +710,6 @@ impl App {
                 };
                 state.desired = Some(next.clone());
                 state.inflight = Some(next.clone());
-                self.notice = "Applying settings…".into();
                 vec![Effect::UpdateThread {
                     key: key.clone(),
                     harness: next.harness,
@@ -674,10 +718,20 @@ impl App {
             }
             Err(error) => {
                 let _removed = self.thread_updates.remove(key);
-                self.notice = format!("update failed: {error}");
+                self.queued_sends.remove(key);
+                self.notice = format!("Couldn't change settings: {error}");
                 vec![]
             }
         }
+    }
+
+    /// Sends the prompt that was entered while settings were being applied.
+    fn send_queued(&mut self, key: &ThreadKey) -> Vec<Effect> {
+        if !self.queued_sends.remove(key) {
+            return vec![];
+        }
+        self.in_flight.insert(key.clone());
+        vec![Effect::Send(key.clone())]
     }
 
     pub(crate) fn prune_thread_updates(&mut self, fleet: &FleetState) {
@@ -712,10 +766,6 @@ impl App {
         let pending = self.new_settings.get(env).cloned().unwrap_or_default();
         let harness = pending.harness.clone().or(fallback_harness);
         (harness, pending.thread_settings())
-    }
-
-    pub(crate) fn pending_new_settings(&self, env: &EnvId) -> NewThreadSettings {
-        self.new_settings.get(env).cloned().unwrap_or_default()
     }
 }
 

@@ -283,6 +283,8 @@ pub(super) fn launch_target(
         .and_then(|summary| summary.harness.clone());
     let cwd = if let Some(summary) = selected {
         summary.cwd.clone()
+    } else if let Some(cwd) = app.new_cwds.get(env) {
+        cwd.clone()
     } else {
         let Some(env_state) = state.env(env) else {
             return Err(format!("environment @{env} is unavailable"));

@@ -150,12 +150,11 @@ impl super::App {
 
     pub(crate) fn complete_metadata_notice(&mut self, change: &MetadataChange) {
         match change {
-            MetadataChange::Rename { .. } => self.notice = "thread renamed".into(),
-            MetadataChange::Archive => self.notice = "thread archived".into(),
-            MetadataChange::Unarchive => self.notice = "thread unarchived".into(),
-            MetadataChange::SetUnread(true) => self.notice = "marked unread".into(),
-            MetadataChange::SetUnread(false) => self.notice = "marked read".into(),
-            MetadataChange::AutoRead => {}
+            MetadataChange::Archive => self.notice = "Archived".into(),
+            MetadataChange::Unarchive => self.notice = "Unarchived".into(),
+            MetadataChange::SetUnread(true) => self.notice = "Marked unread".into(),
+            MetadataChange::SetUnread(false) => self.notice = "Marked read".into(),
+            MetadataChange::Rename { .. } | MetadataChange::AutoRead => {}
         }
     }
 
@@ -164,7 +163,7 @@ impl super::App {
             MetadataChange::Rename { .. } => "rename",
             MetadataChange::Archive => "archive",
             MetadataChange::Unarchive => "unarchive",
-            MetadataChange::SetUnread(_) | MetadataChange::AutoRead => "unread",
+            MetadataChange::SetUnread(_) | MetadataChange::AutoRead => "update",
         }
     }
 }

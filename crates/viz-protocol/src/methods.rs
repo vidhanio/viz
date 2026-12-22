@@ -153,6 +153,15 @@ methods! {
     "harnesses.refresh" => HarnessesRefresh
         -> Vec<HarnessInfo> { Response::Harnesses { harnesses } => harnesses };
 
+    /// Discover which thinking levels one model offers, probing the harness
+    /// when it is not known yet, and return the updated catalog.
+    "harnesses.thinking" => HarnessesThinking {
+        /// Harness identifier.
+        harness: String,
+        /// Model value offered by that harness.
+        model: String,
+    } -> Vec<HarnessInfo> { Response::Harnesses { harnesses } => harnesses };
+
     /// Create a new thread and optionally submit an initial prompt.
     ///
     /// A peer creating a remote child supplies the explicit `cwd` chosen for

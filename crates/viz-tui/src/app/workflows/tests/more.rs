@@ -21,7 +21,7 @@ fn fork_and_new_thread_worktree_flows_emit_expected_effects() {
     );
     let _ignored = app.reduce(press(Code::Down), &fixture.fleet);
     let _ignored = app.reduce(press(Code::Enter), &fixture.fleet);
-    assert_eq!(prompt(&app).title, "Fork branch name");
+    assert_eq!(prompt(&app).title, "Fork into worktree");
     let _ignored = app.reduce(paste("bad branch"), &fixture.fleet);
     let effects = app.reduce(press(Code::Enter), &fixture.fleet);
     assert!(effects.is_empty());
@@ -51,7 +51,6 @@ fn fork_and_new_thread_worktree_flows_emit_expected_effects() {
         [Effect::Restore, Effect::Open(open)] if *open == fork_key
     ));
     assert_eq!(app.active(), Some(&fork_key));
-    assert_eq!(app.notice, "thread forked");
 
     let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
     let _ignored = app.action(Action::ForkThread, &fixture.fleet);
@@ -72,8 +71,8 @@ fn fork_and_new_thread_worktree_flows_emit_expected_effects() {
 #[test]
 fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
     let (fixture, mut app) = fixture_app();
-    let _ignored = app.action(Action::NewThread, &fixture.fleet);
-    assert_eq!(workflow_title(&app), "New thread");
+    let _ignored = app.action(Action::NewThreadIn, &fixture.fleet);
+    assert_eq!(workflow_title(&app), "New thread in");
     assert!(
         workflow_labels(&app)
             .iter()
@@ -84,11 +83,7 @@ fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
     assert_eq!(workflow_title(&app), "Worktree");
     assert_eq!(
         workflow_labels(&app),
-        vec![
-            "Current checkout",
-            "Existing worktree…",
-            "New branch / worktree…"
-        ]
+        vec!["Current checkout", "Existing worktree…", "New worktree…"]
     );
     let _ignored = app.reduce(press(Code::Down), &fixture.fleet);
     let _ignored = app.reduce(press(Code::Down), &fixture.fleet);
@@ -108,7 +103,10 @@ fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
             _ => None,
         })
         .expect("load branches effect");
-    assert_eq!(workflow_labels(&app), vec!["Loading branches…"]);
+    let Some(Dialog::Workflow(select)) = app.dialogs.top() else {
+        panic!("branch picker");
+    };
+    assert_eq!(select.status(), Some(&crate::dialog::Status::Loading));
     let _ignored = app.reduce(
         Msg::BranchesLoaded {
             request_id,
@@ -132,11 +130,8 @@ fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
         },
         &fixture.fleet,
     );
-    assert_eq!(workflow_title(&app), "New worktree branch");
-    assert_eq!(
-        workflow_labels(&app),
-        vec!["Enter branch name…", "feature/x"]
-    );
+    assert_eq!(workflow_title(&app), "New worktree");
+    assert_eq!(workflow_labels(&app), vec!["New branch…", "feature/x"]);
     let _ignored = app.reduce(press(Code::Down), &fixture.fleet);
     let effects = app.reduce(press(Code::Enter), &fixture.fleet);
     assert!(matches!(
@@ -155,6 +150,7 @@ fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
     let _effects = app.dispatch_picker_action(
         crate::pickers::PickerAction::ChooseModel {
             target,
+            harness: "claude".into(),
             model: Some("claude-sonnet-4".into()),
         },
         &fixture.fleet,
@@ -163,7 +159,7 @@ fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
     assert_eq!(settings.model.as_deref(), Some("claude-sonnet-4"));
 
     let (fixture2, mut second) = fixture_app();
-    let _ignored = second.action(Action::NewThread, &fixture2.fleet);
+    let _ignored = second.action(Action::NewThreadIn, &fixture2.fleet);
     let _ignored = second.reduce(press(Code::Enter), &fixture2.fleet);
     let _ignored = second.reduce(press(Code::Down), &fixture2.fleet);
     let effects = second.reduce(press(Code::Enter), &fixture2.fleet);
@@ -205,10 +201,10 @@ fn new_thread_worktree_and_branch_flow_uses_git_listings_and_settings() {
             ..
         }] if cwd == "/home/viz/work/viz-feature"
     ));
-    let _ignored = second.action(Action::NewThread, &fixture2.fleet);
+    let _ignored = second.action(Action::NewThreadIn, &fixture2.fleet);
     let _ignored = second.reduce(paste("Enter directory"), &fixture2.fleet);
     let _ignored = second.reduce(press(Code::Enter), &fixture2.fleet);
-    assert_eq!(prompt(&second).title, "New thread directory");
+    assert_eq!(prompt(&second).title, "New thread in");
     let _ignored = second.reduce(paste("relative/path"), &fixture2.fleet);
     let effects = second.reduce(press(Code::Enter), &fixture2.fleet);
     assert!(effects.is_empty());
@@ -247,7 +243,7 @@ fn worktree_picker_switches_to_existing_thread_or_creates_branch() {
     assert_eq!(workflow_title(&app), "Worktrees");
     let labels = workflow_labels(&app);
     assert!(labels.contains(&"session-resolver".to_owned()));
-    assert!(labels.contains(&"New branch / worktree…".to_owned()));
+    assert!(labels.contains(&"New worktree…".to_owned()));
     let _ignored = app.reduce(press(Code::Enter), &fixture.fleet);
     assert!(app.dialogs.top().is_none());
     assert_eq!(app.active(), Some(&fixture.active_key));
@@ -276,7 +272,7 @@ fn worktree_picker_switches_to_existing_thread_or_creates_branch() {
 #[test]
 fn subagent_switcher_and_parent_jump_cross_environments() {
     let (fixture, mut app) = fixture_app();
-    let _ignored = app.reduce(key(Code::Char('s'), Mods::ALT), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Down, &fixture.fleet);
     assert_eq!(workflow_title(&app), "Subagents");
     let labels = workflow_labels(&app);
     assert!(
@@ -299,41 +295,40 @@ fn subagent_switcher_and_parent_jump_cross_environments() {
     let _ignored = app.reduce(press(Code::Enter), &fixture.fleet);
     assert_eq!(app.active(), Some(&fixture.studio_child_key));
 
-    let _ignored = app.reduce(key(Code::Char('s'), Mods::ALT), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Down, &fixture.fleet);
     let labels = workflow_labels(&app);
     assert!(
         labels
             .iter()
-            .any(|label| label.contains("Jump to parent thread")),
+            .any(|label| label.contains("Refactor session resolver")),
         "{labels:?}"
     );
     let _ignored = app.reduce(press(Code::Esc), &fixture.fleet);
-    let _ignored = app.reduce(key(Code::Char('p'), Mods::ALT), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Up, &fixture.fleet);
     assert_eq!(app.active(), Some(&fixture.active_key));
-    let _ignored = app.reduce(key(Code::Char('p'), Mods::ALT), &fixture.fleet);
-    assert_eq!(app.notice, "parent: this thread has no parent");
+    let _ignored = leader(&mut app, Code::Up, &fixture.fleet);
+    assert_eq!(app.notice, "No parent thread");
 }
 
 #[test]
 fn usage_overlay_renders_fleet_windows_and_refreshes() {
     let (fixture, mut app) = fixture_app();
-    let _ignored = app.reduce(key(Code::Char('u'), Mods::ALT), &fixture.fleet);
+    let _ignored = leader(&mut app, Code::Char('u'), &fixture.fleet);
     assert!(matches!(app.dialogs.top(), Some(Dialog::Usage(_))));
     let text = render(&app, &fixture);
     for needle in [
-        "Subscription usage",
+        "Usage",
         "Claude",
         "Max",
         "@local",
-        "✓ Available",
         "5h",
         "42%",
         "weekly",
         "18.5%",
-        "resets 2023-11-14 23:13 UTC",
+        "resets Nov 14 23:13 UTC",
         "OpenAI",
         "Plus",
-        "! Stale",
+        "stale",
         "probe timed out",
         "63%",
         "r refresh",
@@ -343,7 +338,6 @@ fn usage_overlay_renders_fleet_windows_and_refreshes() {
             "usage overlay missing {needle:?}:\n{text}"
         );
     }
-    assert!(text.contains('█') && text.contains('░'), "{text}");
 
     let effects = app.reduce(press(Code::Char('r')), &fixture.fleet);
     let (first_request, envs) = effects
@@ -355,7 +349,7 @@ fn usage_overlay_renders_fleet_windows_and_refreshes() {
         .expect("refresh usage effect");
     assert_eq!(envs.len(), 2);
     let loading = render(&app, &fixture);
-    assert!(loading.contains("Refreshing usage…"), "{loading}");
+    assert!(!loading.contains("r refresh"), "{loading}");
     assert!(
         app.reduce(press(Code::Char('r')), &fixture.fleet)
             .is_empty(),
@@ -370,7 +364,7 @@ fn usage_overlay_renders_fleet_windows_and_refreshes() {
     );
     let failed = render(&app, &fixture);
     assert!(failed.contains("network down"), "{failed}");
-    assert!(!failed.contains("Refreshing usage…"));
+    assert!(failed.contains("r refresh"), "{failed}");
     let effects = app.reduce(press(Code::Char('r')), &fixture.fleet);
     let second_request = effects
         .iter()
@@ -389,7 +383,7 @@ fn usage_overlay_renders_fleet_windows_and_refreshes() {
     );
     let finished = render(&app, &fixture);
     assert!(!finished.contains("network down"));
-    assert!(!finished.contains("Refreshing usage…"));
+    assert!(finished.contains("r refresh"), "{finished}");
 }
 
 #[test]
@@ -405,7 +399,7 @@ fn remote_new_thread_targets_never_suggest_local_default_cwd() {
     );
     let _ignored = app.reduce(Msg::Open(fixture.studio_child_key.clone()), &fixture.fleet);
     assert_eq!(app.env, fixture.studio_env);
-    let _ignored = app.action(Action::NewThread, &fixture.fleet);
+    let _ignored = app.action(Action::NewThreadIn, &fixture.fleet);
     let labels = workflow_labels(&app);
     assert!(
         !labels
@@ -414,7 +408,7 @@ fn remote_new_thread_targets_never_suggest_local_default_cwd() {
         "remote directory choices must not include the laptop cwd: {labels:?}"
     );
     let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
-    let _ignored = app.action(Action::NewThread, &fixture.fleet);
+    let _ignored = app.action(Action::NewThreadIn, &fixture.fleet);
     let labels = workflow_labels(&app);
     assert!(
         labels
