@@ -1,0 +1,56 @@
+/// Threads, turns, entries and timers in SQLite. Times are Unix milliseconds.
+namespace viz.store
+
+priv const SCHEMA: str = r#"
+CREATE TABLE threads (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    title      TEXT NOT NULL,
+    repo       TEXT NOT NULL,
+    cwd        TEXT NOT NULL,
+    harness    TEXT NOT NULL,
+    session    TEXT,
+    parent     INTEGER REFERENCES threads(id) ON DELETE SET NULL,
+    bot        TEXT UNIQUE,
+    archived   INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX threads_parent ON threads(parent);
+
+CREATE TABLE turns (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread     INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')),
+    prompt     TEXT NOT NULL,
+    reply_to   TEXT,
+    error      TEXT,
+    started_at INTEGER NOT NULL,
+    ended_at   INTEGER
+) STRICT;
+CREATE INDEX turns_thread ON turns(thread, id);
+CREATE UNIQUE INDEX turns_one_running ON turns(thread) WHERE status = 'running';
+
+CREATE TABLE entries (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn  INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    place INTEGER NOT NULL,
+    body  TEXT NOT NULL,
+    UNIQUE (turn, place)
+) STRICT;
+
+CREATE TABLE timers (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot      TEXT NOT NULL,
+    due_at   INTEGER NOT NULL,
+    name     TEXT,
+    cron     TEXT,
+    prompt   TEXT NOT NULL,
+    reply_to TEXT,
+    UNIQUE (bot, name)
+) STRICT;
+CREATE INDEX timers_due ON timers(due_at);
+"#
+
+/// Brings the database up to date.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() }])?
+}

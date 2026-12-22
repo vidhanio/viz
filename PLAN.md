@@ -44,13 +44,16 @@ viz CLI ──┴─ Unix socket ─ Workspace ─┬─ Store       (threads, t
                                       └─ Connector*  (one task per bot and service, e.g. Discord)
 ```
 
-- `Store`, `Harness`, `Git` and `Clock` are Blood services. Live layers are wired in `main`; tests provide scripted ones
+- `sql.Db`, `Process`, `Fs` and `Clock` are Blood services. Live layers are wired in `main`; tests provide scripted ones
   under `Tasks.Deterministic`, so cancel-versus-finish races replay from a seed. This is Blood's best argument.
 - Leaving a run's scope kills its process group. `IoChild` is linear, so forgetting to is a compile error (**ran**: the
   checker rejected exactly that bug in the first spike).
 - Subscribers get a snapshot, then deltas. A slow one is dropped and takes a new snapshot; a run never waits on a screen.
 - Prompts commit before dispatch. A restart marks unfinished turns interrupted. Nothing is replayed.
-- One package to start: `workspace`, `run`, `acp`, `store`, `git`, `rpc`, `tui`, `cli` as namespaces.
+- An entry is one piece of a turn (text, thought, tool, plan), keyed by turn and place. Changing it replaces it, so the
+  store and every screen apply the same update.
+- One package, with a namespace per part: `acp`, `run`, `transcript`, `store`, `git`, `config`, `timer`, `connector`,
+  `daemon`, `tui`.
 
 ## Connectors
 
@@ -89,11 +92,12 @@ share it.
 | Killing process groups | Good | **ran**: 200 spawn/kill rounds on 8 workers, 0 surviving grandchildren, descriptors 4 → 4 |
 | SQLite schema | Good | **ran**: `0001_schema.sql` unchanged on `bsqlite`; partial unique index, upsert, `RETURNING`, cascades; stock SQLite reports `integrity_check` ok |
 | Full-text search | Usable | **ran**: contentless-delete FTS5 inserts, `MATCH`, trigger deletes. `bm25()` and `rank` fail |
+| Correlated subqueries | Quirk | **ran**: refused with `Error.Usage` unless the inner table has an alias |
 | Unix socket, signals | Likely | **read**: `std.sys.Unix`, pollable signal watchers |
 | JSON, JSON-RPC | Likely | **read**: unknown fields skipped, tagged enums, bidirectional `pkg/jsonrpc`. No untagged enums; ACP types are ours to write |
 | TUI | Likely | **read**: `pkg/tui`, virtual list, wake channel, headless `TestApp`; `pkg/md` streams block events |
 | Waiting on a child *and* commands | **Risky** | **read**: `IoChild` exposes no descriptor or waker, only reads with a timeout |
-| Crash durability | **Unknown** | WAL commits flush by default (**read**); no crash test run |
+| Crash durability | Good | **ran**: 60 `kill -9`s across 4 writers, 150,166 acknowledged turns, none lost, stock `integrity_check` ok. Power loss untested |
 | Weeks of uptime | **Unknown** | No evidence exists for anyone yet |
 | Inline images in the TUI | Missing | **read**: no outgoing image renderer in `pkg/tui` |
 | TLS (Discord) | **Risky** | Unaudited by its own warning. Accepted by the owner's choice of all Blood |

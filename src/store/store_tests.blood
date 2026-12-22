@@ -1,0 +1,105 @@
+namespace viz.store
+
+priv fn add_thread(title: str, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    create_thread(NewThread { title: title.clone(), repo: "/r", cwd: "/r", harness: "claude" }, now)?
+}
+
+test "a thread runs one turn at a time" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        let b = add_thread("b", 1)?
+        let first = start_turn(a, "one", .None, 2)?
+        let refused = try { let _ = start_turn(a, "two", .None, 3)?; false } catch { Busy {} => true, _ => ? }
+        assert refused
+        let _ = start_turn(b, "other", .None, 3)?
+        end_turn(first, .Completed, 4)?
+        let _ = start_turn(a, "two", .None, 5)?
+        assert [t.prompt.clone() for t in turns(a, .None, 10)?] == ["one", "two"]
+    }
+}
+
+test "a refused turn leaves the thread as it was" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        let _ = start_turn(a, "one", .None, 2)?
+        let _ = (try start_turn(a, "two", .None, 9)).ok()
+        let .Some(seen) = thread(a)? else { assert false; return }
+        assert seen.updated_at == 2
+        assert seen.status == .Some("running")
+    }
+}
+
+test "a turn keeps its first ending" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        let turn = start_turn(a, "one", .None, 2)?
+        end_turn(turn, .Failed { error: "boom" }, 3)?
+        end_turn(turn, .Completed, 4)?
+        let all = turns(a, .None, 10)?
+        assert all[0].status == "failed"
+        assert all[0].error == .Some("boom")
+        assert all[0].ended_at == .Some(3)
+    }
+}
+
+test "restarting interrupts only what was running" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        end_turn(start_turn(a, "done", .None, 2)?, .Completed, 3)?
+        let _ = start_turn(a, "cut off", .None, 4)?
+        assert interrupt_turns(5)? == 1
+        assert [t.status.clone() for t in turns(a, .None, 10)?] == ["completed", "interrupted"]
+        let _ = start_turn(a, "again", .None, 6)?
+    }
+}
+
+test "saving an entry twice keeps the second and its place" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let turn = start_turn(add_thread("a", 1)?, "go", .None, 2)?
+        save_entry(turn, 1, .Text { text: "after" })?
+        save_entry(turn, 0, .Tool { id: "1", title: "Read", status: "pending" })?
+        save_entry(turn, 0, .Tool { id: "1", title: "Read", status: "completed" })?
+        assert entries(turn)? == [.Tool { id: "1", title: "Read", status: "completed" }, .Text { text: "after" }]
+    }
+}
+
+test "older turns page backwards" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        for prompt in ["1", "2", "3"] { end_turn(start_turn(a, prompt, .None, 2)?, .Completed, 3)? }
+        let latest = turns(a, .None, 2)?
+        assert [t.prompt.clone() for t in latest] == ["2", "3"]
+        assert [t.prompt.clone() for t in turns(a, .Some(latest[0].id), 2)?] == ["1"]
+    }
+}
+
+test "deleting a thread removes its words and frees its children" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        let child = create_thread(NewThread { title: "c", repo: "/r", cwd: "/r", harness: "claude", parent: .Some(a) }, 1)?
+        save_entry(start_turn(a, "go", .None, 2)?, 0, .Text { text: "x" })?
+        delete_thread(a)?
+        assert sql"SELECT count(*) FROM entries".scalar<i64>()? == 0
+        let .Some(orphan) = thread(child)? else { assert false; return }
+        assert orphan.parent == .None
+    }
+}
+
+test "archived threads leave the list and come back with a new turn" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        let b = add_thread("b", 2)?
+        archive_thread(a, true)?
+        assert [t.id for t in threads()?] == [b]
+        let _ = start_turn(a, "back", .None, 3)?
+        assert [t.id for t in threads()?] == [a, b]
+    }
+}

@@ -1,0 +1,84 @@
+namespace viz.store
+
+/// How a turn finished. A turn that is still going has no `End`.
+@derive(Eq, Show)
+pub enum End {
+    Completed
+    Cancelled
+    Failed { error: str }
+}
+
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Turn {
+    pub id: i64
+    pub status: str
+    pub prompt: str
+    pub reply_to: Option<str>
+    pub error: Option<str>
+    pub started_at: i64
+    pub ended_at: Option<i64>
+}
+
+/// The thread already has a running turn.
+@derive(Copy, Eq, Show)
+pub struct Busy {}
+
+/// Records a prompt as running, before anything acts on it.
+pub fn start_turn(thread: i64, prompt: str, reply_to: Option<str>, now: i64) -> i64 needs { sql.Db } fails { sql.Error, Busy } {
+    try {
+        sql.tx_write { tx =>
+            let _ = tx.exec(sql"UPDATE threads SET updated_at = $now, archived = 0 WHERE id = $thread")?
+            tx.returning_one<Id>(sql"""
+                INSERT INTO turns (thread, status, prompt, reply_to, started_at)
+                VALUES ($thread, 'running', $prompt, $reply_to, $now) RETURNING id
+            """)?.id
+        }?
+    } catch {
+        sql.Error.UniqueViolation => fail Busy {}
+        _ => ?
+    }
+}
+
+/// Ends a running turn. A turn that already ended keeps its first ending.
+pub fn end_turn(turn: i64, end: End, now: i64) needs { sql.Db } fails { sql.Error } {
+    let (status, error): (str, Option<str>) = match end {
+        .Completed => ("completed", .None)
+        .Cancelled => ("cancelled", .None)
+        .Failed { error } => ("failed", .Some(error.clone()))
+    }
+    let _ = sql"UPDATE turns SET status = $status, error = $error, ended_at = $now WHERE id = $turn AND status = 'running'".exec()?
+}
+
+/// Marks every turn a dead daemon left running. Call once, before starting any.
+pub fn interrupt_turns(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE turns SET status = 'interrupted', ended_at = $now WHERE status = 'running'".exec()?
+}
+
+/// The thread's latest `limit` turns before turn `before`, oldest first.
+pub fn turns(thread: i64, before: Option<i64>, limit: u64) -> Vec<Turn> needs { sql.Db } fails { sql.Error } {
+    let upto = before ?? std.i64.MAX
+    let page = sql"""
+        SELECT id, status, prompt, reply_to, error, started_at, ended_at FROM turns
+        WHERE thread = $thread AND id < $upto ORDER BY id DESC LIMIT $limit
+    """.query_as<Turn>()?
+    page.reverse()
+    page
+}
+
+/// Stores the entry at `place` in a turn, replacing what was there.
+pub fn save_entry(turn: i64, place: u64, entry: viz.transcript.Entry) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.encode(entry)
+    let _ = sql"""
+        INSERT INTO entries (turn, place, body) VALUES ($turn, $place, $body)
+        ON CONFLICT (turn, place) DO UPDATE SET body = excluded.body
+    """.exec()?
+}
+
+pub fn entries(turn: i64) -> Vec<viz.transcript.Entry> needs { sql.Db } fails { sql.Error } {
+    let bodies = sql.column<str>(sql"SELECT body FROM entries WHERE turn = $turn ORDER BY place")?
+    let out: Vec<viz.transcript.Entry> = []
+    for body in bodies {
+        out.push(try { std.json.decode<viz.transcript.Entry>(body)? } catch { std.json.Bad { .. } => fail sql.Error.Decode })
+    }
+    out
+}

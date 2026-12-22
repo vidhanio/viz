@@ -1,0 +1,78 @@
+namespace viz.store
+
+/// A conversation, with where its latest turn stands.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Thread {
+    pub id: i64
+    pub title: str
+    pub repo: str
+    pub cwd: str
+    pub harness: str
+    /// The harness's own name for the conversation, once it has one.
+    pub session: Option<str>
+    pub parent: Option<i64>
+    pub bot: Option<str>
+    pub archived: bool
+    pub updated_at: i64
+    /// Status of the latest turn; `.None` before the first.
+    pub status: Option<str>
+}
+
+pub struct NewThread {
+    pub title: str
+    pub repo: str
+    pub cwd: str
+    pub harness: str
+    pub parent: Option<i64> = .None
+    pub bot: Option<str> = .None
+}
+
+/// Blood's SQLite refuses a correlated subquery unless its own table has an alias.
+priv fn select_threads(rest: sql.Query) -> sql.Query {
+    sql"""
+        SELECT t.id, t.title, t.repo, t.cwd, t.harness, t.session, t.parent, t.bot, t.archived, t.updated_at,
+               (SELECT u.status FROM turns u WHERE u.thread = t.id ORDER BY u.id DESC LIMIT 1) AS status
+        FROM threads t ${rest}
+    """
+}
+
+pub fn create_thread(new: NewThread, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+        INSERT INTO threads (title, repo, cwd, harness, parent, bot, updated_at)
+        VALUES (${new.title}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, $now)
+        RETURNING id
+    """.returning_one<Id>()?.id
+}
+
+/// Threads outside the archive, latest activity first.
+pub fn threads() -> Vec<Thread> needs { sql.Db } fails { sql.Error } {
+    select_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC").query_as<Thread>()?
+}
+
+pub fn thread(id: i64) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
+    select_threads(sql"WHERE t.id = $id").query_opt<Thread>()?
+}
+
+pub fn bot_thread(bot: str) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
+    select_threads(sql"WHERE t.bot = $bot").query_opt<Thread>()?
+}
+
+pub fn set_session(id: i64, session: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET session = $session WHERE id = $id".exec()?
+}
+
+pub fn rename_thread(id: i64, title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET title = $title WHERE id = $id".exec()?
+}
+
+pub fn archive_thread(id: i64, archived: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET archived = $archived WHERE id = $id".exec()?
+}
+
+/// Deletes a thread and everything said in it. Its children stay, without a parent.
+pub fn delete_thread(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM threads WHERE id = $id".exec()?
+}
+
+@derive(Copy, sql.Row)
+priv struct Id { id: i64 }

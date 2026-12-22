@@ -1,0 +1,86 @@
+/// What one turn said and did, folded from harness events into entries worth keeping.
+namespace viz.transcript
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Entry {
+    Text { text: str }
+    Thought { text: str }
+    Tool { id: str, title: str, status: str }
+    Plan { steps: Vec<viz.acp.PlanStep> }
+}
+
+/// The words of an entry that search should find.
+pub fn Entry.words(entry: Entry) -> str {
+    match entry {
+        .Text { text } | .Thought { text } => text.clone()
+        .Tool { title, .. } => title.clone()
+        .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
+    }
+}
+
+/// The entries of a running turn. An entry's index is its place in the turn and never changes.
+pub struct Transcript { entries: Vec<Entry> }
+
+pub fn Transcript.new() -> Transcript { Transcript { entries: [] } }
+
+pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
+
+/// Folds in one event and returns the index of the entry it added or changed.
+pub fn Transcript.apply(mut t: Transcript, event: viz.acp.Event) -> Option<u64> {
+    match event {
+        .Text(more) => .Some(t.say(.Text { text: more.clone() }))
+        .Thought(more) => .Some(t.say(.Thought { text: more.clone() }))
+        .Tool { id, title, status } => .Some(t.update_tool(id, title, status))
+        .Plan(steps) => .Some(t.replace_plan(steps.clone()))
+        .Ready { .. } | .Form { .. } | .Permission { .. } | .Ended { .. } => .None
+    }
+}
+
+priv fn Transcript.push(mut t: Transcript, move entry: Entry) -> u64 {
+    t.entries.push(entry)
+    t.entries.len() - 1
+}
+
+/// Extends the last entry when it is the same kind of speech, otherwise starts a new one.
+priv fn Transcript.say(mut t: Transcript, move next: Entry) -> u64 {
+    if t.entries.len() > 0 {
+        let last = t.entries.len() - 1
+        let joined: Option<Entry> = match (t.entries[last], next) {
+            (.Text { text }, .Text { text: more }) => .Some(.Text { text: "$text$more" })
+            (.Thought { text }, .Thought { text: more }) => .Some(.Thought { text: "$text$more" })
+            _ => .None
+        }
+        if joined is .Some(entry) {
+            t.entries[last] = entry.clone()
+            return last
+        }
+    }
+    t.push(next)
+}
+
+priv fn Transcript.update_tool(mut t: Transcript, id: str, title: Option<str>, status: Option<str>) -> u64 {
+    for i in 0..t.entries.len() {
+        let changed: Option<Entry> = match t.entries[i] {
+            .Tool { id: known, title: old, status: was } if known == id =>
+                .Some(.Tool { id: id.clone(), title: title.clone() ?? old.clone(), status: status.clone() ?? was.clone() })
+            _ => .None
+        }
+        if changed is .Some(entry) {
+            t.entries[i] = entry.clone()
+            return i
+        }
+    }
+    t.push(.Tool { id: id.clone(), title: title.clone() ?? id.clone(), status: status.clone() ?? "pending" })
+}
+
+/// A harness resends its whole plan each time, so a turn keeps one.
+priv fn Transcript.replace_plan(mut t: Transcript, move steps: Vec<viz.acp.PlanStep>) -> u64 {
+    for i in 0..t.entries.len() {
+        if t.entries[i] is .Plan { .. } {
+            t.entries[i] = .Plan { steps }
+            return i
+        }
+    }
+    t.push(.Plan { steps })
+}

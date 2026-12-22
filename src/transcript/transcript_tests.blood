@@ -1,0 +1,43 @@
+namespace viz.transcript
+
+priv fn fold(events: [viz.acp.Event]) -> (Vec<u64>, Vec<Entry>) {
+    let t = Transcript.new()
+    let touched: Vec<u64> = []
+    for event in events {
+        if t.apply(event) is .Some(i) { touched.push(i) }
+    }
+    (touched, t.entries().to_vec())
+}
+
+test "streamed text becomes one entry until something interrupts it" {
+    let (touched, entries) = fold([.Text("a"), .Text("b"), .Thought("hm"), .Text("c")])
+    assert touched == [0, 0, 1, 2]
+    assert entries == [.Text { text: "ab" }, .Thought { text: "hm" }, .Text { text: "c" }]
+}
+
+test "a tool update changes the entry it started and keeps what it leaves out" {
+    let (touched, entries) = fold([
+        .Tool { id: "1", title: .Some("Read a file"), status: .None },
+        .Text("meanwhile"),
+        .Tool { id: "1", title: .None, status: .Some("completed") },
+    ])
+    assert touched == [0, 1, 0]
+    assert entries[0] == .Tool { id: "1", title: "Read a file", status: "completed" }
+}
+
+test "a turn keeps only the latest plan" {
+    let step = viz.acp.PlanStep { content: "x", status: "pending" }
+    let (touched, entries) = fold([.Plan([step]), .Text("t"), .Plan([])])
+    assert touched == [0, 1, 0]
+    assert entries[0] == .Plan { steps: [] }
+}
+
+test "questions and endings leave no entry" {
+    let (touched, _) = fold([.Ready { session: "s" }, .Ended { reason: "end_turn" }])
+    assert touched.is_empty()
+}
+
+test "an entry survives being stored as JSON" {
+    let entry = Entry.Tool { id: "1", title: "say \"hi\"", status: "completed" }
+    assert std.json.decode<Entry>(std.json.encode(entry))? == entry
+}
