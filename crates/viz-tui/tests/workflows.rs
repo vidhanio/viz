@@ -997,3 +997,102 @@ async fn disconnecting_during_pending_steer_preserves_capture_without_restore() 
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_resumes_steer_watcher_and_recovers_discarded_prompt() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let gate_dir = tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("gate");
+    let first_prompt = format!("steer-tool {}", gate.display());
+    let thread = daemon
+        .launch(&daemon.work.clone(), "SteerReconnect", Some(&first_prompt))
+        .await;
+    wait_until("steer tool open marker", || {
+        let marker = gate.with_extension("tool_open");
+        async move { marker.exists() }
+    })
+    .await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            disconnect_next: Some(ProxyMethod::WaitTurn),
+            ..ProxySpec::default()
+        },
+    );
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        130,
+        40,
+    );
+    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
+        .await;
+    app.type_text("reconnect recover steer");
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            let waits = proxy
+                .requests()
+                .iter()
+                .filter(|request| matches!(request, Request::ThreadWaitTurn(_)))
+                .count();
+            if waits >= 1 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial steer watcher reached proxy");
+    timeout(PATIENCE, async {
+        loop {
+            let requests = proxy.requests();
+            let waits = requests
+                .iter()
+                .filter(|request| matches!(request, Request::ThreadWaitTurn(_)))
+                .count();
+            let subscribes = requests
+                .iter()
+                .filter(|request| matches!(request, Request::ThreadSubscribe(_)))
+                .count();
+            if waits >= 2 && subscribes >= 2 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reconnect must resume the steer watcher and resubscribe the thread");
+    app.wait_quiet().await;
+    if !app.snapshot().contains("◆ Steering") {
+        app.wait_frame(|frame| frame.text.contains("◆ Steering"))
+            .await;
+    }
+    app.key(KeyCode::Esc);
+    daemon
+        .wait_thread(&thread, "stopped idle", |detail| {
+            detail.summary.status == viz_app::protocol::ThreadStatus::Idle
+                && detail.running_turn.is_none()
+        })
+        .await;
+    app.wait_frame(|frame| {
+        frame.text.contains("reconnect recover steer") && frame.text.contains("restored to draft")
+    })
+    .await;
+    wait_draft_text(&client_config, &key, "reconnect recover steer").await;
+    assert_eq!(
+        daemon.prompt_texts(&thread).await,
+        vec![first_prompt],
+        "discarded steer must not appear as a committed prompt"
+    );
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

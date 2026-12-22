@@ -1019,3 +1019,78 @@ async fn failed_new_prompt_after_tab_switch_saves_to_new_thread_draft() -> Resul
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_new_prompt_syncs_visible_new_thread_composer_and_submits_once() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            launch_failures: 1,
+            ..ProxySpec::default()
+        },
+    );
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    proxy.hold_request_next(ProxyMethod::Launch, gate_rx);
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 140, 42);
+    app.wait_frame(|frame| frame.text.contains("Start a thread"))
+        .await;
+    app.paste("/new first prompt");
+    app.wait_frame(|frame| frame.text.contains("/new first prompt"))
+        .await;
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadLaunch(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("launch reached proxy");
+    app.wait_frame(|frame| !frame.text.contains("/new first prompt"))
+        .await;
+    app.type_text("second prompt");
+    app.wait_frame(|frame| frame.text.contains("second prompt"))
+        .await;
+    let _ignored = gate_tx.send(true);
+    let recovered = app
+        .wait_frame(|frame| {
+            frame.text.contains("prompt saved in new-thread draft")
+                && frame.text.contains("/new first prompt")
+                && frame.text.contains("second prompt")
+        })
+        .await;
+    assert!(recovered.text.contains("/new first prompt"));
+    let merged = "/new first prompt\nsecond prompt";
+    timeout(PATIENCE, async {
+        loop {
+            if load_drafts(&client_config).new_text(&EnvId::local()) == merged {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("merged recovered draft persisted");
+    app.key(KeyCode::Enter);
+    let keys = daemon.wait_thread_count(1).await;
+    let thread = keys.first().expect("launched thread").id.clone();
+    assert_eq!(
+        daemon.wait_prompts(&thread, 1).await,
+        vec![merged.to_owned()],
+        "submitted prompt must equal the visible recovered composer and stored draft"
+    );
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

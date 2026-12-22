@@ -23,7 +23,7 @@ use futures_util::{Stream, StreamExt as _};
 use ratatui::{Terminal, backend::Backend};
 use tokio::task::{Id, JoinError, JoinSet};
 use viz_app::{
-    Drafts, EnvId, FleetState, ThreadKey,
+    Drafts, EnvId, EnvState, FleetState, ThreadKey,
     protocol::{AttachmentInput, ThreadId, TurnId},
 };
 use viz_client::{FleetClient, ThreadView};
@@ -120,6 +120,8 @@ struct PendingSteerCapture {
     turn_id: TurnId,
     text: String,
     attachments: Vec<AttachmentInput>,
+    watcher_active: bool,
+    rewatch_on_reconnect: bool,
 }
 
 pub enum SteerResolution {
@@ -419,16 +421,30 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
 
     fn reconcile_pending_steers(&mut self, state: &FleetState) {
         let keys = self.pending_steers.keys().cloned().collect::<Vec<_>>();
+        let mut rewatch = Vec::new();
         for key in keys {
             let Some(capture) = self.pending_steers.get(&key) else {
                 continue;
             };
-            let observed = state
+            if state
                 .thread(&key)
-                .is_some_and(|view| steer_turn_observed(view, &capture.turn_id));
-            if observed {
+                .is_some_and(|view| steer_turn_observed(view, &capture.turn_id))
+            {
                 let _removed = self.pending_steers.remove(&key);
+                continue;
             }
+            let connected = state.env(&key.env).is_some_and(EnvState::is_connected);
+            if connected && capture.rewatch_on_reconnect && !capture.watcher_active {
+                let turn_id = capture.turn_id.clone();
+                if let Some(capture) = self.pending_steers.get_mut(&key) {
+                    capture.rewatch_on_reconnect = false;
+                    capture.watcher_active = true;
+                }
+                rewatch.push((key, turn_id));
+            }
+        }
+        for (key, turn_id) in rewatch {
+            self.spawn_steer_watcher(key, turn_id);
         }
     }
 

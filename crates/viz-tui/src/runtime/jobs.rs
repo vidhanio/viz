@@ -66,6 +66,7 @@ pub(super) enum Done {
         key: ThreadKey,
         turn_id: TurnId,
         resolution: SteerResolution,
+        rewatch: bool,
     },
 }
 
@@ -242,6 +243,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                             turn_id: turn_id.clone(),
                             text: prompt,
                             attachments,
+                            watcher_active: true,
+                            rewatch_on_reconnect: false,
                         },
                     );
                     self.spawn_steer_watcher(key.clone(), turn_id);
@@ -304,23 +307,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 key,
                 turn_id,
                 resolution,
-            } => {
-                let matches = self
-                    .pending_steers
-                    .get(&key)
-                    .is_some_and(|capture| capture.turn_id == turn_id);
-                match (matches, resolution) {
-                    (true, SteerResolution::Materialized) => {
-                        let _removed = self.pending_steers.remove(&key);
-                    }
-                    (true, SteerResolution::Discarded) => {
-                        if let Some(capture) = self.pending_steers.remove(&key) {
-                            self.recover_steer(&key, capture);
-                        }
-                    }
-                    (true, SteerResolution::Undecided) | (false, _) => {}
-                }
-            }
+                rewatch,
+            } => self.complete_steer(&key, &turn_id, resolution, rewatch),
         }
         Ok(())
     }
