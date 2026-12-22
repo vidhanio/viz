@@ -1,0 +1,264 @@
+/// The Discord Gateway v10 state machine: JSON frames in, typed events and queued frames out.
+namespace discord
+
+/// The gateway intent for direct messages.
+pub const DIRECT_MESSAGES: u64 = 1u64 << 12u64
+
+/// Something the gateway did.
+@derive(Eq, Show)
+pub enum Event {
+    Ready,
+    Resumed,
+    MessageCreate(Message),
+    /// Reconnect to the gateway; `fresh` starts a new session and `after_ms` is the minimum wait.
+    Reconnect { fresh: bool, after_ms: u64 },
+    /// Discord closed the connection with a code that cannot recover.
+    Fatal { reason: str },
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Down, Open, Stopped }
+
+/// One gateway connection's protocol state, reusable across reconnects.
+pub struct Session {
+    priv token: std.Redacted<str>
+    priv intents: u64
+    priv jitter: f64
+    priv phase: Phase = .Down
+    priv interval_ns: u64 = 0
+    priv next_heartbeat: Option<u64> = .None
+    priv awaiting_ack: bool = false
+    priv seq: Option<u64> = .None
+    priv session_id: Option<str> = .None
+    priv resume_url: Option<str> = .None
+    priv out: Vec<str> = []
+}
+
+/// Starts a session with the bot token, gateway intents, and heartbeat jitter in 0..1.
+pub fn Session.new(token: std.Redacted<str>, intents: u64, jitter: f64) -> Session requires jitter >= 0.0 && jitter < 1.0 {
+    Session { token: std.Redacted.new<str>(token.expose().to_owned()), intents, jitter }
+}
+
+/// When the caller must next call `tick`, or none while no heartbeat is scheduled.
+pub fn Session.next_deadline(s: Session) -> Option<u64> {
+    if s.phase is .Open { s.next_heartbeat } else { .None }
+}
+
+/// The URL to resume the current session at, when a session is resumable.
+pub fn Session.resume_url(s: Session) -> Option<str> {
+    if s.session_id is .Some { s.resume_url.clone() } else { .None }
+}
+
+/// Hands over the frames to write to the gateway, leaving none behind.
+pub fn Session.take_output(mut s: Session) -> Vec<str> {
+    std.mem.replace(mut s.out, [])
+}
+
+/// Feeds one received text frame at monotonic `now` (nanoseconds) and answers its event.
+pub fn Session.receive(mut s: Session, frame: str, now: u64) -> Option<Event> {
+    if s.phase is .Stopped { return .None }
+    let .Some(f) = decode_frame(frame) else { return .None }
+    match f.op {
+        0 => dispatch(mut s, f),
+        1 => server_heartbeat(mut s),
+        7 => reconnect(mut s, false, 0),
+        9 => invalid_session(mut s, f.d),
+        10 => {
+            hello(mut s, f.d, now)
+            .None
+        },
+        11 => ack(mut s),
+        _ => .None,
+    }
+}
+
+/// Advances the heartbeat clock to `now`, sending a heartbeat or reporting a dead connection.
+pub fn Session.tick(mut s: Session, now: u64) -> Option<Event> {
+    if !(s.phase is .Open) { return .None }
+    let deadline: u64 = match s.next_heartbeat {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    if now < deadline { return .None }
+    if s.awaiting_ack { return reconnect(mut s, false, 0) }
+    let frame: str = heartbeat_frame(s)
+    s.out.push(frame)
+    s.awaiting_ack = true
+    s.next_heartbeat = .Some(deadline.saturating_add(s.interval_ns))
+    .None
+}
+
+/// Handles the peer closing the WebSocket with `code`, or none when it closed without a code.
+pub fn Session.closed(mut s: Session, code: Option<u16>) -> Option<Event> {
+    if s.phase is .Stopped { return .None }
+    s.next_heartbeat = .None
+    s.awaiting_ack = false
+    match fatal_reason(code) {
+        .Some(reason) => {
+            s.phase = .Stopped
+            .Some(Event.Fatal { reason })
+        },
+        .None => {
+            s.phase = .Down
+            let fresh: bool = code is .Some(4007u16) | .Some(4009u16)
+            if fresh {
+                s.session_id = .None
+                s.seq = .None
+                s.resume_url = .None
+            }
+            .Some(Event.Reconnect { fresh, after_ms: 0 })
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct Frame {
+    op: u64
+    s: Option<u64> = .None
+    t: Option<str> = .None
+    @std.Json(raw: true)
+    d: str = "null"
+}
+
+@derive(Copy, std.Json)
+priv struct HelloData { heartbeat_interval: u64 }
+
+@derive(std.Json)
+priv struct ReadyData {
+    session_id: str = ""
+    resume_gateway_url: str = ""
+}
+
+@derive(std.Json)
+priv struct Properties { os: str, browser: str, device: str }
+
+@derive(std.Json)
+priv struct IdentifyData { token: str, intents: u64, properties: Properties }
+
+@derive(std.Json)
+priv struct IdentifyFrame { op: u64, d: IdentifyData }
+
+@derive(std.Json)
+priv struct ResumeData { token: str, session_id: str, seq: Option<u64> }
+
+@derive(std.Json)
+priv struct ResumeFrame { op: u64, d: ResumeData }
+
+@derive(Copy, std.Json)
+priv struct HeartbeatFrame { op: u64, d: Option<u64> }
+
+priv fn decode_frame(frame: str) -> Option<Frame> {
+    let f: Frame = try { std.json.decode<Frame>(frame)? } catch { std.json.Bad { .. } => return .None }
+    .Some(f)
+}
+
+priv fn identify_frame(s: Session) -> str {
+    let token: str = s.token.expose().to_owned()
+    std.json.encode<IdentifyFrame>(IdentifyFrame {
+        op: 2
+        d: IdentifyData {
+            token
+            intents: s.intents
+            properties: Properties { os: "linux", browser: "viz", device: "viz" }
+        }
+    })
+}
+
+priv fn resume_frame(s: Session) -> str {
+    let token: str = s.token.expose().to_owned()
+    let session_id: str = match s.session_id.clone() {
+        .Some(id) => id,
+        .None => "",
+    }
+    std.json.encode<ResumeFrame>(ResumeFrame {
+        op: 6
+        d: ResumeData { token, session_id, seq: s.seq }
+    })
+}
+
+priv fn heartbeat_frame(s: Session) -> str {
+    std.json.encode<HeartbeatFrame>(HeartbeatFrame { op: 1, d: s.seq })
+}
+
+priv fn hello(mut s: Session, raw: str, now: u64) {
+    let data: HelloData = try { std.json.decode<HelloData>(raw)? } catch { std.json.Bad { .. } => return }
+    let interval_ns: u64 = data.heartbeat_interval.saturating_mul(1_000_000)
+    let delay: u64 = (interval_ns.to_f64() * s.jitter).to_u64()
+    s.phase = .Open
+    s.interval_ns = interval_ns
+    s.awaiting_ack = false
+    s.next_heartbeat = .Some(now.saturating_add(delay))
+    let frame: str = match s.session_id {
+        .Some(_) => resume_frame(s),
+        .None => identify_frame(s),
+    }
+    s.out.push(frame)
+}
+
+priv fn dispatch(mut s: Session, f: Frame) -> Option<Event> {
+    if f.s is .Some(seq) { s.seq = .Some(seq) }
+    let .Some(kind) = f.t else { return .None }
+    match kind {
+        "READY" => ready(mut s, f.d),
+        "RESUMED" => .Some(Event.Resumed),
+        "MESSAGE_CREATE" => match decode_message(f.d) {
+            .Some(message) => .Some(Event.MessageCreate(message)),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn ready(mut s: Session, raw: str) -> Option<Event> {
+    let data: ReadyData = try { std.json.decode<ReadyData>(raw)? } catch { std.json.Bad { .. } => return .None }
+    s.session_id = .Some(data.session_id)
+    s.resume_url = if data.resume_gateway_url.len > 0 { .Some(data.resume_gateway_url) } else { .None }
+    .Some(Event.Ready)
+}
+
+priv fn server_heartbeat(mut s: Session) -> Option<Event> {
+    if !(s.phase is .Open) { return .None }
+    let frame: str = heartbeat_frame(s)
+    s.out.push(frame)
+    s.awaiting_ack = true
+    .None
+}
+
+priv fn ack(mut s: Session) -> Option<Event> {
+    if s.phase is .Open { s.awaiting_ack = false }
+    .None
+}
+
+priv fn invalid_session(mut s: Session, raw: str) -> Option<Event> {
+    let resumable: bool = try { std.json.decode<bool>(raw)? } catch { std.json.Bad { .. } => return .None }
+    if resumable {
+        reconnect(mut s, false, 0)
+    } else {
+        let after_ms: u64 = 1000u64 + (s.jitter * 4000.0).to_u64()
+        reconnect(mut s, true, after_ms)
+    }
+}
+
+priv fn reconnect(mut s: Session, fresh: bool, after_ms: u64) -> Option<Event> {
+    s.phase = .Down
+    s.next_heartbeat = .None
+    s.awaiting_ack = false
+    if fresh {
+        s.session_id = .None
+        s.seq = .None
+        s.resume_url = .None
+    }
+    .Some(Event.Reconnect { fresh, after_ms })
+}
+
+priv fn fatal_reason(code: Option<u16>) -> Option<str> {
+    match code {
+        .Some(4004) => .Some("Discord rejected the bot token"),
+        .Some(4010) => .Some("Discord rejected the shard"),
+        .Some(4011) => .Some("Discord requires sharding"),
+        .Some(4012) => .Some("Discord rejected the API version"),
+        .Some(4013) => .Some("Discord rejected the gateway intents"),
+        .Some(4014) => .Some("Discord disallowed the gateway intents"),
+        _ => .None,
+    }
+}

@@ -1,0 +1,117 @@
+/// Discord users, messages, and validated snowflake ids: only what a bot needs.
+namespace discord
+
+/// A Discord id that is not a decimal snowflake.
+@derive(Copy, Eq, Show)
+pub struct InvalidId {}
+
+/// A validated Discord message id.
+@derive(Copy, Eq, Show)
+pub struct MessageId { priv raw: u64 }
+
+/// A validated Discord channel id.
+@derive(Copy, Eq, Show)
+pub struct ChannelId { priv raw: u64 }
+
+/// A validated Discord user id.
+@derive(Copy, Eq, Show)
+pub struct UserId { priv raw: u64 }
+
+/// A validated Discord guild id.
+@derive(Copy, Eq, Show)
+pub struct GuildId { priv raw: u64 }
+
+priv fn parse_snowflake(text: str) -> u64 fails { InvalidId } {
+    let bytes: [u8] = text
+    if bytes.len == 0 { fail InvalidId {} }
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 { fail InvalidId {} }
+    }
+    std.text.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow {} => fail InvalidId {},
+    }
+}
+
+/// Validates a decimal snowflake.
+pub fn MessageId.from_str(text: str) -> MessageId fails { InvalidId } {
+    MessageId { raw: parse_snowflake(text)? }
+}
+
+/// Validates a decimal snowflake.
+pub fn ChannelId.from_str(text: str) -> ChannelId fails { InvalidId } {
+    ChannelId { raw: parse_snowflake(text)? }
+}
+
+/// Renders the channel id as decimal digits for a URL.
+pub fn ChannelId.to_str(id: ChannelId) -> str {
+    "${id.raw}"
+}
+
+/// Validates a decimal snowflake.
+pub fn UserId.from_str(text: str) -> UserId fails { InvalidId } {
+    UserId { raw: parse_snowflake(text)? }
+}
+
+/// Validates a decimal snowflake.
+pub fn GuildId.from_str(text: str) -> GuildId fails { InvalidId } {
+    GuildId { raw: parse_snowflake(text)? }
+}
+
+/// A Discord user, with only the fields a bot filters on.
+@derive(Copy, Eq, Show)
+pub struct User {
+    pub id: UserId,
+    pub bot: bool,
+}
+
+/// A Discord message as received from the gateway.
+@derive(Eq, Show)
+pub struct Message {
+    pub id: MessageId,
+    pub channel_id: ChannelId,
+    pub guild_id: Option<GuildId>,
+    pub author: User,
+    pub content: str,
+}
+
+@derive(std.Json)
+priv struct WireUser {
+    id: str = ""
+    bot: bool = false
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    id: str = ""
+    channel_id: str = ""
+    guild_id: Option<str> = .None
+    author: WireUser = WireUser {}
+    content: str = ""
+}
+
+/// Decodes a `MESSAGE_CREATE` body, ignoring unknown fields and rejecting bad ids.
+priv fn decode_message(json: str) -> Option<Message> {
+    let raw: WireMessage = try { std.json.decode<WireMessage>(json)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let WireMessage { id: id_text, channel_id: channel_text, guild_id: guild_text, author: wire_author, content } = raw
+    let WireUser { id: user_text, bot } = wire_author
+    let id: MessageId = try { MessageId.from_str(id_text)? } catch { InvalidId {} => return .None }
+    let channel_id: ChannelId = try { ChannelId.from_str(channel_text)? } catch { InvalidId {} => return .None }
+    let author_id: UserId = try { UserId.from_str(user_text)? } catch { InvalidId {} => return .None }
+    let guild_id: Option<GuildId> = match guild_text {
+        .Some(text) => {
+            let g: GuildId = try { GuildId.from_str(text)? } catch { InvalidId {} => return .None }
+            .Some(g)
+        },
+        .None => .None,
+    }
+    .Some(Message {
+        id
+        channel_id
+        guild_id
+        author: User { id: author_id, bot }
+        content
+    })
+}

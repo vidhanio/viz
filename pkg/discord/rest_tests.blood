@@ -1,0 +1,61 @@
+namespace discord
+
+test "create_message builds the path and body with mentions disabled" {
+    let req: Request = create_message(ChannelId.from_str("123")?, "hello")
+    assert req.path == "/channels/123/messages"
+    assert req.body == r#"{"content":"hello","allowed_mentions":{"parse":[]}}"#
+    let quoted: Request = create_message(ChannelId.from_str("123")?, "say \"hi\"")
+    assert quoted.body.contains(r#"\"hi\""#)
+    assert quoted.body.contains(r#""allowed_mentions":{"parse":[]}"#)
+}
+
+test "trigger_typing builds the typing path with no body" {
+    let req: Request = trigger_typing(ChannelId.from_str("123")?)
+    assert req.path == "/channels/123/typing"
+    assert req.body == ""
+}
+
+test "interpret classifies success, rate limits, server errors, and drops" {
+    assert interpret(200, .None, "") == Outcome.Done
+    assert interpret(204, .None, "") == Outcome.Done
+    assert interpret(500, .None, "") == Outcome.Retryable
+    assert interpret(503, .None, "") == Outcome.Retryable
+    assert interpret(400, .None, "") == Outcome.Dropped { reason: "HTTP 400" }
+    assert interpret(404, .None, "") == Outcome.Dropped { reason: "HTTP 404" }
+    assert interpret(302, .None, "") == Outcome.Dropped { reason: "HTTP 302" }
+    assert interpret(429, .None, r#"{"retry_after":0.5,"global":false}"#) == Outcome.RateLimited { after_ns: 500_000_000 }
+    assert interpret(429, .Some("2"), r#"{"message":"slow down"}"#) == Outcome.RateLimited { after_ns: 2_000_000_000 }
+    assert interpret(429, .None, "not json") == Outcome.RateLimited { after_ns: 1_000_000_000 }
+    assert interpret(429, .Some("0.25"), "") == Outcome.RateLimited { after_ns: 250_000_000 }
+    assert interpret(429, .None, r#"{"retry_after":-1}"#) == Outcome.RateLimited { after_ns: 0 }
+}
+
+test "network errors are retryable while local request errors are not" {
+    let transport: http.ClientError = http.ClientError.Request {
+        method: http.Method.Post
+        url: "https://discord.com/api/v10/channels/1/messages"
+        kind: http.RequestError.Transport { detail: "boom" }
+    }
+    assert network_error(transport)
+    let timeout: http.ClientError = http.ClientError.Request {
+        method: http.Method.Post
+        url: "https://discord.com/api/v10/channels/1/messages"
+        kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Total }
+    }
+    assert network_error(timeout)
+    let bad_url: http.ClientError = http.ClientError.Request {
+        method: http.Method.Post
+        url: "bad"
+        kind: http.RequestError.InvalidUrl { detail: "bad" }
+    }
+    assert !network_error(bad_url)
+    let response: http.ClientError = http.ClientError.Response {
+        method: http.Method.Post
+        url: "https://discord.com/api/v10/channels/1/messages"
+        status: 400
+        headers: http.ClientHeaders.new()
+        body: []
+        kind: http.ResponseError.Status
+    }
+    assert !network_error(response)
+}

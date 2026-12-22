@@ -2,5 +2,6 @@
 Package {
     name: "discord"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
-    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "schedule", source: .Blood, caps: [.Clock] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

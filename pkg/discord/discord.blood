@@ -3,3 +3,16 @@ namespace discord
 
 /// Where Discord's REST API lives.
 pub const API: str = "https://discord.com/api/v10"
+
+/// Discord's Gateway v10 endpoint with JSON encoding and no compression.
+pub const GATEWAY: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+
+priv fn is_local_host(host: str) -> bool {
+    host == "localhost" || host == "[::1]" || http.is_private(host)
+}
+
+priv fn random_word() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch { std.os.Errno { .. } => return std.sys.Clock.now() }
+    if bytes.len() < 8u64 { return std.sys.Clock.now() }
+    std.bytes.load_u64_le(bytes.view_of(), 0u64)
+}

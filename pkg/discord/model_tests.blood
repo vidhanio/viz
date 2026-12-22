@@ -1,0 +1,56 @@
+namespace discord
+
+test "snowflake ids accept digits and reject everything else" {
+    assert MessageId.from_str("123456789012345678")? == MessageId.from_str("123456789012345678")?
+    assert ChannelId.to_str(ChannelId.from_str("42")?) == "42"
+    for bad in ["", "12a", "+12", " 12", "12 ", "-1", "18446744073709551616"] {
+        let rejected: bool = try {
+            let _ = ChannelId.from_str(bad)?
+            false
+        } catch { InvalidId { .. } => true }
+        assert rejected
+    }
+}
+
+test "a realistic message decodes with unknown fields ignored" {
+    let raw: str = r#"{
+        "id": "1001",
+        "type": 0,
+        "channel_id": "2002",
+        "author": {"id": "3003", "username": "owner", "discriminator": "0", "bot": false, "avatar": null},
+        "content": "hello there",
+        "timestamp": "2026-01-01T00:00:00.000000+00:00",
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": false
+    }"#
+    let .Some(message) = decode_message(raw) else { assert false; return }
+    assert message.id == MessageId.from_str("1001")?
+    assert message.channel_id == ChannelId.from_str("2002")?
+    assert message.guild_id == .None
+    assert message.author.id == UserId.from_str("3003")?
+    assert !message.author.bot
+    assert message.content == "hello there"
+}
+
+test "guild and bot fields are kept and absent bot defaults to false" {
+    let .Some(message) = decode_message(r#"{"id":"1","channel_id":"2","guild_id":"3","author":{"id":"4","bot":true},"content":""}"#) else { assert false; return }
+    assert message.guild_id == .Some(GuildId.from_str("3")?)
+    assert message.author.bot
+    assert message.content == ""
+    let .Some(null_guild) = decode_message(r#"{"id":"1","channel_id":"2","guild_id":null,"author":{"id":"4"},"content":"x"}"#) else { assert false; return }
+    assert null_guild.guild_id == .None
+    assert !null_guild.author.bot
+}
+
+test "malformed messages and invalid ids decode to none" {
+    assert decode_message("not json") == .None
+    assert decode_message(r#"{"id":"nope","channel_id":"2","author":{"id":"4"},"content":"x"}"#) == .None
+    assert decode_message(r#"{"id":"1","channel_id":"2","author":{"id":"x"},"content":"x"}"#) == .None
+    assert decode_message(r#"{"id":"1","channel_id":"2","author":{"id":"4"},"content":"x","guild_id":"bad"}"#) == .None
+    assert decode_message(r#"{"id":"1","channel_id":"2","author":{"id":"4"},"content":"x","guild_id":5}"#) == .None
+}

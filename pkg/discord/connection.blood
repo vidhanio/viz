@@ -1,0 +1,241 @@
+/// The live gateway loop: connects, pumps `Session` over `http.WsConn`, and reconnects with backoff.
+namespace discord
+
+/// Why the gateway loop stopped.
+@derive(Eq, Show)
+pub enum Stopped {
+    Closed,
+    Fatal { reason: str },
+}
+
+@derive(Eq)
+priv enum Pump {
+    Stopped,
+    Fatal { reason: str },
+    Reconnect { after_ms: u64 },
+}
+
+priv const SLICE_NS: u64 = 20_000_000
+
+/// Runs the gateway until `stop` is set or Discord closes it fatally, passing events to `on`.
+pub fn run(
+    token: std.Redacted<str>,
+    intents: u64,
+    stop: std.sync.Atomic<bool>,
+    gateway_url: str = GATEWAY,
+    on: Event -> (),
+) -> Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
+    provide { http.DnsLookup } {
+        let jitter_seed: u64 = random_word()
+        let rng: std.rand.Rng = std.rand.seeded(jitter_seed)
+        let jitter: f64 = rng.unit()
+        let session: Session = Session.new(token, intents, jitter)
+        let sched: schedule.Schedule = reconnect_schedule()
+        let backoff: schedule.Driver = sched.start_at(std.sys.Clock.now())
+        loop {
+            if stop.load(std.sync.Ordering.Acquire) { return Stopped.Closed }
+            let endpoint: str = resume_endpoint(Session.resume_url(session), gateway_url)
+            let dial: http.WsDialConfig = dial_config(endpoint)
+            let connected: std.Result<http.WsConn, http.WsConnError> = try {
+                std.Result<http.WsConn, http.WsConnError>.Ok(http.WsConn.connect(endpoint, [], Option.None, dial)?)
+            } catch { err => std.Result<http.WsConn, http.WsConnError>.Err(err) }
+            match connected {
+                .Ok(ws) => {
+                    let outcome: Pump = pump(move ws, mut session, stop, on, mut backoff)
+                    match outcome {
+                        .Stopped => return Stopped.Closed,
+                        .Fatal { reason } => return Stopped.Fatal { reason },
+                        .Reconnect { after_ms } => {
+                            let delay_ns: u64 = std.num.max<u64>(next_backoff(mut backoff), after_ms.saturating_mul(1_000_000))
+                            if !sleep_unless_stopped(delay_ns, stop) { return Stopped.Closed }
+                        },
+                    }
+                },
+                .Err(err) => {
+                    std.Log.warn("discord: gateway connect failed: ${err}")
+                    let delay_ns: u64 = next_backoff(mut backoff)
+                    if !sleep_unless_stopped(delay_ns, stop) { return Stopped.Closed }
+                },
+            }
+        }
+    }
+}
+
+priv fn reconnect_schedule() -> schedule.Schedule {
+    let base: schedule.Schedule = schedule.exponential(schedule.secs(1))
+    let capped: schedule.Schedule = try { base.capped(schedule.secs(60))? } catch { schedule.Error { .. } => return base }
+    try { capped.jittered(schedule.Jitter.Equal)? } catch { schedule.Error { .. } => capped }
+}
+
+priv fn next_backoff(mut backoff: schedule.Driver) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    match backoff.step(std.sys.Clock.now(), random_word(), Option.None) {
+        schedule.Step.Continue { delay_ns, .. } => delay_ns,
+        schedule.Step.Done => 0u64,
+    }
+}
+
+priv fn sleep_unless_stopped(delay_ns: u64, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now().saturating_add(delay_ns)
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { return false }
+        let now: u64 = std.sys.Clock.now()
+        if now >= end { return true }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(end - now, SLICE_NS)))
+    }
+}
+
+priv fn dial_config(url: str) -> http.WsDialConfig {
+    let parsed: std.Result<http.Url, http.WsError> = try {
+        std.Result<http.Url, http.WsError>.Ok(http.ws_parse_url(url)?)
+    } catch { err => std.Result<http.Url, http.WsError>.Err(err) }
+    match parsed {
+        .Ok(u) => http.WsDialConfig {
+            allow_insecure: u.scheme is .Http
+            allow_private_ips: is_local_host(u.host)
+        },
+        .Err(_) => http.WsDialConfig {},
+    }
+}
+
+/// Uses the gateway's resume URL, adding the gateway query when the resume URL has none.
+priv fn resume_endpoint(resume_url: Option<str>, base: str) -> str {
+    let stored: Option<str> = resume_url.clone()
+    let .Some(resume) = stored else { return base.clone() }
+    let has_query: Option<u64> = std.text.find_sub_in(resume, 0u64, resume.len, "?")
+    if has_query is .Some { return resume }
+    let base_q: Option<u64> = std.text.find_sub_in(base, 0u64, base.len, "?")
+    let .Some(at) = base_q else { return resume }
+    let query: str = base[at + 1u64..base.len].clone()
+    let resolved: std.Result<std.url.Url, std.Malformed> = try {
+        std.Result<std.url.Url, std.Malformed>.Ok(std.url.resolve(resume, "?${query}")?)
+    } catch { err => std.Result<std.url.Url, std.Malformed>.Err(err) }
+    match resolved {
+        .Ok(u) => u.href(),
+        .Err(_) => resume,
+    }
+}
+
+priv fn pump(
+    move ws: http.WsConn,
+    mut session: Session,
+    stop: std.sync.Atomic<bool>,
+    on: Event -> (),
+    mut backoff: schedule.Driver,
+) -> Pump needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let outcome: Pump = pump_loop(mut ws, mut session, stop, on, mut backoff)
+    http.WsConn.abort(move ws)
+    outcome
+}
+
+priv fn pump_loop(
+    mut ws: http.WsConn,
+    mut session: Session,
+    stop: std.sync.Atomic<bool>,
+    on: Event -> (),
+    mut backoff: schedule.Driver,
+) -> Pump needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { return Pump.Stopped }
+        if !flush_frames(mut ws, mut session) {
+            let _ = Session.closed(mut session, Option.None)
+            return Pump.Reconnect { after_ms: 0 }
+        }
+        let now: u64 = std.sys.Clock.now()
+        match Session.tick(mut session, now) {
+            .Some(event) => match event {
+                .Reconnect { after_ms, .. } => return Pump.Reconnect { after_ms },
+                .Fatal { reason } => return Pump.Fatal { reason },
+                .Ready | .Resumed | .MessageCreate(_) => (),
+            },
+            .None => (),
+        }
+        if !flush_frames(mut ws, mut session) {
+            let _ = Session.closed(mut session, Option.None)
+            return Pump.Reconnect { after_ms: 0 }
+        }
+        let now2: u64 = std.sys.Clock.now()
+        let slice_end: u64 = now2.saturating_add(SLICE_NS)
+        let deadline: u64 = match Session.next_deadline(session) {
+            .Some(d) => std.num.min<u64>(d, slice_end),
+            .None => slice_end,
+        }
+        let next_res: std.Result<Option<http.WsEvent>, http.WsConnError> = try {
+            std.Result<Option<http.WsEvent>, http.WsConnError>.Ok(ws.next_event(deadline)?)
+        } catch { err => std.Result<Option<http.WsEvent>, http.WsConnError>.Err(err) }
+        match next_res {
+            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => (),
+            .Err(_) => {
+                let _ = Session.closed(mut session, Option.None)
+                return Pump.Reconnect { after_ms: 0 }
+            },
+            .Ok(Option.None) => {
+                let event: Option<Event> = Session.closed(mut session, Option.None)
+                return pump_closed(move event)
+            },
+            .Ok(Option.Some(ev)) => match ev {
+                .Message(http.WsMessage.Text(text)) => {
+                    let now3: u64 = std.sys.Clock.now()
+                    match Session.receive(mut session, text, now3) {
+                        .Some(event) => {
+                            match event {
+                                .Reconnect { after_ms, .. } => return Pump.Reconnect { after_ms },
+                                .Fatal { reason } => return Pump.Fatal { reason: reason.clone() },
+                                .Ready => {
+                                    backoff.reset()
+                                    on(event)
+                                },
+                                .Resumed => {
+                                    backoff.reset()
+                                    on(event)
+                                },
+                                .MessageCreate(_) => on(event),
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .Message(http.WsMessage.Binary(_)) => (),
+                .Closed(closed) => {
+                    let code: Option<u16> = close_code(closed)
+                    let closed_event: Option<Event> = Session.closed(mut session, code)
+                    return pump_closed(move closed_event)
+                },
+                .Ping(_) | .Pong(_) | .Opened { .. } => (),
+            },
+        }
+    }
+}
+
+priv fn flush_frames(mut ws: http.WsConn, mut session: Session) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let frames: Vec<str> = Session.take_output(mut session)
+    for frame in move frames {
+        let deadline: u64 = std.sys.Clock.now().saturating_add(10_000_000_000u64)
+        let sent: bool = try {
+            ws.send_text(frame, deadline)?
+            true
+        } catch {
+            http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => false,
+        }
+        if !sent { return false }
+    }
+    true
+}
+
+priv fn pump_closed(move event: Option<Event>) -> Pump {
+    match move event {
+        .Some(.Fatal { reason }) => Pump.Fatal { reason },
+        .Some(.Reconnect { after_ms, .. }) => Pump.Reconnect { after_ms },
+        _ => Pump.Reconnect { after_ms: 0 },
+    }
+}
+
+priv fn close_code(closed: http.WsClosed) -> Option<u16> {
+    match closed {
+        http.WsClosed.Clean(close) => match close {
+            http.WsClose.Status { code, .. } => .Some(code),
+            http.WsClose.NoStatus => .None,
+        },
+        http.WsClosed.Abnormal => .None,
+    }
+}

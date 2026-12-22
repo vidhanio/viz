@@ -1,0 +1,122 @@
+/// Splitting and silencing Discord messages.
+namespace discord
+
+/// Discord's maximum message length in Unicode code points.
+pub const MESSAGE_LIMIT: u64 = 2000
+
+/// Whether `text` is blank or the literal `NO_REPLY` once trimmed.
+pub fn is_silent(text: str) -> bool {
+    let trimmed: str = text.trim()
+    trimmed.len == 0 || trimmed == "NO_REPLY"
+}
+
+/// Splits `text` into chunks of at most 2000 code points, closing and reopening a code fence a cut lands inside.
+pub fn split_message(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<(str, str, bool, str, str)> = split_parts(text)
+    for (chunk, _, dropped, _, _) in move parts {
+        if !dropped { out.push(chunk) }
+    }
+    out
+}
+
+/// Each chunk with its original slice, dropped flag, and added fence prefix and suffix.
+priv fn split_parts(text: str) -> Vec<(str, str, bool, str, str)> {
+    let parts: Vec<(str, str, bool, str, str)> = []
+    let start: u64 = 0
+    let fence: Option<str> = .None
+    while start < text.len {
+        let prefix: str = match fence {
+            .Some(lang) => "```${lang}\n",
+            .None => "",
+        }
+        let prefix_len: u64 = std.text.char_count(prefix)
+        let at: u64 = start
+        let chars: u64 = 0
+        let fence_now: Option<str> = fence.clone()
+        let last_end: u64 = start
+        let last_fence: Option<str> = .None
+        let have_last: bool = false
+        let stopped: bool = false
+        while at < text.len && !stopped {
+            let at_line_start: bool = at == 0 || text.byte(at - 1u64) == 10u8
+            let handled_line: bool = false
+            if at_line_start && text.matches_at(at, "```") {
+                let nl: u64 = std.text.find_byte_in(text, at, text.len, 10u8)
+                let line_end: u64 = if nl < text.len { nl } else { text.len }
+                let next_at: u64 = if nl < text.len { nl + 1u64 } else { text.len }
+                let line_chars: u64 = std.text.char_count(text[at..next_at])
+                let opening_lang: str = std.text.trim(text[at + 3u64..line_end])
+                let opens: bool = fence_now is .None
+                let lang_chars: u64 = std.text.char_count(opening_lang)
+                let treat_fence: bool = !opens || (4u64 + lang_chars + 1u64 + 4u64 <= MESSAGE_LIMIT)
+                if treat_fence {
+                    let new_fence: Option<str> = if opens { .Some(opening_lang) } else { .None }
+                    let last_is_nl: bool = next_at > at && text.byte(next_at - 1u64) == 10u8
+                    let suffix: u64 = if new_fence is .Some && next_at < text.len {
+                        if last_is_nl { 3u64 } else { 4u64 }
+                    } else {
+                        0u64
+                    }
+                    if prefix_len + chars + line_chars + suffix <= MESSAGE_LIMIT {
+                        chars += line_chars
+                        at = next_at
+                        fence_now = new_fence
+                        if nl < text.len {
+                            last_end = at
+                            last_fence = fence_now.clone()
+                            have_last = true
+                        }
+                        handled_line = true
+                    } else if at > start || chars > 0 {
+                        stopped = true
+                        handled_line = true
+                    }
+                }
+            }
+            if !handled_line && !stopped {
+                let decoded: std.text.Decoded = std.text.decode_char(text, at)
+                let next_at: u64 = at + decoded.len
+                let ch_is_nl: bool = text.byte(at) == 10u8
+                let next_chars: u64 = chars + 1u64
+                let at_end: bool = next_at == text.len
+                let suffix: u64 = if fence_now is .Some && !at_end {
+                    if ch_is_nl { 3u64 } else { 4u64 }
+                } else {
+                    0u64
+                }
+                if prefix_len + next_chars + suffix <= MESSAGE_LIMIT {
+                    at = next_at
+                    chars = next_chars
+                    if ch_is_nl {
+                        last_end = at
+                        last_fence = fence_now.clone()
+                        have_last = true
+                    }
+                } else {
+                    stopped = true
+                }
+            }
+        }
+        let end: u64 = if stopped && have_last { last_end } else { at }
+        let end_fence: Option<str> = if stopped && have_last { last_fence } else { fence_now }
+        let final_end: u64 = end
+        if final_end == start && start < text.len {
+            let decoded: std.text.Decoded = std.text.decode_char(text, start)
+            final_end = start + decoded.len
+        }
+        let content: str = text[start..final_end].clone()
+        let last_is_nl: bool = final_end > start && text.byte(final_end - 1u64) == 10u8
+        let suffix: str = if end_fence is .Some && final_end < text.len {
+            if last_is_nl { "```" } else { "\n```" }
+        } else {
+            ""
+        }
+        let chunk: str = "${prefix}${content}${suffix}"
+        let dropped: bool = content.trim_view().len == 0
+        parts.push((chunk, content, dropped, prefix, suffix))
+        start = final_end
+        fence = end_fence
+    }
+    parts
+}

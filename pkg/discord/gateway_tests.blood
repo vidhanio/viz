@@ -1,0 +1,396 @@
+namespace discord
+
+priv const TOKEN: str = "bot-token-123"
+
+priv fn session_with(jitter: f64) -> Session {
+    Session.new(std.Redacted.new<str>(TOKEN.clone()), DIRECT_MESSAGES, jitter)
+}
+
+priv fn session() -> Session {
+    session_with(0.5)
+}
+
+priv fn sent(mut s: Session) -> Vec<str> {
+    Session.take_output(mut s)
+}
+
+priv fn hello_frame(interval_ms: u64) -> str {
+    "{\"op\":10,\"d\":{\"heartbeat_interval\":${interval_ms}}}"
+}
+
+priv fn ready_frame() -> str {
+    r#"{"op":0,"s":1,"t":"READY","d":{"v":10,"session_id":"sess-1","resume_gateway_url":"wss://resume.example/","user":{"id":"9"}}}"#
+}
+
+priv fn resumed_frame() -> str {
+    r#"{"op":0,"s":2,"t":"RESUMED","d":{"_trace":[]}}"#
+}
+
+priv fn message_frame(id: str, guild: bool, bot: bool, content: str) -> str {
+    let guild_field: str = if guild { ",\"guild_id\":\"77\"" } else { "" }
+    let bot_field: str = if bot { "true" } else { "false" }
+    "{\"op\":0,\"s\":3,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"${id}\",\"channel_id\":\"123\",\"author\":{\"id\":\"42\",\"bot\":${bot_field}},\"content\":\"${content}\"${guild_field},\"attachments\":[]}}"
+}
+
+priv fn decode<T: std.Json>(text: str) -> T fails { std.Malformed } {
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => fail std.Malformed { at: 0u64 } }
+}
+
+@derive(std.Json)
+priv struct SentIdentify { op: u64, d: IdentifyCheck }
+@derive(std.Json)
+priv struct IdentifyCheck { token: str, intents: u64, properties: Props }
+@derive(std.Json)
+priv struct Props { os: str, browser: str, device: str }
+@derive(std.Json)
+priv struct SentResume { op: u64, d: ResumeCheck }
+@derive(std.Json)
+priv struct ResumeCheck { token: str, session_id: str, seq: Option<u64> }
+@derive(Copy, std.Json)
+priv struct SentHeartbeat { op: u64, d: Option<u64> }
+
+test "hello queues identify with the requested intents and schedules the first heartbeat" {
+    let s = session_with(0.5)
+    assert Session.next_deadline(s) == .None
+    assert Session.receive(mut s, hello_frame(40000), 1_000_000_000) == .None
+    assert Session.next_deadline(s) == .Some(1_000_000_000 + 20_000_000_000)
+    let frames = sent(mut s)
+    assert frames.len() == 1
+    let id: SentIdentify = decode(frames[0])?
+    assert id.op == 2
+    assert id.d.token == TOKEN
+    assert id.d.intents == DIRECT_MESSAGES
+    assert id.d.properties.browser == "viz"
+    assert id.d.properties.os == "linux"
+    assert id.d.properties.device == "viz"
+}
+
+test "hello with zero jitter is due at once" {
+    let s = session_with(0.0)
+    assert Session.receive(mut s, hello_frame(40000), 100) == .None
+    assert Session.next_deadline(s) == .Some(100)
+}
+
+test "ready tracks the session and reconnect resumes it instead of identifying" {
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.resume_url(s) == .Some("wss://resume.example/")
+    assert Session.receive(mut s, resumed_frame(), 2) == .Some(Event.Resumed)
+    assert Session.receive(mut s, r#"{"op":7,"d":null}"#, 3) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
+    assert Session.next_deadline(s) == .None
+    assert Session.receive(mut s, hello_frame(1000), 4) == .None
+    let frames = sent(mut s)
+    assert frames.len() == 1
+    let res: SentResume = decode(frames[0])?
+    assert res.op == 6
+    assert res.d.token == TOKEN
+    assert res.d.session_id == "sess-1"
+    assert res.d.seq == .Some(2)
+}
+
+test "invalid session resumes when true and starts fresh with a delay when false" {
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.receive(mut s, r#"{"op":9,"d":true}"#, 2) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
+    assert Session.resume_url(s) == .Some("wss://resume.example/")
+    let fresh = Session.receive(mut s, r#"{"op":9,"d":false}"#, 3)
+    let .Some(Event.Reconnect { fresh: true, after_ms }) = fresh else { assert false; return }
+    assert after_ms >= 1000 && after_ms <= 5000
+    assert Session.resume_url(s) == .None
+    assert Session.receive(mut s, hello_frame(1000), 4) == .None
+    let frames = sent(mut s)
+    let id: SentIdentify = decode(frames[0])?
+    assert id.op == 2
+}
+
+test "heartbeats fire on schedule with the last sequence and stop after an unacknowledged one" {
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    assert Session.receive(mut s, ready_frame(), 10) == .Some(Event.Ready)
+    // jitter 0.5 => first deadline 500ms.
+    assert Session.next_deadline(s) == .Some(500_000_000)
+    assert Session.tick(mut s, 499_999_999) == .None
+    assert sent(mut s).len() == 0
+    assert Session.tick(mut s, 500_000_000) == .None
+    let first = sent(mut s)
+    assert first.len() == 1
+    let hb: SentHeartbeat = decode(first[0])?
+    assert hb.op == 1 && hb.d == .Some(1)
+    assert Session.next_deadline(s) == .Some(1_500_000_000)
+    // No ack before the next heartbeat due: the connection is dead.
+    assert Session.tick(mut s, 1_500_000_000) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
+    assert sent(mut s).len() == 0
+    assert Session.next_deadline(s) == .None
+}
+
+test "a heartbeat acknowledgement keeps the connection alive" {
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    assert Session.tick(mut s, 500_000_000) == .None
+    let _ = sent(mut s)
+    assert Session.receive(mut s, r#"{"op":11}"#, 600_000_000) == .None
+    assert Session.tick(mut s, 1_500_000_000) == .None
+    let frames = sent(mut s)
+    assert frames.len() == 1
+    let hb: SentHeartbeat = decode(frames[0])?
+    assert hb.d == .None
+}
+
+test "a server heartbeat request sends one at once" {
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.receive(mut s, r#"{"op":1,"d":null}"#, 2) == .None
+    let frames = sent(mut s)
+    assert frames.len() == 1
+    let hb: SentHeartbeat = decode(frames[0])?
+    assert hb.op == 1 && hb.d == .Some(1)
+    assert Session.tick(mut s, 500_000_000) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
+}
+
+test "message create yields typed messages with no owner filter and ignores bad frames" {
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    let got = Session.receive(mut s, message_frame("11", false, false, "hello"), 2)
+    let .Some(Event.MessageCreate(msg)) = got else { assert false; return }
+    assert msg.id == MessageId.from_str("11")?
+    assert msg.channel_id == ChannelId.from_str("123")?
+    assert msg.guild_id == .None
+    assert msg.author.id == UserId.from_str("42")?
+    assert !msg.author.bot
+    assert msg.content == "hello"
+    let guild = Session.receive(mut s, message_frame("12", true, true, "guild"), 3)
+    let .Some(Event.MessageCreate(msg2)) = guild else { assert false; return }
+    assert msg2.guild_id == .Some(GuildId.from_str("77")?)
+    assert msg2.author.bot
+    // Malformed, unknown event, unknown op, and unknown fields are ignored.
+    assert Session.receive(mut s, "not json", 4) == .None
+    assert Session.receive(mut s, r#"{"op":0,"s":4,"t":"TYPING_START","d":{}}"#, 5) == .None
+    assert Session.receive(mut s, r#"{"op":99,"d":{"x":1}}"#, 6) == .None
+    assert Session.receive(mut s, r#"{"op":0,"s":5,"t":"MESSAGE_CREATE","d":{"id":"x","channel_id":"123","author":{"id":"1"},"content":"no"}}"#, 7) == .None
+    // The sequence still advanced for the unknown dispatch.
+    assert Session.receive(mut s, r#"{"op":1,"d":null}"#, 8) == .None
+    let frames = sent(mut s)
+    let hb: SentHeartbeat = decode(frames[0])?
+    assert hb.d == .Some(5)
+}
+
+test "fatal close codes stop the session with readable reasons" {
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    let event = Session.closed(mut s, .Some(4004))
+    assert event == .Some(Event.Fatal { reason: "Discord rejected the bot token" })
+    assert Session.next_deadline(s) == .None
+    assert Session.tick(mut s, 100_000_000_000) == .None
+    assert Session.receive(mut s, hello_frame(1000), 100_000_000_001) == .None
+    assert Session.closed(mut s, .Some(1000)) == .None
+    for code in [4010u16, 4011, 4012, 4013, 4014] {
+        let other = session()
+        let .Some(Event.Fatal { reason }) = Session.closed(mut other, .Some(code)) else { assert false; return }
+        assert reason.len > 0
+    }
+}
+
+test "invalid sequence and session timeout start fresh while other closes resume" {
+    let fresh_codes: [u16; 2] = [4007, 4009]
+    for code in fresh_codes {
+        let s = session()
+        assert Session.receive(mut s, hello_frame(1000), 0) == .None
+        let _ = sent(mut s)
+        assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+        assert Session.closed(mut s, .Some(code)) == .Some(Event.Reconnect { fresh: true, after_ms: 0 })
+        assert Session.resume_url(s) == .None
+        assert Session.receive(mut s, hello_frame(1000), 2) == .None
+        let id: SentIdentify = decode(sent(mut s)[0])?
+        assert id.op == 2
+    }
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.closed(mut s, .Some(4008)) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
+    assert Session.resume_url(s) == .Some("wss://resume.example/")
+    assert Session.closed(mut s, .None) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
+}
+
+test "the token stays redacted outside outgoing frames" {
+    let token: std.Redacted<str> = std.Redacted.new<str>(TOKEN.clone())
+    assert std.text.show(token) == "<REDACTED>"
+    let s = session()
+    assert Session.receive(mut s, hello_frame(1000), 0) == .None
+    let _ = sent(mut s)
+    let ready = Session.receive(mut s, ready_frame(), 1)
+    assert !std.text.show(ready).contains(TOKEN)
+    let fatal = Session.closed(mut s, .Some(4004))
+    assert !std.text.show(fatal).contains(TOKEN)
+}
+
+// --- verify model of the session lifecycle ---
+
+@derive(Eq, Hash, Copy)
+priv enum Link { Down, Open, Stopped }
+
+@derive(Eq, Hash, Copy)
+priv struct Life {
+    link: Link
+    resumable: bool
+    awaiting_ack: bool
+    sent_identify_while_resumable: bool = false
+    missed_ack: bool = false
+    reconnected_after_fatal: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum CloseKind { Fatal, Fresh, Other }
+
+@derive(Copy, Eq, Hash)
+priv enum Act {
+    Hello
+    DispatchReady
+    DispatchResumed
+    MessageCreate
+    HeartbeatAck
+    ServerHeartbeat
+    Tick
+    OpReconnect
+    InvalidSession { resumable: bool }
+    Close { kind: CloseKind }
+}
+
+@derive(Copy, Eq)
+priv enum Bug { None, IdentifyWhileResumable, IgnoreAck, ReconnectAfterFatal }
+
+@derive(Copy)
+priv struct GatewayModel { bug: Bug }
+
+impl verify.Model<Life, Act> for GatewayModel {
+    fn init(_m: Self, mut out: Vec<Life>) {
+        out.push(Life { link: Link.Down, resumable: false, awaiting_ack: false })
+    }
+
+    fn actions(_m: Self, _s: Life, mut out: Vec<Act>) {
+        out.push(Act.Hello)
+        out.push(Act.DispatchReady)
+        out.push(Act.DispatchResumed)
+        out.push(Act.MessageCreate)
+        out.push(Act.HeartbeatAck)
+        out.push(Act.ServerHeartbeat)
+        out.push(Act.Tick)
+        out.push(Act.OpReconnect)
+        out.push(Act.InvalidSession { resumable: true })
+        out.push(Act.InvalidSession { resumable: false })
+        out.push(Act.Close { kind: CloseKind.Fatal })
+        out.push(Act.Close { kind: CloseKind.Fresh })
+        out.push(Act.Close { kind: CloseKind.Other })
+    }
+
+    fn step(m: Self, s: Life, a: Act) -> Option<Life> {
+        if s.link is Link.Stopped {
+            if m.bug is Bug.ReconnectAfterFatal {
+                return .Some(Life { link: s.link, resumable: s.resumable, awaiting_ack: false, sent_identify_while_resumable: s.sent_identify_while_resumable, missed_ack: s.missed_ack, reconnected_after_fatal: true })
+            }
+            return .None
+        }
+        match a {
+            Act.Hello => {
+                let identify: bool = if m.bug is Bug.IdentifyWhileResumable { true } else { !s.resumable }
+                .Some(Life {
+                    link: Link.Open
+                    resumable: s.resumable
+                    awaiting_ack: false
+                    sent_identify_while_resumable: s.sent_identify_while_resumable || (identify && s.resumable)
+                    missed_ack: s.missed_ack
+                    reconnected_after_fatal: s.reconnected_after_fatal
+                })
+            },
+            Act.DispatchReady => .Some(Life { resumable: true, ..s }),
+            Act.DispatchResumed => .Some(Life { resumable: true, ..s }),
+            Act.MessageCreate => .Some(s),
+            Act.HeartbeatAck => if s.link is Link.Open { .Some(Life { awaiting_ack: false, ..s }) } else { .None },
+            Act.ServerHeartbeat => if s.link is Link.Open { .Some(Life { awaiting_ack: true, ..s }) } else { .None },
+            Act.Tick => {
+                if !(s.link is Link.Open) { return .None }
+                if s.awaiting_ack {
+                    if m.bug is Bug.IgnoreAck {
+                        .Some(Life { awaiting_ack: false, missed_ack: true, ..s })
+                    } else {
+                        .Some(Life { link: Link.Down, awaiting_ack: false, ..s })
+                    }
+                } else {
+                    .Some(Life { awaiting_ack: true, ..s })
+                }
+            },
+            Act.OpReconnect => .Some(Life { link: Link.Down, awaiting_ack: false, ..s }),
+            Act.InvalidSession { resumable } => .Some(Life {
+                link: Link.Down
+                resumable: if resumable { s.resumable } else { false }
+                awaiting_ack: false
+                ..s
+            }),
+            Act.Close { kind } => match kind {
+                CloseKind.Fatal => .Some(Life { link: Link.Stopped, awaiting_ack: false, ..s }),
+                CloseKind.Fresh => .Some(Life { link: Link.Down, resumable: false, awaiting_ack: false, ..s }),
+                CloseKind.Other => .Some(Life { link: Link.Down, awaiting_ack: false, ..s }),
+            },
+        }
+    }
+
+    fn check(_m: Self, s: Life, mut out: Vec<verify.FailureId>) {
+        if s.sent_identify_while_resumable {
+            out.push(verify.FailureId.invariant("hello", verify.FailureKind.Custom("identify_while_resumable")))
+        }
+        if s.missed_ack {
+            out.push(verify.FailureId.invariant("heartbeat", verify.FailureKind.Custom("missed_acknowledgement")))
+        }
+        if s.reconnected_after_fatal {
+            out.push(verify.FailureId.invariant("close", verify.FailureKind.Custom("reconnect_after_fatal")))
+        }
+    }
+}
+
+impl verify.Named<Act> for GatewayModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Hello => "hello"
+            .DispatchReady => "ready"
+            .DispatchResumed => "resumed"
+            .MessageCreate => "message"
+            .HeartbeatAck => "ack"
+            .ServerHeartbeat => "server_heartbeat"
+            .Tick => "tick"
+            .OpReconnect => "op_reconnect"
+            .InvalidSession { resumable: true } => "invalid_session_resume"
+            .InvalidSession { resumable: false } => "invalid_session_fresh"
+            .Close { kind: .Fatal } => "close_fatal"
+            .Close { kind: .Fresh } => "close_fresh"
+            .Close { kind: .Other } => "close_other"
+        }
+    }
+}
+
+test "verify: the gateway lifecycle keeps its three safety laws and catches each planted bug" {
+    let sound = verify.spec<GatewayModel, Life, Act>(GatewayModel { bug: Bug.None })
+    sound.explore(.{ name: "discord_gateway_lifecycle", deadlock: false })
+
+    let identify_bug = verify.spec<GatewayModel, Life, Act>(GatewayModel { bug: Bug.IdentifyWhileResumable })
+        .try_explore(.{ name: "discord_gateway_lifecycle", deadlock: false }).verdict
+    let ack_bug = verify.spec<GatewayModel, Life, Act>(GatewayModel { bug: Bug.IgnoreAck })
+        .try_explore(.{ name: "discord_gateway_lifecycle", deadlock: false }).verdict
+    let fatal_bug = verify.spec<GatewayModel, Life, Act>(GatewayModel { bug: Bug.ReconnectAfterFatal })
+        .try_explore(.{ name: "discord_gateway_lifecycle", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("identify_while_resumable", identify_bug, op: .Some("hello"), kind: .Some(.Custom("identify_while_resumable"))),
+        verify.breaks("missed_acknowledgement", ack_bug, op: .Some("heartbeat"), kind: .Some(.Custom("missed_acknowledgement"))),
+        verify.breaks("reconnect_after_fatal", fatal_bug, op: .Some("close"), kind: .Some(.Custom("reconnect_after_fatal"))),
+    ])
+}
