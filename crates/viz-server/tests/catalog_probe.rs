@@ -418,12 +418,11 @@ async fn refresh_is_single_flight_and_keeps_stale_catalog_facts() {
         fixture.gated_script_harness("echo", "Script fixture", &spawn_log, &gate, &release, &down);
     fixture.configure(&[harness], "", FAST);
     let (server, client) = fixture.start().await;
-    let ready = workspace_snapshot(&client).await;
-    let initial_options = find_harness(&ready.harnesses, "echo").options.clone();
-    assert_eq!(
-        find_harness(&ready.harnesses, "echo").probe_state,
-        HarnessProbeState::Ready
-    );
+    let ready = wait_for_harness(&client, "echo", |harness| {
+        harness.probe_state == HarnessProbeState::Ready
+    })
+    .await;
+    let initial_options = ready.options;
     assert_ne!(initial_options.len(), 0);
     let initial_spawns = model_log_lines(&spawn_log).len();
     assert_eq!(initial_spawns, 1, "startup probed once");
