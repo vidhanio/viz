@@ -140,11 +140,17 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         let existing = self.drafts.new_text(env).to_owned();
         let merged = merge_new_thread_draft(&existing, text);
         if merged != existing {
-            let _revision = self.drafts.set_new_text(env, merged);
+            let _revision = self.drafts.set_new_text(env, merged.clone());
             self.persist_now();
         }
         if self.app.active().is_none() && &self.app.env == env {
-            self.restore();
+            if self.app.composing_local_command() {
+                self.app.persisted_text.clone_from(&merged);
+                self.app.command_base = Some(merged);
+                self.app.command_restore_on_esc = true;
+            } else {
+                self.restore();
+            }
         }
     }
 }

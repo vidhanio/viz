@@ -1037,8 +1037,10 @@ async fn failed_new_prompt_syncs_visible_new_thread_composer_and_submits_once() 
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
     let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 140, 42);
-    app.wait_frame(|frame| frame.text.contains("Start a thread"))
-        .await;
+    app.wait_frame(|frame| {
+        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
+    })
+    .await;
     app.paste("/new first prompt");
     app.wait_frame(|frame| frame.text.contains("/new first prompt"))
         .await;
@@ -1089,6 +1091,190 @@ async fn failed_new_prompt_syncs_visible_new_thread_composer_and_submits_once() 
         daemon.wait_prompts(&thread, 1).await,
         vec![merged.to_owned()],
         "submitted prompt must equal the visible recovered composer and stored draft"
+    );
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+fn two_launch_gates(
+    proxy: &Proxy,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (first_tx, first_rx) = tokio::sync::watch::channel(false);
+    let (second_tx, second_rx) = tokio::sync::watch::channel(false);
+    proxy.hold_request_next(ProxyMethod::Launch, first_rx);
+    proxy.hold_request_next(ProxyMethod::Launch, second_rx);
+    (first_tx, second_tx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_new_prompt_preserves_second_new_command_and_completion_restores_base() -> Result<()>
+{
+    let mut daemon = TestDaemon::start("local").await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            launch_failures: 1,
+            ..ProxySpec::default()
+        },
+    );
+    let (first_tx, second_tx) = two_launch_gates(&proxy);
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 140, 42);
+    app.wait_frame(|frame| {
+        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
+    })
+    .await;
+    app.paste("/new first prompt");
+    app.wait_frame(|frame| frame.text.contains("/new first prompt"))
+        .await;
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadLaunch(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first launch reached proxy");
+    app.wait_frame(|frame| !frame.text.contains("/new first prompt"))
+        .await;
+    app.paste("/new second prompt");
+    app.wait_frame(|frame| frame.text.contains("/new second prompt"))
+        .await;
+    let _ignored = first_tx.send(true);
+    let failed = app
+        .wait_frame(|frame| {
+            frame.text.contains("prompt saved in new-thread draft")
+                && frame.text.contains("/new second prompt")
+        })
+        .await;
+    assert!(
+        !failed.text.contains("/new first prompt"),
+        "visible transient command must be preserved:\n{}",
+        failed.text
+    );
+    timeout(PATIENCE, async {
+        loop {
+            if load_drafts(&client_config).new_text(&EnvId::local()) == "/new first prompt" {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first prompt recovered into new-thread draft");
+
+    app.key(KeyCode::Enter);
+    let restored = app
+        .wait_frame(|frame| {
+            frame.text.contains("/new first prompt") && !frame.text.contains("/new second prompt")
+        })
+        .await;
+    assert!(restored.text.contains("/new first prompt"));
+    timeout(PATIENCE, async {
+        loop {
+            let launches = proxy
+                .requests()
+                .iter()
+                .filter(|request| matches!(request, Request::ThreadLaunch(_)))
+                .count();
+            if launches >= 2 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second launch reached proxy");
+    let _ignored = second_tx.send(true);
+    let keys = daemon.wait_thread_count(1).await;
+    let thread = keys.first().expect("launched thread").id.clone();
+    assert_eq!(
+        daemon.wait_prompts(&thread, 1).await,
+        vec!["second prompt".to_owned()]
+    );
+    assert_eq!(
+        load_drafts(&client_config).new_text(&EnvId::local()),
+        "/new first prompt",
+        "completing the second command restores the recovered base cleanly"
+    );
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_new_prompt_preserves_second_new_command_until_cancel_restores_base() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            launch_failures: 1,
+            ..ProxySpec::default()
+        },
+    );
+    let (first_tx, _second_tx) = two_launch_gates(&proxy);
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(client_config.clone(), EnvId::local(), None, None, 140, 42);
+    app.wait_frame(|frame| {
+        frame.text.contains("Start a thread") && frame.text.contains("1/1 online")
+    })
+    .await;
+    app.paste("/new first prompt");
+    app.wait_frame(|frame| frame.text.contains("/new first prompt"))
+        .await;
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadLaunch(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first launch reached proxy");
+    app.wait_frame(|frame| !frame.text.contains("/new first prompt"))
+        .await;
+    app.paste("/new second prompt");
+    app.wait_frame(|frame| frame.text.contains("/new second prompt"))
+        .await;
+    let _ignored = first_tx.send(true);
+    app.wait_frame(|frame| {
+        frame.text.contains("prompt saved in new-thread draft")
+            && frame.text.contains("/new second prompt")
+    })
+    .await;
+    app.key(KeyCode::Esc);
+    let restored = app
+        .wait_frame(|frame| {
+            frame.text.contains("/new first prompt") && !frame.text.contains("/new second prompt")
+        })
+        .await;
+    assert!(restored.text.contains("/new first prompt"));
+    assert_eq!(
+        load_drafts(&client_config).new_text(&EnvId::local()),
+        "/new first prompt"
     );
     app.finish().await?;
     daemon.shutdown().await;

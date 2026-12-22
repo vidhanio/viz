@@ -115,6 +115,10 @@ impl App {
         vec![Effect::Save(text)]
     }
 
+    pub(crate) fn composing_local_command(&self) -> bool {
+        self.command_base.is_some() && is_local_command_draft(&self.composer_text())
+    }
+
     pub(crate) fn composer_changed(&mut self, fleet: &FleetState) -> Vec<Effect> {
         self.composer_touched = true;
         let mut effects = self.save();
