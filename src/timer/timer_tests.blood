@@ -1,0 +1,289 @@
+/// Tests for `viz.timer`: cron occurrences in real zones, reminder parsing, wake handling, and
+/// waiting on the simulated clock.
+namespace viz.timer
+
+priv fn test_zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    if std.sys.Fs.exists("/etc/zoneinfo")? {
+        time.load_from_dir("/etc/zoneinfo", name)?
+    } else {
+        time.load_system(name)?
+    }
+}
+
+priv fn when_line(text: str, zone: time.TimeZone, now_ms: i64) -> str {
+    try {
+        let _ = parse_when(text, zone, now_ms)?
+        ""
+    } catch {
+        err => err.message()
+    }
+}
+
+priv fn cron_line_for(expr: str) -> str {
+    try {
+        let _ = Cron.parse(expr)?
+        ""
+    } catch {
+        err => err.message()
+    }
+}
+
+test "a cron error is one readable line" {
+    let minute = cron_line_for("61 * * * *")
+    assert minute.contains("cron minute field")
+    assert minute.contains("range")
+    assert !minute.contains("\n")
+    let count = cron_line_for("0 0 * *")
+    assert count.contains("five fields")
+    assert !count.contains("\n")
+}
+
+test "cron finds the first matching local minute strictly after the instant" {
+    provide { std.sys.SystemFs } {
+        let kolkata = test_zone("Asia/Kolkata")?
+        let cron = Cron.parse("0 9 * * *")?
+        // 2027-01-05 09:00 IST is 03:30Z = 1799119800s; the next day is 1799206200s.
+        assert Cron.next(cron, kolkata, 1_799_119_799_999i64) == .Some(1_799_119_800_000i64)
+        assert Cron.next(cron, kolkata, 1_799_119_800_000i64) == .Some(1_799_206_200_000i64)
+        assert Cron.next(cron, kolkata, 1_799_119_830_000i64) == .Some(1_799_206_200_000i64)
+    }
+}
+
+test "cron fires a skipped spring-forward time once at the first instant after the gap" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let london = test_zone("Europe/London")?
+        let tor = Cron.parse("30 2 * * *")?
+        // Toronto jumps 01:59:59 EST (06:59:59Z) to 03:00 EDT (07:00Z) on 2027-03-14.
+        assert Cron.next(tor, toronto, 1_805_007_540_000i64) == .Some(1_805_007_600_000i64)
+        assert Cron.next(tor, toronto, 1_805_007_599_999i64) == .Some(1_805_007_600_000i64)
+        // It fired at 07:00Z, so the next 02:30 is 2027-03-15 06:30Z = 1805092200s.
+        assert Cron.next(tor, toronto, 1_805_007_600_000i64) == .Some(1_805_092_200_000i64)
+
+        let lon = Cron.parse("30 1 * * *")?
+        // London jumps 00:59:59 GMT to 02:00 BST (01:00Z) on 2027-03-28.
+        assert Cron.next(lon, london, 1_806_195_300_000i64) == .Some(1_806_195_600_000i64)
+        // The next 01:30 is 2027-03-29 00:30Z = 1806280200s.
+        assert Cron.next(lon, london, 1_806_195_600_000i64) == .Some(1_806_280_200_000i64)
+    }
+}
+
+test "cron fires a repeated fall-back time once at the first of the two" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let london = test_zone("Europe/London")?
+        let tor = Cron.parse("30 1 * * *")?
+        // 2027-11-07 01:30 EDT (05:30Z) repeats at 01:30 EST (06:30Z).
+        assert Cron.next(tor, toronto, 1_825_560_000_000i64) == .Some(1_825_565_400_000i64)
+        // From the first occurrence, the next is 2027-11-08 01:30 EST = 06:30Z (1825655400s).
+        assert Cron.next(tor, toronto, 1_825_565_400_000i64) == .Some(1_825_655_400_000i64)
+
+        let lon = Cron.parse("30 1 * * *")?
+        // 2027-10-31 01:30 BST (00:30Z) repeats at 01:30 GMT (01:30Z).
+        assert Cron.next(lon, london, 1_824_940_800_000i64) == .Some(1_824_942_600_000i64)
+        // From the first occurrence, the next is 2027-11-01 01:30 GMT = 01:30Z (1825032600s).
+        assert Cron.next(lon, london, 1_824_942_600_000i64) == .Some(1_825_032_600_000i64)
+    }
+}
+
+test "cron finds the next leap day" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let cron = Cron.parse("0 0 29 2 *")?
+        // 2028-02-29 00:00 EST is 05:00Z = 1835413200s.
+        assert Cron.next(cron, toronto, 1_800_000_000_000i64) == .Some(1_835_413_200_000i64)
+    }
+}
+
+test "cron skips months without a thirty-first" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let cron = Cron.parse("0 0 31 * *")?
+        // 2027-05-31 00:00 EDT is 04:00Z = 1811736000s; June has no 31st.
+        assert Cron.next(cron, toronto, 1_811_735_999_999i64) == .Some(1_811_736_000_000i64)
+        // The next is 2027-07-31 00:00 EDT = 04:00Z = 1817006400s.
+        assert Cron.next(cron, toronto, 1_811_736_000_000i64) == .Some(1_817_006_400_000i64)
+    }
+}
+
+test "a cron that never matches gives none promptly" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let never = Cron.parse("0 0 30 2 *")?
+        assert Cron.next(never, toronto, 1_799_157_600_000i64) == .None
+        let april = Cron.parse("0 0 31 4 *")?
+        assert Cron.next(april, toronto, 1_799_157_600_000i64) == .None
+    }
+}
+
+test "parse_when adds a duration to now" {
+    let now: i64 = 1_700_000_000_000i64
+    assert parse_when("90s", time.TimeZone.utc(), now)? == now + 90_000i64
+    assert parse_when("10m", time.TimeZone.utc(), now)? == now + 600_000i64
+    assert parse_when("2h", time.TimeZone.utc(), now)? == now + 7_200_000i64
+    assert parse_when("3d", time.TimeZone.utc(), now)? == now + 259_200_000i64
+    assert parse_when("1h30m", time.TimeZone.utc(), now)? == now + 5_400_000i64
+}
+
+test "parse_when converts local date-times in each real zone" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let london = test_zone("Europe/London")?
+        let kolkata = test_zone("Asia/Kolkata")?
+        let before: i64 = 1_799_000_000_000i64
+        // 2027-01-05 09:00 local: Toronto EST = 14:00Z, London GMT = 09:00Z, Kolkata IST = 03:30Z.
+        assert parse_when("2027-01-05 09:00", toronto, before)? == 1_799_157_600_000i64
+        assert parse_when("2027-01-05T09:00", toronto, before)? == 1_799_157_600_000i64
+        assert parse_when("2027-01-05 09:00", london, before)? == 1_799_139_600_000i64
+        assert parse_when("2027-01-05T09:00", london, before)? == 1_799_139_600_000i64
+        assert parse_when("2027-01-05 09:00", kolkata, before)? == 1_799_119_800_000i64
+        assert parse_when("2027-01-05T09:00", kolkata, before)? == 1_799_119_800_000i64
+        // 2028-02-29 00:00 EST is 05:00Z = 1835413200s.
+        assert parse_when("2028-02-29 00:00", toronto, before)? == 1_835_413_200_000i64
+    }
+}
+
+test "parse_when resolves a repeated local time to the first instant" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let london = test_zone("Europe/London")?
+        let before: i64 = 1_800_000_000_000i64
+        // Toronto 2027-11-07 01:30 first occurs at 05:30Z = 1825565400s.
+        assert parse_when("2027-11-07 01:30", toronto, before)? == 1_825_565_400_000i64
+        // London 2027-10-31 01:30 first occurs at 00:30Z = 1824942600s.
+        assert parse_when("2027-10-31 01:30", london, before)? == 1_824_942_600_000i64
+    }
+}
+
+test "parse_when rejects a local time skipped by spring-forward" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let london = test_zone("Europe/London")?
+        let before: i64 = 1_800_000_000_000i64
+        let tor = when_line("2027-03-14 02:30", toronto, before)
+        assert tor.contains("skipped") && !tor.contains("\n")
+        let lon = when_line("2027-03-28 01:30", london, before)
+        assert lon.contains("skipped") && !lon.contains("\n")
+    }
+}
+
+test "parse_when rejects zero, negative, past, malformed, and overflowing times" {
+    provide { std.sys.SystemFs } {
+        let toronto = test_zone("America/Toronto")?
+        let before: i64 = 1_799_000_000_000i64
+        let after_due: i64 = 1_800_000_000_000i64
+        let zero = when_line("0s", toronto, before)
+        assert zero.contains("zero")
+        let negative = when_line("-5m", toronto, before)
+        assert negative.contains("negative")
+        let past = when_line("2027-01-05 09:00", toronto, after_due)
+        assert past.contains("past")
+        let malformed = when_line("soon", toronto, before)
+        assert malformed.contains("duration") && !malformed.contains("\n")
+        let overflow = when_line("999999999999999999999999d", toronto, before)
+        assert overflow.contains("overflow")
+        let sum = when_line("2s", toronto, std.i64.MAX - 1_000i64)
+        assert sum.contains("overflow")
+        let equal = when_line("2027-01-05 09:00", toronto, 1_799_157_600_000i64)
+        assert equal.contains("zero")
+    }
+}
+
+test "after_wake fires a one-shot however late it is" {
+    let zone = time.TimeZone.utc()
+    let timer = Timer.OneShot { due_ms: 1_000_000i64 }
+    assert after_wake(timer, zone, 1_000_000i64) == Outcome.Fire { next: .None }
+    assert after_wake(timer, zone, 9_999_999_999_999i64) == Outcome.Fire { next: .None }
+}
+
+test "after_wake fires a recent recurring timer and skips a late one" {
+    provide { std.sys.SystemFs } {
+        let kolkata = test_zone("Asia/Kolkata")?
+        let cron = Cron.parse("0 9 * * *")?
+        // 2027-01-05 09:00 IST = 1799119800s; the next day is 1799206200s.
+        let due: i64 = 1_799_119_800_000i64
+        let timer = Timer.Recurring { due_ms: due, cron }
+        assert after_wake(timer, kolkata, due) == Outcome.Fire { next: .Some(1_799_206_200_000i64) }
+        assert after_wake(timer, kolkata, due + 59_999i64) == Outcome.Fire { next: .Some(1_799_206_200_000i64) }
+        assert after_wake(timer, kolkata, due + 60_000i64) == Outcome.Skip { next: .Some(1_799_206_200_000i64) }
+        // 2027-01-08 21:00 IST has its next 09:00 on 2027-01-09 = 1799465400s.
+        assert after_wake(timer, kolkata, 1_799_422_200_000i64) == Outcome.Skip { next: .Some(1_799_465_400_000i64) }
+    }
+}
+
+test "after_wake carries no next time for a never-matching cron" {
+    let cron = Cron.parse("0 0 30 2 *")?
+    let timer = Timer.Recurring { due_ms: 1_799_119_800_000i64, cron }
+    assert after_wake(timer, time.TimeZone.utc(), 1_799_119_800_000i64) == Outcome.Fire { next: .None }
+}
+
+/// A SimClock-backed clock that counts wall reads.
+priv layer WaitProbeClock(reads: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock {
+    fn now() -> u64 { std.tasks.fiber_now() }
+    fn wall() -> std.time.Timestamp {
+        let _ = reads.with(|r: std.sync.Atomic<u64>| -> u64 {
+            std.sync.Atomic.fetch_add<u64>(r, 1u64, std.sync.Ordering.Relaxed)
+        })
+        std.time.Timestamp { ns: std.num.min<u64>(std.tasks.fiber_now(), std.i64.MAX.to_u64()).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { if d.ns > 0 { std.tasks.fiber_sleep(d.ns.to_u64()) } }
+}
+
+@overflow(wrap)
+priv fn next_seed(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+/// Whether a matching local minute fires strictly between the two instants. A repeated fall-back
+/// local minute fires only at its first UTC instant, so its second occurrence is not a firing.
+priv fn has_firing_minute_between(zone: time.TimeZone, rule: schedule.CronSchedule, after_ms: i64, next_ms: i64) -> bool {
+    let first_minute: i64 = std.i64.div_floor(after_ms, 60_000i64) + 1i64
+    let minute: i64 = first_minute
+    while minute * 60_000i64 < next_ms {
+        let minute_ms: i64 = minute * 60_000i64
+        let secs: i64 = std.i64.div_floor(minute_ms, 1_000i64)
+        let off: i64 = zone.offset_at(secs).offset_secs.to_i64()
+        if rule.matches_at_offset(minute_ms * 1_000_000i64, off) {
+            let local_secs: i64 = secs + off
+            let first_utc: i64 = match zone.resolve_local(local_secs) {
+                .Unique(info) => local_secs - info.offset_secs.to_i64(),
+                .Ambiguous { earlier, .. } => local_secs - earlier.offset_secs.to_i64(),
+                .Gap { .. } => secs + 1i64,
+            }
+            if secs == first_utc { return true }
+        }
+        minute += 1i64
+    }
+    false
+}
+
+test "a seeded cron next is strictly after the instant with no firing minute between" {
+    provide { std.sys.SystemFs } {
+        let zones = ["America/Toronto", "Europe/London", "Asia/Kolkata"]
+        let exprs = ["* * * * *", "*/5 * * * *", "30 2 * * *", "15 10 * * 1-5"]
+        let rules: Vec<schedule.CronSchedule> = []
+        let crons: Vec<Cron> = []
+        for expr in exprs {
+            rules.push(schedule.CronSchedule.parse(expr)?)
+            crons.push(Cron.parse(expr)?)
+        }
+        let state: u64 = 0x9e3779b97f4a7c15u64
+        for name in zones {
+            let zone = test_zone(name)?
+            for _ in 0..32u64 {
+                state = next_seed(state)
+                let span: u64 = 63_072_000_000u64
+                let after_ms: i64 = 1_798_761_600_000i64 + (state % span).to_i64()
+                for i in 0..rules.len() {
+                    let next_ms: i64 = match Cron.next(crons[i], zone, after_ms) {
+                        .Some(v) => v,
+                        .None => { assert false; 0i64 },
+                    }
+                    assert next_ms > after_ms
+                    assert !has_firing_minute_between(zone, rules[i], after_ms, next_ms)
+                }
+            }
+        }
+    }
+}

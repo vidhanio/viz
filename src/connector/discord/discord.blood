@@ -3,7 +3,8 @@ namespace viz.connector.discord
 
 priv const SEEN_CAPACITY: u64 = 256
 priv const TYPING_INTERVAL_NS: u64 = 8_000_000_000
-priv const WAIT_SLICE_NS: u64 = 20_000_000
+/// How often the REST worker looks up from waiting to see whether to stop. A message wakes it at once.
+priv const WAIT_SLICE_NS: u64 = 500_000_000
 
 /// Runs the connector until `outgoing` closes or Discord closes the gateway fatally.
 pub fn run(
@@ -58,7 +59,6 @@ pub fn Seen.new() -> Seen {
     Seen { ids: [] }
 }
 
-/// Records `id` if new, keeping the last 256 message ids.
 /// Records `id` if new, keeping the last 256 message ids.
 pub fn Seen.accept(mut s: Seen, id: discord.MessageId) -> bool {
     for seen in s.ids {

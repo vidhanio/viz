@@ -1,0 +1,278 @@
+/// Timers: cron schedules, one-shot due times, and what to do when one is due.
+namespace viz.timer
+
+/// Why a timer input was rejected.
+@derive(Eq)
+pub enum Error {
+    /// A cron expression did not parse.
+    Cron { message: str }
+    /// A reminder was neither a duration nor a local date-time.
+    Malformed
+    /// A duration was zero or a local time was now.
+    Zero
+    /// A duration was negative.
+    Negative
+    /// A local date-time was already in the past.
+    Past
+    /// A duration or resulting instant overflowed the supported range.
+    Overflow
+    /// A local time falls in a daylight-saving spring-forward gap.
+    Skipped
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .Cron { message } => out.push(message),
+            .Malformed => out.push("expected a duration like 1h30m or a local time like 2027-01-05 09:00"),
+            .Zero => out.push("reminder time is zero: it must be later than now"),
+            .Negative => out.push("duration cannot be negative"),
+            .Past => out.push("reminder time is in the past"),
+            .Overflow => out.push("reminder time overflows the supported range"),
+            .Skipped => out.push("local time is skipped by a daylight-saving change"),
+        }
+    }
+}
+
+/// One readable line explaining `e`.
+pub fn Error.message(e: Error) -> str {
+    std.text.show(e)
+}
+
+/// A parsed five-field cron expression. Expressions with no possible date never fire.
+@derive(Copy, Eq)
+pub struct Cron {
+    priv rule: Option<schedule.CronSchedule>
+}
+
+/// Parses a five-field cron expression (`minute hour day month weekday`).
+pub fn Cron.parse(expr: str) -> Cron fails { Error } {
+    let rule: Option<schedule.CronSchedule> = try {
+        .Some(schedule.CronSchedule.parse(expr)?)
+    } catch {
+        err => match err.kind {
+            .ImpossibleDate => .None,
+            _ => fail .Cron { message: cron_line(err) },
+        },
+    }
+    Cron { rule }
+}
+
+/// The first occurrence strictly after `after_ms`, in local time of `zone`.
+///
+/// A skipped spring-forward local time fires once at the first instant after the gap; a repeated
+/// fall-back local time fires once at the first of its two instants.
+pub fn Cron.next(cron: Cron, zone: time.TimeZone, after_ms: i64) -> Option<i64> {
+    let .Some(rule) = cron.rule else { return .None }
+    let after_ns: Option<i64> = try {
+        .Some(after_ms.checked_mul(1_000_000)?)
+    } catch {
+        std.Overflow { .. } => if after_ms < 0 { .Some(std.i64.MIN) } else { .None },
+    }
+    let .Some(after_ns) = after_ns else { return .None }
+    let next_ns: Option<i64> = rule.next_after_with_offset(
+        after_ns,
+        |utc_ns: i64| -> i32 {
+            let secs: i64 = std.i64.div_floor(utc_ns, 1_000_000_000)
+            zone.offset_at(secs).offset_secs
+        },
+        schedule.GapPolicy.ShiftForward,
+        schedule.FoldPolicy.First,
+    )
+    match next_ns {
+        .Some(ns) => .Some(std.i64.div_floor(ns, 1_000_000)),
+        .None => .None,
+    }
+}
+
+/// When a one-shot reminder is due.
+///
+/// `text` is either a positive duration from `now_ms` (`90s`, `10m`, `2h`, `3d`, `1h30m`) or a
+/// local date-time in `zone` (`2027-01-05 09:00`, also with `T`). A skipped local time is an error;
+/// a repeated local time resolves to its first instant.
+pub fn parse_when(text: str, zone: time.TimeZone, now_ms: i64) -> i64 fails { Error } {
+    if text.len() == 0 { fail .Malformed }
+    if text.starts_with("-") { fail .Negative }
+    if text.contains(":") || text.contains("-") {
+        let local_secs: i64 = parse_local_seconds(text)?
+        let offset_secs: i64 = match zone.resolve_local(local_secs) {
+            .Unique(info) => info.offset_secs.to_i64(),
+            .Ambiguous { earlier, .. } => earlier.offset_secs.to_i64(),
+            .Gap { .. } => fail .Skipped,
+        }
+        let utc_secs: i64 = sub_i64(local_secs, offset_secs)?
+        let due_ms: i64 = mul_i64(utc_secs, 1_000)?
+        if due_ms < now_ms { fail .Past }
+        if due_ms == now_ms { fail .Zero }
+        due_ms
+    } else {
+        let delta_ms: i64 = parse_duration_ms(text)?
+        add_i64(now_ms, delta_ms)?
+    }
+}
+
+/// A timer whose due time is `due_ms`.
+@derive(Copy, Eq)
+pub enum Timer {
+    OneShot { due_ms: i64 }
+    Recurring { due_ms: i64, cron: Cron }
+}
+
+/// What to do with a due timer, and its next due time if it has one.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Fire { next: Option<i64> }
+    Skip { next: Option<i64> }
+}
+
+/// How late a recurring timer may be and still fire.
+priv const LATE_LIMIT_MS: i64 = 60_000
+
+/// What to do with `timer`, which is due at or before `now_ms`.
+///
+/// A one-shot fires once however late it is. A recurring timer fires if it is less than 60 seconds
+/// late, otherwise it is skipped; either way its next due time is strictly after `now_ms`.
+pub fn after_wake(timer: Timer, zone: time.TimeZone, now_ms: i64) -> Outcome {
+    match timer {
+        .OneShot { .. } => .Fire { next: .None },
+        .Recurring { due_ms, cron } => {
+            let late: i64 = std.i64.saturating_sub(now_ms, due_ms)
+            let next: Option<i64> = Cron.next(cron, zone, now_ms)
+            if late < LATE_LIMIT_MS {
+                .Fire { next }
+            } else {
+                .Skip { next }
+            }
+        },
+    }
+}
+
+priv fn cron_field_label(field: schedule.CronField) -> str {
+    match field {
+        .Expression => "expression",
+        .Minute => "minute",
+        .Hour => "hour",
+        .DayOfMonth => "day of month",
+        .Month => "month",
+        .DayOfWeek => "day of week",
+    }
+}
+
+priv fn cron_reason(kind: schedule.CronErrorKind) -> str {
+    match kind {
+        .Empty => "expression is empty",
+        .TooLong => "expression is longer than 1024 bytes",
+        .WrongFieldCount => "expected five fields: minute hour day month weekday",
+        .UnknownPreset => "unknown @preset",
+        .EmptyItem => "list contains an empty item",
+        .InvalidSyntax => "invalid syntax",
+        .OutOfRange => "value is out of range",
+        .ReversedRange => "range ends before it starts",
+        .InvalidStep => "step must be a positive integer",
+        .ImpossibleDate => "no calendar date can match",
+    }
+}
+
+priv fn cron_line(err: schedule.CronError) -> str {
+    let out: str = ""
+    out.push("cron ")
+    if err.field is .Expression {
+        out.push("expression: ")
+    } else {
+        out.push(cron_field_label(err.field))
+        out.push(" field: ")
+    }
+    out.push(cron_reason(err.kind))
+    out.push(" (at byte ")
+    out.push_u64(err.at)
+    out.push(")")
+    out
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { Error } {
+    try { a.checked_add(b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { Error } {
+    try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn add_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { a.checked_add(b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn sub_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn mul_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn parse_duration_ms(text: str) -> i64 fails { Error } {
+    let b: [u8] = text
+    let n: u64 = b.len
+    let total_ms: u64 = 0
+    let at: u64 = 0
+    let saw_segment: bool = false
+    while at < n {
+        if b[at] < '0' || b[at] > '9' { fail .Malformed }
+        let value: u64 = 0
+        while at < n && b[at] >= '0' && b[at] <= '9' {
+            let digit: u64 = (b[at] - '0').to_u64()
+            value = add_u64(mul_u64(value, 10)?, digit)?
+            at += 1
+        }
+        if at >= n { fail .Malformed }
+        let unit: u8 = b[at]
+        at += 1
+        let factor: u64 = match unit {
+            'd' => 86_400_000,
+            'h' => 3_600_000,
+            'm' => 60_000,
+            's' => 1_000,
+            _ => fail .Malformed,
+        }
+        total_ms = add_u64(total_ms, mul_u64(value, factor)?)?
+        saw_segment = true
+    }
+    if !saw_segment { fail .Malformed }
+    if total_ms == 0 { fail .Zero }
+    if total_ms > std.i64.MAX.to_u64() { fail .Overflow }
+    total_ms.to_i64()
+}
+
+priv fn two_digits(b: [u8], at: u64) -> Option<u64> {
+    if at + 2 > b.len { return .None }
+    let hi: u8 = b[at]
+    let lo: u8 = b[at + 1]
+    if hi < '0' || hi > '9' || lo < '0' || lo > '9' { return .None }
+    .Some((hi - '0').to_u64() * 10 + (lo - '0').to_u64())
+}
+
+priv fn parse_local_seconds(text: str) -> i64 fails { Error } {
+    let b: [u8] = text
+    if b.len != 16 { fail .Malformed }
+    if b[4] != '-' || b[7] != '-' || b[13] != ':' { fail .Malformed }
+    if b[10] != ' ' && b[10] != 'T' { fail .Malformed }
+    let .Some(y_hi) = two_digits(b, 0) else { fail .Malformed }
+    let .Some(y_lo) = two_digits(b, 2) else { fail .Malformed }
+    let .Some(month) = two_digits(b, 5) else { fail .Malformed }
+    let .Some(day) = two_digits(b, 8) else { fail .Malformed }
+    let .Some(hour) = two_digits(b, 11) else { fail .Malformed }
+    let .Some(minute) = two_digits(b, 14) else { fail .Malformed }
+    if month < 1 || month > 12 { fail .Malformed }
+    if day < 1 || day > 31 { fail .Malformed }
+    if hour > 23 || minute > 59 { fail .Malformed }
+    let year: i32 = (y_hi * 100 + y_lo).to_i32()
+    let date: std.time.Date = try {
+        std.time.date(year, std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?
+    } catch {
+        std.Malformed { .. } => fail .Malformed,
+    }
+    let days: i64 = std.time.days_from_civil(date)
+    let day_secs: i64 = mul_i64(days, 86_400)?
+    let hour_secs: i64 = mul_i64(hour.to_i64(), 3_600)?
+    let minute_secs: i64 = mul_i64(minute.to_i64(), 60)?
+    add_i64(add_i64(day_secs, hour_secs)?, minute_secs)?
+}
