@@ -48,7 +48,7 @@ fn wait_draft(path: &Path, expected: &str) -> Result<()> {
     loop {
         if let Ok(text) = fs::read_to_string(path) {
             let value: serde_json::Value = serde_json::from_str(&text)?;
-            if value["drafts"][0]["text"] == expected {
+            if value["text"] == expected {
                 return Ok(());
             }
         }
@@ -472,7 +472,7 @@ fn tui_pty_resize_while_editor_active_redraws_and_restores() -> Result<()> {
     pty.wait_output(b"\x1b[?1049h", Duration::from_secs(10))?;
     pty.wait_output(b"Type a message", Duration::from_secs(10))?;
     pty.send(b"draft before resize")?;
-    wait_draft(&sandbox.draft_path(), "draft before resize")?;
+    wait_draft(&sandbox.draft_path(&thread), "draft before resize")?;
 
     pty.send(&[0x07])?;
     wait_file(&marker, Duration::from_secs(10))?;
