@@ -119,11 +119,13 @@
               }
             );
             default = self'.packages.viz;
+            blood-bin = pkgs.callPackage ./nix/blood-bin.nix { };
           };
 
           devShells.default = craneLib.devShell {
             SQLX_OFFLINE = "true";
             packages = [
+              self'.packages.blood-bin
               pkgs.cargo-llvm-cov
               pkgs.cargo-nextest
               pkgs.clang
