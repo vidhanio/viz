@@ -113,6 +113,7 @@ pub struct Session {
     turn: CancellationToken,
     dispatch: Arc<AtomicU8>,
     gate: Gate,
+    stop: CancellationToken,
     _stop: DropGuard,
 }
 
@@ -349,6 +350,7 @@ impl Session {
         let (process, stdin, stdout) = Process::spawn(harness, &setup.cwd, &setup.env)?;
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
+        let session_stop = stop.clone();
         let gate = Gate::new();
         let (inbox, events) = Adapter::spawn(gate.clone(), stop.clone());
         let reported = Reported::new();
@@ -374,7 +376,7 @@ impl Session {
                 inbox,
                 reported,
             };
-            Self::start(link, setup, gate, guard).await
+            Self::start(link, setup, gate, session_stop, guard).await
         };
         match opened.await {
             Ok(session) => Ok((session, events)),
@@ -392,6 +394,7 @@ impl Session {
         link: Link,
         setup: SessionSetup,
         gate: Gate,
+        stop_token: CancellationToken,
         stop: DropGuard,
     ) -> Result<Self, agent_client_protocol::Error> {
         let capabilities = ClientCapabilities::new()
@@ -429,6 +432,7 @@ impl Session {
             turn: CancellationToken::new(),
             dispatch: Arc::new(AtomicU8::new(DISPATCH_PENDING)),
             gate,
+            stop: stop_token,
             _stop: stop,
         })
     }
@@ -489,7 +493,7 @@ impl Session {
         let consumed = Arc::clone(&self.preamble_consumed);
         let accepts = self.accepts.clone();
         let session_id = self.id.clone();
-        let (link, turn) = (self.link.clone(), self.turn.clone());
+        let (link, turn, stop) = (self.link.clone(), self.turn.clone(), self.stop.clone());
         tokio::spawn(async move {
             let reconciled = {
                 let reconcile = link.reconcile(&session_id, &settings);
@@ -514,6 +518,9 @@ impl Session {
                         let cancelled = PromptResponse::new(StopReason::Cancelled);
                         link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
                     } else if matches!(error, crate::ReconcileError::TransportClosed) {
+                        return;
+                    } else if matches!(error, crate::ReconcileError::TimedOut) {
+                        stop.cancel();
                         return;
                     } else {
                         link.inbox.send(Inbound::ReconcileFailed(error.to_string()));

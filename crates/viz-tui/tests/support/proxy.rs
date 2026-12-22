@@ -42,7 +42,12 @@ impl ProxyMethod {
             Request::ThreadUnsubscribe(_) => Self::Unsubscribe,
             Request::ThreadLaunch(_) => Self::Launch,
             Request::ThreadSend(_) => Self::Send,
-            Request::ThreadUpdate(_) => Self::Update,
+            Request::ThreadUpdate(update)
+                if update.settings.is_some()
+                    || !matches!(update.harness, viz_app::protocol::Patch::Unchanged) =>
+            {
+                Self::Update
+            }
             Request::QuestionAnswer(_) => Self::Answer,
             Request::AttachmentGet(_) => Self::Attachment,
             Request::ThreadWaitTurn(_) => Self::WaitTurn,
@@ -244,7 +249,14 @@ async fn relay(
                                 state.attachment_failures -= 1;
                                 forward = false;
                             }
-                            Request::ThreadUpdate(_) if state.update_failures > 0 => {
+                            Request::ThreadUpdate(update)
+                                if state.update_failures > 0
+                                    && (update.settings.is_some()
+                                        || !matches!(
+                                            update.harness,
+                                            viz_app::protocol::Patch::Unchanged
+                                        )) =>
+                            {
                                 state.update_failures -= 1;
                                 forward = false;
                             }

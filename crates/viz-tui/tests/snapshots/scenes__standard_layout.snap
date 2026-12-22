@@ -23,7 +23,7 @@ expression: "scene(130, 40, None)"
  REPOSITORIES                │  ▎ running 14 tests
  ⌄ infra                     │  ▎ test result: ok. 14 passed; 0 failed
   · Studio deployment        │
-                             │  ▎ ↳ Extract parser state machine  @thr_01900000                                      ✓ completed
+                             │  ▎ ↳ Extract parser state machine  @thr_00000002                                      ✓ completed
                              │  ▎ Parser state machine extracted with tests passing.
                              │
                              │  ▌ Run the migration check  ·  failed

@@ -76,9 +76,15 @@ impl App {
             self.notice = format!("unread: @{} is disconnected", key.env);
             return vec![];
         }
+        let next = !summary.unread;
+        if next {
+            let _inserted = self.workflow.manual_unread.insert(key.clone());
+        } else {
+            let _removed = self.workflow.manual_unread.remove(&key);
+        }
         vec![Effect::UpdateMetadata {
             key,
-            change: MetadataChange::SetUnread(!summary.unread),
+            change: MetadataChange::SetUnread(next),
         }]
     }
 

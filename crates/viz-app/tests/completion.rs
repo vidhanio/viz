@@ -323,7 +323,7 @@ async fn complete_mention_browses_files_with_workspace_sources() {
 fn thread_mentions_insert_full_ids_for_shared_uuidv7_prefix() {
     let first = ThreadId::parse("thr_01900000-0000-7000-8000-000000000001").expect("id one");
     let second = ThreadId::parse("thr_01900000-0000-7000-8000-000000000002").expect("id two");
-    assert_eq!(short_thread_id(&first), short_thread_id(&second));
+    assert_ne!(short_thread_id(&first), short_thread_id(&second));
     let threads = vec![
         sample_thread(first.clone(), "Alpha"),
         sample_thread(second.clone(), "Beta"),
@@ -342,11 +342,12 @@ fn thread_mentions_insert_full_ids_for_shared_uuidv7_prefix() {
         format!("@{}", first.as_str()),
         format!("@{}", second.as_str())
     );
-    assert!(
-        items
-            .iter()
-            .all(|item| item.detail.as_deref() == Some(short_thread_id(&first).as_str()))
-    );
+    let details: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.detail.as_deref())
+        .collect();
+    assert!(details.contains(&short_thread_id(&first).as_str()));
+    assert!(details.contains(&short_thread_id(&second).as_str()));
 }
 
 #[test]

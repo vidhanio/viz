@@ -230,6 +230,7 @@ impl App {
         self.dismissed_popup = None;
         let mut effects = vec![Effect::Restore];
         if let Some(key) = active {
+            self.workflow.manual_unread.remove(&key);
             self.clear_unread_on_focus(&key, fleet, &mut effects);
         }
         self.clamp_sidebar_index(fleet);
@@ -400,6 +401,9 @@ impl App {
                     effects.extend(self.switched(fleet));
                 }
                 self.refresh(fleet);
+                if let Some(active) = self.active().cloned() {
+                    self.clear_unread_on_focus(&active, fleet, &mut effects);
+                }
                 self.prune_thread_updates(fleet);
                 self.rebuild_popup(fleet);
                 self.refresh_bot_timers(fleet, &mut effects, false);

@@ -100,12 +100,19 @@ impl App {
         fleet: &FleetState,
         effects: &mut Vec<Effect>,
     ) {
+        if self.workflow.manual_unread.contains(key) {
+            return;
+        }
         let unread = fleet
             .thread(key)
             .map(|view| view.detail().summary.unread)
             .or_else(|| fleet.summary(key).map(|summary| summary.unread))
             .unwrap_or(false);
-        if unread && self.workflow.unread_clearing.insert(key.clone()) {
+        if !unread {
+            self.workflow.unread_clearing.remove(key);
+            return;
+        }
+        if self.workflow.unread_clearing.insert(key.clone()) {
             effects.push(Effect::UpdateMetadata {
                 key: key.clone(),
                 change: MetadataChange::AutoRead,
@@ -123,6 +130,7 @@ impl App {
         self.steering.remove(key);
         self.expanded.remove(key);
         self.workflow.unread_clearing.remove(key);
+        self.workflow.manual_unread.remove(key);
         if self
             .workflow
             .focus
@@ -228,11 +236,29 @@ impl App {
         result: Result<ThreadSummary, String>,
         fleet: &FleetState,
     ) -> Vec<Effect> {
-        if matches!(
-            change,
-            MetadataChange::SetUnread(_) | MetadataChange::AutoRead
-        ) {
-            self.workflow.unread_clearing.remove(key);
+        match change {
+            MetadataChange::SetUnread(true) => {
+                self.workflow.unread_clearing.remove(key);
+                if result.is_err() {
+                    self.workflow.manual_unread.remove(key);
+                }
+            }
+            MetadataChange::SetUnread(false) => {
+                self.workflow.unread_clearing.remove(key);
+                self.workflow.manual_unread.remove(key);
+            }
+            MetadataChange::AutoRead => {
+                let still_unread = fleet
+                    .thread(key)
+                    .map(|view| view.detail().summary.unread)
+                    .or_else(|| fleet.summary(key).map(|summary| summary.unread))
+                    .unwrap_or(false);
+                if result.is_err() || !still_unread {
+                    self.workflow.unread_clearing.remove(key);
+                }
+            }
+            MetadataChange::Rename { .. } | MetadataChange::Archive | MetadataChange::Unarchive => {
+            }
         }
         match result {
             Ok(_summary) => {

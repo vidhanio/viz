@@ -31,7 +31,7 @@ expression: "scene(180, 48, None)"
                                    │  ▎ running 14 tests                                                                                        │ Model      claude-opus-4
                                    │  ▎ test result: ok. 14 passed; 0 failed                                                                    │ Thinking   high
                                    │                                                                                                            │ Options    mode=code
-                                   │  ▎ ↳ Extract parser state machine  @thr_01900000                                              ✓ completed  │ Ctrl+P  /model  /thinking
+                                   │  ▎ ↳ Extract parser state machine  @thr_00000002                                              ✓ completed  │ Ctrl+P  /model  /thinking
                                    │  ▎ Parser state machine extracted with tests passing.                                                      │ Cwd        /home/viz/work/viz
                                    │                                                                                                            │ Worktree   /home/viz/.local/
                                    │  ▌ Run the migration check  ·  failed                                                                      │            state/viz/worktrees/

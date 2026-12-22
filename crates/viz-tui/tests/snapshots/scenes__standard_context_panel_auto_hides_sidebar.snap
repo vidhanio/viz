@@ -23,7 +23,7 @@ expression: after
   ▎ running 14 tests                                                                                │ CONTEXT & COST           ┃
   ▎ test result: ok. 14 passed; 0 failed                                                            │ ██████████░░░░░░░░░░  48%┃
                                                                                                     │ 96.0k / 200.0k tokens    ┃
-  ▎ ↳ Extract parser state machine  @thr_01900000                                      ✓ completed  │ in 12.0k  ·  out 2.4k    ┃
+  ▎ ↳ Extract parser state machine  @thr_00000002                                      ✓ completed  │ in 12.0k  ·  out 2.4k    ┃
   ▎ Parser state machine extracted with tests passing.                                              │ cached 48.0k             ┃
                                                                                                     │ Cost  $0.4200            ┃
   ▌ Run the migration check  ·  failed                                                              │                          ┃

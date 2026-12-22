@@ -39,6 +39,7 @@ pub struct WorkflowState {
     pub search_next: u64,
     pub usage_next: u64,
     pub unread_clearing: BTreeSet<ThreadKey>,
+    pub manual_unread: BTreeSet<ThreadKey>,
 }
 
 impl super::App {

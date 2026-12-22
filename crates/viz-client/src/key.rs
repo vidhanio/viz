@@ -28,14 +28,19 @@ impl ThreadKey {
 }
 
 /// Stable short form of a thread identifier for display and mentions.
+///
+/// Uses the trailing random suffix of a `UUIDv7` identifier so threads created
+/// in the same minute remain visually distinct.
 #[must_use]
 pub fn short_thread_id(id: &ThreadId) -> String {
     let full = id.as_str();
+    let tail = |value: &str| {
+        let mut chars: Vec<char> = value.chars().rev().take(8).collect();
+        chars.reverse();
+        chars.into_iter().collect::<String>()
+    };
     match full.split_once('_') {
-        Some((prefix, rest)) => {
-            let short: String = rest.chars().take(8).collect();
-            format!("{prefix}_{short}")
-        }
-        None => full.chars().take(8).collect(),
+        Some((prefix, rest)) => format!("{prefix}_{}", tail(rest)),
+        None => tail(full),
     }
 }

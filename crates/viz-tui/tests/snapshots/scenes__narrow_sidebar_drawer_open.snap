@@ -13,7 +13,7 @@ expression: "scene(92, 30, Some(ctrl('b')))"
  ⌄ viz ?1 ●2                         │
   ? Refactor session resolver        │ed
    ├● @studio Peer review resolver   │
-   └· Extract parser state machine   │hr_01900000                              ✓ completed
+   └· Extract parser state machine   │hr_00000002                              ✓ completed
      └· Write parser tests           │h tests passing.
   ● Fix flaky steering test          │
  ⌄ rune                              │

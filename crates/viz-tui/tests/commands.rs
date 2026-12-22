@@ -500,11 +500,14 @@ async fn rapid_picker_selections_serialize_and_both_survive() -> Result<()> {
     app.key(KeyCode::Enter);
     timeout(PATIENCE, async {
         loop {
-            if proxy
-                .requests()
-                .iter()
-                .any(|request| matches!(request, Request::ThreadUpdate(_)))
-            {
+            if proxy.requests().iter().any(|request| {
+                matches!(
+                    request,
+                    Request::ThreadUpdate(update)
+                        if update.settings.is_some()
+                            || !matches!(update.harness, viz_app::protocol::Patch::Unchanged)
+                )
+            }) {
                 return;
             }
             sleep(Duration::from_millis(20)).await;
@@ -524,7 +527,14 @@ async fn rapid_picker_selections_serialize_and_both_survive() -> Result<()> {
         proxy
             .requests()
             .iter()
-            .filter(|request| matches!(request, Request::ThreadUpdate(_)))
+            .filter(|request| {
+                matches!(
+                    request,
+                    Request::ThreadUpdate(update)
+                        if update.settings.is_some()
+                            || !matches!(update.harness, viz_app::protocol::Patch::Unchanged)
+                )
+            })
             .count()
     };
     assert_eq!(
@@ -660,11 +670,14 @@ async fn delayed_harness_switch_survives_model_selection_while_inflight() -> Res
     app.key(KeyCode::Enter);
     timeout(PATIENCE, async {
         loop {
-            if proxy
-                .requests()
-                .iter()
-                .any(|request| matches!(request, Request::ThreadUpdate(_)))
-            {
+            if proxy.requests().iter().any(|request| {
+                matches!(
+                    request,
+                    Request::ThreadUpdate(update)
+                        if update.settings.is_some()
+                            || !matches!(update.harness, viz_app::protocol::Patch::Unchanged)
+                )
+            }) {
                 return;
             }
             sleep(Duration::from_millis(20)).await;
@@ -693,7 +706,14 @@ async fn delayed_harness_switch_survives_model_selection_while_inflight() -> Res
         proxy
             .requests()
             .iter()
-            .filter(|request| matches!(request, Request::ThreadUpdate(_)))
+            .filter(|request| {
+                matches!(
+                    request,
+                    Request::ThreadUpdate(update)
+                        if update.settings.is_some()
+                            || !matches!(update.harness, viz_app::protocol::Patch::Unchanged)
+                )
+            })
             .count()
     };
     assert_eq!(
@@ -754,11 +774,14 @@ async fn submit_and_fork_wait_for_inflight_settings_update() -> Result<()> {
     app.key(KeyCode::Enter);
     timeout(PATIENCE, async {
         loop {
-            if proxy
-                .requests()
-                .iter()
-                .any(|request| matches!(request, Request::ThreadUpdate(_)))
-            {
+            if proxy.requests().iter().any(|request| {
+                matches!(
+                    request,
+                    Request::ThreadUpdate(update)
+                        if update.settings.is_some()
+                            || !matches!(update.harness, viz_app::protocol::Patch::Unchanged)
+                )
+            }) {
                 return;
             }
             sleep(Duration::from_millis(20)).await;

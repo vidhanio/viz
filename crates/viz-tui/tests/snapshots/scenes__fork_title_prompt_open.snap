@@ -31,7 +31,7 @@ expression: text
                              ││                                                                      │
                              │╰──────────────────────────────────────────────────────────────────────╯
                              │
-                             │  ▎ ↳ Extract parser state machine  @thr_01900000                                        ✓ completed
+                             │  ▎ ↳ Extract parser state machine  @thr_00000002                                        ✓ completed
                              │  ▎ Parser state machine extracted with tests passing.
                              │
                              │  ▌ Run the migration check  ·  failed

@@ -13,7 +13,7 @@ expression: "scene(92, 30, Some(ctrl(']')))"
   ▎ running 14 tests                                  │ ○ [M] Add regression tests       ┃
   ▎ test result: ok. 14 passed; 0 failed              │                                  ┃
                                                       │ SUBAGENTS                        ┃
-  ▎ ↳ Extract parser state machine  @thr_01900000     │ ✓ Extract parser state machine   ┃
+  ▎ ↳ Extract parser state machine  @thr_00000002     │ ✓ Extract parser state machine   ┃
   ▎ Parser state machine extracted with tests passing.│ ● Peer review resolver @studio   ┃
                                                       │                                  ┃
   ▌ Run the migration check  ·  failed                │ CONTEXT & COST                   ┃

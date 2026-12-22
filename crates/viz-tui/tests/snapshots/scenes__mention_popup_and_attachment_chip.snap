@@ -41,11 +41,11 @@ expression: text
                              │  ╭ Mentions · ↑↓ move · Tab/Enter insert · Esc close ─────────────────────────────────────────────╮
                              │  │ ›  file  main.rs                                                                           src │
                              │  │    dir  src                                                                                    │
-                             │  │    thread  Fix flaky steering test                                                thr_01900000 │
-                             │  │    thread  Document context panel                                                 thr_01900000 │
-                             │  │    thread  Extract parser state machine                                           thr_01900000 │
-                             │  │    thread  Refactor session resolver                                              thr_01900000 │
-                             │  │    thread  Write parser tests                                                     thr_01900000 │
+                             │  │    thread  Fix flaky steering test                                                thr_00000005 │
+                             │  │    thread  Document context panel                                                 thr_00000006 │
+                             │  │    thread  Extract parser state machine                                           thr_00000002 │
+                             │  │    thread  Refactor session resolver                                              thr_00000001 │
+                             │  │    thread  Write parser tests                                                     thr_00000003 │
                              │  │    bot  Maya                                                                             @maya │
                              │  │    model  Claude Opus 4                                            Claude Code · claude-opus-4 │
                              │  │    model  Claude Sonnet 4                                        Claude Code · claude-sonnet-4 │

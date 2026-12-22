@@ -50,6 +50,9 @@ pub enum ReconcileError {
     /// The harness connection closed while settings were being reconciled.
     #[error("the harness connection closed while applying settings")]
     TransportClosed,
+    /// A previous settings request did not settle before the next turn started.
+    #[error("timed out waiting for a previous settings request to finish")]
+    TimedOut,
 }
 
 /// A harness session operation failed.

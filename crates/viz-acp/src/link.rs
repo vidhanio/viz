@@ -1,8 +1,11 @@
 //! Reported session facts and the live ACP connection link.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use agent_client_protocol::{
@@ -28,6 +31,8 @@ use crate::{
     },
     turn::Inbox,
 };
+
+const WAIT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type SelectFinder = fn(&[SessionConfigOption]) -> Option<&SessionConfigOption>;
 
@@ -217,7 +222,9 @@ impl Link {
         id: &SessionId,
         settings: &ThreadSettings,
     ) -> Result<(), ReconcileError> {
-        self.reported.wait_idle().await;
+        tokio::time::timeout(WAIT_IDLE_TIMEOUT, self.reported.wait_idle())
+            .await
+            .map_err(|_elapsed| ReconcileError::TimedOut)?;
         let force = self.reported.is_unconfirmed();
         self.reject_reserved_options(settings)?;
         if let Some(model) = settings.model.as_deref() {
