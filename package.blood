@@ -8,7 +8,9 @@ Package {
     deps: [
         Dep { name: "acp", source: .Path { path: "pkg/acp" }, caps: [] },
         Dep { name: "discord", source: .Path { path: "pkg/discord" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "jsonrpc", source: .Blood, caps: [] },
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] },
         Dep { name: "schedule", source: .Blood, caps: [.Clock] },
         Dep { name: "sql", source: .Blood, caps: [.Clock] },
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },

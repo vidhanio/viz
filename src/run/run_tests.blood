@@ -14,18 +14,31 @@ priv fn harness(script: str) -> Spec {
     Spec { argv: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], cwd: "/", origin: .New, prompt: "go" }
 }
 
-/// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
-priv fn play(script: str, cancel_on: str) -> (str, Vec<str>) needs { std.sys.Process } fails { acp.Error, std.sys.IoError, Exited } {
-    let commands = std.sync.Channel.new<Command>(8)
-    defer std.sync.Channel.release(move commands)
-    let said: Vec<str> = []
-    let reason = run(harness(script), commands) { event =>
+priv struct Heard { said: Vec<str>, cancelling: bool }
+
+/// Notes what was said, and cancels once `cancel_on` is.
+priv layer Listener(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_on: str): Owner {
+    fn commands() -> Vec<Command> {
+        heard.with_mutex { mut h => if std.mem.replace(mut h.cancelling, false) { [Command.Cancel] } else { [] } }
+    }
+    fn heard(event: acp.Event) {
         if event is .Text(text) {
-            if text == cancel_on { let _ = commands.try_send(.Cancel) }
-            said.push(text.clone())
+            heard.with_mutex { mut h =>
+                if text == cancel_on { h.cancelling = true }
+                h.said.push(text.clone())
+            }
         }
-    }?
-    (reason, said)
+    }
+}
+
+/// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
+priv fn play(script: str, cancel_on: str) -> (str, Vec<str>)
+    needs { std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+{
+    let heard = std.sync.Shared.new_mutex(Heard { said: [], cancelling: false })
+    defer std.sync.Shared.release_mutex(move heard)
+    let reason = provide { Listener(heard, cancel_on) } { run(harness(script))? }
+    (reason, heard.with_mutex { mut h => std.mem.take(mut h.said) })
 }
 
 /// Whether `pid` disappears within `tries` waits of 10 ms; init reaps an orphan a moment after it dies.

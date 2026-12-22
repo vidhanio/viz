@@ -14,30 +14,20 @@ priv fn begin() -> (Workspace, i64) needs { sql.Db, std.test.Asserts } fails { s
 /// Sends a prompt and returns the turn it started, or 0 if it started none.
 priv fn send(mut w: Workspace, thread: i64, prompt: str, interrupt: bool) -> i64 needs { sql.Db } fails { sql.Error } {
     let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt }, 2)?
-    started(w.take_effects())
+    started(w.take_starts())
 }
 
-priv fn started(effects: [Effect]) -> i64 {
-    for effect in effects { if effect is .Start { turn, .. } { return turn } }
-    0
-}
-
-priv fn cancels(effects: [Effect]) -> u64 {
-    let n: u64 = 0
-    for effect in effects { if effect is .Tell { command: .Cancel, .. } { n += 1 } }
-    n
-}
+priv fn started(starts: [Start]) -> i64 { if starts.is_empty() { 0 } else { starts[0].turn } }
 
 test "an interrupting prompt starts only once the running turn has ended" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = begin()?
         let first = send(mut w, thread, "one", false)?
         let _ = w.handle(.Send { thread, prompt: "two", interrupt: true }, 3)?
-        let effects = w.take_effects()
-        assert cancels(effects) == 1
-        assert started(effects) == 0
+        assert w.take_commands(first) == [.Cancel]
+        assert w.take_starts().is_empty()
         w.ended(first, .Cancelled, 4)?
-        let second = started(w.take_effects())
+        let second = started(w.take_starts())
         assert second > first
         let turns = viz.store.turns(thread, .None, 10)?
         assert [t.status.clone() for t in turns] == ["cancelled", "running"]
@@ -103,9 +93,8 @@ test "an answer reaches the harness once" {
         w.heard(turn, .Permission { id: .Int(7), title: "Run ls?", choices: [] })?
         let answer = viz.protocol.Request.Answer { thread, question: 1, answer: .Some("allow") }
         assert w.handle(answer, 3)? == .Done
-        let effects = w.take_effects()
-        assert effects.len() == 1
-        assert effects[0] is .Tell { command: .Choose { choice: .Some("allow"), .. }, .. }
+        assert w.take_commands(turn) == [.Choose { id: .Int(7), choice: .Some("allow") }]
+        assert w.take_commands(turn).is_empty()
         assert w.handle(answer, 3)? is .Refused { .. }
     }
 }
@@ -117,9 +106,9 @@ test "the next turn resumes the harness's session" {
         w.heard(turn, .Ready { session: "abc" })?
         w.ended(turn, .Completed, 3)?
         let _ = w.handle(.Send { thread, prompt: "two", interrupt: false }, 4)?
-        let effects = w.take_effects()
-        assert effects.len() == 1
-        assert effects[0] is .Start { spec, .. } && spec.origin == .Resume("abc")
+        let starts = w.take_starts()
+        assert starts.len() == 1
+        assert starts[0].spec.origin == .Resume("abc")
     }
 }
 

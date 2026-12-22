@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The check to run before a commit. Prints one line per step, and details only for what failed.
-#   tools/gate          check, lint, tests, build, formatting
+#   tools/gate          check, lint, tests, the end-to-end run, formatting
 #   tools/gate --deep   also every test under ASan+UBSan and TSan, more property seeds, and the crash test
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -29,7 +29,7 @@ step names skipped || exit 1
 step check blood check || exit 1
 step lint lint &
 step test blood test &
-step build blood build viz.main -o ./viz &
+step e2e tools/e2e &
 step format treefmt --ci &
 together
 if [ "${1:-}" = --deep ]; then

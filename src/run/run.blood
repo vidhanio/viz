@@ -21,13 +21,20 @@ pub struct Spec {
 @derive(Copy, Eq, Show)
 pub struct Exited {}
 
-/// How long one read waits before the loop looks at `commands` again. `IoChild` lends no
+/// Whoever the turn is run for.
+pub service Owner {
+    /// Commands given since the last call, oldest first.
+    fn commands() -> Vec<Command>
+    fn heard(event: acp.Event) fails { sql.Error }
+}
+
+/// How long one read waits before the loop asks for commands again. `IoChild` lends no
 /// descriptor, so output and commands cannot share one wait.
 priv const READ_SLICE_NS: u64 = 20_000_000
 
-/// Runs one turn, passing each event to `on`, and returns why the harness stopped.
-pub fn run(spec: Spec, commands: std.sync.Channel<Command>, on: acp.Event -> ()) -> str
-    needs { std.sys.Process } fails { acp.Error, std.sys.IoError, Exited }
+/// Runs one turn and returns why the harness stopped.
+pub fn run(spec: Spec) -> str
+    needs { Owner, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
     let command = std.sys.argv_command(spec.argv)
     std.sys.in_dir(mut command, spec.cwd)
@@ -38,14 +45,16 @@ pub fn run(spec: Spec, commands: std.sync.Channel<Command>, on: acp.Event -> ())
     let client = acp.Client.new(spec.cwd, spec.origin.clone())?
     let input = std.bytes.Bytes.new()
     loop {
-        while commands.try_recv() is .Ok(next) { apply(mut client, next)? }
+        // The daemon is shutting down; the process must not outlive it.
+        if std.tasks.scope_cancelled() { fail Exited {} }
+        for next in Owner.commands() { apply(mut client, next)? }
         child.write_all(client.take_output())?
         if !read_some(mut child, mut input)? { fail Exited {} }
         let at: u64 = 0
         while line_end(input, at) is .Some(end) {
             let event = client.receive(input.view_range(at, end))?
             at = end + 1
-            if event is .Some(e) { on(e) }
+            if event is .Some(e) { Owner.heard(e)? }
             if event is .Some(.Ready { .. }) { client.prompt(spec.prompt)? }
             if event is .Some(.Ended { reason }) { return reason.clone() }
         }

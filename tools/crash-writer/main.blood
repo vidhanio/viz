@@ -1,7 +1,7 @@
 /// Writes turns until it is killed, printing each id once it is committed. `tools/crash` kills it.
 namespace crash_writer
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
         provide { sql.sqlite.Open("${std.os.args()[0]}/viz.db", .{}) } { write_turns()? }
     } catch {

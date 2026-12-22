@@ -1,0 +1,79 @@
+/// Keeps threads running whether or not a client is watching.
+namespace viz.daemon
+
+/// How many turns can run at once. More wait for one to end.
+priv const RUNNERS: u64 = 32
+
+/// Serves clients at the Unix socket `path` until a signal stops it. The caller owns `path`.
+pub fn serve(path: str, harnesses: Vec<viz.workspace.Harness>)
+    needs {
+        sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Unix, std.tasks.Tasks,
+    }
+    fails { sql.Error, std.sys.IoError }
+{
+    let _ = viz.store.interrupt_turns(now())?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    provide { http.SseHub.Memory(.{}) } {
+        let (server, handle) = http.BoundServer.bind_unix(path, http.ServerConfig { drain_ms: 200 })?
+        defer handle.release()
+        provide { OpenDesk(harnesses, handle) } {
+            scope {
+                let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                defer {
+                    Desk.close()
+                    runners.drain_with { move runner => std.tasks.Task.cancel(move runner) }
+                }
+                for _ in 0..RUNNERS { runners.push(fork { run_turns() }) }
+                provide { Api, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+                    listen(server, signals)?
+                }
+            }
+        }
+    }
+    let _ = viz.store.interrupt_turns(now())?
+}
+
+priv fn listen(move server: http.BoundServer, signals: std.sys.SignalWatcher)
+    needs {
+        http.Exchange, http.PipeLane, http.SseHub, http.Ticker, http.WorkerLane, std.sys.Clock, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Unix,
+    }
+    fails { std.sys.IoError }
+{
+    try { server.run_unix_on_signals(signals)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        // The routes never change, so a conflict is a mistake in `Api`.
+        _ => assert false
+    }
+}
+
+/// Runs turns, one after another, until the desk closes.
+priv fn run_turns() needs { Desk, std.Log, std.sys.Process } {
+    while Desk.next_turn() is .Some(start) {
+        let end = provide { ForDesk(start.turn) } { play(start.spec) }
+        // A turn cut short by the daemon closing is marked interrupted with the others.
+        if std.tasks.scope_cancelled() { return }
+        // Restarting the daemon marks a turn whose ending wasn't saved as interrupted.
+        Desk.ended(start.turn, end) catch { e => std.Log.error("turn ${start.turn}'s ending wasn't saved: $e") }
+    }
+}
+
+priv layer ForDesk(turn: i64): viz.run.Owner needs { Desk } {
+    fn commands() -> Vec<viz.run.Command> { Desk.commands(turn) }
+    fn heard(event: acp.Event) fails { sql.Error } { Desk.heard(turn, event)? }
+}
+
+priv fn play(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Owner, std.sys.Process } {
+    try {
+        if viz.run.run(spec)? == "cancelled" { .Cancelled } else { .Completed }
+    } catch {
+        std.sys.IoError { kind, path } => .Failed { error: "$path: ${kind.message()}" }
+        acp.Error.Refused { method, message } => .Failed { error: "the harness refused $method: $message" }
+        acp.Error.Protocol { message } => .Failed { error: "the harness broke the protocol: $message" }
+        acp.Error.Busy => .Failed { error: "the harness was still busy" }
+        viz.run.Exited {} => .Failed { error: "the harness exited before finishing" }
+        e => .Failed { error: "could not save what the harness said: $e" }
+    }
+}

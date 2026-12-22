@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Drives the real `viz serve` over its socket with curl, against a scripted harness.
+#   tools/e2e            build, then run every scenario; prints one line per check
+#   VIZ_MOCK=path        the mock harness (default: the Rust fixture in ../viz/target/debug)
+#   KEEP=1               keep the scratch directory, with the daemon's log and every update
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
+mock=$(realpath "${VIZ_MOCK:-../viz/target/debug/viz-mock-acp}") || exit 1
+dir=$(mktemp -d /tmp/viz-e2e.XXXXXX); failed=0
+blood build viz.main -o "$dir/viz" >/dev/null || { echo "FAIL  build"; exit 1; }
+# The fixture resumes sessions only when told to.
+export VIZ_MOCK_ACP_RESUME=load
+# A name of our own, so that leftover harnesses can be told from anyone else's.
+ln -s "$mock" "$dir/harness"
+finish() {
+  kill "$daemon" "$listener" 2>/dev/null; wait 2>/dev/null; pkill -f "^$dir/harness"
+  if [ -n "${KEEP:-}" ] || [ $failed = 1 ]; then echo "kept  $dir"; else rm -rf "$dir"; fi
+}
+trap finish EXIT
+
+serve() { "$dir/viz" serve --dir "$dir" --name mock -- "$dir/harness" >>"$dir/log" 2>&1 & daemon=$!; within 5 ready; }
+ready() { [ "$(ask '{"do":"threads"}' | jq -r .is)" = threads ]; }
+ask() { curl -s -m 5 --unix-socket "$dir/viz.sock" -d "$1" http://viz/ask; }
+listen() { curl -sN --unix-socket "$dir/viz.sock" http://viz/updates >"$dir/updates" & listener=$!; sleep 0.1; }
+create() { ask '{"do":"create","cwd":"/tmp","harness":"mock","title":"t"}' | jq .thread; }
+send() { ask "$(jq -cn --argjson t "$1" --arg p "$2" --argjson i "${3:-false}" '{do:"send",thread:$t,prompt:$p,interrupt:$i}')" | jq -r .is; }
+open() { ask "{\"do\":\"open\",\"thread\":$1}"; }
+statuses() { open "$1" | jq -r '[.turns[].turn.status] | join(" ")'; }
+text() { open "$1" | jq -r '[.turns[].entries[] | select(.text) | .text] | join("|")'; }
+harnesses() { pgrep -fc "^$dir/harness"; }
+within() { # SECONDS COMMAND...: waits until the command succeeds
+  local end=$((SECONDS + $1)); shift
+  until "$@" 2>/dev/null; do [ $SECONDS -ge $end ] && return 1; sleep 0.05; done
+}
+is() { [ "$("${@:2}")" = "$1" ]; }
+once() { local said; said=$("${@:3}"); if [ "$said" = "$2" ]; then echo "ok    $1"; else echo "FAIL  $1 (got: $said)"; failed=1; fi; }
+check() { # NAME COMMAND...
+  local name=$1; shift
+  if within 5 "$@"; then echo "ok    $name"; else echo "FAIL  $name (got: $("${@:3}" 2>&1 | cut -c1-300))"; failed=1; fi
+}
+
+serve || { echo "FAIL  the daemon never answered"; cat "$dir/log"; failed=1; exit 1; }
+listen
+a=$(create)
+send "$a" "hello there" >/dev/null
+check "a turn completes"                         is completed statuses "$a"
+check "its harness is gone"                      is 0 harnesses
+send "$a" "wait-cancel" >/dev/null
+check "a second turn runs"                       is "completed running" statuses "$a"
+once  "a busy thread refuses a prompt"           refused send "$a" "me too"
+send "$a" "after" true >/dev/null
+check "interrupting cancels, then runs"          is "completed cancelled completed" statuses "$a"
+check "a resumed session's history isn't repeated" is 0 sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"open\",\"thread\":$a}' http://viz/ask | grep -c 'replayed history'"
+b=$(create); send "$b" crash >/dev/null
+check "a crashed harness fails its turn"         is failed statuses "$b"
+check "a bad request is refused, not fatal"      is 422 curl -s -o /dev/null -w '%{http_code}' --unix-socket "$dir/viz.sock" -d '{"do":"dance"}' http://viz/ask
+check "a second daemon won't start"              is 1 sh -c "'$dir/viz' serve --dir '$dir' --name m -- x >/dev/null 2>&1; echo \$?"
+
+many=(); for _ in $(seq 12); do many+=("$(create)"); done
+for t in "${many[@]}"; do send "$t" wait-cancel >/dev/null & done; sleep 0.05
+check "twelve threads run at once"               is 12 harnesses
+check "updates are numbered without a gap"       is 0 awk '/^id:/{n=$2; if (p && n != p+1) g++; p=n} END{print g+0}' "$dir/updates"
+once  "clients heard the updates"                true sh -c "[ \$(grep -c '^id:' '$dir/updates') -gt 30 ] && echo true"
+ticks() { awk '{print $14+$15}' "/proc/$daemon/stat"; }
+before=$(ticks); sleep 2; echo "info  cpu with twelve waiting turns: $(( ($(ticks) - before) / 2 ))% of a core"
+
+kill -TERM "$daemon"
+check "a signal stops the daemon"                sh -c "! kill -0 $daemon"
+check "no harness outlives it"                   is 0 harnesses
+serve
+check "cut-off turns are marked interrupted"     is interrupted statuses "${many[0]}"
+send "${many[0]}" "back again" >/dev/null
+check "and their threads carry on"               is "interrupted completed" statuses "${many[0]}"
+before=$(ticks); sleep 2; echo "info  cpu when idle: $(( ($(ticks) - before) / 2 ))% of a core"
+kill -KILL "$daemon"; wait "$daemon" 2>/dev/null
+serve
+check "a killed daemon starts again"             is "interrupted completed" statuses "${many[0]}"
+[ -s "$dir/log" ] && { echo "info  daemon log:"; tail -5 "$dir/log"; }
+exit $failed

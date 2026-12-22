@@ -19,7 +19,7 @@ Conversations outlive processes and stay readable when execution fails. Everythi
 | Daemon | Keep | Work must survive closing the terminal. |
 | ACP | Keep, as one adapter | It buys every harness for one integration. |
 | SQLite, one running turn per thread | Keep | The best decision in the current design. |
-| Custom framed RPC | Newline-delimited JSON-RPC | ACP already needs it. One codec for both sides. |
+| Custom framed RPC | HTTP over a Unix socket, updates as server-sent events | Blood's `http` already does it, and `curl` can drive it. |
 | Actor per thread | A **run** per active turn | A thread is data. Only a run needs a process, a scope and memory. |
 | Harness catalog, startup probes | Delete | Ask the harness when it is selected; validate against the live session. |
 | Send while busy steers | Explicit "interrupt and send" | Submitting text should not silently cancel work. |

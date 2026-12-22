@@ -1,0 +1,89 @@
+namespace viz.daemon
+
+/// The topic every client listens to.
+priv const UPDATES: str = "updates"
+
+/// Clients see a streaming entry change at most this often.
+priv const STREAM_EVERY_NS: u64 = 33_000_000
+
+/// The one workspace, shared by the clients asking things of it and the turns running for it.
+service Desk {
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error }
+    /// Waits for a turn to run. `None` once the daemon is closing.
+    fn next_turn() -> Option<viz.workspace.Start>
+    fn commands(turn: i64) -> Vec<viz.run.Command>
+    fn heard(turn: i64, event: acp.Event) fails { sql.Error }
+    fn ended(turn: i64, end: viz.store.End) fails { sql.Error }
+    fn close()
+}
+
+priv struct State {
+    workspace: viz.workspace.Workspace
+    /// Numbers updates, so that a client can tell when it missed one.
+    sent: u64
+    /// When clients last heard.
+    told_at: u64
+}
+
+priv fn State.shared(harnesses: Vec<viz.workspace.Harness>) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State { workspace: viz.workspace.Workspace.new(harnesses.clone()), sent: 0, told_at: 0 })
+}
+
+priv fn new_starts() -> std.sync.Channel<viz.workspace.Start> { std.sync.Channel.unbounded<viz.workspace.Start>() }
+
+priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.sync.Channel.release(move starts) }
+
+/// Clients hear through `server`.
+layer OpenDesk(harnesses: Vec<viz.workspace.Harness>, server: http.ServerHandle): Desk
+    needs { sql.Db, std.sys.Clock, http.SseHub }
+{
+    let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(harnesses)
+    let starts: std.sync.Channel<viz.workspace.Start> = new_starts()
+    defer end_starts(move starts)
+
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error } {
+        state.with_mutex { mut s =>
+            let reply = s.workspace.handle(request, now())?
+            s.pass_on(starts, server)
+            reply
+        }
+    }
+    fn next_turn() -> Option<viz.workspace.Start> { (try starts.recv()).ok() }
+    fn commands(turn: i64) -> Vec<viz.run.Command> {
+        state.with_mutex { mut s =>
+            if std.sys.Clock.now() - s.told_at >= STREAM_EVERY_NS { s.tell_clients(server) }
+            s.workspace.take_commands(turn)
+        }
+    }
+    fn heard(turn: i64, event: acp.Event) fails { sql.Error } {
+        state.with_mutex { mut s => s.workspace.heard(turn, event)? }
+    }
+    fn ended(turn: i64, end: viz.store.End) fails { sql.Error } {
+        state.with_mutex { mut s =>
+            s.workspace.ended(turn, end, now())?
+            s.pass_on(starts, server)
+        }
+    }
+    fn close() { starts.close() }
+}
+
+priv fn State.pass_on(mut s: State, starts: std.sync.Channel<viz.workspace.Start>, server: http.ServerHandle)
+    needs { std.sys.Clock, http.SseHub }
+{
+    for start in s.workspace.take_starts() { let _ = starts.send(start.clone()) }
+    s.tell_clients(server)
+}
+
+priv fn State.tell_clients(mut s: State, server: http.ServerHandle) needs { std.sys.Clock, http.SseHub } {
+    s.told_at = std.sys.Clock.now()
+    let updates = s.workspace.take_updates()
+    if updates.is_empty() { return }
+    for update in updates {
+        s.sent += 1
+        let _ = http.SseHub.publish(UPDATES, http.SseFrame { id: "${s.sent}", data: std.json.encode(update) })
+    }
+    server.wake()
+}
+
+/// Milliseconds since 1970.
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }

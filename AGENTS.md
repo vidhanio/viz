@@ -15,6 +15,8 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `blood check`, then `blood test -k TEXT` for one test. `--show-output` prints what a passing test wrote to stderr.
 - `tools/gate` before every commit; every line must say `ok`. `--deep` adds sanitizers, more seeds and the crash test; run it
   before merging anything with tasks, processes or storage in it.
+- `tools/e2e` drives the real `viz serve` with `curl` and a scripted harness; the gate runs it. `KEEP=1` keeps its log, database
+  and every update. Add a scenario there for anything a client can see.
 - `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
@@ -37,7 +39,7 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 | Splitting a stream of JSON values | `std.json.Framer` |
 | Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
 | Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |
-| Local server, live events, clients | `http` over a Unix socket: derived routes, `SseHub`, `HttpStream` (read, not yet tried here) |
+| Local server, live events, clients | `http` over a Unix socket with `SseHub`; `src/daemon/` is the pattern. `HttpStream` for clients (read, not yet tried here) |
 | Terminal UI, Markdown, pickers, diffs, highlighting | `tui`, `md`, `fuzzy`, `diff`, `syntax` (read, not yet tried here) |
 | Command line | `@derive(cli.Command)` |
 | Secrets | `std.Redacted` |
@@ -70,6 +72,20 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - A `fork` body may raise at most one error type.
 - `wait_any` polls every millisecond when a descriptor is in the list. `Poller.waker` wakes a poller with no polling.
 - `IoChild` lends no descriptor, so a run reads its harness in 20 ms slices.
+
+**Services, layers and `http`**
+- Share state between tasks and request handlers with a service whose layer owns a `Shared<Mutex<..>>` (`src/daemon/desk.blood`).
+  `sql.Db`, `SseHub` and `ServerHandle` all work from many tasks inside it.
+- A layer's `let` or `defer` is one plain call: a nested call, an operator, a block or a written type argument is refused with
+  `layer_step`. Put the work in a function. Its `let` needs a written type.
+- `SseHub.publish` doesn't wake the server; call `ServerHandle.wake()` after it.
+- `SseHub` silently drops frames for a client more than 256 behind. Number frames with `id` so clients can tell.
+- `BoundServer.run*` also needs `Ticker`, `WorkerLane` and `PipeLane`; provide their `.None` layers.
+- A handler can't start a task that outlives it. Long-lived tasks take work from a `Channel` the layer owns.
+- `linear_not_consumed` for a value that has a `defer` means some path skips it, often a `catch` or `assert` deep inside.
+  Move the failing call into its own function.
+- `std.os.lock_file` needs the `.Ffi` capability. viz tries to connect to the socket instead.
+- `log.Stderr` wraps another `std.Log`; provide `std.Log.Null` around it.
 
 **SQLite**
 - A correlated subquery needs an alias on its own table, or it fails with `Error.Usage`. `check` can't see this; test every query.

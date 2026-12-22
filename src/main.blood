@@ -3,47 +3,63 @@ namespace viz
 
 priv const VERSION: str = "0.2.0"
 
-/// Run one turn of a harness and print what it does.
+/// Keep coding agents running, and talk to them.
 @derive(cli.Command)
-pub struct Cli {
-    @cli.Command(short: "C", value_name: "DIR", default: ".", help: "Work in DIR")
-    dir: str
-    @cli.Command(positional: true, help: "What to ask")
-    prompt: str
-    @cli.Command(positional: true, help: "The harness command, after --")
-    harness: Vec<str>
+pub enum Cli {
+    @cli.Command(help: "Serve clients until told to stop")
+    Serve {
+        @cli.Command(value_name: "DIR", help: "Keep the database and the socket in DIR")
+        dir: str
+        @cli.Command(value_name: "NAME", help: "Call the harness NAME")
+        name: str
+        @cli.Command(positional: true, help: "The harness command, after --")
+        harness: Vec<str>
+    }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    try {
-        let args = cli.parse_versioned<Cli>("viz", VERSION, std.os.args())?
-        let commands = std.sync.Channel.new<viz.run.Command>(8)
-        defer std.sync.Channel.release(move commands)
-        let spec = viz.run.Spec { argv: args.harness, cwd: std.path.resolve(args.dir)?, origin: .New, prompt: args.prompt }
-        let reason = viz.run.run(spec, commands) { event => print(event) }?
-        if reason == "end_turn" { 0 } else { std.sys.Stdio.eprintln("viz: stopped: $reason"); 1 }
-    } catch {
-        std.sys.IoError { kind, path } => report("$path: ${kind.message()}")
-        acp.Error.Refused { method, message } => report("harness refused $method: $message")
-        acp.Error.Protocol { message } => report("harness broke the protocol: $message")
-        acp.Error.Busy => report("harness is busy")
-        viz.run.Exited {} => report("harness exited before finishing")
-        usage => cli.report(usage)
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let args = cli.parse_versioned<Cli>("viz", VERSION, std.os.args()) catch { usage => return cli.report(usage) }
+        try {
+            match args {
+                .Serve { dir, name, harness } => {
+                    provide { log.Stderr(.{}) } { serve(std.path.resolve(dir)?, name, harness)? }
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, path } => report("$path: ${kind.message()}")
+            AlreadyServing {} => report("another viz is serving this directory")
+            e => report("database: $e")
+        }
+    }
+}
+
+@derive(Copy, Show)
+priv struct AlreadyServing {}
+
+priv fn serve(dir: str, name: str, harness: Vec<str>)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Unix, std.tasks.Tasks,
+    }
+    fails { sql.Error, std.sys.IoError, AlreadyServing }
+{
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    let socket = "$dir/viz.sock"
+    if (try std.sys.Unix.connect(socket)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        fail AlreadyServing {}
+    }
+    // Nobody answers, so a socket here was left by a daemon that is gone.
+    if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
+    provide { sql.sqlite.Open("$dir/viz.db", .{}) } {
+        viz.store.migrate()?
+        viz.daemon.serve(socket, [viz.workspace.Harness { name: name.clone(), command: harness.clone() }])?
     }
 }
 
 priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("viz: $message")
     1
-}
-
-/// Prints one event. Questions wait for the daemon and its clients to exist.
-priv fn print(event: acp.Event) needs { std.sys.Stdio } {
-    let text = match event {
-        .Text(text) => text.clone()
-        .Tool { title: .Some(title), .. } => "\n[$title]\n"
-        .Plan(steps) => std.text.join(["\n- ${step.content} (${step.status})" for step in steps], "")
-        _ => ""
-    }
-    let _ = std.sys.Stdio.write_out(text) ?? ()
 }
