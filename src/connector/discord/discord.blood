@@ -1,0 +1,215 @@
+/// Direct messages between a bot and its owner on Discord.
+namespace viz.connector.discord
+
+priv const SEEN_CAPACITY: u64 = 256
+priv const TYPING_INTERVAL_NS: u64 = 8_000_000_000
+priv const WAIT_SLICE_NS: u64 = 20_000_000
+
+/// Runs the connector until `outgoing` closes or Discord closes the gateway fatally.
+pub fn run(
+    config: Config,
+    outgoing: std.sync.Channel<viz.connector.Outgoing>,
+    gateway_url: str = discord.GATEWAY,
+    rest_base: str = discord.API,
+    on: viz.connector.Incoming -> (),
+) -> discord.Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
+    let owner: std.Result<discord.UserId, discord.InvalidId> = try {
+        std.Result<discord.UserId, discord.InvalidId>.Ok(discord.UserId.from_str(config.owner)?)
+    } catch { err => std.Result<discord.UserId, discord.InvalidId>.Err(err) }
+    let .Ok(owner_id) = owner else {
+        std.Log.error("discord: owner id is not a decimal snowflake")
+        return discord.Stopped.Fatal { reason: "Discord owner id is not a decimal snowflake" }
+    }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let seen: Seen = Seen.new()
+    scope {
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rest_worker(config.token, outgoing, stop, rest_base)
+        }
+        let stopped: discord.Stopped = discord.run(
+            config.token,
+            discord.DIRECT_MESSAGES,
+            stop,
+            gateway_url,
+        ) { event =>
+            match event {
+                .MessageCreate(message) => {
+                    if is_owner_dm(message, owner_id) && Seen.accept(mut seen, message.id) {
+                        on(incoming(message))
+                    }
+                },
+                _ => (),
+            }
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
+        stopped
+    }
+}
+
+@derive(Eq)
+priv struct Seen {
+    ids: Vec<discord.MessageId>
+    next: u64 = 0
+}
+
+/// Creates an empty message-id window.
+pub fn Seen.new() -> Seen {
+    Seen { ids: [] }
+}
+
+/// Records `id` if new, keeping the last 256 message ids.
+/// Records `id` if new, keeping the last 256 message ids.
+pub fn Seen.accept(mut s: Seen, id: discord.MessageId) -> bool {
+    for seen in s.ids {
+        if seen == id { return false }
+    }
+    if s.ids.len() < SEEN_CAPACITY {
+        s.ids.push(id)
+    } else {
+        s.ids[s.next] = id
+        s.next = (s.next + 1u64) % SEEN_CAPACITY
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct TypingEntry {
+    channel: discord.ChannelId
+    next_ns: u64
+}
+
+@derive(Eq)
+priv struct TypingSet {
+    entries: Vec<TypingEntry>
+}
+
+/// Creates an empty typing schedule.
+pub fn TypingSet.new() -> TypingSet {
+    TypingSet { entries: [] }
+}
+
+/// Makes `channel` due for typing now.
+pub fn TypingSet.start(mut s: TypingSet, channel: discord.ChannelId, now: u64) {
+    for i in 0..s.entries.len() {
+        if s.entries[i].channel == channel {
+            s.entries[i].next_ns = now
+            return
+        }
+    }
+    s.entries.push(TypingEntry { channel, next_ns: now })
+}
+
+/// Stops typing for `channel`.
+pub fn TypingSet.stop(mut s: TypingSet, channel: discord.ChannelId) {
+    for i in 0..s.entries.len() {
+        if s.entries[i].channel == channel {
+            let _ = s.entries.remove_copy(i) ?? TypingEntry { channel, next_ns: 0 }
+            return
+        }
+    }
+}
+
+/// When the next typing POST is due.
+pub fn TypingSet.next_due(s: TypingSet) -> Option<u64> {
+    let due: Option<u64> = .None
+    for entry in s.entries {
+        match due {
+            .None => due = .Some(entry.next_ns),
+            .Some(d) => if entry.next_ns < d { due = .Some(entry.next_ns) },
+        }
+    }
+    due
+}
+
+/// Returns channels due for a typing POST and schedules the next one 8 seconds later.
+pub fn TypingSet.take_due(mut s: TypingSet, now: u64) -> Vec<discord.ChannelId> {
+    let due: Vec<discord.ChannelId> = []
+    for i in 0..s.entries.len() {
+        if s.entries[i].next_ns <= now {
+            due.push(s.entries[i].channel)
+            s.entries[i].next_ns = now.saturating_add(TYPING_INTERVAL_NS)
+        }
+    }
+    due
+}
+
+priv fn is_owner_dm(message: discord.Message, owner: discord.UserId) -> bool {
+    message.guild_id is .None
+        && !message.author.bot
+        && message.author.id == owner
+        && message.content.trim_view().len > 0
+}
+
+priv fn incoming(message: discord.Message) -> viz.connector.Incoming {
+    viz.connector.Incoming {
+        reply_to: discord.ChannelId.to_str(message.channel_id)
+        text: message.content.clone()
+    }
+}
+
+priv fn channel_id(text: str) -> Option<discord.ChannelId> {
+    try { Option.Some(discord.ChannelId.from_str(text)?) } catch {
+        discord.InvalidId { .. } => .None
+    }
+}
+
+priv fn rest_worker(
+    token: std.Redacted<str>,
+    outgoing: std.sync.Channel<viz.connector.Outgoing>,
+    stop: std.sync.Atomic<bool>,
+    rest_base: str,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
+    let typing: TypingSet = TypingSet.new()
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) { return }
+        let now: u64 = std.sys.Clock.now()
+        let due: Vec<discord.ChannelId> = TypingSet.take_due(mut typing, now)
+        for channel in due {
+            let _ = discord.perform(rest_base, token, discord.trigger_typing(channel))
+        }
+        let wait_ns: u64 = match TypingSet.next_due(typing) {
+            .Some(due_ns) => if due_ns <= now { 0u64 } else { std.num.min<u64>(due_ns - now, WAIT_SLICE_NS) },
+            .None => WAIT_SLICE_NS,
+        }
+        match move std.sync.Channel.recv_timeout<viz.connector.Outgoing>(outgoing, wait_ns) {
+            std.Result.Ok { value } => handle_outgoing(value, mut typing, token, rest_base),
+            std.Result.Err { error: std.sync.RecvTimeoutError.Timeout } => (),
+            std.Result.Err { error: std.sync.RecvTimeoutError.Closed } => {
+                stop.store(true, std.sync.Ordering.Release)
+                return
+            },
+        }
+    }
+}
+
+priv fn handle_outgoing(
+    message: viz.connector.Outgoing,
+    mut typing: TypingSet,
+    token: std.Redacted<str>,
+    rest_base: str,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
+    match message {
+        .Working { reply_to } => {
+            let .Some(channel) = channel_id(reply_to) else {
+                std.Log.warn("discord: dropping typing for invalid channel id")
+                return
+            }
+            let now: u64 = std.sys.Clock.now()
+            TypingSet.start(mut typing, channel, now)
+        },
+        .Reply { reply_to, text } => {
+            let .Some(channel) = channel_id(reply_to) else {
+                std.Log.warn("discord: dropping reply for invalid channel id")
+                return
+            }
+            TypingSet.stop(mut typing, channel)
+            if discord.is_silent(text) { return }
+            let trimmed: str = text.trim()
+            let chunks: Vec<str> = discord.split_message(trimmed)
+            for chunk in move chunks {
+                let _ = discord.perform(rest_base, token, discord.create_message(channel, chunk))
+            }
+        },
+    }
+}

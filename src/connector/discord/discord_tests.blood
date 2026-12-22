@@ -1,0 +1,308 @@
+namespace viz.connector.discord
+
+priv const TEST_TOKEN: str = "connector-secret-token"
+
+priv fn test_token() -> std.Redacted<str> {
+    std.Redacted.new<str>(TEST_TOKEN.clone())
+}
+
+priv fn test_config(owner: str) -> Config {
+    Config { token: test_token(), owner: owner.clone() }
+}
+
+priv fn message(id: str, channel: str, author: str, guild: Option<str>, bot: bool, content: str) -> discord.Message fails { discord.InvalidId } {
+    discord.Message {
+        id: discord.MessageId.from_str(id)?
+        channel_id: discord.ChannelId.from_str(channel)?
+        guild_id: match guild {
+            .Some(g) => .Some(discord.GuildId.from_str(g)?),
+            .None => .None,
+        }
+        author: discord.User { id: discord.UserId.from_str(author)?, bot }
+        content: content.clone()
+    }
+}
+
+test "only direct messages from the owner that are not bots and not blank pass" {
+    let owner: discord.UserId = discord.UserId.from_str("42")?
+    assert is_owner_dm(message("1", "123", "42", .None, false, "hello")?, owner)
+    assert !is_owner_dm(message("1", "123", "42", .Some("77"), false, "hello")?, owner)
+    assert !is_owner_dm(message("1", "123", "43", .None, false, "hello")?, owner)
+    assert !is_owner_dm(message("1", "123", "42", .None, true, "hello")?, owner)
+    assert !is_owner_dm(message("1", "123", "42", .None, false, "   \n")?, owner)
+}
+
+test "incoming maps the channel id and text" {
+    let mapped: viz.connector.Incoming = incoming(message("1", "123", "42", .None, false, "hello")?)
+    assert mapped == viz.connector.Incoming { reply_to: "123", text: "hello" }
+}
+
+test "dedup remembers the last 256 message ids" {
+    let seen: Seen = Seen.new()
+    let first: discord.MessageId = discord.MessageId.from_str("1")?
+    assert Seen.accept(mut seen, first)
+    assert !Seen.accept(mut seen, first)
+    for i in 2..=256u64 {
+        let id: discord.MessageId = discord.MessageId.from_str("${i}")?
+        assert Seen.accept(mut seen, id)
+    }
+    assert !Seen.accept(mut seen, first)
+    let next: discord.MessageId = discord.MessageId.from_str("257")?
+    assert Seen.accept(mut seen, next)
+    // Adding 257 evicted id 1, so id 1 is new again; id 2 is still remembered until then.
+    let second: discord.MessageId = discord.MessageId.from_str("2")?
+    assert !Seen.accept(mut seen, second)
+    assert Seen.accept(mut seen, first)
+    assert Seen.accept(mut seen, second)
+}
+
+test "typing starts now, repeats every eight seconds, and stops on reply" {
+    let set: TypingSet = TypingSet.new()
+    let a: discord.ChannelId = discord.ChannelId.from_str("1")?
+    let b: discord.ChannelId = discord.ChannelId.from_str("2")?
+    TypingSet.start(mut set, a, 100)
+    assert TypingSet.next_due(set) == .Some(100)
+    assert TypingSet.take_due(mut set, 100) == [a]
+    assert TypingSet.take_due(mut set, 100) == []
+    assert TypingSet.next_due(set) == .Some(100 + 8_000_000_000u64)
+    TypingSet.start(mut set, b, 200)
+    assert TypingSet.next_due(set) == .Some(200)
+    assert TypingSet.take_due(mut set, 200) == [b]
+    assert TypingSet.next_due(set) == .Some(100 + 8_000_000_000u64)
+    assert TypingSet.take_due(mut set, 100 + 8_000_000_000u64) == [a]
+    TypingSet.stop(mut set, a)
+    TypingSet.stop(mut set, b)
+    assert TypingSet.next_due(set) == .None
+}
+
+test "invalid channel ids are rejected before a URL is built" {
+    assert channel_id("12a") == .None
+    assert channel_id("") == .None
+    assert channel_id("123") == .Some(discord.ChannelId.from_str("123")?)
+}
+
+test "the token is redacted in config output" {
+    let cfg: Config = test_config("42")
+    let shown: str = std.text.show(cfg.token)
+    assert !shown.contains(TEST_TOKEN)
+    assert shown == "<REDACTED>"
+}
+
+// --- fake server helpers ---
+
+priv fn accept_until(listener: std.os.Fd, deadline_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => Option.None,
+            err => fail err,
+        }
+        match move accepted {
+            .Some(fd) => return move fd,
+            .None => (),
+        }
+        if std.sys.Clock.now() >= deadline_ns { fail std.sys.io(std.sys.IoKind.TimedOut, "accept") }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000u64))
+    }
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let data: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Net.send(fd, data.view_of())?
+}
+
+priv fn head_end(request: str) -> Option<u64> {
+    std.text.find_sub_in(request, 0u64, request.len, "\r\n\r\n")
+}
+
+priv fn content_length(request: str) -> u64 {
+    let .Some(end) = head_end(request) else { return 0u64 }
+    let head: str = request[0..end].clone()
+    for line in std.text.split(head, "\r\n") {
+        let .Some(colon) = std.text.find_sub_in(line, 0u64, line.len, ":") else { continue }
+        let name: str = line[0..colon].clone()
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
+            let value: str = line[colon + 1u64..line.len].trim()
+            return std.text.parse_u64(value) catch {
+                std.Malformed { .. } | std.Overflow {} => 0u64,
+            }
+        }
+    }
+    0u64
+}
+
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv(fd, mut buf)?
+        let text: str = std.bytes.to_str(buf.view_of()) ?? ""
+        if n == 0u64 { return text }
+        let .Some(end) = head_end(text) else { continue }
+        if text.len >= end + 4u64 + content_length(text) { return text }
+    }
+}
+
+priv fn header_of(request: str, name: str) -> Option<str> {
+    let .Some(end) = head_end(request) else { return .None }
+    let head: str = request[0..end].clone()
+    for line in std.text.split(head, "\r\n") {
+        let .Some(colon) = std.text.find_sub_in(line, 0u64, line.len, ":") else { continue }
+        let key: str = line[0..colon].clone()
+        if std.text.eq_ignore_ascii_case(key, name) {
+            return .Some(line[colon + 1u64..line.len].trim())
+        }
+    }
+    .None
+}
+
+priv fn request_line(request: str) -> str {
+    let .Some(at) = std.text.find_sub_in(request, 0u64, request.len, "\r\n") else { return request.clone() }
+    request[0..at].clone()
+}
+
+priv fn body_of(request: str) -> str {
+    let .Some(end) = head_end(request) else { return "" }
+    request[end + 4u64..request.len].clone()
+}
+
+priv fn respond(fd: std.os.Fd, status: u16, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    send_text(fd, "HTTP/1.1 ${status} Test\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}")?
+}
+
+priv fn ws_handshake(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let request: str = read_request(fd)?
+    let key: str = header_of(request, "sec-websocket-key") ?? ""
+    let accept: str = http.websocket_accept_key(key)
+    send_text(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n")?
+}
+
+priv fn ws_send(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), Option.None)
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+priv fn ws_receive(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 1_048_576u64) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    return std.bytes.to_str(frame.payload.view_of()) ?? ""
+                }
+            },
+            .Incomplete => {
+                let n: u64 = std.sys.Net.recv(fd, mut rx)?
+                if n == 0u64 { return "" }
+            },
+            .TooLarge { .. } | .Malformed => return "",
+        }
+    }
+}
+
+priv fn fake_connector_server(ws_listener: std.os.Fd, rest_listener: std.os.Fd, port: u16) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(ws_listener, true)?
+    std.sys.Net.set_nonblocking(rest_listener, true)?
+    let log: Vec<str> = []
+    {
+        let ws: std.os.Fd = accept_until(ws_listener, std.sys.Clock.now() + 5_000_000_000u64)?
+        defer std.sys.Net.close_quiet(move ws)
+        std.sys.Net.set_nonblocking(ws, false)?
+        ws_handshake(ws)?
+        ws_send(ws, r#"{"op":10,"d":{"heartbeat_interval":45000}}"#)?
+        log.push("identify:${ws_receive(ws)?}")
+        let ready: str = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\",\"resume_gateway_url\":\"ws://127.0.0.1:${port}/gateway?v=10&encoding=json\"}}"
+        ws_send(ws, ready)?
+        ws_send(ws, r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"123","author":{"id":"42","bot":false},"content":"hello"}}"#)?
+        for i in 0..2 {
+            {
+                let rest: std.os.Fd = accept_until(rest_listener, std.sys.Clock.now() + 5_000_000_000u64)?
+                defer std.sys.Net.close_quiet(move rest)
+                std.sys.Net.set_nonblocking(rest, false)?
+                let request: str = read_request(rest)?
+                log.push("rest:${request_line(request)}|${header_of(request, "authorization") ?? ""}|${body_of(request)}")
+                if i == 0 {
+                    respond(rest, 204, "")?
+                } else {
+                    respond(rest, 200, "{}")?
+                }
+            }
+        }
+    }
+    {
+        let ws: std.os.Fd = accept_until(ws_listener, std.sys.Clock.now() + 5_000_000_000u64)?
+        defer std.sys.Net.close_quiet(move ws)
+        std.sys.Net.set_nonblocking(ws, false)?
+        ws_handshake(ws)?
+        ws_send(ws, r#"{"op":10,"d":{"heartbeat_interval":45000}}"#)?
+        log.push("resume:${ws_receive(ws)?}")
+        ws_send(ws, r#"{"op":0,"s":3,"t":"RESUMED","d":{}}"#)?
+        ws_send(ws, r#"{"op":0,"s":4,"t":"MESSAGE_CREATE","d":{"id":"2","channel_id":"123","author":{"id":"42","bot":false},"content":"second"}}"#)?
+    }
+    log
+}
+
+test "connector identifies, answers one DM, and resumes after a dropped socket" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+        let ws_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move ws_listener)
+        let rest_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move rest_listener)
+        let ws_port: u16 = std.sys.Net.local_port(ws_listener)?
+        let rest_port: u16 = std.sys.Net.local_port(rest_listener)?
+        let gateway_url: str = "ws://127.0.0.1:${ws_port}/gateway?v=10&encoding=json"
+        let rest_base: str = "http://127.0.0.1:${rest_port}"
+        let outgoing: std.sync.Channel<viz.connector.Outgoing> = std.sync.Channel.new<viz.connector.Outgoing>(8)
+        defer std.sync.Channel.release(move outgoing)
+        let got: Vec<viz.connector.Incoming> = []
+        let log: Vec<str> = []
+        let stopped: discord.Stopped = discord.Stopped.Closed
+        scope {
+            let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
+                fake_connector_server(ws_listener, rest_listener, ws_port)?
+            }
+            stopped = run(test_config("42"), outgoing, gateway_url, rest_base) { incoming =>
+                got.push(incoming.clone())
+                if got.len() == 1u64 {
+                    let _ = outgoing.try_send(.Working { reply_to: incoming.reply_to.clone() })
+                    let _ = outgoing.try_send(.Reply { reply_to: incoming.reply_to.clone(), text: "reply text" })
+                } else {
+                    std.sync.Channel.close(outgoing)
+                }
+            }
+            let joined: std.Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join<Vec<str>, std.sys.IoError>(move server)
+            match joined {
+                .Ok(entries) => for entry in move entries { log.push(entry) },
+                .Err(_) => (),
+            }
+        }
+        assert stopped is discord.Stopped.Closed
+        assert got.len() == 2u64
+        assert got[0] == viz.connector.Incoming { reply_to: "123", text: "hello" }
+        assert got[1] == viz.connector.Incoming { reply_to: "123", text: "second" }
+        assert log.len() == 4u64
+        assert log[0].starts_with("identify:")
+        assert log[0].contains("\"op\":2")
+        assert log[0].contains("\"intents\":4096")
+        assert log[0].contains(TEST_TOKEN)
+        assert log[1] == "rest:POST /channels/123/typing HTTP/1.1|Bot ${TEST_TOKEN}|"
+        assert log[2].starts_with("rest:POST /channels/123/messages HTTP/1.1|Bot ${TEST_TOKEN}|")
+        assert log[2].contains(r#"{"content":"reply text","allowed_mentions":{"parse":[]}}"#)
+        assert log[3].starts_with("resume:")
+        assert log[3].contains("\"op\":6")
+        assert log[3].contains("\"session_id\":\"sess-1\"")
+        assert log[3].contains("\"seq\":2")
+    }
+}
+
+test "an invalid owner id fails before connecting" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+        let outgoing: std.sync.Channel<viz.connector.Outgoing> = std.sync.Channel.new<viz.connector.Outgoing>(1)
+        defer std.sync.Channel.release(move outgoing)
+        let stopped: discord.Stopped = run(test_config("not-digits"), outgoing, "ws://127.0.0.1:1", "http://127.0.0.1:1") { _ => () }
+        assert stopped is discord.Stopped.Fatal { .. }
+    }
+}
