@@ -117,38 +117,30 @@ impl ManagedWorktrees {
     /// Removes a deleted thread's owned worktree when it is clean.
     ///
     /// Only the thread whose `worktree` field names a managed checkout owns
-    /// it. Inherited references keep the owner's checkout alive and the last
-    /// inherited reference cleans it when the owner is already gone. A
-    /// worktree shared with another thread, dirty, or failing removal is kept
-    /// and reported. The branch is always kept.
+    /// it. Inherited references never remove the checkout, and another
+    /// remaining reference keeps the owner's checkout alive. A worktree shared
+    /// with another thread, dirty, or failing removal is kept and reported.
+    /// The branch is always kept.
     pub async fn after_thread_deleted(
         &self,
         summary: &ThreadSummary,
         remaining: &[ThreadSummary],
     ) -> ThreadDeleted {
-        let (path, owned) = if let Some(path) = summary
+        let Some(path) = summary
             .worktree
             .as_deref()
             .map(Path::new)
             .filter(|path| self.contains(path))
-        {
-            (path.to_path_buf(), true)
-        } else {
-            let Some(path) = containing_worktree(&self.root, Path::new(&summary.cwd)) else {
-                return ThreadDeleted::NoWorktree;
-            };
-            (path, false)
+            .map(Path::to_path_buf)
+        else {
+            return ThreadDeleted::NoWorktree;
         };
         let path_text = path.to_string_lossy().into_owned();
         if remaining
             .iter()
             .any(|thread| Self::thread_references(thread, &path))
         {
-            return if owned {
-                Self::kept(path_text, "another thread uses this worktree")
-            } else {
-                ThreadDeleted::NoWorktree
-            };
+            return Self::kept(path_text, "another thread uses this worktree");
         }
         if !path.exists() {
             return ThreadDeleted::Removed { path: path_text };

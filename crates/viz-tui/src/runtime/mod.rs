@@ -199,6 +199,7 @@ impl<B: Backend<Error = io::Error>> Runtime<B> {
                 self.draft_flush_at = None;
             }
             Err(error) => {
+                self.drafts_dirty = true;
                 self.draft_flush_at = None;
                 self.app.notice = error.to_string();
             }

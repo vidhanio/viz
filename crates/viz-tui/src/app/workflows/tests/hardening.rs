@@ -123,10 +123,23 @@ fn delete_confirmation_buttons_are_clickable_and_warn_about_ignored_files() {
 }
 
 #[test]
-fn inherited_worktree_delete_confirmation_warns_about_checkout_and_ignored_files() {
+fn delete_confirmation_warns_only_for_owned_managed_worktrees() {
+    let (fixture, mut app) = fixture_app();
+    let _ignored = app.action(Action::DeleteThread, &fixture.fleet);
+    let Some(Dialog::Confirm(confirm)) = app.dialogs.top() else {
+        panic!("confirm dialog");
+    };
+    assert_eq!(
+        confirm.worktree.as_deref(),
+        Some("/home/viz/.local/state/viz/worktrees/viz/refactor-session-resolver")
+    );
+    let text = render(&app, &fixture);
+    assert!(text.contains("Managed worktree checkout"), "{text}");
+    assert!(text.contains(".env"), "ignored files warning:\n{text}");
+
     let fixture = Fixture::new();
     let key = fixture.active_key.clone();
-    let forked_cwd = "/home/viz/.local/state/viz/worktrees/viz/forked-branch";
+    let subdir = "/home/viz/work/viz/crates/viz-tui";
     let mut fleet = fixture.fleet.clone();
     let env = fleet
         .envs
@@ -140,7 +153,7 @@ fn inherited_worktree_delete_confirmation_warns_about_checkout_and_ignored_files
         .find(|summary| summary.id == key.id)
         .expect("active summary");
     summary.worktree = None;
-    summary.cwd = forked_cwd.into();
+    summary.cwd = subdir.into();
     summary.repo = "/home/viz/work/viz".into();
     env.workspace = viz_app::Workspace::from_snapshot(snapshot);
     env.workspace_rev = env.workspace.workspace_rev();
@@ -154,11 +167,10 @@ fn inherited_worktree_delete_confirmation_warns_about_checkout_and_ignored_files
     let Some(Dialog::Confirm(confirm)) = app.dialogs.top() else {
         panic!("confirm dialog");
     };
-    assert_eq!(confirm.worktree.as_deref(), Some(forked_cwd));
+    assert_eq!(confirm.worktree, None);
     let text = render(&app, &fixture);
-    assert!(text.contains("worktree"), "{text}");
-    assert!(text.contains(forked_cwd), "{text}");
-    assert!(text.contains(".env"), "ignored files warning:\n{text}");
+    assert!(!text.contains("Managed worktree checkout"), "{text}");
+    assert!(!text.contains(".env"), "{text}");
 }
 
 #[test]

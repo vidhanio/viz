@@ -975,7 +975,7 @@ async fn fork_copies_referenced_attachments_and_survives_source_delete() {
     clippy::too_many_lines,
     reason = "one inherited worktree ownership workflow reads in order"
 )]
-async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() {
+async fn fork_and_child_inherit_managed_worktree_without_owning_cleanup() {
     let sandbox = Sandbox::new();
     let repo = sandbox.root().join("repo");
     init_repo(&repo);
@@ -1083,10 +1083,10 @@ async fn fork_and_child_inherit_managed_worktree_until_last_reference_deletes() 
         panic!("expected delete response");
     };
     assert!(
-        matches!(&deleted, ThreadDeleted::Removed { path } if path == &worktree.to_string_lossy()),
-        "last inherited reference should clean the checkout: {deleted:?}"
+        matches!(deleted, ThreadDeleted::NoWorktree),
+        "inherited reference must not clean the owner's checkout: {deleted:?}"
     );
-    assert!(!worktree.exists());
+    assert!(worktree.join("README.md").is_file());
     assert_eq!(
         git(&repo, &["branch", "--list", "shared"])
             .trim()
@@ -1288,7 +1288,7 @@ async fn worktree_paths_disambiguate_same_basename_repos_and_long_branches() {
 }
 
 #[tokio::test]
-async fn concurrent_deletes_sharing_a_worktree_never_race_git_removal() {
+async fn concurrent_deletes_sharing_a_worktree_keep_owner_only_removal() {
     let sandbox = Sandbox::new();
     let repo = sandbox.root().join("repo");
     init_repo(&repo);
@@ -1319,22 +1319,26 @@ async fn concurrent_deletes_sharing_a_worktree_never_race_git_removal() {
     );
     let owner_outcome = deleted(owner_result.expect("owner delete response"));
     let fork_outcome = deleted(fork_result.expect("fork delete response"));
-    assert!(
-        !worktree.exists(),
-        "the shared worktree is removed after both deletes: owner={owner_outcome:?}, fork={fork_outcome:?}"
+    assert_eq!(
+        fork_outcome,
+        ThreadDeleted::NoWorktree,
+        "inherited fork never removes the owner's checkout"
     );
-    for outcome in [&owner_outcome, &fork_outcome] {
-        if let ThreadDeleted::Kept { reason, .. } = outcome {
-            assert!(
-                reason.contains("another thread uses"),
-                "no concurrent delete reports a false git removal failure: {outcome:?}"
-            );
-        }
+    if let ThreadDeleted::Kept { reason, .. } = &owner_outcome {
+        assert!(
+            reason.contains("another thread uses"),
+            "owner only reports a shared reference, never a false git removal failure: {owner_outcome:?}"
+        );
+        assert!(worktree.exists(), "kept owner checkout remains intact");
+    } else {
+        assert!(
+            matches!(owner_outcome, ThreadDeleted::Removed { .. }),
+            "owner must either remove or keep its checkout: {owner_outcome:?}"
+        );
+        assert!(
+            !worktree.exists(),
+            "owner removed the unreferenced checkout"
+        );
     }
-    assert!(
-        matches!(owner_outcome, ThreadDeleted::Removed { .. })
-            || matches!(fork_outcome, ThreadDeleted::Removed { .. }),
-        "one delete owns the actual removal: {owner_outcome:?} / {fork_outcome:?}"
-    );
     server.shutdown().await;
 }

@@ -54,7 +54,7 @@ pub enum StoreError {
     #[error("applying SQLite migrations")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error(
-        "state database at {path} does not match this viz's schema — a newer or different database may require a matching viz version, so upgrade viz; your state directory was not modified ({directory})"
+        "incompatible SQLite schema in {path}; move this state directory ({directory}) aside to start fresh, or run the matching viz version"
     )]
     SchemaMismatch {
         /// The incompatible database file.

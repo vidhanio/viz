@@ -102,11 +102,11 @@ impl App {
         } else {
             summary.title.trim().to_owned()
         };
-        let worktree = summary
-            .worktree
-            .or_else(|| (summary.cwd != summary.repo).then(|| summary.cwd.clone()));
-        self.dialogs
-            .push(Dialog::Confirm(ConfirmDialog::new(key, title, worktree)));
+        self.dialogs.push(Dialog::Confirm(ConfirmDialog::new(
+            key,
+            title,
+            summary.worktree,
+        )));
         vec![]
     }
 

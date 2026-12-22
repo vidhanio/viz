@@ -86,7 +86,6 @@ impl Server {
         let mut file = ConfigFile::load(config)?;
         let mut settings: ServerSettings = file.section(Component::Server)?;
         settings.validate_harness_ids()?;
-        bots::validate(config)?;
         let config_path = file
             .explicit_path()
             .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));

@@ -671,7 +671,47 @@ fn failed_auto_read_rpc_does_not_retrigger_on_refresh() {
 }
 
 #[test]
-fn refresh_prunes_unread_clearing_after_switching_away_before_summary_arrives() {
+fn failed_auto_read_guard_clears_on_genuine_tab_switch_and_rearms() {
+    let fixture = Fixture::new();
+    let idle_key = unread_idle_key(&fixture);
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
+    assert!(has_auto_read(&effects), "{effects:?}");
+    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    let _ignored = app.reduce(
+        Msg::MetadataUpdated {
+            key: idle_key.clone(),
+            change: MetadataChange::AutoRead,
+            result: Err("offline".into()),
+        },
+        &fixture.fleet,
+    );
+    let effects = app.reduce(Msg::Refresh, &fixture.fleet);
+    assert!(!has_auto_read(&effects), "{effects:?}");
+    let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    assert!(!app.workflow.unread_clearing.contains(&idle_key));
+    let effects = app.reduce(Msg::Open(idle_key), &fixture.fleet);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                Effect::UpdateMetadata {
+                    change: MetadataChange::AutoRead,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "returning to the unread tab must emit exactly one AutoRead: {effects:?}"
+    );
+}
+
+#[test]
+fn refresh_prunes_unread_clearing_once_summary_is_read() {
     let fixture = Fixture::new();
     let idle_key = unread_idle_key(&fixture);
     let mut app = App::new(
@@ -682,6 +722,9 @@ fn refresh_prunes_unread_clearing_after_switching_away_before_summary_arrives() 
     assert!(has_auto_read(&effects), "{effects:?}");
     assert!(app.workflow.unread_clearing.contains(&idle_key));
     let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    assert!(!app.workflow.unread_clearing.contains(&idle_key));
+    let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
+    assert!(has_auto_read(&effects), "{effects:?}");
     assert!(app.workflow.unread_clearing.contains(&idle_key));
     let mut read_fleet = fixture.fleet.clone();
     let env = read_fleet

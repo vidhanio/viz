@@ -95,15 +95,6 @@ pub struct Bots {
     state: StateRoot,
 }
 
-/// Validates bot declarations and schedules before opening the database.
-///
-/// # Errors
-/// Returns [`Error`] when config, handle, or schedule validation fails.
-pub fn validate(explicit: Option<&Path>) -> Result<(), Error> {
-    let declarations = Declarations::load(explicit)?;
-    validate_schedules(&declarations)
-}
-
 impl Bots {
     /// Loads bots, prepares homes, ensures home threads, and syncs schedules.
     /// `name`, `harness`, and `settings` are creation defaults for new home

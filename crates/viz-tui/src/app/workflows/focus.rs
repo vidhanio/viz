@@ -36,11 +36,15 @@ impl App {
         self.popup = None;
         self.dismissed_popup = None;
         let mut effects = vec![Effect::Restore];
-        if previous != active.as_ref()
-            && let Some(key) = active
-        {
-            self.workflow.manual_unread.remove(&key);
-            self.clear_unread_on_focus(&key, fleet, &mut effects);
+        if previous != active.as_ref() {
+            if let Some(previous) = previous {
+                self.workflow.unread_clearing.remove(previous);
+            }
+            if let Some(key) = &active {
+                self.workflow.unread_clearing.remove(key);
+                self.workflow.manual_unread.remove(key);
+                self.clear_unread_on_focus(key, fleet, &mut effects);
+            }
         }
         self.clamp_sidebar_index(fleet);
         effects
