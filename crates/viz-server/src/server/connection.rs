@@ -45,7 +45,7 @@ pub(super) async fn serve_connection<S>(
         requests,
         responder,
         events,
-        workspace: BroadcastStream::new(rpc.workspace_events()),
+        workspace: rpc.workspace_events(),
         threads: ThreadFeeds::default(),
         inflight: JoinSet::new(),
         waits: JoinSet::new(),
@@ -190,7 +190,7 @@ struct ConnectionOwner {
     requests: mpsc::Receiver<IncomingRequest>,
     responder: Responder,
     events: EventSender,
-    workspace: BroadcastStream<Event>,
+    workspace: broadcast::Receiver<Event>,
     threads: ThreadFeeds,
     inflight: JoinSet<()>,
     waits: JoinSet<()>,
@@ -236,28 +236,36 @@ impl ConnectionOwner {
                             thread_id,
                             subscription_id,
                         } => {
-                            let gap = Event::Thread {
-                                subscription_id,
-                                revision: u64::MAX,
-                                thread_id: thread_id.clone(),
-                                change: ThreadEvent::Notice {
-                                    level: NoticeLevel::Warning,
-                                    message: "thread subscription stream ended; resubscribing".to_owned(),
-                                },
-                            };
-                            if self.events.send(Event::WorkspaceInvalidated).await.is_err()
-                                || self.events.send(gap).await.is_err()
-                            {
+                            let ControlFlow::Continue(handled) =
+                                self.drain_workspace_for_closed(&thread_id).await
+                            else {
                                 return OwnerExit::Closed;
+                            };
+                            if !handled {
+                                let gap = Event::Thread {
+                                    subscription_id,
+                                    revision: u64::MAX,
+                                    thread_id,
+                                    change: ThreadEvent::Notice {
+                                        level: NoticeLevel::Warning,
+                                        message: "thread subscription stream ended; resubscribing"
+                                            .to_owned(),
+                                    },
+                                };
+                                if self.events.send(Event::WorkspaceInvalidated).await.is_err()
+                                    || self.events.send(gap).await.is_err()
+                                {
+                                    return OwnerExit::Closed;
+                                }
                             }
                         }
                     }
                 }
-                received = self.workspace.next() => {
+                received = self.workspace.recv() => {
                     let event = match received {
-                        Some(Ok(event)) => event,
-                        Some(Err(_lagged)) => Event::WorkspaceInvalidated,
-                        None => return OwnerExit::Closed,
+                        Ok(event) => event,
+                        Err(broadcast::error::RecvError::Lagged(_)) => Event::WorkspaceInvalidated,
+                        Err(broadcast::error::RecvError::Closed) => return OwnerExit::Closed,
                     };
                     if let Event::ThreadRemoved { id } = &event {
                         self.threads.cancel_subscribe(id);
@@ -285,6 +293,42 @@ impl ConnectionOwner {
                     if result.is_err() {
                         tracing::warn!("subscription task failed");
                     }
+                }
+            }
+        }
+    }
+
+    /// Drains already-queued workspace events before reacting to a closed
+    /// thread stream. When a thread is deleted, `Event::ThreadRemoved` is
+    /// queued before the actor drops its broadcast sender, so draining avoids
+    /// emitting a spurious `WorkspaceInvalidated` on normal deletion.
+    async fn drain_workspace_for_closed(
+        &mut self,
+        closed_thread: &ThreadId,
+    ) -> ControlFlow<(), bool> {
+        let mut handled = false;
+        loop {
+            match self.workspace.try_recv() {
+                Ok(event) => {
+                    if let Event::ThreadRemoved { id } = &event {
+                        self.threads.cancel_subscribe(id);
+                        handled |= id == closed_thread;
+                    }
+                    if self.events.send(event).await.is_err() {
+                        return ControlFlow::Break(());
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    if self.events.send(Event::WorkspaceInvalidated).await.is_err() {
+                        return ControlFlow::Break(());
+                    }
+                    return ControlFlow::Continue(true);
+                }
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    return ControlFlow::Continue(handled);
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    return ControlFlow::Break(());
                 }
             }
         }
