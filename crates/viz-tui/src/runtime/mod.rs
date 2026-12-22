@@ -5,6 +5,7 @@ mod attachments;
 mod attachments_io;
 mod commands;
 mod jobs;
+mod recovery;
 mod startup;
 mod timers;
 mod workflows;
@@ -23,7 +24,7 @@ use ratatui::{Terminal, backend::Backend};
 use tokio::task::{Id, JoinError, JoinSet};
 use viz_app::{
     Drafts, EnvId, FleetState, ThreadKey,
-    protocol::{AttachmentInput, ThreadId, ThreadStatus, TurnId},
+    protocol::{AttachmentInput, ThreadId, TurnId},
 };
 use viz_client::{FleetClient, ThreadView};
 use viz_config::StateRoot;
@@ -109,14 +110,27 @@ enum JobGuard {
         key: ThreadKey,
         target: viz_app::protocol::EntryId,
     },
+    Metadata {
+        key: ThreadKey,
+        change: crate::effect::MetadataChange,
+    },
 }
 
 struct PendingSteerCapture {
     turn_id: TurnId,
     text: String,
     attachments: Vec<AttachmentInput>,
-    baseline_rev: u64,
-    seen_steering: bool,
+}
+
+pub enum SteerResolution {
+    Materialized,
+    Discarded,
+    Undecided,
+}
+
+pub struct OpenFailure {
+    pub message: String,
+    pub not_found: bool,
 }
 
 enum LoopEvent {
@@ -405,54 +419,16 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
 
     fn reconcile_pending_steers(&mut self, state: &FleetState) {
         let keys = self.pending_steers.keys().cloned().collect::<Vec<_>>();
-        let mut recovered = Vec::new();
         for key in keys {
             let Some(capture) = self.pending_steers.get(&key) else {
                 continue;
             };
-            let status = state.status(&key);
-            let view = state.thread(&key);
-            let materialized = view.is_some_and(|view| {
-                view.turns().iter().any(|turn| turn.id == capture.turn_id)
-                    || view
-                        .detail()
-                        .running_turn
-                        .as_ref()
-                        .is_some_and(|running| running.id == capture.turn_id)
-            });
-            if materialized {
+            let observed = state
+                .thread(&key)
+                .is_some_and(|view| steer_turn_observed(view, &capture.turn_id));
+            if observed {
                 let _removed = self.pending_steers.remove(&key);
-                continue;
             }
-            if status == Some(ThreadStatus::Steering) {
-                if let Some(capture) = self.pending_steers.get_mut(&key) {
-                    capture.seen_steering = true;
-                }
-                continue;
-            }
-            let current_rev = view.map_or(0, ThreadView::thread_rev);
-            let seen = capture.seen_steering;
-            let baseline_rev = capture.baseline_rev;
-            let discarded = match status {
-                Some(ThreadStatus::Idle | ThreadStatus::Error) => {
-                    seen || view.is_none() || current_rev > baseline_rev
-                }
-                Some(ThreadStatus::Working) => {
-                    seen && view.is_some_and(|view| {
-                        view.detail()
-                            .running_turn
-                            .as_ref()
-                            .is_none_or(|running| running.id != capture.turn_id)
-                    })
-                }
-                Some(ThreadStatus::Steering | ThreadStatus::WaitingQuestion) | None => false,
-            };
-            if discarded && let Some(capture) = self.pending_steers.remove(&key) {
-                recovered.push((key, capture));
-            }
-        }
-        for (key, capture) in recovered {
-            self.recover_steer(&key, capture);
         }
     }
 
@@ -473,6 +449,19 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         }
         self.app.notice = "steer was not applied — prompt restored to draft".into();
     }
+}
+
+pub fn steer_turn_observed(view: &ThreadView, turn_id: &TurnId) -> bool {
+    view.turns().iter().any(|turn| &turn.id == turn_id)
+        || view
+            .entries()
+            .iter()
+            .any(|entry| entry.turn_id.as_ref() == Some(turn_id))
+        || view
+            .detail()
+            .running_turn
+            .as_ref()
+            .is_some_and(|running| &running.id == turn_id)
 }
 
 fn is_ignored_event(event: &Event) -> bool {

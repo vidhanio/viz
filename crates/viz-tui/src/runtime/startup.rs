@@ -278,13 +278,32 @@ fn resolve_launch_cwd(
 pub(super) fn launch_target(
     app: &App,
     state: &FleetState,
+    env: &EnvId,
 ) -> std::result::Result<(String, Option<String>), String> {
-    let selected = app.active().and_then(|key| state.summary(key));
-    let cwd = resolve_launch_cwd(
-        selected.map(|summary| summary.cwd.clone()),
-        std::env::current_dir(),
-    )?;
-    let harness = selected.and_then(|summary| summary.harness.clone());
+    let selected = app
+        .active()
+        .filter(|key| &key.env == env)
+        .and_then(|key| state.summary(key));
+    let fallback_harness = app
+        .active()
+        .and_then(|key| state.summary(key))
+        .and_then(|summary| summary.harness.clone());
+    let cwd = if let Some(summary) = selected {
+        summary.cwd.clone()
+    } else {
+        let Some(env_state) = state.env(env) else {
+            return Err(format!("environment @{env} is unavailable"));
+        };
+        if !env_state.local || env != &app.env {
+            return Err(format!(
+                "no working directory for remote environment @{env}; open a thread or choose a directory first"
+            ));
+        }
+        resolve_launch_cwd(None, std::env::current_dir())?
+    };
+    let harness = selected
+        .and_then(|summary| summary.harness.clone())
+        .or(fallback_harness);
     Ok((cwd, harness))
 }
 
@@ -292,7 +311,13 @@ pub(super) fn launch_target(
 mod tests {
     use std::{io, path::PathBuf};
 
-    use super::{merge_prompt, resolve_launch_cwd};
+    use viz_app::{
+        Fixture,
+        theme::{Appearance, Scheme},
+    };
+
+    use super::{launch_target, merge_prompt, resolve_launch_cwd};
+    use crate::App;
 
     #[test]
     fn cli_prompt_merge_is_deterministic_and_idempotent() {
@@ -307,6 +332,47 @@ mod tests {
             merge_prompt("review old", "review"),
             Some("review\nreview old".to_owned())
         );
+    }
+
+    #[test]
+    fn remote_launch_never_falls_back_to_local_working_directory() {
+        let fixture = Fixture::new();
+        let remote = App::new(
+            fixture.studio_env.clone(),
+            &Scheme::default_for(Appearance::Dark),
+        );
+        let error = launch_target(&remote, &fixture.fleet, &fixture.studio_env)
+            .expect_err("remote launch without a thread or explicit directory must fail");
+        assert!(
+            error.contains("remote environment @studio"),
+            "unexpected error: {error}"
+        );
+
+        let mut active_remote = App::new(
+            fixture.studio_env.clone(),
+            &Scheme::default_for(Appearance::Dark),
+        );
+        let _opened = active_remote.reduce(
+            crate::Msg::Open(fixture.studio_child_key.clone()),
+            &fixture.fleet,
+        );
+        let expected = fixture
+            .fleet
+            .summary(&fixture.studio_child_key)
+            .expect("studio thread summary")
+            .cwd
+            .clone();
+        let (cwd, _) = launch_target(&active_remote, &fixture.fleet, &fixture.studio_env)
+            .expect("remote active thread cwd");
+        assert_eq!(cwd, expected);
+
+        let local = App::new(
+            fixture.local_env.clone(),
+            &Scheme::default_for(Appearance::Dark),
+        );
+        let (cwd, _) = launch_target(&local, &fixture.fleet, &fixture.local_env)
+            .expect("local fallback working directory");
+        assert_ne!(cwd, "");
     }
 
     #[test]

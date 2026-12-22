@@ -621,3 +621,85 @@ async fn usage_overlay_refreshes_via_rpc_and_renders_provider_state() -> Result<
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_jumps_to_hit_on_final_older_history_page() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let marker = "historic-final-page-marker";
+    let thread = daemon
+        .launch(&daemon.work.clone(), "History Target", Some(marker))
+        .await;
+    daemon
+        .wait_entry_text(&thread, &format!("echo: {marker}"))
+        .await;
+    daemon
+        .wait_thread(&thread, "first turn idle", |detail| {
+            detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
+        })
+        .await;
+    for index in 0..52 {
+        daemon
+            .send_with_attachments(&thread, &format!("filler {index}"), Vec::new())
+            .await;
+        daemon
+            .wait_thread(&thread, "filler turn idle", |detail| {
+                detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
+            })
+            .await;
+    }
+    assert!(
+        daemon.entries(&thread).await.len() > 100,
+        "test needs more entries than one client page"
+    );
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let mut app = TuiHarness::start(
+        client_config,
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    let initial = app
+        .wait_frame(|frame| {
+            frame.text.contains("Type a message…") && frame.text.contains("filler 51")
+        })
+        .await;
+    assert!(
+        !initial.text.contains(marker),
+        "oldest prompt must start beyond the first loaded page"
+    );
+    app.key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    app.wait_frame(|frame| frame.text.contains("Search transcripts"))
+        .await;
+    app.type_text(marker);
+    let results = app
+        .wait_frame(|frame| {
+            frame.text.contains("Search transcripts")
+                && frame.text.contains(marker)
+                && (frame.text.contains("1 match") || frame.text.contains("matches"))
+        })
+        .await;
+    assert!(results.text.contains("History Target"), "{}", results.text);
+    app.key(KeyCode::Enter);
+    let focused = app
+        .wait_frame(|frame| {
+            !frame.text.contains("Search transcripts") && frame.text.contains(marker)
+        })
+        .await;
+    assert!(
+        focused.text.contains(marker),
+        "hit on final older page must load and focus: {}",
+        focused.text
+    );
+    assert!(!focused.text.contains("no longer in the loaded transcript"));
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

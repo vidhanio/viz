@@ -149,17 +149,30 @@ impl App {
                 self.open(&key, fleet)
             }
             Err(error) => {
-                if let Some(pending) = self.pending_new_prompt.take()
-                    && pending.env == *env
-                    && origin == LaunchOrigin::NewThread
-                    && self.active() == pending.active.as_ref()
-                    && self.composer_text() == pending.base
-                    && self.persisted_text == pending.base
-                {
-                    self.restore_new_prompt(&pending.prompt, &pending.base);
+                let mut effects = Vec::new();
+                if let Some(pending) = self.pending_new_prompt.take() {
+                    if pending.env == *env
+                        && self.env == pending.env
+                        && origin == LaunchOrigin::NewThread
+                        && self.active() == pending.active.as_ref()
+                        && self.composer_text() == pending.base
+                        && self.persisted_text == pending.base
+                    {
+                        self.restore_new_prompt(&pending.prompt, &pending.base);
+                        self.notice = format!("new thread: {error}");
+                    } else {
+                        effects.push(Effect::RecoverNewThreadDraft {
+                            env: pending.env.clone(),
+                            text: format!("/new {}", pending.prompt),
+                        });
+                        self.notice = format!(
+                            "new thread: {error} — Launch failed — prompt saved in new-thread draft"
+                        );
+                    }
+                } else {
+                    self.notice = format!("new thread: {error}");
                 }
-                self.notice = format!("new thread: {error}");
-                vec![]
+                effects
             }
         }
     }

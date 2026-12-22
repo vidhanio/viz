@@ -861,3 +861,161 @@ async fn slash_command_backspace_never_overwrites_saved_draft_on_disk() -> Resul
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_slash_command_never_submits_or_wipes_saved_draft() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Partial slash", None)
+        .await;
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+    app.type_text("saved draft");
+    wait_drafts(&client_config, "saved base", |drafts| {
+        drafts.text(&key) == "saved draft"
+    })
+    .await;
+
+    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("/attach "))
+        .await;
+    app.key(KeyCode::Backspace);
+    app.key(KeyCode::Backspace);
+    app.wait_frame(|frame| frame.text.contains("/attac")).await;
+    app.key_mod(KeyCode::Char('m'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("Choose model"))
+        .await;
+    app.key(KeyCode::Esc);
+    app.wait_frame(|frame| !frame.text.contains("Choose model"))
+        .await;
+    app.key(KeyCode::Enter);
+    let blocked = app
+        .wait_frame(|frame| frame.text.contains("unrecognized command"))
+        .await;
+    assert!(blocked.text.contains("/attac"));
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        daemon.prompt_texts(&thread).await.is_empty(),
+        "partial slash command must not submit the hidden saved draft"
+    );
+    let drafts = load_drafts(&client_config);
+    assert_eq!(drafts.text(&key), "saved draft");
+    app.key(KeyCode::Esc);
+    app.wait_frame(|frame| frame.text.contains("saved draft") && !frame.text.contains("/attac"))
+        .await;
+
+    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("/attach "))
+        .await;
+    for _ in 0.."/attach ".len() {
+        app.key(KeyCode::Backspace);
+    }
+    app.wait_frame(|frame| frame.text.contains("saved draft") && !frame.text.contains("/attach"))
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        load_drafts(&client_config).text(&key),
+        "saved draft",
+        "backspacing through the final slash must restore rather than wipe the draft"
+    );
+    assert_eq!(daemon.prompt_texts(&thread).await, Vec::<String>::new());
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_new_prompt_after_tab_switch_saves_to_new_thread_draft() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let first = daemon.launch(&daemon.work.clone(), "First tab", None).await;
+    let _second = daemon
+        .launch(&daemon.work.clone(), "Second tab", None)
+        .await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            launch_failures: 1,
+            ..ProxySpec::default()
+        },
+    );
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    proxy.hold_request_next(ProxyMethod::Launch, gate_rx);
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(first.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+    app.paste("/new recover this launch");
+    app.wait_frame(|frame| frame.text.contains("/new recover this launch"))
+        .await;
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadLaunch(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("launch reached proxy");
+    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    app.wait_frame(|frame| frame.text.contains("Command palette"))
+        .await;
+    app.paste("Second tab");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        !frame.text.contains("Command palette") && frame.text.contains("Second tab")
+    })
+    .await;
+    let _ignored = gate_tx.send(true);
+    let frame = app
+        .wait_frame(|frame| {
+            frame.text.contains("prompt saved in new-thread draft")
+                && frame.text.contains("Second tab")
+        })
+        .await;
+    assert!(frame.text.contains("Second tab"));
+    timeout(PATIENCE, async {
+        loop {
+            if load_drafts(&client_config).new_text(&EnvId::local()) == "/new recover this launch" {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("failed new prompt saved into new-thread draft");
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

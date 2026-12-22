@@ -527,11 +527,7 @@ pub(super) fn confirm(
     ) {
         lines.push(Line::from(line));
     }
-    let identity = format!(
-        "@{}  ·  thread {}",
-        confirm.key.env,
-        short_thread_id(&confirm.key.id)
-    );
+    let identity = format!("@{}  ·  thread {}", confirm.key.env, confirm.key.id);
     for line in wrap_spans(
         &[Span::styled(identity, Style::new().fg(ink.muted))],
         usize::from(content_width),

@@ -201,6 +201,7 @@ pub struct PopupSync {
 /// Recomputes the active popup from composer text, caret, and fleet state.
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "popup synchronization takes current UI, fleet, identity, and dismissal state explicitly"
 )]
 pub fn sync_popup(
@@ -248,7 +249,13 @@ pub fn sync_popup(
                 .map(|view| view.detail().summary.cwd.clone())
                 .or_else(|| fleet.summary(key).map(|summary| summary.cwd.clone()))
         })
-        .unwrap_or_else(|| default_cwd.to_owned());
+        .unwrap_or_else(|| {
+            if fleet.env(&env).is_some_and(|state| state.local) {
+                default_cwd.to_owned()
+            } else {
+                String::new()
+            }
+        });
     let mut popup = match current {
         Some(InlinePopup::Mention(popup))
             if popup.key() == key && popup.root == root && popup.env == env =>

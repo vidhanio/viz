@@ -45,7 +45,7 @@ expression: text
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
                              │  │ ? Question waiting — press Alt+Q to answer                                                     │
-                             │  │  Question waiting — Alt+Q                                                                      │
+                             │  │  Answer the question above, or type a follow-up…                                               │
                              │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
                              │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

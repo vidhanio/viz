@@ -119,6 +119,7 @@ impl App {
         }
         let was_active = self.active() == Some(key);
         let _closed = self.tabs.close(key);
+        let _removed_pending = self.pending_open_tabs.remove(key);
         self.steering.remove(key);
         self.expanded.remove(key);
         self.workflow.unread_clearing.remove(key);
@@ -266,6 +267,7 @@ impl App {
                 };
                 let was_active = self.active() == Some(&key);
                 let existed = self.tabs.close(&key);
+                let _removed_pending = self.pending_open_tabs.remove(&key);
                 self.steering.remove(&key);
                 self.expanded.remove(&key);
                 self.workflow.unread_clearing.remove(&key);
@@ -323,5 +325,28 @@ impl App {
             .as_ref()
             .filter(|pending| &pending.key == key)
             .map(|pending| &pending.entry_id)
+    }
+
+    pub(crate) fn prune_missing_tabs(&mut self, fleet: &FleetState) -> Vec<ThreadKey> {
+        let missing = self
+            .tabs
+            .open()
+            .iter()
+            .filter(|key| !self.pending_open_tabs.contains(*key))
+            .filter(|key| {
+                let Some(env) = fleet.env(&key.env) else {
+                    return true;
+                };
+                if env.workspace.snapshot().is_none() {
+                    return false;
+                }
+                env.workspace.thread_summary(&key.id).is_none()
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in &missing {
+            let _closed = self.tabs.close(key);
+        }
+        missing
     }
 }

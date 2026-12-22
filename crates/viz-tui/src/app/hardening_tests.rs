@@ -230,3 +230,147 @@ fn rename_does_not_clear_inflight_unread_clearing() {
     );
     assert!(!app.workflow.unread_clearing.contains(&fixture.active_key));
 }
+
+#[test]
+fn partial_slash_command_cannot_submit_hidden_saved_draft() {
+    let (fixture, mut app) = fixture_app();
+    let _ignored = app.reduce(Msg::Restore("saved draft".into()), &fixture.fleet);
+    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    assert_eq!(app.composer_text(), "/attach ");
+    let _ignored = app.reduce(key(Code::Backspace, Mods::NONE), &fixture.fleet);
+    let _ignored = app.reduce(key(Code::Backspace, Mods::NONE), &fixture.fleet);
+    assert_eq!(app.composer_text(), "/attac");
+    let _ignored = app.action(viz_app::actions::Action::OpenModelPicker, &fixture.fleet);
+    assert!(app.dialogs.top().is_some());
+    let _ignored = app.reduce(key(Code::Esc, Mods::NONE), &fixture.fleet);
+    assert!(app.dialogs.top().is_none());
+    let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
+    assert!(
+        effects.is_empty(),
+        "partial slash command must not submit hidden draft: {effects:?}"
+    );
+    assert_eq!(app.composer_text(), "/attac");
+    assert_eq!(app.persisted_text, "saved draft");
+    assert!(
+        app.notice.contains("unrecognized command"),
+        "{}",
+        app.notice
+    );
+    let effects = app.reduce(key(Code::Esc, Mods::NONE), &fixture.fleet);
+    assert!(effects.is_empty());
+    assert_eq!(app.composer_text(), "saved draft");
+    assert_eq!(app.persisted_text, "saved draft");
+}
+
+#[test]
+fn backspacing_transient_slash_command_to_empty_restores_base_draft() {
+    let (fixture, mut app) = fixture_app();
+    let _ignored = app.reduce(Msg::Restore("saved draft".into()), &fixture.fleet);
+    let _ignored = app.reduce(key(Code::Char('a'), Mods::ALT), &fixture.fleet);
+    assert_eq!(app.composer_text(), "/attach ");
+    for _ in 0..8 {
+        let effects = app.reduce(key(Code::Backspace, Mods::NONE), &fixture.fleet);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Save(text) if text.is_empty())),
+            "backspacing through the slash must never save an empty draft"
+        );
+    }
+    assert_eq!(app.composer_text(), "saved draft");
+    assert_eq!(app.persisted_text, "saved draft");
+    assert!(app.command_base.is_none());
+}
+
+#[test]
+fn stale_snapshot_refresh_keeps_newly_opened_and_forked_tabs() {
+    let (fixture, mut app) = fixture_app();
+    let new_key = viz_app::ThreadKey::new(
+        fixture.local_env.clone(),
+        viz_app::protocol::ThreadId::new(),
+    );
+    let _ignored = app.reduce(Msg::Open(new_key.clone()), &fixture.fleet);
+    assert!(app.tabs.contains(&new_key));
+    let effects = app.reduce(Msg::Refresh, &fixture.fleet);
+    assert!(
+        app.tabs.contains(&new_key),
+        "stale workspace snapshots must not prune an unobserved new tab"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Close(key) if key == &new_key)),
+        "{effects:?}"
+    );
+    let _ignored = app.reduce(
+        Msg::OpenFailed {
+            key: new_key.clone(),
+            not_found: true,
+        },
+        &fixture.fleet,
+    );
+    let effects = app.reduce(Msg::Refresh, &fixture.fleet);
+    assert!(!app.tabs.contains(&new_key));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Close(key) if key == &new_key)),
+        "{effects:?}"
+    );
+
+    let fork_key = viz_app::ThreadKey::new(
+        fixture.local_env.clone(),
+        viz_app::protocol::ThreadId::new(),
+    );
+    let _ignored = app.reduce(
+        Msg::Forked {
+            result: Ok(fork_key.clone()),
+        },
+        &fixture.fleet,
+    );
+    assert!(app.tabs.contains(&fork_key));
+    let _ignored = app.reduce(Msg::Refresh, &fixture.fleet);
+    assert!(
+        app.tabs.contains(&fork_key),
+        "a just-forked tab must survive a stale snapshot refresh"
+    );
+}
+
+#[test]
+fn remote_mention_browsing_omits_local_cwd() {
+    let fixture = Fixture::new();
+    let mut app = App::new(
+        fixture.studio_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let _ignored = app.reduce(
+        Msg::WorkspaceCwd("/laptop/workspace".into()),
+        &fixture.fleet,
+    );
+    let effects = app.reduce(paste("@"), &fixture.fleet);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::BrowseFiles { .. })),
+        "remote mention browsing must not use the laptop default cwd: {effects:?}"
+    );
+    let Some(crate::popup::InlinePopup::Mention(popup)) = app.popup.as_ref() else {
+        panic!("mention popup");
+    };
+    assert_eq!(popup.root(), "");
+
+    let mut active_app = App::new(
+        fixture.studio_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let _ignored = active_app.reduce(
+        Msg::WorkspaceCwd("/laptop/workspace".into()),
+        &fixture.fleet,
+    );
+    let _ignored = active_app.reduce(Msg::Open(fixture.studio_child_key.clone()), &fixture.fleet);
+    let _ignored = active_app.reduce(paste("@"), &fixture.fleet);
+    let Some(crate::popup::InlinePopup::Mention(popup)) = active_app.popup.as_ref() else {
+        panic!("mention popup");
+    };
+    assert_ne!(popup.root(), "/laptop/workspace");
+}

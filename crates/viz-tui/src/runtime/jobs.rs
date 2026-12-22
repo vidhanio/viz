@@ -4,12 +4,11 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{AttachmentInput, FileEntry, SendOutcome, methods},
+    protocol::{AttachmentInput, FileEntry, SendOutcome, TurnId, methods},
 };
-use viz_client::ThreadView;
 
 use super::{
-    JobGuard, PendingSteerCapture, Runtime,
+    JobGuard, OpenFailure, PendingSteerCapture, Runtime, SteerResolution,
     startup::{is_connected, launch_target},
 };
 use crate::{
@@ -23,7 +22,7 @@ pub(super) enum Done {
     Msg(Msg),
     Opened {
         key: ThreadKey,
-        result: Result<(), String>,
+        result: Result<(), OpenFailure>,
     },
     Closed {
         key: ThreadKey,
@@ -62,6 +61,11 @@ pub(super) enum Done {
         request_id: u64,
         result: Result<Vec<SearchHitRow>, String>,
         warning: Option<String>,
+    },
+    Steer {
+        key: ThreadKey,
+        turn_id: TurnId,
+        resolution: SteerResolution,
     },
 }
 
@@ -148,6 +152,9 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     title,
                 } => self.launch_thread_in(env, cwd, worktree_branch, title),
                 Effect::ClearDraft { key } => self.clear_draft(&key),
+                Effect::RecoverNewThreadDraft { env, text } => {
+                    self.recover_new_thread_draft(&env, &text);
+                }
                 Effect::LoadWorktrees {
                     request_id,
                     env,
@@ -188,9 +195,16 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                         let _inserted = self.opened.insert(key.clone());
                         self.kick_thread_sync(&key);
                     }
-                    Err(error) => {
-                        if self.desired.contains(&key) {
-                            self.app.notice = format!("open thread: {error}");
+                    Err(failure) => {
+                        let was_desired = self.desired.remove(&key);
+                        if failure.not_found {
+                            let _quit = self.dispatch(Msg::OpenFailed {
+                                key: key.clone(),
+                                not_found: true,
+                            })?;
+                        }
+                        if was_desired || failure.not_found {
+                            self.app.notice = format!("open thread: {}", failure.message);
                         }
                     }
                 }
@@ -222,20 +236,15 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 }
                 self.flush_drafts_if_dirty();
                 if let Some(turn_id) = steering {
-                    let state = self.fleet.state();
-                    let seen_steering =
-                        state.status(&key) == Some(viz_app::protocol::ThreadStatus::Steering);
-                    let baseline_rev = state.thread(&key).map_or(0, ThreadView::thread_rev);
                     let _previous = self.pending_steers.insert(
                         key.clone(),
                         PendingSteerCapture {
-                            turn_id,
+                            turn_id: turn_id.clone(),
                             text: prompt,
                             attachments,
-                            baseline_rev,
-                            seen_steering,
                         },
                     );
+                    self.spawn_steer_watcher(key.clone(), turn_id);
                 }
                 let _quit = self.dispatch(Msg::Sent {
                     key,
@@ -290,6 +299,27 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 warning,
             } => {
                 self.complete_search(request_id, result, warning)?;
+            }
+            Done::Steer {
+                key,
+                turn_id,
+                resolution,
+            } => {
+                let matches = self
+                    .pending_steers
+                    .get(&key)
+                    .is_some_and(|capture| capture.turn_id == turn_id);
+                match (matches, resolution) {
+                    (true, SteerResolution::Materialized) => {
+                        let _removed = self.pending_steers.remove(&key);
+                    }
+                    (true, SteerResolution::Discarded) => {
+                        if let Some(capture) = self.pending_steers.remove(&key) {
+                            self.recover_steer(&key, capture);
+                        }
+                    }
+                    (true, SteerResolution::Undecided) | (false, _) => {}
+                }
             }
         }
         Ok(())
@@ -396,6 +426,13 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     outcome: Err(message),
                 })?;
             }
+            Some(JobGuard::Metadata { key, change }) => {
+                let _quit = self.dispatch(Msg::MetadataUpdated {
+                    key,
+                    change,
+                    result: Err(message),
+                })?;
+            }
         }
         Ok(())
     }
@@ -489,13 +526,22 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             if wait && let Err(error) = fleet.wait_connected(&key.env).await {
                 return Done::Opened {
                     key,
-                    result: Err(error.to_string()),
+                    result: Err(OpenFailure {
+                        message: error.to_string(),
+                        not_found: false,
+                    }),
                 };
             }
-            let result = fleet
-                .open_thread(&key)
-                .await
-                .map_err(|error| error.to_string());
+            let result = match fleet.open_thread(&key).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let message = error.to_string();
+                    Err(OpenFailure {
+                        not_found: message.starts_with("not_found: no thread"),
+                        message,
+                    })
+                }
+            };
             Done::Opened { key, result }
         });
     }
@@ -514,7 +560,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     fn launch_empty(&mut self, env: EnvId) -> Result<()> {
         let state = self.fleet.state();
-        let (cwd, active_harness) = match launch_target(&self.app, &state) {
+        let (cwd, active_harness) = match launch_target(&self.app, &state, &env) {
             Ok(target) => target,
             Err(error) => {
                 let _quit = self.dispatch(Msg::Launched {
@@ -580,7 +626,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         let prompt = submission.text;
         let attachments = submission.attachments;
         let state = self.fleet.state();
-        let (cwd, active_harness) = match launch_target(&self.app, &state) {
+        let (cwd, active_harness) = match launch_target(&self.app, &state, &env) {
             Ok(target) => target,
             Err(error) => {
                 let _quit = self.dispatch(Msg::Launched {
@@ -638,7 +684,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     fn launch_new(&mut self, env: EnvId, prompt: String) -> Result<()> {
         let state = self.fleet.state();
-        let (cwd, active_harness) = match launch_target(&self.app, &state) {
+        let (cwd, active_harness) = match launch_target(&self.app, &state, &env) {
             Ok(target) => target,
             Err(error) => {
                 let _quit = self.dispatch(Msg::Launched {

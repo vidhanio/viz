@@ -641,10 +641,27 @@ fn late_launch_failure_does_not_touch_switched_tab_composer() {
         },
         &fixture.fleet,
     );
-    assert!(effects.is_empty());
+    assert_eq!(
+        effects.len(),
+        1,
+        "switched-tab failure must recover into the new-thread draft"
+    );
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::RecoverNewThreadDraft { env, text }]
+                if *env == fixture.local_env && text == "/new first prompt"
+        ),
+        "{effects:?}"
+    );
     assert_eq!(app.composer_text(), "/attach ");
     assert_eq!(app.persisted_text, "studio draft");
     assert!(app.notice.contains("new thread: late failure"));
+    assert!(
+        app.notice.contains("prompt saved in new-thread draft"),
+        "{}",
+        app.notice
+    );
 }
 
 #[test]

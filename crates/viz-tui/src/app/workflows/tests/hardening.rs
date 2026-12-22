@@ -73,8 +73,8 @@ fn delete_confirmation_buttons_are_clickable_and_warn_about_ignored_files() {
         "delete modal must show environment:\n{text}"
     );
     assert!(
-        text.contains("thr_01900000"),
-        "delete modal must show thread identity:\n{text}"
+        text.contains(&fixture.active_key.id.to_string()),
+        "delete modal must show the full thread identity:\n{text}"
     );
     let delete_rect = geometry
         .hits

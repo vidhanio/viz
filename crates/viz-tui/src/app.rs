@@ -110,6 +110,7 @@ pub struct App {
     pub(crate) thread_updates: BTreeMap<ThreadKey, ThreadUpdateState>,
     pub(crate) workflow: workflows::WorkflowState,
     pub(crate) pending_new_prompt: Option<commands::PendingNewPrompt>,
+    pending_open_tabs: BTreeSet<ThreadKey>,
     pub(crate) composer_touched: bool,
     pub(crate) view_cache: RefCell<crate::view::DocumentCache>,
     bot_timers: BTreeMap<(EnvId, String), Vec<Timer>>,
@@ -156,6 +157,7 @@ impl App {
             thread_updates: BTreeMap::new(),
             workflow: workflows::WorkflowState::default(),
             pending_new_prompt: None,
+            pending_open_tabs: BTreeSet::new(),
             composer_touched: false,
             view_cache: RefCell::new(crate::view::DocumentCache::default()),
             bot_timers: BTreeMap::new(),
@@ -235,6 +237,9 @@ impl App {
     }
 
     fn open(&mut self, key: &ThreadKey, fleet: &FleetState) -> Vec<Effect> {
+        if Self::summary(fleet, key).is_none() && fleet.thread(key).is_none() {
+            let _inserted = self.pending_open_tabs.insert(key.clone());
+        }
         let opened = self.tabs.open_or_focus(key);
         let mut effects = self.switched(fleet);
         if opened || fleet.thread(key).is_none() {
@@ -364,10 +369,17 @@ impl App {
                 self.geometry = geometry;
             }
             Msg::Refresh => {
+                self.pending_open_tabs
+                    .retain(|key| fleet.summary(key).is_none() && fleet.thread(key).is_none());
                 let active_before = self.active().cloned();
-                let removed = self.tabs.prune_missing(fleet);
+                let removed = if self.pending_open_tabs.is_empty() {
+                    self.tabs.prune_missing(fleet)
+                } else {
+                    self.prune_missing_tabs(fleet)
+                };
                 let mut effects = Vec::new();
                 for key in &removed {
+                    let _removed_pending = self.pending_open_tabs.remove(key);
                     self.steering.remove(key);
                     self.expanded.remove(key);
                     self.workflow.unread_clearing.remove(key);
@@ -455,6 +467,11 @@ impl App {
             | Msg::HistoryLoaded { .. }) => {
                 if let Some(effects) = self.dialog_results(msg, fleet) {
                     return effects;
+                }
+            }
+            Msg::OpenFailed { key, not_found } => {
+                if not_found {
+                    let _removed = self.pending_open_tabs.remove(&key);
                 }
             }
             Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {

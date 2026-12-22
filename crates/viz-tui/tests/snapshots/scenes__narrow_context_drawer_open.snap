@@ -27,7 +27,7 @@ expression: "scene(92, 30, Some(ctrl(']')))"
   I'm wiring the actor into the resolver and checking │ Status     Needs input           ┃
   ╭ Steer ────────────────────────────────────────────│ Harness    ✳  Claude Code        ┃
   │ ? Question waiting — press Alt+Q to answer        │ Presence   ● Ready               │
-  │  Question waiting — Alt+Q                         │ Probe      ✓ Ready               │
+  │  Answer the question above, or type a follow-up…  │ Probe      ✓ Ready               │
   │ claude · claude-opus-4 · high   Ready             │ Model      claude-opus-4         │
   ╰───────────────────────────────────────────────────│ Thinking   high                  │
                                                       │ Options    mode=code             │

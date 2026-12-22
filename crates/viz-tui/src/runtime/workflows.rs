@@ -4,7 +4,7 @@
 use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
-    EnvId, ThreadKey,
+    EnvId, FleetState, ThreadKey,
     protocol::{EntryId, GitTarget, Patch, methods},
 };
 
@@ -134,7 +134,11 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     pub(super) fn update_metadata(&mut self, key: ThreadKey, change: MetadataChange) {
         let fleet = self.fleet.clone();
-        self.spawn_job(None, async move {
+        let guard = JobGuard::Metadata {
+            key: key.clone(),
+            change: change.clone(),
+        };
+        self.spawn_job(Some(guard), async move {
             let (title, archived, unread) = match &change {
                 MetadataChange::Rename { title } => (Some(title.clone()), None, None),
                 MetadataChange::Archive => (None, Some(true), None),
@@ -284,6 +288,11 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::excessive_nesting,
+        reason = "history paging waits for both the client page and merged fleet publication"
+    )]
     pub(super) fn load_history(&mut self, key: ThreadKey, target: EntryId, entry_seq: i64) {
         let fleet = self.fleet.clone();
         let guard = JobGuard::History {
@@ -291,6 +300,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             target: target.clone(),
         };
         self.spawn_job(Some(guard), async move {
+            let mut state_rx = fleet.subscribe();
+            let client = fleet.client(&key.env);
             let mut previous_first = None;
             let mut pages = 0_usize;
             let outcome = loop {
@@ -306,7 +317,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     break Ok(HistoryOutcome::Found);
                 }
                 let first_seq = view.entries().first().map(|entry| entry.seq);
-                if !view.has_more_older() || first_seq.is_some_and(|seq| seq <= entry_seq) {
+                let has_more = view.has_more_older();
+                if !has_more || first_seq.is_some_and(|seq| seq <= entry_seq) {
                     break Ok(HistoryOutcome::Exhausted);
                 }
                 if previous_first.is_some_and(|previous| first_seq == Some(previous)) {
@@ -316,9 +328,46 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     break Ok(HistoryOutcome::PageLimit);
                 }
                 previous_first = first_seq;
-                match fleet.load_older(&key).await {
-                    Ok(true) => pages = pages.saturating_add(1),
-                    Ok(false) => break Ok(HistoryOutcome::Exhausted),
+                let client_before = client.as_ref().and_then(|client| {
+                    let state = client.snapshot();
+                    let view = state.workspace.thread(&key.id)?;
+                    Some((
+                        view.entries().first().map(|entry| entry.seq),
+                        view.has_more_older(),
+                        view.entries()
+                            .iter()
+                            .any(|entry| entry.id == target || entry.seq == entry_seq),
+                    ))
+                });
+                let loaded = fleet.load_older(&key).await;
+                let client_changed = client.as_ref().is_some_and(|client| {
+                    let state = client.snapshot();
+                    let Some(view) = state.workspace.thread(&key.id) else {
+                        return true;
+                    };
+                    client_before.is_none_or(|(first, more, found)| {
+                        view.entries().first().map(|entry| entry.seq) != first
+                            || view.has_more_older() != more
+                            || found
+                            || view
+                                .entries()
+                                .iter()
+                                .any(|entry| entry.id == target || entry.seq == entry_seq)
+                    })
+                });
+                if client_changed {
+                    let _refreshed = wait_for_fleet_page(
+                        &mut state_rx,
+                        &key,
+                        first_seq,
+                        has_more,
+                        &target,
+                        entry_seq,
+                    )
+                    .await;
+                }
+                match loaded {
+                    Ok(_has_more) => pages = pages.saturating_add(1),
                     Err(error) => break Err(error.to_string()),
                 }
             };
@@ -328,5 +377,41 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 outcome,
             })
         });
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "page-change predicate carries previous page cursor and target identity"
+)]
+async fn wait_for_fleet_page(
+    state_rx: &mut tokio::sync::watch::Receiver<std::sync::Arc<FleetState>>,
+    key: &ThreadKey,
+    previous_first: Option<i64>,
+    previous_has_more: bool,
+    target: &EntryId,
+    entry_seq: i64,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let state = state_rx.borrow_and_update().clone();
+        if let Some(view) = state.thread(key)
+            && (view.entries().first().map(|entry| entry.seq) != previous_first
+                || view.has_more_older() != previous_has_more
+                || view
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.id == *target || entry.seq == entry_seq))
+        {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(remaining, state_rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => return false,
+        }
     }
 }

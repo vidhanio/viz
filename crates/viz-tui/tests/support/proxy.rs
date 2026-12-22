@@ -31,6 +31,7 @@ pub enum ProxyMethod {
     Update,
     Answer,
     Attachment,
+    WaitTurn,
     Other,
 }
 
@@ -44,6 +45,7 @@ impl ProxyMethod {
             Request::ThreadUpdate(_) => Self::Update,
             Request::QuestionAnswer(_) => Self::Answer,
             Request::AttachmentGet(_) => Self::Attachment,
+            Request::ThreadWaitTurn(_) => Self::WaitTurn,
             _ => Self::Other,
         }
     }
@@ -56,6 +58,8 @@ pub struct ProxySpec {
     pub answer_failures: usize,
     pub attachment_failures: usize,
     pub update_failures: usize,
+    pub launch_failures: usize,
+    pub disconnect_next: Option<ProxyMethod>,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +69,8 @@ struct ProxyState {
     answer_failures: usize,
     attachment_failures: usize,
     update_failures: usize,
+    launch_failures: usize,
+    disconnect_next: Option<ProxyMethod>,
 }
 
 type Holds = Arc<Mutex<VecDeque<(ProxyMethod, watch::Receiver<bool>)>>>;
@@ -100,6 +106,8 @@ impl Proxy {
             answer_failures: spec.answer_failures,
             attachment_failures: spec.attachment_failures,
             update_failures: spec.update_failures,
+            launch_failures: spec.launch_failures,
+            disconnect_next: spec.disconnect_next,
         }));
         let accept_requests = Arc::clone(&requests);
         let accept_holds = Arc::clone(&holds);
@@ -200,6 +208,19 @@ async fn relay(
                     serde_json::from_slice::<WireMessage>(&payload)
                 {
                     requests.lock().expect("requests").push(request.clone());
+                    let method = ProxyMethod::of(&request);
+                    let disconnect = {
+                        let mut state = state.lock().expect("state");
+                        if state.disconnect_next == Some(method) {
+                            state.disconnect_next = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if disconnect {
+                        break;
+                    }
                     {
                         let mut state = state.lock().expect("state");
                         match &request {
@@ -210,6 +231,10 @@ async fn relay(
                             Request::ThreadLaunch(_) if state.drop_launch_ack => {
                                 state.drop_launch_ack = false;
                                 drop_response_id = Some(id);
+                            }
+                            Request::ThreadLaunch(_) if state.launch_failures > 0 => {
+                                state.launch_failures -= 1;
+                                forward = false;
                             }
                             Request::QuestionAnswer(_) if state.answer_failures > 0 => {
                                 state.answer_failures -= 1;
@@ -227,8 +252,7 @@ async fn relay(
                         }
                         drop(state);
                     }
-                    let method = ProxyMethod::of(&request);
-                    let request_gate = if forward {
+                    let request_gate = {
                         let mut request_holds = request_holds.lock().expect("request holds");
                         if request_holds
                             .front()
@@ -238,8 +262,6 @@ async fn relay(
                         } else {
                             None
                         }
-                    } else {
-                        None
                     };
                     let gate = {
                         let mut holds = holds.lock().expect("holds");
@@ -261,24 +283,31 @@ async fn relay(
                                     "injected attachment failure"
                                 } else if matches!(request, Request::ThreadUpdate(_)) {
                                     "injected update rejection"
+                                } else if matches!(request, Request::ThreadLaunch(_)) {
+                                    "injected launch failure"
                                 } else {
                                     "injected answer failure"
                                 },
                             )),
                         })
                         .expect("encode synthetic error");
-                        let _ignored = to_client_tx.send(error);
-                    }
-                    if forward {
                         if let Some(gate) = request_gate {
-                            let output = to_server_tx.clone();
+                            let output = to_client_tx.clone();
                             tokio::spawn(async move {
                                 wait_gate(gate).await;
-                                let _ignored = output.send(payload);
+                                let _ignored = output.send(error);
                             });
                         } else {
-                            let _ignored = to_server_tx.send(payload);
+                            let _ignored = to_client_tx.send(error);
                         }
+                    } else if let Some(gate) = request_gate {
+                        let output = to_server_tx.clone();
+                        tokio::spawn(async move {
+                            wait_gate(gate).await;
+                            let _ignored = output.send(payload);
+                        });
+                    } else {
+                        let _ignored = to_server_tx.send(payload);
                     }
                 }
             }

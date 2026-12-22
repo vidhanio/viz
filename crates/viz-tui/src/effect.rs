@@ -114,6 +114,11 @@ pub enum Effect {
     ClearDraft {
         key: ThreadKey,
     },
+    /// Persist a failed `/new <prompt>` into an environment's new-thread draft.
+    RecoverNewThreadDraft {
+        env: EnvId,
+        text: String,
+    },
     /// List repository worktrees for one workflow request.
     LoadWorktrees {
         request_id: u64,

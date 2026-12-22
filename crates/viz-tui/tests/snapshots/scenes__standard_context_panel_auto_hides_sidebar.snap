@@ -37,7 +37,7 @@ expression: after
   I'm wiring the actor into the resolver and checking the event loop.▌                              │ Options    mode=code     ┃
   ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮  │ Ctrl+P  /model  /thinking┃
   │ ? Question waiting — press Alt+Q to answer                                                   │  │ Cwd        /home/viz/    ┃
-  │  Question waiting — Alt+Q                                                                    │  │            work/viz      ┃
+  │  Answer the question above, or type a follow-up…                                             │  │            work/viz      ┃
   │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │  │ Worktree   /home/viz/    │
   ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  │            .local/state/ │
                                                                                                     │            viz/worktrees/│

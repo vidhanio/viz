@@ -95,6 +95,9 @@ impl App {
 
     pub(crate) fn save(&mut self) -> Vec<Effect> {
         let text = self.composer_text();
+        if text.is_empty() && self.command_base.is_some() {
+            return self.restore_after_local_command();
+        }
         let slash_single = text.starts_with('/') && !text.contains(['\n', '\r']);
         if !slash_single {
             self.command_base = None;
@@ -388,6 +391,10 @@ impl App {
             && let Some(parsed) = commands::parse(&text)
         {
             return self.run_local_command(parsed, fleet);
+        }
+        if self.command_base.is_some() && text != self.persisted_text {
+            self.notice = format!("unrecognized command {text:?} — press Esc to cancel");
+            return vec![];
         }
         let has_text = !text.trim().is_empty();
         let has_attachments = !self.draft_attachments.is_empty();

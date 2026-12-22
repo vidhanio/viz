@@ -127,4 +127,9 @@ pub enum Msg {
         target: EntryId,
         outcome: Result<HistoryOutcome, String>,
     },
+    /// Runtime-only notification that opening a tab failed.
+    OpenFailed {
+        key: ThreadKey,
+        not_found: bool,
+    },
 }

@@ -271,6 +271,7 @@ impl App {
             return vec![];
         }
         for closed_key in &closed {
+            let _removed_pending = self.pending_open_tabs.remove(closed_key);
             self.steering.remove(closed_key);
             self.expanded.remove(closed_key);
             self.workflow.unread_clearing.remove(closed_key);

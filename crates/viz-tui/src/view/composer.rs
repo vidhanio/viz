@@ -100,6 +100,7 @@ impl App {
         let busy = self.busy(fleet);
         let steering = self.active_steering(fleet);
         let question_waiting = self.question_waiting(fleet);
+        let question_pending = self.pending_question(fleet).is_some();
         let border = if busy { ink.steer } else { ink.border_control };
         let title = if steering {
             " ◆ Steering "
@@ -152,6 +153,8 @@ impl App {
             let placeholder = if self.active().is_none() {
                 "Start a thread — type a prompt and press Enter"
             } else if question_waiting {
+                "Answer the question above, or type a follow-up…"
+            } else if question_pending {
                 "Question waiting — Alt+Q"
             } else if busy {
                 "Steer the running turn…"

@@ -846,3 +846,154 @@ async fn discarded_pending_steer_does_not_overwrite_newer_draft() -> Result<()> 
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_tab_during_pending_steer_preserves_capture_without_restore() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let gate_dir = tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("gate");
+    let first_prompt = format!("steer-tool {}", gate.display());
+    let thread = daemon
+        .launch(&daemon.work.clone(), "SteerTabClose", Some(&first_prompt))
+        .await;
+    wait_until("steer tool open marker", || {
+        let marker = gate.with_extension("tool_open");
+        async move { marker.exists() }
+    })
+    .await;
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        130,
+        40,
+    );
+    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
+        .await;
+    app.type_text("tab close steer");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame.text.contains("◆ Steering") && !frame.text.contains("tab close steer")
+    })
+    .await;
+    daemon
+        .wait_thread(&thread, "live steering status", |detail| {
+            detail.summary.status == viz_app::protocol::ThreadStatus::Steering
+        })
+        .await;
+    app.key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    app.wait_frame(|frame| frame.text.contains("Start a thread"))
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(
+        !app.snapshot().contains("restored to draft"),
+        "closing a tab must not restore an unresolved steer"
+    );
+    assert_eq!(load_drafts(&client_config).text(&key), "");
+
+    let _written = fs::write(&gate, "go");
+    daemon
+        .wait_entry_text(&thread, "echo: tab close steer")
+        .await;
+    app.key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    app.wait_frame(|frame| frame.text.contains("Command palette"))
+        .await;
+    app.paste("SteerTabClose");
+    app.key(KeyCode::Enter);
+    let frame = app
+        .wait_frame(|frame| {
+            !frame.text.contains("Command palette") && frame.text.contains("SteerTabClose")
+        })
+        .await;
+    assert!(!frame.text.contains("restored to draft"));
+    assert_eq!(load_drafts(&client_config).text(&key), "");
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnecting_during_pending_steer_preserves_capture_without_restore() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let gate_dir = tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("gate");
+    let first_prompt = format!("steer-tool {}", gate.display());
+    let thread = daemon
+        .launch(&daemon.work.clone(), "SteerDisconnect", Some(&first_prompt))
+        .await;
+    wait_until("steer tool open marker", || {
+        let marker = gate.with_extension("tool_open");
+        async move { marker.exists() }
+    })
+    .await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(
+        &daemon.socket,
+        root.path(),
+        ProxySpec {
+            disconnect_next: Some(ProxyMethod::WaitTurn),
+            ..ProxySpec::default()
+        },
+    );
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        130,
+        40,
+    );
+    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
+        .await;
+    app.type_text("disconnect steer");
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadWaitTurn(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steer watcher reached proxy before disconnect");
+    daemon
+        .wait_thread(&thread, "live steering status", |detail| {
+            detail.summary.status == viz_app::protocol::ThreadStatus::Steering
+        })
+        .await;
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        !app.snapshot().contains("restored to draft"),
+        "a transient disconnect must not restore an unresolved steer"
+    );
+    assert_eq!(load_drafts(&client_config).text(&key), "");
+
+    let _written = fs::write(&gate, "go");
+    daemon
+        .wait_entry_text(&thread, "echo: disconnect steer")
+        .await;
+    app.wait_frame(|frame| frame.text.contains("echo: disconnect steer"))
+        .await;
+    assert!(!app.snapshot().contains("restored to draft"));
+    assert_eq!(load_drafts(&client_config).text(&key), "");
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
