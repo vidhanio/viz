@@ -6,12 +6,12 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
     DraftTarget, EnvId, ThreadKey,
-    protocol::{AttachmentInput, FileEntry, SendOutcome, ThreadId, TurnId, methods},
+    protocol::{AttachmentInput, FileEntry, SendOutcome, ThreadId, TurnId, WaitOutcome, methods},
 };
 use viz_client::Error as ClientError;
 
 use super::{
-    PendingSteerCapture, Runtime, SteerResolution,
+    PendingSteerCapture, Runtime,
     startup::{is_connected, launch_target},
 };
 use crate::{
@@ -65,8 +65,7 @@ pub(super) enum Done {
     Steer {
         key: ThreadKey,
         turn_id: TurnId,
-        resolution: SteerResolution,
-        rewatch: bool,
+        outcome: Result<WaitOutcome, ClientError>,
     },
 }
 
@@ -305,8 +304,6 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                             turn_id: turn_id.clone(),
                             text: prompt,
                             attachments,
-                            watcher_active: true,
-                            rewatch_on_reconnect: false,
                         },
                     );
                     self.spawn_steer_watcher(key.clone(), turn_id);
@@ -370,9 +367,8 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             Done::Steer {
                 key,
                 turn_id,
-                resolution,
-                rewatch,
-            } => self.complete_steer(&key, &turn_id, resolution, rewatch),
+                outcome,
+            } => self.complete_steer(&key, &turn_id, outcome),
         }
         Ok(())
     }

@@ -501,17 +501,6 @@ impl Drafts {
         }
         matches
     }
-
-    /// Text of `env`'s new-thread draft, or `""`.
-    #[must_use]
-    pub fn new_text(&self, env: &EnvId) -> &str {
-        self.text(&DraftTarget::New(env.clone()))
-    }
-
-    /// Replaces `env`'s new-thread draft text, bumping its revision.
-    pub fn set_new_text(&mut self, env: &EnvId, text: impl Into<String>) -> u64 {
-        self.set_text(&DraftTarget::New(env.clone()), text)
-    }
 }
 
 #[cfg(test)]

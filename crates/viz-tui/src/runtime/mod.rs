@@ -23,10 +23,10 @@ use futures_util::{Stream, StreamExt as _};
 use ratatui::{Terminal, backend::Backend};
 use tokio::task::{Id, JoinError, JoinSet};
 use viz_app::{
-    DraftTarget, Drafts, EnvId, EnvState, FleetState, ThreadKey,
+    DraftTarget, Drafts, EnvId, ThreadKey,
     protocol::{AttachmentInput, ThreadId, TurnId},
 };
-use viz_client::{FleetClient, ThreadView};
+use viz_client::FleetClient;
 use viz_config::StateRoot;
 
 pub use self::startup::{run, run_with, run_with_images};
@@ -86,14 +86,6 @@ struct PendingSteerCapture {
     turn_id: TurnId,
     text: String,
     attachments: Vec<AttachmentInput>,
-    watcher_active: bool,
-    rewatch_on_reconnect: bool,
-}
-
-pub enum SteerResolution {
-    Materialized,
-    Discarded,
-    Undecided,
 }
 
 enum LoopEvent {
@@ -174,15 +166,6 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         let _handle = self.jobs.spawn(future);
     }
 
-    /// Temporary bridge for the untouched `recovery.rs` call site, deleted
-    /// together with `recovery.rs`.
-    pub(super) fn spawn_job<F>(&mut self, _guard: Option<()>, future: F)
-    where
-        F: Future<Output = Done> + Send + 'static,
-    {
-        self.spawn(future);
-    }
-
     pub(super) fn startup(
         &mut self,
         env: EnvId,
@@ -256,7 +239,6 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         loop {
             if dirty {
                 let state = changes.borrow_and_update().clone();
-                self.reconcile_pending_steers(&state);
                 let effects = self.app.reduce(Msg::Refresh, &state);
                 if self.apply_effects(effects)? || self.handle_pending_editor().await? {
                     break;
@@ -373,40 +355,19 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             .resize(ratatui::layout::Rect::new(0, 0, area.width, area.height))
     }
 
-    fn reconcile_pending_steers(&mut self, state: &FleetState) {
-        let keys = self.pending_steers.keys().cloned().collect::<Vec<_>>();
-        let mut rewatch = Vec::new();
-        for key in keys {
-            let Some(capture) = self.pending_steers.get(&key) else {
-                continue;
-            };
-            if state
-                .thread(&key)
-                .is_some_and(|view| steer_turn_observed(view, &capture.turn_id))
-            {
-                let _removed = self.pending_steers.remove(&key);
-                continue;
-            }
-            let connected = state.env(&key.env).is_some_and(EnvState::is_connected);
-            if connected && capture.rewatch_on_reconnect && !capture.watcher_active {
-                let turn_id = capture.turn_id.clone();
-                if let Some(capture) = self.pending_steers.get_mut(&key) {
-                    capture.rewatch_on_reconnect = false;
-                    capture.watcher_active = true;
-                }
-                rewatch.push((key, turn_id));
-            }
-        }
-        for (key, turn_id) in rewatch {
-            self.spawn_steer_watcher(key, turn_id);
-        }
-    }
-
-    fn recover_steer(&mut self, key: &ThreadKey, capture: PendingSteerCapture) {
+    fn recover_steer(
+        &mut self,
+        key: &ThreadKey,
+        capture: PendingSteerCapture,
+        error: Option<&str>,
+    ) {
         let target = DraftTarget::Thread(key.clone());
         if self.drafts.has_draft(&target) {
             if self.app.active() == Some(key) {
-                self.app.notice = "steer was not applied — newer draft kept".into();
+                self.app.notice = error.map_or_else(
+                    || "steer was not applied — newer draft kept".into(),
+                    |error| format!("steer was not applied ({error}) — newer draft kept"),
+                );
             }
             return;
         }
@@ -418,21 +379,11 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         if self.app.active() == Some(key) {
             self.restore();
         }
-        self.app.notice = "steer was not applied — prompt restored to draft".into();
+        self.app.notice = error.map_or_else(
+            || "steer was not applied — prompt restored to draft".into(),
+            |error| format!("steer was not applied ({error}) — prompt restored to draft"),
+        );
     }
-}
-
-pub fn steer_turn_observed(view: &ThreadView, turn_id: &TurnId) -> bool {
-    view.turns().iter().any(|turn| &turn.id == turn_id)
-        || view
-            .entries()
-            .iter()
-            .any(|entry| entry.turn_id.as_ref() == Some(turn_id))
-        || view
-            .detail()
-            .running_turn
-            .as_ref()
-            .is_some_and(|running| &running.id == turn_id)
 }
 
 fn is_ignored_event(event: &Event) -> bool {

@@ -63,6 +63,16 @@ impl TestDaemon {
         Self::start_configured(environment, "", true).await
     }
 
+    pub async fn start_with_echo_env(environment: &str, env: &[(&str, &Path)]) -> Self {
+        let mut extra = String::from("[server.harnesses.echo.env]\n");
+        for (name, path) in env {
+            let path =
+                serde_json::to_string(path.to_str().expect("harness env path")).expect("path");
+            let _written = writeln!(extra, "{name} = {{ file = {path} }}");
+        }
+        Self::start_configured(environment, &extra, false).await
+    }
+
     async fn start_configured(environment: &str, extra_toml: &str, with_codex: bool) -> Self {
         let dir = SandboxDir::ephemeral().expect("sandbox");
         let work = dir.work_dir();
@@ -218,6 +228,13 @@ impl TestDaemon {
             .await
             .expect("workspace snapshot")
             .harnesses
+    }
+
+    pub async fn refresh_harnesses(&self) -> Vec<viz_app::protocol::HarnessInfo> {
+        self.client
+            .call(methods::HarnessesRefresh)
+            .await
+            .expect("refresh harnesses")
     }
 
     pub async fn wait_thread<F>(&self, id: &ThreadId, label: &str, condition: F) -> ThreadDetail
