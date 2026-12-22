@@ -183,11 +183,11 @@ impl App {
     ) -> Vec<Effect> {
         message.clone_into(&mut self.notice);
         self.tabs.resolve_pending(key);
-        let mut effects = vec![Effect::ClearDraft { key: key.clone() }];
         if self.tabs.contains(key) {
-            effects.extend(self.close_tab_by_key(key, fleet));
+            self.close_tab_by_key(key, fleet)
+        } else {
+            Vec::new()
         }
-        effects
     }
 
     pub(crate) fn search_results(
