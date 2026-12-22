@@ -11,7 +11,7 @@ pub enum Command {
 
 /// What to run, and where.
 pub struct Spec {
-    pub argv: Vec<str>
+    pub harness: viz.config.Harness
     pub cwd: str
     pub origin: acp.Origin
     pub prompt: str
@@ -34,10 +34,11 @@ priv const READ_SLICE_NS: u64 = 20_000_000
 
 /// Runs one turn and returns why the harness stopped.
 pub fn run(spec: Spec) -> acp.StopReason
-    needs { Owner, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+    needs { Owner, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
-    let command = std.sys.argv_command(spec.argv)
+    let command = std.sys.argv_command(spec.harness.command)
     std.sys.in_dir(mut command, spec.cwd)
+    command.env = .Some(environment(spec.harness))
     let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(command, options)?
     defer std.sys.IoChild.abort(move child)
@@ -60,6 +61,16 @@ pub fn run(spec: Spec) -> acp.StopReason
         }
         input.consume(at)
     }
+}
+
+/// The daemon's own environment with the harness's settings over it.
+priv fn environment(harness: viz.config.Harness) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if !harness.env.contains_str(name) { all.push("$name=$value") }
+    }
+    for (name, value) in harness.env.entries() { all.push("$name=${value.expose()}") }
+    all
 }
 
 priv fn apply(mut client: acp.Client, command: Command) fails { acp.Error } {

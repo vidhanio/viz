@@ -1,0 +1,22 @@
+namespace viz.daemon
+
+/// Finds repositories with git and keeps new worktrees under `dir`.
+layer GitPlaces(dir: str): viz.workspace.Places needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn find(from: str, branch: Option<str>) -> viz.workspace.Place fails { viz.workspace.NoPlace } {
+        try {
+            if branch is .Some(name) {
+                let made = viz.git.add_worktree(dir, from, name)?
+                return viz.workspace.Place { repo: made.root, cwd: made.path }
+            }
+            viz.workspace.Place { repo: viz.git.main_root(from)? ?? from.clone(), cwd: from.clone() }
+        } catch {
+            std.sys.IoError { kind, path } => fail viz.workspace.NoPlace { why: "$path: ${kind.message()}" }
+            viz.git.Error.OutsideRepository => fail viz.workspace.NoPlace { why: "$from is not in a Git repository" }
+            viz.git.Error.BranchCheckedOut => fail viz.workspace.NoPlace { why: "that branch is already checked out" }
+            viz.git.Error.WorktreeExists => fail viz.workspace.NoPlace { why: "that branch already has a worktree" }
+            viz.git.Error.InvalidBranch => fail viz.workspace.NoPlace { why: "that isn't a valid branch name" }
+            viz.git.Error.Git { stderr } => fail viz.workspace.NoPlace { why: stderr }
+            viz.git.Error.InvalidOutput { what } => fail viz.workspace.NoPlace { why: "$what printed something unexpected" }
+        }
+    }
+}

@@ -14,11 +14,11 @@ pub fn threads(socket: str)
     }
 }
 
-pub fn create(socket: str, cwd: str, harness: str, title: str)
+pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<str>, title: str)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
     fails { viz.client.Error, std.sys.IoError, Refused }
 {
-    let reply = viz.client.ask(socket, .Create { cwd: cwd.clone(), harness: harness.clone(), title: title.clone() })?
+    let reply = viz.client.ask(socket, .Create { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone() })?
     match reply {
         .Created { thread } => print("$thread")?
         _ => accepted(reply)?

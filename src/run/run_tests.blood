@@ -11,7 +11,10 @@ eval "$1"
 "#
 
 priv fn harness(script: str) -> Spec {
-    Spec { argv: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], cwd: "/", origin: .New, prompt: "go" }
+    let env: Map<str, std.Redacted<str>> = Map.new()
+    env.insert("VIZ_TEST_SECRET", std.Redacted.new("hush"))
+    let harness = viz.config.Harness { command: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], env }
+    Spec { harness, cwd: "/", origin: .New, prompt: "go" }
 }
 
 priv struct Heard { said: Vec<str>, cancelling: bool }
@@ -33,7 +36,7 @@ priv layer Listener(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_on: st
 
 /// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
 priv fn play(script: str, cancel_on: str) -> (acp.StopReason, Vec<str>)
-    needs { std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+    needs { std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
     let heard = std.sync.Shared.new_mutex(Heard { said: [], cancelling: false })
     defer std.sync.Shared.release_mutex(move heard)
@@ -56,6 +59,13 @@ test "a turn delivers its events in order and returns why it ended" {
         let (reason, said) = play(r#"say one; say two; end end_turn"#, "")?
         assert reason is .EndTurn
         assert said == ["one", "two"]
+    }
+}
+
+test "a harness gets its settings on top of the daemon's environment" {
+    provide { std.sys.Host } {
+        let (_, said) = play(r#"say "$VIZ_TEST_SECRET ${PATH:+path}"; end end_turn"#, "")?
+        assert said == ["hush path"]
     }
 }
 

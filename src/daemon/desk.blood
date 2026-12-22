@@ -25,8 +25,8 @@ priv struct State {
     told_at: u64
 }
 
-priv fn State.shared(harnesses: Vec<viz.workspace.Harness>) -> std.sync.Shared<std.sync.Mutex<State>> {
-    std.sync.Shared.new_mutex(State { workspace: viz.workspace.Workspace.new(harnesses.clone()), sent: 0, told_at: 0 })
+priv fn State.shared(config: viz.config.Config) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State { workspace: viz.workspace.Workspace.new(config.harnesses, config.default_harness), sent: 0, told_at: 0 })
 }
 
 priv fn new_starts() -> std.sync.Channel<viz.workspace.Start> { std.sync.Channel.unbounded<viz.workspace.Start>() }
@@ -34,10 +34,10 @@ priv fn new_starts() -> std.sync.Channel<viz.workspace.Start> { std.sync.Channel
 priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.sync.Channel.release(move starts) }
 
 /// Clients hear through `server`.
-layer OpenDesk(harnesses: Vec<viz.workspace.Harness>, server: http.ServerHandle): Desk
-    needs { sql.Db, std.sys.Clock, http.SseHub }
+layer OpenDesk(config: viz.config.Config, server: http.ServerHandle): Desk
+    needs { sql.Db, std.sys.Clock, http.SseHub, viz.workspace.Places }
 {
-    let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(harnesses)
+    let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config)
     let starts: std.sync.Channel<viz.workspace.Start> = new_starts()
     defer end_starts(move starts)
 

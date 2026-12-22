@@ -3,13 +3,21 @@ namespace viz.workspace
 /// Every running turn, and the rules for what clients may ask of them. It does no process or socket
 /// work itself: it leaves turns to start, commands for running turns, and updates for clients.
 pub struct Workspace {
-    harnesses: Vec<Harness>
+    harnesses: Map<str, viz.config.Harness>
+    default_harness: Option<str>
     live: Vec<Live>
     starts: Vec<Start>
     updates: Vec<viz.protocol.Update>
 }
 
-pub struct Harness { pub name: str, pub command: Vec<str> }
+/// Where a thread works.
+pub struct Place { pub repo: str, pub cwd: str }
+
+/// Finds the place for a new thread, making a worktree if it asked for a branch of its own.
+pub service Places { fn find(dir: str, branch: Option<str>) -> Place fails { NoPlace } }
+
+@derive(Eq, Show)
+pub struct NoPlace { pub why: str }
 
 /// A turn to run.
 pub struct Start { pub turn: i64, pub spec: viz.run.Spec }
@@ -32,8 +40,8 @@ priv struct Live {
 
 priv struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
 
-pub fn Workspace.new(move harnesses: Vec<Harness>) -> Workspace {
-    Workspace { harnesses, live: [], starts: [], updates: [] }
+pub fn Workspace.new(harnesses: Map<str, viz.config.Harness>, default_harness: Option<str>) -> Workspace {
+    Workspace { harnesses: harnesses.clone(), default_harness: default_harness.clone(), live: [], starts: [], updates: [] }
 }
 
 pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut w.starts) }
@@ -56,11 +64,11 @@ pub fn Workspace.take_updates(mut w: Workspace) -> Vec<viz.protocol.Update> {
 }
 
 pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: i64) -> viz.protocol.Reply
-    needs { sql.Db } fails { sql.Error }
+    needs { sql.Db, Places } fails { sql.Error }
 {
     match request {
         .Threads => .Threads { threads: viz.store.threads()? }
-        .Create { cwd, harness, title } => w.create(cwd, harness, title, now)?
+        .Create { dir, branch, harness, title } => w.create(dir, branch, harness, title, now)?
         .Open { thread } => w.open(thread)?
         .Send { thread, prompt, interrupt } => w.send(thread, prompt, interrupt, now)?
         .Stop { thread } => {
@@ -142,12 +150,16 @@ priv fn Workspace.find_turn(w: Workspace, turn: i64) -> Option<u64> {
     .None
 }
 
-priv fn Workspace.create(mut w: Workspace, cwd: str, harness: str, title: str, now: i64) -> viz.protocol.Reply
-    needs { sql.Db } fails { sql.Error }
+priv fn Workspace.create(mut w: Workspace, dir: str, branch: Option<str>, wanted: Option<str>, title: str, now: i64) -> viz.protocol.Reply
+    needs { sql.Db, Places } fails { sql.Error }
 {
-    if w.command(harness) is .None { return refused("no harness is called $harness") }
+    let .Some(harness) = if wanted is .Some { wanted.clone() } else { w.default_harness.clone() } else {
+        return refused("say which harness to use, or set default_harness")
+    }
+    if !w.harnesses.contains_str(harness) { return refused("no harness is called $harness") }
+    let place = Places.find(dir, branch) catch { NoPlace { why } => return refused(why) }
     let id = viz.store.create_thread(viz.store.NewThread {
-        title: title.clone(), repo: cwd.clone(), cwd: cwd.clone(), harness: harness.clone(),
+        title: title.clone(), repo: place.repo.clone(), cwd: place.cwd.clone(), harness,
     }, now)?
     w.thread_changed(id)?
     .Created { thread: id }
@@ -185,7 +197,7 @@ priv fn Workspace.start(mut w: Workspace, id: i64, prompt: str, now: i64) -> viz
     needs { sql.Db } fails { sql.Error }
 {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
-    let .Some(argv) = w.command(thread.harness) else { return refused("no harness is called ${thread.harness}") }
+    let harness = w.harnesses.get_str(thread.harness) catch { _ => return refused("no harness is called ${thread.harness}") }
     let turn = try { viz.store.start_turn(id, prompt, .None, now)? } catch {
         viz.store.Busy {} => return refused("the thread is busy")
         _ => ?
@@ -200,14 +212,9 @@ priv fn Workspace.start(mut w: Workspace, id: i64, prompt: str, now: i64) -> viz
         thread: id, turn, lane, transcript: viz.transcript.Transcript.new(),
         unsaved: .None, touched: [], questions: [], commands: [], next_question: 1,
     })
-    w.starts.push(Start { turn, spec: viz.run.Spec { argv, cwd: thread.cwd.clone(), origin, prompt: prompt.clone() } })
+    w.starts.push(Start { turn, spec: viz.run.Spec { harness, cwd: thread.cwd.clone(), origin, prompt: prompt.clone() } })
     w.turn_changed(id)?
     .Done
-}
-
-priv fn Workspace.command(w: Workspace, harness: str) -> Option<Vec<str>> {
-    for h in w.harnesses { if h.name == harness { return .Some(h.command.clone()) } }
-    .None
 }
 
 priv fn Workspace.tell_stop(mut w: Workspace, i: u64, order: Option<Order>) {

@@ -71,6 +71,8 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `fork` only borrows, only `Shareable` values, and only from things that outlive the scope. Data made inside a loop can't
   enter a task: send it through a `Channel` the task already borrows.
 - Bare channels and wakers can be captured. A linear struct wrapping them was refused.
+- Tasks can't read the live environment (`worker_violation` about an `extern service`). Provide `std.sys.Env.Fixed` with a
+  `snapshot()` around them.
 - A `fork` body may raise at most one error type.
 - `wait_any` polls every millisecond when a descriptor is in the list. `Poller.waker` wakes a poller with no polling.
 - `IoChild` lends no descriptor, so a run reads its harness in 20 ms slices.
