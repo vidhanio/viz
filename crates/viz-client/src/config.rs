@@ -38,7 +38,7 @@ impl ClientConfig {
     pub fn endpoints(
         config: Option<&Path>,
     ) -> Result<Vec<ConfiguredEndpoint>, ResolveEndpointError> {
-        Endpoint::resolve_all(config)
+        Ok(deduplicate_local_endpoints(Endpoint::resolve_all(config)?))
     }
 
     /// Resolves the explicit environment, then `default_env`, then this
@@ -60,10 +60,15 @@ impl ClientConfig {
         };
         let id =
             EnvId::parse(name).map_err(|_error| ResolveEndpointError::Unknown(name.to_owned()))?;
-        endpoints
-            .into_iter()
-            .find(|target| target.id == id)
-            .ok_or_else(|| ResolveEndpointError::Unknown(name.to_owned()))
+        if let Some(target) = endpoints.iter().find(|target| target.id == id) {
+            return Ok(target.clone());
+        }
+        if id == EnvId::local()
+            && let Some(local) = endpoints.iter().find(|target| target.local)
+        {
+            return Ok(local.clone());
+        }
+        Err(ResolveEndpointError::Unknown(name.to_owned()))
     }
 
     /// Resolves explicit `--on` first, then this `[client]` table's
@@ -113,6 +118,45 @@ impl ClientConfig {
             .map(|(id, harness)| (id, harness.name))
             .collect())
     }
+}
+
+/// Collapses duplicate connections to this machine's daemon. When an explicit
+/// `[environments.<name>]` resolves to the same local socket as the implicit
+/// `"local"` entry, the configured name wins so clients never dial the same
+/// daemon twice and duplicate every thread, bot, and repository.
+pub(crate) fn deduplicate_local_endpoints(
+    endpoints: Vec<ConfiguredEndpoint>,
+) -> Vec<ConfiguredEndpoint> {
+    let Some(local) = endpoints
+        .iter()
+        .position(|target| target.id == EnvId::local())
+    else {
+        return endpoints;
+    };
+    let local_endpoint = endpoints[local].endpoint.clone();
+    let Some(explicit) = endpoints
+        .iter()
+        .enumerate()
+        .find(|(index, target)| *index != local && target.endpoint == local_endpoint)
+        .map(|(index, _)| index)
+    else {
+        return endpoints;
+    };
+    let mut preferred = endpoints[explicit].clone();
+    preferred.local = true;
+    let capacity = endpoints.len().saturating_sub(1);
+    let mut deduped = Vec::with_capacity(capacity);
+    deduped.push(preferred);
+    for (index, target) in endpoints.into_iter().enumerate() {
+        if index == explicit || target.id == EnvId::local() {
+            continue;
+        }
+        if target.endpoint == local_endpoint {
+            continue;
+        }
+        deduped.push(target);
+    }
+    deduped
 }
 
 /// A negotiated one-shot RPC connection plus the resolved target it used.

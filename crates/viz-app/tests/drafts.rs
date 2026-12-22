@@ -207,9 +207,9 @@ fn submission_converts_to_prompt_submission_and_new_slots_ack_by_revision() {
 #[test]
 fn drafts_persist_atomically_as_json_and_round_trip() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let path = directory.path().join("client").join("drafts.json");
+    let path = directory.path().join("client").join("drafts");
     let state = StateRoot::new(Some(directory.path().to_owned())).expect("state root");
-    assert_eq!(Drafts::path_for(&state), state.client().join("drafts.json"));
+    assert_eq!(Drafts::path_for(&state), state.client().join("drafts"));
 
     let mut drafts = Drafts::new();
     let local_key = key("local", 1);
@@ -220,9 +220,25 @@ fn drafts_persist_atomically_as_json_and_round_trip() {
     let _new_rev = drafts.set_new_text(&EnvId::local(), "new thread draft");
     let _new_attach = drafts.add_new_attachment(&EnvId::local(), attachment("new-note.txt"));
     drafts.save_to(&path).expect("save drafts");
-    let bytes = std::fs::read(&path).expect("drafts file exists");
-    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
-    assert!(json.get("drafts").is_some());
+    assert!(!path.join("drafts.json").exists());
+    let draft_files: Vec<_> = std::fs::read_dir(&path)
+        .expect("drafts directory")
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(draft_files.len(), 3, "one JSON file per draft");
+    let blobs: Vec<_> = std::fs::read_dir(path.join("blobs"))
+        .expect("blobs directory")
+        .flatten()
+        .collect();
+    assert_eq!(blobs.len(), 1, "identical payloads share one blob");
+    for file in &draft_files {
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file.path()).expect("draft file"))
+                .expect("valid JSON");
+        assert!(json.get("kind").is_some());
+        assert!(json.get("text").is_some());
+    }
 
     let loaded = Drafts::load_from(&path).expect("load drafts");
     assert_eq!(loaded.text(&local_key), "local draft");
@@ -237,15 +253,16 @@ fn drafts_persist_atomically_as_json_and_round_trip() {
     assert_eq!(loaded_via_state.len(), 2);
     assert_eq!(loaded_via_state.text(&local_key), "local draft");
 
-    let missing = Drafts::load_from(directory.path().join("missing.json")).expect("missing is ok");
+    let missing = Drafts::load_from(directory.path().join("missing")).expect("missing is ok");
     assert!(missing.is_empty());
 }
 
 #[test]
 fn invalid_draft_json_reports_parse_error_without_panicking() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let path = directory.path().join("drafts.json");
-    std::fs::write(&path, "{not json").expect("write invalid json");
+    let path = directory.path().join("drafts");
+    std::fs::create_dir_all(&path).expect("drafts dir");
+    std::fs::write(path.join("thread-local-broken.json"), "{not json").expect("write invalid json");
     let error = Drafts::load_from(&path).expect_err("invalid json fails");
     assert!(matches!(error, DraftsError::Parse { .. }));
 }
@@ -256,22 +273,25 @@ fn failed_save_preserves_existing_draft_file() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let directory = tempfile::tempdir().expect("tempdir");
-    let folder = directory.path().join("client");
-    std::fs::create_dir_all(&folder).expect("client dir");
-    let path = folder.join("drafts.json");
+    let path = directory.path().join("client").join("drafts");
     let mut drafts = Drafts::new();
     let thread = key("local", 1);
     let _revision = drafts.set_text(&thread, "keep me");
     drafts.save_to(&path).expect("initial save");
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500))
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500))
         .expect("read-only folder");
     let _next = drafts.set_text(&thread, "lost update");
     let failed = drafts.save_to(&path);
-    let existing = std::fs::read_to_string(&path).ok();
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+    let existing = std::fs::read_dir(&path).ok().map(|entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .count()
+    });
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
         .expect("restore folder");
     assert!(failed.is_err());
-    assert!(existing.is_some());
+    assert_eq!(existing, Some(1));
     let loaded = Drafts::load_from(&path).expect("preserved file loads");
     assert_eq!(loaded.text(&thread), "keep me");
 }
@@ -313,7 +333,7 @@ fn clear_removes_attachment_only_and_mixed_drafts_and_new_attachment_apis_match(
     assert!(drafts.clear(&thread));
 
     let directory = tempfile::tempdir().expect("tempdir");
-    let path = directory.path().join("drafts.json");
+    let path = directory.path().join("drafts");
     drafts.save_to(&path).expect("save cleared drafts");
     let loaded = Drafts::load_from(&path).expect("load cleared drafts");
     assert!(!loaded.is_dirty(&thread));
@@ -357,4 +377,122 @@ fn clear_removes_attachment_only_and_mixed_drafts_and_new_attachment_apis_match(
     assert_eq!(drafts.new_text(&env), "mixed new");
     let cleared_new = drafts.clear_new(&env);
     assert!(cleared_new);
+}
+
+#[test]
+fn concurrent_instances_preserve_each_others_drafts() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = StateRoot::new(Some(directory.path().to_owned())).expect("state root");
+    let thread_x = key("local", 10);
+    let thread_y = key("local", 11);
+    let thread_z = key("local", 12);
+    let mut process_a = Drafts::load(&state).expect("load a");
+    let mut process_b = Drafts::load(&state).expect("load b");
+    let revision = process_a.set_text(&thread_x, "from process a");
+    process_a.save(&state).expect("save a");
+
+    let _revision = process_b.set_text(&thread_y, "from process b");
+    process_b.save(&state).expect("save b");
+    let loaded = Drafts::load(&state).expect("load merged");
+    assert_eq!(loaded.text(&thread_x), "from process a");
+    assert_eq!(loaded.text(&thread_y), "from process b");
+
+    let mut process_c = Drafts::load(&state).expect("load c");
+    assert_eq!(process_c.text(&thread_x), "from process a");
+    let _revision = process_c.set_text(&thread_z, "from process c");
+    process_c.save(&state).expect("save c");
+    let loaded = Drafts::load(&state).expect("load all");
+    assert_eq!(loaded.text(&thread_x), "from process a");
+    assert_eq!(loaded.text(&thread_y), "from process b");
+    assert_eq!(loaded.text(&thread_z), "from process c");
+
+    let mut process_d = Drafts::load(&state).expect("load d");
+    let _edited = process_d.set_text(&thread_x, "a again");
+    let _attached = process_d.add_attachment(&thread_x, attachment("x.txt"));
+    process_d.save(&state).expect("save d");
+    let mut process_e = Drafts::load(&state).expect("load e");
+    let _cleared = process_e.clear(&thread_y);
+    process_e.save(&state).expect("save e");
+    let loaded = Drafts::load(&state).expect("load final");
+    assert_eq!(loaded.text(&thread_x), "a again");
+    assert_eq!(loaded.attachments(&thread_x).len(), 1);
+    assert_eq!(loaded.text(&thread_y), "");
+    assert_eq!(loaded.text(&thread_z), "from process c");
+    assert!(
+        loaded
+            .revision(&thread_x)
+            .is_some_and(|current| current > revision),
+        "revisions stay monotonic"
+    );
+}
+
+#[test]
+fn text_edits_do_not_rewrite_attachment_blobs() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = StateRoot::new(Some(directory.path().to_owned())).expect("state root");
+    let thread = key("local", 20);
+    let payload = "A".repeat(64 * 1024);
+    let mut drafts = Drafts::new();
+    let _text = drafts.set_text(&thread, "before");
+    let _attached = drafts.add_attachment(
+        &thread,
+        AttachmentInput {
+            name: "large.bin".into(),
+            mime: "application/octet-stream".into(),
+            data_base64: payload.clone(),
+        },
+    );
+    drafts.save(&state).expect("save attachment");
+    let drafts_root = Drafts::path_for(&state);
+    let xml_blobs: Vec<_> = std::fs::read_dir(drafts_root.join("blobs"))
+        .expect("blobs")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(xml_blobs.len(), 1);
+    let blob = &xml_blobs[0];
+    let before = std::fs::metadata(blob)
+        .and_then(|meta| meta.modified())
+        .expect("blob mtime");
+    let mut draft_files: Vec<_> = std::fs::read_dir(&drafts_root)
+        .expect("drafts")
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .map(|entry| entry.path())
+        .collect();
+    draft_files.sort();
+    let draft_json = std::fs::read_to_string(&draft_files[0]).expect("draft json");
+    assert!(
+        !draft_json.contains(&payload),
+        "draft JSON must reference blobs instead of embedding attachment payloads"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let _edited = drafts.set_text(&thread, "after");
+    drafts.save(&state).expect("save edit");
+    let after = std::fs::metadata(blob)
+        .and_then(|meta| meta.modified())
+        .expect("blob mtime");
+    assert_eq!(
+        before, after,
+        "editing text must not rewrite attachment blobs"
+    );
+
+    let loaded = Drafts::load(&state).expect("load");
+    assert_eq!(loaded.text(&thread), "after");
+    assert_eq!(loaded.attachments(&thread).len(), 1);
+    assert_eq!(loaded.attachments(&thread)[0].data_base64, payload);
+}
+
+#[test]
+fn identical_text_does_not_bump_draft_or_new_revision() {
+    let mut drafts = Drafts::new();
+    let thread = key("local", 30);
+    let revision = drafts.set_text(&thread, "stable");
+    assert_eq!(drafts.set_text(&thread, "stable"), revision);
+    assert_eq!(drafts.revision(&thread), Some(revision));
+    let env = EnvId::local();
+    let new_revision = drafts.set_new_text(&env, "stable new");
+    assert_eq!(drafts.set_new_text(&env, "stable new"), new_revision);
+    assert_eq!(drafts.new_revision(&env), Some(new_revision));
 }

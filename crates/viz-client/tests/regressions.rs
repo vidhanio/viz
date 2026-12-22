@@ -6,8 +6,8 @@ mod support;
 use std::time::Duration;
 
 use support::{
-    ServerData, TestServer, fast_options, sample_detail, sample_entry, sample_snapshot,
-    sample_thread, sample_turn, wait_for,
+    ServerData, TestServer, fast_options, sample_detail, sample_entry, sample_harness,
+    sample_snapshot, sample_thread, sample_turn, wait_for,
 };
 use tokio::sync::{mpsc, watch};
 use viz_client::{
@@ -274,6 +274,270 @@ async fn stale_buffered_summary_does_not_regress_fresh_baseline() {
     assert_eq!(summary.title, "Fresh");
     assert_eq!(summary.updated_at, 2_000);
     assert_eq!(summary.status, ThreadStatus::Idle);
+}
+
+#[tokio::test]
+async fn equal_timestamp_stale_working_summary_does_not_override_fresh_idle_baseline() {
+    let thread_id = ThreadId::new();
+    let mut fresh = sample_thread(thread_id.clone(), "Fresh");
+    fresh.updated_at = 2_000;
+    fresh.status = ThreadStatus::Idle;
+    let mut data = ServerData::new(fresh.clone());
+    data.thread_mut(&thread_id).detail = sample_detail(fresh.clone());
+    let (gate_tx, gate_rx) = watch::channel(false);
+    data.push_subscribe_gate(gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    let _ = drain_requests(&mut log_rx);
+    let open_client = client.clone();
+    let open_thread = thread_id.clone();
+    let open_task = tokio::spawn(async move { open_client.open_thread(open_thread).await });
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::ThreadSubscribe(_))
+    })
+    .await;
+
+    let mut stale_summary = fresh;
+    stale_summary.title = "Renamed".into();
+    stale_summary.status = ThreadStatus::Working;
+    control
+        .push(Event::ThreadSummaryUpserted(stale_summary))
+        .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.title == "Renamed")
+    })
+    .await;
+
+    let _sent = gate_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), open_task)
+        .await
+        .expect("open resolves")
+        .expect("join")
+        .expect("open ok");
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let view = state.workspace.thread(&thread_id).expect("view");
+    assert_eq!(view.detail().summary.title, "Renamed");
+    assert_eq!(view.detail().summary.status, ThreadStatus::Idle);
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| summary.status),
+        Some(ThreadStatus::Idle)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario gates a snapshot, pushes concurrent events, and checks no refetch"
+)]
+async fn concurrent_summary_and_harness_events_during_refresh_do_not_refetch() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Initial"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let _ = drain_requests(&mut log_rx);
+
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = server.snapshot_data();
+    gated.snapshot_gate = Some(gate_rx);
+    server.update(gated);
+    control.push(Event::WorkspaceInvalidated).await;
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::WorkspaceSnapshot(_))
+    })
+    .await;
+
+    let mut renamed = sample_thread(thread_id.clone(), "Renamed concurrently");
+    renamed.updated_at += 5;
+    control
+        .push(Event::ThreadSummaryUpserted(renamed.clone()))
+        .await;
+    control
+        .push(Event::HarnessesChanged {
+            harnesses: vec![sample_harness()],
+        })
+        .await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.title == "Renamed concurrently")
+    })
+    .await;
+
+    let _sent = gate_tx.send(true);
+    wait_request(&mut log_rx, |request| {
+        matches!(
+            request,
+            Request::ThreadGet(methods::ThreadGet { id }) if id == &thread_id
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requests = drain_requests(&mut log_rx);
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, Request::WorkspaceSnapshot(_))),
+        "accepted snapshot must not loop on concurrent summary/harness events: {requests:?}"
+    );
+    let state = client.snapshot();
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| &summary.title),
+        Some(&"Renamed concurrently".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn workspace_invalidated_during_refresh_schedules_one_follow_up() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id, "Follow up"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    let _ = drain_requests(&mut log_rx);
+
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let mut gated = server.snapshot_data();
+    gated.snapshot_gate = Some(gate_rx);
+    server.update(gated);
+    control.push(Event::WorkspaceInvalidated).await;
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::WorkspaceSnapshot(_))
+    })
+    .await;
+    control.push(Event::WorkspaceInvalidated).await;
+    let _sent = gate_tx.send(true);
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::WorkspaceSnapshot(_))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requests = drain_requests(&mut log_rx);
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, Request::WorkspaceSnapshot(_))),
+        "only one follow-up refresh may be scheduled per in-flight snapshot: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn open_thread_while_offline_subscribes_after_reconnect() {
+    let thread_id = ThreadId::new();
+    let mut server =
+        TestServer::start(ServerData::new(sample_thread(thread_id.clone(), "Offline")));
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    drop(control);
+    server.stop().await;
+    wait_for(&client, |state| {
+        matches!(state.connection, ConnectionStatus::Reconnecting { .. })
+    })
+    .await;
+
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("offline open is remembered");
+    server.restart();
+    let _new_control = server.next_connection().await;
+    let state = wait_for(&client, |state| {
+        matches!(state.connection, ConnectionStatus::Connected { .. })
+            && state
+                .workspace
+                .thread(&thread_id)
+                .is_some_and(|view| view.detail().summary.title == "Offline")
+    })
+    .await;
+    assert!(state.workspace.thread(&thread_id).is_some());
+}
+
+#[tokio::test]
+async fn thread_get_not_found_removes_snapshot_summary_and_resubscription() {
+    let thread_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(thread_id.clone(), "Deleted"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data.clone());
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    client
+        .open_thread(thread_id.clone())
+        .await
+        .expect("open thread");
+    wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_some()
+    })
+    .await;
+    let _ = drain_requests(&mut log_rx);
+
+    let mut updated = data;
+    updated.subscribe_errors.insert(
+        thread_id.clone(),
+        viz_client::protocol::RpcError::not_found("thread deleted"),
+    );
+    updated.thread_get_errors.insert(
+        thread_id.clone(),
+        viz_client::protocol::RpcError::not_found("deleted"),
+    );
+    server.update(updated);
+    control.push(Event::WorkspaceInvalidated).await;
+    let state = wait_for(&client, |state| {
+        state.workspace.thread(&thread_id).is_none()
+            && state.workspace.thread_summary(&thread_id).is_none()
+    })
+    .await;
+    assert!(state.workspace.thread(&thread_id).is_none());
+    assert!(state.workspace.thread_summary(&thread_id).is_none());
+
+    let _ = drain_requests(&mut log_rx);
+    control.disconnect();
+    let _reconnected = server.next_connection().await;
+    wait_for(&client, |state| {
+        matches!(state.connection, ConnectionStatus::Connected { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requests = drain_requests(&mut log_rx);
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, Request::ThreadSubscribe(_))),
+        "deleted thread must stay closed after reconnect: {requests:?}"
+    );
 }
 
 #[tokio::test]
@@ -590,4 +854,35 @@ fn fleet_status_prefers_loaded_view_and_resolve_env_prefers_exact_id() {
         Some(ThreadStatus::WaitingQuestion),
         "loaded view status wins over snapshot summary"
     );
+}
+
+#[test]
+fn fleet_is_busy_covers_active_statuses() {
+    let thread_id = ThreadId::new();
+    for (status, busy) in [
+        (ThreadStatus::Idle, false),
+        (ThreadStatus::Working, true),
+        (ThreadStatus::Steering, true),
+        (ThreadStatus::WaitingQuestion, true),
+        (ThreadStatus::Error, false),
+    ] {
+        let mut thread = sample_thread(thread_id.clone(), "Busy");
+        thread.status = status;
+        let workspace = Workspace::from_snapshot(sample_snapshot(vec![thread], Vec::new()));
+        let env = EnvState {
+            id: EnvId::local(),
+            endpoint: Endpoint::Local,
+            local: true,
+            status: ConnectionStatus::Connecting,
+            workspace_rev: workspace.workspace_rev(),
+            workspace,
+            canonical_environment: None,
+        };
+        let fleet = FleetState::new(vec![env], EnvId::local());
+        assert_eq!(
+            fleet.is_busy(&ThreadKey::new(EnvId::local(), thread_id.clone())),
+            busy,
+            "{status:?}"
+        );
+    }
 }

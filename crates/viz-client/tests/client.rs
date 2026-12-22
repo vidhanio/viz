@@ -1466,6 +1466,10 @@ async fn workspace_invalidated_refreshes_in_background_and_isolates_thread_failu
     .await;
     assert!(state.workspace.thread(&first_id).is_some());
     assert!(
+        state.workspace.thread_summary(&second_id).is_none(),
+        "deleted thread must be removed from the snapshot summary list"
+    );
+    assert!(
         state.workspace.thread(&third_id).is_some(),
         "transient per-thread detail failure must not unload the thread"
     );
@@ -1531,67 +1535,6 @@ async fn pending_rpc_does_not_block_streaming_or_stop() {
     let _sent = wait_gate_tx.send(true);
     let outcome = wait_task.await.expect("wait task").expect("wait response");
     assert_eq!(outcome, WaitOutcome::Timeout);
-}
-
-#[tokio::test]
-async fn repo_groups_order_pinned_then_recent_with_basename_labels() {
-    let pinned_with_threads = "/work/pinned".to_owned();
-    let pinned_empty = "/work/empty".to_owned();
-    let recent_repo = "/work/recent".to_owned();
-    let old_repo = "/work/old".to_owned();
-
-    let mut recent_old = sample_thread(ThreadId::new(), "Recent old");
-    recent_old.repo = recent_repo.clone();
-    recent_old.updated_at = 100;
-    let mut recent_new = sample_thread(ThreadId::new(), "Recent new");
-    recent_new.repo = recent_repo.clone();
-    recent_new.updated_at = 300;
-    let mut old = sample_thread(ThreadId::new(), "Old");
-    old.repo = old_repo.clone();
-    old.updated_at = 200;
-    let mut pinned_thread = sample_thread(ThreadId::new(), "Pinned");
-    pinned_thread.repo = pinned_with_threads.clone();
-    pinned_thread.updated_at = 50;
-
-    let mut data = ServerData::new(pinned_thread.clone());
-    let mut snapshot = sample_snapshot(
-        vec![recent_old.clone(), old, recent_new.clone(), pinned_thread],
-        Vec::new(),
-    );
-    snapshot.pinned_repos = vec![pinned_with_threads.clone(), pinned_empty.clone()];
-    data.snapshot = snapshot;
-    let server = TestServer::start(data);
-    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
-    client.wait_connected().await.expect("connect");
-    let state = client.snapshot();
-    let groups = state.workspace.repo_groups();
-    assert_eq!(
-        groups.iter().map(|group| group.repo).collect::<Vec<_>>(),
-        vec![
-            pinned_with_threads.as_str(),
-            pinned_empty.as_str(),
-            recent_repo.as_str(),
-            old_repo.as_str(),
-        ]
-    );
-    assert!(groups[0].pinned);
-    assert_eq!(groups[0].label, "pinned");
-    assert_eq!(groups[0].threads.len(), 1);
-    assert!(groups[1].pinned);
-    assert_eq!(groups[1].label, "empty");
-    assert_eq!(groups[1].threads.len(), 0);
-    assert!(!groups[2].pinned);
-    assert_eq!(groups[2].label, "recent");
-    assert_eq!(
-        groups[2]
-            .threads
-            .iter()
-            .map(|thread| thread.id.clone())
-            .collect::<Vec<_>>(),
-        vec![recent_new.id, recent_old.id]
-    );
-    assert!(!groups[3].pinned);
-    assert_eq!(groups[3].label, "old");
 }
 
 #[tokio::test]
@@ -2623,6 +2566,7 @@ async fn pending_subscribe_reapplies_newer_summary_upsert() {
     let mut renamed = sample_thread(thread_id.clone(), "Renamed");
     renamed.settings.model = Some("deep".into());
     renamed.status = ThreadStatus::Working;
+    renamed.updated_at += 1;
     control
         .push(Event::ThreadSummaryUpserted(renamed.clone()))
         .await;
@@ -2897,9 +2841,9 @@ async fn failed_subscribe_propagates_error_to_all_waiters() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one scenario covers a gated snapshot, intervening mutations, and stale discard"
+    reason = "one scenario covers a gated snapshot, concurrent summary updates, and accepted merge"
 )]
-async fn stale_workspace_snapshot_after_mutations_is_discarded_and_refetched() {
+async fn workspace_snapshot_accepts_concurrent_mutations_without_refetch() {
     let first_id = ThreadId::new();
     let second_id = ThreadId::new();
     let mut data = ServerData::new(sample_thread(first_id.clone(), "First"));
@@ -2964,7 +2908,7 @@ async fn stale_workspace_snapshot_after_mutations_is_discarded_and_refetched() {
     wait_request(&mut log_rx, |request| {
         matches!(
             request,
-            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot)
+            Request::ThreadGet(methods::ThreadGet { id }) if id == &first_id
         )
     })
     .await;
@@ -2972,7 +2916,7 @@ async fn stale_workspace_snapshot_after_mutations_is_discarded_and_refetched() {
         state
             .workspace
             .thread_summary(&first_id)
-            .is_some_and(|summary| summary.title == "First refreshed")
+            .is_some_and(|summary| summary.title == "First")
     })
     .await;
     assert!(
@@ -2980,6 +2924,14 @@ async fn stale_workspace_snapshot_after_mutations_is_discarded_and_refetched() {
         "stale snapshot must not wipe the reopened thread"
     );
     assert!(state.workspace.thread_summary(&second_id).is_some());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requests = drain_requests(&mut log_rx);
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, Request::WorkspaceSnapshot(_))),
+        "concurrent summary events must not trigger a refetch: {requests:?}"
+    );
 }
 
 #[tokio::test]

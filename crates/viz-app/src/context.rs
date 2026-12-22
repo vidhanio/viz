@@ -333,10 +333,8 @@ fn context_usage(view: &viz_client::ThreadView) -> Option<ContextUsage> {
             continue;
         };
         latest_usage = Some(usage);
-        if usage.context_used.is_some() {
+        if usage.context_used.is_some() || usage.context_size.is_some() {
             context_used = usage.context_used;
-        }
-        if usage.context_size.is_some() {
             context_size = usage.context_size;
         }
         if usage.cost_usd.is_some() {
@@ -345,7 +343,7 @@ fn context_usage(view: &viz_client::ThreadView) -> Option<ContextUsage> {
     }
     let usage = latest_usage?;
     let context_ratio = match (context_used, context_size) {
-        (Some(used), Some(size)) if size > 0 => Some(used as f32 / size as f32),
+        (Some(used), Some(size)) if size > 0 => Some((used as f32 / size as f32).clamp(0.0, 1.0)),
         _ => None,
     };
     Some(ContextUsage {

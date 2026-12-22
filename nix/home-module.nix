@@ -27,10 +27,19 @@ let
     lib.optionalAttrs (stylixPolarity != "light") { dark.colors = base16; }
     // lib.optionalAttrs (stylixPolarity != "dark") { light.colors = base16; }
     // (cfg.settings.client.theme or { });
-  settings = lib.recursiveUpdate cfg.settings (
+  rawSettings = lib.recursiveUpdate cfg.settings (
     lib.optionalAttrs applyStylix { client.theme = stylixTheme; }
   );
+  serverConfig = rawSettings.server or { };
+  socket = serverConfig.socket or null;
+  settings =
+    if socket == null && (serverConfig ? socket) then
+      rawSettings // { server = removeAttrs serverConfig [ "socket" ]; }
+    else
+      rawSettings;
+  serverSettings = lib.removeAttrs settings [ "client" ];
   generatedSettings = tomlFormat.generate "viz-settings.toml" settings;
+  generatedServerSettings = tomlFormat.generate "viz-server-settings.toml" serverSettings;
 in
 {
   options.programs.viz = {
@@ -112,10 +121,7 @@ in
       Unit.Description = "viz server local Unix socket";
       Socket = {
         ListenStream =
-          if settings ? server.socket then
-            lib.replaceStrings [ "%" ] [ "%%" ] settings.server.socket
-          else
-            "%t/viz/rpc.sock";
+          if socket != null then lib.replaceStrings [ "%" ] [ "%%" ] socket else "%t/viz/rpc.sock";
         SocketMode = "0600";
         DirectoryMode = "0700";
       };
@@ -130,7 +136,7 @@ in
           "network.target"
           "viz-server.socket"
         ];
-        X-Restart-Triggers = [ generatedSettings ];
+        X-Restart-Triggers = [ generatedServerSettings ];
       };
       Service = {
         ExecStart = "${lib.getExe cfg.package} server";

@@ -2,7 +2,7 @@
 source: crates/viz-tui/tests/scenes.rs
 expression: "buffer_text(&buffer, 180)"
 ---
-  viz  │ @local  ! Refactor session resolver   │ @studio    Peer review resolver       ▌ @local  ! Maya                                                     Closed  │  ● 2/2 online
+  viz  │ @local  ! Refactor session resolver   │ @studio    Peer review resolver       ▌ @local  • Maya                                                     Closed  │  ● 2/2 online
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ⌕ Filter   Ctrl+B                 │  No messages yet — type a prompt below and press Enter.                                                    │ CONTEXT
                                    │                                                                                                            │

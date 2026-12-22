@@ -123,8 +123,13 @@ verify *flags:
     set -euo pipefail
     treefmt --fail-on-change
     just run-clippy "$@"
+    just db-check
     just run-arch
-    just run-test "$@"
+    if [ "$#" -eq 0 ]; then
+        just run-test --workspace -E 'not (package(viz) & binary(arch))'
+    else
+        just run-test "$@" -E 'not (package(viz) & binary(arch))'
+    fi
 
 # Run LLVM source-based coverage via cargo-llvm-cov, e.g. `just cov --summary-only` or `just cov -p viz-protocol`
 cov *flags:

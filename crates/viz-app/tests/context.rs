@@ -538,3 +538,102 @@ fn context_preserves_live_steering_status() {
         ThreadContext::project(&fleet, &fixture.active_key, &[]).expect("steering context");
     assert_eq!(context.status, ThreadStatus::Steering);
 }
+
+#[test]
+fn context_usage_clamps_ratio_and_never_mixes_turns() {
+    let thread_id = parsed_thread(2);
+    let summary = ThreadSummary {
+        id: thread_id.clone(),
+        title: "Clamp".into(),
+        repo: "/r/app".into(),
+        cwd: "/r/app".into(),
+        worktree: None,
+        harness: Some("claude".into()),
+        settings: ThreadSettings::default(),
+        parent: None,
+        bot: None,
+        archived: false,
+        unread: false,
+        status: ThreadStatus::Idle,
+        updated_at: 1,
+    };
+    let usage = |context_used, context_size| Usage {
+        context_used,
+        context_size,
+        input_tokens: Some(1),
+        output_tokens: Some(2),
+        cached_read_tokens: Some(3),
+        cost_usd: Some(0.25),
+    };
+    let turn = |seq, usage| TurnSummary {
+        id: TurnId::new(),
+        thread_id: thread_id.clone(),
+        seq,
+        status: TurnStatus::Completed,
+        prompt: Prompt {
+            text: format!("turn {seq}"),
+            attachments: Vec::new(),
+        },
+        origin: TurnOrigin::User,
+        error: None,
+        usage,
+        created_at: seq,
+        ended_at: Some(seq),
+    };
+    let build = |turns| {
+        let snapshot = WorkspaceSnapshot {
+            threads: vec![summary.clone()],
+            pinned_repos: Vec::new(),
+            harnesses: Vec::new(),
+            bots: Vec::new(),
+            subscriptions: Vec::new(),
+        };
+        let mut workspace = Workspace::from_snapshot(snapshot);
+        let detail = ThreadDetail {
+            summary: summary.clone(),
+            available_options: Vec::new(),
+            commands: Vec::new(),
+            pending_question: None,
+            running_turn: None,
+            presence: HarnessPresence::Ready,
+        };
+        let view = ThreadView::from_baseline(ThreadBaseline {
+            subscription_id: SubscriptionId::new(),
+            revision: 1,
+            detail: Box::new(detail),
+            entries: Vec::new(),
+            turns,
+            overlay: None,
+            has_more: false,
+        });
+        workspace.insert_view(thread_id.clone(), view);
+        let env = EnvState {
+            id: viz_app::EnvId::local(),
+            endpoint: Endpoint::Unix(
+                SocketPath::new(PathBuf::from("/tmp/viz-context-test.sock")).expect("socket"),
+            ),
+            local: true,
+            status: ConnectionStatus::Connecting,
+            workspace_rev: workspace.workspace_rev(),
+            workspace,
+            canonical_environment: None,
+        };
+        let fleet = FleetState::new(vec![env], viz_app::EnvId::local());
+        let key = ThreadKey::new(viz_app::EnvId::local(), thread_id.clone());
+        ThreadContext::project(&fleet, &key, &[])
+            .expect("context")
+            .usage
+            .expect("usage")
+    };
+
+    let clamped = build(vec![turn(1, Some(usage(Some(1_500), Some(1_000))))]);
+    assert_eq!(clamped.context_ratio, Some(1.0));
+
+    let mismatched = build(vec![
+        turn(1, Some(usage(Some(10), None))),
+        turn(2, Some(usage(None, Some(100)))),
+    ]);
+    assert_eq!(mismatched.context_used, None);
+    assert_eq!(mismatched.context_size, Some(100));
+    assert_eq!(mismatched.context_ratio, None);
+}

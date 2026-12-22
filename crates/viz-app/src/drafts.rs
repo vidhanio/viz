@@ -1,24 +1,31 @@
 //! Per-thread composer drafts keyed by [`ThreadKey`].
 //!
 //! Drafts are clean per-tab values (no multi-draft concatenation), carry a
-//! monotonic revision bumped on every edit, and persist atomically as one JSON
-//! file under the client state directory. Clearing after a send is
-//! revision-checked so text typed while a send is in flight is never clobbered.
+//! monotonic revision bumped on every real edit, and persist atomically as one
+//! JSON file per `(EnvId, ThreadId)` or `(EnvId, New)` draft under the client
+//! state directory. Attachment payloads live in content-addressed blobs so
+//! editing text never rewrites or re-encodes attachment bytes, and concurrent
+//! processes editing different drafts never overwrite each other.
 
 use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Write as _},
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use viz_client::{PromptSubmission, ThreadKey};
 use viz_config::{EnvId, StateRoot};
 use viz_protocol::{AttachmentInput, ThreadId, TurnId};
 
-const DRAFTS_FILE: &str = "drafts.json";
+mod storage;
+
+use storage::{
+    StoredDraft, attachment_digest, new_path, remove_draft, resolve_attachments, store_attachments,
+    thread_path, write_compatibility_mirror, write_draft,
+};
+
+const DRAFTS_DIR: &str = "drafts";
+const BLOBS_DIR: &str = "blobs";
 
 /// Failure reading, encoding, or atomically saving draft state.
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +50,12 @@ pub enum DraftsError {
         #[source]
         source: io::Error,
     },
+    #[error("reading attachment blob {path}")]
+    Blob {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// One thread's draft, isolated from every other thread.
@@ -50,6 +63,7 @@ pub enum DraftsError {
 pub struct Draft {
     text: String,
     attachments: Vec<AttachmentInput>,
+    digests: Vec<String>,
     revision: u64,
 }
 
@@ -112,32 +126,6 @@ struct PendingSubmission {
     turn_id: TurnId,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredDraft {
-    key: ThreadKey,
-    text: String,
-    #[serde(default)]
-    attachments: Vec<AttachmentInput>,
-    revision: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredNewDraft {
-    env: EnvId,
-    text: String,
-    #[serde(default)]
-    attachments: Vec<AttachmentInput>,
-    revision: u64,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct DraftFile {
-    #[serde(default)]
-    drafts: Vec<StoredDraft>,
-    #[serde(default)]
-    new_drafts: Vec<StoredNewDraft>,
-}
-
 /// Serialized per-thread and per-environment new-thread drafts.
 #[expect(
     clippy::struct_field_names,
@@ -151,6 +139,10 @@ pub struct Drafts {
     new_drafts: BTreeMap<EnvId, Draft>,
     new_revisions: BTreeMap<EnvId, u64>,
     new_submissions: BTreeMap<EnvId, PendingSubmission>,
+    dirty_threads: BTreeSet<ThreadKey>,
+    removed_threads: BTreeSet<ThreadKey>,
+    dirty_new: BTreeSet<EnvId>,
+    removed_new: BTreeSet<EnvId>,
 }
 
 impl Drafts {
@@ -160,13 +152,14 @@ impl Drafts {
         Self::default()
     }
 
-    /// Path of the JSON drafts file for `state`.
+    /// Directory holding per-draft JSON files and attachment blobs.
     #[must_use]
     pub fn path_for(state: &StateRoot) -> PathBuf {
-        state.client().join(DRAFTS_FILE)
+        state.client().join(DRAFTS_DIR)
     }
 
-    /// Loads drafts for `state`, returning an empty set when no file exists.
+    /// Loads drafts for `state`, returning an empty set when no directory
+    /// exists.
     ///
     /// # Errors
     /// Returns read or JSON parse errors.
@@ -174,112 +167,143 @@ impl Drafts {
         Self::load_from(Self::path_for(state))
     }
 
-    /// Loads drafts from `path`, returning an empty set when it does not exist.
+    /// Loads drafts from the drafts directory `path`, returning an empty set
+    /// when it does not exist.
     ///
     /// # Errors
-    /// Returns read or JSON parse errors.
+    /// Returns read, blob, or JSON parse errors.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one directory pass loads every stored draft and its attachment blobs"
+    )]
     pub fn load_from(path: impl AsRef<Path>) -> Result<Self, DraftsError> {
-        let path = path.as_ref();
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let root = path.as_ref();
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(source) => {
                 return Err(DraftsError::Read {
-                    path: path.to_owned(),
+                    path: root.to_owned(),
                     source,
                 });
             }
         };
-        let file: DraftFile =
-            serde_json::from_slice(&bytes).map_err(|source| DraftsError::Parse {
-                path: path.to_owned(),
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| DraftsError::Read {
+                path: root.to_owned(),
                 source,
             })?;
-        let mut drafts = Self::default();
-        for stored in file.drafts {
-            let draft = Draft {
-                text: stored.text,
-                attachments: stored.attachments,
-                revision: stored.revision,
-            };
-            if !draft.is_empty() {
-                drafts.revisions.insert(stored.key.clone(), stored.revision);
-                drafts.drafts.insert(stored.key, draft);
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                files.push(path);
             }
         }
-        for stored in file.new_drafts {
-            let draft = Draft {
-                text: stored.text,
-                attachments: stored.attachments,
-                revision: stored.revision,
-            };
-            if !draft.is_empty() {
-                drafts
-                    .new_revisions
-                    .insert(stored.env.clone(), stored.revision);
-                drafts.new_drafts.insert(stored.env, draft);
+        files.sort();
+        let blobs = root.join(BLOBS_DIR);
+        let mut drafts = Self::default();
+        for file in files {
+            let bytes = fs::read(&file).map_err(|source| DraftsError::Read {
+                path: file.clone(),
+                source,
+            })?;
+            let stored: StoredDraft =
+                serde_json::from_slice(&bytes).map_err(|source| DraftsError::Parse {
+                    path: file.clone(),
+                    source,
+                })?;
+            match stored {
+                StoredDraft::Thread {
+                    key,
+                    text,
+                    attachments,
+                    revision,
+                } => {
+                    let (attachments, digests) = resolve_attachments(&blobs, attachments)?;
+                    let draft = Draft {
+                        text,
+                        attachments,
+                        digests,
+                        revision,
+                    };
+                    if !draft.is_empty() {
+                        drafts.revisions.insert(key.clone(), revision);
+                        drafts.drafts.insert(key, draft);
+                    }
+                }
+                StoredDraft::New {
+                    env,
+                    text,
+                    attachments,
+                    revision,
+                } => {
+                    let (attachments, digests) = resolve_attachments(&blobs, attachments)?;
+                    let draft = Draft {
+                        text,
+                        attachments,
+                        digests,
+                        revision,
+                    };
+                    if !draft.is_empty() {
+                        drafts.new_revisions.insert(env.clone(), revision);
+                        drafts.new_drafts.insert(env, draft);
+                    }
+                }
             }
         }
         Ok(drafts)
     }
 
-    /// Atomically saves drafts for `state`.
+    /// Atomically saves changed drafts for `state`.
     ///
     /// # Errors
-    /// Returns encoding or write errors.
+    /// Returns encoding, blob, or write errors.
     pub fn save(&self, state: &StateRoot) -> Result<(), DraftsError> {
-        self.save_to(Self::path_for(state))
+        self.save_to(Self::path_for(state))?;
+        write_compatibility_mirror(&state.client(), self)
     }
 
-    /// Atomically saves drafts to `path`.
+    /// Atomically saves changed drafts to the drafts directory `path`.
     ///
     /// # Errors
-    /// Returns encoding or write errors.
+    /// Returns encoding, blob, or write errors.
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), DraftsError> {
-        let path = path.as_ref();
-        let file = DraftFile {
-            drafts: self
-                .drafts
-                .iter()
-                .map(|(key, draft)| StoredDraft {
-                    key: key.clone(),
-                    text: draft.text.clone(),
-                    attachments: draft.attachments.clone(),
-                    revision: draft.revision,
-                })
-                .collect(),
-            new_drafts: self
-                .new_drafts
-                .iter()
-                .map(|(env, draft)| StoredNewDraft {
-                    env: env.clone(),
-                    text: draft.text.clone(),
-                    attachments: draft.attachments.clone(),
-                    revision: draft.revision,
-                })
-                .collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(DraftsError::Encode)?;
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(directory).map_err(|source| DraftsError::Save {
-            path: path.to_owned(),
+        let root = path.as_ref();
+        fs::create_dir_all(root).map_err(|source| DraftsError::Save {
+            path: root.to_owned(),
             source,
         })?;
-        let mut temp = NamedTempFile::new_in(directory).map_err(|source| DraftsError::Save {
-            path: path.to_owned(),
-            source,
-        })?;
-        temp.write_all(&bytes).map_err(|source| DraftsError::Save {
-            path: path.to_owned(),
-            source,
-        })?;
-        temp.persist(path).map_err(|error| DraftsError::Save {
-            path: path.to_owned(),
-            source: error.error,
-        })?;
+        let blobs = root.join(BLOBS_DIR);
+        for key in &self.dirty_threads {
+            let Some(draft) = self.drafts.get(key) else {
+                continue;
+            };
+            let stored = StoredDraft::Thread {
+                key: key.clone(),
+                text: draft.text.clone(),
+                attachments: store_attachments(&blobs, draft)?,
+                revision: draft.revision,
+            };
+            write_draft(&thread_path(root, key), &stored)?;
+        }
+        for key in &self.removed_threads {
+            remove_draft(&thread_path(root, key))?;
+        }
+        for env in &self.dirty_new {
+            let Some(draft) = self.new_drafts.get(env) else {
+                continue;
+            };
+            let stored = StoredDraft::New {
+                env: env.clone(),
+                text: draft.text.clone(),
+                attachments: store_attachments(&blobs, draft)?,
+                revision: draft.revision,
+            };
+            write_draft(&new_path(root, env), &stored)?;
+        }
+        for env in &self.removed_new {
+            remove_draft(&new_path(root, env))?;
+        }
         Ok(())
     }
 
@@ -338,30 +362,52 @@ impl Drafts {
         *slot
     }
 
+    fn mark_thread(&mut self, key: &ThreadKey) {
+        if self.drafts.contains_key(key) {
+            self.removed_threads.remove(key);
+            self.dirty_threads.insert(key.clone());
+        } else {
+            self.dirty_threads.remove(key);
+            self.removed_threads.insert(key.clone());
+        }
+    }
+
     /// Replaces `key`'s draft text, bumping its revision and returning it.
     ///
     /// Attachments are preserved; an empty text with no attachments removes the
-    /// stored draft while keeping the revision monotonic.
+    /// stored draft while keeping the revision monotonic. Setting the existing
+    /// text is a no-op that returns the unchanged revision.
     pub fn set_text(&mut self, key: &ThreadKey, text: impl Into<String>) -> u64 {
         let text = text.into();
-        let revision = self.next_revision(key);
-        let attachments = self
-            .drafts
-            .get(key)
-            .map(|draft| draft.attachments.clone())
-            .unwrap_or_default();
-        if text.is_empty() && attachments.is_empty() {
-            self.drafts.remove(key);
-        } else {
+        let Some(draft) = self.drafts.get(key) else {
+            if text.is_empty() {
+                return self.revisions.get(key).copied().unwrap_or(0);
+            }
+            let revision = self.next_revision(key);
             self.drafts.insert(
                 key.clone(),
                 Draft {
                     text,
-                    attachments,
+                    attachments: Vec::new(),
+                    digests: Vec::new(),
                     revision,
                 },
             );
+            self.mark_thread(key);
+            return revision;
+        };
+        if draft.text == text {
+            return draft.revision;
         }
+        let attachments_empty = draft.attachments.is_empty();
+        let revision = self.next_revision(key);
+        if text.is_empty() && attachments_empty {
+            self.drafts.remove(key);
+        } else if let Some(draft) = self.drafts.get_mut(key) {
+            draft.text = text;
+            draft.revision = revision;
+        }
+        self.mark_thread(key);
         revision
     }
 
@@ -369,13 +415,17 @@ impl Drafts {
     /// returning it.
     pub fn add_attachment(&mut self, key: &ThreadKey, attachment: AttachmentInput) -> u64 {
         let revision = self.next_revision(key);
+        let digest = attachment_digest(&attachment.data_base64);
         let draft = self.drafts.entry(key.clone()).or_insert_with(|| Draft {
             text: String::new(),
             attachments: Vec::new(),
+            digests: Vec::new(),
             revision,
         });
         draft.attachments.push(attachment);
+        draft.digests.push(digest);
         draft.revision = revision;
+        self.mark_thread(key);
         revision
     }
 
@@ -393,11 +443,13 @@ impl Drafts {
         let revision = self.next_revision(key);
         if let Some(draft) = self.drafts.get_mut(key) {
             let _removed = draft.attachments.remove(index);
+            let _digest = draft.digests.remove(index);
             draft.revision = revision;
             if draft.is_empty() {
                 self.drafts.remove(key);
             }
         }
+        self.mark_thread(key);
         Some(revision)
     }
 
@@ -408,6 +460,9 @@ impl Drafts {
         let pending = self.submissions.remove(key).is_some();
         if existed || pending {
             let _revision = self.next_revision(key);
+        }
+        if existed {
+            self.mark_thread(key);
         }
         existed
     }
@@ -465,6 +520,7 @@ impl Drafts {
             .is_some_and(|draft| draft.revision == revision);
         if matches {
             self.drafts.remove(key);
+            self.mark_thread(key);
         }
         matches
     }
@@ -473,6 +529,16 @@ impl Drafts {
         let slot = self.new_revisions.entry(env.clone()).or_insert(0);
         *slot = slot.saturating_add(1);
         *slot
+    }
+
+    fn mark_new(&mut self, env: &EnvId) {
+        if self.new_drafts.contains_key(env) {
+            self.removed_new.remove(env);
+            self.dirty_new.insert(env.clone());
+        } else {
+            self.dirty_new.remove(env);
+            self.removed_new.insert(env.clone());
+        }
     }
 
     /// Text of `env`'s new-thread draft, or `""`.
@@ -502,27 +568,39 @@ impl Drafts {
     }
 
     /// Replaces `env`'s new-thread draft text, bumping its revision and
-    /// returning it. Attachments are preserved.
+    /// returning it. Attachments are preserved; setting the existing text is
+    /// a no-op that returns the unchanged revision.
     pub fn set_new_text(&mut self, env: &EnvId, text: impl Into<String>) -> u64 {
         let text = text.into();
-        let revision = self.next_new_revision(env);
-        let attachments = self
-            .new_drafts
-            .get(env)
-            .map(|draft| draft.attachments.clone())
-            .unwrap_or_default();
-        if text.is_empty() && attachments.is_empty() {
-            self.new_drafts.remove(env);
-        } else {
+        let Some(draft) = self.new_drafts.get(env) else {
+            if text.is_empty() {
+                return self.new_revisions.get(env).copied().unwrap_or(0);
+            }
+            let revision = self.next_new_revision(env);
             self.new_drafts.insert(
                 env.clone(),
                 Draft {
                     text,
-                    attachments,
+                    attachments: Vec::new(),
+                    digests: Vec::new(),
                     revision,
                 },
             );
+            self.mark_new(env);
+            return revision;
+        };
+        if draft.text == text {
+            return draft.revision;
         }
+        let attachments_empty = draft.attachments.is_empty();
+        let revision = self.next_new_revision(env);
+        if text.is_empty() && attachments_empty {
+            self.new_drafts.remove(env);
+        } else if let Some(draft) = self.new_drafts.get_mut(env) {
+            draft.text = text;
+            draft.revision = revision;
+        }
+        self.mark_new(env);
         revision
     }
 
@@ -530,13 +608,17 @@ impl Drafts {
     /// and returning it.
     pub fn add_new_attachment(&mut self, env: &EnvId, attachment: AttachmentInput) -> u64 {
         let revision = self.next_new_revision(env);
+        let digest = attachment_digest(&attachment.data_base64);
         let draft = self.new_drafts.entry(env.clone()).or_insert_with(|| Draft {
             text: String::new(),
             attachments: Vec::new(),
+            digests: Vec::new(),
             revision,
         });
         draft.attachments.push(attachment);
+        draft.digests.push(digest);
         draft.revision = revision;
+        self.mark_new(env);
         revision
     }
 
@@ -554,11 +636,13 @@ impl Drafts {
         let revision = self.next_new_revision(env);
         if let Some(draft) = self.new_drafts.get_mut(env) {
             let _removed = draft.attachments.remove(index);
+            let _digest = draft.digests.remove(index);
             draft.revision = revision;
             if draft.is_empty() {
                 self.new_drafts.remove(env);
             }
         }
+        self.mark_new(env);
         Some(revision)
     }
 
@@ -570,6 +654,9 @@ impl Drafts {
         let pending = self.new_submissions.remove(env).is_some();
         if existed || pending {
             let _revision = self.next_new_revision(env);
+        }
+        if existed {
+            self.mark_new(env);
         }
         existed
     }
@@ -626,6 +713,7 @@ impl Drafts {
             .is_some_and(|draft| draft.revision == revision);
         if matches {
             self.new_drafts.remove(env);
+            self.mark_new(env);
         }
         matches
     }
@@ -661,5 +749,27 @@ mod tests {
         assert!(!drafts.ack_new_submission(&env, new_submission.revision));
         assert!(!drafts.new_submissions.contains_key(&env));
         assert_eq!(drafts.new_text(&env), "new two");
+    }
+
+    #[test]
+    fn identical_text_is_a_noop_without_bumping_revision() {
+        let mut drafts = Drafts::new();
+        let thread = key(1);
+        let revision = drafts.set_text(&thread, "same");
+        assert_eq!(drafts.set_text(&thread, "same"), revision);
+        assert_eq!(drafts.revision(&thread), Some(revision));
+        let submission = drafts.begin_submission(&thread).expect("submission");
+        assert_eq!(submission.revision, revision);
+        assert_eq!(
+            drafts.begin_submission(&thread).expect("retry").turn_id,
+            submission.turn_id
+        );
+
+        let env = EnvId::local();
+        let new_revision = drafts.set_new_text(&env, "same new");
+        assert_eq!(drafts.set_new_text(&env, "same new"), new_revision);
+        assert_eq!(drafts.new_revision(&env), Some(new_revision));
+        assert_eq!(drafts.set_text(&key(2), ""), 0);
+        assert!(!drafts.is_dirty(&key(2)));
     }
 }

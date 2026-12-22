@@ -190,3 +190,46 @@ fn tab_views_project_title_env_badge_status_presence_and_dirty_drafts() {
         None
     );
 }
+
+#[test]
+fn unread_tabs_report_unread_without_attention() {
+    use viz_app::{EnvState, FleetState, protocol::WorkspaceSnapshot};
+    use viz_client::{ConnectionStatus, Endpoint, SocketPath, Workspace};
+
+    let env_id = EnvId::local();
+    let mut summary = fixture::Fixture::new()
+        .fleet
+        .summary(&fixture::Fixture::new().active_key)
+        .cloned()
+        .expect("fixture summary");
+    summary.unread = true;
+    summary.status = ThreadStatus::Idle;
+    let workspace = Workspace::from_snapshot(WorkspaceSnapshot {
+        threads: vec![summary],
+        pinned_repos: Vec::new(),
+        harnesses: Vec::new(),
+        bots: Vec::new(),
+        subscriptions: Vec::new(),
+    });
+    let env = EnvState {
+        id: env_id.clone(),
+        endpoint: Endpoint::Unix(
+            SocketPath::new(std::path::PathBuf::from("/tmp/viz-tabs-test.sock")).expect("socket"),
+        ),
+        local: true,
+        status: ConnectionStatus::Connecting,
+        workspace,
+        workspace_rev: 0,
+        canonical_environment: None,
+    };
+    let key = key(&env_id, 1);
+    let fleet = FleetState::new(vec![env], env_id);
+    let mut tabs = Tabs::new();
+    let _opened = tabs.open_or_focus(&key);
+    let view = tabs.view(&key, &fleet, &Drafts::new()).expect("tab view");
+    assert!(view.unread);
+    assert!(
+        !view.attention,
+        "unread renders separately from attention marks"
+    );
+}

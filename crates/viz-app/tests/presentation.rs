@@ -1,10 +1,10 @@
-//! Shared turn, tool-call, diff, output-preview, and overlay presentation.
+//! Shared turn, tool-call, diff, output-preview, and outcome presentation.
 
 use viz_app::{
-    presentation::{DiffKind, SubagentView, ToolView},
+    presentation::{DiffKind, diff_preview, outcome_label, tool_output_preview},
     protocol::{
-        Entry, EntryData, EntryId, Prompt, ThreadId, ThreadRef, ToolCall, ToolDiff, ToolKind,
-        ToolStatus, TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary,
+        Entry, EntryData, EntryId, Prompt, ThreadId, ToolCall, ToolDiff, ToolKind, ToolStatus,
+        TurnId, TurnOrigin, TurnOutcome, TurnStatus, TurnSummary,
     },
     timeline::TurnGroup,
 };
@@ -27,27 +27,34 @@ fn tool() -> ToolCall {
 }
 
 #[test]
-fn tool_view_exposes_labels_hunks_and_bounded_diff() {
+fn diff_preview_bounds_exists_and_segments() {
     let call = tool();
-    let view = ToolView::new(&call);
-    assert_eq!(view.kind_label(), "edit");
-    assert_eq!(view.status_label(), "running");
-    assert_eq!(view.title(), Some("Edit source"));
-    assert_eq!(
-        view.command_lines().collect::<Vec<_>>(),
-        vec!["echo one", "echo two"]
+    let diff = call.diff.as_ref().expect("diff");
+    let preview = diff_preview(diff, call.path.as_deref(), 10);
+    assert!(preview.path.is_none(), "same path as call is not repeated");
+    assert_eq!(preview.omitted, 0);
+    assert_eq!(preview.lines.len(), 3);
+    assert_eq!(preview.hunks.len(), 1);
+    assert!(
+        preview
+            .lines
+            .iter()
+            .any(|line| line.kind == DiffKind::Delete)
     );
-    assert_eq!(view.path(), Some("src/lib.rs"));
-    let diff = view.diff(10);
-    assert!(diff.path.is_none(), "same path as call is not repeated");
-    assert_eq!(diff.omitted, 0);
-    assert_eq!(diff.lines.len(), 3);
-    assert_eq!(diff.hunks.len(), 1);
-    assert!(diff.lines.iter().any(|line| line.kind == DiffKind::Delete));
-    assert!(diff.lines.iter().any(|line| line.kind == DiffKind::Insert));
-    assert!(diff.lines.iter().any(|line| line.kind == DiffKind::Equal));
-    assert!(diff.lines.iter().all(|line| !line.text.ends_with('\n')));
-    let changed_line = diff
+    assert!(
+        preview
+            .lines
+            .iter()
+            .any(|line| line.kind == DiffKind::Insert)
+    );
+    assert!(
+        preview
+            .lines
+            .iter()
+            .any(|line| line.kind == DiffKind::Equal)
+    );
+    assert!(preview.lines.iter().all(|line| !line.text.ends_with('\n')));
+    let changed_line = preview
         .lines
         .iter()
         .find(|line| line.kind == DiffKind::Delete)
@@ -66,14 +73,23 @@ fn tool_view_exposes_labels_hunks_and_bounded_diff() {
             .collect::<String>(),
         changed_line.text
     );
-    let bounded = view.diff(2);
+    let bounded = diff_preview(diff, call.path.as_deref(), 2);
     assert_eq!(bounded.lines.len(), 2);
     assert_eq!(bounded.omitted, 1);
 
-    let mut renamed = call;
+    let mut renamed = call.clone();
     renamed.diff.as_mut().expect("diff").path = "src/other.rs".into();
-    let extra = ToolView::new(&renamed).diff(10);
+    let extra = diff_preview(
+        renamed.diff.as_ref().expect("diff"),
+        renamed.path.as_deref(),
+        10,
+    );
     assert_eq!(extra.path.as_deref(), Some("src/other.rs"));
+
+    let output = tool_output_preview(&call);
+    assert_eq!(output.lines, vec!["line one", "line two"]);
+    assert_eq!(output.omitted, 0);
+    assert!(!output.truncated);
 }
 
 #[test]
@@ -128,21 +144,15 @@ fn diff_preview_includes_changed_hunks_near_file_end() {
             new.push_str(&line);
         }
     }
-    let call = ToolCall {
-        title: "edit".into(),
-        kind: ToolKind::Edit,
-        status: ToolStatus::Completed,
-        command: None,
-        path: Some("large.rs".into()),
-        output: None,
-        diff: Some(ToolDiff {
+    let preview = diff_preview(
+        &ToolDiff {
             path: "large.rs".into(),
             old_text: old,
             new_text: new,
-        }),
-        truncated: false,
-    };
-    let preview = ToolView::new(&call).diff(24);
+        },
+        Some("large.rs"),
+        24,
+    );
     assert!(preview.lines.len() <= 24);
     assert!(
         preview
@@ -156,7 +166,10 @@ fn diff_preview_includes_changed_hunks_near_file_end() {
             .iter()
             .any(|line| line.kind == DiffKind::Insert && line.text == "after change")
     );
-    assert!(preview.omitted > 0);
+    assert_eq!(
+        preview.omitted, 0,
+        "unchanged lines outside hunk context are not omitted diff lines"
+    );
     assert!(
         preview
             .lines
@@ -166,16 +179,87 @@ fn diff_preview_includes_changed_hunks_near_file_end() {
 }
 
 #[test]
-fn subagent_view_preserves_status_identity_and_summary() {
-    let child = ThreadRef {
-        env: "local".into(),
-        thread_id: ThreadId::new(),
-    };
-    let view = SubagentView::new(&child, "  long task  ", TurnOutcome::Failed, "  boom  ");
-    assert_eq!(view.actor(), "subagent");
-    assert_eq!(view.title(), "long task");
-    assert_eq!(view.outcome(), TurnOutcome::Failed);
-    assert_eq!(view.outcome_label(), "failed");
-    assert!(view.identity().starts_with('@'));
-    assert_eq!(view.summary(), Some("boom"));
+fn single_line_edit_in_large_file_reports_no_omitted_lines() {
+    let mut old = String::new();
+    let mut new = String::new();
+    for index in 0..500 {
+        if index == 250 {
+            old.push_str("let value = old();\n");
+            new.push_str("let value = new();\n");
+        } else {
+            let line = format!("line {index}\n");
+            old.push_str(&line);
+            new.push_str(&line);
+        }
+    }
+    let preview = diff_preview(
+        &ToolDiff {
+            path: "huge.rs".into(),
+            old_text: old,
+            new_text: new,
+        },
+        Some("huge.rs"),
+        60,
+    );
+    assert_eq!(preview.omitted, 0);
+    assert_eq!(preview.hunks.len(), 1);
+    assert!(
+        preview
+            .lines
+            .iter()
+            .any(|line| line.kind == DiffKind::Delete)
+    );
+    assert!(
+        preview
+            .lines
+            .iter()
+            .any(|line| line.kind == DiffKind::Insert)
+    );
+}
+
+#[test]
+fn truncated_diff_hunk_updates_old_and_new_lengths() {
+    let mut old = String::new();
+    let mut new = String::new();
+    for index in 0..20 {
+        let old_line = format!("old {index}\n");
+        old.push_str(&old_line);
+        let new_line = format!("new {index}\n");
+        new.push_str(&new_line);
+    }
+    let preview = diff_preview(
+        &ToolDiff {
+            path: "many.rs".into(),
+            old_text: old,
+            new_text: new,
+        },
+        Some("many.rs"),
+        5,
+    );
+    assert_eq!(preview.lines.len(), 5);
+    assert!(preview.omitted > 0);
+    for hunk in &preview.hunks {
+        assert_eq!(
+            hunk.old_len,
+            hunk.lines
+                .iter()
+                .filter(|line| matches!(line.kind, DiffKind::Delete | DiffKind::Equal))
+                .count()
+        );
+        assert_eq!(
+            hunk.new_len,
+            hunk.lines
+                .iter()
+                .filter(|line| matches!(line.kind, DiffKind::Insert | DiffKind::Equal))
+                .count()
+        );
+    }
+}
+
+#[test]
+fn outcome_labels_cover_every_terminal_outcome() {
+    assert_eq!(outcome_label(TurnOutcome::Completed), "completed");
+    assert_eq!(outcome_label(TurnOutcome::Failed), "failed");
+    assert_eq!(outcome_label(TurnOutcome::Cancelled), "cancelled");
+    assert_eq!(outcome_label(TurnOutcome::Interrupted), "interrupted");
 }

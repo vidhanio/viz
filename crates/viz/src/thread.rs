@@ -43,6 +43,8 @@ pub enum ThreadCommand {
     Set(SetArgs),
     /// Fork a thread into a new thread with a copy of its transcript.
     Fork(ForkArgs),
+    /// Move a thread to a new working directory.
+    Move(MoveArgs),
     /// Answer a pending question.
     Answer {
         /// Thread identifier.
@@ -64,6 +66,7 @@ impl ThreadCommand {
             Self::Stop { thread } => Self::stop(context, thread).await,
             Self::Set(args) => Self::set(context, args).await,
             Self::Fork(args) => Self::fork(context, args).await,
+            Self::Move(args) => Self::move_thread(context, args).await,
             Self::Answer { thread, answer } => Self::answer(context, thread, &answer).await,
         }
     }
@@ -186,6 +189,18 @@ impl ThreadCommand {
         Ok(Exit::Success)
     }
 
+    async fn move_thread(context: &Context, args: MoveArgs) -> Result<Exit> {
+        let cwd = context.resolve_path(Some(&args.cwd))?;
+        let detail = context
+            .call(methods::ThreadMove {
+                id: args.thread,
+                cwd,
+            })
+            .await?;
+        context.print(&detail)?;
+        Ok(Exit::Success)
+    }
+
     async fn answer(context: &Context, thread: ThreadId, args: &AnswerArgs) -> Result<Exit> {
         let (request_id, answer) = args.resolve()?;
         let request = methods::QuestionAnswer {
@@ -251,6 +266,15 @@ pub struct ForkArgs {
     /// Create a managed worktree on this branch for the forked thread.
     #[arg(long)]
     worktree_branch: Option<String>,
+}
+/// `viz thread move`.
+#[derive(Debug, Args)]
+pub struct MoveArgs {
+    /// Thread identifier.
+    #[arg(add = ArgValueCompleter::new(CompletionValue::Thread))]
+    thread: ThreadId,
+    /// New working directory path.
+    cwd: std::path::PathBuf,
 }
 #[derive(Debug, Args)]
 pub struct ListArgs {

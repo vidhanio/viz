@@ -9,7 +9,7 @@ use support::{
 };
 use tokio::sync::mpsc;
 use viz_client::{
-    ConfiguredEndpoint, ConnectionStatus, EnvId, EnvState, FleetClient, FleetState,
+    ConfiguredEndpoint, ConnectionStatus, Endpoint, EnvId, EnvState, FleetClient, FleetState,
     PromptSubmission, ThreadKey,
     protocol::{
         DeltaKind, EntryData, EntryId, Event, NoticeLevel, Request, RpcError, SendOutcome,
@@ -675,6 +675,51 @@ endpoint = {:?}
             .expect("peer")
             .local
     );
+}
+
+#[tokio::test]
+async fn connect_config_deduplicates_explicit_local_environment() {
+    let thread_id = ThreadId::new();
+    let data = ServerData::new(sample_thread(thread_id.clone(), "Configured"));
+    let mut server = TestServer::start(data);
+    let Endpoint::Unix(socket) = server.endpoint() else {
+        panic!("test server must listen on a Unix socket");
+    };
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let config = directory.path().join("config.toml");
+    let text = format!(
+        r#"
+[server]
+socket = {:?}
+
+[environments.workstation]
+endpoint = "local"
+"#,
+        socket.as_str(),
+    );
+    fs::write(&config, text).expect("write config");
+    let fleet = FleetClient::connect_config(Some(&config), fast_options()).expect("connect config");
+    let workstation = EnvId::parse("workstation").expect("workstation env");
+    assert_eq!(fleet.default_env(), &workstation);
+    let control = server.next_connection().await;
+    let state = wait_fleet(&fleet, |state| {
+        state.env(&workstation).is_some_and(EnvState::is_connected)
+            && state.summary(&env_key(&workstation, &thread_id)).is_some()
+    })
+    .await;
+    assert_eq!(
+        state
+            .envs()
+            .iter()
+            .map(|env| env.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["workstation"]
+    );
+    assert!(state.env(&workstation).expect("workstation").local);
+    assert_eq!(state.envs()[0].workspace.threads().len(), 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.active_connection_count(), 1);
+    drop(control);
 }
 
 #[tokio::test]

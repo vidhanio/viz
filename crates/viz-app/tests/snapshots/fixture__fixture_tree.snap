@@ -36,6 +36,52 @@ WorkspaceTree {
                             "thr_01900000-0000-7000-8000-000000000007",
                         ),
                     },
+                    home_node: Some(
+                        ThreadNode {
+                            key: ThreadKey {
+                                env: EnvId(
+                                    "local",
+                                ),
+                                id: ThreadId(
+                                    "thr_01900000-0000-7000-8000-000000000007",
+                                ),
+                            },
+                            summary: ThreadSummary {
+                                id: ThreadId(
+                                    "thr_01900000-0000-7000-8000-000000000007",
+                                ),
+                                title: "Maya",
+                                repo: "/home/viz/.local/state/viz/bots/maya",
+                                cwd: "/home/viz/.local/state/viz/bots/maya",
+                                worktree: None,
+                                harness: Some(
+                                    "claude",
+                                ),
+                                settings: ThreadSettings {
+                                    model: None,
+                                    thinking: None,
+                                    options: {},
+                                },
+                                parent: None,
+                                bot: Some(
+                                    "maya",
+                                ),
+                                archived: false,
+                                unread: true,
+                                status: Idle,
+                                updated_at: 1700000000050,
+                            },
+                            status: Idle,
+                            cross_env: None,
+                            children: [],
+                            attention: AttentionRollup {
+                                waiting_question: 0,
+                                error: 0,
+                                working: 0,
+                                unread: 1,
+                            },
+                        },
+                    ),
                     status: Idle,
                     unread: true,
                     children: [],

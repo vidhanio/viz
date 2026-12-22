@@ -140,6 +140,8 @@ pub struct BotNode {
     pub info: BotInfo,
     /// Home thread key on this environment.
     pub home: ThreadKey,
+    /// Home thread node for tree lookups, when its summary is visible.
+    pub home_node: Option<ThreadNode>,
     /// Live status of the bot's home thread.
     pub status: ThreadStatus,
     /// Whether the bot's home thread has unread activity.
@@ -318,9 +320,6 @@ impl WorkspaceTree {
         }
         let mut built: BTreeMap<ThreadKey, ThreadNode> = BTreeMap::new();
         for key in order.iter().rev() {
-            if bot_homes.contains(key) {
-                continue;
-            }
             let Some(thread) = threads.get(key) else {
                 continue;
             };
@@ -342,11 +341,13 @@ impl WorkspaceTree {
                 .get(key)
                 .filter(|parent| parent.env != key.env)
                 .map(|_parent| key.env.clone());
+            let mut summary = thread.summary.clone();
+            summary.status = thread.status;
             built.insert(
                 key.clone(),
                 ThreadNode {
                     key: key.clone(),
-                    summary: thread.summary.clone(),
+                    summary,
                     status: thread.status,
                     cross_env,
                     children: nodes,
@@ -464,6 +465,11 @@ impl WorkspaceTree {
         }
         for env in &self.envs {
             for bot in &env.bots {
+                if let Some(node) = &bot.home_node
+                    && &node.key == key
+                {
+                    return Some(node);
+                }
                 if let Some(found) = search(&bot.children, key) {
                     return Some(found);
                 }
@@ -553,13 +559,18 @@ fn build_bots(
                     continue;
                 }
             }
-            let children = take_bot_children(&home, children_by_parent, built);
+            let home_node = built.remove(&home);
+            let children = home_node.as_ref().map_or_else(
+                || take_bot_children(&home, children_by_parent, built),
+                |node| node.children.clone(),
+            );
             let attention = bot_attention(status, unread, &children);
             by_handle.insert(
                 bot.handle.clone(),
                 BotNode {
                     info: bot.clone(),
                     home,
+                    home_node,
                     status,
                     unread,
                     children,
@@ -576,7 +587,11 @@ fn build_bots(
             continue;
         };
         by_handle.entry(handle.clone()).or_insert_with(|| {
-            let children = take_bot_children(key, children_by_parent, built);
+            let home_node = built.remove(key);
+            let children = home_node.as_ref().map_or_else(
+                || take_bot_children(key, children_by_parent, built),
+                |node| node.children.clone(),
+            );
             let attention = bot_attention(thread.status, thread.summary.unread, &children);
             BotNode {
                 info: BotInfo {
@@ -587,6 +602,7 @@ fn build_bots(
                     discord_connected: false,
                 },
                 home: key.clone(),
+                home_node,
                 status: thread.status,
                 unread: thread.summary.unread,
                 children,

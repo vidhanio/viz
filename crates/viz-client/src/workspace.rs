@@ -1,9 +1,6 @@
 //! In-memory mirror of one environment's workspace.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use viz_protocol::{
     BotInfo, DeltaKind, Entry, EntryCursor, EntryData, EntryId, EntryPage, HarnessInfo,
@@ -344,15 +341,6 @@ fn merge_turn_in(transcript: &mut Transcript, turn: TurnSummary) {
     }
 }
 
-/// Threads grouped by repository for frontend navigation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoGroup<'a> {
-    pub repo: &'a str,
-    pub label: &'a str,
-    pub pinned: bool,
-    pub threads: Vec<&'a ThreadSummary>,
-}
-
 /// In-memory workspace for one environment.
 #[derive(Debug, Clone, Default)]
 #[expect(
@@ -364,7 +352,6 @@ pub struct Workspace {
     threads: BTreeMap<ThreadId, Arc<ThreadView>>,
     thread_revs: BTreeMap<ThreadId, u64>,
     workspace_rev: u64,
-    server_rev: u64,
 }
 
 impl Workspace {
@@ -391,12 +378,6 @@ impl Workspace {
         self.workspace_rev
     }
 
-    /// Revision bumped only by server-owned workspace data changes, excluding
-    /// local tab/view operations such as opening or closing a thread.
-    pub(crate) const fn server_rev(&self) -> u64 {
-        self.server_rev
-    }
-
     /// Revision of an open thread's view, if loaded.
     #[must_use]
     pub fn thread_rev(&self, id: &ThreadId) -> Option<u64> {
@@ -405,10 +386,6 @@ impl Workspace {
 
     const fn bump_workspace(&mut self) {
         self.workspace_rev = self.workspace_rev.saturating_add(1);
-    }
-
-    const fn bump_server(&mut self) {
-        self.server_rev = self.server_rev.saturating_add(1);
     }
 
     fn next_thread_rev(&mut self, id: &ThreadId) -> u64 {
@@ -469,7 +446,6 @@ impl Workspace {
         if let Some(snapshot) = &mut self.snapshot {
             Arc::make_mut(snapshot).subscriptions = subscriptions;
             self.bump_workspace();
-            self.bump_server();
         }
     }
 
@@ -477,7 +453,6 @@ impl Workspace {
         if let Some(snapshot) = &mut self.snapshot {
             Arc::make_mut(snapshot).harnesses = harnesses;
             self.bump_workspace();
-            self.bump_server();
         }
     }
 
@@ -504,74 +479,12 @@ impl Workspace {
             }
         }
         self.bump_workspace();
-        self.bump_server();
     }
 
     /// Summary for one thread from the latest snapshot.
     #[must_use]
     pub fn thread_summary(&self, id: &ThreadId) -> Option<&ThreadSummary> {
         self.threads().iter().find(|summary| &summary.id == id)
-    }
-
-    /// Threads grouped by repository. Pinned repositories come first in
-    /// configured order even when they have no threads; remaining repositories
-    /// follow by most recent thread activity, tie-broken by path. Threads
-    /// within each group are ordered newest first, and each label is the
-    /// repository directory's basename.
-    #[must_use]
-    pub fn repo_groups(&self) -> Vec<RepoGroup<'_>> {
-        let Some(snapshot) = self.snapshot() else {
-            return Vec::new();
-        };
-        let mut by_repo: BTreeMap<&str, Vec<&ThreadSummary>> = BTreeMap::new();
-        for thread in &snapshot.threads {
-            by_repo
-                .entry(thread.repo.as_str())
-                .or_default()
-                .push(thread);
-        }
-        for threads in by_repo.values_mut() {
-            threads.sort_by(|left, right| {
-                right
-                    .updated_at
-                    .cmp(&left.updated_at)
-                    .then_with(|| right.id.cmp(&left.id))
-            });
-        }
-        let mut pinned_seen = BTreeSet::new();
-        let mut groups = Vec::with_capacity(by_repo.len().max(snapshot.pinned_repos.len()));
-        for repo in &snapshot.pinned_repos {
-            let repo = repo.as_str();
-            if !pinned_seen.insert(repo) {
-                continue;
-            }
-            let threads = by_repo.remove(repo).unwrap_or_default();
-            groups.push(RepoGroup {
-                repo,
-                label: repo_label(repo),
-                pinned: true,
-                threads,
-            });
-        }
-        let mut remaining: Vec<(&str, Vec<&ThreadSummary>)> = by_repo.into_iter().collect();
-        remaining.sort_by(|(left_repo, left_threads), (right_repo, right_threads)| {
-            let left_activity = left_threads
-                .first()
-                .map_or(i64::MIN, |thread| thread.updated_at);
-            let right_activity = right_threads
-                .first()
-                .map_or(i64::MIN, |thread| thread.updated_at);
-            right_activity
-                .cmp(&left_activity)
-                .then_with(|| left_repo.cmp(right_repo))
-        });
-        groups.extend(remaining.into_iter().map(|(repo, threads)| RepoGroup {
-            repo,
-            label: repo_label(repo),
-            pinned: false,
-            threads,
-        }));
-        groups
     }
 
     /// Loaded detail and entries for an open thread.
@@ -641,7 +554,6 @@ impl Workspace {
         }
         self.snapshot = Some(Arc::new(snapshot));
         self.bump_workspace();
-        self.bump_server();
     }
 
     /// Installs a thread view from a fresh subscription baseline, reconciling
@@ -658,10 +570,7 @@ impl Workspace {
                 None => threads.push(summary),
             }
         }
-        let replaced = self.threads.insert(id, Arc::new(view)).is_some();
-        if replaced {
-            self.bump_server();
-        }
+        let _previous = self.threads.insert(id, Arc::new(view));
         self.bump_workspace();
     }
 
@@ -674,7 +583,6 @@ impl Workspace {
         }
         if removed || self.snapshot.is_some() {
             self.bump_workspace();
-            self.bump_server();
         }
     }
 
@@ -682,6 +590,26 @@ impl Workspace {
         if self.threads.remove(id).is_some() {
             self.bump_workspace();
         }
+    }
+
+    /// Invalidates every loaded view's pre-reconnect subscription identity
+    /// while keeping its rendered detail and transcript visible until the new
+    /// connection's resubscribe baseline arrives.
+    pub(crate) fn invalidate_subscriptions(&mut self) {
+        let ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in &ids {
+            let rev = self.next_thread_rev(id);
+            if let Some(view) = self.threads.get_mut(id) {
+                let view = Arc::make_mut(view);
+                view.sync.subscription = SubscriptionId::new();
+                view.sync.revision = 0;
+                view.thread_rev = rev;
+            }
+        }
+        self.bump_workspace();
     }
 
     pub(crate) fn update_detail(&mut self, id: &ThreadId, detail: ThreadDetail) {
@@ -749,10 +677,4 @@ pub(crate) fn older_cursor(entries: &[Entry]) -> Option<EntryCursor> {
     entries
         .first()
         .map(|entry| EntryCursor::Before { seq: entry.seq })
-}
-
-fn repo_label(repo: &str) -> &str {
-    let trimmed = repo.trim_end_matches('/');
-    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if name.is_empty() { repo } else { name }
 }

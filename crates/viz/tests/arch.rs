@@ -259,31 +259,33 @@ fn no_rustfmt_skip_in_crates() {
 /// Nullable columns are compared with `IS`.
 #[test]
 fn checks_compare_nullable_columns_with_is() {
-    let schema =
-        fs::read_to_string(workspace_root().join("crates/viz-server/migrations/0001_schema.sql"))
-            .expect("read the schema");
+    let migrations = workspace_root().join("crates/viz-server/migrations");
+    let mut schemas: Vec<_> = fs::read_dir(&migrations)
+        .expect("read migrations")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sql"))
+        .collect();
+    schemas.sort();
     let mut violations = Vec::new();
-    for table in schema.split("CREATE TABLE ").skip(1) {
-        let body = table.split(") STRICT;").next().unwrap_or(table);
-        let nullable: Vec<&str> = body
-            .lines()
-            .filter(|line| !line.contains("NOT NULL") && !line.contains("PRIMARY KEY"))
-            .filter_map(|line| {
-                let mut words = line.split_whitespace();
-                let column = words.next()?;
-                let kind = words.next()?.trim_end_matches(',');
-                matches!(kind, "TEXT" | "INTEGER" | "BLOB" | "REAL" | "ANY").then_some(column)
-            })
-            .collect();
-        for line in body.lines().filter(|line| line.contains("CHECK (")) {
-            let compared = nullable.iter().any(|column| {
-                ["=", "!=", "<>"].iter().any(|operator| {
-                    line.contains(&format!(" {column} {operator} "))
-                        || line.contains(&format!("({column} {operator} "))
+    for schema in schemas {
+        let content = fs::read_to_string(&schema).expect("read the schema");
+        for table in content.split("CREATE TABLE ").skip(1) {
+            let body = table.split(") STRICT;").next().unwrap_or(table);
+            let nullable: Vec<&str> = body
+                .lines()
+                .filter(|line| !line.contains("NOT NULL") && !line.contains("PRIMARY KEY"))
+                .filter_map(|line| {
+                    let mut words = line.split_whitespace();
+                    let column = words.next()?;
+                    let kind = words.next()?.trim_end_matches(',');
+                    matches!(kind, "TEXT" | "INTEGER" | "BLOB" | "REAL" | "ANY").then_some(column)
                 })
-            });
-            if compared {
-                violations.push(line.trim().to_owned());
+                .collect();
+            for line in body.lines().filter(|line| line.contains("CHECK (")) {
+                if compares_nullable_column(line, &nullable) {
+                    violations.push(format!("{}: {}", schema.display(), line.trim()));
+                }
             }
         }
     }
@@ -292,6 +294,15 @@ fn checks_compare_nullable_columns_with_is() {
         "a CHECK compares a nullable column with `=`; use `IS`:\n{}",
         violations.join("\n")
     );
+}
+
+fn compares_nullable_column(line: &str, nullable: &[&str]) -> bool {
+    nullable.iter().any(|column| {
+        ["=", "!=", "<>"].iter().any(|operator| {
+            line.contains(&format!(" {column} {operator} "))
+                || line.contains(&format!("({column} {operator} "))
+        })
+    })
 }
 
 /// Every workspace crate inherits `[lints] workspace = true`.
@@ -494,7 +505,7 @@ fn source_files_stay_under_size_cap() {
 fn clients_use_typed_rpc_calls() {
     let root = workspace_root();
     let mut files = Vec::new();
-    for krate in ["viz", "viz-client", "viz-tui"] {
+    for krate in ["viz", "viz-client", "viz-app", "viz-tui"] {
         collect_rust_files(&root.join("crates").join(krate).join("src"), &mut files);
     }
     files.push(root.join("crates/viz-server/src/agents.rs"));

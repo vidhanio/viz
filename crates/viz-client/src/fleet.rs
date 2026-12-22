@@ -13,7 +13,7 @@ use crate::{
     client::{
         ClientOptions, ClientState, ConnectionStatus, Notice, PromptSubmission, WorkspaceClient,
     },
-    config::ClientConfig,
+    config::{ClientConfig, deduplicate_local_endpoints},
     error::{Error, Result},
     key::ThreadKey,
     workspace::{ThreadView, Workspace},
@@ -166,6 +166,20 @@ impl FleetState {
             .map(|env| &env.id)
     }
 
+    /// Whether the thread is actively executing (working, steering, waiting
+    /// for an answer, or holding a running turn).
+    #[must_use]
+    pub fn is_busy(&self, key: &ThreadKey) -> bool {
+        self.thread(key)
+            .is_some_and(|view| view.detail().running_turn.is_some())
+            || matches!(
+                self.status(key),
+                Some(
+                    ThreadStatus::Working | ThreadStatus::Steering | ThreadStatus::WaitingQuestion
+                )
+            )
+    }
+
     /// Monotonic revision bumped whenever any environment's state updates.
     #[must_use]
     pub const fn fleet_rev(&self) -> u64 {
@@ -207,11 +221,26 @@ impl FleetClient {
     /// Connects one [`WorkspaceClient`] per configured endpoint and begins
     /// merging their state and notices into one fleet watch.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one constructor wires every environment client and merger task together"
+    )]
     pub fn connect(
         endpoints: Vec<ConfiguredEndpoint>,
         default_env: EnvId,
         options: ClientOptions,
     ) -> Self {
+        let endpoints = deduplicate_local_endpoints(endpoints);
+        let default_env = if endpoints.iter().any(|target| target.id == default_env) {
+            default_env
+        } else if default_env == EnvId::local() {
+            endpoints
+                .iter()
+                .find(|target| target.local)
+                .map_or(default_env, |target| target.id.clone())
+        } else {
+            default_env
+        };
         let mut env_clients = Vec::with_capacity(endpoints.len());
         let mut initial_envs = Vec::with_capacity(endpoints.len());
         let mut state_receivers = Vec::with_capacity(endpoints.len());
@@ -281,13 +310,20 @@ impl FleetClient {
         let endpoints = ClientConfig::endpoints(config)?;
         let client = ClientConfig::load(config)?;
         let default_env = match client.environment {
-            None => EnvId::local(),
+            None => endpoints
+                .iter()
+                .find(|target| target.local)
+                .map_or_else(EnvId::local, |target| target.id.clone()),
             Some(name) => {
                 let id = EnvId::parse(&name).map_err(|_error| {
                     Error::Endpoint(ResolveEndpointError::Unknown(name.clone()))
                 })?;
                 if endpoints.iter().any(|target| target.id == id) {
                     id
+                } else if id == EnvId::local()
+                    && let Some(local) = endpoints.iter().find(|target| target.local)
+                {
+                    local.id.clone()
                 } else {
                     return Err(Error::Endpoint(ResolveEndpointError::Unknown(name)));
                 }

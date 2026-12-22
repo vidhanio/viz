@@ -2,7 +2,7 @@
 
 use viz_protocol::{ErrorCode, SubscriptionId, ThreadDetail, ThreadId, WorkspaceSnapshot, methods};
 
-use super::{ConnectionTask, RpcEvent};
+use super::{ConnectionTask, RpcEvent, WorkspaceMutation};
 
 impl ConnectionTask {
     pub(super) fn request_workspace_refresh(&mut self) {
@@ -18,14 +18,12 @@ impl ConnectionTask {
         };
         self.refreshing_workspace = true;
         let generation = self.generation;
-        let start_server_rev = self.workspace.server_rev();
         let start_loaded = self.workspace.loaded_subscriptions();
         let rpc_tx = self.rpc_tx.clone();
         tokio::spawn(async move {
             let result = client.call(methods::WorkspaceSnapshot).await;
             let _sent = rpc_tx.send(RpcEvent::WorkspaceSnapshot {
                 generation,
-                start_server_rev,
                 start_loaded,
                 result,
             });
@@ -35,7 +33,6 @@ impl ConnectionTask {
     pub(super) fn handle_workspace_snapshot(
         &mut self,
         generation: u64,
-        start_server_rev: u64,
         start_loaded: &[(ThreadId, SubscriptionId)],
         result: Result<WorkspaceSnapshot, viz_rpc::Error>,
     ) {
@@ -49,16 +46,6 @@ impl ConnectionTask {
         self.refreshing_workspace = false;
         match result {
             Ok(snapshot) => {
-                if self.workspace.server_rev() != start_server_rev {
-                    tracing::debug!(
-                        start_server_rev,
-                        current_server_rev = self.workspace.server_rev(),
-                        "discarding stale workspace snapshot after concurrent server changes"
-                    );
-                    self.workspace_refresh_dirty = false;
-                    self.request_workspace_refresh();
-                    return;
-                }
                 let preserve: Vec<ThreadId> = self
                     .workspace
                     .loaded_subscriptions()
@@ -74,6 +61,22 @@ impl ConnectionTask {
                     .collect();
                 self.workspace
                     .replace_snapshot_preserving(snapshot, &preserve);
+                for mutation in std::mem::take(&mut self.workspace_refresh_buffer) {
+                    match mutation {
+                        WorkspaceMutation::Summary(summary) => {
+                            self.workspace.upsert_summary(*summary);
+                        }
+                        WorkspaceMutation::Removed(id) => {
+                            self.workspace.remove_thread(&id);
+                        }
+                        WorkspaceMutation::Harnesses(harnesses) => {
+                            self.workspace.apply_harnesses(harnesses);
+                        }
+                        WorkspaceMutation::Subscriptions(subscriptions) => {
+                            self.workspace.apply_subscriptions(subscriptions);
+                        }
+                    }
+                }
                 self.publish();
                 self.spawn_thread_detail_refreshes();
                 if self.workspace_refresh_dirty {
@@ -147,7 +150,9 @@ impl ConnectionTask {
                     &error,
                     viz_rpc::Error::Rpc(rpc) if rpc.code == ErrorCode::NotFound
                 ) {
-                    self.workspace.unload_thread(id);
+                    self.open_threads.remove(id);
+                    self.subs.remove(id);
+                    self.workspace.remove_thread(id);
                     self.publish();
                 } else {
                     tracing::debug!(%error, %id, "refreshing thread detail failed");

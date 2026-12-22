@@ -29,5 +29,5 @@ pub use crate::{
     fleet::{EnvState, FleetClient, FleetNotice, FleetState},
     key::{ThreadKey, short_thread_id},
     overlay::{OverlayEntry, StreamOverlay},
-    workspace::{RepoGroup, ThreadView, Workspace},
+    workspace::{ThreadView, Workspace},
 };

@@ -20,7 +20,7 @@ pub struct TabView {
     pub env_badge: Option<String>,
     /// Live thread status.
     pub status: ThreadStatus,
-    /// Whether the tab needs attention (pending question, error, or unread).
+    /// Whether the tab needs attention (pending question or error).
     pub attention: bool,
     /// Whether the thread is marked unread.
     pub unread: bool,
@@ -252,8 +252,7 @@ impl Tabs {
         );
         let unread = summary.is_some_and(|summary| summary.unread);
         let presence = loaded.map_or(HarnessPresence::Closed, |view| view.detail().presence);
-        let attention =
-            matches!(status, ThreadStatus::WaitingQuestion | ThreadStatus::Error) || unread;
+        let attention = matches!(status, ThreadStatus::WaitingQuestion | ThreadStatus::Error);
         TabView {
             key: key.clone(),
             title,

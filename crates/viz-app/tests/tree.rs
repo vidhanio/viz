@@ -12,12 +12,12 @@ use proptest::prelude::*;
 use viz_app::{
     EnvId, EnvState, FleetState, ThreadKey, fixture,
     protocol::{
-        BotInfo, Hello, PROTOCOL_VERSION, ThreadId, ThreadRef, ThreadStatus, ThreadSummary,
-        WorkspaceSnapshot,
+        BotInfo, HarnessPresence, Hello, PROTOCOL_VERSION, SubscriptionId, ThreadBaseline,
+        ThreadDetail, ThreadId, ThreadRef, ThreadStatus, ThreadSummary, WorkspaceSnapshot,
     },
     tree::{AttentionRollup, TreeFilter, WorkspaceTree},
 };
-use viz_client::{ConnectionStatus, Endpoint, SocketPath, Workspace};
+use viz_client::{ConnectionStatus, Endpoint, SocketPath, ThreadView, Workspace};
 
 fn env_id(name: &str) -> EnvId {
     EnvId::parse(name).expect("valid env id")
@@ -671,6 +671,55 @@ fn deep_parent_chain_builds_and_searches_without_recursion() {
     }
     assert_eq!(found, usize::try_from(depth).expect("depth fits usize"));
     assert_eq!(tree.envs[0].attention.working, 1);
+}
+
+#[test]
+fn find_thread_includes_bot_home_and_summary_status_matches_node() {
+    let fixture = fixture::Fixture::new();
+    let tree = fixture.tree();
+    let local = tree.env(&fixture.local_env).expect("local");
+    let bot = &local.bots[0];
+    let home = tree.find_thread(&bot.home).expect("bot home node");
+    assert_eq!(home.key, bot.home);
+    assert_eq!(home.status, bot.status);
+    assert_eq!(home.summary.status, bot.status);
+    assert_eq!(home.children.len(), bot.children.len());
+
+    let mut fleet = fixture.fleet.clone();
+    let key = fixture.active_key.clone();
+    let env = fleet
+        .envs
+        .iter_mut()
+        .find(|env| env.id == fixture.local_env)
+        .expect("local env");
+    let mut loaded = env
+        .workspace
+        .thread_summary(&key.id)
+        .expect("summary")
+        .clone();
+    loaded.status = ThreadStatus::Error;
+    let baseline = ThreadBaseline {
+        subscription_id: SubscriptionId::new(),
+        revision: 1,
+        detail: Box::new(ThreadDetail {
+            summary: loaded,
+            available_options: Vec::new(),
+            commands: Vec::new(),
+            pending_question: None,
+            running_turn: None,
+            presence: HarnessPresence::Ready,
+        }),
+        entries: Vec::new(),
+        turns: Vec::new(),
+        overlay: None,
+        has_more: false,
+    };
+    env.workspace
+        .insert_view(key.id.clone(), ThreadView::from_baseline(baseline));
+    let tree = WorkspaceTree::from_fleet(&fleet);
+    let node = tree.find_thread(&key).expect("loaded thread node");
+    assert_eq!(node.status, ThreadStatus::Error);
+    assert_eq!(node.summary.status, ThreadStatus::Error);
 }
 
 #[test]

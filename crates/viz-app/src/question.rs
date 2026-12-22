@@ -31,6 +31,22 @@ pub struct FormValues {
     fields: Vec<FormField>,
 }
 
+/// Read-only typed view of one form field's current value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormValue<'a> {
+    /// Free-form text field value.
+    Text(&'a str),
+    /// Select field options (`(id, label)`) and selected index.
+    Select {
+        /// Selectable `(id, label)` pairs in schema order.
+        options: &'a [(String, String)],
+        /// Index of the currently selected option.
+        selected: usize,
+    },
+    /// Boolean field value.
+    Boolean(bool),
+}
+
 impl FormValues {
     /// Creates field values bound to `fields`, applying defaults.
     #[must_use]
@@ -65,6 +81,130 @@ impl FormValues {
                 })
                 .collect(),
         }
+    }
+
+    /// Number of form fields.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Whether the form has no fields.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Field identifier of field `index`.
+    #[must_use]
+    pub fn id(&self, index: usize) -> Option<&str> {
+        self.fields.get(index).map(|field| field.id.as_str())
+    }
+
+    /// Display label of field `index`.
+    #[must_use]
+    pub fn label(&self, index: usize) -> Option<&str> {
+        self.fields.get(index).map(|field| field.label.as_str())
+    }
+
+    /// Whether field `index` is required.
+    #[must_use]
+    pub fn required(&self, index: usize) -> Option<bool> {
+        self.fields.get(index).map(|field| field.required)
+    }
+
+    /// Replaces text field `index`'s value, returning whether it changed.
+    pub fn set_text(&mut self, index: usize, text: impl Into<String>) -> bool {
+        let text = text.into();
+        let Some(FieldState::Text(value)) =
+            self.fields.get_mut(index).map(|field| &mut field.state)
+        else {
+            return false;
+        };
+        if *value == text {
+            return false;
+        }
+        *value = text;
+        true
+    }
+
+    /// Typed value of field `index`.
+    #[must_use]
+    pub fn value(&self, index: usize) -> Option<FormValue<'_>> {
+        self.fields.get(index).map(|field| match &field.state {
+            FieldState::Text(value) => FormValue::Text(value),
+            FieldState::Select { options, selected } => FormValue::Select {
+                options,
+                selected: *selected,
+            },
+            FieldState::Boolean(value) => FormValue::Boolean(*value),
+        })
+    }
+
+    /// Alias for [`Self::value`].
+    #[must_use]
+    pub fn field(&self, index: usize) -> Option<FormValue<'_>> {
+        self.value(index)
+    }
+
+    /// Text field `index`'s current value, when it is a text field.
+    #[must_use]
+    pub fn text(&self, index: usize) -> Option<&str> {
+        match self.fields.get(index).map(|field| &field.state) {
+            Some(FieldState::Text(value)) => Some(value),
+            Some(FieldState::Select { .. } | FieldState::Boolean(_)) | None => None,
+        }
+    }
+
+    /// Select field `index`'s `(id, label)` options, or an empty slice for
+    /// another field kind.
+    #[must_use]
+    pub fn options(&self, index: usize) -> &[(String, String)] {
+        match self.fields.get(index).map(|field| &field.state) {
+            Some(FieldState::Select { options, .. }) => options,
+            Some(FieldState::Text(_) | FieldState::Boolean(_)) | None => &[],
+        }
+    }
+
+    /// Select field `index`'s selected option id, when it is a select field.
+    #[must_use]
+    pub fn selected_option(&self, index: usize) -> Option<&str> {
+        match self.fields.get(index).map(|field| &field.state) {
+            Some(FieldState::Select { options, selected }) => {
+                options.get(*selected).map(|(id, _)| id.as_str())
+            }
+            Some(FieldState::Text(_) | FieldState::Boolean(_)) | None => None,
+        }
+    }
+
+    /// Alias for [`Self::selected_option`].
+    #[must_use]
+    pub fn option(&self, index: usize) -> Option<&str> {
+        self.selected_option(index)
+    }
+
+    /// Select field `index`'s selected index, when it is a select field.
+    #[must_use]
+    pub fn selected_index(&self, index: usize) -> Option<usize> {
+        match self.fields.get(index).map(|field| &field.state) {
+            Some(FieldState::Select { selected, .. }) => Some(*selected),
+            Some(FieldState::Text(_) | FieldState::Boolean(_)) | None => None,
+        }
+    }
+
+    /// Boolean field `index`'s current value, when it is a boolean field.
+    #[must_use]
+    pub fn boolean(&self, index: usize) -> Option<bool> {
+        match self.fields.get(index).map(|field| &field.state) {
+            Some(FieldState::Boolean(value)) => Some(*value),
+            Some(FieldState::Text(_) | FieldState::Select { .. }) | None => None,
+        }
+    }
+
+    /// Alias for [`Self::boolean`].
+    #[must_use]
+    pub fn bool_value(&self, index: usize) -> Option<bool> {
+        self.boolean(index)
     }
 
     /// Display value of field `index`.
@@ -147,10 +287,15 @@ impl FormValues {
     pub fn accept(&self) -> Result<BTreeMap<String, Value>, String> {
         let mut values = BTreeMap::new();
         for field in &self.fields {
-            if field.required
-                && matches!(&field.state, FieldState::Text(value) if value.trim().is_empty())
-            {
-                return Err(format!("{} is required", field.label));
+            if field.required {
+                let missing = match &field.state {
+                    FieldState::Text(value) => value.trim().is_empty(),
+                    FieldState::Select { options, .. } => options.is_empty(),
+                    FieldState::Boolean(_) => false,
+                };
+                if missing {
+                    return Err(format!("{} is required", field.label));
+                }
             }
             let value = match &field.state {
                 FieldState::Text(value) => Value::String(value.clone()),

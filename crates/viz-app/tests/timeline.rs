@@ -462,7 +462,10 @@ fn tool_diff_hunks_include_line_and_word_changes_with_truncation() {
                 .iter()
                 .any(|segment| segment.kind == viz_app::presentation::DiffKind::Insert)
     }));
-    assert!(tool.diff.omitted > 0);
+    assert_eq!(
+        tool.diff.omitted, 0,
+        "a small hunk in a large unchanged file omits nothing"
+    );
 }
 
 #[test]

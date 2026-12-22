@@ -5,7 +5,7 @@
 //! entryless terminal turns), and the live streaming overlay into structured,
 //! UI-neutral item views.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use viz_client::{FleetState, ThreadKey, ThreadView, short_thread_id};
 use viz_protocol::{
@@ -516,8 +516,12 @@ pub fn group_turns<'a>(entries: &'a [Entry], turns: &'a [TurnSummary]) -> Vec<Tu
     let summaries: HashMap<&TurnId, &TurnSummary> =
         turns.iter().map(|summary| (&summary.id, summary)).collect();
     let mut groups: Vec<TurnGroup<'a>> = Vec::new();
+    let mut seen_turns: HashSet<&TurnId> = HashSet::new();
     for entry in entries {
         let turn_id = entry.turn_id.as_ref();
+        if let Some(id) = turn_id {
+            let _inserted = seen_turns.insert(id);
+        }
         let extends_last = groups.last().is_some_and(|group| group.turn_id == turn_id);
         if !extends_last {
             groups.push(TurnGroup {
@@ -530,26 +534,38 @@ pub fn group_turns<'a>(entries: &'a [Entry], turns: &'a [TurnSummary]) -> Vec<Tu
             group.entries.push(entry);
         }
     }
-    let mut ordered: Vec<&TurnSummary> = turns.iter().collect();
-    ordered.sort_by_key(|summary| summary.seq);
-    for summary in ordered {
-        if summary.status.outcome().is_none() || contains_turn(&groups, &summary.id) {
-            continue;
-        }
-        let position = groups
-            .iter()
-            .position(|group| group.summary.is_some_and(|known| known.seq > summary.seq))
-            .unwrap_or(groups.len());
-        groups.insert(
-            position,
-            TurnGroup {
+    let mut missing: Vec<&TurnSummary> = turns
+        .iter()
+        .filter(|summary| summary.status.outcome().is_some() && !seen_turns.contains(&summary.id))
+        .collect();
+    missing.sort_by_key(|summary| summary.seq);
+    let mut merged: Vec<TurnGroup<'a>> = Vec::with_capacity(groups.len() + missing.len());
+    let mut missing_iter = missing.into_iter().peekable();
+    for group in groups {
+        let key = group.summary.map_or_else(
+            || group.entries.first().map_or(i64::MIN, |entry| entry.seq),
+            |summary| summary.seq,
+        );
+        while missing_iter.peek().is_some_and(|summary| summary.seq < key) {
+            let Some(summary) = missing_iter.next() else {
+                break;
+            };
+            merged.push(TurnGroup {
                 turn_id: Some(&summary.id),
                 summary: Some(summary),
                 entries: Vec::new(),
-            },
-        );
+            });
+        }
+        merged.push(group);
     }
-    groups
+    for summary in missing_iter {
+        merged.push(TurnGroup {
+            turn_id: Some(&summary.id),
+            summary: Some(summary),
+            entries: Vec::new(),
+        });
+    }
+    merged
 }
 
 /// Groups a loaded thread's entries, turns, and running turn for rendering.

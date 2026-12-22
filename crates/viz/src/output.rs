@@ -122,12 +122,13 @@ fn write_entry_page(page: &EntryPage, out: &mut dyn io::Write) -> io::Result<()>
         for &entry in &group.entries {
             entry.write_text(out)?;
         }
-        if group.entries.is_empty()
-            && let Some(summary) = group.summary
+        if let Some(summary) = group.summary
             && let Some(outcome) = summary.status.outcome()
             && outcome != TurnOutcome::Completed
         {
-            writeln!(out, "> {}", summary.prompt.text)?;
+            if group.entries.is_empty() {
+                writeln!(out, "> {}", summary.prompt.text)?;
+            }
             write!(out, "[{}]", summary.status.wire_name())?;
             if let Some(error) = &summary.error {
                 write!(out, " {error}")?;
@@ -700,6 +701,63 @@ mod tests {
         assert_eq!(
             text,
             "answer one\n> failed prompt\n[failed] boom\n> interrupted prompt\n[interrupted]\nanswer four\n"
+        );
+    }
+
+    #[test]
+    fn entry_page_reports_terminal_status_even_when_entries_exist() {
+        let thread_id = ThreadId::new();
+        let turn_id = TurnId::new();
+        let summary = TurnSummary {
+            id: turn_id.clone(),
+            thread_id: thread_id.clone(),
+            seq: 1,
+            status: TurnStatus::Failed,
+            prompt: Prompt {
+                text: "failed prompt".into(),
+                attachments: Vec::new(),
+            },
+            origin: TurnOrigin::User,
+            error: Some("tool exploded".into()),
+            usage: None,
+            created_at: 1,
+            ended_at: Some(2),
+        };
+        let entries = vec![
+            Entry {
+                seq: 1,
+                id: EntryId::new(),
+                thread_id: thread_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                data: EntryData::Prompt {
+                    text: "failed prompt".into(),
+                    attachments: Vec::new(),
+                    origin: TurnOrigin::User,
+                },
+                created_at: 1,
+            },
+            Entry {
+                seq: 2,
+                id: EntryId::new(),
+                thread_id,
+                turn_id: Some(turn_id),
+                data: EntryData::Text {
+                    text: "partial answer".into(),
+                },
+                created_at: 2,
+            },
+        ];
+        let page = EntryPage {
+            entries,
+            turns: vec![summary],
+            has_more: false,
+        };
+        let mut out = Vec::new();
+        write_entry_page(&page, &mut out).expect("render page");
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert_eq!(
+            text,
+            "> failed prompt\npartial answer\n[failed] tool exploded\n"
         );
     }
 }

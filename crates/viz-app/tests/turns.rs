@@ -155,3 +155,93 @@ fn entryless_terminal_turns_get_their_own_group_in_sequence_order() {
     assert_eq!(groups[2].turn_id, Some(&last_turn));
     assert_eq!(groups[2].entries.len(), 1);
 }
+
+#[test]
+fn entryless_summaries_order_around_turnless_entries() {
+    let thread_id = ThreadId::new();
+    let earlier_turn = TurnId::new();
+    let later_turn = TurnId::new();
+    let earlier = sample_turn(
+        &thread_id,
+        earlier_turn.clone(),
+        1,
+        viz_app::protocol::TurnStatus::Completed,
+        "earlier",
+    );
+    let missing = sample_turn(
+        &thread_id,
+        TurnId::new(),
+        3,
+        viz_app::protocol::TurnStatus::Failed,
+        "missing",
+    );
+    let later = sample_turn(
+        &thread_id,
+        later_turn.clone(),
+        4,
+        viz_app::protocol::TurnStatus::Completed,
+        "later",
+    );
+    let entries = vec![
+        sample_entry(
+            1,
+            EntryId::new(),
+            thread_id.clone(),
+            Some(earlier_turn),
+            EntryData::Text { text: "one".into() },
+        ),
+        sample_entry(
+            2,
+            EntryId::new(),
+            thread_id.clone(),
+            None,
+            EntryData::Compaction {
+                summary: "between".into(),
+            },
+        ),
+        sample_entry(
+            5,
+            EntryId::new(),
+            thread_id,
+            Some(later_turn),
+            EntryData::Text {
+                text: "five".into(),
+            },
+        ),
+    ];
+    let turns = [later, earlier, missing];
+    let groups = group_turns(&entries, &turns);
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0].summary.map(|summary| summary.seq), Some(1));
+    assert_eq!(groups[1].turn_id, None);
+    assert_eq!(groups[2].summary.map(|summary| summary.seq), Some(3));
+    assert_eq!(groups[2].entries.len(), 0);
+    assert_eq!(groups[3].summary.map(|summary| summary.seq), Some(4));
+}
+
+#[test]
+fn entryless_summary_orders_before_leading_turnless_entries() {
+    let thread_id = ThreadId::new();
+    let missing = sample_turn(
+        &thread_id,
+        TurnId::new(),
+        0,
+        viz_app::protocol::TurnStatus::Failed,
+        "earliest",
+    );
+    let entries = vec![sample_entry(
+        1,
+        EntryId::new(),
+        thread_id,
+        None,
+        EntryData::Compaction {
+            summary: "earlier entry".into(),
+        },
+    )];
+    let turns = [missing];
+    let groups = group_turns(&entries, &turns);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].summary.map(|summary| summary.seq), Some(0));
+    assert_eq!(groups[0].entries.len(), 0);
+    assert_eq!(groups[1].turn_id, None);
+}

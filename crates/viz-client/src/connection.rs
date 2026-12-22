@@ -1,14 +1,18 @@
 //! Per-connection event task: owns the workspace mirror and applies link,
 //! push-event, and RPC-driven state changes serially.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    EntryCursor, EntryPage, ErrorCode, Event, NoticeLevel, SubscriptionId, ThreadBaseline,
-    ThreadDetail, ThreadEvent, ThreadId, ThreadStatus, ThreadSummary, TurnSummary,
-    WorkspaceSnapshot,
+    EntryCursor, EntryPage, ErrorCode, Event, HarnessInfo, NoticeLevel, SubscriptionId,
+    SubscriptionUsage, ThreadBaseline, ThreadDetail, ThreadEvent, ThreadId, ThreadSummary,
+    TurnSummary, WorkspaceSnapshot,
 };
 use viz_rpc::Client;
 
@@ -73,6 +77,13 @@ struct PendingSubscribe {
     latest_summary: Option<ThreadSummary>,
 }
 
+enum WorkspaceMutation {
+    Summary(Box<ThreadSummary>),
+    Removed(ThreadId),
+    Harnesses(Vec<HarnessInfo>),
+    Subscriptions(Vec<SubscriptionUsage>),
+}
+
 enum WireOp {
     Subscribe {
         attempt_id: u64,
@@ -105,7 +116,6 @@ enum RpcEvent {
     },
     WorkspaceSnapshot {
         generation: u64,
-        start_server_rev: u64,
         start_loaded: Vec<(ThreadId, SubscriptionId)>,
         result: std::result::Result<WorkspaceSnapshot, viz_rpc::Error>,
     },
@@ -144,8 +154,12 @@ pub struct ConnectionTask {
     generation: u64,
     next_attempt_id: u64,
     subs: BTreeMap<ThreadId, ThreadSubState>,
+    /// Threads explicitly requested open by a client; survives disconnects so
+    /// offline tab opens subscribe as soon as a connection is installed.
+    open_threads: BTreeSet<ThreadId>,
     refreshing_workspace: bool,
     workspace_refresh_dirty: bool,
+    workspace_refresh_buffer: Vec<WorkspaceMutation>,
 }
 
 impl ConnectionTask {
@@ -178,8 +192,10 @@ impl ConnectionTask {
             generation: 0,
             next_attempt_id: 0,
             subs: BTreeMap::new(),
+            open_threads: BTreeSet::new(),
             refreshing_workspace: false,
             workspace_refresh_dirty: false,
+            workspace_refresh_buffer: Vec::new(),
         }
     }
 
@@ -227,6 +243,7 @@ impl ConnectionTask {
         self.workspace.clear_ephemeral_live_state();
         self.refreshing_workspace = false;
         self.workspace_refresh_dirty = false;
+        self.workspace_refresh_buffer.clear();
         let subs = std::mem::take(&mut self.subs);
         for (_, state) in subs {
             if let Some(pending) = state.pending {
@@ -269,10 +286,12 @@ impl ConnectionTask {
         if previous.is_some_and(|previous| previous != hello.server_instance_id) {
             tracing::info!(environment = %hello.environment, "daemon restarted");
         }
+        let mut ids: BTreeSet<ThreadId> = self.open_threads.clone();
+        ids.extend(self.workspace.loaded_thread_ids());
         self.drop_live();
         self.live = Some(Live { client, events });
         self.workspace.replace_snapshot(snapshot);
-        let ids = self.workspace.loaded_thread_ids();
+        self.workspace.invalidate_subscriptions();
         if let Some(live) = &self.live {
             let _previous = self.live_tx.send_replace(Some(LiveConnection {
                 generation: self.generation,
@@ -333,14 +352,13 @@ impl ConnectionTask {
                 generation,
                 id,
                 result,
-            } => self.handle_unsubscribed(generation, id, &result),
+            } => self.handle_unsubscribed(generation, &id, &result),
             RpcEvent::WorkspaceSnapshot {
                 generation,
-                start_server_rev,
                 start_loaded,
                 result,
             } => {
-                self.handle_workspace_snapshot(generation, start_server_rev, &start_loaded, result);
+                self.handle_workspace_snapshot(generation, &start_loaded, result);
             }
             RpcEvent::ThreadDetail {
                 generation,
@@ -417,10 +435,7 @@ impl ConnectionTask {
                 if let Some(mut summary) = pending.latest_summary
                     && summary.updated_at >= baseline_updated_at
                 {
-                    if summary.updated_at == baseline_updated_at
-                        && is_active_status(baseline_status)
-                        && !is_active_status(summary.status)
-                    {
+                    if summary.updated_at == baseline_updated_at {
                         summary.status = baseline_status;
                     }
                     self.workspace.upsert_summary(summary);
@@ -453,22 +468,27 @@ impl ConnectionTask {
                     &error,
                     viz_rpc::Error::Rpc(rpc) if rpc.code == ErrorCode::NotFound
                 );
+                if not_found {
+                    self.open_threads.remove(&id);
+                }
                 match pending.origin {
                     SubscribeOrigin::Open => {
-                        self.workspace.unload_thread(&id);
+                        self.unload_failed_thread(&id, not_found);
                         self.publish();
                         let error = Error::from(error);
                         for waiter in pending.waiters {
                             let _sent = waiter.send(Err(duplicate_error(&error)));
                         }
                         if active_before {
-                            self.start_wire_unsubscribe(id, Vec::new());
+                            self.start_wire_unsubscribe(id.clone(), Vec::new());
+                        } else {
+                            self.prune_sub(&id);
                         }
                     }
                     SubscribeOrigin::Recovery => {
                         let closed = matches!(error, viz_rpc::Error::Closed(_));
                         if !closed {
-                            self.workspace.unload_thread(&id);
+                            self.unload_failed_thread(&id, not_found);
                             self.publish();
                             self.note_recovery_failure(&id, &error, not_found);
                         }
@@ -477,7 +497,9 @@ impl ConnectionTask {
                             let _sent = waiter.send(Err(duplicate_error(&error)));
                         }
                         if !closed && active_before {
-                            self.start_wire_unsubscribe(id, Vec::new());
+                            self.start_wire_unsubscribe(id.clone(), Vec::new());
+                        } else {
+                            self.cleanup_failed_subscription(&id, closed);
                         }
                     }
                 }
@@ -492,6 +514,14 @@ impl ConnectionTask {
                 message: format!("resubscribing thread {id} failed: {error}"),
                 thread_id: Some(id.clone()),
             });
+        }
+    }
+
+    fn unload_failed_thread(&mut self, id: &ThreadId, not_found: bool) {
+        if not_found {
+            self.workspace.remove_thread(id);
+        } else {
+            self.workspace.unload_thread(id);
         }
     }
 
@@ -510,14 +540,25 @@ impl ConnectionTask {
                 if let Some(state) = self.subs.get_mut(&id) {
                     state.active = true;
                 }
-                self.start_wire_unsubscribe(id, Vec::new());
+                self.start_wire_unsubscribe(id.clone(), Vec::new());
             }
             Err(error) => {
+                let not_found = matches!(
+                    &error,
+                    viz_rpc::Error::Rpc(rpc) if rpc.code == ErrorCode::NotFound
+                );
+                if not_found {
+                    self.open_threads.remove(&id);
+                    self.workspace.remove_thread(&id);
+                    self.publish();
+                }
                 let is_rpc = matches!(error, viz_rpc::Error::Rpc(_));
                 if active_before && is_rpc {
-                    self.start_wire_unsubscribe(id, Vec::new());
+                    self.start_wire_unsubscribe(id.clone(), Vec::new());
                 } else if has_pending {
                     self.start_wire_subscribe(id);
+                } else {
+                    self.prune_sub(&id);
                 }
             }
         }
@@ -526,14 +567,14 @@ impl ConnectionTask {
     fn handle_unsubscribed(
         &mut self,
         generation: u64,
-        id: ThreadId,
+        id: &ThreadId,
         result: &std::result::Result<(), viz_rpc::Error>,
     ) {
         if generation != self.generation {
             return;
         }
         let waiters = {
-            let Some(state) = self.subs.get_mut(&id) else {
+            let Some(state) = self.subs.get_mut(id) else {
                 return;
             };
             let matches = matches!(
@@ -560,10 +601,12 @@ impl ConnectionTask {
         }
         if self
             .subs
-            .get(&id)
+            .get(id)
             .is_some_and(|state| state.pending.is_some())
         {
-            self.start_wire_subscribe(id);
+            self.start_wire_subscribe(id.clone());
+        } else {
+            self.prune_sub(id);
         }
     }
 
@@ -587,6 +630,10 @@ impl ConnectionTask {
     fn apply_event(&mut self, event: Event) {
         match event {
             Event::ThreadSummaryUpserted(summary) => {
+                if self.refreshing_workspace {
+                    self.workspace_refresh_buffer
+                        .push(WorkspaceMutation::Summary(Box::new(summary.clone())));
+                }
                 if let Some(pending) = self
                     .subs
                     .get_mut(&summary.id)
@@ -597,6 +644,11 @@ impl ConnectionTask {
                 self.workspace.upsert_summary(summary);
             }
             Event::ThreadRemoved { id } => {
+                if self.refreshing_workspace {
+                    self.workspace_refresh_buffer
+                        .push(WorkspaceMutation::Removed(id.clone()));
+                }
+                self.open_threads.remove(&id);
                 if let Some(pending) = self
                     .subs
                     .get_mut(&id)
@@ -607,16 +659,28 @@ impl ConnectionTask {
                     }
                 }
                 self.workspace.remove_thread(&id);
-                let cleanup = self
-                    .subs
-                    .get(&id)
-                    .is_some_and(|state| state.wire.is_none() && state.active);
+                let cleanup = self.subs.get(&id).is_some_and(|state| state.wire.is_none());
                 if cleanup {
-                    self.start_wire_unsubscribe(id, Vec::new());
+                    let active = self.subs.get(&id).is_some_and(|state| state.active);
+                    if active {
+                        self.start_wire_unsubscribe(id.clone(), Vec::new());
+                    } else {
+                        self.prune_sub(&id);
+                    }
                 }
             }
-            Event::HarnessesChanged { harnesses } => self.workspace.apply_harnesses(harnesses),
+            Event::HarnessesChanged { harnesses } => {
+                if self.refreshing_workspace {
+                    self.workspace_refresh_buffer
+                        .push(WorkspaceMutation::Harnesses(harnesses.clone()));
+                }
+                self.workspace.apply_harnesses(harnesses);
+            }
             Event::SubscriptionsChanged { subscriptions } => {
+                if self.refreshing_workspace {
+                    self.workspace_refresh_buffer
+                        .push(WorkspaceMutation::Subscriptions(subscriptions.clone()));
+                }
                 self.workspace.apply_subscriptions(subscriptions);
             }
             Event::WorkspaceInvalidated => {
@@ -653,6 +717,29 @@ impl ConnectionTask {
         }
         self.publish();
     }
+
+    fn prune_sub(&mut self, id: &ThreadId) {
+        let removable = self
+            .subs
+            .get(id)
+            .is_some_and(|state| state.wire.is_none() && state.pending.is_none() && !state.active);
+        if removable {
+            self.subs.remove(id);
+        }
+    }
+
+    fn deactivate_sub(&mut self, id: &ThreadId) {
+        if let Some(state) = self.subs.get_mut(id) {
+            state.active = false;
+        }
+    }
+
+    fn cleanup_failed_subscription(&mut self, id: &ThreadId, deactivate: bool) {
+        if deactivate {
+            self.deactivate_sub(id);
+        }
+        self.prune_sub(id);
+    }
 }
 
 fn duplicate_error(error: &Error) -> Error {
@@ -675,13 +762,6 @@ fn duplicate_error(error: &Error) -> Error {
         Error::Config(error) => Error::Rpc(viz_rpc::Error::Protocol(error.to_string())),
         Error::Endpoint(error) => Error::Rpc(viz_rpc::Error::Protocol(error.to_string())),
     }
-}
-
-const fn is_active_status(status: ThreadStatus) -> bool {
-    matches!(
-        status,
-        ThreadStatus::Working | ThreadStatus::Steering | ThreadStatus::WaitingQuestion
-    )
 }
 
 async fn next_event(

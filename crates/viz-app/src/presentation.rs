@@ -5,8 +5,7 @@
 use std::ops::Range;
 
 use similar::{ChangeTag, TextDiff};
-use viz_client::short_thread_id;
-use viz_protocol::{ThreadRef, ToolCall, ToolDiff, ToolKind, ToolStatus, TurnOutcome};
+use viz_protocol::{ToolCall, ToolDiff, TurnOutcome};
 
 /// Maximum lines of tool output shown in a transcript preview.
 pub const TOOL_OUTPUT_PREVIEW_LINES: usize = 16;
@@ -102,146 +101,6 @@ pub const fn outcome_label(outcome: TurnOutcome) -> &'static str {
     }
 }
 
-/// Shared presentation view over a subagent task result.
-#[derive(Debug, Clone, Copy)]
-pub struct SubagentView<'a> {
-    child: &'a ThreadRef,
-    title: &'a str,
-    outcome: TurnOutcome,
-    summary: &'a str,
-}
-
-impl<'a> SubagentView<'a> {
-    /// Wraps a child task result for display.
-    #[must_use]
-    pub const fn new(
-        child: &'a ThreadRef,
-        title: &'a str,
-        outcome: TurnOutcome,
-        summary: &'a str,
-    ) -> Self {
-        Self {
-            child,
-            title,
-            outcome,
-            summary,
-        }
-    }
-
-    /// Actor label for the row.
-    #[must_use]
-    pub const fn actor(&self) -> &'static str {
-        "subagent"
-    }
-
-    /// Trimmed child title, falling back to the short thread identifier.
-    #[must_use]
-    pub fn title(&self) -> String {
-        let title = self.title.trim();
-        if title.is_empty() {
-            short_thread_id(&self.child.thread_id)
-        } else {
-            title.to_owned()
-        }
-    }
-
-    /// Terminal outcome label.
-    #[must_use]
-    pub const fn outcome_label(&self) -> &'static str {
-        outcome_label(self.outcome)
-    }
-
-    /// Terminal outcome value.
-    #[must_use]
-    pub const fn outcome(&self) -> TurnOutcome {
-        self.outcome
-    }
-
-    /// Short identity label for the child thread.
-    #[must_use]
-    pub fn identity(&self) -> String {
-        format!("@{}", short_thread_id(&self.child.thread_id))
-    }
-
-    /// Result summary, when present.
-    #[must_use]
-    pub fn summary(&self) -> Option<&'a str> {
-        let summary = self.summary.trim();
-        (!summary.is_empty()).then_some(summary)
-    }
-}
-
-/// Borrowed presentation view over a [`ToolCall`].
-#[derive(Debug, Clone, Copy)]
-pub struct ToolView<'a> {
-    call: &'a ToolCall,
-}
-
-impl<'a> ToolView<'a> {
-    /// Wraps `call` for display.
-    #[must_use]
-    pub const fn new(call: &'a ToolCall) -> Self {
-        Self { call }
-    }
-
-    /// Short human-readable kind label.
-    #[must_use]
-    pub const fn kind_label(&self) -> &'static str {
-        match self.call.kind {
-            ToolKind::Read => "read",
-            ToolKind::Edit => "edit",
-            ToolKind::Write => "write",
-            ToolKind::Bash => "bash",
-            ToolKind::Search => "search",
-            ToolKind::Fetch => "fetch",
-            ToolKind::Plan => "plan",
-            ToolKind::Other => "tool",
-        }
-    }
-
-    /// Short human-readable status label.
-    #[must_use]
-    pub const fn status_label(&self) -> &'static str {
-        match self.call.status {
-            ToolStatus::Running => "running",
-            ToolStatus::Completed => "done",
-            ToolStatus::Failed => "failed",
-        }
-    }
-
-    /// Trimmed title, when the call has one.
-    #[must_use]
-    pub fn title(&self) -> Option<&'a str> {
-        let title = self.call.title.trim();
-        (!title.is_empty()).then_some(title)
-    }
-
-    /// Command lines, when the call ran a shell command.
-    pub fn command_lines(&self) -> impl Iterator<Item = &'a str> {
-        self.call
-            .command
-            .as_deref()
-            .into_iter()
-            .flat_map(|command| command.split('\n'))
-    }
-
-    /// Primary file path, when applicable.
-    #[must_use]
-    pub fn path(&self) -> Option<&'a str> {
-        self.call.path.as_deref()
-    }
-
-    /// Builds a structured diff preview capped at `max_lines`, keeping changed
-    /// hunks with surrounding context and word-level segments.
-    #[must_use]
-    pub fn diff(&self, max_lines: usize) -> DiffPreview {
-        let Some(diff) = &self.call.diff else {
-            return DiffPreview::default();
-        };
-        diff_preview(diff, self.call.path.as_deref(), max_lines)
-    }
-}
-
 /// Computes a structured diff preview with line hunks and word-level segments.
 #[expect(
     clippy::too_many_lines,
@@ -251,19 +110,22 @@ impl<'a> ToolView<'a> {
 pub fn diff_preview(diff: &ToolDiff, call_path: Option<&str>, max_lines: usize) -> DiffPreview {
     let path = extra_diff_path(diff, call_path);
     let changes = TextDiff::from_lines(&diff.old_text, &diff.new_text);
-    let total = changes.iter_all_changes().count();
+    let groups = changes.grouped_ops(3);
+    let total_hunk_lines: usize = groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|op| changes.iter_changes(op).count())
+        .sum();
     let mut lines: Vec<DiffLine> = Vec::new();
     let mut hunks: Vec<DiffHunk> = Vec::new();
-    for group in changes.grouped_ops(3) {
+    for group in &groups {
         if lines.len() >= max_lines {
             break;
         }
         let old_start = group.first().map_or(0, |op| op.old_range().start);
         let new_start = group.first().map_or(0, |op| op.new_range().start);
-        let old_len: usize = group.iter().map(|op| op.old_range().len()).sum();
-        let new_len: usize = group.iter().map(|op| op.new_range().len()).sum();
         let mut raw: Vec<(DiffKind, String)> = Vec::new();
-        for op in &group {
+        for op in group {
             for change in changes.iter_changes(op) {
                 let kind = match change.tag() {
                     ChangeTag::Delete => DiffKind::Delete,
@@ -275,12 +137,12 @@ pub fn diff_preview(diff: &ToolDiff, call_path: Option<&str>, max_lines: usize) 
         }
         let mut hunk_lines: Vec<DiffLine> = Vec::new();
         let mut index = 0;
-        let mut stop = false;
+        let mut stop_group = false;
         while index < raw.len() {
             if raw[index].0 == DiffKind::Equal {
                 let text = raw[index].1.clone();
                 if lines.len() >= max_lines {
-                    stop = true;
+                    stop_group = true;
                     break;
                 }
                 let line = DiffLine {
@@ -308,17 +170,25 @@ pub fn diff_preview(diff: &ToolDiff, call_path: Option<&str>, max_lines: usize) 
             delete_lines.append(&mut insert_lines);
             for line in delete_lines {
                 if lines.len() >= max_lines {
-                    stop = true;
+                    stop_group = true;
                     break;
                 }
                 lines.push(line.clone());
                 hunk_lines.push(line);
             }
-            if stop {
+            if stop_group {
                 break;
             }
         }
         if !hunk_lines.is_empty() {
+            let old_len = hunk_lines
+                .iter()
+                .filter(|line| matches!(line.kind, DiffKind::Delete | DiffKind::Equal))
+                .count();
+            let new_len = hunk_lines
+                .iter()
+                .filter(|line| matches!(line.kind, DiffKind::Insert | DiffKind::Equal))
+                .count();
             hunks.push(DiffHunk {
                 old_start,
                 old_len,
@@ -327,11 +197,11 @@ pub fn diff_preview(diff: &ToolDiff, call_path: Option<&str>, max_lines: usize) 
                 lines: hunk_lines,
             });
         }
-        if stop {
+        if stop_group {
             break;
         }
     }
-    let omitted = total.saturating_sub(lines.len());
+    let omitted = total_hunk_lines.saturating_sub(lines.len());
     DiffPreview {
         path,
         hunks,

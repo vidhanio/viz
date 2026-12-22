@@ -32,22 +32,50 @@ endpoint = "local"
     );
     let endpoints = ClientConfig::endpoints(Some(&path)).expect("resolve endpoints");
     let ids: Vec<&str> = endpoints.iter().map(|target| target.id.as_str()).collect();
-    assert_eq!(ids, vec!["local", "alpha", "peer"]);
-    assert_eq!(endpoints[0].id, EnvId::local());
+    assert_eq!(ids, vec!["alpha", "peer"]);
+    assert_eq!(endpoints[0].id, EnvId::parse("alpha").expect("alpha"));
     assert!(endpoints[0].local);
     assert_eq!(
         endpoints[0].endpoint,
         Endpoint::Unix(SocketPath::new("/tmp/viz-test-local.sock".into()).expect("socket"))
     );
-    assert_eq!(endpoints[1].id, EnvId::parse("alpha").expect("alpha"));
-    assert!(endpoints[1].local);
-    assert_eq!(endpoints[1].endpoint, endpoints[0].endpoint);
-    assert_eq!(endpoints[2].id, EnvId::parse("peer").expect("peer"));
-    assert!(!endpoints[2].local);
+    assert_eq!(endpoints[1].id, EnvId::parse("peer").expect("peer"));
+    assert!(!endpoints[1].local);
     assert_eq!(
-        endpoints[2].endpoint,
+        endpoints[1].endpoint,
         Endpoint::Unix(SocketPath::new("/tmp/viz-test-peer.sock".into()).expect("socket"))
     );
+}
+
+#[test]
+fn explicit_local_environment_replaces_implicit_local_once() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = write_config(
+        directory.path(),
+        r#"
+[server]
+socket = "/tmp/viz-test-local.sock"
+
+[environments.workstation]
+endpoint = "local"
+
+[environments.peer]
+endpoint = "unix:/tmp/viz-test-peer.sock"
+"#,
+    );
+    let endpoints = ClientConfig::endpoints(Some(&path)).expect("resolve endpoints");
+    let ids: Vec<&str> = endpoints.iter().map(|target| target.id.as_str()).collect();
+    assert_eq!(ids, vec!["workstation", "peer"]);
+    assert!(endpoints[0].local);
+    assert_eq!(
+        endpoints[0].endpoint,
+        Endpoint::Unix(SocketPath::new("/tmp/viz-test-local.sock".into()).expect("socket"))
+    );
+    let target = ClientConfig::resolve_target(Some(&path), None, None).expect("default local");
+    assert_eq!(target.id, EnvId::parse("workstation").expect("workstation"));
+    let local =
+        ClientConfig::resolve_target(Some(&path), Some("local"), None).expect("alias local");
+    assert_eq!(local.id, EnvId::parse("workstation").expect("workstation"));
 }
 
 #[test]

@@ -40,8 +40,9 @@ impl ConnectionTask {
     }
 
     pub(super) fn open_thread(&mut self, id: ThreadId, reply: Reply<()>) {
+        self.open_threads.insert(id.clone());
         if self.live.is_none() {
-            let _sent = reply.send(Err(Error::NotConnected));
+            let _sent = reply.send(Ok(()));
             return;
         }
         if let Some(state) = self.subs.get_mut(&id)
@@ -71,6 +72,7 @@ impl ConnectionTask {
     }
 
     pub(super) fn close_thread(&mut self, id: &ThreadId, reply: Reply<()>) {
+        self.open_threads.remove(id);
         let pending = self.subs.get_mut(id).and_then(|state| state.pending.take());
         if let Some(pending) = pending {
             for waiter in pending.waiters {
@@ -110,6 +112,7 @@ impl ConnectionTask {
             let waiters = reply.take().into_iter().collect();
             self.start_wire_unsubscribe(id.clone(), waiters);
         }
+        self.prune_sub(id);
         self.publish();
     }
 
@@ -149,6 +152,7 @@ impl ConnectionTask {
                     let _sent = waiter.send(Err(Error::NotConnected));
                 }
             }
+            self.prune_sub(&id);
             return;
         };
         let details = self.subs.get(&id).and_then(|state| {
@@ -173,6 +177,7 @@ impl ConnectionTask {
                     let _sent = waiter.send(Err(Error::NotConnected));
                 }
             }
+            self.prune_sub(&id);
             return;
         }
         if let Some(state) = self.subs.get_mut(&id) {
@@ -203,6 +208,7 @@ impl ConnectionTask {
             for waiter in waiters {
                 let _sent = waiter.send(Ok(()));
             }
+            self.prune_sub(&id);
             return;
         };
         let generation = self.generation;
