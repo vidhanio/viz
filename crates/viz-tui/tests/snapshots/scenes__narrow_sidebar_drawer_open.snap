@@ -8,25 +8,25 @@ expression: "scene(92, 30, Some(ctrl('b')))"
                                      │
  ⌄ @local ?1 ●2 •2                   │
  BOTS                                │
-  • Maya                             │
- REPOSITORIES                        │                                              ✓ done
+  • Maya                             │                                              ✓ done
+ REPOSITORIES                        │
  ⌄ viz ?1 ●2                         │
-  ? Refactor session resolver        │
-   ├● @studio Peer review resolver   │ed
-   └· Extract parser state machine   │
-     └· Write parser tests           │hr_01900000                              ✓ completed
-  ● Fix flaky steering test          │h tests passing.
+  ? Refactor session resolver        │ed
+   ├● @studio Peer review resolver   │
+   └· Extract parser state machine   │hr_01900000                              ✓ completed
+     └· Write parser tests           │h tests passing.
+  ● Fix flaky steering test          │
  ⌄ rune                              │
  ⌄ notes •1                          │
   • Document context panel           │
  ⌄ @studio                           │
  REPOSITORIES                        │
  ⌄ infra                             │
-  · Studio deployment                │
-                                     │e extracted state machine.
+  · Studio deployment                │e extracted state machine.
                                      │
                                      │er and checking the event loop.▌
                                      │───────────────────────────────────────────────────╮
+                                     │o answer                                           │
                                      │                                                   │
                                      │ady                   Enter  steer   Ctrl+P    F1  │
                                      │───────────────────────────────────────────────────╯

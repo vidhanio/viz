@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use viz_app::{
     EnvId, ThreadKey,
     protocol::{
-        HarnessInfo, HarnessOption, HarnessProbeState, Knowledge, OptionCategory, OptionChoice,
-        OptionKind, OptionValue, ThreadSettings,
+        HarnessInfo, HarnessOption, HarnessProbeState, Knowledge, OptionChoice, OptionKind,
+        OptionValue, ThreadSettings,
     },
 };
 
@@ -122,45 +122,14 @@ pub fn model_option(harness: &HarnessInfo) -> Option<&HarnessOption> {
 /// reserved fallback ID second.
 #[must_use]
 pub fn model_option_in(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    category_or_id(options, &OptionCategory::Model, &["model"])
+    HarnessOption::find_model_option(options)
 }
 
 /// The thinking option in a raw option list, matching by category first and
 /// reserved fallback IDs second.
 #[must_use]
 pub fn thinking_option_in(options: &[HarnessOption]) -> Option<&HarnessOption> {
-    category_or_id(
-        options,
-        &OptionCategory::ThoughtLevel,
-        &["thought_level", "reasoning_effort", "effort", "thinking"],
-    )
-}
-
-fn category_or_id<'a>(
-    options: &'a [HarnessOption],
-    category: &OptionCategory,
-    ids: &[&str],
-) -> Option<&'a HarnessOption> {
-    options
-        .iter()
-        .find(|option| option.category.as_ref() == Some(category))
-        .or_else(|| {
-            options
-                .iter()
-                .find(|option| option.category.is_none() && ids.contains(&option.id.as_str()))
-        })
-}
-
-/// Whether `option` is reserved by model/thinking/mode controls.
-#[must_use]
-pub fn is_reserved_option(option: &HarnessOption) -> bool {
-    matches!(
-        option.category,
-        Some(OptionCategory::Model | OptionCategory::ThoughtLevel | OptionCategory::Mode)
-    ) || matches!(
-        option.id.as_str(),
-        "model" | "mode" | "thought_level" | "reasoning_effort" | "effort" | "thinking"
-    )
+    HarnessOption::find_thinking_option(options)
 }
 
 /// Effective model for a harness and optional explicit override.
@@ -488,7 +457,7 @@ pub fn option_picker_items(
         .map_or(live_options, |info| info.options.as_slice());
     let mut items = Vec::new();
     let mut custom_count = 0_usize;
-    for option in options.iter().filter(|option| !is_reserved_option(option)) {
+    for option in options.iter().filter(|option| !option.is_reserved()) {
         custom_count = custom_count.saturating_add(1);
         let label = if option.name.trim().is_empty() {
             option.id.clone()

@@ -77,6 +77,9 @@ impl Form {
                 _ => None,
             };
         }
+        if key.modifiers.contains(Mods::ALT) {
+            return None;
+        }
         let count = self.fields().len().max(1);
         let index = self.index;
         match key.code {
@@ -116,5 +119,55 @@ impl Form {
             _ => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_app::{
+        EnvId, ThreadKey,
+        protocol::{Question, QuestionField, QuestionFieldKind, RequestId, ThreadId},
+    };
+
+    use super::{Code, Form, KeyEvent, Mods, QuestionAnswer};
+
+    fn form() -> Form {
+        let question = Question::Form {
+            id: RequestId::new(),
+            message: "Message".into(),
+            fields: vec![QuestionField {
+                id: "value".into(),
+                label: "Value".into(),
+                description: None,
+                kind: QuestionFieldKind::Text {
+                    default: Some("a".into()),
+                },
+                required: false,
+            }],
+        };
+        Form::new(ThreadKey::new(EnvId::local(), ThreadId::new()), question)
+    }
+
+    #[test]
+    fn form_rejects_modified_character_keys() {
+        let mut form = form();
+        assert!(
+            form.key(KeyEvent::new(Code::Char('z'), Mods::ALT))
+                .is_none()
+        );
+        assert!(
+            form.key(KeyEvent::new(Code::Char('z'), Mods::CONTROL))
+                .is_none()
+        );
+        assert_eq!(form.values.display(0), "a");
+        assert!(
+            form.key(KeyEvent::new(Code::Char('z'), Mods::NONE))
+                .is_none()
+        );
+        assert_eq!(form.values.display(0), "az");
+        assert_eq!(
+            form.key(KeyEvent::new(Code::Char('d'), Mods::CONTROL)),
+            Some(QuestionAnswer::Decline)
+        );
     }
 }

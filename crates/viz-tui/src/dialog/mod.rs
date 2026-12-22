@@ -8,8 +8,8 @@ use viz_app::{
     actions::{ACTIONS as SHARED_ACTIONS, ActionContext},
 };
 pub use workflows::{
-    ConfirmDialog, PromptPurpose, SearchDialog, SearchHitRow, TextInput, TextPrompt, UsageDialog,
-    WorkflowChoice,
+    ConfirmChoice, ConfirmDialog, GitKind, GitLoading, GitOrigin, PromptPurpose, SearchDialog,
+    SearchHitRow, TextInput, TextPrompt, UsageDialog, WorkflowChoice, WorkflowDialog, single_line,
 };
 
 use crate::{keymap::ACTIONS, pickers::PickerAction};
@@ -30,7 +30,7 @@ pub enum Dialog {
     Usage(UsageDialog),
     Confirm(ConfirmDialog),
     Prompt(TextPrompt),
-    Workflow(SelectDialog<WorkflowChoice>),
+    Workflow(WorkflowDialog),
 }
 
 impl Dialog {
@@ -207,6 +207,16 @@ mod tests {
         let selected = select.select_match(0);
         assert!(selected);
         assert!(select.key(KeyEvent::new(Code::Enter, Mods::NONE)).is_some());
+    }
+
+    #[test]
+    fn select_dialog_rejects_modified_chars_and_normalizes_multiline_paste() {
+        let mut select = SelectDialog::new("tools", Vec::<Item<&str>>::new());
+        select.key(KeyEvent::new(Code::Char('x'), Mods::CONTROL));
+        select.key(KeyEvent::new(Code::Char('x'), Mods::ALT));
+        assert_eq!(select.query(), "");
+        select.append_query("alpha\nbeta\r\ngamma");
+        assert_eq!(select.query(), "alpha beta gamma");
     }
 
     #[test]

@@ -11,9 +11,25 @@ use viz_app::{
 use super::{App, Focus, LaunchOrigin, connected};
 use crate::{
     Effect,
-    dialog::Dialog,
+    dialog::{Dialog, single_line},
     popup::{InlinePopup, harness_commands},
 };
+
+/// Whether `text` is an in-progress local slash command rather than a prompt.
+pub(super) fn is_local_command_draft(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    if rest.contains(['\n', '\r']) {
+        return false;
+    }
+    if rest.split_once(char::is_whitespace).is_some() {
+        return commands::parse(text).is_some();
+    }
+    commands::LOCAL_COMMANDS
+        .iter()
+        .any(|spec| spec.matches_prefix(rest))
+}
 
 impl App {
     pub(crate) fn composer_text(&self) -> String {
@@ -66,6 +82,8 @@ impl App {
         }
         let end = text.len();
         self.set_composer(&text, end);
+        self.command_restore_on_esc = false;
+        self.composer_touched = false;
         self.popup = None;
         self.dismissed_popup = None;
         effects
@@ -80,10 +98,14 @@ impl App {
         let slash_single = text.starts_with('/') && !text.contains(['\n', '\r']);
         if !slash_single {
             self.command_base = None;
+            self.command_restore_on_esc = false;
         } else if self.command_base.is_none() {
+            self.command_restore_on_esc = !self.persisted_text.is_empty();
             self.command_base = Some(self.persisted_text.clone());
         }
-        if Self::should_skip_save(&text) || self.persisted_text == text {
+        let transient_command = self.command_base.is_some()
+            && (Self::should_skip_save(&text) || is_local_command_draft(&text));
+        if transient_command || self.persisted_text == text {
             return vec![];
         }
         self.persisted_text.clone_from(&text);
@@ -91,6 +113,7 @@ impl App {
     }
 
     pub(crate) fn composer_changed(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        self.composer_touched = true;
         let mut effects = self.save();
         self.sync_completion(fleet, &mut effects);
         effects
@@ -294,6 +317,7 @@ impl App {
 
     pub(crate) fn edited(&mut self, text: &str, fleet: &FleetState) -> Vec<Effect> {
         self.restore(text);
+        self.composer_touched = true;
         self.popup = None;
         self.dismissed_popup = None;
         let skip = Self::should_skip_save(text);
@@ -334,7 +358,7 @@ impl App {
             }
             Some(Dialog::Search(_)) => self.search_paste(text, fleet),
             Some(Dialog::Prompt(prompt)) => {
-                prompt.input.insert_str(text);
+                prompt.input.insert_str(&single_line(text));
                 prompt.clear_error();
                 vec![]
             }
@@ -349,7 +373,7 @@ impl App {
                     self.composer_changed(fleet)
                 }
                 Focus::Sidebar => {
-                    self.sidebar.query.push_str(text);
+                    self.sidebar.query.push_str(&single_line(text));
                     self.sidebar.index = 0;
                     vec![]
                 }
@@ -370,19 +394,23 @@ impl App {
         if !has_text && !has_attachments {
             return vec![];
         }
-        self.popup = None;
-        self.dismissed_popup = None;
-        self.command_base = None;
         let mut effects = Vec::new();
         if let Some(key) = self.active().cloned() {
             if self.in_flight.contains(&key) {
                 self.notice = "send already in progress".into();
                 return vec![];
             }
+            if self.settings_update_in_flight(&key) {
+                self.notice = "Applying settings…".into();
+                return vec![];
+            }
             if !connected(fleet, &key.env) {
                 self.notice = format!("send failed: @{} is disconnected", key.env);
                 return vec![];
             }
+            self.popup = None;
+            self.dismissed_popup = None;
+            self.command_base = None;
             self.in_flight.insert(key.clone());
             self.scroll = 0;
             effects.push(Effect::Send(key));
@@ -395,6 +423,9 @@ impl App {
                 self.notice = format!("new thread: @{} is disconnected", self.env);
                 return vec![];
             }
+            self.popup = None;
+            self.dismissed_popup = None;
+            self.command_base = None;
             self.launching = Some(LaunchOrigin::NewThread);
             self.scroll = 0;
             effects.push(Effect::LaunchDraft {

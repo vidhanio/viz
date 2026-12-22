@@ -11,6 +11,7 @@ use crate::{
     Effect, Geometry,
     dialog::{Dialog, SearchHitRow},
     effect::MetadataChange,
+    msg::HistoryOutcome,
 };
 
 impl App {
@@ -68,6 +69,7 @@ impl App {
             }
             return vec![Effect::LoadHistory {
                 key: pending.key,
+                target: pending.entry_id,
                 entry_seq: pending.entry_seq,
             }];
         }
@@ -143,22 +145,79 @@ impl App {
         &mut self,
         request_id: u64,
         result: Result<Vec<SearchHitRow>, String>,
+        warning: Option<String>,
     ) -> Vec<Effect> {
         if let Some(Dialog::Search(search)) = self.dialogs.current() {
-            let _applied = search.install(request_id, result);
+            let _applied = search.install(request_id, result, warning);
         }
         vec![]
     }
 
-    pub(crate) fn usage_refreshed(&mut self, result: Result<(), String>) -> Vec<Effect> {
-        let error = result.as_ref().err().cloned();
-        if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
-            usage.finish(result);
-        }
+    pub(crate) fn usage_refreshed(
+        &mut self,
+        request_id: u64,
+        result: Result<(), String>,
+    ) -> Vec<Effect> {
+        let error = if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
+            if usage.finish(request_id, result) {
+                usage.error.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(error) = error {
             self.notice = format!("usage refresh: {error}");
         }
         vec![]
+    }
+
+    pub(crate) fn usage_scroll_limit(&self, fleet: &FleetState) -> usize {
+        let Some(Dialog::Usage(usage)) = self.dialogs.top() else {
+            return 0;
+        };
+        let rows = usage.content_rows(fleet);
+        let visible = crate::view::usage_visible_rows(self.geometry.area, rows);
+        rows.saturating_sub(visible)
+    }
+
+    pub(crate) fn history_loaded(
+        &mut self,
+        key: &ThreadKey,
+        target: &viz_app::protocol::EntryId,
+        outcome: Result<HistoryOutcome, String>,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        let Some(pending) = self.workflow.focus.clone() else {
+            return vec![];
+        };
+        if &pending.key != key || &pending.entry_id != target {
+            return vec![];
+        }
+        match outcome {
+            Ok(HistoryOutcome::Found) => {
+                if let Some(focus) = self.workflow.focus.as_mut() {
+                    focus.history_requested = false;
+                }
+                self.check_pending_focus(fleet)
+            }
+            Ok(HistoryOutcome::Exhausted) => {
+                self.workflow.focus = None;
+                self.notice = "search match is no longer in the loaded transcript".into();
+                vec![]
+            }
+            Ok(HistoryOutcome::PageLimit) => {
+                self.workflow.focus = None;
+                self.notice = "search match is beyond the history loading limit".into();
+                vec![]
+            }
+            Err(error) => {
+                self.workflow.focus = None;
+                self.notice = format!("load history: {error}");
+                vec![]
+            }
+        }
     }
 
     pub(crate) fn metadata_updated(
@@ -168,7 +227,12 @@ impl App {
         result: Result<ThreadSummary, String>,
         fleet: &FleetState,
     ) -> Vec<Effect> {
-        self.workflow.unread_clearing.remove(key);
+        if matches!(
+            change,
+            MetadataChange::SetUnread(_) | MetadataChange::AutoRead
+        ) {
+            self.workflow.unread_clearing.remove(key);
+        }
         match result {
             Ok(_summary) => {
                 self.complete_metadata_notice(change);

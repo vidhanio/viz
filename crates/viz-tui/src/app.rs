@@ -4,6 +4,8 @@ mod composer;
 mod dialogs;
 mod feeds;
 #[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
 mod interaction_tests;
 #[cfg(test)]
 mod review_tests;
@@ -11,7 +13,10 @@ mod review_tests;
 mod tests;
 mod workflows;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use crossterm::event::{
     Event, KeyCode as Code, KeyEvent, KeyEventKind, KeyModifiers as Mods, MouseButton,
@@ -25,7 +30,7 @@ use tui_textarea::{TextArea, WrapMode};
 use viz_app::{
     EnvId, EnvState, FleetState, Tabs, ThreadKey,
     actions::Action,
-    protocol::{EntryId, SendOutcome, ThreadStatus, Timer, TurnId},
+    protocol::{EntryId, Question, SendOutcome, ThreadStatus, Timer, TurnId},
     theme::{Appearance, Roles, Scheme},
 };
 
@@ -34,7 +39,7 @@ use self::{commands::ThreadUpdateState, feeds::BotTimerStamp};
 use crate::{
     Effect, LaunchOrigin, Msg,
     attach::AttachmentMeta,
-    dialog::{Dialog, DialogStack, Form},
+    dialog::{ConfirmChoice, Dialog, DialogStack, Form},
     keymap::{self, Command},
     pickers::{DraftTarget, NewThreadSettings},
     popup::{InlinePopup, PopupKey},
@@ -59,6 +64,8 @@ pub enum Hit {
     Detach(usize),
     Field(usize),
     Composer,
+    Question,
+    Confirm(ConfirmChoice),
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -99,8 +106,12 @@ pub struct App {
     pub(crate) new_settings: BTreeMap<EnvId, NewThreadSettings>,
     pub(crate) persisted_text: String,
     pub(crate) command_base: Option<String>,
+    pub(crate) command_restore_on_esc: bool,
     pub(crate) thread_updates: BTreeMap<ThreadKey, ThreadUpdateState>,
     pub(crate) workflow: workflows::WorkflowState,
+    pub(crate) pending_new_prompt: Option<commands::PendingNewPrompt>,
+    pub(crate) composer_touched: bool,
+    pub(crate) view_cache: RefCell<crate::view::DocumentCache>,
     bot_timers: BTreeMap<(EnvId, String), Vec<Timer>>,
     bot_timers_pending: BTreeMap<(EnvId, String), BotTimerStamp>,
     bot_timers_stamps: BTreeMap<(EnvId, String), BotTimerStamp>,
@@ -141,8 +152,12 @@ impl App {
             new_settings: BTreeMap::new(),
             persisted_text: String::new(),
             command_base: None,
+            command_restore_on_esc: false,
             thread_updates: BTreeMap::new(),
             workflow: workflows::WorkflowState::default(),
+            pending_new_prompt: None,
+            composer_touched: false,
+            view_cache: RefCell::new(crate::view::DocumentCache::default()),
             bot_timers: BTreeMap::new(),
             bot_timers_pending: BTreeMap::new(),
             bot_timers_stamps: BTreeMap::new(),
@@ -204,6 +219,8 @@ impl App {
             self.env = key.env.clone();
         }
         self.focus = Focus::Composer;
+        self.workflow.focus = None;
+        self.composer_touched = false;
         self.scroll = 0;
         self.context_scroll = 0;
         self.selected_entry = None;
@@ -213,6 +230,7 @@ impl App {
         if let Some(key) = active {
             self.clear_unread_on_focus(&key, fleet, &mut effects);
         }
+        self.clamp_sidebar_index(fleet);
         effects
     }
 
@@ -229,6 +247,12 @@ impl App {
     fn refresh(&mut self, fleet: &FleetState) {
         self.reap_steering(fleet);
         self.sync_form(fleet);
+        self.clamp_sidebar_index(fleet);
+    }
+
+    fn clamp_sidebar_index(&mut self, fleet: &FleetState) {
+        let len = self.sidebar.rows(fleet, &self.steering).len();
+        self.sidebar.index = self.sidebar.index.min(len.saturating_sub(1));
     }
 
     fn reap_steering(&mut self, fleet: &FleetState) {
@@ -254,15 +278,31 @@ impl App {
         });
     }
 
+    pub(crate) fn pending_question(&self, fleet: &FleetState) -> Option<(ThreadKey, Question)> {
+        let key = self.active()?;
+        let question = fleet
+            .thread(key)?
+            .detail()
+            .pending_question
+            .as_ref()?
+            .clone();
+        Some((key.clone(), question))
+    }
+
+    pub(crate) fn question_suppressed(&self, key: &ThreadKey, question: &Question) -> bool {
+        self.suppressed
+            .contains(&(key.clone(), question.id().to_string()))
+    }
+
+    pub(crate) fn question_waiting(&self, fleet: &FleetState) -> bool {
+        self.pending_question(fleet).is_some_and(|(key, question)| {
+            !self.question_suppressed(&key, &question)
+                && !matches!(self.dialogs.top(), Some(Dialog::Form(_)))
+        })
+    }
+
     fn sync_form(&mut self, fleet: &FleetState) {
-        let pending = self.active().and_then(|key| {
-            fleet
-                .thread(key)?
-                .detail()
-                .pending_question
-                .as_ref()
-                .map(|question| (key.clone(), question.clone()))
-        });
+        let pending = self.pending_question(fleet);
         if let Some(Dialog::Form(form)) = self.dialogs.top() {
             if pending
                 .as_ref()
@@ -272,14 +312,22 @@ impl App {
             }
             self.dialogs.pop();
         }
-        if self.dialogs.top().is_none()
-            && let Some((key, question)) = pending
-            && !self
-                .suppressed
-                .contains(&(key.clone(), question.id().to_string()))
-        {
-            self.dialogs.push(Dialog::Form(Form::new(key, question)));
+        if self.dialogs.top().is_some() {
+            return;
         }
+        let Some((key, question)) = pending else {
+            return;
+        };
+        if self.question_suppressed(&key, &question) {
+            return;
+        }
+        if self.focus != Focus::Composer
+            || self.composer_touched
+            || !self.composer_text().is_empty()
+        {
+            return;
+        }
+        self.dialogs.push(Dialog::Form(Form::new(key, question)));
     }
 
     #[expect(
@@ -316,9 +364,31 @@ impl App {
                 self.geometry = geometry;
             }
             Msg::Refresh => {
+                let active_before = self.active().cloned();
+                let removed = self.tabs.prune_missing(fleet);
+                let mut effects = Vec::new();
+                for key in &removed {
+                    self.steering.remove(key);
+                    self.expanded.remove(key);
+                    self.workflow.unread_clearing.remove(key);
+                    if self
+                        .workflow
+                        .focus
+                        .as_ref()
+                        .is_some_and(|pending| &pending.key == key)
+                    {
+                        self.workflow.focus = None;
+                    }
+                    effects.push(Effect::Close(key.clone()));
+                }
+                if let Some(active) = &active_before
+                    && removed.contains(active)
+                {
+                    self.selected_entry = None;
+                    effects.extend(self.switched(fleet));
+                }
                 self.refresh(fleet);
                 self.prune_thread_updates(fleet);
-                let mut effects = Vec::new();
                 self.rebuild_popup(fleet);
                 self.refresh_bot_timers(fleet, &mut effects, false);
                 effects.extend(self.check_pending_focus(fleet));
@@ -329,6 +399,8 @@ impl App {
                 self.restore(&text);
                 self.persisted_text.clone_from(&text);
                 self.command_base = None;
+                self.command_restore_on_esc = false;
+                self.composer_touched = false;
                 self.popup = None;
                 self.dismissed_popup = None;
             }
@@ -346,23 +418,16 @@ impl App {
                 let requested = self.bot_timers_pending.remove(&timer_key);
                 if let Ok(timers) = result {
                     let _previous = self.bot_timers.insert(timer_key.clone(), timers);
-                }
-                if let Some(stamp) = requested {
-                    let _previous = self.bot_timers_stamps.insert(timer_key, stamp);
-                }
-            }
-            Msg::Launched { env, result, .. } => {
-                self.launching = None;
-                match result {
-                    Ok(key) => {
-                        let _cleared = self.new_settings.remove(&env);
-                        return self.open(&key, fleet);
-                    }
-                    Err(error) => {
-                        self.notice = format!("new thread: {error}");
+                    if let Some(stamp) = requested {
+                        let _previous = self.bot_timers_stamps.insert(timer_key, stamp);
                     }
                 }
             }
+            Msg::Launched {
+                env,
+                origin,
+                result,
+            } => return self.launched(&env, origin, result, fleet),
             Msg::WorkspaceCwd(cwd) => {
                 self.default_cwd = cwd;
                 self.rebuild_popup(fleet);
@@ -386,7 +451,8 @@ impl App {
             | Msg::ThreadDeleted { .. }
             | Msg::Forked { .. }
             | Msg::WorktreesLoaded { .. }
-            | Msg::BranchesLoaded { .. }) => {
+            | Msg::BranchesLoaded { .. }
+            | Msg::HistoryLoaded { .. }) => {
                 if let Some(effects) = self.dialog_results(msg, fleet) {
                     return effects;
                 }
@@ -484,12 +550,25 @@ impl App {
             self.scroll_context(up, 3);
             return Vec::new();
         }
+        if !self.geometry.sidebar_rect.is_empty() && self.geometry.sidebar_rect.contains(pos) {
+            return self.scroll_sidebar(up, fleet);
+        }
         if self.focus == Focus::Sidebar {
-            let code = if up { Code::Up } else { Code::Down };
-            return self.key(KeyEvent::new(code, Mods::NONE), fleet);
+            return self.scroll_sidebar(up, fleet);
         }
         if self.focus == Focus::Composer {
             return self.page(up, 3, fleet);
+        }
+        Vec::new()
+    }
+
+    fn scroll_sidebar(&mut self, up: bool, fleet: &FleetState) -> Vec<Effect> {
+        let len = self.sidebar.rows(fleet, &self.steering).len();
+        let max = len.saturating_sub(1);
+        if up {
+            self.sidebar.index = self.sidebar.index.saturating_sub(1);
+        } else {
+            self.sidebar.index = self.sidebar.index.saturating_add(1).min(max);
         }
         Vec::new()
     }
@@ -533,7 +612,19 @@ impl App {
         clippy::wildcard_enum_match_arm,
         reason = "unbound terminal keys leave the filter unchanged"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "workspace key dispatch covers popup, focus, command bindings, and sidebar input"
+    )]
     fn workspace_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
+        if self.focus == Focus::Composer
+            && key.code == Code::Esc
+            && key.modifiers == Mods::NONE
+            && self.command_base.is_some()
+            && self.command_restore_on_esc
+        {
+            return self.restore_after_local_command();
+        }
         if self.focus == Focus::Composer
             && self.popup.is_some()
             && let Some(effects) = self.popup_key(key, fleet)
@@ -544,8 +635,11 @@ impl App {
             self.focus = Focus::Composer;
             return vec![];
         }
-        if self.focus == Focus::Sidebar && key.code == Code::Enter {
+        if self.focus == Focus::Sidebar && key.code == Code::Enter && key.modifiers == Mods::NONE {
             return self.side_enter(fleet);
+        }
+        if self.focus != Focus::Composer && key.code == Code::Enter {
+            return vec![];
         }
         if self.focus == Focus::Context && self.context_scroll_key(key.code) {
             return vec![];
@@ -567,11 +661,13 @@ impl App {
         match self.focus {
             Focus::Composer => return self.composer_input_key(key, fleet),
             Focus::Sidebar => match key.code {
-                Code::Char(ch) => {
+                Code::Char(ch)
+                    if !key.modifiers.intersects(Mods::CONTROL | Mods::ALT) && !ch.is_control() =>
+                {
                     self.sidebar.query.push(ch);
                     self.sidebar.index = 0;
                 }
-                Code::Backspace => {
+                Code::Backspace if !key.modifiers.intersects(Mods::CONTROL | Mods::ALT) => {
                     self.sidebar.query.pop();
                     self.sidebar.index = 0;
                 }

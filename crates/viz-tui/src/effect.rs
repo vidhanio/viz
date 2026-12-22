@@ -84,6 +84,7 @@ pub enum Effect {
     },
     /// Force a fresh subscription usage probe on each environment.
     RefreshUsage {
+        request_id: u64,
         envs: Vec<EnvId>,
     },
     /// Apply a title, archive, or unread metadata update.
@@ -129,6 +130,7 @@ pub enum Effect {
     /// loaded window.
     LoadHistory {
         key: ThreadKey,
+        target: viz_app::protocol::EntryId,
         entry_seq: i64,
     },
     /// Launch a fresh thread with an explicit prompt without consuming any

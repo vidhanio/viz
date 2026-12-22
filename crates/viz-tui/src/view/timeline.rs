@@ -11,6 +11,7 @@ use ratatui::{
 use viz_app::{
     EntrylessTurnItem, ErrorItem, FleetState, PlanCard, PromptItem, SubagentLink, TextItem,
     ThoughtItem, ThreadKey, TimelineItem, TimelineModel, ToolView, protocol::EntryId,
+    theme::Appearance,
 };
 
 mod render;
@@ -103,6 +104,50 @@ struct Build<'a> {
     images: &'a Images,
     ink: &'a Ink,
     width: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocumentKey {
+    key: Option<ThreadKey>,
+    thread_rev: u64,
+    width: usize,
+    expanded: Option<Vec<EntryId>>,
+    appearance: Appearance,
+    has_overlay: bool,
+    images_rev: u64,
+    selected: Option<EntryId>,
+}
+
+/// One-entry transcript document cache keyed by every layout-visible input.
+#[derive(Debug, Default)]
+pub struct DocumentCache {
+    key: Option<DocumentKey>,
+    document: Option<Document>,
+}
+
+impl DocumentCache {
+    fn get_or_build<'a>(&'a mut self, context: &Build<'_>, appearance: Appearance) -> &'a Document {
+        let view = context.key.and_then(|key| context.fleet.thread(key));
+        let key = DocumentKey {
+            key: context.key.cloned(),
+            thread_rev: view.map_or(0, viz_client::ThreadView::thread_rev),
+            width: context.width,
+            expanded: context
+                .expanded
+                .map(|set| set.iter().cloned().collect::<Vec<_>>()),
+            appearance,
+            has_overlay: view.is_some_and(|view| !view.overlay().is_empty()),
+            images_rev: context.images.layout_rev(),
+            selected: context.selected.cloned(),
+        };
+        if self.key.as_ref() != Some(&key) || self.document.is_none() {
+            self.document = Some(Document::build(context));
+            self.key = Some(key);
+        }
+        self.document
+            .as_ref()
+            .expect("document cache is populated before use")
+    }
 }
 
 impl Document {

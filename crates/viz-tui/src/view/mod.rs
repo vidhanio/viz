@@ -22,7 +22,7 @@ use ratatui::{
 use viz_app::{Drafts, FleetState, ThreadContext};
 
 use self::text::Ink;
-pub use self::text::dense_roles;
+pub use self::{text::dense_roles, timeline::DocumentCache, workflows::usage_visible_rows};
 use crate::{
     App,
     app::{DockPreference, Focus, Hit},
@@ -35,6 +35,7 @@ pub struct Geometry {
     pub(crate) area: Rect,
     pub(crate) hits: Vec<(Rect, Hit)>,
     pub(crate) max_scroll: usize,
+    pub(crate) sidebar_rect: Rect,
     pub(crate) context_rect: Rect,
     pub(crate) context_max_scroll: usize,
     pub(crate) form_safe: Option<bool>,
@@ -204,9 +205,11 @@ pub fn render(frame: &mut Frame<'_>, render: Render<'_>) -> Geometry {
     app.tab_strip(frame, strip, &tabs, &mut geometry.hits);
     frame.render_widget(Block::new().borders(Borders::TOP).fg(ink.hairline), rule);
     let panels = Panels::new(body, app.context, app.sidebar_dock, app.focus);
+    geometry.sidebar_rect = panels.left;
     let lane = inset(panels.chat, 2);
     let has_attachments = composer::has_pending_attachments(app, drafts);
-    let (timeline, composer, gap) = app.chat_areas(lane, has_attachments);
+    let question_waiting = app.question_waiting(fleet);
+    let (timeline, composer, gap) = app.chat_areas(lane, has_attachments, question_waiting);
     app.timeline(frame, timeline, fleet, app.active(), images, &mut geometry);
     geometry.hits.push((composer, Hit::Composer));
     app.composer_card(

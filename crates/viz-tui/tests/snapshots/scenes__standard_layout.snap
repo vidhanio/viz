@@ -4,26 +4,25 @@ expression: "scene(130, 40, None)"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
-                             │  │     let note = "idle";                                                                       │
- ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
- BOTS                        │  │     match state {                                                                            │
-  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
- REPOSITORIES                │  │         _ => Action::Step,                                                                   │
- ⌄ viz ?1 ●2                 │  │     }                                                                                        │
-  ? Refactor session resolver│  │ }                                                                                            │
-   ├● @studio Peer review re…│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
-   └· Extract parser state m…│
-     └· Write parser tests   │  │ Keep the transition table pure.
-  ● Fix flaky steering test  │
- ⌄ rune                      │  ☑ extract parser
- ⌄ notes •1                  │  ☐ wire executor
-  • Document context panel   │
- ⌄ @studio                   │  ▎ ▸ ❯ Bash  Run tests                                                                     ✓ done
- REPOSITORIES                │  ▎ $ cargo test -p viz-server --lib
- ⌄ infra                     │  ▎ running 14 tests
-  · Studio deployment        │  ▎ test result: ok. 14 passed; 0 failed
-                             │
+ ⌕ Filter   Ctrl+B           │  │     let note = "idle";                                                                       │
+                             │  │     // choose next transition                                                                │
+ ⌄ @local ?1 ●2 •2           │  │     match state {                                                                            │
+ BOTS                        │  │         State::Idle => Action::Wait,                                                         │
+  • Maya                     │  │         _ => Action::Step,                                                                   │
+ REPOSITORIES                │  │     }                                                                                        │
+ ⌄ viz ?1 ●2                 │  │ }                                                                                            │
+  ? Refactor session resolver│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+   ├● @studio Peer review re…│
+   └· Extract parser state m…│  │ Keep the transition table pure.
+     └· Write parser tests   │
+  ● Fix flaky steering test  │  ☑ extract parser
+ ⌄ rune                      │  ☐ wire executor
+ ⌄ notes •1                  │
+  • Document context panel   │  ▎ ▸ ❯ Bash  Run tests                                                                     ✓ done
+ ⌄ @studio                   │  ▎ $ cargo test -p viz-server --lib
+ REPOSITORIES                │  ▎ running 14 tests
+ ⌄ infra                     │  ▎ test result: ok. 14 passed; 0 failed
+  · Studio deployment        │
                              │  ▎ ↳ Extract parser state machine  @thr_01900000                                      ✓ completed
                              │  ▎ Parser state machine extracted with tests passing.
                              │
@@ -37,7 +36,8 @@ expression: "scene(130, 40, None)"
                              │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                     │
+                             │  │ ? Question waiting — press Alt+Q to answer                                                   │
+                             │  │  Question waiting — Alt+Q                                                                    │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
                              │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

@@ -4,40 +4,40 @@ expression: text
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
-                             │  │     let note = "idle";                                                                       │
- ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
- BOTS                        │  │     match state {                                                                            │
-  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
- REPOSITORIES                │  │         _ => Action::Step,                                                                   │
- ⌄ viz ?1 ●2               ╭ Choose harness ──────────────────────────────────────────────────────────╮                        │
-  ? Refactor session resolv│                                                                          │                        │
-   ├● @studio Peer review r│   ⌕  ▏                                                       5 matches   │────────────────────────╯
-   └· Extract parser state │                                                                          │
-     └· Write parser tests │  ─ HARNESSES ──                                                          │
-  ● Fix flaky steering test│  ›  Claude Code (claude)                           ✓ current · ✓ Ready   │
- ⌄ rune                    │     Codex (codex)                                              Probing   │
- ⌄ notes •1                │     OpenCode (opencode)                       ! Stale: probe timed out   │
-  • Document context panel │     DeepSeek Harness (dsh)         ✗ Unavailable: binary not installed   │
- ⌄ @studio                 │  ─ CATALOG ──                                                            │                   ✓ done
- REPOSITORIES              │     Refresh catalog                      re-probe configured harnesses   │
- ⌄ infra                   │                                                                          │
-  · Studio deployment      │                                                                          │
-                           │                                                                          │
-                           │                                                                          │              ✓ completed
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
+ ⌕ Filter   Ctrl+B           │  │     let note = "idle";                                                                       │
+                             │  │     // choose next transition                                                                │
+ ⌄ @local ?1 ●2 •2           │  │     match state {                                                                            │
+ BOTS                        │  │         State::Idle => Action::Wait,                                                         │
+  • Maya                     │  │         _ => Action::Step,                                                                   │
+ REPOSITORIES                │  │     }                                                                                        │
+ ⌄ viz ?1 ●2                 │  │ }                                                                                            │
+  ? Refactor session resolver│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+   ├● @studio Peer review re…│
+   └· Extract parser state m…│  │ Keep the transition table pure.
+     └· Write parser tests   │
+  ● Fix flaky steering test╭ Choose harness ──────────────────────────────────────────────────────────╮
+ ⌄ rune                    │                                                                          │
+ ⌄ notes •1                │   ⌕  ▏                                                       5 matches   │
+  • Document context panel │                                                                          │                   ✓ done
+ ⌄ @studio                 │  ─ HARNESSES ──                                                          │
+ REPOSITORIES              │  ›  Claude Code (claude)                           ✓ current · ✓ Ready   │
+ ⌄ infra                   │     Codex (codex)                                              Probing   │
+  · Studio deployment      │     OpenCode (opencode)                       ! Stale: probe timed out   │
+                           │     DeepSeek Harness (dsh)         ✗ Unavailable: binary not installed   │              ✓ completed
+                           │  ─ CATALOG ──                                                            │
+                           │     Refresh catalog                      re-probe configured harnesses   │
                            │  ↑ ↓ navigate    Enter select    Esc close                               │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯
                              │
+                             │  ▌ Continue with resolver wiring
+                             │
+                             │  ▸ · Next I will wire the actor to the extracted state machine.
+                             │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                     │
+                             │  │ ? Question waiting — press Alt+Q to answer                                                   │
+                             │  │  Question waiting — Alt+Q                                                                    │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
                              │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

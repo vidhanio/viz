@@ -90,7 +90,11 @@ pub fn startup_probe(mut env: impl FnMut(&str) -> Option<OsString>, tty: Tty) ->
     }
     let multiplexed = ["TMUX", "ZELLIJ", "STY"]
         .iter()
-        .any(|name| env(name).is_some());
+        .any(|name| env(name).is_some())
+        || env("TERM").is_some_and(|value| {
+            let term = value.to_string_lossy().to_ascii_lowercase();
+            term.trim().starts_with("tmux") || term.trim().starts_with("screen")
+        });
     if multiplexed {
         ProbePlan::Halfblocks
     } else {
@@ -168,6 +172,19 @@ mod tests {
                 assert!(!plan.allows_queries());
                 assert!(plan.inline_images());
             }
+        }
+    }
+
+    #[test]
+    fn term_tmux_and_screen_are_treated_as_multiplexers() {
+        for term in ["tmux", "tmux-256color", "screen", "screen-256color"] {
+            let plan = startup_probe(
+                |name| (name == "TERM").then(|| OsString::from(term)),
+                Tty::Interactive,
+            );
+            assert_eq!(plan, ProbePlan::Halfblocks, "TERM={term}");
+            assert!(!plan.allows_queries());
+            assert!(plan.inline_images());
         }
     }
 }

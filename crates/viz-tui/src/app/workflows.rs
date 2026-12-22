@@ -11,13 +11,13 @@ mod thread;
 use std::collections::BTreeSet;
 
 use viz_app::{
-    EnvId, FleetState, ThreadKey,
+    FleetState, ThreadKey,
     actions::ActionContext,
     protocol::{EntryId, ThreadStatus},
 };
 
 use crate::{
-    dialog::{Dialog, SelectDialog, WorkflowChoice},
+    dialog::{Dialog, WorkflowChoice, WorkflowDialog},
     effect::MetadataChange,
     msg::Msg,
 };
@@ -31,36 +31,13 @@ pub struct PendingFocus {
     pub history_requested: bool,
 }
 
-/// Which Git listing a workflow requested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitKind {
-    Worktrees,
-    Branches,
-}
-
-/// What the workflow will do with a Git listing result.
-#[derive(Debug, Clone)]
-pub enum GitOrigin {
-    NewThread,
-    WorktreePicker,
-}
-
-/// In-flight `git.worktrees` or `git.branches` request identity.
-#[derive(Debug, Clone)]
-pub struct PendingGit {
-    pub request_id: u64,
-    pub kind: GitKind,
-    pub origin: GitOrigin,
-    pub env: EnvId,
-    pub path: String,
-}
-
 /// Per-app state for W5.4 workflows.
 #[derive(Debug, Default)]
 pub struct WorkflowState {
     pub focus: Option<PendingFocus>,
     pub git_next: u64,
-    pub pending_git: Option<PendingGit>,
+    pub search_next: u64,
+    pub usage_next: u64,
     pub unread_clearing: BTreeSet<ThreadKey>,
 }
 
@@ -120,10 +97,14 @@ impl super::App {
         fleet: &FleetState,
     ) -> Option<Vec<crate::Effect>> {
         match msg {
-            Msg::SearchResults { request_id, result } => {
-                Some(self.search_results(request_id, result))
+            Msg::SearchResults {
+                request_id,
+                result,
+                warning,
+            } => Some(self.search_results(request_id, result, warning)),
+            Msg::UsageRefreshed { request_id, result } => {
+                Some(self.usage_refreshed(request_id, result))
             }
-            Msg::UsageRefreshed { result } => Some(self.usage_refreshed(result)),
             Msg::MetadataUpdated {
                 key,
                 change,
@@ -137,6 +118,11 @@ impl super::App {
             Msg::BranchesLoaded { request_id, result } => {
                 Some(self.branches_loaded(request_id, result, fleet))
             }
+            Msg::HistoryLoaded {
+                key,
+                target,
+                outcome,
+            } => Some(self.history_loaded(&key, &target, outcome, fleet)),
             _ => None,
         }
     }
@@ -148,7 +134,7 @@ impl super::App {
     ) {
         self.dialogs.pop();
         self.dialogs
-            .push(Dialog::Workflow(SelectDialog::new(title, items)));
+            .push(Dialog::Workflow(WorkflowDialog::new(title, items)));
     }
 
     pub(crate) fn fail_current_prompt(&mut self, message: impl Into<String>) {

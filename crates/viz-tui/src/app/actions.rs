@@ -11,7 +11,11 @@ use viz_app::{
 };
 
 use super::{App, DockPreference, Focus, Hit};
-use crate::{Effect, dialog::Dialog, view::dock_visible};
+use crate::{
+    Effect,
+    dialog::{ConfirmChoice, Dialog, Form},
+    view::dock_visible,
+};
 
 impl App {
     #[expect(
@@ -55,11 +59,29 @@ impl App {
             {
                 form.index = index.min(form.fields().len().saturating_sub(1));
             }
+            (Some(Dialog::Confirm(_)), Some(Hit::Confirm(choice))) => {
+                if let Some(Dialog::Confirm(confirm)) = self.dialogs.current() {
+                    confirm.selected = choice;
+                }
+                match choice {
+                    ConfirmChoice::Cancel => {
+                        self.dialogs.pop();
+                    }
+                    ConfirmChoice::Delete => {
+                        if self.geometry.form_safe == Some(false) {
+                            self.notice = "terminal too small for the delete confirmation".into();
+                        } else {
+                            return self.confirm_delete(fleet);
+                        }
+                    }
+                }
+            }
             (None, Some(Hit::Filter)) => self.focus = Focus::Sidebar,
             (None, Some(Hit::Detach(index))) => {
                 let target = self.current_target();
                 return vec![Effect::DetachAttachment { target, index }];
             }
+            (None, Some(Hit::Question)) => return self.open_question_form(fleet),
             (None, Some(Hit::Side(index))) => {
                 self.focus = Focus::Sidebar;
                 self.sidebar.index = index;
@@ -161,6 +183,7 @@ impl App {
                 let composing_local =
                     !current.contains(['\n', '\r']) && commands::parse(&current).is_some();
                 if !composing_local {
+                    self.command_restore_on_esc = true;
                     self.command_base = Some(current);
                 }
                 self.focus = Focus::Composer;
@@ -221,7 +244,12 @@ impl App {
             Action::ToggleUnread => return self.toggle_unread_active(fleet),
             Action::DeleteThread => return self.open_delete_confirm(fleet),
             Action::ForkThread => return self.open_fork(fleet),
-            Action::AnswerQuestion => return self.answer_form(true),
+            Action::AnswerQuestion => {
+                if matches!(self.dialogs.top(), Some(Dialog::Form(_))) {
+                    return self.answer_form(true);
+                }
+                return self.open_question_form(fleet);
+            }
             Action::DeclineQuestion => return self.answer_form(false),
             Action::OpenWorktreePicker => return self.open_worktree_picker(fleet),
             Action::OpenUsage => return self.open_usage(),
@@ -288,6 +316,23 @@ impl App {
             form.mark_submitting();
             vec![Effect::Answer(thread, id, QuestionAnswer::Decline)]
         }
+    }
+
+    fn open_question_form(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        if self.dialogs.top().is_some() {
+            self.notice = "close the open dialog to answer".into();
+            return vec![];
+        }
+        let Some((key, question)) = self.pending_question(fleet) else {
+            self.notice = "no pending question".into();
+            return vec![];
+        };
+        if self.question_suppressed(&key, &question) {
+            self.notice = "no pending question".into();
+            return vec![];
+        }
+        self.dialogs.push(Dialog::Form(Form::new(key, question)));
+        vec![]
     }
 
     fn toggle_expanded(&mut self, fleet: &FleetState) {

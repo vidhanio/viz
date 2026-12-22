@@ -100,6 +100,12 @@ pub static ACTIONS: &[Binding] = &[
     ),
     Binding::new(Code::Char('r'), Mods::ALT, "Alt+R", Shared(RefreshCatalog)),
     Binding::new(Code::Char('f'), Mods::ALT, "Alt+F", Shared(ForkThread)),
+    Binding::new(
+        Code::Char('q'),
+        Mods::ALT,
+        "Alt+Q",
+        Shared(Action::AnswerQuestion),
+    ),
     Binding::new(Code::Char('u'), Mods::ALT, "Alt+U", Shared(OpenUsage)),
     Binding::new(Code::Char('a'), Mods::ALT, "Alt+A", Shared(AttachFile)),
     Binding::new(Code::Char('d'), Mods::ALT, "Alt+D", Shared(DetachFile)),

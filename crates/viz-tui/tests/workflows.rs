@@ -469,8 +469,16 @@ async fn edits_during_inflight_send_survive_revision_checked_ack() -> Result<()>
     // edits.
     app.wait_frame(|frame| frame.text.contains("first more"))
         .await;
-    let drafts = load_drafts(&client_config);
-    assert_eq!(drafts.text(&key), "first more");
+    timeout(PATIENCE, async {
+        loop {
+            if load_drafts(&client_config).text(&key) == "first more" {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("debounced draft edit eventually persists");
     assert_eq!(daemon.prompt_texts(&thread).await, vec!["first"]);
     app.finish().await?;
     daemon.shutdown().await;
@@ -695,6 +703,145 @@ async fn closing_tab_while_open_in_flight_unsubscribes_stale_subscribe() -> Resu
     app.wait_quiet().await;
     assert!(app.snapshot().contains("Start a thread"));
     assert!(app.snapshot().contains("New thread"));
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+async fn wait_draft_text(config: &std::path::Path, key: &ThreadKey, expected: &str) {
+    timeout(PATIENCE, async {
+        loop {
+            if load_drafts(config).text(key) == expected {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for draft {expected:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discarded_pending_steer_restores_prompt_to_composer_and_draft() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let gate_dir = tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("gate");
+    let first_prompt = format!("steer-tool {}", gate.display());
+    let thread = daemon
+        .launch(&daemon.work.clone(), "SteerRecover", Some(&first_prompt))
+        .await;
+    wait_until("steer tool open marker", || {
+        let marker = gate.with_extension("tool_open");
+        async move { marker.exists() }
+    })
+    .await;
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        130,
+        40,
+    );
+    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
+        .await;
+    app.type_text("recover steer");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame.text.contains("◆ Steering") && !frame.text.contains("recover steer")
+    })
+    .await;
+    daemon
+        .wait_thread(&thread, "live steering status", |detail| {
+            detail.summary.status == viz_app::protocol::ThreadStatus::Steering
+        })
+        .await;
+    app.key(KeyCode::Esc);
+    daemon
+        .wait_thread(&thread, "stopped idle", |detail| {
+            detail.summary.status == viz_app::protocol::ThreadStatus::Idle
+                && detail.running_turn.is_none()
+        })
+        .await;
+    let restored = app
+        .wait_frame(|frame| {
+            frame.text.contains("recover steer") && frame.text.contains("restored to draft")
+        })
+        .await;
+    assert!(restored.text.contains("recover steer"));
+    wait_draft_text(&client_config, &key, "recover steer").await;
+    assert_eq!(
+        daemon.prompt_texts(&thread).await,
+        vec![first_prompt],
+        "discarded steer must not appear as a committed prompt"
+    );
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discarded_pending_steer_does_not_overwrite_newer_draft() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let gate_dir = tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("gate");
+    let first_prompt = format!("steer-tool {}", gate.display());
+    let thread = daemon
+        .launch(&daemon.work.clone(), "SteerKeepNewer", Some(&first_prompt))
+        .await;
+    wait_until("steer tool open marker", || {
+        let marker = gate.with_extension("tool_open");
+        async move { marker.exists() }
+    })
+    .await;
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        130,
+        40,
+    );
+    app.wait_frame(|frame| frame.text.contains("Steer the running turn…"))
+        .await;
+    app.type_text("recover steer");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| {
+        frame.text.contains("◆ Steering") && !frame.text.contains("recover steer")
+    })
+    .await;
+    app.type_text("newer draft");
+    app.wait_frame(|frame| frame.text.contains("newer draft"))
+        .await;
+    app.key(KeyCode::Esc);
+    daemon
+        .wait_thread(&thread, "stopped idle", |detail| {
+            detail.summary.status == viz_app::protocol::ThreadStatus::Idle
+                && detail.running_turn.is_none()
+        })
+        .await;
+    let frame = app
+        .wait_frame(|frame| frame.text.contains("newer draft kept"))
+        .await;
+    assert!(frame.text.contains("newer draft"));
+    assert!(!frame.text.contains("recover steer"), "{}", frame.text);
+    wait_draft_text(&client_config, &key, "newer draft").await;
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())

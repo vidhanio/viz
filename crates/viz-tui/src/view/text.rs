@@ -43,17 +43,17 @@ pub(super) fn push_text(out: &mut Vec<Span<'static>>, text: &str, style: Style) 
     out.push(Span::styled(text.to_owned(), style));
 }
 
-#[derive(Debug, Clone)]
-struct Glyph {
-    text: String,
+#[derive(Debug, Clone, Copy)]
+struct Glyph<'a> {
+    text: &'a str,
     style: Style,
     width: usize,
 }
 
-impl Glyph {
-    fn new(text: &str, style: Style) -> Self {
+impl<'a> Glyph<'a> {
+    fn new(text: &'a str, style: Style) -> Self {
         Self {
-            text: text.to_owned(),
+            text,
             style,
             width: UnicodeWidthStr::width(text),
         }
@@ -61,22 +61,22 @@ impl Glyph {
 }
 
 #[derive(Debug)]
-enum Token {
-    Word(Vec<Glyph>),
-    Space(Vec<Glyph>),
+enum Token<'a> {
+    Word(Vec<Glyph<'a>>),
+    Space(Vec<Glyph<'a>>),
     Break,
 }
 
-fn tokenize(spans: &[Span<'static>]) -> Vec<Token> {
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut word: Vec<Glyph> = Vec::new();
-    let mut spaces: Vec<Glyph> = Vec::new();
-    let flush_word = |word: &mut Vec<Glyph>, tokens: &mut Vec<Token>| {
+fn tokenize<'a>(spans: &'a [Span<'static>]) -> Vec<Token<'a>> {
+    let mut tokens: Vec<Token<'a>> = Vec::new();
+    let mut word: Vec<Glyph<'a>> = Vec::new();
+    let mut spaces: Vec<Glyph<'a>> = Vec::new();
+    let flush_word = |word: &mut Vec<Glyph<'a>>, tokens: &mut Vec<Token<'a>>| {
         if !word.is_empty() {
             tokens.push(Token::Word(std::mem::take(word)));
         }
     };
-    let flush_spaces = |spaces: &mut Vec<Glyph>, tokens: &mut Vec<Token>| {
+    let flush_spaces = |spaces: &mut Vec<Glyph<'a>>, tokens: &mut Vec<Token<'a>>| {
         if !spaces.is_empty() {
             tokens.push(Token::Space(std::mem::take(spaces)));
         }
@@ -102,15 +102,15 @@ fn tokenize(spans: &[Span<'static>]) -> Vec<Token> {
     tokens
 }
 
-fn glyph_width(glyphs: &[Glyph]) -> usize {
+fn glyph_width(glyphs: &[Glyph<'_>]) -> usize {
     glyphs.iter().map(|glyph| glyph.width).sum()
 }
 
-fn push_glyph(line: &mut Vec<Span<'static>>, glyph: &Glyph) {
+fn push_glyph(line: &mut Vec<Span<'static>>, glyph: &Glyph<'_>) {
     if glyph.text == "\n" {
         return;
     }
-    push_text(line, &glyph.text, glyph.style);
+    push_text(line, glyph.text, glyph.style);
 }
 
 /// Wraps styled `spans` into visual lines of display width at most `width`.
@@ -135,7 +135,7 @@ pub(super) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<
     let mut line: Vec<Span<'static>> = Vec::new();
     let mut line_width = 0_usize;
     let mut pending_width = 0_usize;
-    let mut pending_glyphs: Vec<Glyph> = Vec::new();
+    let mut pending_glyphs: Vec<Glyph<'_>> = Vec::new();
 
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {

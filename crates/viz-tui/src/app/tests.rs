@@ -38,6 +38,7 @@ fn rendered(width: u16, height: u16) -> Msg {
         area: Rect::new(0, 0, width, height),
         hits: Vec::new(),
         max_scroll: 0,
+        sidebar_rect: Rect::default(),
         context_rect: Rect::default(),
         context_max_scroll: 0,
         form_safe: None,
@@ -211,6 +212,7 @@ fn narrow_drawers_are_mutually_exclusive_and_trap_clicks() {
                 Hit::Open(fixture.studio_child_key.clone()),
             )],
             max_scroll: 0,
+            sidebar_rect: Rect::default(),
             context_rect: Rect::default(),
             context_max_scroll: 0,
             form_safe: None,
@@ -646,4 +648,123 @@ fn horizontally_clipped_inline_image_falls_back_to_frame() {
         "image fitting both axes paints halfblocks: {wide}"
     );
     assert!(!wide.contains("[image: w.png]"));
+}
+
+#[test]
+fn refresh_prunes_deleted_tabs_and_clamps_sidebar_selection() {
+    let fixture = Fixture::new();
+    let mut app = shell(&fixture);
+    let _ignored = app.reduce(Msg::Open(fixture.studio_child_key.clone()), &fixture.fleet);
+    assert!(app.tabs.contains(&fixture.studio_child_key));
+    app.sidebar.index = usize::MAX;
+    let mut fleet = fixture.fleet.clone();
+    let env = fleet
+        .envs
+        .iter_mut()
+        .find(|env| env.id == fixture.studio_env)
+        .expect("studio env");
+    let mut snapshot = env.workspace.snapshot().expect("snapshot").clone();
+    snapshot
+        .threads
+        .retain(|thread| thread.id != fixture.studio_child_key.id);
+    env.workspace = Workspace::from_snapshot(snapshot);
+    env.workspace_rev = env.workspace.workspace_rev();
+    let effects = app.reduce(Msg::Refresh, &fleet);
+    assert!(!app.tabs.contains(&fixture.studio_child_key));
+    assert_eq!(app.active(), Some(&fixture.active_key));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Close(key) if *key == fixture.studio_child_key)),
+        "{effects:?}"
+    );
+    let len = app.sidebar.rows(&fleet, &app.steering).len();
+    assert!(app.sidebar.index < len.max(1));
+}
+
+#[test]
+fn mouse_wheel_over_docked_sidebar_scrolls_sidebar_not_transcript() {
+    let fixture = Fixture::new();
+    let mut app = shell(&fixture);
+    let geometry = draw_geometry(&app, &fixture, 140, 40);
+    let sidebar = geometry.sidebar_rect;
+    assert!(!sidebar.is_empty(), "140-column layout docks the sidebar");
+    let _ignored = app.reduce(Msg::Rendered(geometry), &fixture.fleet);
+    app.sidebar.index = 0;
+    app.scroll = 0;
+    let _ignored = app.reduce(
+        wheel_msg(false, sidebar.x + 2, sidebar.y + 5),
+        &fixture.fleet,
+    );
+    assert_eq!(
+        app.scroll, 0,
+        "wheel over sidebar must not scroll transcript"
+    );
+    assert_eq!(app.sidebar.index, 1);
+    let _ignored = app.reduce(
+        wheel_msg(true, sidebar.x + 2, sidebar.y + 5),
+        &fixture.fleet,
+    );
+    assert_eq!(app.sidebar.index, 0);
+}
+
+#[test]
+fn unfocused_enter_and_modifier_chars_do_not_edit_composer_or_queries() {
+    let fixture = Fixture::new();
+    let mut app = shell(&fixture);
+    let geometry = draw_geometry(&app, &fixture, 130, 40);
+    let _ignored = app.reduce(Msg::Rendered(geometry), &fixture.fleet);
+    app.set_composer("base", 4);
+    app.scroll = 0;
+    app.focus = Focus::Context;
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::ALT] {
+        let effects = app.reduce(press_mod(KeyCode::Enter, modifiers), &fixture.fleet);
+        assert!(effects.is_empty(), "{modifiers:?}: {effects:?}");
+        assert_eq!(app.composer_text(), "base");
+    }
+    app.focus = Focus::Sidebar;
+    for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+        let effects = app.reduce(press_mod(KeyCode::Enter, modifiers), &fixture.fleet);
+        assert!(effects.is_empty(), "{modifiers:?}: {effects:?}");
+        assert_eq!(app.composer_text(), "base");
+    }
+    app.sidebar.query.clear();
+    let _ignored = app.reduce(
+        press_mod(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        &fixture.fleet,
+    );
+    let _ignored = app.reduce(
+        press_mod(KeyCode::Char('z'), KeyModifiers::ALT),
+        &fixture.fleet,
+    );
+    assert_eq!(app.sidebar.query, "");
+    let _ignored = app.reduce(Msg::Input(Event::Paste("foo\nbar".into())), &fixture.fleet);
+    assert_eq!(app.sidebar.query, "foo bar");
+
+    let _ignored = app.action(viz_app::actions::Action::RenameThread, &fixture.fleet);
+    let _ignored = app.reduce(
+        press_mod(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &fixture.fleet,
+    );
+    let _ignored = app.reduce(
+        Msg::Input(Event::Paste("hello\nworld".into())),
+        &fixture.fleet,
+    );
+    let Some(crate::dialog::Dialog::Prompt(prompt)) = app.dialogs.top() else {
+        panic!("rename prompt");
+    };
+    assert_eq!(prompt.input.text(), "hello world");
+    let _ignored = app.reduce(press_mod(KeyCode::Esc, KeyModifiers::NONE), &fixture.fleet);
+    let _ignored = app.reduce(
+        press_mod(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        &fixture.fleet,
+    );
+    let _ignored = app.reduce(
+        Msg::Input(Event::Paste("alpha\nbeta".into())),
+        &fixture.fleet,
+    );
+    let Some(crate::dialog::Dialog::Search(search)) = app.dialogs.top() else {
+        panic!("search dialog");
+    };
+    assert_eq!(search.query(), "alpha beta");
 }

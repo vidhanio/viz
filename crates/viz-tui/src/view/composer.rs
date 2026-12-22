@@ -38,13 +38,23 @@ fn pending_attachment_meta(app: &App, drafts: &Drafts) -> Vec<AttachmentMeta> {
 }
 
 impl App {
-    pub(super) fn chat_areas(&self, lane: Rect, has_attachments: bool) -> (Rect, Rect, Rect) {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "layout measures independent attachment-chip and question-banner rows"
+    )]
+    pub(super) fn chat_areas(
+        &self,
+        lane: Rect,
+        has_attachments: bool,
+        question_waiting: bool,
+    ) -> (Rect, Rect, Rect) {
         let composer_width = lane.width.saturating_sub(4).max(1);
         let mut measured = self.composer.clone();
         let input_rows = measured.measure(composer_width).preferred_rows.clamp(1, 6);
         let desired = input_rows
             .saturating_add(3)
-            .saturating_add(u16::from(has_attachments));
+            .saturating_add(u16::from(has_attachments))
+            .saturating_add(u16::from(question_waiting));
         let max_composer = lane.height.saturating_sub(1).min(desired);
         let composer_height = desired.min(max_composer).min(lane.height);
         let timeline_height = lane
@@ -89,6 +99,7 @@ impl App {
         let ink = &self.roles;
         let busy = self.busy(fleet);
         let steering = self.active_steering(fleet);
+        let question_waiting = self.question_waiting(fleet);
         let border = if busy { ink.steer } else { ink.border_control };
         let title = if steering {
             " ◆ Steering "
@@ -106,9 +117,26 @@ impl App {
         let inner = inset(block.inner(area), 1);
         let attachments = pending_attachment_meta(self, drafts);
         let chips_height = u16::from(!attachments.is_empty());
-        let [input, chips, meta] =
-            Layout::vertical([Min(0), Length(chips_height), Length(1)]).areas(inner);
+        let banner_height = u16::from(question_waiting);
+        let [banner, input, chips, meta] = Layout::vertical([
+            Length(banner_height),
+            Min(0),
+            Length(chips_height),
+            Length(1),
+        ])
+        .areas(inner);
         frame.render_widget(block, area);
+        if question_waiting && banner.height > 0 && banner.width > 0 {
+            frame.render_widget(Block::new().bg(ink.surface), banner);
+            label(
+                frame,
+                banner,
+                Line::from("? Question waiting — press Alt+Q to answer")
+                    .fg(ink.warning)
+                    .bold(),
+            );
+            hits.push((banner, Hit::Question));
+        }
         if input.height > 0 && input.width > 0 {
             let mut styled = self.composer.clone();
             styled.set_style(Style::new().fg(ink.text).bg(ink.surface));
@@ -123,6 +151,8 @@ impl App {
             });
             let placeholder = if self.active().is_none() {
                 "Start a thread — type a prompt and press Enter"
+            } else if question_waiting {
+                "Question waiting — Alt+Q"
             } else if busy {
                 "Steer the running turn…"
             } else {

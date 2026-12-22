@@ -4,6 +4,8 @@ use nucleo_matcher::{
     pattern::{CaseMatching, Normalization, Pattern},
 };
 
+use super::workflows::single_line;
+
 #[derive(Debug)]
 pub struct Item<T> {
     pub group: &'static str,
@@ -56,7 +58,11 @@ impl<T> SelectDialog<T> {
     }
 
     pub fn append_query(&mut self, text: &str) {
-        self.query.push_str(text);
+        let text = single_line(text);
+        if text.is_empty() {
+            return;
+        }
+        self.query.push_str(&text);
         self.filter();
     }
 
@@ -122,7 +128,9 @@ impl<T> SelectDialog<T> {
                 self.query.pop();
                 self.filter();
             }
-            (Code::Char(ch), _) if !ch.is_control() => {
+            (Code::Char(ch), modifiers)
+                if !ch.is_control() && !modifiers.intersects(Mods::CONTROL | Mods::ALT) =>
+            {
                 self.query.push(ch);
                 self.filter();
             }

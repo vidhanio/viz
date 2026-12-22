@@ -4,36 +4,35 @@ expression: text
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ┌──────────┬────────┬───────┐
-                             │  │ Module   │ State  │ Tests │
- ⌄ @local ?1 ●2 •2           │  ├──────────┼────────┼───────┤
- BOTS                        │  │ parser   │ ready  │    12 │
-  • Maya                     │  │ executor │ active │     4 │
- REPOSITORIES                │  └──────────┴────────┴───────┘
- ⌄ viz ?1 ●2                 │
-  ? Refactor session resolver│  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
-   ├● @studio Peer review re…│  │ fn step(state: State) -> Action {                                                              │
-   └· Extract parser state m…│  │     let note = "idle";                                                                         │
-     └· Write parser tests   │  │     // choose next transition                                                                  │
-  ● Fix flaky steering test  │  │     match state {                                                                              │
- ⌄ rune                      │  │         State::Idle => Action::Wait,                                                           │
- ⌄ notes •1                  │  │         _ => Action::Step,                                                                     │
-  • Document context panel   │  │     }                                                                                          │
- ⌄ @studio                   │  │ }                                                                                              │
- REPOSITORIES               ╭ Delete thread ───────────────────────────────────────────────────────────╮─────────────────────────╯
- ⌄ infra                    │                                                                          │
-  · Studio deployment       │  Delete "Refactor session resolver"?                                     │
-                            │  This permanently deletes the transcript and attachments.                │
+ ⌕ Filter   Ctrl+B           │  │ Module   │ State  │ Tests │
+                             │  ├──────────┼────────┼───────┤
+ ⌄ @local ?1 ●2 •2           │  │ parser   │ ready  │    12 │
+ BOTS                        │  │ executor │ active │     4 │
+  • Maya                     │  └──────────┴────────┴───────┘
+ REPOSITORIES                │
+ ⌄ viz ?1 ●2                 │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
+  ? Refactor session resolver│  │ fn step(state: State) -> Action {                                                              │
+   ├● @studio Peer review re…│  │     let note = "idle";                                                                         │
+   └· Extract parser state m…│  │     // choose next transition                                                                  │
+     └· Write parser tests   │  │     match state {                                                                              │
+  ● Fix flaky steering test  │  │         State::Idle => Action::Wait,                                                           │
+ ⌄ rune                      │  │         _ => Action::Step,                                                                     │
+ ⌄ notes •1                  │  │     }                                                                                          │
+  • Document context panel  ╭ Delete thread ───────────────────────────────────────────────────────────╮                         │
+ ⌄ @studio                  │                                                                          │─────────────────────────╯
+ REPOSITORIES               │  Delete "Refactor session resolver"?                                     │
+ ⌄ infra                    │  @local  ·  thread thr_01900000                                          │
+  · Studio deployment       │  This permanently deletes the transcript and attachments.                │
                             │                                                                          │
                             │  ! Isolated managed worktree:                                            │
                             │  /home/viz/.local/state/viz/worktrees/viz/refactor-session-resolver      │
                             │  Deleting removes it when clean; local changes keep the worktree.        │                    ✓ done
-                            │    [ Delete ]      [ Cancel ]                                            │
-                            │  Enter confirm    y delete    Esc/n cancel    ←→ focus                   │
+                            │  Ignored files such as .env inside the worktree will be removed.         │
                             │                                                                          │
+                            │    [ Delete ]      [ Cancel ]                                            │
+                            │  y/Enter confirm    Esc/n cancel    ←→ focus                             │
+                            │                                                                          │               ✓ completed
                             ╰──────────────────────────────────────────────────────────────────────────╯
-                             │  ▎ ↳ Extract parser state machine  @thr_01900000                                        ✓ completed
-                             │  ▎ Parser state machine extracted with tests passing.
                              │
                              │  ▌ Run the migration check  ·  failed
                              │
@@ -45,7 +44,8 @@ expression: text
                              │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                       │
+                             │  │ ? Question waiting — press Alt+Q to answer                                                     │
+                             │  │  Question waiting — Alt+Q                                                                      │
                              │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
                              │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

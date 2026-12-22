@@ -12,7 +12,7 @@ use ratatui::{
 };
 use viz_app::{FleetState, ThreadKey};
 
-use super::{Build, Document, VisualRow};
+use super::{Build, VisualRow};
 use crate::{
     App, Geometry,
     images::Images,
@@ -65,7 +65,8 @@ impl App {
             ink: &self.roles,
             width: usize::from(area.width),
         };
-        let document = Document::build(&build);
+        let mut cache = self.view_cache.borrow_mut();
+        let document = cache.get_or_build(&build, self.appearance);
         geometry.max_scroll = document
             .total_height
             .saturating_sub(usize::from(area.height));

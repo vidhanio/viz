@@ -1,6 +1,11 @@
 //! RAII terminal guard with explicit ownership and editor handoff.
 
-use std::{env, fs, io, io::IsTerminal as _, process::Command, sync::OnceLock};
+use std::{
+    env, fs, io,
+    io::{IsTerminal as _, Write as _},
+    sync::OnceLock,
+    thread::ThreadId,
+};
 
 use crossterm::{
     cursor::{Hide, Show},
@@ -11,6 +16,7 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use tokio::process::Command;
 
 use crate::probe::ProbePlan;
 
@@ -177,13 +183,13 @@ impl TerminalGuard {
         first.map_or(Ok(()), Err)
     }
 
-    pub fn edit(&mut self, text: &str) -> io::Result<io::Result<String>> {
+    pub async fn edit_async(&mut self, text: &str) -> io::Result<io::Result<String>> {
         let file = match tempfile::Builder::new().suffix(".md").tempfile() {
             Ok(file) => file,
             Err(error) => return Ok(Err(error)),
         };
         self.suspend()?;
-        let result = (|| {
+        let result = async {
             fs::write(file.path(), text)?;
             let command = ["VISUAL", "EDITOR"]
                 .into_iter()
@@ -197,12 +203,14 @@ impl TerminalGuard {
             let status = Command::new(program)
                 .args(arguments)
                 .arg(file.path())
-                .status()?;
+                .status()
+                .await?;
             if !status.success() {
                 return Err(io::Error::other(status.to_string()));
             }
             fs::read_to_string(file.path())
-        })();
+        }
+        .await;
         self.resume()?;
         Ok(result)
     }
@@ -214,8 +222,14 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn should_restore_terminal(ui_thread: Option<ThreadId>, current: ThreadId) -> bool {
+    ui_thread == Some(current)
+}
+
 fn install_panic_hook() {
+    static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
     static INSTALLED: OnceLock<()> = OnceLock::new();
+    let _recorded = UI_THREAD.set(std::thread::current().id());
     if INSTALLED.set(()).is_err() {
         return;
     }
@@ -223,14 +237,19 @@ fn install_panic_hook() {
     // is mid-write; terminal ownership flags live per guard instance.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ignored = terminal::disable_raw_mode();
-        let _ignored = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            Show
-        );
+        if should_restore_terminal(UI_THREAD.get().copied(), std::thread::current().id()) {
+            let _ignored = terminal::disable_raw_mode();
+            let _ignored = execute!(
+                io::stdout(),
+                DisableBracketedPaste,
+                DisableMouseCapture,
+                LeaveAlternateScreen,
+                Show
+            );
+            let mut stdout = io::stdout();
+            let _ignored = stdout.write_all(b"\x1b[<u");
+            let _ignored = stdout.flush();
+        }
         previous(info);
     }));
 }
@@ -244,7 +263,7 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use super::{Ops, Ownership, TerminalGuard};
+    use super::{Ops, Ownership, TerminalGuard, should_restore_terminal};
 
     #[derive(Debug, Clone)]
     struct FakeOps {
@@ -327,6 +346,17 @@ mod tests {
 
     fn count(calls: &[&'static str], name: &str) -> usize {
         calls.iter().filter(|call| **call == name).count()
+    }
+
+    #[test]
+    fn panic_hook_restores_terminal_only_on_ui_thread() {
+        let ui = std::thread::current().id();
+        let background = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .expect("join thread");
+        assert!(should_restore_terminal(Some(ui), ui));
+        assert!(!should_restore_terminal(Some(ui), background));
+        assert!(!should_restore_terminal(None, ui));
     }
 
     #[test]

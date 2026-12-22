@@ -4,48 +4,48 @@ expression: text
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ┌──────────┬────────┬───────┐
-                             │  │ Module   │ State  │ Tests │
- ⌄ @local ?1 ●2 •2           │  ├──────────┼────────┼───────┤
- BOTS                        │  │ parser   │ ready  │    12 │
-  • Maya                     │  │ executor │ active │     4 │
- REPOSITORIES                │  └──────────┴────────┴───────┘
- ⌄ viz ?1 ●2                 │
-  ? Refactor session resolver│  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
-   ├● @studio Peer review re…│  │ fn step(state: State) -> Action {                                                              │
-   └· Extract pars╭ Subscription usage ──────────────────────────────────────────────────────────────────────────╮               │
-     └· Write pars│                                                                                              │               │
-  ● Fix flaky stee│  Claude · Max  @local   ✓ Available                                                          │               │
- ⌄ rune           │    5h       ████████████░░░░░░░░░░░░░░░░   42%  resets 2023-11-14 23:13 UTC                  │               │
- ⌄ notes •1       │    weekly   █████░░░░░░░░░░░░░░░░░░░░░░░ 18.5%  resets 2023-11-15 22:13 UTC                  │               │
-  • Document conte│                                                                                              │               │
- ⌄ @studio        │  OpenAI · Plus  @local   ! Stale                                                             │               │
- REPOSITORIES     │    ! probe timed out                                                                         │───────────────╯
- ⌄ infra          │    weekly   ██████████████████░░░░░░░░░░   63%                                               │
-  · Studio deploym│                                                                                              │
+ ⌕ Filter   Ctrl+B           │  │ Module   │ State  │ Tests │
+                             │  ├──────────┼────────┼───────┤
+ ⌄ @local ?1 ●2 •2           │  │ parser   │ ready  │    12 │
+ BOTS                        │  │ executor │ active │     4 │
+  • Maya                     │  └──────────┴────────┴───────┘
+ REPOSITORIES                │
+ ⌄ viz ?1 ●2                 │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
+  ? Refactor session resolver│  │ fn step(state: State) -> Action {                                                              │
+   ├● @studio Peer review re…│  │     let note = "idle";                                                                         │
+   └· Extract parser state m…│  │     // choose next transition                                                                  │
+     └· Write parser tests   │  │     match state {                                                                              │
+  ● Fix flaky steering test  │  │         State::Idle => Action::Wait,                                                           │
+ ⌄ rune                      │  │         _ => Action::Step,                                                                     │
+ ⌄ notes •1                  │  │     }                                                                                          │
+  • Document context panel   │  │ }                                                                                              │
+ ⌄ @studio        ╭ Subscription usage ──────────────────────────────────────────────────────────────────────────╮───────────────╯
+ REPOSITORIES     │                                                                                              │
+ ⌄ infra          │  Claude · Max  @local   ✓ Available                                                          │
+  · Studio deploym│    5h       ████████████░░░░░░░░░░░░░░░░   42%  resets 2023-11-14 23:13 UTC                  │
+                  │    weekly   █████░░░░░░░░░░░░░░░░░░░░░░░ 18.5%  resets 2023-11-15 22:13 UTC                  │
                   │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │          ✓ done
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │     ✓ completed
-                  │                                                                                              │
-                  │                                                                                              │
+                  │  OpenAI · Plus  @local   ! Stale                                                             │
+                  │    ! probe timed out                                                                         │          ✓ done
+                  │    weekly   ██████████████████░░░░░░░░░░   63%                                               │
                   │                                                                                              │
                   │  r refresh    ↑↓ scroll    Esc close                                                         │
                   │                                                                                              │
-                  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯     ✓ completed
+                             │  ▎ Parser state machine extracted with tests passing.
+                             │
+                             │  ▌ Run the migration check  ·  failed
+                             │
+                             │  ! harness exited with status 1
+                             │
                              │  ▌ Continue with resolver wiring
                              │
                              │  ▸ · Next I will wire the actor to the extracted state machine.
                              │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                       │
+                             │  │ ? Question waiting — press Alt+Q to answer                                                     │
+                             │  │  Question waiting — Alt+Q                                                                      │
                              │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
                              │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

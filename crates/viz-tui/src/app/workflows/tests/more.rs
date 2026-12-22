@@ -346,10 +346,10 @@ fn usage_overlay_renders_fleet_windows_and_refreshes() {
     assert!(text.contains('█') && text.contains('░'), "{text}");
 
     let effects = app.reduce(press(Code::Char('r')), &fixture.fleet);
-    let envs = effects
+    let (first_request, envs) = effects
         .iter()
         .find_map(|effect| match effect {
-            Effect::RefreshUsage { envs } => Some(envs.clone()),
+            Effect::RefreshUsage { request_id, envs } => Some((*request_id, envs.clone())),
             _ => None,
         })
         .expect("refresh usage effect");
@@ -363,6 +363,7 @@ fn usage_overlay_renders_fleet_windows_and_refreshes() {
     );
     let _ignored = app.reduce(
         Msg::UsageRefreshed {
+            request_id: first_request,
             result: Err("network down".into()),
         },
         &fixture.fleet,
@@ -371,9 +372,54 @@ fn usage_overlay_renders_fleet_windows_and_refreshes() {
     assert!(failed.contains("network down"), "{failed}");
     assert!(!failed.contains("Refreshing usage…"));
     let effects = app.reduce(press(Code::Char('r')), &fixture.fleet);
-    assert!(matches!(effects.as_slice(), [Effect::RefreshUsage { .. }]));
-    let _ignored = app.reduce(Msg::UsageRefreshed { result: Ok(()) }, &fixture.fleet);
+    let second_request = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::RefreshUsage { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("second refresh usage effect");
+    assert!(second_request > first_request);
+    let _ignored = app.reduce(
+        Msg::UsageRefreshed {
+            request_id: second_request,
+            result: Ok(()),
+        },
+        &fixture.fleet,
+    );
     let finished = render(&app, &fixture);
     assert!(!finished.contains("network down"));
     assert!(!finished.contains("Refreshing usage…"));
+}
+
+#[test]
+fn remote_new_thread_targets_never_suggest_local_default_cwd() {
+    let fixture = Fixture::new();
+    let mut app = App::new(
+        fixture.local_env.clone(),
+        &Scheme::default_for(Appearance::Dark),
+    );
+    let _ignored = app.reduce(
+        Msg::WorkspaceCwd("/laptop/workspace".into()),
+        &fixture.fleet,
+    );
+    let _ignored = app.reduce(Msg::Open(fixture.studio_child_key.clone()), &fixture.fleet);
+    assert_eq!(app.env, fixture.studio_env);
+    let _ignored = app.action(Action::NewThread, &fixture.fleet);
+    let labels = workflow_labels(&app);
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label.contains("/laptop/workspace")),
+        "remote directory choices must not include the laptop cwd: {labels:?}"
+    );
+    let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
+    let _ignored = app.action(Action::NewThread, &fixture.fleet);
+    let labels = workflow_labels(&app);
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("/laptop/workspace")),
+        "local directory choices still include the workspace cwd: {labels:?}"
+    );
 }

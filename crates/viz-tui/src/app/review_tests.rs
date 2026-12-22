@@ -335,11 +335,6 @@ fn failed_new_command_keeps_visible_composer_and_draft_in_sync() {
     let _ignored = app.reduce(paste("new fix the build"), &fixture.fleet);
     assert_eq!(app.composer_text(), "/new fix the build");
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
-    assert!(
-        effects
-            .iter()
-            .any(|effect| { matches!(effect, Effect::Save(text) if text == "saved draft") })
-    );
     assert!(effects.iter().any(|effect| {
         matches!(effect, Effect::LaunchNew { prompt, .. } if prompt == "fix the build")
     }));
@@ -356,9 +351,13 @@ fn failed_new_command_keeps_visible_composer_and_draft_in_sync() {
     );
     assert!(effects.is_empty());
     assert!(app.notice.contains("new thread: rejected"));
-    assert_eq!(app.composer_text(), "saved draft");
+    assert_eq!(app.composer_text(), "/new fix the build");
     assert_eq!(app.persisted_text, "saved draft");
+    assert_eq!(app.command_base.as_deref(), Some("saved draft"));
     assert_eq!(app.draft_attachments.len(), 1);
+    let effects = app.reduce(key(Code::Esc, Mods::NONE), &fixture.fleet);
+    assert!(effects.is_empty());
+    assert_eq!(app.composer_text(), "saved draft");
     let effects = app.reduce(key(Code::Enter, Mods::NONE), &fixture.fleet);
     assert!(matches!(
         effects.as_slice(),

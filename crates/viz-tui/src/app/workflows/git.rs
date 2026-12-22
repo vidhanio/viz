@@ -6,10 +6,9 @@ use viz_app::{
     short_thread_id,
 };
 
-use super::{GitKind, GitOrigin, PendingGit};
 use crate::{
     App, Effect,
-    dialog::{Dialog, Item, WorkflowChoice},
+    dialog::{Dialog, GitKind, GitLoading, GitOrigin, Item, WorkflowChoice, WorkflowDialog},
 };
 
 impl App {
@@ -22,14 +21,19 @@ impl App {
     ) -> Vec<Effect> {
         self.workflow.git_next = self.workflow.git_next.saturating_add(1);
         let request_id = self.workflow.git_next;
-        self.workflow.pending_git = Some(PendingGit {
+        let loading = GitLoading {
             request_id,
             kind: GitKind::Worktrees,
             origin,
             env: env.clone(),
             path: path.clone(),
-        });
-        self.replace_dialog_workflow(title, vec![loading_item("Loading worktrees…")]);
+        };
+        self.dialogs.pop();
+        self.dialogs.push(Dialog::Workflow(WorkflowDialog::loading(
+            title,
+            vec![loading_item("Loading worktrees…")],
+            loading,
+        )));
         vec![Effect::LoadWorktrees {
             request_id,
             env,
@@ -45,17 +49,19 @@ impl App {
     ) -> Vec<Effect> {
         self.workflow.git_next = self.workflow.git_next.saturating_add(1);
         let request_id = self.workflow.git_next;
-        self.workflow.pending_git = Some(PendingGit {
+        let loading = GitLoading {
             request_id,
             kind: GitKind::Branches,
             origin,
             env: env.clone(),
             path: path.clone(),
-        });
-        self.replace_dialog_workflow(
+        };
+        self.dialogs.pop();
+        self.dialogs.push(Dialog::Workflow(WorkflowDialog::loading(
             "New worktree branch",
             vec![loading_item("Loading branches…")],
-        );
+            loading,
+        )));
         vec![Effect::LoadBranches {
             request_id,
             env,
@@ -69,20 +75,27 @@ impl App {
         result: Result<Vec<GitWorktree>, String>,
         fleet: &FleetState,
     ) -> Vec<Effect> {
-        let Some(pending) = self.workflow.pending_git.clone() else {
+        let Some(Dialog::Workflow(dialog)) = self.dialogs.current() else {
             return vec![];
         };
-        if pending.request_id != request_id || pending.kind != GitKind::Worktrees {
+        let matches_request = dialog.loading.as_ref().is_some_and(|loading| {
+            loading.request_id == request_id && loading.kind == GitKind::Worktrees
+        });
+        if !matches_request {
             return vec![];
         }
-        let _removed = self.workflow.pending_git.take();
-        if !matches!(self.dialogs.top(), Some(Dialog::Workflow(_))) {
-            return vec![];
-        }
+        let pending = dialog
+            .loading
+            .take()
+            .expect("matched request identity is present");
         let worktrees = match result {
             Ok(worktrees) => worktrees,
             Err(error) => {
                 self.notice = format!("worktrees: {error}");
+                if matches!(pending.origin, GitOrigin::WorktreePicker) {
+                    self.dialogs.pop();
+                    return vec![];
+                }
                 return self.open_worktree_mode(pending.env, pending.path, "Worktree");
             }
         };
@@ -105,16 +118,19 @@ impl App {
         result: Result<Vec<GitBranch>, String>,
         _fleet: &FleetState,
     ) -> Vec<Effect> {
-        let Some(pending) = self.workflow.pending_git.clone() else {
+        let Some(Dialog::Workflow(dialog)) = self.dialogs.current() else {
             return vec![];
         };
-        if pending.request_id != request_id || pending.kind != GitKind::Branches {
+        let matches_request = dialog.loading.as_ref().is_some_and(|loading| {
+            loading.request_id == request_id && loading.kind == GitKind::Branches
+        });
+        if !matches_request {
             return vec![];
         }
-        let _removed = self.workflow.pending_git.take();
-        if !matches!(self.dialogs.top(), Some(Dialog::Workflow(_))) {
-            return vec![];
-        }
+        let pending = dialog
+            .loading
+            .take()
+            .expect("matched request identity is present");
         let branches = match result {
             Ok(branches) => branches,
             Err(error) => {

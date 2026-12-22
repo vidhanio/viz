@@ -723,3 +723,141 @@ async fn delayed_harness_switch_survives_model_selection_while_inflight() -> Res
     daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_and_fork_wait_for_inflight_settings_update() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Delayed settings", None)
+        .await;
+    let root = tempdir().expect("client tempdir");
+    let proxy = Proxy::start(&daemon.socket, root.path(), ProxySpec::default());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    proxy.hold_request_next(ProxyMethod::Update, gate_rx);
+    let client_config =
+        write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
+    let mut app = TuiHarness::start(
+        client_config,
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+    app.paste("/model");
+    app.key(KeyCode::Enter);
+    app.wait_frame(|frame| frame.text.contains("Choose model"))
+        .await;
+    app.type_text("Deep");
+    app.key(KeyCode::Enter);
+    timeout(PATIENCE, async {
+        loop {
+            if proxy
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ThreadUpdate(_)))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("settings update reached proxy");
+
+    app.type_text("waiting prompt");
+    app.wait_frame(|frame| frame.text.contains("waiting prompt"))
+        .await;
+    app.key(KeyCode::Enter);
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        !proxy
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::ThreadSend(_))),
+        "submit must not race an unresolved thread.update"
+    );
+    let blocked = app
+        .wait_frame(|frame| {
+            frame.text.contains("Applying settings…") && frame.text.contains("waiting prompt")
+        })
+        .await;
+    assert!(blocked.text.contains("waiting prompt"));
+    app.key_mod(KeyCode::Char('f'), KeyModifiers::ALT);
+    sleep(Duration::from_millis(150)).await;
+    let fork_blocked = app
+        .wait_frame(|frame| {
+            frame.text.contains("Applying settings…") && !frame.text.contains("Fork thread")
+        })
+        .await;
+    assert!(!fork_blocked.text.contains("Fork thread"));
+
+    let _ignored = gate_tx.send(true);
+    app.wait_frame(|frame| frame.text.contains("settings updated"))
+        .await;
+    app.key(KeyCode::Enter);
+    daemon.wait_prompts(&thread, 1).await;
+    assert_eq!(daemon.prompt_texts(&thread).await, vec!["waiting prompt"]);
+    let sends = proxy
+        .requests()
+        .iter()
+        .filter(|request| matches!(request, Request::ThreadSend(_)))
+        .count();
+    assert_eq!(sends, 1, "only the post-settings submit reached the wire");
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_command_backspace_never_overwrites_saved_draft_on_disk() -> Result<()> {
+    let mut daemon = TestDaemon::start("local").await;
+    let thread = daemon
+        .launch(&daemon.work.clone(), "Slash backspace", None)
+        .await;
+    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let root = tempdir().expect("client tempdir");
+    let client_config = write_client_config(
+        root.path(),
+        &daemon.socket,
+        &root.path().join("state"),
+        None,
+    );
+    let mut app = TuiHarness::start(
+        client_config.clone(),
+        EnvId::local(),
+        Some(thread.clone()),
+        None,
+        140,
+        42,
+    );
+    app.wait_frame(|frame| frame.text.contains("Type a message…"))
+        .await;
+    app.type_text("saved draft");
+    wait_drafts(&client_config, "saved base", |drafts| {
+        drafts.text(&key) == "saved draft"
+    })
+    .await;
+
+    app.key_mod(KeyCode::Char('a'), KeyModifiers::ALT);
+    app.wait_frame(|frame| frame.text.contains("/attach "))
+        .await;
+    app.key(KeyCode::Backspace);
+    app.key(KeyCode::Backspace);
+    app.wait_frame(|frame| frame.text.contains("/attac")).await;
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        load_drafts(&client_config).text(&key),
+        "saved draft",
+        "backspacing a local slash command must not persist the partial command"
+    );
+    app.key(KeyCode::Esc);
+    app.wait_frame(|frame| frame.text.contains("saved draft") && !frame.text.contains("/attac"))
+        .await;
+    assert_eq!(load_drafts(&client_config).text(&key), "saved draft");
+    app.finish().await?;
+    daemon.shutdown().await;
+    Ok(())
+}

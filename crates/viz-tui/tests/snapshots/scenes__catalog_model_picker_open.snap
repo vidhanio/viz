@@ -4,40 +4,40 @@ expression: text
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
-                             │  │     let note = "idle";                                                                       │
- ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
- BOTS                        │  │     match state {                                                                            │
-  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
- REPOSITORIES                │  │         _ => Action::Step,                                                                   │
- ⌄ viz ?1 ●2               ╭ Choose model ────────────────────────────────────────────────────────────╮                        │
-  ? Refactor session resolv│                                                                          │                        │
-   ├● @studio Peer review r│   ⌕  ▏                                                       6 matches   │────────────────────────╯
-   └· Extract parser state │                                                                          │
-     └· Write parser tests │  ─ MODELS ──                                                             │
-  ● Fix flaky steering test│  ›  Default                     clear override · default claude-opus-4   │
- ⌄ rune                    │     Claude Opus 4             ✓ current · claude-opus-4 · Deep reason…   │
- ⌄ notes •1                │     Claude Sonnet 4           claude-sonnet-4 · Fast everyday coding …   │
-  • Document context panel │  ─ HARNESS ──                                                            │
- ⌄ @studio                 │     Switch harness…                         choose a different harness   │                   ✓ done
- REPOSITORIES              │     Thinking level…                          choose the thinking level   │
- ⌄ infra                   │     Custom options…                 configure harness-specific options   │
-  · Studio deployment      │                                                                          │
-                           │                                                                          │
-                           │                                                                          │              ✓ completed
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
-                           │                                                                          │
+ ⌕ Filter   Ctrl+B           │  │     let note = "idle";                                                                       │
+                             │  │     // choose next transition                                                                │
+ ⌄ @local ?1 ●2 •2           │  │     match state {                                                                            │
+ BOTS                        │  │         State::Idle => Action::Wait,                                                         │
+  • Maya                     │  │         _ => Action::Step,                                                                   │
+ REPOSITORIES                │  │     }                                                                                        │
+ ⌄ viz ?1 ●2                 │  │ }                                                                                            │
+  ? Refactor session resolver│  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+   ├● @studio Peer review re…│
+   └· Extract parser state m…│  │ Keep the transition table pure.
+     └· Write parser tests ╭ Choose model ────────────────────────────────────────────────────────────╮
+  ● Fix flaky steering test│                                                                          │
+ ⌄ rune                    │   ⌕  ▏                                                       6 matches   │
+ ⌄ notes •1                │                                                                          │
+  • Document context panel │  ─ MODELS ──                                                             │                   ✓ done
+ ⌄ @studio                 │  ›  Default                     clear override · default claude-opus-4   │
+ REPOSITORIES              │     Claude Opus 4             ✓ current · claude-opus-4 · Deep reason…   │
+ ⌄ infra                   │     Claude Sonnet 4           claude-sonnet-4 · Fast everyday coding …   │
+  · Studio deployment      │  ─ HARNESS ──                                                            │
+                           │     Switch harness…                         choose a different harness   │              ✓ completed
+                           │     Thinking level…                          choose the thinking level   │
+                           │     Custom options…                 configure harness-specific options   │
                            │  ↑ ↓ navigate    Enter select    Esc close                               │
                            │                                                                          │
                            ╰──────────────────────────────────────────────────────────────────────────╯
                              │
+                             │  ▌ Continue with resolver wiring
+                             │
+                             │  ▸ · Next I will wire the actor to the extracted state machine.
+                             │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                     │
+                             │  │ ? Question waiting — press Alt+Q to answer                                                   │
+                             │  │  Question waiting — Alt+Q                                                                    │
                              │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
                              │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

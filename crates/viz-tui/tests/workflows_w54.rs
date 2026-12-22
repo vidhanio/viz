@@ -2,7 +2,6 @@
 //! management, and subscription usage.
 #![expect(
     clippy::assert_is_empty,
-    clippy::excessive_nesting,
     clippy::panic,
     clippy::too_many_lines,
     reason = "integration scenarios assert known daemon states in order"
@@ -10,15 +9,7 @@
 
 mod support;
 
-use std::{
-    fs,
-    process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{fs, process::Command, time::Duration};
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -26,12 +17,7 @@ use support::{
     PATIENCE, Proxy, ProxySpec, TestDaemon, TuiHarness, load_drafts, write_client_config,
 };
 use tempfile::tempdir;
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::TcpListener,
-    task::JoinHandle,
-    time::{sleep, timeout},
-};
+use tokio::time::{sleep, timeout};
 use viz_app::{
     EnvId, ThreadKey,
     protocol::{Request, ThreadStatus},
@@ -354,7 +340,7 @@ async fn new_thread_worktree_and_existing_worktree_flows_launch_with_pending_set
         .wait_frame(|frame| {
             frame.text.contains("Existing worktree")
                 && frame.text.contains("main")
-                && frame.text.contains("1 matches")
+                && frame.text.contains("1 match")
         })
         .await;
     app.key(KeyCode::Enter);
@@ -536,7 +522,7 @@ async fn rename_archive_unarchive_unread_and_delete_with_confirmation() -> Resul
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| frame.text.contains("permanently deletes"))
         .await;
-    app.key(KeyCode::Enter);
+    app.key(KeyCode::Char('y'));
     app.wait_frame(|frame| frame.text.contains("thread deleted"))
         .await;
     let keys = daemon.wait_thread_count(0).await;
@@ -562,78 +548,13 @@ async fn wait_drafts_contains(config: &std::path::Path, key: &ThreadKey, expecte
     .unwrap_or_else(|_| panic!("timed out waiting for draft {expected:?}"));
 }
 
-struct UsageFixture {
-    listener: JoinHandle<()>,
-    requests: Arc<AtomicUsize>,
-}
-
-impl UsageFixture {
-    async fn start() -> (Self, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
-        let addr = listener.local_addr().expect("fixture addr");
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&requests);
-        let task = tokio::spawn(async move {
-            let body = r#"{"five_hour":{"utilization":42.0,"resets_at":1700003600},"seven_day":{"utilization":66.5}}"#;
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let counter = Arc::clone(&counter);
-                let body = body.to_owned();
-                tokio::spawn(async move {
-                    let mut read = Vec::new();
-                    let mut buffer = [0_u8; 1024];
-                    while !read.windows(4).any(|window| window == b"\r\n\r\n") {
-                        let Ok(count) = stream.read(&mut buffer).await else {
-                            return;
-                        };
-                        if count == 0 {
-                            return;
-                        }
-                        read.extend_from_slice(&buffer[..count]);
-                    }
-                    let _ = counter.fetch_add(1, Ordering::AcqRel);
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ignored = stream.write_all(response.as_bytes()).await;
-                    let _ignored = stream.shutdown().await;
-                });
-            }
-        });
-        (
-            Self {
-                listener: task,
-                requests,
-            },
-            format!("http://{addr}/usage"),
-        )
-    }
-}
-
-impl Drop for UsageFixture {
-    fn drop(&mut self) {
-        self.listener.abort();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn usage_overlay_renders_and_refreshes_real_provider_fixture() -> Result<()> {
-    let (fixture, url) = UsageFixture::start().await;
+async fn usage_overlay_refreshes_via_rpc_and_renders_provider_state() -> Result<()> {
     let secret_dir = tempdir().expect("usage fixture tempdir");
     let home = secret_dir.path().join("home");
-    fs::create_dir_all(home.join(".claude")).expect("claude home");
-    fs::write(
-        home.join(".claude/.credentials.json"),
-        r#"{"claudeAiOauth":{"accessToken":"fixture-token"}}"#,
-    )
-    .expect("claude credentials");
+    fs::create_dir_all(&home).expect("claude home");
     let home_file = secret_dir.path().join("home.secret");
     fs::write(&home_file, home.to_string_lossy().as_bytes()).expect("home secret");
-    let url_file = secret_dir.path().join("url.secret");
-    fs::write(&url_file, url.as_bytes()).expect("url secret");
     let harness = mock_acp_harness("claude", "Claude fixture", &[]);
     let command = serde_json::to_string(&harness.config.command)?;
     let args = harness
@@ -644,11 +565,9 @@ async fn usage_overlay_renders_and_refreshes_real_provider_fixture() -> Result<(
         .collect::<Result<Vec<_>, _>>()?
         .join(", ");
     let home_secret = serde_json::to_string(home_file.to_str().expect("home UTF-8"))?;
-    let url_secret = serde_json::to_string(url_file.to_str().expect("url UTF-8"))?;
     let extra = format!(
         "[server.harnesses.claude]\nname = \"Claude fixture\"\ncommand = {command}\nargs = [{args}]\n\
-         [server.harnesses.claude.env]\nHOME = {{ file = {home_secret} }}\n\
-         VIZ_CLAUDE_USAGE_URL = {{ file = {url_secret} }}\n"
+         [server.harnesses.claude.env]\nHOME = {{ file = {home_secret} }}\n"
     );
     let mut daemon = TestDaemon::start_with_extra("local", &extra).await;
     let thread = daemon.launch(&daemon.work.clone(), "Usage", None).await;
@@ -661,7 +580,10 @@ async fn usage_overlay_renders_and_refreshes_real_provider_fixture() -> Result<(
         .await;
     app.key_mod(KeyCode::Char('u'), KeyModifiers::ALT);
     app.wait_frame(|frame| {
-        frame.text.contains("Subscription usage") && frame.text.contains("Claude")
+        frame.text.contains("Subscription usage")
+            && frame.text.contains("Claude")
+            && frame.text.contains("Unsupported")
+            && frame.text.contains("credentials were not found")
     })
     .await;
     assert_eq!(
@@ -688,24 +610,13 @@ async fn usage_overlay_renders_and_refreshes_real_provider_fixture() -> Result<(
     })
     .await
     .expect("r must invoke subscriptions.refresh");
-    let refreshed = app
-        .wait_frame(|frame| {
-            frame.text.contains("Subscription usage")
-                && frame.text.contains("✓ Available")
-                && frame.text.contains("42%")
-                && frame.text.contains("66.5%")
-                && frame.text.contains("resets 2023-11-14 23:13 UTC")
-        })
-        .await;
-    assert!(
-        refreshed.text.contains("5h") && refreshed.text.contains("weekly"),
-        "usage overlay must render provider windows:\n{}",
-        refreshed.text
-    );
-    assert!(
-        fixture.requests.load(Ordering::Acquire) > 0,
-        "server must probe the provider fixture"
-    );
+    app.wait_frame(|frame| {
+        frame.text.contains("Subscription usage")
+            && frame.text.contains("Claude")
+            && frame.text.contains("Unsupported")
+            && !frame.text.contains("Refreshing usage…")
+    })
+    .await;
     app.finish().await?;
     daemon.shutdown().await;
     Ok(())

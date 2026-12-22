@@ -1,7 +1,7 @@
 //! Thread management, subagent, search, usage, and delete/confirm dialog
 //! actions.
 
-use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
+use crossterm::event::{KeyCode as Code, KeyEvent, KeyEventKind, KeyModifiers as Mods};
 use viz_app::{
     EnvId, FleetState, ThreadContext, ThreadKey, protocol::ThreadStatus, short_thread_id,
 };
@@ -10,8 +10,8 @@ use super::super::{App, connected};
 use crate::{
     Effect,
     dialog::{
-        ConfirmDialog, Dialog, Item, PromptPurpose, SearchDialog, SelectDialog, TextInput,
-        TextPrompt, UsageDialog, WorkflowChoice,
+        ConfirmDialog, Dialog, Item, PromptPurpose, SearchDialog, TextInput, TextPrompt,
+        UsageDialog, WorkflowChoice,
     },
     effect::MetadataChange,
 };
@@ -113,6 +113,10 @@ impl App {
             self.notice = "fork: no active thread".into();
             return vec![];
         };
+        if self.settings_update_in_flight(&source) {
+            self.notice = "Applying settings…".into();
+            return vec![];
+        }
         let title = summary.title;
         self.dialogs.push(Dialog::Prompt(TextPrompt::new(
             "Fork thread",
@@ -136,6 +140,10 @@ impl App {
         vec![]
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "subagent switcher projects parent and child rows in one builder"
+    )]
     pub(crate) fn open_subagents(&mut self, fleet: &FleetState) -> Vec<Effect> {
         let Some(key) = self.active().cloned() else {
             self.notice = "subagents: no active thread".into();
@@ -195,7 +203,10 @@ impl App {
             });
         }
         self.dialogs
-            .push(Dialog::Workflow(SelectDialog::new("Subagents", items)));
+            .push(Dialog::Workflow(crate::dialog::WorkflowDialog::new(
+                "Subagents",
+                items,
+            )));
         vec![]
     }
 
@@ -317,7 +328,6 @@ impl App {
         let Some(Dialog::Search(search)) = self.dialogs.current() else {
             return vec![];
         };
-        let request_id = search.request_id();
         let query = search.query().trim().to_owned();
         if query.is_empty() {
             return vec![];
@@ -332,7 +342,9 @@ impl App {
             search.fail_without_search("no connected environments");
             return vec![];
         }
-        search.mark_loading();
+        self.workflow.search_next = self.workflow.search_next.saturating_add(1);
+        let request_id = self.workflow.search_next;
+        search.mark_loading(request_id);
         vec![Effect::Search {
             request_id,
             query,
@@ -342,7 +354,8 @@ impl App {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "unrelated keys leave the usage overlay unchanged"
+        clippy::too_many_lines,
+        reason = "unrelated keys leave the usage overlay unchanged; one match handles scrolling and refresh"
     )]
     pub(crate) fn usage_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
         match key.code {
@@ -357,40 +370,52 @@ impl App {
                     .filter(|env| env.is_connected())
                     .map(|env| env.id.clone())
                     .collect::<Vec<_>>();
+                if envs.is_empty() {
+                    if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
+                        usage.fail_without_envs("no connected environments");
+                    }
+                    return vec![];
+                }
+                self.workflow.usage_next = self.workflow.usage_next.saturating_add(1);
+                let request_id = self.workflow.usage_next;
                 let Some(Dialog::Usage(usage)) = self.dialogs.current() else {
                     return vec![];
                 };
-                if usage.loading {
+                if usage.loading() {
                     return vec![];
                 }
-                if envs.is_empty() {
-                    usage.fail_without_envs("no connected environments");
-                    return vec![];
-                }
-                usage.begin_refresh();
-                vec![Effect::RefreshUsage { envs }]
+                usage.begin_refresh(request_id);
+                vec![Effect::RefreshUsage { request_id, envs }]
             }
             Code::Up => {
+                let max_scroll = self.usage_scroll_limit(fleet);
                 if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
                     usage.scroll_up(1);
+                    usage.clamp_scroll(max_scroll);
                 }
                 vec![]
             }
             Code::Down => {
+                let max_scroll = self.usage_scroll_limit(fleet);
                 if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
                     usage.scroll_down(1);
+                    usage.clamp_scroll(max_scroll);
                 }
                 vec![]
             }
             Code::PageUp => {
+                let max_scroll = self.usage_scroll_limit(fleet);
                 if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
                     usage.scroll_up(8);
+                    usage.clamp_scroll(max_scroll);
                 }
                 vec![]
             }
             Code::PageDown => {
+                let max_scroll = self.usage_scroll_limit(fleet);
                 if let Some(Dialog::Usage(usage)) = self.dialogs.current() {
                     usage.scroll_down(8);
+                    usage.clamp_scroll(max_scroll);
                 }
                 vec![]
             }
@@ -400,21 +425,40 @@ impl App {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "unrelated keys leave the confirmation modal unchanged"
+        reason = "unrelated keys leave the confirmation modal unchanged; one match enforces delete safety"
     )]
     pub(crate) fn confirm_key(&mut self, key: KeyEvent, fleet: &FleetState) -> Vec<Effect> {
+        if key.kind != KeyEventKind::Press {
+            return vec![];
+        }
+        let unsafe_geometry = self.geometry.form_safe == Some(false);
+        let modified = key.modifiers.intersects(Mods::CONTROL | Mods::ALT);
         match key.code {
-            Code::Esc | Code::Char('n' | 'N') => {
+            Code::Esc => {
                 self.dialogs.pop();
                 vec![]
             }
-            Code::Char('y' | 'Y') => self.confirm_delete(fleet),
+            Code::Char('n' | 'N') if !modified => {
+                self.dialogs.pop();
+                vec![]
+            }
+            Code::Char('y' | 'Y') if key.modifiers == Mods::NONE => {
+                if unsafe_geometry {
+                    self.notice = "terminal too small for the delete confirmation".into();
+                    return vec![];
+                }
+                self.confirm_delete(fleet)
+            }
             Code::Enter if key.modifiers == Mods::NONE => {
                 let confirmed = matches!(
                     self.dialogs.current(),
                     Some(Dialog::Confirm(confirm)) if confirm.confirmed()
                 );
                 if confirmed {
+                    if unsafe_geometry {
+                        self.notice = "terminal too small for the delete confirmation".into();
+                        return vec![];
+                    }
                     self.confirm_delete(fleet)
                 } else {
                     self.dialogs.pop();
@@ -425,7 +469,9 @@ impl App {
             | Code::Right
             | Code::Tab
             | Code::BackTab
-            | Code::Char('h' | 'H' | 'l' | 'L') => {
+            | Code::Char('h' | 'H' | 'l' | 'L')
+                if !modified =>
+            {
                 if let Some(Dialog::Confirm(confirm)) = self.dialogs.current() {
                     confirm.toggle();
                 }
@@ -436,6 +482,10 @@ impl App {
     }
 
     pub(crate) fn confirm_delete(&mut self, fleet: &FleetState) -> Vec<Effect> {
+        if self.geometry.form_safe == Some(false) {
+            self.notice = "terminal too small for the delete confirmation".into();
+            return vec![];
+        }
         let Some(Dialog::Confirm(confirm)) = self.dialogs.current() else {
             return vec![];
         };

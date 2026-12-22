@@ -2,7 +2,8 @@ use crossterm::event::Event;
 use viz_app::{
     EnvId, ThreadKey,
     protocol::{
-        FileEntry, GitBranch, GitWorktree, SendOutcome, ThreadDeleted, ThreadSummary, Timer,
+        EntryId, FileEntry, GitBranch, GitWorktree, SendOutcome, ThreadDeleted, ThreadSummary,
+        Timer,
     },
 };
 
@@ -12,6 +13,17 @@ use crate::{
     dialog::SearchHitRow,
     effect::{LaunchOrigin, MetadataChange},
 };
+
+/// Outcome of loading older transcript history for one pending focus target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryOutcome {
+    /// The target entry was reached.
+    Found,
+    /// Older history was exhausted before the target entry appeared.
+    Exhausted,
+    /// The bounded page limit was reached.
+    PageLimit,
+}
 
 /// Messages reduced by [`crate::App::reduce`].
 #[derive(Debug)]
@@ -77,9 +89,11 @@ pub enum Msg {
     SearchResults {
         request_id: u64,
         result: Result<Vec<SearchHitRow>, String>,
+        warning: Option<String>,
     },
     /// Typed completion for one subscription usage refresh.
     UsageRefreshed {
+        request_id: u64,
         result: Result<(), String>,
     },
     /// Typed completion for one `thread.update` metadata mutation.
@@ -106,5 +120,11 @@ pub enum Msg {
     BranchesLoaded {
         request_id: u64,
         result: Result<Vec<GitBranch>, String>,
+    },
+    /// Typed completion for loading older history toward a search target.
+    HistoryLoaded {
+        key: ThreadKey,
+        target: EntryId,
+        outcome: Result<HistoryOutcome, String>,
     },
 }

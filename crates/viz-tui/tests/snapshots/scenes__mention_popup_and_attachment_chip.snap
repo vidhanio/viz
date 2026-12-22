@@ -4,26 +4,25 @@ expression: text
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ▎ + let generation = self.generation;
-                             │  ▎ Applied 1 hunk
- ⌄ @local ?1 ●2 •2           │
- BOTS                        │  Resolver notes
-  • Maya                     │
- REPOSITORIES                │  The resolver delegates to a pure StateMachine and keeps docs (https://example.com/resolver) close.
- ⌄ viz ?1 ●2                 │
-  ? Refactor session resolver│  ┌──────────┬────────┬───────┐
-   ├● @studio Peer review re…│  │ Module   │ State  │ Tests │
-   └· Extract parser state m…│  ├──────────┼────────┼───────┤
-     └· Write parser tests   │  │ parser   │ ready  │    12 │
-  ● Fix flaky steering test  │  │ executor │ active │     4 │
- ⌄ rune                      │  └──────────┴────────┴───────┘
- ⌄ notes •1                  │
-  • Document context panel   │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
- ⌄ @studio                   │  │ fn step(state: State) -> Action {                                                              │
- REPOSITORIES                │  │     let note = "idle";                                                                         │
- ⌄ infra                     │  │     // choose next transition                                                                  │
-  · Studio deployment        │  │     match state {                                                                              │
-                             │  │         State::Idle => Action::Wait,                                                           │
+ ⌕ Filter   Ctrl+B           │  ▎ Applied 1 hunk
+                             │
+ ⌄ @local ?1 ●2 •2           │  Resolver notes
+ BOTS                        │
+  • Maya                     │  The resolver delegates to a pure StateMachine and keeps docs (https://example.com/resolver) close.
+ REPOSITORIES                │
+ ⌄ viz ?1 ●2                 │  ┌──────────┬────────┬───────┐
+  ? Refactor session resolver│  │ Module   │ State  │ Tests │
+   ├● @studio Peer review re…│  ├──────────┼────────┼───────┤
+   └· Extract parser state m…│  │ parser   │ ready  │    12 │
+     └· Write parser tests   │  │ executor │ active │     4 │
+  ● Fix flaky steering test  │  └──────────┴────────┴───────┘
+ ⌄ rune                      │
+ ⌄ notes •1                  │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
+  • Document context panel   │  │ fn step(state: State) -> Action {                                                              │
+ ⌄ @studio                   │  │     let note = "idle";                                                                         │
+ REPOSITORIES                │  │     // choose next transition                                                                  │
+ ⌄ infra                     │  │     match state {                                                                              │
+  · Studio deployment        │  │         State::Idle => Action::Wait,                                                           │
                              │  │         _ => Action::Step,                                                                     │
                              │  │     }                                                                                          │
                              │  │ }                                                                                              │
@@ -52,6 +51,7 @@ expression: text
                              │  │    model  Claude Sonnet 4                                        Claude Code · claude-sonnet-4 │
                              │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
                              │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
+                             │  │ ? Question waiting — press Alt+Q to answer                                                     │
                              │  │ @                                                                                              │
                              │  │ [📎  screenshot.png · 12 KB]                                                                    │
                              │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │

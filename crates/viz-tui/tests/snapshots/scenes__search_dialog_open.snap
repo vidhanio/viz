@@ -4,48 +4,48 @@ expression: text
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                             Ready  │  ● 2/2 online
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  ┌──────────┬────────┬───────┐
-                             │  │ Module   │ State  │ Tests │
- ⌄ @local ?1 ●2 •2           │  ├──────────┼────────┼───────┤
- BOTS                        │  │ parser   │ ready  │    12 │
-  • Maya                     │  │ executor │ active │     4 │
- REPOSITORIES                │  └──────────┴────────┴───────┘
- ⌄ viz ?1 ●2                 │
-  ? Refactor session resolver│  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
-   ├● @studio Peer review re…│  │ fn step(state: State) -> Action {                                                              │
-   └· Extract pars╭ Search transcripts ──────────────────────────────────────────────────────────────────────────╮               │
-     └· Write pars│                                                                                              │               │
-  ● Fix flaky stee│   ⌕  resolver▏                                                                   3 matches   │               │
- ⌄ rune           │                                                                                              │               │
- ⌄ notes •1       │                                                                                              │               │
-  • Document conte│  › Refactor session resolver @local                                                          │               │
- ⌄ @studio        │    The resolver picks the next session transition and checks the event loop.                 │               │
- REPOSITORIES     │    Peer review resolver @studio                                                              │───────────────╯
- ⌄ infra          │    review: resolver targets stay isolated per environment                                    │
-  · Studio deploym│    Fix flaky steering test @local                                                            │
+ ⌕ Filter   Ctrl+B           │  │ Module   │ State  │ Tests │
+                             │  ├──────────┼────────┼───────┤
+ ⌄ @local ?1 ●2 •2           │  │ parser   │ ready  │    12 │
+ BOTS                        │  │ executor │ active │     4 │
+  • Maya                     │  └──────────┴────────┴───────┘
+ REPOSITORIES                │
+ ⌄ viz ?1 ●2                 │  ╭─ rust ─────────────────────────────────────────────────────────────────────────────────────────╮
+  ? Refactor session resolver│  │ fn step(state: State) -> Action {                                                              │
+   ├● @studio Peer review re…│  │     let note = "idle";                                                                         │
+   └· Extract parser state m…│  │     // choose next transition                                                                  │
+     └· Write parser tests   │  │     match state {                                                                              │
+  ● Fix flaky steering test  │  │         State::Idle => Action::Wait,                                                           │
+ ⌄ rune                      │  │         _ => Action::Step,                                                                     │
+ ⌄ notes •1                  │  │     }                                                                                          │
+  • Document context panel   │  │ }                                                                                              │
+ ⌄ @studio        ╭ Search transcripts ──────────────────────────────────────────────────────────────────────────╮───────────────╯
+ REPOSITORIES     │                                                                                              │
+ ⌄ infra          │   ⌕  resolver▏                                                                   3 matches   │
+  · Studio deploym│                                                                                              │
+                  │                                                                                              │
+                  │  › Refactor session resolver @local                                                          │
+                  │    The resolver picks the next session transition and checks the event loop.                 │
+                  │    Peer review resolver @studio                                                              │          ✓ done
+                  │    review: resolver targets stay isolated per environment                                    │
+                  │    Fix flaky steering test @local                                                            │
                   │    steering waits for the resolver boundary before cancelling                                │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │          ✓ done
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │     ✓ completed
-                  │                                                                                              │
-                  │                                                                                              │
-                  │                                                                                              │
                   │  ↑ ↓ navigate    Enter jump    Esc close                                                     │
-                  │                                                                                              │
+                  │                                                                                              │     ✓ completed
                   ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                             │
+                             │  ▌ Run the migration check  ·  failed
+                             │
+                             │  ! harness exited with status 1
+                             │
                              │  ▌ Continue with resolver wiring
                              │
                              │  ▸ · Next I will wire the actor to the extracted state machine.
                              │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                       │
+                             │  │ ? Question waiting — press Alt+Q to answer                                                     │
+                             │  │  Question waiting — Alt+Q                                                                      │
                              │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
                              │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

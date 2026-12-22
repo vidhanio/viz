@@ -15,6 +15,7 @@ use viz_app::{
     FleetState, ThreadContext,
     brand::Brand,
     context::{BotContext, ContextUsage, SubagentSummary},
+    protocol::ThreadStatus,
     theme::Appearance,
 };
 
@@ -409,7 +410,7 @@ fn build_session(builder: &mut PanelBuilder<'_>, fleet: &FleetState, context: &T
     builder.heading("SESSION");
     let session = &context.session;
     let ink = builder.ink;
-    let status = format!("{:?}", context.status);
+    let status = status_label(context.status);
     builder.kv(
         "Status",
         vec![Span::styled(status, Style::new().fg(ink.text))],
@@ -488,6 +489,16 @@ fn build_session(builder: &mut PanelBuilder<'_>, fleet: &FleetState, context: &T
         builder.kv_path("Worktree", worktree);
     }
     builder.blank();
+}
+
+const fn status_label(status: ThreadStatus) -> &'static str {
+    match status {
+        ThreadStatus::WaitingQuestion => "Needs input",
+        ThreadStatus::Idle => "Idle",
+        ThreadStatus::Working => "Working",
+        ThreadStatus::Steering => "Steering",
+        ThreadStatus::Error => "Error",
+    }
 }
 
 fn build_bot(builder: &mut PanelBuilder<'_>, bot: &BotContext) {

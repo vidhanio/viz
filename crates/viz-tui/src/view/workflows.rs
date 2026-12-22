@@ -17,7 +17,7 @@ use viz_app::{
 use super::{Geometry, Ink, label, row, text::wrap_spans};
 use crate::{
     app::Hit,
-    dialog::{ConfirmDialog, SearchDialog, SearchHitRow, TextPrompt, UsageDialog},
+    dialog::{ConfirmChoice, ConfirmDialog, SearchDialog, SearchHitRow, TextPrompt, UsageDialog},
 };
 
 fn modal_area(frame: &Frame<'_>, max_width: u16, height: u16) -> Rect {
@@ -40,6 +40,14 @@ fn modal_block<'a>(title: &'a str, ink: &Ink) -> Block<'a> {
         .bg(ink.surface_raised)
 }
 
+pub(super) fn match_count(count: usize) -> String {
+    if count == 1 {
+        "1 match ".to_owned()
+    } else {
+        format!("{count} matches ")
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "search overlay paints query, status, snippet hits, highlighting, and footer together"
@@ -51,17 +59,19 @@ pub(super) fn search(
     ink: &Ink,
     geometry: &mut Geometry,
 ) {
-    let area = modal_area(frame, 96, 26);
-    if area.width < 4 || area.height < 6 {
+    let extra = u16::try_from(search.hits().len().saturating_mul(2)).unwrap_or(u16::MAX);
+    let desired = 8_u16.saturating_add(extra);
+    let area = modal_area(frame, 96, desired);
+    if area.width < 8 || area.height < 8 {
         return;
     }
-    frame.render_widget(Clear, area);
     let block = modal_block("Search transcripts", ink);
     let inner = block.inner(area).inner(Margin::new(2, 1));
-    frame.render_widget(block, area);
     if inner.width == 0 || inner.height < 4 {
         return;
     }
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
     let query_row = row(inner, 0);
     frame.render_widget(Block::new().bg(ink.surface_recessed), query_row);
     let right = if search.loading() {
@@ -69,7 +79,7 @@ pub(super) fn search(
     } else if search.error().is_some() {
         Line::from("error ").fg(ink.danger)
     } else if search.searched() {
-        Line::from(format!("{} matches ", search.hits().len())).fg(ink.muted)
+        Line::from(match_count(search.hits().len())).fg(ink.muted)
     } else {
         Line::from("")
     };
@@ -87,6 +97,15 @@ pub(super) fn search(
             Line::from(vec![
                 Span::styled("! ", Style::new().fg(ink.danger).bold()),
                 Span::styled(error.to_owned(), Style::new().fg(ink.danger)),
+            ]),
+        );
+    } else if let Some(warning) = search.warning() {
+        label(
+            frame,
+            status_row,
+            Line::from(vec![
+                Span::styled("! ", Style::new().fg(ink.warning).bold()),
+                Span::styled(warning.to_owned(), Style::new().fg(ink.warning)),
             ]),
         );
     } else if search.query().trim().is_empty() {
@@ -248,18 +267,39 @@ pub(super) fn highlight_snippet(
     spans
 }
 
+pub fn usage_area_height(viewport: Rect, content_rows: usize) -> u16 {
+    if viewport.width < 8 || viewport.height < 8 {
+        return 0;
+    }
+    let desired = u16::try_from(content_rows.saturating_add(5)).unwrap_or(u16::MAX);
+    desired.max(6).min(viewport.height.saturating_sub(2))
+}
+
+pub fn usage_visible_rows(viewport: Rect, content_rows: usize) -> usize {
+    let height = usage_area_height(viewport, content_rows);
+    if height < 6 {
+        return content_rows;
+    }
+    usize::from(height.saturating_sub(4).saturating_sub(1))
+}
+
 pub(super) fn usage(frame: &mut Frame<'_>, usage: &UsageDialog, fleet: &FleetState, ink: &Ink) {
-    let area = modal_area(frame, 96, 26);
-    if area.width < 4 || area.height < 4 {
+    let content_rows = usage.content_rows(fleet);
+    let height = usage_area_height(frame.area(), content_rows);
+    if height == 0 {
         return;
     }
-    frame.render_widget(Clear, area);
+    let area = modal_area(frame, 96, height);
+    if area.width < 8 || area.height < 6 {
+        return;
+    }
     let block = modal_block("Subscription usage", ink);
     let inner = block.inner(area).inner(Margin::new(2, 1));
-    frame.render_widget(block, area);
     if inner.width == 0 || inner.height < 2 {
         return;
     }
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
     let lines = usage_lines(usage, fleet, ink, usize::from(inner.width));
     let visible_height = usize::from(inner.height.saturating_sub(1));
     let max_scroll = lines.len().saturating_sub(visible_height);
@@ -284,7 +324,7 @@ fn usage_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if usage.loading {
+    if usage.loading() {
         lines.push(Line::from(Span::styled(
             "◐ Refreshing usage…",
             Style::new().fg(ink.warning).bold(),
@@ -465,10 +505,17 @@ pub(super) fn format_reset(timestamp_ms: i64) -> String {
     clippy::too_many_lines,
     reason = "confirmation modal lays out title, warning, wrapped body, buttons, and footer together"
 )]
-pub(super) fn confirm(frame: &mut Frame<'_>, confirm: &ConfirmDialog, ink: &Ink) {
+pub(super) fn confirm(
+    frame: &mut Frame<'_>,
+    confirm: &ConfirmDialog,
+    ink: &Ink,
+    geometry: &mut Geometry,
+) {
+    let viewport = frame.area();
     let max_width = 76_u16;
-    let width = frame.area().width.saturating_sub(4).min(max_width);
-    if width < 8 || frame.area().height < 6 {
+    let width = viewport.width.saturating_sub(4).min(max_width);
+    if width < 8 || viewport.height < 6 {
+        geometry.form_safe = Some(false);
         return;
     }
     let content_width = width.saturating_sub(6).max(1);
@@ -476,6 +523,17 @@ pub(super) fn confirm(frame: &mut Frame<'_>, confirm: &ConfirmDialog, ink: &Ink)
     let title = format!("Delete \"{}\"?", confirm.title);
     for line in wrap_spans(
         &[Span::styled(title, Style::new().fg(ink.text_strong).bold())],
+        usize::from(content_width),
+    ) {
+        lines.push(Line::from(line));
+    }
+    let identity = format!(
+        "@{}  ·  thread {}",
+        confirm.key.env,
+        short_thread_id(&confirm.key.id)
+    );
+    for line in wrap_spans(
+        &[Span::styled(identity, Style::new().fg(ink.muted))],
         usize::from(content_width),
     ) {
         lines.push(Line::from(line));
@@ -512,37 +570,76 @@ pub(super) fn confirm(frame: &mut Frame<'_>, confirm: &ConfirmDialog, ink: &Ink)
         ) {
             lines.push(Line::from(line));
         }
+        for line in wrap_spans(
+            &[Span::styled(
+                "Ignored files such as .env inside the worktree will be removed.",
+                Style::new().fg(ink.warning),
+            )],
+            usize::from(content_width),
+        ) {
+            lines.push(Line::from(line));
+        }
     }
-    let buttons_height = 1_u16;
-    let footer_height = 1_u16;
-    let desired_height = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(buttons_height + footer_height + 4);
-    let area = modal_area(
-        frame,
-        max_width,
-        desired_height
-            .max(6)
-            .min(frame.area().height.saturating_sub(2)),
-    );
+    lines.push(Line::default());
+    let buttons_row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let required_inner = buttons_row.saturating_add(2);
+    let desired_height = required_inner.saturating_add(4);
+    let height = desired_height.min(viewport.height.saturating_sub(2)).max(6);
+    let area = modal_area(frame, max_width, height);
     if area.width < 4 || area.height < 4 {
+        geometry.form_safe = Some(false);
         return;
     }
     frame.render_widget(Clear, area);
     let block = modal_block("Delete thread", ink);
     let inner = block.inner(area).inner(Margin::new(2, 1));
     frame.render_widget(block, area);
-    if inner.width == 0 || inner.height < 3 {
+    if inner.width == 0 || inner.height == 0 {
+        geometry.form_safe = Some(false);
         return;
     }
-    let buttons_row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let long_footer = "y/Enter confirm    Esc/n cancel    ←→ focus";
+    let short_footer = "Esc/n cancel";
+    let footer = if Line::from(long_footer).width() <= usize::from(inner.width) {
+        long_footer
+    } else if Line::from(short_footer).width() <= usize::from(inner.width) {
+        short_footer
+    } else {
+        ""
+    };
+    let buttons_width = 30_u16;
+    let safe = inner.width >= buttons_width
+        && inner.height >= required_inner
+        && buttons_row < inner.height.saturating_sub(1)
+        && !footer.is_empty();
+    geometry.form_safe = Some(safe);
+    if !safe {
+        label(
+            frame,
+            row(inner, 0),
+            Line::from("terminal too small — Esc/n cancel").fg(ink.warning),
+        );
+        return;
+    }
     for (index, line) in lines.into_iter().enumerate() {
         frame.render_widget(line, row(inner, u16::try_from(index).unwrap_or(u16::MAX)));
     }
+    let buttons_y = inner.y.saturating_add(buttons_row);
+    let delete_rect = Rect::new(inner.x, buttons_y, 14, 1);
+    let cancel_rect = Rect::new(inner.x.saturating_add(16), buttons_y, 14, 1);
+    geometry
+        .hits
+        .push((delete_rect, Hit::Confirm(ConfirmChoice::Delete)));
+    geometry
+        .hits
+        .push((cancel_rect, Hit::Confirm(ConfirmChoice::Cancel)));
     let buttons = confirm_buttons(confirm, ink);
     label(frame, row(inner, buttons_row), buttons);
-    let footer = Line::from("Enter confirm    y delete    Esc/n cancel    ←→ focus").fg(ink.muted);
-    label(frame, row(inner, inner.height.saturating_sub(1)), footer);
+    label(
+        frame,
+        row(inner, inner.height.saturating_sub(1)),
+        Line::from(footer).fg(ink.muted),
+    );
 }
 
 fn confirm_buttons(confirm: &ConfirmDialog, ink: &Ink) -> Line<'static> {
@@ -564,17 +661,18 @@ fn confirm_buttons(confirm: &ConfirmDialog, ink: &Ink) -> Line<'static> {
 }
 
 pub(super) fn prompt(frame: &mut Frame<'_>, prompt: &TextPrompt, ink: &Ink) {
-    let area = modal_area(frame, 72, 7);
+    let height = if prompt.error.is_some() { 9 } else { 8 };
+    let area = modal_area(frame, 72, height);
     if area.width < 4 || area.height < 4 {
         return;
     }
-    frame.render_widget(Clear, area);
     let block = modal_block(prompt.title, ink);
     let inner = block.inner(area).inner(Margin::new(2, 1));
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height < 3 {
+    if inner.width == 0 || inner.height < 4 {
         return;
     }
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
     label(frame, row(inner, 0), Line::from(prompt.hint).fg(ink.muted));
     let input_slot = row(inner, 1);
     frame.render_widget(Block::new().bg(ink.surface_recessed), input_slot);

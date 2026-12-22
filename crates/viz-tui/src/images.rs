@@ -201,6 +201,7 @@ pub struct Images {
     picker: Option<Picker>,
     brands: HashMap<(Brand, bool), BrandAsset>,
     attachments: AttachmentCache,
+    layout_rev: u64,
 }
 
 impl fmt::Debug for Images {
@@ -209,6 +210,7 @@ impl fmt::Debug for Images {
             .field("inline", &self.picker.is_some())
             .field("brands", &self.brands.len())
             .field("attachments", &self.attachments.entries.len())
+            .field("layout_rev", &self.layout_rev)
             .finish()
     }
 }
@@ -227,6 +229,7 @@ impl Images {
             picker: None,
             brands: HashMap::new(),
             attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
+            layout_rev: 0,
         }
     }
 
@@ -237,6 +240,7 @@ impl Images {
             picker: Some(Picker::halfblocks()),
             brands: HashMap::new(),
             attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
+            layout_rev: 0,
         };
         images.warm_brands();
         images
@@ -255,6 +259,7 @@ impl Images {
                     picker: Some(picker),
                     brands: HashMap::new(),
                     attachments: AttachmentCache::new(ATTACHMENT_CAPACITY),
+                    layout_rev: 0,
                 };
                 images.warm_brands();
                 images
@@ -314,6 +319,14 @@ impl Images {
     /// Copies an attachment into the bounded LRU cache.
     pub fn insert_attachment(&mut self, key: AttachmentKey, asset: AttachmentAsset) {
         self.attachments.insert(key, asset);
+        self.layout_rev = self.layout_rev.wrapping_add(1);
+    }
+
+    /// Monotonic revision bumped whenever attachment layout availability
+    /// changes.
+    #[must_use]
+    pub const fn layout_rev(&self) -> u64 {
+        self.layout_rev
     }
 
     /// Cached attachment asset without mutating LRU recency.

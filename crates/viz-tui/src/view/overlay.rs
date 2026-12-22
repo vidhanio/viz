@@ -12,7 +12,7 @@ use super::{Geometry, Ink, label, pair, row};
 use crate::{
     App,
     app::Hit,
-    dialog::{Dialog, Form, SelectDialog},
+    dialog::{Dialog, Form, Item, SelectDialog},
 };
 
 struct FieldBlock {
@@ -81,7 +81,7 @@ impl App {
                 super::workflows::usage(frame, usage, fleet, ink);
             }
             Dialog::Confirm(confirm) => {
-                super::workflows::confirm(frame, confirm, ink);
+                super::workflows::confirm(frame, confirm, ink, geometry);
             }
             Dialog::Prompt(prompt) => {
                 super::workflows::prompt(frame, prompt, ink);
@@ -112,11 +112,31 @@ fn picker<T>(
     geometry: &mut Geometry,
     footer: &str,
 ) {
-    let area = overlay_area(frame, 24);
-    if area.width < 2 || area.height < 2 {
+    enum RowRef<'a, T> {
+        Header(&'a str),
+        Item(usize, &'a Item<T>),
+    }
+    let mut rows: Vec<RowRef<'_, T>> = Vec::new();
+    let mut selected_row = 0_usize;
+    let mut group = "";
+    for (index, item) in select.visible().enumerate() {
+        if item.group != group {
+            group = item.group;
+            rows.push(RowRef::Header(group));
+        }
+        if index == select.selected() {
+            selected_row = rows.len();
+        }
+        rows.push(RowRef::Item(index, item));
+    }
+    let inner_needed = 3_usize.saturating_add(rows.len());
+    let desired = u16::try_from(inner_needed.saturating_add(4))
+        .unwrap_or(u16::MAX)
+        .max(6);
+    let area = overlay_area(frame, desired);
+    if area.width < 4 || area.height < 6 {
         return;
     }
-    frame.render_widget(Clear, area);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .title(format!(" {} ", select.title()).bold().fg(ink.accent_text))
@@ -124,6 +144,10 @@ fn picker<T>(
         .fg(ink.text)
         .bg(ink.surface_raised);
     let inner = block.inner(area).inner(Margin::new(2, 1));
+    if inner.width == 0 || inner.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     let search = row(inner, 0);
     frame.render_widget(Block::new().bg(ink.surface_recessed), search);
@@ -131,45 +155,44 @@ fn picker<T>(
         frame,
         search,
         Line::from(format!(" ⌕  {}▏", select.query())).fg(ink.accent_text),
-        Line::from(format!("{} matches ", select.matched_count())).fg(ink.muted),
+        Line::from(super::workflows::match_count(select.matched_count())).fg(ink.muted),
     );
-    let mut top = 2;
-    let mut group = "";
     let max_hint = usize::from(inner.width).saturating_sub(24).clamp(12, 40);
-    let start =
-        (select.selected() + 1).saturating_sub(usize::from(inner.height.saturating_sub(4) / 2));
-    for (index, item) in select.visible().enumerate().skip(start) {
-        if top + 2 >= inner.height && item.group != group {
-            break;
+    let available = usize::from(inner.height.saturating_sub(3)).max(1);
+    let start = if rows.len() > available {
+        selected_row
+            .saturating_sub(available / 2)
+            .min(rows.len().saturating_sub(available))
+    } else {
+        0
+    };
+    for (offset, entry) in rows.iter().skip(start).take(available).enumerate() {
+        let slot = row(inner, u16::try_from(2 + offset).unwrap_or(u16::MAX));
+        match entry {
+            RowRef::Header(group) => {
+                frame.render_widget(
+                    Line::from(format!("─ {} ──", group.to_uppercase())).fg(ink.muted),
+                    slot,
+                );
+            }
+            RowRef::Item(index, item) => {
+                let active = *index == select.selected();
+                if active {
+                    frame.render_widget(Block::new().bg(ink.selected), slot);
+                }
+                let text = format!("{}  {}", if active { "›" } else { " " }, item.label);
+                let hint = truncate_hint(&item.hint, max_hint);
+                pair(
+                    frame,
+                    slot,
+                    Line::from(text).fg(if active { ink.accent_text } else { ink.text }),
+                    Line::from(format!(" {hint} "))
+                        .bg(ink.chip_fill)
+                        .fg(ink.text_secondary),
+                );
+                geometry.hits.push((slot, Hit::Pick(*index)));
+            }
         }
-        if item.group != group {
-            group = item.group;
-            frame.render_widget(
-                Line::from(format!("─ {} ──", group.to_uppercase())).fg(ink.muted),
-                row(inner, top),
-            );
-            top += 1;
-        }
-        if top >= inner.height.saturating_sub(1) {
-            break;
-        }
-        let slot = row(inner, top);
-        let active = index == select.selected();
-        if active {
-            frame.render_widget(Block::new().bg(ink.selected), slot);
-        }
-        let text = format!("{}  {}", if active { "›" } else { " " }, item.label);
-        let hint = truncate_hint(&item.hint, max_hint);
-        pair(
-            frame,
-            slot,
-            Line::from(text).fg(if active { ink.accent_text } else { ink.text }),
-            Line::from(format!(" {hint} "))
-                .bg(ink.chip_fill)
-                .fg(ink.text_secondary),
-        );
-        geometry.hits.push((slot, Hit::Pick(index)));
-        top += 1;
     }
     frame.render_widget(
         Line::from(footer).fg(ink.muted),
@@ -371,7 +394,12 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
         );
         return;
     }
-    let content = Rect::new(content_x, body.y + pad_y, content_width, content_height);
+    let content = Rect::new(
+        content_x,
+        body.y.saturating_add(pad_y),
+        content_width,
+        content_height,
+    );
     let message_rect = Rect::new(content.x, content.y, content.width, message_h);
     frame.render_widget(
         Paragraph::new(Line::styled(
@@ -383,12 +411,20 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
         .wrap(Wrap { trim: true }),
         message_rect,
     );
-    let field_y = content.y + message_h + 1;
+    let field_y = content.y.saturating_add(message_h).saturating_add(1);
     let field_area = Rect::new(content.x, field_y, content.width, capacity);
-    let error_row = Rect::new(content.x, field_y + capacity, content.width, 1);
+    let error_row = Rect::new(
+        content.x,
+        field_y.saturating_add(capacity),
+        content.width,
+        1,
+    );
     let footer_row = Rect::new(
         content.x,
-        (error_row.y + 1).min(content.bottom().saturating_sub(1)),
+        error_row
+            .y
+            .saturating_add(1)
+            .min(content.bottom().saturating_sub(1)),
         content.width,
         1,
     );
@@ -398,7 +434,7 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
     for block in &blocks {
         if block.index == form.index {
             focused_start = cursor;
-            focused_end = cursor + block.height;
+            focused_end = cursor.saturating_add(block.height);
         }
         cursor = cursor.saturating_add(block.height);
     }
@@ -412,14 +448,14 @@ fn form_view(frame: &mut Frame, form: &Form, ink: &Ink, geometry: &mut Geometry)
     cursor = 0;
     for block in &blocks {
         let start = cursor;
-        let end = cursor + block.height;
+        let end = cursor.saturating_add(block.height);
         cursor = end;
         let visible_start = start.max(offset);
         let visible_end = end.min(offset.saturating_add(capacity));
         if visible_start >= visible_end {
             continue;
         }
-        let y = field_area.y + (visible_start - offset);
+        let y = field_area.y.saturating_add(visible_start - offset);
         let rect = Rect::new(
             field_area.x,
             y,

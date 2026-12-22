@@ -266,6 +266,7 @@ fn search_dialog_open() {
     let _ignored = app.reduce(
         Msg::SearchResults {
             request_id,
+            warning: None,
             result: Ok(vec![
                 SearchHitRow {
                     env: fixture.local_env.clone(),

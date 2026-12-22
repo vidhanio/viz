@@ -3,42 +3,42 @@ source: crates/viz-tui/tests/scenes.rs
 expression: "scene(130, 40, Some(ctrl('p')))"
 ---
   viz  ▌ @local  ! Refactor session resolver   │ @studio    Peer review resolver                           Ready  │  ● 2/2 online
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⌕ Filter   Ctrl+B           │  │ fn step(state: State) -> Action {                                                            │
-                             │  │     let note = "idle";                                                                       │
- ⌄ @local ?1 ●2 •2           │  │     // choose next transition                                                                │
- BOTS                        │  │     match state {                                                                            │
-  • Maya                     │  │         State::Idle => Action::Wait,                                                         │
- REPOSITORIES                │  │         _ => Action::Step,                                                                   │
- ⌄ viz ?1 ●2               ╭ Command palette ─────────────────────────────────────────────────────────╮                        │
-  ? Refactor session resolv│                                                                          │                        │
-   ├● @studio Peer review r│   ⌕  ▏                                                      61 matches   │────────────────────────╯
-   └· Extract parser state │                                                                          │
-     └· Write parser tests │  ─ HELP ──                                                               │
-  ● Fix flaky steering test│  ›  Keybindings                                                     F1   │
- ⌄ rune                    │     Help                                                                 │
- ⌄ notes •1                │  ─ PALETTE ──                                                            │
-  • Document context panel │     Command palette                                             Ctrl+P   │
- ⌄ @studio                 │  ─ PANEL ──                                                              │                   ✓ done
- REPOSITORIES              │     Toggle sidebar                                              Ctrl+B   │
- ⌄ infra                   │     Toggle context panel                                        Ctrl+]   │
-  · Studio deployment      │     Show/hide archived threads                                   Alt+X   │
-                           │  ─ PICKER ──                                                             │
-                           │     Search transcripts                                          Ctrl+F   │              ✓ completed
-                           │     Choose model                                                 Alt+M   │
-                           │     Choose thinking level                                        Alt+T   │
-                           │     Choose harness                                               Alt+H   │
-                           │     Custom options                                               Alt+O   │
-                           │     Refresh catalog                                              Alt+R   │
-                           │     Usage limits                                                 Alt+U   │
-                           │  ↑ ↓ navigate    Enter select    Esc close                               │
-                           │                                                                          │
+───────────────────────────╭ Command palette ─────────────────────────────────────────────────────────╮───────────────────────────
+ ⌕ Filter   Ctrl+B         │                                                                          │                        │
+                           │   ⌕  ▏                                                      61 matches   │                        │
+ ⌄ @local ?1 ●2 •2         │                                                                          │                        │
+ BOTS                      │  ─ HELP ──                                                               │                        │
+  • Maya                   │  ›  Keybindings                                                     F1   │                        │
+ REPOSITORIES              │     Help                                                                 │                        │
+ ⌄ viz ?1 ●2               │  ─ PALETTE ──                                                            │                        │
+  ? Refactor session resolv│     Command palette                                             Ctrl+P   │────────────────────────╯
+   ├● @studio Peer review r│  ─ PANEL ──                                                              │
+   └· Extract parser state │     Toggle sidebar                                              Ctrl+B   │
+     └· Write parser tests │     Toggle context panel                                        Ctrl+]   │
+  ● Fix flaky steering test│     Show/hide archived threads                                   Alt+X   │
+ ⌄ rune                    │  ─ PICKER ──                                                             │
+ ⌄ notes •1                │     Search transcripts                                          Ctrl+F   │
+  • Document context panel │     Choose model                                                 Alt+M   │                   ✓ done
+ ⌄ @studio                 │     Choose thinking level                                        Alt+T   │
+ REPOSITORIES              │     Choose harness                                               Alt+H   │
+ ⌄ infra                   │     Custom options                                               Alt+O   │
+  · Studio deployment      │     Refresh catalog                                              Alt+R   │
+                           │     Usage limits                                                 Alt+U   │              ✓ completed
+                           │     Attach file                                                  Alt+A   │
+                           │     Switch worktree                                                      │
+                           │  ─ TAB ──                                                                │
+                           │     Close tab                                                   Ctrl+W   │
+                           │     Next tab                                                  Ctrl+Tab   │
+                           │     Close other tabs                                                     │
+                           │     Previous tab                                                         │
+                           │  ─ THREAD ──                                                             │
+                           │     Load older entries                                          Ctrl+L   │
+                           │     Toggle details                                              Ctrl+E   │
+                           │     Stop response                                                  Esc   │
+                           │     Fork thread                                                  Alt+F   │────────────────────────╮
+                           │     Answer question                                              Alt+Q   │                        │
+                           │     Switch subagents                                             Alt+S   │                        │
+                           │  ↑ ↓ navigate    Enter select    Esc close                               │  steer   Ctrl+P    F1  │
+                           │                                                                          │────────────────────────╯
                            ╰──────────────────────────────────────────────────────────────────────────╯
-                             │
-                             │  I'm wiring the actor into the resolver and checking the event loop.▌
-                             │  ╭ Steer ───────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                     │
-                             │  │ claude · claude-opus-4 · high   Ready                           Enter  steer   Ctrl+P    F1  │
-                             │  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
-                             │
  @local  viz / refactor-session-resolver  │  Composer                               Ctrl+B Sidebar   Ctrl+] Context   Ctrl+Q Quit

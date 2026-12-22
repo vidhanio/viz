@@ -219,6 +219,7 @@ fn thought_and_tool_cards_expand_and_collapse_from_hit_targets_and_keyboard() {
             area: Rect::new(0, 0, 130, 40),
             hits: vec![(Rect::new(0, 0, 12, 1), Hit::Toggle(tool_entry.clone()))],
             max_scroll: 0,
+            sidebar_rect: Rect::default(),
             context_rect: Rect::default(),
             context_max_scroll: 0,
             form_safe: None,

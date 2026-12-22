@@ -33,11 +33,20 @@ pub struct PendingThreadUpdate {
     pub(crate) settings: ThreadSettings,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingNewPrompt {
+    pub env: EnvId,
+    pub prompt: String,
+    pub base: String,
+    pub active: Option<ThreadKey>,
+}
+
 #[derive(Debug, Default)]
 pub struct ThreadUpdateState {
     pub(crate) accepted: Option<ThreadSummary>,
     pub(crate) desired: Option<PendingThreadUpdate>,
     pub(crate) inflight: Option<PendingThreadUpdate>,
+    pub(crate) baseline: Option<ThreadSummary>,
 }
 
 impl App {
@@ -85,18 +94,27 @@ impl App {
 
     fn run_new_command(&mut self, prompt: &str, fleet: &FleetState) -> Vec<Effect> {
         let mut effects = self.restore_after_local_command();
+        let base = self.composer_text();
         if prompt.is_empty() {
             effects.extend(self.create_empty_thread(fleet));
             return effects;
         }
         if self.launching.is_some() {
             self.notice = "new thread launch already in progress".into();
+            self.restore_new_prompt(prompt, &base);
             return effects;
         }
         if !connected(fleet, &self.env) {
             self.notice = format!("new thread: @{} is disconnected", self.env);
+            self.restore_new_prompt(prompt, &base);
             return effects;
         }
+        self.pending_new_prompt = Some(PendingNewPrompt {
+            env: self.env.clone(),
+            prompt: prompt.to_owned(),
+            base,
+            active: self.active().cloned(),
+        });
         self.launching = Some(LaunchOrigin::NewThread);
         self.scroll = 0;
         effects.push(Effect::LaunchNew {
@@ -104,6 +122,52 @@ impl App {
             prompt: prompt.to_owned(),
         });
         effects
+    }
+
+    fn restore_new_prompt(&mut self, prompt: &str, base: &str) {
+        let text = format!("/new {prompt}");
+        self.set_composer(&text, text.len());
+        self.command_base = Some(base.to_owned());
+        self.command_restore_on_esc = true;
+        self.composer_touched = false;
+        self.popup = None;
+        self.dismissed_popup = None;
+    }
+
+    pub(crate) fn launched(
+        &mut self,
+        env: &EnvId,
+        origin: LaunchOrigin,
+        result: Result<ThreadKey, String>,
+        fleet: &FleetState,
+    ) -> Vec<Effect> {
+        self.launching = None;
+        match result {
+            Ok(key) => {
+                self.pending_new_prompt = None;
+                let _cleared = self.new_settings.remove(env);
+                self.open(&key, fleet)
+            }
+            Err(error) => {
+                if let Some(pending) = self.pending_new_prompt.take()
+                    && pending.env == *env
+                    && origin == LaunchOrigin::NewThread
+                    && self.active() == pending.active.as_ref()
+                    && self.composer_text() == pending.base
+                    && self.persisted_text == pending.base
+                {
+                    self.restore_new_prompt(&pending.prompt, &pending.base);
+                }
+                self.notice = format!("new thread: {error}");
+                vec![]
+            }
+        }
+    }
+
+    pub(crate) fn settings_update_in_flight(&self, key: &ThreadKey) -> bool {
+        self.thread_updates
+            .get(key)
+            .is_some_and(|state| state.inflight.is_some())
     }
 
     pub(super) fn detach_from_action(&mut self) -> Vec<Effect> {
@@ -397,6 +461,7 @@ impl App {
                         harness: Patch::Set(harness.to_owned()),
                         settings: ThreadSettings::default(),
                     },
+                    fleet,
                 )
             }
             DraftTarget::New(env) => {
@@ -456,6 +521,7 @@ impl App {
                 harness: Patch::Unchanged,
                 settings,
             },
+            fleet,
         )
     }
 
@@ -485,6 +551,7 @@ impl App {
                 harness: Patch::Unchanged,
                 settings,
             },
+            fleet,
         )
     }
 
@@ -515,6 +582,7 @@ impl App {
                 harness: Patch::Unchanged,
                 settings,
             },
+            fleet,
         )
     }
 
@@ -522,8 +590,13 @@ impl App {
         &mut self,
         key: &ThreadKey,
         mut request: PendingThreadUpdate,
+        fleet: &FleetState,
     ) -> Vec<Effect> {
+        let baseline = Self::summary(fleet, key);
         let state = self.thread_updates.entry(key.clone()).or_default();
+        if state.baseline.is_none() {
+            state.baseline = baseline;
+        }
         if matches!(request.harness, Patch::Unchanged)
             && let Some(desired) = state.desired.as_ref()
             && !matches!(desired.harness, Patch::Unchanged)
@@ -533,6 +606,7 @@ impl App {
         if state.desired.as_ref() == Some(&request) {
             return vec![];
         }
+        self.notice = "Applying settings…".into();
         state.desired = Some(request.clone());
         if state.inflight.is_some() {
             return vec![];
@@ -578,6 +652,7 @@ impl App {
                 };
                 state.desired = Some(next.clone());
                 state.inflight = Some(next.clone());
+                self.notice = "Applying settings…".into();
                 vec![Effect::UpdateThread {
                     key: key.clone(),
                     harness: next.harness,
@@ -604,8 +679,14 @@ impl App {
             else {
                 return false;
             };
-            state.accepted.as_ref().is_some_and(|accepted| {
-                accepted.harness != summary.harness || accepted.settings != summary.settings
+            let Some(accepted) = state.accepted.as_ref() else {
+                return false;
+            };
+            if accepted.harness == summary.harness && accepted.settings == summary.settings {
+                return false;
+            }
+            state.baseline.as_ref().is_some_and(|baseline| {
+                baseline.harness == summary.harness && baseline.settings == summary.settings
             })
         });
     }

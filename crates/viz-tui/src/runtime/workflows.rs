@@ -5,11 +5,13 @@ use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
     EnvId, ThreadKey,
-    protocol::{GitTarget, Patch, methods},
+    protocol::{EntryId, GitTarget, Patch, methods},
 };
 
-use super::{Runtime, jobs::Done};
-use crate::{LaunchOrigin, Msg, dialog::SearchHitRow, effect::MetadataChange};
+use super::{JobGuard, Runtime, jobs::Done};
+use crate::{LaunchOrigin, Msg, dialog::SearchHitRow, effect::MetadataChange, msg::HistoryOutcome};
+
+const MAX_HISTORY_PAGES: usize = 64;
 
 /// One coalesced full-text search request.
 #[derive(Debug, Clone)]
@@ -29,46 +31,63 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         self.pump_search();
     }
 
-    fn pump_search(&mut self) {
+    pub(super) fn pump_search(&mut self) {
         if self.search_inflight.is_some() {
             return;
         }
-        let Some(request) = self.search_pending.take() else {
+        let Some(SearchRequest {
+            request_id,
+            query,
+            envs,
+        }) = self.search_pending.take()
+        else {
             return;
         };
-        self.search_inflight = Some(request.request_id);
+        self.search_inflight = Some(request_id);
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
+        self.spawn_job(Some(JobGuard::Search(request_id)), async move {
+            let results = futures_util::future::join_all(envs.into_iter().map(|env| {
+                let fleet = fleet.clone();
+                let query = query.clone();
+                async move {
+                    let result = fleet
+                        .call(
+                            &env,
+                            methods::Search {
+                                query,
+                                thread_id: None,
+                                limit: Some(50),
+                            },
+                        )
+                        .await;
+                    (env, result)
+                }
+            }))
+            .await;
             let mut rows = Vec::new();
-            let mut first_error: Option<String> = None;
-            for env in &request.envs {
-                let result = fleet
-                    .call(
-                        env,
-                        methods::Search {
-                            query: request.query.clone(),
-                            thread_id: None,
-                            limit: Some(50),
-                        },
-                    )
-                    .await;
+            let mut errors = Vec::new();
+            for (env, result) in results {
                 match result {
                     Ok(hits) => rows.extend(
                         hits.into_iter()
                             .map(|hit| SearchHitRow::from_hit(env.clone(), hit)),
                     ),
-                    Err(error) => {
-                        first_error.get_or_insert_with(|| format!("@{env}: {error}"));
-                    }
+                    Err(error) => errors.push(format!("@{env}: {error}")),
                 }
             }
-            let result = match (first_error, rows) {
-                (Some(error), rows) if rows.is_empty() => Err(error),
-                (_, rows) => Ok(rows),
+            let warning = if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("; "))
+            };
+            let result = match &warning {
+                Some(error) if rows.is_empty() => Err(error.clone()),
+                _ => Ok(rows),
             };
             Done::SearchResults {
-                request_id: request.request_id,
+                request_id,
                 result,
+                warning,
             }
         });
     }
@@ -77,33 +96,45 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         &mut self,
         request_id: u64,
         result: Result<Vec<SearchHitRow>, String>,
+        warning: Option<String>,
     ) -> Result<()> {
         self.search_inflight = None;
         self.pump_search();
-        let _quit = self.dispatch(Msg::SearchResults { request_id, result })?;
+        let _quit = self.dispatch(Msg::SearchResults {
+            request_id,
+            result,
+            warning,
+        })?;
         Ok(())
     }
 
-    pub(super) fn refresh_usage(&mut self, envs: Vec<EnvId>) {
+    pub(super) fn refresh_usage(&mut self, request_id: u64, envs: Vec<EnvId>) {
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
-            let mut first_error: Option<String> = None;
-            for env in &envs {
-                if let Err(error) = fleet.refresh_subscriptions(env).await
-                    && first_error.is_none()
-                {
-                    first_error = Some(format!("@{env}: {error}"));
+        self.spawn_job(Some(JobGuard::Usage(request_id)), async move {
+            let results = futures_util::future::join_all(envs.into_iter().map(|env| {
+                let fleet = fleet.clone();
+                async move {
+                    let result = fleet.refresh_subscriptions(&env).await;
+                    (env, result)
                 }
-            }
-            Done::UsageRefreshed {
-                result: first_error.map_or(Ok(()), Err),
-            }
+            }))
+            .await;
+            let errors = results
+                .into_iter()
+                .filter_map(|(env, result)| result.err().map(|error| format!("@{env}: {error}")))
+                .collect::<Vec<_>>();
+            let result = if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            };
+            Done::Msg(Msg::UsageRefreshed { request_id, result })
         });
     }
 
     pub(super) fn update_metadata(&mut self, key: ThreadKey, change: MetadataChange) {
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
+        self.spawn_job(None, async move {
             let (title, archived, unread) = match &change {
                 MetadataChange::Rename { title } => (Some(title.clone()), None, None),
                 MetadataChange::Archive => (None, Some(true), None),
@@ -124,22 +155,22 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 .await
                 .map(|detail| detail.summary)
                 .map_err(|error| error.to_string());
-            Done::MetadataUpdated {
+            Done::Msg(Msg::MetadataUpdated {
                 key,
                 change,
                 result,
-            }
+            })
         });
     }
 
     pub(super) fn delete_thread(&mut self, key: ThreadKey) {
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
+        self.spawn_job(None, async move {
             let result = fleet
                 .call(&key.env, methods::ThreadDelete { id: key.id.clone() })
                 .await
                 .map_err(|error| error.to_string());
-            Done::ThreadDeleted { key, result }
+            Done::Msg(Msg::ThreadDeleted { key, result })
         });
     }
 
@@ -150,7 +181,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         worktree_branch: Option<String>,
     ) {
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
+        self.spawn_job(None, async move {
             let env = source.env.clone();
             let request = methods::ThreadFork {
                 id: source.id,
@@ -163,7 +194,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 .await
                 .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
                 .map_err(|error| error.to_string());
-            Done::Forked { result }
+            Done::Msg(Msg::Forked { result })
         });
     }
 
@@ -182,42 +213,48 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             .and_then(|summary| summary.harness.clone());
         let (harness, settings) = self.app.launch_settings(&env, fallback);
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
-            let request = methods::ThreadLaunch {
-                cwd,
-                parent: None,
-                thread_id: None,
-                turn_id: None,
-                title,
-                worktree_branch,
-                harness,
-                settings,
-                prompt: None,
-                attachments: Vec::new(),
-            };
-            let key = fleet
-                .call(&env, request)
-                .await
-                .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
-                .map_err(|error| error.to_string());
-            Done::Launched {
-                env,
+        self.spawn_job(
+            Some(JobGuard::Launch {
+                env: env.clone(),
                 origin: LaunchOrigin::NewThread,
-                key,
-                revision: None,
-            }
-        });
+            }),
+            async move {
+                let request = methods::ThreadLaunch {
+                    cwd,
+                    parent: None,
+                    thread_id: None,
+                    turn_id: None,
+                    title,
+                    worktree_branch,
+                    harness,
+                    settings,
+                    prompt: None,
+                    attachments: Vec::new(),
+                };
+                let key = fleet
+                    .call(&env, request)
+                    .await
+                    .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
+                    .map_err(|error| error.to_string());
+                Done::Launched {
+                    env,
+                    origin: LaunchOrigin::NewThread,
+                    key,
+                    revision: None,
+                }
+            },
+        );
     }
 
     pub(super) fn clear_draft(&mut self, key: &ThreadKey) {
         if self.drafts.clear(key) {
-            self.persist();
+            self.persist_now();
         }
     }
 
     pub(super) fn load_worktrees(&mut self, request_id: u64, env: EnvId, path: String) {
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
+        self.spawn_job(Some(JobGuard::Worktrees(request_id)), async move {
             let result = fleet
                 .call(
                     &env,
@@ -227,13 +264,13 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 )
                 .await
                 .map_err(|error| error.to_string());
-            Done::WorktreesLoaded { request_id, result }
+            Done::Msg(Msg::WorktreesLoaded { request_id, result })
         });
     }
 
     pub(super) fn load_branches(&mut self, request_id: u64, env: EnvId, path: String) {
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
+        self.spawn_job(Some(JobGuard::Branches(request_id)), async move {
             let result = fleet
                 .call(
                     &env,
@@ -243,32 +280,53 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 )
                 .await
                 .map_err(|error| error.to_string());
-            Done::BranchesLoaded { request_id, result }
+            Done::Msg(Msg::BranchesLoaded { request_id, result })
         });
     }
 
-    pub(super) fn load_history(&mut self, key: ThreadKey, entry_seq: i64) {
+    pub(super) fn load_history(&mut self, key: ThreadKey, target: EntryId, entry_seq: i64) {
         let fleet = self.fleet.clone();
-        self.jobs.spawn(async move {
-            for _page in 0..64 {
+        let guard = JobGuard::History {
+            key: key.clone(),
+            target: target.clone(),
+        };
+        self.spawn_job(Some(guard), async move {
+            let mut previous_first = None;
+            let mut pages = 0_usize;
+            let outcome = loop {
                 let state = fleet.state();
                 let Some(view) = state.thread(&key) else {
-                    return Done::Notice(format!("load history: thread {} is not open", key.id));
+                    break Err(format!("thread {} is not open", key.id));
                 };
-                let reached = view.entries().iter().any(|entry| entry.seq == entry_seq)
-                    || view
-                        .entries()
-                        .first()
-                        .is_some_and(|first| first.seq <= entry_seq)
-                    || !view.has_more_older();
-                if reached {
-                    return Done::Updated;
+                if view
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.id == target || entry.seq == entry_seq)
+                {
+                    break Ok(HistoryOutcome::Found);
                 }
-                if let Err(error) = fleet.load_older(&key).await {
-                    return Done::Notice(format!("load history: {error}"));
+                let first_seq = view.entries().first().map(|entry| entry.seq);
+                if !view.has_more_older() || first_seq.is_some_and(|seq| seq <= entry_seq) {
+                    break Ok(HistoryOutcome::Exhausted);
                 }
-            }
-            Done::Updated
+                if previous_first.is_some_and(|previous| first_seq == Some(previous)) {
+                    break Ok(HistoryOutcome::Exhausted);
+                }
+                if pages >= MAX_HISTORY_PAGES {
+                    break Ok(HistoryOutcome::PageLimit);
+                }
+                previous_first = first_seq;
+                match fleet.load_older(&key).await {
+                    Ok(true) => pages = pages.saturating_add(1),
+                    Ok(false) => break Ok(HistoryOutcome::Exhausted),
+                    Err(error) => break Err(error.to_string()),
+                }
+            };
+            Done::Msg(Msg::HistoryLoaded {
+                key,
+                target,
+                outcome,
+            })
         });
     }
 }

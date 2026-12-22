@@ -5,7 +5,7 @@
     reason = "workflow scenarios verify each pure state machine end to end"
 )]
 
-use crossterm::event::{Event, KeyCode as Code, KeyEvent, KeyModifiers as Mods};
+use crossterm::event::{Event, KeyCode as Code, KeyEvent, KeyEventKind, KeyModifiers as Mods};
 use ratatui::{Terminal, backend::TestBackend};
 use viz_app::{
     Drafts, Fixture, ThreadKey,
@@ -139,6 +139,7 @@ fn hit_row(
     )
 }
 
+mod hardening;
 mod more;
 
 #[test]
@@ -167,6 +168,7 @@ fn search_request_ids_drop_stale_results_and_jump_focuses_entry() {
         Msg::SearchResults {
             request_id: first_id,
             result: Ok(vec![stale]),
+            warning: None,
         },
         &fixture.fleet,
     );
@@ -194,6 +196,7 @@ fn search_request_ids_drop_stale_results_and_jump_focuses_entry() {
         Msg::SearchResults {
             request_id: second_id,
             result: Ok(vec![row, studio_row]),
+            warning: None,
         },
         &fixture.fleet,
     );
@@ -278,6 +281,7 @@ fn search_can_jump_to_another_environment_and_load_history() {
         Msg::SearchResults {
             request_id,
             result: Ok(vec![studio_row]),
+            warning: None,
         },
         &fleet,
     );
@@ -485,9 +489,8 @@ fn archive_unarchive_unread_and_delete_confirmation_state_machines() {
     let _ignored = delete_app.reduce(press(Code::Esc), &fixture.fleet);
     assert!(delete_app.dialogs.top().is_none());
     let _ignored = delete_app.action(Action::DeleteThread, &fixture.fleet);
-    let _ignored = delete_app.reduce(press(Code::Right), &fixture.fleet);
     let effects = delete_app.reduce(press(Code::Enter), &fixture.fleet);
-    assert!(effects.is_empty(), "Cancel button keeps the thread");
+    assert!(effects.is_empty(), "default Cancel button keeps the thread");
     assert!(delete_app.dialogs.top().is_none());
     let _ignored = delete_app.action(Action::DeleteThread, &fixture.fleet);
     let effects = delete_app.reduce(press(Code::Char('y')), &fixture.fleet);

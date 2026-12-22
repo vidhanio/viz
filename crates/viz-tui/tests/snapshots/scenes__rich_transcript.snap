@@ -67,9 +67,9 @@ expression: "scene(132, 72, None)"
                              │
                              │  I'm wiring the actor into the resolver and checking the event loop.▌
                              │
-                             │
                              │  ╭ Steer ─────────────────────────────────────────────────────────────────────────────────────────╮
-                             │  │  Steer the running turn…                                                                       │
+                             │  │ ? Question waiting — press Alt+Q to answer                                                     │
+                             │  │  Question waiting — Alt+Q                                                                      │
                              │  │ claude · claude-opus-4 · high   Ready                             Enter  steer   Ctrl+P    F1  │
                              │  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
                              │

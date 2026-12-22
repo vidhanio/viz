@@ -55,7 +55,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let resolved = resolve_path(raw_path, &cwd, home.as_deref());
-        self.jobs.spawn(async move {
+        self.spawn_job(None, async move {
             let result = tokio::task::spawn_blocking(move || read_attachment(&resolved))
                 .await
                 .unwrap_or_else(|error| Err(format!("read attachment task: {error}")));
@@ -77,7 +77,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                         self.drafts.add_new_attachment(env, input)
                     }
                 };
-                self.persist();
+                self.persist_now();
                 if self.target_is_current(target) {
                     self.sync_attachments_to_app();
                 }
@@ -103,7 +103,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
             }
         };
         if revision.is_some() {
-            self.persist();
+            self.persist_now();
             if self.target_is_current(target) {
                 self.sync_attachments_to_app();
             }

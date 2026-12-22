@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Result;
-use crossterm::event::{Event, EventStream};
+use crossterm::event::Event;
 use futures_util::Stream;
 use ratatui::{
     Terminal,
@@ -19,7 +19,7 @@ use viz_app::{AppConfig, Drafts, EnvId, FleetState, protocol::ThreadId, theme::A
 use viz_client::{ClientOptions, FleetClient};
 use viz_config::StateRoot;
 
-use super::Runtime;
+use super::{EventSource, Runtime};
 use crate::{
     App, Msg,
     images::Images,
@@ -32,15 +32,6 @@ pub(super) type Editor = Box<dyn FnMut(&str) -> io::Result<io::Result<String>> +
 pub(super) enum EditorHost {
     Terminal(TerminalGuard),
     Hook(Editor),
-}
-
-impl EditorHost {
-    pub(super) fn edit(&mut self, text: &str) -> io::Result<io::Result<String>> {
-        match self {
-            Self::Terminal(guard) => guard.edit(text),
-            Self::Hook(editor) => editor(text),
-        }
-    }
 }
 
 pub(super) struct Loaded {
@@ -78,9 +69,9 @@ pub async fn run(
     let loaded = Loaded::load(config.as_deref())?;
     let probe = detect_probe();
     let appearance = detect_appearance(probe);
+    let images = Images::from_probe(probe);
     let guard = TerminalGuard::enter(probe)?;
     let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let images = Images::from_probe(probe);
     start(
         loaded,
         initial_env,
@@ -88,7 +79,7 @@ pub async fn run(
         prompt,
         appearance,
         terminal,
-        EventStream::new(),
+        EventSource::crossterm(),
         EditorHost::Terminal(guard),
         images,
     )
@@ -166,7 +157,7 @@ where
         prompt,
         Appearance::Dark,
         terminal,
-        events,
+        EventSource::injected(events),
         EditorHost::Hook(Box::new(editor)),
         images,
     )
@@ -177,20 +168,19 @@ where
     clippy::too_many_arguments,
     reason = "startup wires loaded state, terminal seam, editor hook, and image cache together"
 )]
-async fn start<B, S>(
+async fn start<B>(
     loaded: Loaded,
     initial_env: EnvId,
     thread: Option<ThreadId>,
     prompt: Option<String>,
     appearance: Appearance,
     terminal: Terminal<B>,
-    events: S,
+    events: EventSource,
     editor: EditorHost,
     images: Images,
 ) -> Result<()>
 where
     B: Backend<Error = io::Error> + Send + 'static,
-    S: Stream<Item = io::Result<Event>> + Send + 'static,
 {
     let scheme = loaded
         .settings
@@ -206,9 +196,18 @@ where
         editor,
         terminal,
         jobs: JoinSet::new(),
+        job_guards: BTreeMap::new(),
+        events,
+        pending_editor: None,
+        drafts_dirty: false,
+        draft_flush_at: None,
         images,
         launch_ids: BTreeMap::new(),
         desired: BTreeSet::new(),
+        opening: BTreeSet::new(),
+        closing: BTreeSet::new(),
+        opened: BTreeSet::new(),
+        pending_steers: BTreeMap::new(),
         handoff: false,
         attachment_queue: std::collections::VecDeque::new(),
         attachment_pending: BTreeMap::new(),
@@ -226,7 +225,7 @@ where
         .unwrap_or_default();
     let _quit = runtime.dispatch(Msg::WorkspaceCwd(cwd))?;
     runtime.startup(initial_env, thread, prompt)?;
-    runtime.listen(events).await
+    runtime.listen().await
 }
 
 pub(super) fn detect_appearance(probe: ProbePlan) -> Appearance {
@@ -264,19 +263,36 @@ pub(super) fn is_connected(fleet: &FleetClient, env: &EnvId) -> bool {
         .is_some_and(viz_app::EnvState::is_connected)
 }
 
-pub(super) fn launch_target(app: &App, state: &FleetState) -> Result<(String, Option<String>)> {
+fn resolve_launch_cwd(
+    selected: Option<String>,
+    current: io::Result<PathBuf>,
+) -> std::result::Result<String, String> {
+    if let Some(cwd) = selected {
+        return Ok(cwd);
+    }
+    current
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|error| format!("current directory unavailable: {error}"))
+}
+
+pub(super) fn launch_target(
+    app: &App,
+    state: &FleetState,
+) -> std::result::Result<(String, Option<String>), String> {
     let selected = app.active().and_then(|key| state.summary(key));
-    let cwd = match selected {
-        Some(summary) => summary.cwd.clone(),
-        None => std::env::current_dir()?.to_string_lossy().into_owned(),
-    };
+    let cwd = resolve_launch_cwd(
+        selected.map(|summary| summary.cwd.clone()),
+        std::env::current_dir(),
+    )?;
     let harness = selected.and_then(|summary| summary.harness.clone());
     Ok((cwd, harness))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::merge_prompt;
+    use std::{io, path::PathBuf};
+
+    use super::{merge_prompt, resolve_launch_cwd};
 
     #[test]
     fn cli_prompt_merge_is_deterministic_and_idempotent() {
@@ -291,5 +307,19 @@ mod tests {
             merge_prompt("review old", "review"),
             Some("review\nreview old".to_owned())
         );
+    }
+
+    #[test]
+    fn deleted_current_directory_surfaces_error_instead_of_exiting() {
+        assert_eq!(
+            resolve_launch_cwd(None, Ok(PathBuf::from("/tmp/work"))),
+            Ok("/tmp/work".to_owned())
+        );
+        assert_eq!(
+            resolve_launch_cwd(Some("/repo".into()), Err(io::Error::other("gone"))),
+            Ok("/repo".to_owned())
+        );
+        let error = resolve_launch_cwd(None, Err(io::Error::other("deleted"))).expect_err("error");
+        assert!(error.contains("current directory unavailable"), "{error}");
     }
 }

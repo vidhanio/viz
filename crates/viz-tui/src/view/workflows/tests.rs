@@ -39,3 +39,56 @@ fn snippet_highlighting_cleans_whitespace_and_marks_query_terms() {
     assert_eq!(spans[3].style, base);
     assert!(highlight_snippet("", "x", base, matched).is_empty());
 }
+
+#[test]
+fn text_prompt_validation_error_and_footer_both_render() {
+    use ratatui::{Terminal, backend::TestBackend};
+    use viz_app::{
+        EnvId,
+        theme::{Appearance, Scheme},
+    };
+
+    use super::prompt;
+    use crate::{
+        App,
+        dialog::{PromptPurpose, TextInput, TextPrompt},
+    };
+
+    let app = App::new(EnvId::local(), &Scheme::default_for(Appearance::Dark));
+    let mut text_prompt = TextPrompt::new(
+        "New branch name",
+        "Managed worktree branch, created from HEAD if absent",
+        TextInput::new("bad branch"),
+        PromptPurpose::NewThreadBranch {
+            env: EnvId::local(),
+            cwd: "/tmp".into(),
+        },
+    );
+    text_prompt.fail("branch name cannot contain whitespace");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    terminal
+        .draw(|frame| prompt(frame, &text_prompt, &app.roles))
+        .expect("render");
+    let buffer = terminal.backend().buffer();
+    let row_text = |row: u16| -> String {
+        (0..80)
+            .map(|column| buffer[(column, row)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    let lines: Vec<String> = (0..24).map(row_text).collect();
+    let error_row = lines
+        .iter()
+        .position(|line| line.contains("! branch name cannot contain whitespace"))
+        .expect("validation error must be visible");
+    let footer_row = lines
+        .iter()
+        .position(|line| line.contains("Enter accept"))
+        .expect("footer must be visible");
+    assert_ne!(
+        error_row, footer_row,
+        "error and footer occupy distinct rows"
+    );
+    assert!(lines.iter().any(|line| line.contains("bad branch")));
+}

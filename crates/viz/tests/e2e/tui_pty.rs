@@ -72,6 +72,13 @@ struct Pty {
     da1_answered: bool,
 }
 
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _killed = self.child.kill();
+        let _reaped = self.child.wait();
+    }
+}
+
 impl Pty {
     #[expect(
         unsafe_code,

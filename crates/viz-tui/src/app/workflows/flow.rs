@@ -5,13 +5,13 @@ use std::path::Path;
 use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use viz_app::{EnvId, FleetState, ThreadKey, protocol::ThreadSummary};
 
-use super::{
-    super::{App, connected},
-    GitOrigin,
-};
+use super::super::{App, connected};
 use crate::{
     Effect, LaunchOrigin,
-    dialog::{Dialog, Item, PromptPurpose, SelectDialog, TextInput, TextPrompt, WorkflowChoice},
+    dialog::{
+        Dialog, GitOrigin, Item, PromptPurpose, TextInput, TextPrompt, WorkflowChoice,
+        WorkflowDialog,
+    },
     effect::MetadataChange,
 };
 
@@ -31,7 +31,7 @@ impl App {
         }
         let items = self.new_thread_target_items(&env, fleet);
         self.dialogs
-            .push(Dialog::Workflow(SelectDialog::new("New thread", items)));
+            .push(Dialog::Workflow(WorkflowDialog::new("New thread", items)));
         vec![]
     }
 
@@ -51,7 +51,7 @@ impl App {
                     push_directory(&mut directories, repo, "pinned");
                 }
             }
-            if env == &self.env {
+            if env == &self.env && fleet.env(env).is_some_and(|state| state.local) {
                 push_directory(&mut directories, &self.default_cwd, "workspace");
             }
             for thread in state.workspace.threads() {
@@ -171,6 +171,10 @@ impl App {
     ) -> Vec<Effect> {
         if !connected(fleet, &source.env) {
             self.notice = format!("fork: @{} is disconnected", source.env);
+            return vec![];
+        }
+        if self.settings_update_in_flight(&source) {
+            self.notice = "Applying settings…".into();
             return vec![];
         }
         vec![Effect::ForkThread {
