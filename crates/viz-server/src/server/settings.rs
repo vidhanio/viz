@@ -9,16 +9,11 @@ use viz_config::{EnvId, SocketPath, Tailnet};
 use super::ServeError;
 
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
-const DEFAULT_BOOT_GRACE_MS: u64 = 3_000;
 const DEFAULT_HARNESS_WAIT_MS: u64 = 10_000;
 const DEFAULT_PROBE_SETTLE_MS: u64 = 2_000;
 
 const fn default_idle_timeout_secs() -> u64 {
     DEFAULT_IDLE_TIMEOUT_SECS
-}
-
-const fn default_boot_grace_ms() -> u64 {
-    DEFAULT_BOOT_GRACE_MS
 }
 
 const fn default_harness_wait_ms() -> u64 {
@@ -37,9 +32,6 @@ pub(super) struct ServerSettings {
     pub(super) tailnet: Option<Tailnet>,
     #[serde(default = "default_idle_timeout_secs")]
     pub(super) idle_timeout_secs: u64,
-    /// How long `Server::start` waits for initial harness probes.
-    #[serde(default = "default_boot_grace_ms")]
-    pub(super) boot_grace_ms: u64,
     /// How long admission requests wait for a probing harness.
     #[serde(default = "default_harness_wait_ms")]
     pub(super) harness_wait_ms: u64,
@@ -97,7 +89,6 @@ impl Default for ServerSettings {
             state_dir: None,
             tailnet: None,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
-            boot_grace_ms: DEFAULT_BOOT_GRACE_MS,
             harness_wait_ms: DEFAULT_HARNESS_WAIT_MS,
             probe_settle_ms: DEFAULT_PROBE_SETTLE_MS,
             harnesses: BTreeMap::new(),

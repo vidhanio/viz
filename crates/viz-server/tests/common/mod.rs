@@ -58,7 +58,6 @@ impl Daemon {
             .socket(&self.socket)
             .state_dir(&self.state)
             .cwd(self.root.join("work"))
-            .boot_grace_ms(1_000)
             .harness_wait_ms(2_000)
             .probe_settle_ms(20);
         if let Some(secs) = self.idle_timeout_secs {

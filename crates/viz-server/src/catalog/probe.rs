@@ -1,6 +1,6 @@
 //! Startup, refresh, and targeted probing for the harness catalog.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 use futures_util::{StreamExt as _, stream};
 use tokio::{sync::watch, time::Instant};
@@ -31,48 +31,13 @@ fn probe_error_state(error: ProbeError, has_ready: bool) -> (HarnessProbeState, 
 }
 
 impl HarnessCatalog {
-    /// Starts concurrent initial probes for every configured harness and
-    /// records the completion signal observed by [`Self::wait_for_startup`].
+    /// Starts concurrent initial probes for every configured harness without
+    /// blocking daemon readiness.
     pub fn start_startup(&self) {
-        let (done_tx, done_rx) = watch::channel(false);
-        {
-            let mut startup = self
-                .inner
-                .startup
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *startup = Some(done_rx);
-        }
         let catalog = self.clone();
         self.inner.tasks.spawn(async move {
             catalog.probe_all().await;
-            let _sent = done_tx.send(true);
         });
-    }
-
-    /// Waits up to `grace` for all initial probes to complete. Slow probes
-    /// keep running in the background when the grace window elapses.
-    pub async fn wait_for_startup(&self, grace: Duration) {
-        let Some(mut done) = self
-            .inner
-            .startup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
-            return;
-        };
-        let wait = async move {
-            loop {
-                if *done.borrow_and_update() {
-                    break;
-                }
-                if done.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
-        let _timeout = tokio::time::timeout(grace, wait).await;
     }
 
     async fn probe_all(&self) {

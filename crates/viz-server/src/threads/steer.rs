@@ -37,7 +37,7 @@ impl Actor {
             Ok(stored) => stored,
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
-                self.discard_pending_steer(&pending);
+                self.fail_pending_steer(&pending, message.clone());
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 drop(harness);
                 self.terminal_failure(message);
@@ -51,7 +51,7 @@ impl Actor {
             Ok(resolved) => resolved,
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
-                self.discard_pending_steer(&pending);
+                self.fail_pending_steer(&pending, message.clone());
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 self.emit(ThreadEvent::Notice {
                     level: NoticeLevel::Error,
@@ -115,7 +115,7 @@ impl Actor {
                         } => self.publish_child_finished(status, answer, error),
                         WaitOutcome::WaitingQuestion { .. }
                         | WaitOutcome::Timeout
-                        | WaitOutcome::Discarded => {
+                        | WaitOutcome::Discarded { .. } => {
                             self.publish_child_finished(
                                 TurnOutcome::Failed,
                                 None,
@@ -128,13 +128,13 @@ impl Actor {
             }
             Err(StoreError::Conflict(message)) => {
                 tracing::debug!(%message, thread = %self.thread_id, "pending steer conflicted");
-                self.resolve_discarded(turn_id);
+                self.resolve_discarded(turn_id, Some(message.clone()));
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message));
                 self.finish_pending_failure(harness).await;
             }
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
-                self.resolve_discarded(turn_id);
+                self.resolve_discarded(turn_id, Some(message.clone()));
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 drop(harness);
                 self.terminal_failure(message);

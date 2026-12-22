@@ -26,7 +26,7 @@ pub use self::{
 };
 use crate::{
     store::{CreateKind, NewThread, Store, StoreError, StoredThread, ThreadCreate},
-    threads::{ChildFinished, ThreadLifecycleEvent, Threads},
+    threads::{ChildFinished, Harnesses, ThreadLifecycleEvent, Threads},
 };
 
 /// One deliverable Discord reply, already filtered and bounded.
@@ -95,9 +95,17 @@ impl Bots {
         explicit: Option<&Path>,
         state: &StateRoot,
         store: Store,
+        harnesses: &Harnesses,
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         validate_schedules(&declarations)?;
+        for (handle, declaration) in declarations.iter() {
+            if let Some(harness) = declaration.harness.as_deref()
+                && harnesses.config(harness).is_none()
+            {
+                return Err(Error::bot(handle, format!("unknown harness {harness:?}")));
+            }
+        }
         let root = ConfigRoot::resolve(explicit)?;
         let homes = BotHomes::new(root.clone());
         let existing = store.list_threads().await?;

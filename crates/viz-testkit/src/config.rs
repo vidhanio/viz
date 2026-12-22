@@ -141,9 +141,6 @@ pub struct ServerConfig {
     /// Default idle timeout for harness sessions, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
-    /// How long startup waits for initial harness probes, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boot_grace_ms: Option<u64>,
     /// How long admission waits for a probing harness, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_wait_ms: Option<u64>,
@@ -235,7 +232,6 @@ impl ConfigBuilder {
                     cwd: root.join("work"),
                     default_harness: None,
                     idle_timeout_secs: None,
-                    boot_grace_ms: None,
                     harness_wait_ms: None,
                     probe_settle_ms: None,
                     harnesses: BTreeMap::new(),
@@ -285,13 +281,6 @@ impl ConfigBuilder {
     #[must_use]
     pub const fn idle_timeout_secs(mut self, idle_timeout_secs: u64) -> Self {
         self.config.server.idle_timeout_secs = Some(idle_timeout_secs);
-        self
-    }
-
-    /// Sets `[server] boot_grace_ms`.
-    #[must_use]
-    pub const fn boot_grace_ms(mut self, boot_grace_ms: u64) -> Self {
-        self.config.server.boot_grace_ms = Some(boot_grace_ms);
         self
     }
 

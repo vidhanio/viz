@@ -14,7 +14,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
 use catalog_support::{
     FAST, Fixture, Timing, assert_no_prompt_logged, assert_reaped, find_harness, launch_ok,
-    launch_request, model_log_lines, next_harnesses_changed, wait_for_log_line, workspace_snapshot,
+    launch_request, model_log_lines, next_harnesses_changed, wait_for_harness, wait_for_log_line,
+    workspace_snapshot,
 };
 use common::{rpc_err, rpc_ok, wait_for_file, wait_turn};
 use viz_protocol::{
@@ -48,16 +49,16 @@ async fn startup_probe_populates_catalog_and_reaps_cleanly() {
         &[echo],
         &env,
         Timing {
-            boot_grace_ms: 2_000,
             harness_wait_ms: 2_000,
             probe_settle_ms: 600,
         },
     );
     let (server, client) = fixture.start().await;
 
-    let snapshot = workspace_snapshot(&client).await;
-    let echo = find_harness(&snapshot.harnesses, "echo");
-    assert_eq!(echo.probe_state, HarnessProbeState::Ready);
+    let echo = wait_for_harness(&client, "echo", |echo| {
+        echo.probe_state == HarnessProbeState::Ready
+    })
+    .await;
     assert_eq!(
         echo.capabilities,
         HarnessCapabilities {
@@ -148,8 +149,13 @@ async fn startup_probe_classifies_missing_auth_and_healthy_harnesses() {
     fixture.configure(&[missing, auth, echo], &env, FAST);
     let (server, client) = fixture.start().await;
 
-    let snapshot = workspace_snapshot(&client).await;
-    let missing = find_harness(&snapshot.harnesses, "missing");
+    let settled = |harness: &viz_protocol::HarnessInfo| {
+        !matches!(
+            harness.probe_state,
+            HarnessProbeState::Probing | HarnessProbeState::Unprobed
+        )
+    };
+    let missing = wait_for_harness(&client, "missing", settled).await;
     assert!(
         matches!(
             &missing.probe_state,
@@ -159,7 +165,7 @@ async fn startup_probe_classifies_missing_auth_and_healthy_harnesses() {
         "{:?}",
         missing.probe_state
     );
-    let auth = find_harness(&snapshot.harnesses, "auth");
+    let auth = wait_for_harness(&client, "auth", settled).await;
     assert!(
         matches!(
             &auth.probe_state,
@@ -169,7 +175,7 @@ async fn startup_probe_classifies_missing_auth_and_healthy_harnesses() {
         "{:?}",
         auth.probe_state
     );
-    let echo = find_harness(&snapshot.harnesses, "echo");
+    let echo = wait_for_harness(&client, "echo", settled).await;
     assert_eq!(echo.probe_state, HarnessProbeState::Ready);
     assert_ne!(echo.options.len(), 0);
     server.shutdown().await;
@@ -197,7 +203,6 @@ async fn lazy_targeted_thinking_discovery_is_single_flight_and_restores_model() 
         &[echo],
         &env,
         Timing {
-            boot_grace_ms: 2_000,
             harness_wait_ms: 2_000,
             probe_settle_ms: 20,
         },
@@ -300,7 +305,6 @@ async fn slow_startup_probe_admits_after_discovery_and_bounds_waits() {
         &[echo],
         &env,
         Timing {
-            boot_grace_ms: 50,
             harness_wait_ms: 2_000,
             probe_settle_ms: 20,
         },
@@ -315,7 +319,7 @@ async fn slow_startup_probe_admits_after_discovery_and_bounds_waits() {
             find_harness(&initial.harnesses, "echo").probe_state,
             HarnessProbeState::Probing
         ),
-        "boot grace returned while the probe is gated: {:?}",
+        "startup returned while the probe is gated: {:?}",
         find_harness(&initial.harnesses, "echo").probe_state
     );
 
@@ -366,7 +370,6 @@ async fn slow_startup_probe_admits_after_discovery_and_bounds_waits() {
         &[echo],
         &env,
         Timing {
-            boot_grace_ms: 20,
             harness_wait_ms: 100,
             probe_settle_ms: 20,
         },
@@ -823,7 +826,6 @@ async fn slow_probing_bot_home_is_created_without_waiting_for_probe() {
         &[echo],
         &env,
         Timing {
-            boot_grace_ms: 100,
             harness_wait_ms: 5_000,
             probe_settle_ms: 20,
         },
@@ -834,7 +836,7 @@ async fn slow_probing_bot_home_is_created_without_waiting_for_probe() {
 
     let server = tokio::time::timeout(Duration::from_secs(1), fixture.start_server())
         .await
-        .expect("bot startup stays inside the boot grace budget");
+        .expect("bot startup does not wait for probes");
     let client = fixture.connect().await;
     let snapshot = workspace_snapshot(&client).await;
     assert_eq!(
@@ -876,7 +878,6 @@ async fn bot_home_is_created_synchronously_and_first_turn_validates_settings() {
         &[echo],
         &env,
         Timing {
-            boot_grace_ms: 300,
             harness_wait_ms: 2_000,
             probe_settle_ms: 200,
         },
@@ -986,7 +987,6 @@ async fn malformed_bot_schedules_fail_startup_without_creating_homes() {
             &[echo],
             &env,
             Timing {
-                boot_grace_ms: 100,
                 harness_wait_ms: 5_000,
                 probe_settle_ms: 20,
             },

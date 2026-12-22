@@ -13,8 +13,8 @@ use uuid::Uuid;
 use viz_config::{Component, Endpoint, Environment};
 use viz_protocol::{
     AttachmentInput, ChildSummary, Method, QuestionAnswer, RequestId, RpcError, SendOutcome,
-    ThreadId, ThreadRef, ThreadSettings, ThreadStatus, TurnId, TurnOrigin, WaitOutcome,
-    WorktreeMode, methods,
+    ThreadId, ThreadRef, ThreadSettings, ThreadStatus, TurnId, TurnOrigin, TurnOutcome,
+    WaitOutcome, WorktreeMode, methods,
 };
 use viz_rpc::Client;
 
@@ -112,7 +112,7 @@ impl Agents {
             return Err(RpcError::invalid_input("subagent prompt must not be empty"));
         }
         if let Some(key) = spawn.dedup_key.clone() {
-            let reservation = match self
+            let _reservation = match self
                 .threads
                 .reserve_spawn(spawn.parent_id.clone(), key)
                 .await?
@@ -120,7 +120,6 @@ impl Agents {
                 SpawnAdmission::Existing(link) => return self.link_summary(link).await,
                 SpawnAdmission::Reserved(reservation) => reservation,
             };
-            let _reservation = reservation;
             return self.spawn_ready(spawn).await;
         }
         self.spawn_ready(spawn).await
@@ -511,16 +510,22 @@ impl Agents {
             timeout_ms: None,
         };
         let outcome = self.peer_call(&link.child.env, request, None).await?;
-        let WaitOutcome::Completed {
-            status,
-            answer,
-            error,
-        } = outcome
-        else {
-            return Err(RpcError::internal(format!(
-                "environment {} ended an untimed turn wait without a terminal outcome",
-                link.child.env
-            )));
+        let (status, answer, error) = match outcome {
+            WaitOutcome::Completed {
+                status,
+                answer,
+                error,
+            } => (status, answer, error),
+            WaitOutcome::Discarded { error } => error
+                .map_or((TurnOutcome::Cancelled, None, None), |error| {
+                    (TurnOutcome::Failed, None, Some(error))
+                }),
+            WaitOutcome::WaitingQuestion { .. } | WaitOutcome::Timeout => {
+                return Err(RpcError::internal(format!(
+                    "environment {} ended an untimed turn wait without a terminal outcome",
+                    link.child.env
+                )));
+            }
         };
         let _recorded = self
             .threads

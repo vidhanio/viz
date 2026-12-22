@@ -129,7 +129,6 @@ impl Server {
         let processes = ProcessTracker::new();
         let (workspace, _) = broadcast::channel(WORKSPACE_CAPACITY);
         let timing = CatalogTiming {
-            boot_grace: Duration::from_millis(settings.boot_grace_ms),
             admission_wait: Duration::from_millis(settings.harness_wait_ms),
             probe_settle: Duration::from_millis(settings.probe_settle_ms),
         };
@@ -149,7 +148,6 @@ impl Server {
         let cleanup_tasks = tasks.clone();
         let cleanup_processes = processes.clone();
         let started: Result<Self, ServeError> = async move {
-            catalog.wait_for_startup(timing.boot_grace).await;
             let store = Store::open(state_dir.join("viz.sqlite")).await?;
             let interrupted = store.mark_running_interrupted().await?;
             if interrupted > 0 {
@@ -163,7 +161,8 @@ impl Server {
                 })?;
             worktrees.sweep(&store.list_threads().await?).await;
             let (bus, lifecycle) = ThreadBus::new();
-            let (bots, discord_replies) = Bots::open(config, &state, store.clone()).await?;
+            let (bots, discord_replies) =
+                Bots::open(config, &state, store.clone(), &harnesses).await?;
             let threads = Threads::new(
                 store.clone(),
                 ThreadsConfig {

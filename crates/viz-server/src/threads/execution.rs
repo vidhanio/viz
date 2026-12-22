@@ -586,7 +586,7 @@ impl Actor {
             if let Some(error) = merge_error {
                 let message = format!("could not merge undispatched prompt: {error}");
                 if let Some(queued) = pending.take() {
-                    self.discard_pending_steer(&queued);
+                    self.fail_pending_steer(&queued, message.clone());
                 }
                 self.emit(viz_protocol::ThreadEvent::Notice {
                     level: NoticeLevel::Error,
@@ -641,7 +641,7 @@ impl Actor {
                 let message = format!("could not finish turn: {error}");
                 drop(harness);
                 if let Some(pending) = pending {
-                    self.discard_pending_steer(&pending);
+                    self.fail_pending_steer(&pending, message.clone());
                 }
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 self.options.clear();
@@ -679,28 +679,38 @@ impl Actor {
     }
 
     pub(super) fn discard_pending_steer(&mut self, pending: &PendingSteer) {
-        self.resolve_discarded(pending.turn_id.clone());
+        self.resolve_discarded(pending.turn_id.clone(), None);
     }
 
-    pub(super) fn resolve_discarded(&mut self, turn_id: TurnId) {
-        let outcome = viz_protocol::WaitOutcome::Discarded;
+    pub(super) fn fail_pending_steer(&mut self, pending: &PendingSteer, error: String) {
+        self.resolve_discarded(pending.turn_id.clone(), Some(error));
+    }
+
+    pub(super) fn resolve_discarded(&mut self, turn_id: TurnId, error: Option<String>) {
+        let outcome = viz_protocol::WaitOutcome::Discarded {
+            error: error.clone(),
+        };
         self.waiters.resolve_turn(&turn_id, &outcome);
-        self.remember_discarded(turn_id);
+        self.remember_discarded(turn_id, error);
     }
 
-    pub(super) fn remember_discarded(&mut self, turn_id: TurnId) {
+    pub(super) fn remember_discarded(&mut self, turn_id: TurnId, error: Option<String>) {
         self.forget_discarded(&turn_id);
         if self.discarded_turns.len() == super::DISCARDED_TURN_CAP {
             let _evicted = self.discarded_turns.pop_front();
         }
-        self.discarded_turns.push_back(turn_id);
+        self.discarded_turns.push_back((turn_id, error));
     }
 
     pub(super) fn forget_discarded(&mut self, turn_id: &TurnId) {
-        self.discarded_turns.retain(|id| id != turn_id);
+        self.discarded_turns.retain(|(id, _)| id != turn_id);
     }
 
-    pub(super) fn was_discarded(&self, turn_id: &TurnId) -> bool {
-        self.discarded_turns.iter().any(|id| id == turn_id)
+    pub(super) fn discarded_outcome(&self, turn_id: &TurnId) -> Option<viz_protocol::WaitOutcome> {
+        self.discarded_turns.iter().find_map(|(id, error)| {
+            (id == turn_id).then(|| viz_protocol::WaitOutcome::Discarded {
+                error: error.clone(),
+            })
+        })
     }
 }

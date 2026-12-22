@@ -888,6 +888,43 @@ async fn unavailable_new_bot_home_is_created_and_first_turn_validates_settings()
 }
 
 #[tokio::test]
+async fn unknown_bot_harness_fails_startup_without_creating_home() {
+    let extra = format!("{}[bots.typo]\nharness = \"ehco\"\n", echo_harness(""));
+    let daemon = Daemon::new(&extra);
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        viz_server::Server::start(Some(&daemon.config)),
+    )
+    .await
+    .expect("unknown bot harness fails startup promptly")
+    .expect_err("unknown bot harness must fail startup");
+    let message = error.to_string();
+    assert!(
+        message.contains("typo") && message.contains("ehco"),
+        "{message}"
+    );
+    assert!(
+        !daemon.state.join("bots/typo").exists(),
+        "no bot home directory is created for an unknown harness"
+    );
+    let database = daemon.state.join("test/viz.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+        .await
+        .expect("open database");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "black-box test verifies an unknown bot harness creates no persisted home row"
+    )]
+    let count: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM threads WHERE bot = ?")
+        .bind("typo")
+        .fetch_one(&pool)
+        .await
+        .expect("count bot home threads");
+    pool.close().await;
+    assert_eq!(count, 0, "no stuck bot home thread row is persisted");
+}
+
+#[tokio::test]
 async fn existing_bot_home_is_kept_when_declaration_is_unavailable() {
     let initial = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
     let daemon = Daemon::new(&initial);
@@ -985,10 +1022,13 @@ async fn steered_child_failure_notifies_parent_with_failed_task_result() {
     .await;
     fs::write(&gate, "go").expect("release child tool");
     let steer_outcome = wait_turn(&client, &child_id, &steer_id, 20_000).await;
-    assert_eq!(
-        steer_outcome,
-        WaitOutcome::Discarded,
-        "pending child steer never materialized as a turn"
+    assert!(
+        matches!(
+            &steer_outcome,
+            WaitOutcome::Discarded { error: Some(message) }
+                if message.contains("authentication")
+        ),
+        "pending child steer failure preserves its error: {steer_outcome:?}"
     );
 
     wait_until(Duration::from_secs(10), || {

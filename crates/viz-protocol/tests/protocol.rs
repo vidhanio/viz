@@ -791,7 +791,12 @@ fn all_requests_responses_and_events_roundtrip() {
             outcome: WaitOutcome::Timeout,
         },
         Response::Wait {
-            outcome: WaitOutcome::Discarded,
+            outcome: WaitOutcome::Discarded { error: None },
+        },
+        Response::Wait {
+            outcome: WaitOutcome::Discarded {
+                error: Some("settings failed".to_owned()),
+            },
         },
         Response::Child(child.clone()),
         Response::Children {

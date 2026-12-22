@@ -25,13 +25,9 @@ mod resolve;
 )]
 type SyncMutex<T> = std::sync::Mutex<T>;
 
-/// Timings that bound startup probing, admission waits, and late-update
-/// collection.
+/// Timings that bound admission waits and late-update collection.
 #[derive(Debug, Clone, Copy)]
 pub struct CatalogTiming {
-    /// How long `Server::start` waits for initial probes before signaling
-    /// readiness.
-    pub boot_grace: Duration,
     /// How long an admission request waits for a probing harness.
     pub admission_wait: Duration,
     /// Maximum late-update settle window after `session/new`.
@@ -41,7 +37,6 @@ pub struct CatalogTiming {
 impl Default for CatalogTiming {
     fn default() -> Self {
         Self {
-            boot_grace: Duration::from_secs(3),
             admission_wait: Duration::from_secs(10),
             probe_settle: Duration::from_secs(2),
         }
@@ -290,7 +285,6 @@ async fn wait_probe(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-type ProbeDone = watch::Receiver<bool>;
 type ThinkingFlight = Result<ThinkingProbe, viz_acp::ProbeError>;
 type ThinkingSender = watch::Sender<Option<ThinkingFlight>>;
 type ThinkingReceiver = watch::Receiver<Option<ThinkingFlight>>;
@@ -325,7 +319,6 @@ struct CatalogInner {
     timing: CatalogTiming,
     cancel: CancellationToken,
     tasks: TaskTracker,
-    startup: SyncMutex<Option<ProbeDone>>,
     thinking: SyncMutex<ThinkingFlights>,
 }
 
@@ -395,7 +388,6 @@ impl HarnessCatalog {
                 timing,
                 cancel,
                 tasks,
-                startup: SyncMutex::new(None),
                 thinking: SyncMutex::new(HashMap::new()),
             }),
         }

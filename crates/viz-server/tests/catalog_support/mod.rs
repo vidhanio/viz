@@ -22,18 +22,12 @@ use viz_testkit::{HarnessConfig, NamedHarness, SandboxDir, mock_acp_binary};
 use crate::common::{harness_env, rpc_ok};
 
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "all three timing knobs are expressed in milliseconds"
-)]
 pub struct Timing {
-    pub boot_grace_ms: u64,
     pub harness_wait_ms: u64,
     pub probe_settle_ms: u64,
 }
 
 pub const FAST: Timing = Timing {
-    boot_grace_ms: 1_000,
     harness_wait_ms: 1_000,
     probe_settle_ms: 20,
 };
@@ -79,10 +73,9 @@ impl Fixture {
     pub fn configure(&self, harnesses: &[NamedHarness], env_blocks: &str, timing: Timing) {
         let mut text = format!(
             "[server]\nenvironment = \"test\"\nsocket = {:?}\nstate_dir = {:?}\n\
-             boot_grace_ms = {}\nharness_wait_ms = {}\nprobe_settle_ms = {}\n",
+             harness_wait_ms = {}\nprobe_settle_ms = {}\n",
             self.socket.to_string_lossy(),
             self.state.to_string_lossy(),
-            timing.boot_grace_ms,
             timing.harness_wait_ms,
             timing.probe_settle_ms,
         );
@@ -166,6 +159,26 @@ pub fn find_harness<'a>(harnesses: &'a [HarnessInfo], id: &str) -> &'a HarnessIn
         .iter()
         .find(|harness| harness.id == id)
         .unwrap_or_else(|| panic!("harness {id} missing: {harnesses:?}"))
+}
+
+pub async fn wait_for_harness(
+    client: &Client,
+    id: &str,
+    mut done: impl FnMut(&HarnessInfo) -> bool,
+) -> HarnessInfo {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = workspace_snapshot(client).await;
+        let harness = find_harness(&snapshot.harnesses, id);
+        if done(harness) {
+            return harness.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "harness {id} did not reach the expected state: {harness:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 pub fn launch_request(

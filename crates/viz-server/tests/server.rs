@@ -526,7 +526,7 @@ async fn thread_update_move_steer_stop_and_delete() {
     };
     assert_eq!(
         outcome,
-        WaitOutcome::Discarded,
+        WaitOutcome::Discarded { error: None },
         "pending steer that never persisted a turn is discarded on stop"
     );
     assert_eq!(

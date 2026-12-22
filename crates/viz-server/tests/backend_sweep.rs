@@ -6,8 +6,8 @@ mod common;
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
 use catalog_support::{
-    FAST, Fixture, find_harness, launch_ok, launch_request, model_log_lines, wait_for_log_line,
-    workspace_snapshot,
+    FAST, Fixture, find_harness, launch_ok, launch_request, model_log_lines, wait_for_harness,
+    wait_for_log_line, workspace_snapshot,
 };
 use common::{
     Daemon, call, completed_answer_from, echo_harness, entries, launch, rpc_err, send_turn,
@@ -184,11 +184,10 @@ async fn background_refresh_serves_last_known_state() {
         fixture.gated_script_harness("echo", "Script fixture", &spawn_log, &gate, &release, &down);
     fixture.configure(&[harness], "", FAST);
     let (server, client) = fixture.start().await;
-    let ready = workspace_snapshot(&client).await;
-    assert_eq!(
-        find_harness(&ready.harnesses, "echo").probe_state,
-        viz_protocol::HarnessProbeState::Ready
-    );
+    let _ready = wait_for_harness(&client, "echo", |harness| {
+        harness.probe_state == viz_protocol::HarnessProbeState::Ready
+    })
+    .await;
     let initial_spawns = model_log_lines(&spawn_log).len();
     fs::write(&gate, "hold").expect("hold refresh probe");
     let refresh_client = client.clone();

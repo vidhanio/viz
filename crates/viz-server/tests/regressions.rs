@@ -1681,6 +1681,144 @@ async fn stalled_bot_home_commit_does_not_block_pending_steer() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one peer subagent steer failure workflow reads in order"
+)]
+async fn peer_pending_steer_failure_notifies_parent_and_wakes_it() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let needs_auth = secret_file(&scratch.path().join("needs-auth"), "0");
+    let peer = Daemon::new(&format!(
+        "{}\n[server.harnesses.echo.env]\n{}\n",
+        harness_toml("echo"),
+        secret_entry("VIZ_MOCK_ACP_NEEDS_AUTH", &needs_auth),
+    ));
+    let (peer_server, peer_client) = peer.start().await;
+    let endpoint =
+        serde_json::to_string(&format!("unix:{}", peer.socket.display())).expect("json endpoint");
+    let parent = Daemon::new(&format!(
+        "{}[environments.peer]\nendpoint = {endpoint}\n\n[bots.keeper]\nharness = \"echo\"\n",
+        harness_toml("echo"),
+    ));
+    let (server, client) = parent.start().await;
+    let Response::WorkspaceSnapshot(snapshot) = rpc_ok(
+        &client,
+        Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+    )
+    .await
+    else {
+        panic!("expected snapshot");
+    };
+    let home = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "keeper")
+        .expect("keeper")
+        .home_thread
+        .clone();
+    let gate = parent.root.join("peer-steer-gate");
+    let gate_text = gate.display().to_string();
+    let Response::Child(child) = rpc_ok(
+        &client,
+        Request::AgentSpawn(methods::AgentSpawn {
+            parent_id: home.clone(),
+            prompt: format!("steer-tool {gate_text}"),
+            title: Some("Peer Steer".to_owned()),
+            env: Some("peer".to_owned()),
+            worktree: viz_protocol::WorktreeMode::Inherit,
+            harness: Some("echo".to_owned()),
+            settings: ThreadSettings::default(),
+            dedup_key: None,
+        }),
+    )
+    .await
+    else {
+        panic!("expected peer child");
+    };
+    let child_id = child.child.thread_id.clone();
+    wait_for_file_async(&PathBuf::from(format!("{gate_text}.tool_open"))).await;
+    let steering = rpc_ok(
+        &client,
+        Request::AgentSend(methods::AgentSend {
+            child: child.child.clone(),
+            text: "pending peer steer".to_owned(),
+            attachments: Vec::new(),
+        }),
+    )
+    .await;
+    let Response::Send(SendOutcome::Steering { .. }) = steering else {
+        panic!("expected peer steer response: {steering:?}");
+    };
+
+    fs::write(&needs_auth, "1").expect("require auth on peer");
+    rpc_ok(
+        &peer_client,
+        Request::HarnessesRefresh(methods::HarnessesRefresh),
+    )
+    .await;
+    fs::write(&gate, "go").expect("release peer tool");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let Response::Entries(page) = rpc_ok(
+            &client,
+            Request::ThreadEntries(methods::ThreadEntries {
+                id: home.clone(),
+                cursor: EntryCursor::Latest,
+                limit: Some(200),
+            }),
+        )
+        .await
+        else {
+            panic!("expected entries");
+        };
+        let failure = page.entries.iter().find_map(|entry| match &entry.data {
+            EntryData::TaskResult {
+                child,
+                title,
+                status,
+                summary,
+            } if child.thread_id == child_id && *status == viz_protocol::TurnOutcome::Failed => {
+                Some((title.clone(), summary.clone()))
+            }
+            _ => None,
+        });
+        let wakeup = page.entries.iter().any(|entry| {
+            matches!(
+                &entry.data,
+                EntryData::Prompt { text, .. }
+                    if text.contains("Peer Steer") && text.contains("failed")
+            )
+        });
+        let answered = page.entries.iter().any(|entry| {
+            matches!(
+                &entry.data,
+                EntryData::Text { text }
+                    if text.contains("Peer Steer") && text.contains("failed")
+            )
+        });
+        if let Some((title, summary)) = failure
+            && wakeup
+            && answered
+        {
+            assert_eq!(title, "Peer Steer");
+            assert!(
+                summary.contains("authentication"),
+                "failed child summary preserves the steer error: {summary}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer steer failure did not notify and wake the parent"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.shutdown().await;
+    peer_server.shutdown().await;
+}
+
 fn init_stalled_home(home: &Path, gate: &Path, started: &Path, filter: &Path) {
     for args in [
         vec![

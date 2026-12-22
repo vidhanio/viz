@@ -121,8 +121,8 @@ impl Actor {
         {
             Ok(TurnWait::Finished(outcome)) => deliver(reply, Ok(outcome)),
             Ok(TurnWait::Missing) => {
-                if self.was_discarded(&turn_id) {
-                    deliver(reply, Ok(WaitOutcome::Discarded));
+                if let Some(outcome) = self.discarded_outcome(&turn_id) {
+                    deliver(reply, Ok(outcome));
                 } else {
                     deliver(reply, Err(StoreError::NoTurn(turn_id).into()));
                 }

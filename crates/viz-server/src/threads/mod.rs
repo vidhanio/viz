@@ -306,7 +306,7 @@ struct Actor {
     waiters: Waiters,
     pending_turn_ids: PendingTurnIds,
     pending_child: Option<Vec<String>>,
-    discarded_turns: VecDeque<TurnId>,
+    discarded_turns: VecDeque<(TurnId, Option<String>)>,
     idle_deadline: Option<Instant>,
     last_turn: Option<TurnOutcome>,
     status: ThreadStatus,
@@ -432,9 +432,9 @@ impl Threads {
             .ok_or_else(|| StoreError::Invalid(format!("thread {thread_id} is not a subagent")))?;
         let (last_answer, error) = match self.store.last_outcome(thread_id.clone()).await? {
             WaitOutcome::Completed { answer, error, .. } => (answer, error),
-            WaitOutcome::WaitingQuestion { .. } | WaitOutcome::Timeout | WaitOutcome::Discarded => {
-                (None, None)
-            }
+            WaitOutcome::WaitingQuestion { .. }
+            | WaitOutcome::Timeout
+            | WaitOutcome::Discarded { .. } => (None, None),
         };
         let title = if detail.summary.title.trim().is_empty() {
             "Subagent".to_owned()
@@ -460,8 +460,8 @@ impl Threads {
             .await
     }
 
-    /// Reserves a keyed-spawn slot in the parent actor after checking the
-    /// durable link. The returned token owns the reservation lifetime.
+    /// Reserves a keyed-spawn slot and checks the durable link. The returned
+    /// reservation owns the in-flight slot lifetime.
     ///
     /// # Errors
     /// Returns [`ThreadsError::Conflict`] while the same key is in flight.
@@ -470,14 +470,12 @@ impl Threads {
         parent_id: ThreadId,
         key: String,
     ) -> ThreadResult<SpawnAdmission> {
-        if let Some(link) = self
-            .store
-            .find_child_by_key(parent_id.clone(), &key)
-            .await?
-        {
+        let reservation = self
+            .pending_spawns
+            .reserve(parent_id.clone(), key.clone())?;
+        if let Some(link) = self.store.find_child_by_key(parent_id, &key).await? {
             return Ok(SpawnAdmission::Existing(link));
         }
-        let reservation = self.pending_spawns.reserve(parent_id, key)?;
         Ok(SpawnAdmission::Reserved(reservation))
     }
 

@@ -92,7 +92,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 Ok(WaitOutcome::WaitingQuestion { .. } | WaitOutcome::Timeout) => {
                     (SteerResolution::Undecided, false)
                 }
-                Ok(WaitOutcome::Discarded) => (SteerResolution::Discarded, false),
+                Ok(WaitOutcome::Discarded { .. }) => (SteerResolution::Discarded, false),
                 Err(error) => (
                     SteerResolution::Undecided,
                     steer_error_rewatch(&fleet, &key, &error),
