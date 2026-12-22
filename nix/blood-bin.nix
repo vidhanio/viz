@@ -46,6 +46,12 @@ buildFHSEnv {
     (lib.getLib pkgs.llvmPackages.libllvm)
   ];
 
+  # Blood takes the first `clang` on PATH and calls lld itself, which only finds
+  # the C runtime through this environment's clang, not a surrounding dev shell's.
+  profile = ''
+    export BLOOD_CC="''${BLOOD_CC:-/usr/bin/clang}"
+  '';
+
   # Programs started by `blood run` and `blood test` should see the host's processes.
   unshareIpc = false;
   unsharePid = false;

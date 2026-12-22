@@ -1,0 +1,49 @@
+/// The `viz` program.
+namespace viz
+
+priv const VERSION: str = "0.2.0"
+
+/// Run one turn of a harness and print what it does.
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(short: "C", value_name: "DIR", default: ".", help: "Work in DIR")
+    dir: str
+    @cli.Command(positional: true, help: "What to ask")
+    prompt: str
+    @cli.Command(positional: true, help: "The harness command, after --")
+    harness: Vec<str>
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Cli>("viz", VERSION, std.os.args())?
+        let commands = std.sync.Channel.new<viz.run.Command>(8)
+        defer std.sync.Channel.release(move commands)
+        let spec = viz.run.Spec { argv: args.harness, cwd: std.path.resolve(args.dir)?, origin: .New, prompt: args.prompt }
+        let reason = viz.run.run(spec, commands) { event => print(event) }?
+        if reason == "end_turn" { 0 } else { std.sys.Stdio.eprintln("viz: stopped: $reason"); 1 }
+    } catch {
+        std.sys.IoError { kind, path } => report("$path: ${kind.message()}")
+        viz.acp.Error.Refused { method, message } => report("harness refused $method: $message")
+        viz.acp.Error.Protocol { message } => report("harness broke the protocol: $message")
+        viz.acp.Error.Busy => report("harness is busy")
+        viz.run.Exited {} => report("harness exited before finishing")
+        usage => cli.report(usage)
+    }
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("viz: $message")
+    1
+}
+
+/// Prints one event. Questions wait for the daemon and its clients to exist.
+priv fn print(event: viz.acp.Event) needs { std.sys.Stdio } {
+    let text = match event {
+        .Text(text) => text.clone()
+        .Tool { title: .Some(title), .. } => "\n[$title]\n"
+        .Plan(steps) => std.text.join(["\n- ${step.content} (${step.status})" for step in steps], "")
+        _ => ""
+    }
+    let _ = std.sys.Stdio.write_out(text) ?? ()
+}

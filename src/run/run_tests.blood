@@ -1,0 +1,84 @@
+namespace viz.run
+
+/// Answers the handshake as session `s`, then runs `$1` in the shell with the prompt in `$prompt`.
+priv const HARNESS: str = r#"
+read -r _; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+read -r prompt
+say() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$1"; }
+end() { printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"%s"}}\n' "$1"; }
+eval "$1"
+"#
+
+priv fn harness(script: str) -> Spec {
+    Spec { argv: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], cwd: "/", origin: .New, prompt: "go" }
+}
+
+/// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
+priv fn play(script: str, cancel_on: str) -> (str, Vec<str>) needs { std.sys.Process } fails { viz.acp.Error, std.sys.IoError, Exited } {
+    let commands = std.sync.Channel.new<Command>(8)
+    defer std.sync.Channel.release(move commands)
+    let said: Vec<str> = []
+    let reason = run(harness(script), commands) { event =>
+        if event is .Text(text) {
+            if text == cancel_on { let _ = commands.try_send(.Cancel) }
+            said.push(text.clone())
+        }
+    }?
+    (reason, said)
+}
+
+/// Whether `pid` disappears within `tries` waits of 10 ms; init reaps an orphan a moment after it dies.
+priv fn is_gone_within(pid: u64, tries: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..tries {
+        let alive = try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false }
+        if !alive { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "a turn delivers its events in order and returns why it ended" {
+    provide { std.sys.Host } {
+        let (reason, said) = play(r#"say one; say two; end end_turn"#, "")?
+        assert reason == "end_turn"
+        assert said == ["one", "two"]
+    }
+}
+
+test "a line split across writes is read whole" {
+    provide { std.sys.Host } {
+        let (_, said) = play(r#"say split | { IFS= read -r l; printf %.40s "$l"; sleep 0.1; printf '%s\n' "$(printf %s "$l" | cut -c41-)"; }; end end_turn"#, "")?
+        assert said == ["split"]
+    }
+}
+
+test "cancelling a running turn reaches the harness" {
+    provide { std.sys.Host } {
+        let (reason, _) = play(r#"say started; read -r next; case $next in *session/cancel*) end cancelled;; *) end wrong;; esac"#, "started")?
+        assert reason == "cancelled"
+    }
+}
+
+test "a harness that dies mid-turn is reported" {
+    provide { std.sys.Host } {
+        let exited = try { let _ = play(r#"say bye; exit 3"#, "")?; false } catch { Exited {} => true, _ => ? }
+        assert exited
+    }
+}
+
+test "a flood of output arrives complete" {
+    provide { std.sys.Host } {
+        let (_, said) = play(r#"i=0; while [ $i -lt 5000 ]; do say $i; i=$((i+1)); done; end end_turn"#, "")?
+        assert said.len() == 5000
+        assert said[4999] == "4999"
+    }
+}
+
+test "ending a turn kills what the harness left running" {
+    provide { std.sys.Host } {
+        let (_, said) = play(r#"sleep 300 >/dev/null 2>&1 & say $!; end end_turn"#, "")?
+        let pid = std.num.parse_u64(said[0])?
+        assert is_gone_within(pid, 100)
+    }
+}

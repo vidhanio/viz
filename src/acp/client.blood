@@ -1,0 +1,215 @@
+/// An ACP client without I/O: feed it lines from the harness, send what `take_output` returns.
+namespace viz.acp
+
+/// Something the harness did, in the order it did it.
+@derive(Eq, Show)
+pub enum Event {
+    Ready { session: str }
+    Text(str)
+    Thought(str)
+    /// A tool call started or changed. Absent fields keep their earlier value.
+    Tool { id: str, title: Option<str>, status: Option<str> }
+    Plan(Vec<PlanStep>)
+    Form { id: jsonrpc.Id, message: str, schema: str }
+    Permission { id: jsonrpc.Id, title: str, choices: Vec<Choice> }
+    Ended { reason: str }
+}
+
+/// Why a session cannot continue.
+@derive(Eq, Show)
+pub enum Error {
+    /// The harness broke the protocol.
+    Protocol { message: str }
+    /// The harness refused a request.
+    Refused { method: str, message: str }
+    /// A prompt was sent while the session was not idle.
+    Busy
+}
+
+/// How a session begins.
+@derive(Eq)
+pub enum Origin { New, Resume(str) }
+
+/// The one request the client is waiting on, if any.
+@derive(Copy, Eq)
+priv enum Phase { Initializing, Creating, Loading, Idle, Prompting }
+
+pub struct Client {
+    priv phase: Phase
+    priv request: i64 = 1
+    priv session: str = ""
+    priv cwd: str
+    priv origin: Origin
+    priv out: std.bytes.Bytes
+}
+
+/// Starts a session in `cwd`. The first output is the handshake.
+pub fn Client.new(cwd: str, move origin: Origin) -> Client fails { Error } {
+    let c = Client { phase: .Initializing, cwd: cwd.clone(), origin, out: std.bytes.Bytes.new() }
+    let params = InitializeParams {
+        protocol_version: 1
+        client_capabilities: ClientCapabilities { elicitation: Elicitation { form: FormCapability {} } }
+    }
+    send(mut c, "initialize", params)?
+    c
+}
+
+/// Hands over the bytes to write to the harness, leaving none behind.
+pub fn Client.take_output(mut c: Client) -> std.bytes.Bytes {
+    std.mem.replace(mut c.out, std.bytes.Bytes.new())
+}
+
+/// Starts a turn. Only an idle session takes one.
+pub fn Client.prompt(mut c: Client, text: str) fails { Error } {
+    if !(c.phase is .Idle) { fail .Busy }
+    c.phase = .Prompting
+    let params = PromptParams { session_id: c.session.clone(), prompt: [Content { kind: "text", text: text.clone() }] }
+    send(mut c, "session/prompt", params)?
+}
+
+/// Asks the harness to stop the running turn. It still answers with `Ended`.
+pub fn Client.cancel(mut c: Client) fails { Error } {
+    if !(c.phase is .Prompting) { return }
+    jsonrpc.encode_notification_typed_into("session/cancel", CancelParams { session_id: c.session.clone() }, mut c.out) catch {
+        jsonrpc.Error { message, .. } => fail .Protocol { message }
+    }
+    c.out.push_byte('\n')
+}
+
+/// Answers a permission request; no choice declines it.
+pub fn Client.choose(mut c: Client, id: jsonrpc.Id, choice: Option<str>) {
+    let outcome = match choice {
+        .Some(option) => PermissionOutcome.Selected { option_id: option.clone() }
+        .None => PermissionOutcome.Cancelled
+    }
+    jsonrpc.encode_result_into(id, PermissionResult { outcome }, mut c.out)
+    c.out.push_byte('\n')
+}
+
+/// Answers a form with a JSON object; no content declines it.
+pub fn Client.submit(mut c: Client, id: jsonrpc.Id, content: Option<str>) {
+    let result = match content {
+        .Some(json) => FormResult { action: "accept", content: json.clone() }
+        .None => FormResult { action: "decline" }
+    }
+    jsonrpc.encode_result_into(id, result, mut c.out)
+    c.out.push_byte('\n')
+}
+
+/// Reads one line from the harness and answers the event it caused, if viz cares about it.
+pub fn Client.receive(mut c: Client, line: [u8]) -> Option<Event> fails { Error } {
+    let message = jsonrpc.parse_message_bytes(line) catch {
+        jsonrpc.Error { message, .. } => fail .Protocol { message }
+    }
+    match message {
+        .Notification(note) => {
+            // Loading a session replays its history, which viz already has.
+            if note.method != "session/update" || c.phase is .Loading { return .None }
+            update(note.params ?? "null")?
+        }
+        .Request(request) => ask(mut c, request)?
+        .Response(response) => settle(mut c, response)?
+    }
+}
+
+priv fn send<P: std.Json>(mut c: Client, method: str, params: P) fails { Error } {
+    jsonrpc.encode_request_typed_into(jsonrpc.Id.int(c.request), method, params, mut c.out) catch {
+        jsonrpc.Error { message, .. } => fail .Protocol { message }
+    }
+    c.out.push_byte('\n')
+}
+
+priv fn read<T: std.Json>(json: str) -> T fails { Error } {
+    std.json.decode<T>(json) catch {
+        std.json.Bad { field, expected, .. } => fail .Protocol { message: "expected $expected in ${field ?? "message"}" }
+    }
+}
+
+priv fn method_of(phase: Phase) -> str {
+    match phase {
+        .Initializing => "initialize"
+        .Creating => "session/new"
+        .Loading => "session/load"
+        .Idle => ""
+        .Prompting => "session/prompt"
+    }
+}
+
+/// Moves on once the harness answers the request the client was waiting on.
+priv fn settle(mut c: Client, response: jsonrpc.Response) -> Option<Event> fails { Error } {
+    if c.phase is .Idle || response.id != jsonrpc.Id.int(c.request) { return .None }
+    let result = match response.outcome {
+        .Result(raw) => raw.clone()
+        .Error(error) => fail .Refused { method: method_of(c.phase), message: error.message.clone() }
+    }
+    c.request += 1
+    match c.phase {
+        .Initializing => {
+            let agent = read<InitializeResult>(result)?
+            open(mut c, agent.agent_capabilities.load_session)?
+            .None
+        }
+        .Creating => {
+            c.session = read<NewSessionResult>(result)?.session_id
+            ready(mut c)
+        }
+        .Loading => ready(mut c)
+        .Prompting => {
+            c.phase = .Idle
+            .Some(.Ended { reason: read<PromptResult>(result)?.stop_reason })
+        }
+        .Idle => .None
+    }
+}
+
+priv fn ready(mut c: Client) -> Option<Event> {
+    c.phase = .Idle
+    .Some(.Ready { session: c.session.clone() })
+}
+
+priv fn open(mut c: Client, can_load: bool) fails { Error } {
+    let cwd = c.cwd.clone()
+    if can_load && c.origin is .Resume(id) {
+        c.session = id.clone()
+        c.phase = .Loading
+        send(mut c, "session/load", LoadSessionParams { session_id: id.clone(), cwd, mcp_servers: [] })?
+    } else {
+        c.phase = .Creating
+        send(mut c, "session/new", NewSessionParams { cwd, mcp_servers: [] })?
+    }
+}
+
+priv fn update(params: str) -> Option<Event> fails { Error } {
+    let body = read<UpdateParams>(params)?.update
+    let kind = read<UpdateKind>(body)?.session_update
+    match kind {
+        "agent_message_chunk" => .Some(.Text(read<Chunk>(body)?.content.text))
+        "agent_thought_chunk" => .Some(.Thought(read<Chunk>(body)?.content.text))
+        "tool_call" | "tool_call_update" => {
+            let ToolFields { tool_call_id, title, status } = read<ToolFields>(body)?
+            .Some(.Tool { id: tool_call_id, title, status })
+        }
+        "plan" => .Some(.Plan(read<PlanFields>(body)?.entries))
+        _ => .None
+    }
+}
+
+/// A request from the harness: a question for the owner, or a method viz does not offer.
+priv fn ask(mut c: Client, request: jsonrpc.Request) -> Option<Event> fails { Error } {
+    let params = request.params ?? "null"
+    match request.method {
+        "elicitation/create" => {
+            let ElicitationParams { message, schema } = read<ElicitationParams>(params)?
+            .Some(.Form { id: request.id.clone(), message, schema })
+        }
+        "session/request_permission" => {
+            let PermissionParams { tool_call, options } = read<PermissionParams>(params)?
+            .Some(.Permission { id: request.id.clone(), title: tool_call.title ?? "Continue?", choices: options })
+        }
+        _ => {
+            jsonrpc.encode_error_into(request.id, jsonrpc.RpcError.new(jsonrpc.ERR_METHOD_NOT_FOUND, "viz does not offer ${request.method}"), mut c.out)
+            c.out.push_byte('\n')
+            .None
+        }
+    }
+}

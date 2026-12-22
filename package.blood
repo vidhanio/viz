@@ -1,0 +1,8 @@
+/// A persistent terminal workspace for coding agents.
+Package {
+    name: "viz"
+    version: "0.2.0"
+    src: "src"
+    entry: "viz.main"
+    deps: [Dep { name: "jsonrpc", source: .Blood, caps: [] }]
+}

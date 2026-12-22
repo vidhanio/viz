@@ -1,0 +1,116 @@
+namespace viz.acp
+
+priv const INITIALIZED: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"auth":{}}}}"#
+
+priv fn feed(mut c: Client, line: str) -> Option<Event> fails { Error } {
+    c.receive(std.bytes.of_str(line))?
+}
+
+priv fn sent(mut c: Client) -> str {
+    c.take_output().to_str() ?? "not utf-8"
+}
+
+/// A client past the handshake, with nothing left to send.
+priv fn idle() -> Client fails { Error } {
+    let c = Client.new("/work", .New)?
+    let _ = feed(mut c, INITIALIZED)?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[]}}"#)?
+    let _ = sent(mut c)
+    c
+}
+
+priv fn updated(body: str) -> Option<Event> fails { Error } {
+    let c = idle()?
+    feed(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$body}}")?
+}
+
+test "a new session shakes hands, opens and becomes ready" {
+    let c = Client.new("/work", .New)?
+    assert sent(mut c).contains("\"method\":\"initialize\"")
+    assert feed(mut c, INITIALIZED)? == .None
+    let open = sent(mut c)
+    assert open.contains("\"method\":\"session/new\"")
+    assert open.contains("\"cwd\":\"/work\"")
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#)? == .Some(.Ready { session: "s1" })
+}
+
+test "resuming loads the session and hides the replayed history" {
+    let c = Client.new("/work", .Resume("old"))?
+    let _ = feed(mut c, INITIALIZED)?
+    assert sent(mut c).contains("\"method\":\"session/load\"")
+    let replay = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before"}}}}"#
+    assert feed(mut c, replay)? == .None
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)? == .Some(.Ready { session: "old" })
+}
+
+test "a turn streams text and ends" {
+    let c = idle()?
+    c.prompt("hi \"there\"")?
+    assert sent(mut c).contains(r#""text":"hi \"there\"""#)
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#)? == .Some(.Ended { reason: "end_turn" })
+    c.prompt("again")?
+}
+
+test "a busy session takes no second prompt" {
+    let c = idle()?
+    c.prompt("one")?
+    let busy = try { c.prompt("two")?; false } catch { Error.Busy => true, _ => ? }
+    assert busy
+}
+
+test "cancelling is a notification, and only during a turn" {
+    let c = idle()?
+    c.cancel()?
+    assert sent(mut c) == ""
+    c.prompt("one")?
+    let _ = sent(mut c)
+    c.cancel()?
+    assert sent(mut c) == "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n"
+}
+
+test "updates become events" {
+    assert updated(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}"#)? == .Some(.Text("yo"))
+    assert updated(r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"echo hi","kind":"execute","rawInput":{"command":"echo hi"}}"#)?
+        == .Some(.Tool { id: "t", title: .Some("echo hi"), status: .None })
+    assert updated(r#"{"sessionUpdate":"plan","entries":[{"content":"ship","priority":"low","status":"pending"}]}"#)?
+        == .Some(.Plan([PlanStep { content: "ship", status: "pending" }]))
+    assert updated(r#"{"sessionUpdate":"something_new","x":1}"#)? == .None
+}
+
+test "a form reaches the owner and its answer goes back under the same id" {
+    let c = idle()?
+    let asked = feed(mut c, r#"{"jsonrpc":"2.0","id":"q1","method":"elicitation/create","params":{"mode":"form","message":"Which color?","requestedSchema":{"type":"object"}}}"#)?
+    let .Some(.Form { id, message, schema }) = asked else { fail Error.Protocol { message: "expected a form" } }
+    assert message == "Which color?"
+    assert schema == "{\"type\":\"object\"}"
+    c.submit(id, .Some("{\"color\":\"red\"}"))
+    assert sent(mut c) == "{\"jsonrpc\":\"2.0\",\"result\":{\"action\":\"accept\",\"content\":{\"color\":\"red\"}},\"id\":\"q1\"}\n"
+    c.submit(id, .None)
+    assert sent(mut c).contains("{\"action\":\"decline\"}")
+}
+
+test "a permission choice is sent as the protocol spells it" {
+    let c = idle()?
+    let asked = feed(mut c, r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t","title":"rm"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}"#)?
+    let .Some(.Permission { id, title, choices }) = asked else { fail Error.Protocol { message: "expected a permission" } }
+    assert title == "rm"
+    c.choose(id, .Some(choices[0].id.clone()))
+    assert sent(mut c).contains(r#"{"outcome":{"outcome":"selected","optionId":"yes"}}"#)
+    c.choose(id, .None)
+    assert sent(mut c).contains(r#"{"outcome":{"outcome":"cancelled"}}"#)
+}
+
+test "an unknown request is refused, not ignored" {
+    let c = idle()?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":4,"method":"fs/read_text_file","params":{}}"#)? == .None
+    assert sent(mut c).contains("-32601")
+}
+
+test "a refused request names the method" {
+    let c = Client.new("/work", .New)?
+    let got = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"log in first"}}"#)?; "" } catch {
+        Error.Refused { method, message } => "$method: $message"
+        _ => ?
+    }
+    assert got == "initialize: log in first"
+}

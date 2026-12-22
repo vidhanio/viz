@@ -1,0 +1,79 @@
+/// One harness process and the turn it is running. Leaving `run` always kills the process group.
+namespace viz.run
+
+/// What the owner can do to a running turn.
+@derive(Eq, Show)
+pub enum Command {
+    Cancel
+    Choose { id: jsonrpc.Id, choice: Option<str> }
+    Submit { id: jsonrpc.Id, content: Option<str> }
+}
+
+/// What to run, and where.
+pub struct Spec {
+    pub argv: Vec<str>
+    pub cwd: str
+    pub origin: viz.acp.Origin
+    pub prompt: str
+}
+
+/// The harness exited before the turn ended.
+@derive(Copy, Eq, Show)
+pub struct Exited {}
+
+/// How long one read waits before the loop looks at `commands` again. `IoChild` lends no
+/// descriptor, so output and commands cannot share one wait.
+priv const READ_SLICE_NS: u64 = 20_000_000
+
+/// Runs one turn, passing each event to `on`, and returns why the harness stopped.
+pub fn run(spec: Spec, commands: std.sync.Channel<Command>, on: viz.acp.Event -> ()) -> str
+    needs { std.sys.Process } fails { viz.acp.Error, std.sys.IoError, Exited }
+{
+    let command = std.sys.argv_command(spec.argv)
+    std.sys.in_dir(mut command, spec.cwd)
+    let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+
+    let client = viz.acp.Client.new(spec.cwd, spec.origin.clone())?
+    let input = std.bytes.Bytes.new()
+    loop {
+        while commands.try_recv() is .Ok(next) { apply(mut client, next)? }
+        child.write_all(client.take_output())?
+        if !read_some(mut child, mut input)? { fail Exited {} }
+        let at: u64 = 0
+        while line_end(input, at) is .Some(end) {
+            let event = client.receive(input.view_range(at, end))?
+            at = end + 1
+            if event is .Some(e) { on(e) }
+            if event is .Some(.Ready { .. }) { client.prompt(spec.prompt)? }
+            if event is .Some(.Ended { reason }) { return reason.clone() }
+        }
+        input.consume(at)
+    }
+}
+
+priv fn apply(mut client: viz.acp.Client, command: Command) fails { viz.acp.Error } {
+    match command {
+        .Cancel => client.cancel()?
+        .Choose { id, choice } => client.choose(id, choice)
+        .Submit { id, content } => client.submit(id, content)
+    }
+}
+
+/// Appends whatever arrives within one slice. False once the harness has closed its output.
+priv fn read_some(mut child: std.sys.IoChild, mut input: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    try { child.read_stdout_within(mut input, READ_SLICE_NS)? > 0 } catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => true
+        _ => ?
+    }
+}
+
+/// Where the line starting at `from` ends, once all of it has arrived.
+priv fn line_end(input: std.bytes.Bytes, from: u64) -> Option<u64> {
+    let all = input.view_of()
+    for i in from..all.len() {
+        if all[i] == '\n' { return .Some(i) }
+    }
+    .None
+}

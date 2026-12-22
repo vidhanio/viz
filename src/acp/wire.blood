@@ -1,0 +1,122 @@
+/// The slice of the Agent Client Protocol viz speaks, as JSON shapes.
+namespace viz.acp
+
+@derive(Copy, std.Json)
+priv struct FormCapability {}
+
+@derive(Copy, std.Json)
+priv struct Elicitation { form: FormCapability }
+
+@derive(Copy, std.Json)
+priv struct ClientCapabilities { elicitation: Elicitation }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitializeParams { protocol_version: u64, client_capabilities: ClientCapabilities }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AgentCapabilities { load_session: bool = false }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitializeResult {
+    protocol_version: u64
+    agent_capabilities: AgentCapabilities = AgentCapabilities {}
+}
+
+@derive(Copy, std.Json)
+priv struct McpServer {}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NewSessionParams { cwd: str, mcp_servers: Vec<McpServer> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LoadSessionParams { session_id: str, cwd: str, mcp_servers: Vec<McpServer> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NewSessionResult { session_id: str }
+
+/// A text block; other kinds decode with empty `text`.
+@derive(std.Json)
+priv struct Content {
+    @std.Json(rename: "type")
+    kind: str
+    text: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PromptParams { session_id: str, prompt: Vec<Content> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PromptResult { stop_reason: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CancelParams { session_id: str }
+
+@derive(std.Json)
+priv struct UpdateParams {
+    @std.Json(raw: true)
+    update: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UpdateKind { session_update: str }
+
+@derive(std.Json)
+priv struct Chunk { content: Content }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolFields {
+    tool_call_id: str
+    title: Option<str>
+    status: Option<str>
+}
+
+/// One step of an agent's plan.
+@derive(std.Json, Eq, Show)
+pub struct PlanStep { pub content: str, pub status: str }
+
+@derive(std.Json)
+priv struct PlanFields { entries: Vec<PlanStep> }
+
+@derive(std.Json)
+priv struct ElicitationParams {
+    message: str
+    @std.Json(rename: "requestedSchema", raw: true)
+    schema: str = "null"
+}
+
+/// One way to answer a permission request.
+@derive(std.Json, Eq, Show)
+pub struct Choice {
+    @std.Json(rename: "optionId")
+    pub id: str
+    pub name: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PermissionParams { tool_call: ToolFields, options: Vec<Choice> }
+
+@derive(std.Json)
+@std.Json(tag: "outcome", rename_all: "camelCase")
+priv enum PermissionOutcome { Selected { @std.Json(rename: "optionId") option_id: str }, Cancelled }
+
+@derive(std.Json)
+priv struct PermissionResult { outcome: PermissionOutcome }
+
+@derive(std.Json)
+priv struct FormResult {
+    action: str
+    @std.Json(raw: true, omit_empty: true)
+    content: str = ""
+}

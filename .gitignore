@@ -3,15 +3,11 @@
 result
 result-*
 
-# rust
-target/
-node_modules/
+# blood
+.blood/
+/viz
 
-# local design docs and evals
-docs/
-
-# local state when running from the repo
+# local state
 .env
 *.sqlite
 *.sqlite-*
-
