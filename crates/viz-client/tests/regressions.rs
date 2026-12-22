@@ -340,6 +340,86 @@ async fn equal_timestamp_stale_working_summary_does_not_override_fresh_idle_base
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
+    reason = "one scenario gates a subscribe, pushes live and summary events, and checks authority"
+)]
+async fn waiting_question_during_subscribe_wins_equal_timestamp_baseline() {
+    let thread_id = ThreadId::new();
+    let mut working = sample_thread(thread_id.clone(), "Working");
+    working.status = ThreadStatus::Working;
+    working.updated_at = 2_000;
+    let mut data = ServerData::new(working.clone());
+    data.thread_mut(&thread_id).detail = sample_detail(working.clone());
+    let question = Question::Form {
+        id: RequestId::new(),
+        message: "Approve?".into(),
+        fields: Vec::new(),
+    };
+    data.subscribe_events_before_response.insert(
+        thread_id.clone(),
+        vec![ThreadEvent::Live {
+            state: viz_client::protocol::ThreadLiveState::WaitingQuestion {
+                question: question.clone(),
+            },
+            presence: HarnessPresence::Ready,
+            available_options: None,
+            commands: None,
+        }],
+    );
+    let (gate_tx, gate_rx) = watch::channel(false);
+    data.push_subscribe_gate(gate_rx);
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let mut server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+    let control = server.next_connection().await;
+    let _ = drain_requests(&mut log_rx);
+    let open_client = client.clone();
+    let open_thread = thread_id.clone();
+    let open_task = tokio::spawn(async move { open_client.open_thread(open_thread).await });
+    wait_request(&mut log_rx, |request| {
+        matches!(request, Request::ThreadSubscribe(_))
+    })
+    .await;
+
+    let mut waiting = working;
+    waiting.status = ThreadStatus::WaitingQuestion;
+    control.push(Event::ThreadSummaryUpserted(waiting)).await;
+    wait_for(&client, |state| {
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .is_some_and(|summary| summary.status == ThreadStatus::WaitingQuestion)
+    })
+    .await;
+
+    let _sent = gate_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), open_task)
+        .await
+        .expect("open resolves")
+        .expect("join")
+        .expect("open ok");
+    let state = wait_for(&client, |state| {
+        state
+            .workspace
+            .thread(&thread_id)
+            .is_some_and(|view| view.detail().summary.status == ThreadStatus::WaitingQuestion)
+    })
+    .await;
+    let view = state.workspace.thread(&thread_id).expect("view");
+    assert_eq!(view.detail().pending_question.as_ref(), Some(&question));
+    assert_eq!(
+        state
+            .workspace
+            .thread_summary(&thread_id)
+            .map(|summary| summary.status),
+        Some(ThreadStatus::WaitingQuestion)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
     reason = "one scenario gates a snapshot, pushes concurrent events, and checks no refetch"
 )]
 async fn concurrent_summary_and_harness_events_during_refresh_do_not_refetch() {

@@ -429,17 +429,8 @@ impl ConnectionTask {
         match result {
             Ok(baseline) => {
                 let baseline_updated_at = baseline.detail.summary.updated_at;
-                let baseline_status = baseline.detail.summary.status;
                 let view = ThreadView::from_baseline(baseline);
                 self.workspace.insert_thread(id.clone(), view);
-                if let Some(mut summary) = pending.latest_summary
-                    && summary.updated_at >= baseline_updated_at
-                {
-                    if summary.updated_at == baseline_updated_at {
-                        summary.status = baseline_status;
-                    }
-                    self.workspace.upsert_summary(summary);
-                }
                 if let Some(state) = self.subs.get_mut(&id) {
                     state.active = true;
                 }
@@ -454,6 +445,22 @@ impl ConnectionTask {
                     {
                         resubscribe = true;
                     }
+                }
+                let updated_status = self
+                    .workspace
+                    .thread(&id)
+                    .map(|view| view.detail().summary.status);
+                if let Some(mut summary) = pending.latest_summary
+                    && summary.updated_at >= baseline_updated_at
+                {
+                    if summary.updated_at == baseline_updated_at
+                        && let Some(status) = updated_status
+                    {
+                        summary.status = status;
+                    }
+                    self.workspace.upsert_summary(summary);
+                } else if let Some(status) = updated_status {
+                    self.workspace.set_summary_status(&id, status);
                 }
                 self.publish();
                 for waiter in pending.waiters {
@@ -739,6 +746,20 @@ impl ConnectionTask {
             self.deactivate_sub(id);
         }
         self.prune_sub(id);
+    }
+
+    pub(super) fn clear_removed_subscription(&mut self, id: &ThreadId, error: viz_rpc::Error) {
+        self.open_threads.remove(id);
+        let Some(state) = self.subs.remove(id) else {
+            return;
+        };
+        let Some(pending) = state.pending else {
+            return;
+        };
+        let failure = Error::from(error);
+        for waiter in pending.waiters {
+            let _sent = waiter.send(Err(duplicate_error(&failure)));
+        }
     }
 }
 

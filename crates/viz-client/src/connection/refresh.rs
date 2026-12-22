@@ -150,8 +150,7 @@ impl ConnectionTask {
                     &error,
                     viz_rpc::Error::Rpc(rpc) if rpc.code == ErrorCode::NotFound
                 ) {
-                    self.open_threads.remove(id);
-                    self.subs.remove(id);
+                    self.clear_removed_subscription(id, error);
                     self.workspace.remove_thread(id);
                     self.publish();
                 } else {

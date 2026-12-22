@@ -1,6 +1,10 @@
-//! Atomic per-draft JSON files and content-addressed attachment blobs.
+//! Atomic per-draft JSON files and per-draft attachment blobs.
+//!
+//! Each draft owns its blob directory (`<draft stem>.blobs/<digest>`), so two
+//! drafts sharing a payload never race deletion when one is cleared.
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -54,22 +58,28 @@ pub(super) fn new_path(root: &Path, env: &EnvId) -> PathBuf {
     root.join(format!("new-{env}.json"))
 }
 
+fn blob_dir(draft_file: &Path) -> PathBuf {
+    draft_file.with_extension("blobs")
+}
+
 pub(super) fn resolve_attachments(
-    blobs: &Path,
+    draft_file: &Path,
     stored: Vec<StoredAttachment>,
-) -> Result<ResolvedAttachments, DraftsError> {
+) -> ResolvedAttachments {
+    let blobs = blob_dir(draft_file);
     let mut attachments = Vec::with_capacity(stored.len());
     let mut digests = Vec::with_capacity(stored.len());
     for item in stored {
         let blob_path = blobs.join(&item.digest);
-        let bytes = fs::read(&blob_path).map_err(|source| DraftsError::Read {
-            path: blob_path.clone(),
-            source,
-        })?;
-        let data_base64 = String::from_utf8(bytes).map_err(|error| DraftsError::Blob {
-            path: blob_path,
-            source: io::Error::new(io::ErrorKind::InvalidData, error),
-        })?;
+        let Ok(bytes) = fs::read(&blob_path) else {
+            continue;
+        };
+        let Ok(data_base64) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if attachment_digest(&data_base64) != item.digest {
+            continue;
+        }
         attachments.push(AttachmentInput {
             name: item.name,
             mime: item.mime,
@@ -77,22 +87,23 @@ pub(super) fn resolve_attachments(
         });
         digests.push(item.digest);
     }
-    Ok((attachments, digests))
+    (attachments, digests)
 }
 
 pub(super) fn store_attachments(
-    blobs: &Path,
+    draft_file: &Path,
     draft: &Draft,
 ) -> Result<Vec<StoredAttachment>, DraftsError> {
+    let blobs = blob_dir(draft_file);
     let mut stored = Vec::with_capacity(draft.attachments.len());
     for (attachment, digest) in draft.attachments.iter().zip(&draft.digests) {
         let blob_path = blobs.join(digest);
         if !blob_path.exists() {
-            fs::create_dir_all(blobs).map_err(|source| DraftsError::Save {
+            fs::create_dir_all(&blobs).map_err(|source| DraftsError::Save {
                 path: blob_path.clone(),
                 source,
             })?;
-            let mut temp = NamedTempFile::new_in(blobs).map_err(|source| DraftsError::Save {
+            let mut temp = NamedTempFile::new_in(&blobs).map_err(|source| DraftsError::Save {
                 path: blob_path.clone(),
                 source,
             })?;
@@ -118,7 +129,56 @@ pub(super) fn store_attachments(
             digest: digest.clone(),
         });
     }
+    prune_blobs(&blobs, &stored)?;
+    if stored.is_empty() {
+        match fs::remove_dir_all(&blobs) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DraftsError::Save {
+                    path: blobs,
+                    source,
+                });
+            }
+        }
+    }
     Ok(stored)
+}
+
+fn prune_blobs(blobs: &Path, stored: &[StoredAttachment]) -> Result<(), DraftsError> {
+    let keep: BTreeSet<&str> = stored.iter().map(|item| item.digest.as_str()).collect();
+    let entries = match fs::read_dir(blobs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(DraftsError::Save {
+                path: blobs.to_owned(),
+                source,
+            });
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|source| DraftsError::Save {
+            path: blobs.to_owned(),
+            source,
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let is_digest = name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !is_digest || keep.contains(name) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DraftsError::Save { path, source });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn write_draft(path: &Path, stored: &StoredDraft) -> Result<(), DraftsError> {
@@ -146,55 +206,24 @@ pub(super) fn write_draft(path: &Path, stored: &StoredDraft) -> Result<(), Draft
     Ok(())
 }
 
-pub(super) fn remove_draft(path: &Path) -> Result<(), DraftsError> {
-    match fs::remove_file(path) {
+pub(super) fn remove_draft(draft_file: &Path) -> Result<(), DraftsError> {
+    match fs::remove_file(draft_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(DraftsError::Save {
+                path: draft_file.to_owned(),
+                source,
+            });
+        }
+    }
+    let blobs = blob_dir(draft_file);
+    match fs::remove_dir_all(&blobs) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(DraftsError::Save {
-            path: path.to_owned(),
+            path: blobs,
             source,
         }),
     }
-}
-
-/// Older clients and existing tests read the single dashboard fixture; keep a
-/// text-only mirror updated atomically while per-draft files stay
-/// authoritative.
-pub(super) fn write_compatibility_mirror(
-    client_dir: &Path,
-    drafts: &super::Drafts,
-) -> Result<(), DraftsError> {
-    #[derive(Serialize)]
-    struct TextDraft<'a> {
-        text: &'a str,
-    }
-    #[derive(Serialize)]
-    struct Mirror<'a> {
-        drafts: Vec<TextDraft<'a>>,
-    }
-    let drafts = drafts
-        .drafts
-        .values()
-        .chain(drafts.new_drafts.values())
-        .map(|draft| TextDraft { text: draft.text() })
-        .collect();
-    let bytes = serde_json::to_vec_pretty(&Mirror { drafts }).map_err(DraftsError::Encode)?;
-    let path = client_dir.join("drafts.json");
-    fs::create_dir_all(client_dir).map_err(|source| DraftsError::Save {
-        path: path.clone(),
-        source,
-    })?;
-    let mut temp = NamedTempFile::new_in(client_dir).map_err(|source| DraftsError::Save {
-        path: path.clone(),
-        source,
-    })?;
-    temp.write_all(&bytes).map_err(|source| DraftsError::Save {
-        path: path.clone(),
-        source,
-    })?;
-    temp.persist(&path).map_err(|error| DraftsError::Save {
-        path,
-        source: error.error,
-    })?;
-    Ok(())
 }

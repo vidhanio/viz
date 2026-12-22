@@ -542,19 +542,20 @@ pub fn group_turns<'a>(entries: &'a [Entry], turns: &'a [TurnSummary]) -> Vec<Tu
     let mut merged: Vec<TurnGroup<'a>> = Vec::with_capacity(groups.len() + missing.len());
     let mut missing_iter = missing.into_iter().peekable();
     for group in groups {
-        let key = group.summary.map_or_else(
-            || group.entries.first().map_or(i64::MIN, |entry| entry.seq),
-            |summary| summary.seq,
-        );
-        while missing_iter.peek().is_some_and(|summary| summary.seq < key) {
-            let Some(summary) = missing_iter.next() else {
-                break;
-            };
-            merged.push(TurnGroup {
-                turn_id: Some(&summary.id),
-                summary: Some(summary),
-                entries: Vec::new(),
-            });
+        if let Some(known) = group.summary {
+            while missing_iter
+                .peek()
+                .is_some_and(|summary| summary.seq < known.seq)
+            {
+                let Some(summary) = missing_iter.next() else {
+                    break;
+                };
+                merged.push(TurnGroup {
+                    turn_id: Some(&summary.id),
+                    summary: Some(summary),
+                    entries: Vec::new(),
+                });
+            }
         }
         merged.push(group);
     }

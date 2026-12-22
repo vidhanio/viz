@@ -30,13 +30,21 @@ let
   rawSettings = lib.recursiveUpdate cfg.settings (
     lib.optionalAttrs applyStylix { client.theme = stylixTheme; }
   );
-  serverConfig = rawSettings.server or { };
+  serverConfig =
+    let
+      server = rawSettings.server or { };
+    in
+    if lib.isAttrs server then server else { };
   socket = serverConfig.socket or null;
-  settings =
-    if socket == null && (serverConfig ? socket) then
-      rawSettings // { server = removeAttrs serverConfig [ "socket" ]; }
+  stripNulls =
+    value:
+    if lib.isAttrs value then
+      lib.mapAttrs (_: stripNulls) (lib.filterAttrs (_: child: child != null) value)
+    else if lib.isList value then
+      map stripNulls value
     else
-      rawSettings;
+      value;
+  settings = stripNulls rawSettings;
   serverSettings = lib.removeAttrs settings [ "client" ];
   generatedSettings = tomlFormat.generate "viz-settings.toml" settings;
   generatedServerSettings = tomlFormat.generate "viz-server-settings.toml" serverSettings;
@@ -53,7 +61,10 @@ in
     };
 
     settings = mkOption {
-      inherit (tomlFormat) type;
+      type = types.serializableValueWith {
+        typeName = "TOML";
+        nullable = true;
+      };
       default = { };
       example = lib.literalExpression ''
         {

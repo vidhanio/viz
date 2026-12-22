@@ -592,6 +592,26 @@ impl Workspace {
         }
     }
 
+    /// Mirrors a loaded view's authoritative live status onto its workspace
+    /// summary entry without overwriting the view's own detail.
+    pub(crate) fn set_summary_status(&mut self, id: &ThreadId, status: ThreadStatus) {
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        let snapshot = Arc::make_mut(snapshot);
+        let Some(summary) = snapshot
+            .threads
+            .iter_mut()
+            .find(|summary| &summary.id == id)
+        else {
+            return;
+        };
+        if summary.status != status {
+            summary.status = status;
+            self.bump_workspace();
+        }
+    }
+
     /// Invalidates every loaded view's pre-reconnect subscription identity
     /// while keeping its rendered detail and transcript visible until the new
     /// connection's resubscribe baseline arrives.

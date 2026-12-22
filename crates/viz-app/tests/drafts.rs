@@ -227,11 +227,22 @@ fn drafts_persist_atomically_as_json_and_round_trip() {
         .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
         .collect();
     assert_eq!(draft_files.len(), 3, "one JSON file per draft");
-    let blobs: Vec<_> = std::fs::read_dir(path.join("blobs"))
-        .expect("blobs directory")
+    assert!(!path.join("blobs").exists());
+    let blob_dirs: Vec<_> = std::fs::read_dir(&path)
+        .expect("drafts directory")
         .flatten()
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("blobs"))
         .collect();
-    assert_eq!(blobs.len(), 1, "identical payloads share one blob");
+    assert_eq!(blob_dirs.len(), 2, "each attached draft owns its blob dir");
+    for directory in &blob_dirs {
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("blob dir")
+                .flatten()
+                .count(),
+            1
+        );
+    }
     for file in &draft_files {
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(file.path()).expect("draft file"))
@@ -444,24 +455,25 @@ fn text_edits_do_not_rewrite_attachment_blobs() {
     );
     drafts.save(&state).expect("save attachment");
     let drafts_root = Drafts::path_for(&state);
-    let xml_blobs: Vec<_> = std::fs::read_dir(drafts_root.join("blobs"))
-        .expect("blobs")
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
-    assert_eq!(xml_blobs.len(), 1);
-    let blob = &xml_blobs[0];
-    let before = std::fs::metadata(blob)
-        .and_then(|meta| meta.modified())
-        .expect("blob mtime");
-    let mut draft_files: Vec<_> = std::fs::read_dir(&drafts_root)
+    let draft_files: Vec<_> = std::fs::read_dir(&drafts_root)
         .expect("drafts")
         .flatten()
         .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
         .map(|entry| entry.path())
         .collect();
-    draft_files.sort();
-    let draft_json = std::fs::read_to_string(&draft_files[0]).expect("draft json");
+    assert_eq!(draft_files.len(), 1);
+    let draft_file = &draft_files[0];
+    let blobs: Vec<_> = std::fs::read_dir(draft_file.with_extension("blobs"))
+        .expect("blobs")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(blobs.len(), 1);
+    let blob = &blobs[0];
+    let before = std::fs::metadata(blob)
+        .and_then(|meta| meta.modified())
+        .expect("blob mtime");
+    let draft_json = std::fs::read_to_string(draft_file).expect("draft json");
     assert!(
         !draft_json.contains(&payload),
         "draft JSON must reference blobs instead of embedding attachment payloads"
@@ -495,4 +507,113 @@ fn identical_text_does_not_bump_draft_or_new_revision() {
     let new_revision = drafts.set_new_text(&env, "stable new");
     assert_eq!(drafts.set_new_text(&env, "stable new"), new_revision);
     assert_eq!(drafts.new_revision(&env), Some(new_revision));
+}
+
+#[test]
+fn saved_drafts_do_not_replay_previous_dirty_or_removed_keys() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = StateRoot::new(Some(directory.path().to_owned())).expect("state root");
+    let thread_x = key("local", 40);
+    let thread_y = key("local", 41);
+    let mut process_a = Drafts::load(&state).expect("load a");
+    let _revision = process_a.set_text(&thread_x, "a first");
+    process_a.save(&state).expect("save a first");
+
+    let mut process_b = Drafts::load(&state).expect("load b");
+    let _revision = process_b.set_text(&thread_x, "b newer");
+    process_b.save(&state).expect("save b");
+
+    let _revision = process_a.set_text(&thread_y, "a unrelated");
+    process_a.save(&state).expect("save a unrelated");
+    let loaded = Drafts::load(&state).expect("load");
+    assert_eq!(loaded.text(&thread_x), "b newer");
+    assert_eq!(loaded.text(&thread_y), "a unrelated");
+
+    let mut process_c = Drafts::load(&state).expect("load c");
+    let _revision = process_c.set_text(&thread_x, "a old");
+    process_c.save(&state).expect("save c");
+    let mut process_d = Drafts::load(&state).expect("load d");
+    let _revision = process_d.set_text(&thread_x, "b new");
+    process_d.save(&state).expect("save d");
+    let _cleared = process_c.clear(&thread_x);
+    process_c.save(&state).expect("save clear");
+    let _revision = process_d.set_text(&thread_x, "b after clear");
+    process_d.save(&state).expect("save d after clear");
+    let _revision = process_c.set_text(&thread_y, "c unrelated");
+    process_c.save(&state).expect("save c unrelated");
+    let loaded = Drafts::load(&state).expect("load after clear");
+    assert_eq!(
+        loaded.text(&thread_x),
+        "b after clear",
+        "an earlier clear must not delete a newer draft written by another process"
+    );
+    assert_eq!(loaded.text(&thread_y), "c unrelated");
+}
+
+#[test]
+fn clearing_a_draft_removes_its_attachment_blobs() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = StateRoot::new(Some(directory.path().to_owned())).expect("state root");
+    let thread = key("local", 50);
+    let mut drafts = Drafts::new();
+    let _text = drafts.set_text(&thread, "clear me");
+    let _attached = drafts.add_attachment(&thread, attachment("clear.txt"));
+    drafts.save(&state).expect("save");
+    let root = Drafts::path_for(&state);
+    let draft_file = root.join("thread-local-thr_01900000-0000-7000-8000-000000000050.json");
+    assert!(draft_file.is_file());
+    let blobs = draft_file.with_extension("blobs");
+    assert!(blobs.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&blobs).expect("blobs").flatten().count(),
+        1
+    );
+
+    let _cleared = drafts.clear(&thread);
+    drafts.save(&state).expect("save clear");
+    assert!(!draft_file.exists());
+    assert!(!blobs.exists(), "cleared draft's owned blobs are removed");
+}
+
+#[test]
+fn vanished_draft_files_and_broken_blobs_are_isolated() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let state = StateRoot::new(Some(directory.path().to_owned())).expect("state root");
+    let root = Drafts::path_for(&state);
+    let good = key("local", 60);
+    let missing = key("local", 61);
+    let corrupt = key("local", 62);
+    let mut drafts = Drafts::new();
+    let _text = drafts.set_text(&good, "good");
+    let _attached = drafts.add_attachment(&good, attachment("good.txt"));
+    let _text = drafts.set_text(&missing, "missing blob");
+    let _attached = drafts.add_attachment(&missing, attachment("missing.txt"));
+    let _text = drafts.set_text(&corrupt, "corrupt blob");
+    let _attached = drafts.add_attachment(&corrupt, attachment("corrupt.txt"));
+    let _extra = drafts.set_text(&key("local", 63), "vanished");
+    drafts.save(&state).expect("save");
+
+    let vanished = root.join("thread-local-thr_01900000-0000-7000-8000-000000000063.json");
+    std::fs::remove_file(&vanished).expect("remove draft file");
+
+    let missing_file = root.join("thread-local-thr_01900000-0000-7000-8000-000000000061.json");
+    std::fs::remove_dir_all(missing_file.with_extension("blobs")).expect("remove missing blobs");
+
+    let corrupt_file = root.join("thread-local-thr_01900000-0000-7000-8000-000000000062.json");
+    let corrupt_blob = std::fs::read_dir(corrupt_file.with_extension("blobs"))
+        .expect("blobs")
+        .flatten()
+        .next()
+        .expect("corrupt blob")
+        .path();
+    std::fs::write(&corrupt_blob, b"not the attachment contents").expect("corrupt blob");
+
+    let loaded = Drafts::load_from(&root).expect("load tolerates missing and broken blobs");
+    assert_eq!(loaded.text(&good), "good");
+    assert_eq!(loaded.attachments(&good).len(), 1);
+    assert_eq!(loaded.text(&missing), "missing blob");
+    assert_eq!(loaded.attachments(&missing).len(), 0);
+    assert_eq!(loaded.text(&corrupt), "corrupt blob");
+    assert_eq!(loaded.attachments(&corrupt).len(), 0);
+    assert!(!loaded.is_dirty(&key("local", 63)));
 }

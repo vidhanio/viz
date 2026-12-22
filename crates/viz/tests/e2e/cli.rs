@@ -1058,10 +1058,7 @@ fn wait_for_tui_ready(pty: &mut super::support::PtySession) -> Result<()> {
 
 fn read_draft(path: &Path) -> Result<String> {
     let file: Value = serde_json::from_slice(&fs::read(path)?)?;
-    Ok(file["drafts"][0]["text"]
-        .as_str()
-        .context("thread draft")?
-        .to_owned())
+    Ok(file["text"].as_str().context("thread draft")?.to_owned())
 }
 fn wait_for_draft(draft: &Path, expected: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1102,7 +1099,7 @@ fn tui_pty_editor_visual_args_beat_editor_and_verify_draft() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path();
+    let draft = sandbox.draft_path(&thread);
     let draft_text = draft.to_string_lossy().into_owned();
     let editor = editor_script();
     let visual = format!("{} check before from-visual", editor.display());
@@ -1142,7 +1139,7 @@ fn tui_pty_editor_empty_visual_falls_back_to_editor() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path();
+    let draft = sandbox.draft_path(&thread);
     let draft_text = draft.to_string_lossy().into_owned();
     let editor = editor_script();
     let fallback = format!("{} check original from-editor", editor.display());
@@ -1175,7 +1172,7 @@ fn tui_pty_editor_nonzero_exit_preserves_original_draft() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path();
+    let draft = sandbox.draft_path(&thread);
     let editor = editor_script();
     let visual = format!("{} fail-after-write corrupted", editor.display());
     let mut pty = sandbox.spawn_tui_pty(&thread, &[("VISUAL", visual.as_str())])?;
@@ -1201,7 +1198,7 @@ fn tui_pty_editor_temp_failure_keeps_composer_and_tui_up() -> Result<()> {
     let sandbox = Sandbox::start()?;
     let work = sandbox.work_str();
     let thread = sandbox.launch(&work)?;
-    let draft = sandbox.draft_path();
+    let draft = sandbox.draft_path(&thread);
     let editor = editor_script();
     let visual = format!("{} rewrite-fixed", editor.display());
     let env = [

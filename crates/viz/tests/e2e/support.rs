@@ -112,8 +112,11 @@ impl Sandbox {
         self.work.to_string_lossy().into_owned()
     }
 
-    pub fn draft_path(&self) -> PathBuf {
-        self.dir.state_dir().join("client/drafts.json")
+    pub fn draft_path(&self, thread: &str) -> PathBuf {
+        self.dir
+            .state_dir()
+            .join("client/drafts")
+            .join(format!("thread-local-{thread}.json"))
     }
 
     pub fn endpoint(&self) -> Result<String> {

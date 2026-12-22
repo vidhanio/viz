@@ -21,11 +21,10 @@ mod storage;
 
 use storage::{
     StoredDraft, attachment_digest, new_path, remove_draft, resolve_attachments, store_attachments,
-    thread_path, write_compatibility_mirror, write_draft,
+    thread_path, write_draft,
 };
 
 const DRAFTS_DIR: &str = "drafts";
-const BLOBS_DIR: &str = "blobs";
 
 /// Failure reading, encoding, or atomically saving draft state.
 #[derive(Debug, thiserror::Error)]
@@ -46,12 +45,6 @@ pub enum DraftsError {
     Encode(#[source] serde_json::Error),
     #[error("saving drafts to {path}")]
     Save {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("reading attachment blob {path}")]
-    Blob {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -171,7 +164,7 @@ impl Drafts {
     /// when it does not exist.
     ///
     /// # Errors
-    /// Returns read, blob, or JSON parse errors.
+    /// Returns read or JSON parse errors.
     #[expect(
         clippy::too_many_lines,
         reason = "one directory pass loads every stored draft and its attachment blobs"
@@ -200,13 +193,15 @@ impl Drafts {
             }
         }
         files.sort();
-        let blobs = root.join(BLOBS_DIR);
         let mut drafts = Self::default();
         for file in files {
-            let bytes = fs::read(&file).map_err(|source| DraftsError::Read {
-                path: file.clone(),
-                source,
-            })?;
+            let bytes = match fs::read(&file) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(DraftsError::Read { path: file, source });
+                }
+            };
             let stored: StoredDraft =
                 serde_json::from_slice(&bytes).map_err(|source| DraftsError::Parse {
                     path: file.clone(),
@@ -219,7 +214,7 @@ impl Drafts {
                     attachments,
                     revision,
                 } => {
-                    let (attachments, digests) = resolve_attachments(&blobs, attachments)?;
+                    let (attachments, digests) = resolve_attachments(&file, attachments);
                     let draft = Draft {
                         text,
                         attachments,
@@ -237,7 +232,7 @@ impl Drafts {
                     attachments,
                     revision,
                 } => {
-                    let (attachments, digests) = resolve_attachments(&blobs, attachments)?;
+                    let (attachments, digests) = resolve_attachments(&file, attachments);
                     let draft = Draft {
                         text,
                         attachments,
@@ -254,55 +249,67 @@ impl Drafts {
         Ok(drafts)
     }
 
-    /// Atomically saves changed drafts for `state`.
+    /// Atomically saves changed drafts for `state`, clearing persisted change
+    /// records as each write or removal succeeds.
     ///
     /// # Errors
-    /// Returns encoding, blob, or write errors.
-    pub fn save(&self, state: &StateRoot) -> Result<(), DraftsError> {
-        self.save_to(Self::path_for(state))?;
-        write_compatibility_mirror(&state.client(), self)
+    /// Returns encoding or write errors.
+    pub fn save(&mut self, state: &StateRoot) -> Result<(), DraftsError> {
+        self.save_to(Self::path_for(state))
     }
 
-    /// Atomically saves changed drafts to the drafts directory `path`.
+    /// Atomically saves changed drafts to the drafts directory `path`, clearing
+    /// persisted change records as each write or removal succeeds.
     ///
     /// # Errors
-    /// Returns encoding, blob, or write errors.
-    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), DraftsError> {
+    /// Returns encoding or write errors.
+    pub fn save_to(&mut self, path: impl AsRef<Path>) -> Result<(), DraftsError> {
         let root = path.as_ref();
         fs::create_dir_all(root).map_err(|source| DraftsError::Save {
             path: root.to_owned(),
             source,
         })?;
-        let blobs = root.join(BLOBS_DIR);
-        for key in &self.dirty_threads {
-            let Some(draft) = self.drafts.get(key) else {
-                continue;
+        for key in self.dirty_threads.clone() {
+            let stored = {
+                let Some(draft) = self.drafts.get(&key) else {
+                    self.dirty_threads.remove(&key);
+                    continue;
+                };
+                let file = thread_path(root, &key);
+                StoredDraft::Thread {
+                    key: key.clone(),
+                    text: draft.text.clone(),
+                    attachments: store_attachments(&file, draft)?,
+                    revision: draft.revision,
+                }
             };
-            let stored = StoredDraft::Thread {
-                key: key.clone(),
-                text: draft.text.clone(),
-                attachments: store_attachments(&blobs, draft)?,
-                revision: draft.revision,
-            };
-            write_draft(&thread_path(root, key), &stored)?;
+            write_draft(&thread_path(root, &key), &stored)?;
+            self.dirty_threads.remove(&key);
         }
-        for key in &self.removed_threads {
-            remove_draft(&thread_path(root, key))?;
+        for key in self.removed_threads.clone() {
+            remove_draft(&thread_path(root, &key))?;
+            self.removed_threads.remove(&key);
         }
-        for env in &self.dirty_new {
-            let Some(draft) = self.new_drafts.get(env) else {
-                continue;
+        for env in self.dirty_new.clone() {
+            let stored = {
+                let Some(draft) = self.new_drafts.get(&env) else {
+                    self.dirty_new.remove(&env);
+                    continue;
+                };
+                let file = new_path(root, &env);
+                StoredDraft::New {
+                    env: env.clone(),
+                    text: draft.text.clone(),
+                    attachments: store_attachments(&file, draft)?,
+                    revision: draft.revision,
+                }
             };
-            let stored = StoredDraft::New {
-                env: env.clone(),
-                text: draft.text.clone(),
-                attachments: store_attachments(&blobs, draft)?,
-                revision: draft.revision,
-            };
-            write_draft(&new_path(root, env), &stored)?;
+            write_draft(&new_path(root, &env), &stored)?;
+            self.dirty_new.remove(&env);
         }
-        for env in &self.removed_new {
-            remove_draft(&new_path(root, env))?;
+        for env in self.removed_new.clone() {
+            remove_draft(&new_path(root, &env))?;
+            self.removed_new.remove(&env);
         }
         Ok(())
     }

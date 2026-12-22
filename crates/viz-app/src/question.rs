@@ -141,12 +141,6 @@ impl FormValues {
         })
     }
 
-    /// Alias for [`Self::value`].
-    #[must_use]
-    pub fn field(&self, index: usize) -> Option<FormValue<'_>> {
-        self.value(index)
-    }
-
     /// Text field `index`'s current value, when it is a text field.
     #[must_use]
     pub fn text(&self, index: usize) -> Option<&str> {
@@ -177,12 +171,6 @@ impl FormValues {
         }
     }
 
-    /// Alias for [`Self::selected_option`].
-    #[must_use]
-    pub fn option(&self, index: usize) -> Option<&str> {
-        self.selected_option(index)
-    }
-
     /// Select field `index`'s selected index, when it is a select field.
     #[must_use]
     pub fn selected_index(&self, index: usize) -> Option<usize> {
@@ -199,12 +187,6 @@ impl FormValues {
             Some(FieldState::Boolean(value)) => Some(*value),
             Some(FieldState::Text(_) | FieldState::Select { .. }) | None => None,
         }
-    }
-
-    /// Alias for [`Self::boolean`].
-    #[must_use]
-    pub fn bool_value(&self, index: usize) -> Option<bool> {
-        self.boolean(index)
     }
 
     /// Display value of field `index`.

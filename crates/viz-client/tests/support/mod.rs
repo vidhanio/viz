@@ -118,6 +118,7 @@ pub struct ServerData {
     pub subscribe_errors: BTreeMap<ThreadId, RpcError>,
     pub subscribe_wrong_response: BTreeSet<ThreadId>,
     pub subscribe_events: BTreeMap<ThreadId, Vec<ThreadEvent>>,
+    pub subscribe_events_before_response: BTreeMap<ThreadId, Vec<ThreadEvent>>,
     pub thread_get_errors: BTreeMap<ThreadId, RpcError>,
     pub thread_get_gate: Option<watch::Receiver<bool>>,
     pub send_gate: Option<watch::Receiver<bool>>,
@@ -147,6 +148,7 @@ impl ServerData {
             subscribe_errors: BTreeMap::new(),
             subscribe_wrong_response: BTreeSet::new(),
             subscribe_events: BTreeMap::new(),
+            subscribe_events_before_response: BTreeMap::new(),
             thread_get_errors: BTreeMap::new(),
             thread_get_gate: None,
             send_gate: None,
@@ -566,6 +568,7 @@ async fn reply(
 ) {
     let id = incoming.id;
     let mut follow = Vec::new();
+    let mut before = Vec::new();
     let result = match incoming.request {
         Request::Hello(methods::Hello { .. }) => Ok(Response::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -624,14 +627,26 @@ async fn reply(
             } else if let Some(error) = data.subscribe_errors.get(&thread_id) {
                 Err(error.clone())
             } else if let Some(thread) = data.threads.get(&thread_id) {
-                let point = SyncPoint {
+                let baseline = SyncPoint {
                     subscription_id: SubscriptionId::new(),
                     revision: thread.revision,
                 };
+                let mut point = baseline.clone();
+                if let Some(changes) = data.subscribe_events_before_response.get(&thread_id) {
+                    for change in changes {
+                        point.revision += 1;
+                        before.push(Event::Thread {
+                            subscription_id: baseline.subscription_id.clone(),
+                            revision: point.revision,
+                            thread_id: thread_id.clone(),
+                            change: change.clone(),
+                        });
+                    }
+                }
                 subscriptions
                     .lock()
                     .expect("subscriptions lock")
-                    .insert(thread_id.clone(), point.clone());
+                    .insert(thread_id.clone(), point);
                 follow = data
                     .subscribe_events
                     .get(&thread_id)
@@ -640,7 +655,7 @@ async fn reply(
                     .into_iter()
                     .map(|change| (thread_id.clone(), change))
                     .collect();
-                Ok(subscribed_response(thread, point, data.page_size))
+                Ok(subscribed_response(thread, baseline, data.page_size))
             } else {
                 Err(RpcError::not_found("missing thread"))
             }
@@ -671,6 +686,11 @@ async fn reply(
             "unhandled request: {other:?}"
         ))),
     };
+    for event in before {
+        if events.send(event).await.is_err() {
+            return;
+        }
+    }
     if responder.reply(id, result).await.is_err() {
         return;
     }
