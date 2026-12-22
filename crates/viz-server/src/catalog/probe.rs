@@ -220,6 +220,10 @@ impl HarnessCatalog {
         let _sent = done.send(true);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one probe result update atomically refreshes fresh facts and purges stale ones"
+    )]
     fn apply_probe_result(
         &self,
         slot: &Arc<Slot>,
@@ -235,7 +239,12 @@ impl HarnessCatalog {
             match result {
                 Ok(snapshot) => {
                     let offered = offered_models(&snapshot.options);
+                    let default_model = snapshot.default_model.clone();
                     let previous = std::mem::take(&mut entry.info.model_thinking);
+                    let previous: BTreeMap<_, _> = previous
+                        .into_iter()
+                        .filter(|(model, _)| default_model.as_deref() == Some(model.as_str()))
+                        .collect();
                     entry.info.model_thinking =
                         merge_model_thinking(&previous, snapshot.model_thinking, &offered);
                     let mut fresh_defaults = BTreeMap::new();
@@ -245,8 +254,13 @@ impl HarnessCatalog {
                         let _previous = fresh_defaults.insert(model.clone(), thinking.clone());
                     }
                     let previous_defaults = std::mem::take(&mut entry.model_default_thinking);
+                    let previous_defaults: BTreeMap<_, _> = previous_defaults
+                        .into_iter()
+                        .filter(|(model, _)| default_model.as_deref() == Some(model.as_str()))
+                        .collect();
                     entry.model_default_thinking =
                         merge_model_defaults(&previous_defaults, fresh_defaults, &offered);
+                    entry.model_default_probed.clear();
                     super::prune_model_default_thinking(entry);
                     entry.info.capabilities = snapshot.capabilities;
                     entry.info.options = snapshot.options;
@@ -258,12 +272,16 @@ impl HarnessCatalog {
                 Err(error) => {
                     let (state, retain) = probe_error_state(error, entry.has_ready);
                     entry.info.probe_state = state;
-                    if !retain {
+                    if retain {
+                        super::prune_model_default_thinking(entry);
+                        super::purge_non_default_model_thinking(entry);
+                    } else {
                         entry.info.options.clear();
                         entry.info.commands.clear();
                         entry.info.capabilities = HarnessCapabilities::default();
                         entry.info.model_thinking.clear();
                         entry.model_default_thinking.clear();
+                        entry.model_default_probed.clear();
                         entry.default_model = None;
                     }
                 }

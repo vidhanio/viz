@@ -539,6 +539,16 @@ pub(super) async fn touch_thread(
     Ok(result.rows_affected())
 }
 
+pub(super) async fn mark_thread_unread_conn(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<(), StoreError> {
+    let _ = sqlx::query!("UPDATE threads SET unread = 1 WHERE id = ?", id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// The `threads` columns that hold a [`ThreadSettings`].
 #[derive(Debug)]
 struct SettingsColumns {

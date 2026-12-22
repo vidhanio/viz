@@ -380,9 +380,10 @@ impl SocketPath {
     pub fn new(path: PathBuf) -> Result<Self> {
         let bytes = path.as_os_str().as_encoded_bytes();
         let (too_long, nul) = (bytes.len() > MAX_UNIX_SOCKET_PATH, bytes.contains(&0));
+        let trailing = bytes.ends_with(b"/") || bytes.ends_with(b"/.");
         let reason = if !path.is_absolute() {
             "socket path must be absolute"
-        } else if path.file_name().is_none() {
+        } else if path.file_name().is_none() || trailing {
             "socket path must name a file inside a directory"
         } else if too_long {
             "socket path exceeds platform sockaddr_un length limit"

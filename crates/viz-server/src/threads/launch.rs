@@ -11,7 +11,7 @@ use crate::{
         ChildLink, CreateKind, NewThread, Store, StoreError, StoredThread, ThreadCreate,
         ThreadCreated, TurnCompletion,
     },
-    worktrees::CreatedWorktree,
+    worktrees::{CreatedWorktree, ManagedWorktrees},
 };
 
 /// What kind of thread creation the shared launch path should perform.
@@ -44,11 +44,6 @@ pub enum Launched {
     Child(ChildLink),
 }
 
-enum ManagedReference {
-    Allowed,
-    Forbidden,
-}
-
 struct PreparedThread {
     thread: NewThread,
     created: Option<CreatedWorktree>,
@@ -59,7 +54,7 @@ impl Threads {
         &self,
         mut thread: NewThread,
         worktree_branch: Option<String>,
-        managed_reference: ManagedReference,
+        adopt_managed: bool,
     ) -> Result<PreparedThread, RpcError> {
         let raw = thread.cwd.clone();
         let path = Path::new(&raw);
@@ -73,14 +68,6 @@ impl Threads {
             .await
             .map_err(|error| crate::files::path_error("resolving", path, &error))?;
         let cwd = path.to_string_lossy().into_owned();
-        if worktree_branch.is_none()
-            && self.settings.worktrees.contains(&path)
-            && matches!(managed_reference, ManagedReference::Forbidden)
-        {
-            return Err(RpcError::invalid_input(
-                "managed worktrees must be created with worktree_branch",
-            ));
-        }
         let created = if let Some(branch) = worktree_branch {
             let created = self.settings.worktrees.create(&cwd, &branch).await?;
             let worktree = tokio::fs::canonicalize(&created.path)
@@ -97,6 +84,12 @@ impl Threads {
             thread.worktree = Some(thread.cwd.clone());
             Some(created)
         } else {
+            if adopt_managed && let Some(managed) = self.settings.worktrees.managed_path(&path) {
+                let threads = self.store.list_threads().await.map_err(RpcError::from)?;
+                if !ManagedWorktrees::references_any(&threads, &managed) {
+                    thread.worktree = Some(managed.to_string_lossy().into_owned());
+                }
+            }
             thread.repo = Repository::main_root(&path)
                 .await
                 .map_err(crate::api::git_error)?
@@ -126,12 +119,6 @@ impl Threads {
         reason = "one creation path validates, prepares, commits, and starts the initial turn"
     )]
     pub async fn create(&self, launch: Launch) -> Result<Launched, RpcError> {
-        let _resolved = self
-            .settings
-            .catalog
-            .resolve(launch.thread.harness.as_deref(), &launch.thread.settings)
-            .await
-            .map_err(RpcError::from)?;
         let Launch {
             thread,
             worktree_branch,
@@ -146,10 +133,6 @@ impl Threads {
             ));
         }
         let attachments = Store::validate_attachments(&attachments)?;
-        let reservation = match &turn_id {
-            Some(turn_id) => Some(self.pending_turn_ids.reserve(turn_id)?),
-            None => None,
-        };
         if let Some(turn_id) = &turn_id
             && let Some(existing) = self.store.turn(turn_id).await?
             && existing.thread_id != thread.id
@@ -159,6 +142,53 @@ impl Threads {
             ))
             .into());
         }
+        if matches!(target, LaunchTarget::Thread)
+            && let Some(existing) = self.store.get_thread(thread.id.clone()).await?
+        {
+            if existing.summary.parent != thread.parent {
+                return Err(ThreadsError::Conflict(format!(
+                    "thread {} already exists with a different parent",
+                    thread.id
+                ))
+                .into());
+            }
+            if let Some(turn_id) = &turn_id {
+                if self
+                    .store
+                    .turn(turn_id)
+                    .await?
+                    .is_none_or(|turn| turn.thread_id != thread.id)
+                {
+                    return Err(ThreadsError::Conflict(format!(
+                        "thread {} exists without initial turn {turn_id}",
+                        thread.id
+                    ))
+                    .into());
+                }
+            } else if prompt.is_some() {
+                return Err(ThreadsError::Conflict(format!(
+                    "thread {} already exists without a verifiable initial turn",
+                    thread.id
+                ))
+                .into());
+            }
+            if prompt.is_some()
+                && let Err(error) = self.drain(existing.summary.id.clone()).await
+            {
+                tracing::warn!(%error, thread = %existing.summary.id, "draining retried launch");
+            }
+            return Ok(Launched::Thread(Box::new(existing)));
+        }
+        let _resolved = self
+            .settings
+            .catalog
+            .resolve(thread.harness.as_deref(), &thread.settings)
+            .await
+            .map_err(RpcError::from)?;
+        let reservation = match &turn_id {
+            Some(turn_id) => Some(self.pending_turn_ids.reserve(turn_id)?),
+            None => None,
+        };
         let origin = if thread.parent.is_some() {
             TurnOrigin::Agent
         } else {
@@ -173,12 +203,8 @@ impl Threads {
                 created: None,
             }
         } else {
-            let managed_reference = if is_thread && thread.parent.is_none() {
-                ManagedReference::Forbidden
-            } else {
-                ManagedReference::Allowed
-            };
-            self.prepare_thread(thread, worktree_branch, managed_reference)
+            let adopt_managed = is_thread && thread.parent.is_none();
+            self.prepare_thread(thread, worktree_branch, adopt_managed)
                 .await?
         };
         let kind = match target {

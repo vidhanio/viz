@@ -593,9 +593,13 @@ async fn live_observation_merges_without_replacing_options_and_races_refresh() {
     let echo = find_harness(&refreshed, "echo");
     assert_eq!(echo.probe_state, HarnessProbeState::Ready);
     assert!(
-        matches!(echo.model_thinking.get("deep"), Some(Knowledge::Known(_))),
-        "refresh must preserve model_thinking for models still offered: {:?}",
+        !echo.model_thinking.contains_key("deep"),
+        "refresh purges stale non-default model_thinking: {:?}",
         echo.model_thinking
+    );
+    assert_eq!(
+        echo.model_thinking.get("echo"),
+        Some(&Knowledge::Unsupported)
     );
     let model_option = echo
         .options
@@ -741,10 +745,11 @@ async fn loud_live_reconcile_failure_fails_turn_and_marks_catalog_stale() {
         }
     };
     assert!(!stale.options.is_empty(), "stale retains observed options");
-    assert!(matches!(
-        stale.model_thinking.get("deep"),
-        Some(Knowledge::Known(_))
-    ));
+    assert!(
+        !stale.model_thinking.contains_key("deep"),
+        "invalidation purges stale non-default model_thinking: {:?}",
+        stale.model_thinking
+    );
     server.shutdown().await;
 }
 

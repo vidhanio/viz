@@ -35,8 +35,10 @@ pub(super) type OpenFuture = Pin<Box<dyn Future<Output = Opened> + Send>>;
 pub(super) struct ActiveTurn {
     pub(super) started: StartedTurn,
     pub(super) resolved: ResolvedSettings,
+    pub(super) dispatched: bool,
     pub(super) answer: Option<String>,
     pub(super) questions: BTreeMap<RequestId, PendingQuestion>,
+    pub(super) withdrawn_questions: Vec<PendingQuestion>,
     pub(super) block: Option<Block>,
     pub(super) stream_due: Option<Instant>,
     pub(super) plan_entry_id: Option<EntryId>,
@@ -47,8 +49,10 @@ impl ActiveTurn {
         Self {
             started,
             resolved,
+            dispatched: false,
             answer: None,
             questions: BTreeMap::new(),
+            withdrawn_questions: Vec::new(),
             block: None,
             stream_due: None,
             plan_entry_id: None,
@@ -259,13 +263,13 @@ impl Execution {
     pub(super) fn record_applied_settings(&mut self, settings: ThreadSettings) {
         match self {
             Self::Running(running) => running.harness.applied_settings = Some(settings),
+            Self::Cancelling(cancelling) => cancelling.harness.applied_settings = Some(settings),
             Self::Steering(Steering {
                 stage: SteeringStage::Active(active),
                 ..
             }) => active.harness.applied_settings = Some(settings),
             Self::Cold
             | Self::Opening(_)
-            | Self::Cancelling(_)
             | Self::Steering(_)
             | Self::Pending(_)
             | Self::Warm(_) => {}
@@ -596,13 +600,20 @@ impl Actor {
     )]
     async fn finish_turn_parts(
         &mut self,
-        turn: ActiveTurn,
+        mut turn: ActiveTurn,
         harness: Option<ReadyHarness>,
-        pending: Option<PendingSteer>,
+        mut pending: Option<PendingSteer>,
         end: TurnEnd,
         usage: Option<&Usage>,
         closed: bool,
     ) {
+        drop(std::mem::take(&mut turn.withdrawn_questions));
+        if matches!(&end, TurnEnd::Cancelled)
+            && !turn.dispatched
+            && let Some(queued) = pending.take()
+        {
+            pending = Some(self.merge_undispatched_prompt(&turn, queued).await);
+        }
         let completion = match &end {
             TurnEnd::Completed => TurnCompletion::Completed,
             TurnEnd::Cancelled => TurnCompletion::Cancelled,
@@ -647,7 +658,7 @@ impl Actor {
                         reply_to,
                         settled,
                     });
-                if self.child && !self.cancel.is_cancelled() {
+                if self.child && !self.cancel.is_cancelled() && pending.is_none() {
                     self.bus
                         .publish(super::events::ThreadLifecycleEvent::ChildFinished {
                             child_thread_id: self.thread_id.clone(),

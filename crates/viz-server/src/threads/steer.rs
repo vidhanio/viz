@@ -1,14 +1,17 @@
 //! Pending-steer claim and failure handling.
 
-use viz_protocol::{NoticeLevel, ThreadEvent, TurnStatus};
+use viz_protocol::{NoticeLevel, ThreadEvent, ThreadSettings, TurnStatus};
 
 use super::{
     Actor,
-    execution::{Execution, PendingSteer, PromptExitPolicy, ReadyHarness},
+    execution::{ActiveTurn, Execution, PendingSteer, PromptExitPolicy, ReadyHarness},
     idle::Warm,
     waiters::{cancelled_outcome, failed_outcome},
 };
-use crate::store::{StoreError, TurnStart};
+use crate::{
+    catalog::ResolvedSettings,
+    store::{StoreError, TurnStart},
+};
 
 impl Actor {
     #[expect(
@@ -55,6 +58,7 @@ impl Actor {
                 return;
             }
         };
+        let harness = harness.and_then(|harness| self.compatible_harness(harness, &resolved));
         let (new_turn, reservation) = pending.into_new_turn();
         let turn_id = new_turn.turn_id.clone().unwrap_or_default();
         let started = self
@@ -118,4 +122,78 @@ impl Actor {
         self.settle_idle().await;
         Box::pin(self.maybe_start_child_wakeup()).await;
     }
+
+    pub(super) fn compatible_harness(
+        &mut self,
+        harness: ReadyHarness,
+        resolved: &ResolvedSettings,
+    ) -> Option<ReadyHarness> {
+        if harness.session.is_closed()
+            || harness.events.is_closed()
+            || harness.harness_id != resolved.harness_id()
+            || clears_applied_settings(harness.applied_settings.as_ref(), resolved.settings())
+        {
+            drop(harness);
+            self.options.clear();
+            self.slash_commands.clear();
+            None
+        } else {
+            Some(harness)
+        }
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut keeps the actor future Send without requiring Actor to be Sync"
+    )]
+    pub(super) async fn merge_undispatched_prompt(
+        &mut self,
+        turn: &ActiveTurn,
+        mut pending: PendingSteer,
+    ) -> PendingSteer {
+        let prompt = &turn.started.summary.prompt;
+        if pending.text.is_empty() {
+            pending.text = prompt.text.clone();
+        } else if !prompt.text.is_empty() {
+            pending.text = format!("{}\n\n{}", prompt.text, pending.text);
+        }
+        if !prompt.attachments.is_empty() {
+            match self
+                .store
+                .attachments(self.thread_id.clone(), &prompt.attachments)
+                .await
+            {
+                Ok(first) => {
+                    let mut merged = first;
+                    let missing: Vec<_> = pending
+                        .attachments
+                        .into_iter()
+                        .filter(|attachment| {
+                            !merged
+                                .iter()
+                                .any(|existing| existing.digest == attachment.digest)
+                        })
+                        .collect();
+                    merged.extend(missing);
+                    pending.attachments = merged;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "loading attachments for merged steer prompt");
+                }
+            }
+        }
+        pending
+    }
+}
+
+fn clears_applied_settings(previous: Option<&ThreadSettings>, next: &ThreadSettings) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    (previous.model.is_some() && next.model.is_none())
+        || (previous.thinking.is_some() && next.thinking.is_none())
+        || previous
+            .options
+            .keys()
+            .any(|id| !next.options.contains_key(id))
 }

@@ -25,7 +25,14 @@ impl Store {
         }
         let match_query = terms
             .iter()
-            .map(|term| format!("\"{term}\""))
+            .enumerate()
+            .map(|(index, term)| {
+                if index + 1 == terms.len() {
+                    format!("\"{term}\"*")
+                } else {
+                    format!("\"{term}\"")
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
         let thread_key = thread_id.as_ref().map(ThreadId::as_str);
@@ -46,7 +53,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter().map(SearchRow::into_hit).collect()
+        rows.into_iter().map(|row| row.into_hit(&terms)).collect()
     }
 }
 
@@ -61,11 +68,11 @@ struct SearchRow {
 }
 
 impl SearchRow {
-    fn into_hit(self) -> Result<SearchHit, StoreError> {
+    fn into_hit(self, terms: &[String]) -> Result<SearchHit, StoreError> {
         let thread_id = parse_thread_id(&self.thread_id)?;
         let entry_id: EntryId = parse_id(&self.id, "entry")?;
         let data: EntryData = serde_json::from_str(&self.data_json)?;
-        let snippet = text::excerpt(&text::searchable_text(&data));
+        let snippet = text::excerpt(&text::searchable_text(&data), terms);
         Ok(SearchHit {
             thread_id,
             entry_id,

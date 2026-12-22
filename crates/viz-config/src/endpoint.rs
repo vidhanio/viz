@@ -118,15 +118,18 @@ impl Endpoint {
         config: Option<&Path>,
     ) -> Result<Self, ResolveEndpointError> {
         let settings = ServerSettings::load(config)?;
-        let endpoint = if let Some(name) = environment.filter(|name| *name != "local") {
-            let mut environments: BTreeMap<String, Environment> =
-                Component::Environments.load(config)?;
-            environments
-                .remove(name)
-                .ok_or_else(|| ResolveEndpointError::Unknown(name.to_owned()))?
-                .endpoint
-        } else {
-            Self::Local
+        let endpoint = match environment.filter(|name| *name != "local") {
+            Some(name) => {
+                let id = EnvId::parse(name)
+                    .map_err(|_error| ResolveEndpointError::InvalidEnvironment(name.to_owned()))?;
+                let mut environments: BTreeMap<String, Environment> =
+                    Component::Environments.load(config)?;
+                environments
+                    .remove(id.as_str())
+                    .ok_or_else(|| ResolveEndpointError::Unknown(name.to_owned()))?
+                    .endpoint
+            }
+            None => Self::Local,
         };
         settings.resolve(endpoint)
     }

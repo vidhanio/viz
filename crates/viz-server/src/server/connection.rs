@@ -1,14 +1,14 @@
 //! Per-connection request owner, thread subscriptions, and event forwarding.
 
-use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
+use std::{collections::BTreeMap, ops::ControlFlow, pin::Pin, sync::Arc};
 
 use futures_util::{
     StreamExt as _,
-    stream::{Repeat, Zip, repeat},
+    stream::{Stream, unfold},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     task::JoinSet,
 };
 use tokio_stream::{
@@ -17,7 +17,8 @@ use tokio_stream::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
-    Event, Request, Response, RpcError, SubscriptionId, ThreadBaseline, ThreadId, methods,
+    Event, NoticeLevel, Request, Response, RpcError, SubscriptionId, ThreadBaseline, ThreadEvent,
+    ThreadId, methods,
 };
 use viz_rpc::{Connection, EventSender, IncomingRequest, Responder};
 
@@ -67,7 +68,49 @@ enum Admission {
 
 /// One subscription's actor events, each paired with the subscription id it
 /// is forwarded under. The id lives and dies with its stream.
-type Feed = Zip<Repeat<SubscriptionId>, BroadcastStream<Revisioned>>;
+enum ThreadFeedItem {
+    Revision(Box<Revisioned>),
+    Closed,
+}
+
+type Feed = Pin<Box<dyn Stream<Item = (SubscriptionId, ThreadFeedItem)> + Send>>;
+
+fn thread_feed(subscription_id: SubscriptionId, events: broadcast::Receiver<Revisioned>) -> Feed {
+    let stream = unfold(
+        Some((subscription_id, BroadcastStream::new(events))),
+        |state| async move {
+            let (subscription_id, mut stream) = state?;
+            loop {
+                match stream.next().await {
+                    Some(Ok(revision)) => {
+                        return Some((
+                            (
+                                subscription_id.clone(),
+                                ThreadFeedItem::Revision(Box::new(revision)),
+                            ),
+                            Some((subscription_id, stream)),
+                        ));
+                    }
+                    Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
+                        tracing::debug!(skipped, "thread subscriber lagged");
+                    }
+                    None => {
+                        return Some(((subscription_id.clone(), ThreadFeedItem::Closed), None));
+                    }
+                }
+            }
+        },
+    );
+    Box::pin(stream)
+}
+
+enum ThreadFeedWake {
+    Event(Box<Event>),
+    Closed {
+        thread_id: ThreadId,
+        subscription_id: SubscriptionId,
+    },
+}
 
 /// This connection's thread subscriptions, at most one per thread.
 #[derive(Default)]
@@ -97,10 +140,10 @@ impl ThreadFeeds {
         thread_id: ThreadId,
         epoch: u64,
         id: SubscriptionId,
-        events: BroadcastStream<Revisioned>,
+        events: broadcast::Receiver<Revisioned>,
     ) {
         if self.epochs.get(&thread_id).copied() == Some(epoch) {
-            self.streams.insert(thread_id, repeat(id).zip(events));
+            self.streams.insert(thread_id, thread_feed(id, events));
         }
     }
 
@@ -111,22 +154,22 @@ impl ThreadFeeds {
     /// The next subscribed thread event tagged with its subscription. A lagged
     /// receiver resumes at the oldest event still buffered, so the very next
     /// event carries the revision gap and the client resubscribes that thread.
-    async fn next(&mut self) -> Option<Event> {
-        loop {
-            let (thread_id, (subscription_id, received)) = self.streams.next().await?;
-            match received {
-                Ok(Revisioned { revision, change }) => {
-                    return Some(Event::Thread {
-                        subscription_id,
-                        revision,
-                        thread_id,
-                        change,
-                    });
-                }
-                Err(BroadcastStreamRecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, %thread_id, "thread subscriber lagged");
-                }
+    async fn next(&mut self) -> Option<ThreadFeedWake> {
+        let (thread_id, (subscription_id, item)) = self.streams.next().await?;
+        match item {
+            ThreadFeedItem::Revision(revision) => {
+                let Revisioned { revision, change } = *revision;
+                Some(ThreadFeedWake::Event(Box::new(Event::Thread {
+                    subscription_id,
+                    revision,
+                    thread_id,
+                    change,
+                })))
             }
+            ThreadFeedItem::Closed => Some(ThreadFeedWake::Closed {
+                thread_id,
+                subscription_id,
+            }),
         }
     }
 }
@@ -153,6 +196,10 @@ struct SubscriptionDone {
 }
 
 impl ConnectionOwner {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one connection loop multiplexes requests, workspace events, thread feeds, and waits"
+    )]
     async fn run(mut self, rpc: Arc<Rpc>, cancel: CancellationToken) {
         loop {
             tokio::select! {
@@ -163,9 +210,32 @@ impl ConnectionOwner {
                         return;
                     }
                 }
-                Some(event) = self.threads.next(), if !self.threads.is_empty() => {
-                    if self.events.send(event).await.is_err() {
-                        return;
+                Some(wake) = self.threads.next(), if !self.threads.is_empty() => {
+                    match wake {
+                        ThreadFeedWake::Event(event) => {
+                            if self.events.send(*event).await.is_err() {
+                                return;
+                            }
+                        }
+                        ThreadFeedWake::Closed {
+                            thread_id,
+                            subscription_id,
+                        } => {
+                            let gap = Event::Thread {
+                                subscription_id,
+                                revision: u64::MAX,
+                                thread_id: thread_id.clone(),
+                                change: ThreadEvent::Notice {
+                                    level: NoticeLevel::Warning,
+                                    message: "thread subscription stream ended; resubscribing".to_owned(),
+                                },
+                            };
+                            if self.events.send(Event::WorkspaceInvalidated).await.is_err()
+                                || self.events.send(gap).await.is_err()
+                            {
+                                return;
+                            }
+                        }
                     }
                 }
                 received = self.workspace.next() => {
@@ -174,6 +244,9 @@ impl ConnectionOwner {
                         Some(Err(_lagged)) => Event::WorkspaceInvalidated,
                         None => return,
                     };
+                    if let Event::ThreadRemoved { id } = &event {
+                        self.threads.cancel_subscribe(id);
+                    }
                     if self.events.send(event).await.is_err() {
                         return;
                     }
@@ -338,12 +411,8 @@ impl ConnectionOwner {
             Err(_closed) => return ControlFlow::Break(()),
         };
         if sent {
-            self.threads.insert_if_current(
-                thread_id,
-                epoch,
-                subscription_id,
-                BroadcastStream::new(events),
-            );
+            self.threads
+                .insert_if_current(thread_id, epoch, subscription_id, events);
         }
         ControlFlow::Continue(())
     }

@@ -1,5 +1,7 @@
 //! Unit tests for catalog admission resolution.
 
+use std::collections::BTreeSet;
+
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_acp::{HarnessConfig, ProcessTracker};
 use viz_protocol::{
@@ -86,6 +88,7 @@ fn entry() -> HarnessEntry {
         },
         default_model: Some("echo".to_owned()),
         model_default_thinking: BTreeMap::new(),
+        model_default_probed: BTreeSet::new(),
         has_ready: true,
         epoch: 0,
     }

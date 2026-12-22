@@ -1,13 +1,14 @@
 //! Server-side RPC connection wrapper splitting reads, replies, and push
 //! events.
 
-use std::future::Future;
+use std::{future::Future, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
+    time::{Instant, timeout_at},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_protocol::{Event, Request, Response, RpcError, WireMessage};
@@ -19,6 +20,7 @@ use crate::{
 
 const REQUEST_QUEUE_CAPACITY: usize = 64;
 const OUTGOING_QUEUE_CAPACITY: usize = 256;
+const EOF_DRAIN_GRACE: Duration = Duration::from_millis(100);
 
 /// One RPC request received from a connected client.
 #[derive(Debug)]
@@ -57,10 +59,18 @@ impl Connection {
         let driver = async move {
             let (read, write) = tokio::io::split(stream);
             let reader = FramedRead::new(read, JsonCodec::<WireMessage>::new());
-            let writer = FramedWrite::new(write, JsonCodec::<()>::new());
+            let mut writer = FramedWrite::new(write, JsonCodec::<()>::new());
+            let mut outgoing_rx = outgoing_rx;
+            let read_loop = read_loop(reader, requests_tx);
+            tokio::pin!(read_loop);
             let reason = tokio::select! {
-                reason = read_loop(reader, requests_tx) => reason,
-                reason = write_loop(writer, outgoing_rx) => reason,
+                reason = &mut read_loop => {
+                    if reason == "client disconnected" {
+                        drain_queued(&mut writer, &mut outgoing_rx).await;
+                    }
+                    reason
+                }
+                reason = write_loop(&mut writer, &mut outgoing_rx) => reason,
             };
             tracing::debug!(reason, "rpc server connection ended");
         };
@@ -80,6 +90,23 @@ impl Connection {
     #[must_use]
     pub fn into_parts(self) -> (mpsc::Receiver<IncomingRequest>, Responder, EventSender) {
         (self.requests, self.responder, self.events)
+    }
+}
+
+async fn drain_queued<W>(
+    writer: &mut FramedWrite<W, JsonCodec<()>>,
+    outgoing_rx: &mut mpsc::Receiver<Bytes>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let deadline = Instant::now() + EOF_DRAIN_GRACE;
+    loop {
+        let Ok(Some(frame)) = timeout_at(deadline, outgoing_rx.recv()).await else {
+            break;
+        };
+        if writer.send(frame).await.is_err() {
+            break;
+        }
     }
 }
 
@@ -115,8 +142,8 @@ where
 }
 
 async fn write_loop<W>(
-    mut writer: FramedWrite<W, JsonCodec<()>>,
-    mut outgoing_rx: mpsc::Receiver<Bytes>,
+    writer: &mut FramedWrite<W, JsonCodec<()>>,
+    outgoing_rx: &mut mpsc::Receiver<Bytes>,
 ) -> &'static str
 where
     W: AsyncWrite + Unpin,

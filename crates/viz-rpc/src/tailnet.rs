@@ -10,7 +10,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::{
-    io::{ReadHalf, WriteHalf},
+    io::{AsyncWriteExt as _, ReadHalf, WriteHalf},
     net::{TcpStream, UnixStream},
     time::timeout,
 };
@@ -154,7 +154,10 @@ pub async fn accept(mut stream: TcpStream, path: &SocketPath) -> Result<TcpStrea
         }
     }
     drop(writer);
-    result.map_err(Error::Refused)?;
+    if let Err(reason) = result {
+        let _closed = stream.shutdown().await;
+        return Err(Error::Refused(reason));
+    }
     Ok(stream)
 }
 

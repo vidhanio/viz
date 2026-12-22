@@ -150,7 +150,40 @@ pub struct Usage {
     /// Cached input tokens read in this turn.
     pub cached_read_tokens: Option<u64>,
     /// Estimated cost in US dollars.
+    #[serde(default, with = "finite_cost")]
     pub cost_usd: Option<f64>,
+}
+
+const fn sanitize_cost(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+mod finite_cost {
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    use super::sanitize_cost;
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde with-module serialize functions receive &Option<T>"
+    )]
+    pub fn serialize<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        value.map(sanitize_cost).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<f64>::deserialize(deserializer).map(|value| value.map(sanitize_cost))
+    }
 }
 
 /// Prompt payload stored on a turn.
@@ -160,4 +193,21 @@ pub struct Prompt {
     pub text: String,
     /// Metadata for files attached to this prompt.
     pub attachments: Vec<AttachmentRef>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Usage;
+
+    #[test]
+    fn non_finite_usage_cost_serializes_as_a_number() {
+        let usage = Usage {
+            cost_usd: Some(f64::NAN),
+            ..Usage::default()
+        };
+        let json = serde_json::to_string(&usage).expect("finite JSON");
+        assert!(json.contains("\"cost_usd\":0.0"), "{json}");
+        let decoded: Usage = serde_json::from_str(&json).expect("round-trip");
+        assert_eq!(decoded.cost_usd, Some(0.0));
+    }
 }

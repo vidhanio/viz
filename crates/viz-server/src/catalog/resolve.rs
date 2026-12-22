@@ -69,7 +69,10 @@ pub fn resolve_entry(
         && let Some(model) = effective_model.as_deref()
     {
         effective.thinking = default_thinking(entry, Some(model));
-        if effective.thinking.is_none() && needs_default_thinking_discovery(info, model) {
+        if effective.thinking.is_none()
+            && needs_default_thinking_discovery(info, model)
+            && !entry.model_default_probed.contains(model)
+        {
             return Ok(Resolution::NeedsDiscovery {
                 harness_id: harness_id.to_owned(),
                 model: model.to_owned(),

@@ -32,6 +32,9 @@ fn test_adapter() -> TestAdapter {
         baseline: None,
         turn: TurnState::Idle,
         open_questions: Vec::new(),
+        prompt_dispatched: false,
+        pending_cancel: None,
+        exiting: false,
         done: false,
     };
     (adapter, inbound, inbound_rx, events_rx)
@@ -82,4 +85,137 @@ fn withdrawing_questions_keeps_the_turn_active_for_tool_tracking() {
     adapter.end_turn_state();
     assert!(matches!(adapter.turn, TurnState::Idle));
     assert!(!adapter.turn_active());
+}
+
+#[test]
+fn cancel_before_prompt_dispatch_waits_for_dispatch_before_sending() {
+    let (mut adapter, _inbound, _inbound_rx, _events_rx) = test_adapter();
+    let _questions = start_turn(&mut adapter);
+    assert!(matches!(
+        adapter.handle(Inbound::Cancel(CancelMode::Immediate)),
+        ControlFlow::Continue(())
+    ));
+    assert_eq!(adapter.cancel, CancelState::Idle);
+    assert_eq!(adapter.pending_cancel, Some(CancelMode::Immediate));
+    assert!(matches!(
+        adapter.handle(Inbound::PromptDispatched("session".to_owned())),
+        ControlFlow::Continue(())
+    ));
+    assert!(adapter.prompt_dispatched);
+    assert_eq!(
+        adapter.cancel,
+        CancelState::Sent,
+        "cancel is sent only after the prompt was dispatched"
+    );
+    assert_eq!(adapter.pending_cancel, None);
+}
+
+#[test]
+fn exited_keeps_the_real_crash_message_when_the_event_buffer_is_full() {
+    let (mut adapter, _inbound, _inbound_rx, mut events_rx) = test_adapter();
+    adapter.gate.start().expect("start turn gate");
+    let _questions = start_turn(&mut adapter);
+    while adapter.events.capacity() > TERMINAL_EVENTS {
+        adapter
+            .events
+            .try_send(HarnessEvent::Notice {
+                level: NoticeLevel::Info,
+                message: "queued".to_owned(),
+            })
+            .expect("buffer has room");
+    }
+    assert!(
+        adapter
+            .handle(Inbound::Exited("real stderr crash".to_owned()))
+            .is_break()
+    );
+    let mut events = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        events.push(event);
+    }
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::TurnDone {
+                end: TurnEnd::Failed { message },
+                ..
+            } if message.contains("real stderr crash")
+        )),
+        "turn failure keeps the real crash message: {events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(HarnessEvent::Exited { message }) if message.contains("real stderr crash")
+        ),
+        "session exit keeps the real crash message: {events:?}"
+    );
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            HarnessEvent::Exited { message } if message.contains("fell behind")
+        )),
+        "overload must not replace the real crash: {events:?}"
+    );
+}
+
+#[test]
+fn completion_updates_preserve_tool_diff_location_and_raw_input() {
+    use agent_client_protocol::v1::schema::{
+        Content, ContentBlock, Diff, TextContent, ToolCall, ToolCallContent, ToolCallLocation,
+        ToolCallStatus, ToolCallUpdateFields, ToolKind,
+    };
+
+    let call = ToolCall::new("edit-1", "Edit file")
+        .kind(ToolKind::Edit)
+        .status(ToolCallStatus::InProgress)
+        .raw_input(serde_json::json!({
+            "file_path": "src/main.rs",
+            "old_string": "old",
+            "new_string": "new",
+        }))
+        .locations(vec![ToolCallLocation::new("src/main.rs")])
+        .content(vec![ToolCallContent::Diff(
+            Diff::new("src/main.rs", "new").old_text("old"),
+        )]);
+    let mut edit = ToolProjection::new(call);
+    let before = edit.snapshot();
+    edit.update(
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .content(vec![ToolCallContent::Content(Content::new(
+                ContentBlock::Text(TextContent::new("done")),
+            ))])
+            .locations(Vec::new())
+            .raw_input(serde_json::Value::Null),
+    );
+    let after = edit.snapshot();
+    assert_eq!(after.status, ToolStatus::Completed);
+    assert!(
+        after
+            .output
+            .as_deref()
+            .is_some_and(|text| text.contains("done"))
+    );
+    assert_eq!(after.diff, before.diff, "diff survives text completion");
+    assert_eq!(after.path, before.path, "location survives empty locations");
+
+    let bash = ToolCall::new("bash-1", "Run command")
+        .kind(ToolKind::Execute)
+        .status(ToolCallStatus::InProgress)
+        .raw_input(serde_json::json!({"command": "echo hi"}));
+    let mut shell = ToolProjection::new(bash);
+    shell.update(
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .content(vec![ToolCallContent::Content(Content::new(
+                ContentBlock::Text(TextContent::new("hi")),
+            ))])
+            .raw_input(serde_json::Value::Null),
+    );
+    assert_eq!(
+        shell.snapshot().command.as_deref(),
+        Some("echo hi"),
+        "raw input survives an empty completion update"
+    );
 }

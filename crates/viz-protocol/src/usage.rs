@@ -112,9 +112,67 @@ pub struct UsageWindow {
     /// Display label such as `5h`, `weekly`, or a model/group name.
     pub label: String,
     /// Percentage of the window used, clamped to 0–100.
+    #[serde(with = "percent")]
     pub used_percent: f32,
     /// Window duration in minutes, when known.
     pub window_mins: Option<u32>,
     /// Unix timestamp in milliseconds when the window resets, when known.
     pub resets_at: Option<i64>,
+}
+
+const fn sanitize_percent(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+mod percent {
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    use super::sanitize_percent;
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde with-module serialize functions receive &f32"
+    )]
+    pub fn serialize<S>(value: &f32, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        sanitize_percent(*value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<f32, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        f32::deserialize(deserializer).map(sanitize_percent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UsageWindow, UsageWindowKind, sanitize_percent};
+
+    #[test]
+    fn usage_percent_is_finite_and_clamped_when_serialized() {
+        assert_eq!(sanitize_percent(f32::NAN), 0.0);
+        assert_eq!(sanitize_percent(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_percent(f32::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_percent(-10.0), 0.0);
+        assert_eq!(sanitize_percent(150.0), 100.0);
+        let window = UsageWindow {
+            kind: UsageWindowKind::Session,
+            label: "5h".into(),
+            used_percent: f32::NAN,
+            window_mins: None,
+            resets_at: None,
+        };
+        let json = serde_json::to_string(&window).expect("finite JSON");
+        assert!(json.contains("\"used_percent\":0.0"), "{json}");
+        let decoded: UsageWindow = serde_json::from_str(&json).expect("round-trip");
+        assert_eq!(decoded.used_percent, 0.0);
+    }
 }

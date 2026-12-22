@@ -234,7 +234,7 @@ impl ProbeProcess {
         }
     }
 
-    async fn settle(&mut self, settle_window: Duration) {
+    async fn settle(&mut self, settle_window: Duration) -> Result<(), ProbeError> {
         // Treat facts already captured before settling as seen so only a
         // fresh update extends the follow-up grace. The configured window is
         // always honored in full; late updates may extend it by one bounded
@@ -252,18 +252,54 @@ impl ProbeProcess {
                 break;
             }
             let changed = tokio::select! {
-                changed = self.options_rx.changed() => changed.is_ok(),
-                changed = self.commands_rx.changed() => changed.is_ok(),
-                () = tokio::time::sleep(remaining) => false,
+                changed = self.options_rx.changed() => changed.map(|()| true),
+                changed = self.commands_rx.changed() => changed.map(|()| true),
+                () = tokio::time::sleep(remaining) => Ok(false),
             };
-            if !changed {
-                break;
+            match changed {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_closed) => return Err(self.driver_exit_error().await),
             }
             let _ = self.options_rx.borrow_and_update();
             let _ = self.commands_rx.borrow_and_update();
             let now = Instant::now();
             deadline = deadline.max((now + follow_up).min(max_deadline));
         }
+        self.ensure_alive().await
+    }
+
+    async fn ensure_alive(&mut self) -> Result<(), ProbeError> {
+        let connection_closed = self.connection.as_ref().is_some_and(|connection| {
+            connection.is_incoming_closed() || connection.termination().is_some()
+        });
+        let driver_finished = self
+            .handle
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished);
+        if !connection_closed && !driver_finished {
+            return Ok(());
+        }
+        Err(self.driver_exit_error().await)
+    }
+
+    async fn driver_exit_error(&mut self) -> ProbeError {
+        let detail = if self
+            .handle
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            match self.handle.take() {
+                Some(handle) => match handle.await {
+                    Ok(exit) if !exit.is_empty() => format!(": {exit}"),
+                    Ok(_) | Err(_) => String::new(),
+                },
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        ProbeError::Unavailable(format!("the harness exited during the probe{detail}"))
     }
 
     async fn shutdown(mut self) {
@@ -568,7 +604,7 @@ async fn probe_harness_inner(
     if let Some(options) = response.config_options {
         set_initial_options(probe, options);
     }
-    cancellable(cancel, probe.settle(settle_window)).await?;
+    cancellable(cancel, probe.settle(settle_window)).await??;
     let raw_options = probe
         .options_rx
         .borrow_and_update()
@@ -719,7 +755,7 @@ async fn discover_model_thinking(
     if let Some(options) = response.config_options {
         set_initial_options(probe, options);
     }
-    cancellable(cancel, probe.settle(settle_window)).await?;
+    cancellable(cancel, probe.settle(settle_window)).await??;
     let (model_option_id, original_model) = {
         let options = probe
             .options_rx
@@ -744,7 +780,7 @@ async fn discover_model_thinking(
         .await??;
         record_model_switch(probe, switched.config_options);
     }
-    cancellable(cancel, probe.settle(settle_window)).await?;
+    cancellable(cancel, probe.settle(settle_window)).await??;
     let raw_options = probe
         .options_rx
         .borrow_and_update()

@@ -185,6 +185,7 @@ impl Rpc {
     ) -> Result<Response, RpcError> {
         let id = params.id;
         let stored = self.require_thread(&id).await?;
+        let _guard = self.worktree_delete.lock().await;
         if !self.threads.delete_thread(id.clone()).await? {
             return Err(RpcError::not_found(format!("no thread {id}")));
         }

@@ -54,7 +54,7 @@ pub enum StoreError {
     #[error("applying SQLite migrations")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error(
-        "state database at {path} does not match this viz's schema; move or delete the state directory ({directory}) and restart viz"
+        "state database at {path} does not match this viz's schema — a newer database schema may require a newer viz, so upgrade viz; a pre-migration backup is preserved next to the database when a migration ran ({directory})"
     )]
     SchemaMismatch {
         /// The incompatible database file.
@@ -134,6 +134,9 @@ impl Store {
     /// enforcement disabled, before the runtime pool opens with enforcement
     /// enabled.
     async fn migrate(path: &Path) -> Result<(), StoreError> {
+        let existing_nonempty = tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -149,12 +152,19 @@ impl Store {
                 path: path.to_owned(),
                 source,
             })?;
-        let result = Self::apply_migrations(path, &pool).await;
+        let result = Self::apply_migrations(path, &pool, existing_nonempty).await;
         pool.close().await;
         result
     }
 
-    async fn apply_migrations(path: &Path, pool: &SqlitePool) -> Result<(), StoreError> {
+    async fn apply_migrations(
+        path: &Path,
+        pool: &SqlitePool,
+        existing_nonempty: bool,
+    ) -> Result<(), StoreError> {
+        if existing_nonempty {
+            Self::backup_before_migration(path, pool).await?;
+        }
         if let Err(error) = sqlx::migrate!("./migrations").run(pool).await {
             if StoreError::is_schema_mismatch(&error) {
                 return Err(StoreError::schema_mismatch(path));
@@ -171,6 +181,43 @@ impl Store {
                 path.display()
             )));
         }
+        Ok(())
+    }
+
+    async fn backup_before_migration(path: &Path, pool: &SqlitePool) -> Result<(), StoreError> {
+        let migrator = sqlx::migrate!("./migrations");
+        let applied: Vec<i64> =
+            sqlx::query_scalar!("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(pool)
+                .await
+                .map_or_else(
+                    |_| Vec::new(),
+                    |versions| versions.into_iter().flatten().collect(),
+                );
+        let Some(version) = migrator
+            .iter()
+            .filter(|migration| !applied.contains(&migration.version))
+            .map(|migration| migration.version)
+            .max()
+        else {
+            return Ok(());
+        };
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".pre-migrate-v{version}.bak"));
+        let backup = PathBuf::from(name);
+        if backup.exists() {
+            return Ok(());
+        }
+        let backup_text = backup.to_string_lossy().into_owned();
+        let _ = sqlx::query!("VACUUM INTO ?", &backup_text)
+            .execute(pool)
+            .await?;
+        tracing::info!(
+            database = %path.display(),
+            backup = %backup.display(),
+            version,
+            "backed up SQLite database before applying migrations"
+        );
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -111,9 +111,14 @@ pub struct Session {
     /// Cancelled by [`Session::cancel`], so a prompt still waiting on its
     /// settings is never sent.
     turn: CancellationToken,
+    dispatch: Arc<AtomicU8>,
     gate: Gate,
     _stop: DropGuard,
 }
+
+const DISPATCH_PENDING: u8 = 0;
+const DISPATCH_DISPATCHED: u8 = 1;
+const DISPATCH_CANCELLED: u8 = 2;
 struct Driver {
     process: Process,
     stdin: ChildStdin,
@@ -422,6 +427,7 @@ impl Session {
             preamble,
             preamble_consumed: Arc::new(AtomicBool::new(false)),
             turn: CancellationToken::new(),
+            dispatch: Arc::new(AtomicU8::new(DISPATCH_PENDING)),
             gate,
             _stop: stop,
         })
@@ -460,6 +466,10 @@ impl Session {
     ///
     /// Returns [`Error::Busy`] while another turn runs, [`Error::Exited`] once
     /// the harness is gone.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one prompt task handles reconcile cancellation, atomic dispatch, and preamble consumption"
+    )]
     pub fn prompt(&mut self, input: PromptInput) -> Result<(), Error> {
         self.gate.start()?;
         let PromptInput {
@@ -469,6 +479,8 @@ impl Session {
         } = input;
         self.link.inbox.send(Inbound::TurnStarted);
         self.turn = CancellationToken::new();
+        let dispatch = Arc::new(AtomicU8::new(DISPATCH_PENDING));
+        self.dispatch = Arc::clone(&dispatch);
         let preamble = if self.preamble_consumed.load(Ordering::Acquire) {
             None
         } else {
@@ -479,21 +491,33 @@ impl Session {
         let session_id = self.id.clone();
         let (link, turn) = (self.link.clone(), self.turn.clone());
         tokio::spawn(async move {
-            if let Err(error) = link.reconcile(&session_id, &settings).await {
-                if turn.is_cancelled() {
+            let reconciled = {
+                let reconcile = link.reconcile(&session_id, &settings);
+                tokio::pin!(reconcile);
+                tokio::select! {
+                    biased;
+                    () = turn.cancelled() => None,
+                    result = &mut reconcile => Some(result),
+                }
+            };
+            match reconciled {
+                None => {
                     let cancelled = PromptResponse::new(StopReason::Cancelled);
                     link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
-                } else if matches!(error, crate::ReconcileError::TransportClosed) {
                     return;
-                } else {
-                    link.inbox.send(Inbound::ReconcileFailed(error.to_string()));
                 }
-                return;
-            }
-            if turn.is_cancelled() {
-                let cancelled = PromptResponse::new(StopReason::Cancelled);
-                link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
-                return;
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    if turn.is_cancelled() {
+                        let cancelled = PromptResponse::new(StopReason::Cancelled);
+                        link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
+                    } else if matches!(error, crate::ReconcileError::TransportClosed) {
+                        return;
+                    } else {
+                        link.inbox.send(Inbound::ReconcileFailed(error.to_string()));
+                    }
+                    return;
+                }
             }
             let text = match preamble {
                 Some(mut preamble) => {
@@ -511,13 +535,27 @@ impl Session {
                 .collect();
             let dispatched_session_id = session_id.0.to_string();
             let request = PromptRequest::new(session_id, blocks);
-            if turn.is_cancelled() {
+            if dispatch
+                .compare_exchange(
+                    DISPATCH_PENDING,
+                    DISPATCH_DISPATCHED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                let cancelled = PromptResponse::new(StopReason::Cancelled);
+                link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
+            } else if turn.is_cancelled() {
+                dispatch.store(DISPATCH_CANCELLED, Ordering::Release);
                 let cancelled = PromptResponse::new(StopReason::Cancelled);
                 link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
             } else if link.send_prompt(request) {
                 consumed.store(true, Ordering::Release);
                 link.inbox
                     .send(Inbound::PromptDispatched(dispatched_session_id));
+            } else {
+                dispatch.store(DISPATCH_CANCELLED, Ordering::Release);
             }
         });
         Ok(())
@@ -529,6 +567,15 @@ impl Session {
     ///
     /// Returns an error if the connection is closed.
     pub fn cancel(&self, mode: CancelMode) -> Result<(), Error> {
+        if self.is_closed() || self.link.connection.termination().is_some() {
+            return Err(Error::Exited);
+        }
+        let _previous = self.dispatch.compare_exchange(
+            DISPATCH_PENDING,
+            DISPATCH_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.turn.cancel();
         self.link.inbox.send(Inbound::Cancel(mode));
         Ok(())

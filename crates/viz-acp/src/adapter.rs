@@ -15,8 +15,8 @@ use agent_client_protocol::{
         schema::{
             CancelNotification, CompactionId, CompactionStatus, CompactionUpdate, ContentChunk,
             CreateElicitationRequest, CreateElicitationResponse, Notice, PromptResponse,
-            RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionId,
-            SessionUpdate, ToolCall, ToolCallId, UsageUpdate,
+            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+            SessionConfigOption, SessionId, SessionUpdate, ToolCall, ToolCallId, UsageUpdate,
         },
     },
 };
@@ -160,6 +160,10 @@ enum CancelState {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent lifecycle flags for terminal state, prompt dispatch, and exit draining"
+)]
 pub struct Adapter {
     events: mpsc::Sender<HarnessEvent>,
     inbox: mpsc::WeakSender<Inbound>,
@@ -177,6 +181,9 @@ pub struct Adapter {
     baseline: Option<Tokens>,
     turn: TurnState,
     open_questions: Vec<RequestId>,
+    prompt_dispatched: bool,
+    pending_cancel: Option<CancelMode>,
+    exiting: bool,
     done: bool,
 }
 impl Adapter {
@@ -201,6 +208,9 @@ impl Adapter {
             baseline: None,
             turn: TurnState::Idle,
             open_questions: Vec::new(),
+            prompt_dispatched: false,
+            pending_cancel: None,
+            exiting: false,
             done: false,
         };
         tokio::spawn(adapter.run(inbox));
@@ -252,10 +262,10 @@ impl Adapter {
         if self.done {
             return;
         }
-        if self.events.is_closed()
+        let overloaded = self.events.is_closed()
             || self.events.capacity() <= TERMINAL_EVENTS
-            || self.events.try_send(event).is_err()
-        {
+            || self.events.try_send(event).is_err();
+        if overloaded && !self.exiting {
             self.fail(OVERLOAD.to_owned());
         }
     }
@@ -323,6 +333,8 @@ impl Adapter {
                 };
                 self.open_tools.clear();
                 self.cancel = CancelState::Idle;
+                self.prompt_dispatched = false;
+                self.pending_cancel = None;
             }
             Inbound::Cancel(mode) => self.cancel(mode),
             Inbound::Withdrawn(id) => self.withdrawn(id),
@@ -330,7 +342,11 @@ impl Adapter {
             Inbound::TurnDone(result) => self.turn_done(result),
             Inbound::ReconcileFailed(message) => self.reconcile_failed(message),
             Inbound::PromptDispatched(session_id) => {
+                self.prompt_dispatched = true;
                 self.emit(HarnessEvent::PromptDispatched { session_id });
+                if let Some(mode) = self.pending_cancel.take() {
+                    self.cancel(mode);
+                }
             }
             Inbound::Notice(level, message) => self.emit(HarnessEvent::Notice { level, message }),
             Inbound::Exited(message) => {
@@ -369,10 +385,23 @@ impl Adapter {
         {
             questions.cancel();
         }
+        self.prompt_dispatched = false;
+        self.pending_cancel = None;
     }
 
     fn cancel(&mut self, mode: CancelMode) {
         if !matches!(self.turn, TurnState::Active { .. }) || self.done {
+            return;
+        }
+        if !self.prompt_dispatched {
+            self.withdraw_questions();
+            self.pending_cancel = if mode == CancelMode::Immediate
+                || self.pending_cancel == Some(CancelMode::Immediate)
+            {
+                Some(CancelMode::Immediate)
+            } else {
+                Some(mode)
+            };
             return;
         }
         match mode {
@@ -394,7 +423,7 @@ impl Adapter {
     }
 
     fn send_cancel(&mut self) {
-        if self.done || self.cancel == CancelState::Sent {
+        if self.done || self.cancel == CancelState::Sent || !self.prompt_dispatched {
             return;
         }
         self.cancel = CancelState::Sent;
@@ -433,6 +462,7 @@ impl Adapter {
     }
 
     fn exited(&mut self, message: String) {
+        self.exiting = true;
         self.withdraw_questions();
         if self.done {
             return;
@@ -652,11 +682,16 @@ impl Adapter {
             .clone()
             .or_else(|| tracked.map(|tracked| tracked.tool.title().to_owned()))
             .unwrap_or_else(|| "this action".to_owned());
-        let permission = Permission::new(request.options);
-        if self.turn_active() {
+        let response = if self.turn_active() {
+            Permission::new(request.options).response()
+        } else {
+            RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+        };
+        let allowed = matches!(response.outcome, RequestPermissionOutcome::Selected(_));
+        if self.turn_active() && allowed {
             let _entry = self.ingest_tool(ToolReport::Update(tool_call), Some(&title));
         }
-        Self::respond(responder, permission.response());
+        Self::respond(responder, response);
     }
 
     fn turn_done(&mut self, result: Result<PromptResponse, agent_client_protocol::Error>) {

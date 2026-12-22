@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use serde::Deserialize;
 use viz_config::{
     Component, ConfigFile, ConfigRoot, Endpoint, Error as ConfigError, ExposeSecret as _, Secret,
-    StateRoot,
+    SocketPath, StateRoot,
 };
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +44,19 @@ fn secret_sources_parse_and_resolve() -> Result<(), Box<dyn std::error::Error>> 
         .expect_err("inline secrets are rejected");
     toml::from_str::<SecretDocument>("token = { file = \"/run/a\", env = \"A\" }")
         .expect_err("a secret takes one source");
+    let missing = root.path().join("missing-secret");
+    let error = toml::from_str::<SecretDocument>(&format!(
+        "token = {{ file = {:?} }}",
+        missing.display().to_string()
+    ))?
+    .token
+    .resolve()
+    .expect_err("missing secret file fails");
+    let message = error.to_string();
+    assert!(
+        message.contains("No such file") || message.contains("os error"),
+        "secret file error must include its I/O source: {message}"
+    );
     Ok(())
 }
 
@@ -67,6 +80,10 @@ fn config_loads_component_tables_and_roots() -> Result<(), Box<dyn std::error::E
     };
     assert_eq!(socket.as_str(), "/tmp/studio.sock");
     Endpoint::resolve(Some("missing"), Some(&config)).expect_err("unknown environment");
+    assert!(matches!(
+        Endpoint::resolve(Some("../escape"), Some(&config)),
+        Err(viz_config::ResolveEndpointError::InvalidEnvironment(_))
+    ));
 
     let state_root = StateRoot::load(Some(&config))?;
     assert_eq!(state_root.client(), state.join("client"));
@@ -126,6 +143,8 @@ fn endpoints_validate_addresses() -> Result<(), Box<dyn std::error::Error>> {
     "unix:relative.sock"
         .parse::<Endpoint>()
         .expect_err("relative sockets are invalid");
+    SocketPath::new("/tmp/viz.sock/".into()).expect_err("trailing slash is invalid");
+    SocketPath::new("/tmp/viz.sock/.".into()).expect_err("trailing dot component is invalid");
     Ok(())
 }
 

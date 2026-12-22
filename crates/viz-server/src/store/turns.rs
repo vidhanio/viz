@@ -7,8 +7,10 @@ use viz_protocol::{
 };
 
 use super::{
-    Store, StoreError, attachments::put_attachments_conn, enum_from_sql, enum_text, now_ms,
-    parse_thread_id, parse_turn_id, threads::touch_thread,
+    Store, StoreError,
+    attachments::put_attachments_conn,
+    enum_from_sql, enum_text, now_ms, parse_thread_id, parse_turn_id,
+    threads::{mark_thread_unread_conn, touch_thread},
 };
 
 /// A running turn claimed by [`Store::start_turn`], including its persisted
@@ -157,6 +159,9 @@ impl Store {
         };
         let thread_id = parse_thread_id(&row.thread_id)?;
         let _ = touch_thread(&mut tx, thread_id.as_str(), ended_at).await?;
+        if matches!(status, TurnStatus::Completed | TurnStatus::Failed) {
+            mark_thread_unread_conn(&mut tx, thread_id.as_str()).await?;
+        }
         let summary = row.into_summary()?;
         tx.commit().await?;
         Ok(summary)

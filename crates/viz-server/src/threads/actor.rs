@@ -99,7 +99,7 @@ impl Actor {
                 }
                 Wake::Settled => {
                     self.settle_barrier = None;
-                    self.resume_after_settle().await;
+                    Box::pin(self.resume_after_settle()).await;
                 }
                 Wake::Timer => self.handle_deadline().await,
             }
@@ -539,7 +539,13 @@ impl Actor {
         Ok(outcome)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::wildcard_enum_match_arm,
+        reason = "one steer transition handles every execution state and explicit cancel failure fallback"
+    )]
     fn enter_steering(&mut self, pending: PendingSteer) -> ThreadResult<()> {
+        self.withdraw_active_questions();
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
             Execution::Opening(opening) => {
@@ -561,13 +567,29 @@ impl Actor {
                     })),
                 });
                 self.emit_live(None, None);
-                if let Execution::Steering(Steering {
-                    stage: SteeringStage::Active(active),
-                    ..
-                }) = &self.execution
-                    && let Err(error) = active.harness.session.cancel(CancelMode::WhenToolsIdle)
-                {
+                let cancel_error = match &mut self.execution {
+                    Execution::Steering(Steering {
+                        stage: SteeringStage::Active(active),
+                        ..
+                    }) => active
+                        .harness
+                        .session
+                        .cancel(CancelMode::WhenToolsIdle)
+                        .err(),
+                    _ => None,
+                };
+                if let Some(error) = cancel_error {
                     tracing::debug!(%error, "sending steer cancel failed");
+                    let grace = self.settings.cancel_grace;
+                    if let Execution::Steering(Steering {
+                        stage: SteeringStage::Active(active),
+                        ..
+                    }) = &mut self.execution
+                    {
+                        active.cancel = SteerCancel::Cancelling {
+                            deadline: Instant::now() + grace,
+                        };
+                    }
                 }
             }
             Execution::Cancelling(cancelling) => {
@@ -615,19 +637,7 @@ impl Actor {
         let harness = match std::mem::replace(&mut self.execution, Execution::Cold) {
             Execution::Warm(warm) => {
                 let harness = warm.into_harness();
-                if harness.harness_id == resolved.harness_id()
-                    && !clears_applied_settings(
-                        harness.applied_settings.as_ref(),
-                        resolved.settings(),
-                    )
-                {
-                    Some(harness)
-                } else {
-                    drop(harness);
-                    self.options.clear();
-                    self.slash_commands.clear();
-                    None
-                }
+                self.compatible_harness(harness, &resolved)
             }
             other @ (Execution::Cold
             | Execution::Opening(_)
@@ -698,19 +708,4 @@ impl Actor {
 
 fn busy_conflict() -> ThreadsError {
     ThreadsError::Conflict("thread is active".to_owned())
-}
-
-fn clears_applied_settings(
-    previous: Option<&viz_protocol::ThreadSettings>,
-    next: &viz_protocol::ThreadSettings,
-) -> bool {
-    let Some(previous) = previous else {
-        return false;
-    };
-    (previous.model.is_some() && next.model.is_none())
-        || (previous.thinking.is_some() && next.thinking.is_none())
-        || previous
-            .options
-            .keys()
-            .any(|id| !next.options.contains_key(id))
 }

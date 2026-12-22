@@ -28,6 +28,12 @@ mod worktree;
 
 pub use self::worktree::git_error;
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "serializes thread.delete worktree cleanup across concurrent requests"
+)]
+type WorktreeDeleteLock = tokio::sync::Mutex<()>;
+
 /// Shared RPC dispatcher for one server process.
 #[derive(Debug)]
 pub struct Rpc {
@@ -42,6 +48,7 @@ pub struct Rpc {
     agents: Agents,
     worktrees: ManagedWorktrees,
     subscriptions: Subscriptions,
+    worktree_delete: WorktreeDeleteLock,
 }
 
 impl Rpc {
@@ -74,6 +81,7 @@ impl Rpc {
             agents,
             worktrees,
             subscriptions,
+            worktree_delete: WorktreeDeleteLock::const_new(()),
         }
     }
 

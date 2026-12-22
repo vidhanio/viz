@@ -7,10 +7,12 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest as _, Sha256};
 use viz_git::Repository;
 use viz_protocol::{ThreadDeleted, ThreadSummary};
 
 const SLUG_MAX: usize = 40;
+const HASH_CHARS: usize = 12;
 
 /// Failure creating or locating a managed worktree.
 #[derive(Debug, thiserror::Error)]
@@ -145,6 +147,9 @@ impl ManagedWorktrees {
                 ThreadDeleted::NoWorktree
             };
         }
+        if !path.exists() {
+            return ThreadDeleted::Removed { path: path_text };
+        }
         let repository = match Repository::open(&path).await {
             Ok(repository) => repository,
             Err(error) => return Self::kept(path_text, format!("cannot open worktree: {error}")),
@@ -209,14 +214,27 @@ impl ManagedWorktrees {
         path.starts_with(&self.root)
     }
 
+    /// The managed worktree root containing `cwd`, when `cwd` is inside one.
+    #[must_use]
+    pub fn managed_path(&self, cwd: &Path) -> Option<PathBuf> {
+        containing_worktree(&self.root, cwd)
+    }
+
+    /// Whether any thread references the worktree at `path`.
+    #[must_use]
+    pub fn references_any(threads: &[ThreadSummary], path: &Path) -> bool {
+        Self::references(threads, path)
+    }
+
     fn path_for(&self, repository: &Path, branch: &str) -> PathBuf {
         let name = repository.file_name().map_or_else(
             || "repo".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        self.root
-            .join(slug(&name, "repo"))
-            .join(slug(branch, "worktree"))
+        let repository_key = repository.to_string_lossy();
+        let repository_dir = format!("{}-{}", slug(&name, "repo"), short_hash(&repository_key));
+        let branch_dir = format!("{}-{}", slug(branch, "worktree"), short_hash(branch));
+        self.root.join(repository_dir).join(branch_dir)
     }
 
     fn references(threads: &[ThreadSummary], path: &Path) -> bool {
@@ -272,4 +290,10 @@ fn slug(text: &str, fallback: &str) -> String {
     } else {
         slug
     }
+}
+
+fn short_hash(value: &str) -> String {
+    let mut hash = hex::encode(Sha256::digest(value.as_bytes()));
+    hash.truncate(HASH_CHARS);
+    hash
 }

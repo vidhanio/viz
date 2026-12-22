@@ -1465,7 +1465,14 @@ async fn entryless_turns_have_deterministic_disjoint_page_ownership() {
         10,
     )
     .await;
-    assert_eq!(after_turns, Vec::<TurnSummary>::new());
+    assert_eq!(
+        after_turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        vec![only_failed, only_interrupted],
+        "forward paging from the beginning includes entryless turns"
+    );
     pool.close().await;
     server.shutdown().await;
 }
@@ -1627,6 +1634,69 @@ async fn plan_updates_persist_as_one_first_class_entry_per_turn() {
     assert_eq!(
         plan_count, 3,
         "each turn owns its own plan entry, even with an empty plan"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn prefix_search_matches_and_snippets_center_on_the_match() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+
+    let prefix_thread = launch(&client, &work).await;
+    assert_eq!(
+        completed_answer(&client, &prefix_thread, "hello").await,
+        "echo: hello"
+    );
+    let prefix_hits = search_scoped(&client, "hel", Some(prefix_thread)).await;
+    assert!(
+        prefix_hits.iter().any(|hit| hit.snippet.contains("hello")),
+        "the final FTS term matches by prefix: {prefix_hits:?}"
+    );
+
+    let long_thread = launch(&client, &work).await;
+    let long = format!("{} needle {}", "a".repeat(300), "b".repeat(300));
+    assert_eq!(
+        completed_answer(&client, &long_thread, &long).await,
+        format!("echo: {long}")
+    );
+    let long_hits = search_scoped(&client, "need", Some(long_thread)).await;
+    assert_ne!(long_hits.len(), 0);
+    for hit in &long_hits {
+        assert!(
+            hit.snippet.contains("needle"),
+            "snippet centers on the matching term: {}",
+            hit.snippet
+        );
+        assert!(hit.snippet.chars().count() <= 161, "{}", hit.snippet);
+    }
+    assert!(
+        long_hits
+            .iter()
+            .any(|hit| hit.snippet.starts_with('…') && hit.snippet.ends_with('…')),
+        "a mid-text match is windowed on both sides: {long_hits:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn completed_turn_marks_thread_unread() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+    assert!(!thread_detail(&client, &thread).await.summary.unread);
+    let turn = send_turn(&client, &thread, "background completion", Vec::new()).await;
+    assert_eq!(
+        completed_answer_from(wait_turn(&client, &thread, &turn.id, 20_000).await),
+        "echo: background completion"
+    );
+    assert!(
+        thread_detail(&client, &thread).await.summary.unread,
+        "turn completion sets the unread flag"
     );
     server.shutdown().await;
 }

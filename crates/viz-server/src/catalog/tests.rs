@@ -108,6 +108,7 @@ fn make_entry(state: HarnessProbeState) -> HarnessEntry {
         },
         default_model: None,
         model_default_thinking: BTreeMap::new(),
+        model_default_probed: BTreeSet::new(),
         has_ready: false,
         epoch: 0,
     }
@@ -333,5 +334,85 @@ fn stale_thinking_default_is_pruned_and_rediscovers() {
             }
         ),
         "{resolution:?}"
+    );
+}
+
+#[test]
+fn partial_model_only_live_update_preserves_thinking_knowledge() {
+    let choice = |value: &str| OptionChoice {
+        value: value.to_owned(),
+        name: value.to_owned(),
+        description: None,
+        group: None,
+    };
+    let mut entry = make_entry(HarnessProbeState::Ready);
+    entry.default_model = Some("deep".to_owned());
+    let _ = entry.info.model_thinking.insert(
+        "deep".to_owned(),
+        Knowledge::Known(vec![choice("low"), choice("high")]),
+    );
+    let partial = vec![HarnessOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: None,
+        category: Some(OptionCategory::Model),
+        kind: OptionKind::Select {
+            value: "deep".into(),
+            choices: vec![choice("echo"), choice("deep")],
+        },
+    }];
+    let _changed = observe_live_entry(&mut entry, Some(&partial), None);
+    assert!(
+        matches!(
+            entry.info.model_thinking.get("deep"),
+            Some(Knowledge::Known(_))
+        ),
+        "a model-only partial update must not clobber thinking to Unsupported: {:?}",
+        entry.info.model_thinking
+    );
+}
+
+#[test]
+fn unadvertised_default_thinking_is_not_rediscovered_forever() {
+    let choice = |value: &str| OptionChoice {
+        value: value.to_owned(),
+        name: value.to_owned(),
+        description: None,
+        group: None,
+    };
+    let mut entry = make_entry(HarnessProbeState::Ready);
+    entry.info.options = options();
+    entry.default_model = Some("echo".to_owned());
+    let _ = entry.info.model_thinking.insert(
+        "deep".to_owned(),
+        Knowledge::Known(vec![choice("low"), choice("high")]),
+    );
+    let _ = entry
+        .model_default_thinking
+        .insert("deep".to_owned(), "max".to_owned());
+    prune_model_default_thinking(&mut entry);
+    let desired = ThreadSettings {
+        model: Some("deep".to_owned()),
+        thinking: None,
+        options: BTreeMap::new(),
+    };
+    let first = resolve::resolve_entry("echo", &ThreadSettings::default(), &entry, &desired)
+        .expect("resolve entry");
+    assert!(
+        matches!(
+            first,
+            resolve::Resolution::NeedsDiscovery {
+                discovery: resolve::DiscoveryKind::DefaultThinking,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    let _inserted = entry.model_default_probed.insert("deep".to_owned());
+    let second = resolve::resolve_entry("echo", &ThreadSettings::default(), &entry, &desired)
+        .expect("resolve entry after probing");
+    assert!(
+        matches!(second, resolve::Resolution::Admitted(_)),
+        "a probed unadvertised default must not loop rediscovery: {second:?}"
     );
 }

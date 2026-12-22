@@ -757,7 +757,10 @@ async fn assert_migrated_database(
         "new activity should touch the migrated thread"
     );
     assert_eq!(tagged.archived, 0);
-    assert_eq!(tagged.unread, 0);
+    assert_eq!(
+        tagged.unread, 1,
+        "a completed live turn marks the migrated thread unread"
+    );
 
     let plain = load_thread(&pool, &fixture.thread_plain)
         .await
@@ -1506,4 +1509,60 @@ async fn failed_0002_migration_rolls_back_atomically() {
         .expect("count rolled-back attachments");
     assert_eq!(attachments, 3);
     pool.close().await;
+}
+
+#[tokio::test]
+async fn pending_migration_backs_up_an_existing_database_once() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let work = daemon.root.join("work");
+    fs::create_dir_all(&work).expect("create work directory");
+    let database = daemon.state.join("test/viz.sqlite");
+    fs::create_dir_all(database.parent().expect("database parent"))
+        .expect("create state directory");
+    let _fixture = prepare_legacy_database(&database, &work).await;
+    let backup = std::path::PathBuf::from(format!("{}.pre-migrate-v2.bak", database.display()));
+    assert!(!backup.exists());
+
+    let (server, _client) = daemon.start().await;
+    assert!(backup.is_file(), "pre-migration backup must be created");
+    let backup_pool = connect(&backup).await;
+    let versions: Vec<i64> = sqlx::query("SELECT version FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(&backup_pool)
+        .await
+        .expect("read backup migration versions")
+        .iter()
+        .map(|row| row.get("version"))
+        .collect();
+    assert_eq!(
+        versions,
+        vec![1_i64],
+        "backup keeps the pre-migration schema"
+    );
+    let columns = sqlx::query("SELECT name FROM pragma_table_info('threads')")
+        .fetch_all(&backup_pool)
+        .await
+        .expect("inspect backup columns");
+    let names: Vec<String> = columns.iter().map(|row| row.get("name")).collect();
+    assert!(names.iter().any(|name| name == "permissions"));
+    assert!(!names.iter().any(|name| name == "thinking"));
+    backup_pool.close().await;
+    server.shutdown().await;
+
+    let second = Daemon::new(&echo_harness(""));
+    let second_work = second.root.join("work");
+    fs::create_dir_all(&second_work).expect("create second work directory");
+    let second_database = second.state.join("test/viz.sqlite");
+    fs::create_dir_all(second_database.parent().expect("database parent"))
+        .expect("create second state directory");
+    let _fixture = prepare_legacy_database(&second_database, &second_work).await;
+    let second_backup =
+        std::path::PathBuf::from(format!("{}.pre-migrate-v2.bak", second_database.display()));
+    fs::write(&second_backup, "existing-backup").expect("pre-create backup");
+    let (second_server, _client) = second.start().await;
+    assert_eq!(
+        fs::read_to_string(&second_backup).expect("read existing backup"),
+        "existing-backup",
+        "an existing pre-migration backup is never overwritten"
+    );
+    second_server.shutdown().await;
 }

@@ -709,3 +709,53 @@ async fn disconnect_fails_inflight_and_future_calls() -> Result<(), Box<dyn std:
     assert!(matches!(follow_up, Error::Closed(_)));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn handshake_timeout_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, _server_io) = tokio::io::duplex(4096);
+    let client = RawClient::from_stream(client_io);
+    let result = time::timeout(Duration::from_secs(60), client.negotiate())
+        .await
+        .expect("negotiate is bounded by its handshake timeout");
+    match result {
+        Err(Error::Closed(reason)) => assert!(reason.contains("timed out"), "{reason}"),
+        other => panic!("expected handshake timeout, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_eof_drains_a_queued_reply_before_closing() -> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (mut connection, driver) = Connection::split(server_io);
+    let driver = tokio::spawn(driver);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let mut writer = FramedWrite::new(client_write, JsonCodec::<()>::new());
+    let mut reader = FramedRead::new(client_read, JsonCodec::<WireMessage>::new());
+    writer
+        .send(encode_message(&WireMessage::Request {
+            id: 7,
+            request: Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+        })?)
+        .await?;
+    writer.get_mut().shutdown().await?;
+    drop(writer);
+    let incoming = time::timeout(Duration::from_secs(2), connection.requests.recv())
+        .await?
+        .expect("request delivered");
+    time::sleep(Duration::from_millis(30)).await;
+    connection.responder.ok(incoming.id, Response::Ok).await?;
+    let response = time::timeout(Duration::from_secs(2), reader.next())
+        .await?
+        .expect("response frame")
+        .expect("valid response");
+    assert_eq!(
+        response,
+        WireMessage::Response {
+            id: 7,
+            result: Ok(Response::Ok),
+        }
+    );
+    let _ended = time::timeout(Duration::from_secs(2), driver).await;
+    Ok(())
+}

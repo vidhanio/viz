@@ -151,6 +151,14 @@ impl Bots {
         });
         self.homes
             .insert(thread_id.clone(), handle.clone(), home, instructions);
+        spawn_worker(
+            self,
+            handle.clone(),
+            thread_id.clone(),
+            &workers,
+            &shutdown,
+            &tasks,
+        );
         threads.publish(Event::ThreadSummaryUpserted(created.summary));
         threads.publish(Event::WorkspaceInvalidated);
         if let Some(discord) = &bot.discord {
@@ -164,7 +172,6 @@ impl Bots {
                 &tasks,
             );
         }
-        spawn_worker(self, handle.clone(), thread_id, &workers, &shutdown, &tasks);
         if let Err(error) =
             upsert_bot_schedules(&self.store, &handle, &declaration.schedule, now_ms()).await
         {

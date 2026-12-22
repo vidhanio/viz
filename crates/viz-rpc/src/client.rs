@@ -21,6 +21,7 @@ use tokio::{
     net::UnixStream,
     sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
+    time::{Duration, timeout},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_config::{Endpoint, TailnetAddr};
@@ -36,6 +37,7 @@ use crate::{
 
 const CALL_QUEUE_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Negotiated client for one viz server connection.
 ///
@@ -283,11 +285,14 @@ impl RawClient {
     /// Returns [`Error::VersionMismatch`] when the server speaks another
     /// protocol version, or any error from [`Self::call_raw`].
     pub async fn negotiate(self) -> Result<Client> {
-        let response = self
-            .call_raw(methods::Hello {
+        let response = timeout(
+            HANDSHAKE_TIMEOUT,
+            self.call_raw(methods::Hello {
                 protocol_version: PROTOCOL_VERSION,
-            })
-            .await?;
+            }),
+        )
+        .await
+        .map_err(|_elapsed| Error::Closed("rpc handshake timed out".into()))??;
         let hello = methods::Hello::decode(response)?;
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err(Error::VersionMismatch {

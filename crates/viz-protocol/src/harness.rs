@@ -199,10 +199,10 @@ impl HarnessOption {
     /// set through the generic options map.
     #[must_use]
     pub fn is_reserved(&self) -> bool {
-        self.category
-            .as_ref()
-            .is_some_and(Self::is_reserved_category)
-            || Self::is_reserved_id(&self.id)
+        self.category.as_ref().map_or_else(
+            || Self::is_reserved_id(&self.id),
+            Self::is_reserved_category,
+        )
     }
 
     /// Finds a model option in `options`, preferring an explicit model
@@ -389,6 +389,10 @@ mod tests {
         assert!(option("speed", Some(OptionCategory::Model)).is_reserved());
         assert!(option("speed", Some(OptionCategory::ThoughtLevel)).is_reserved());
         assert!(option("speed", Some(OptionCategory::Mode)).is_reserved());
+        assert!(
+            !option("model", Some(OptionCategory::Other("model".into()))).is_reserved(),
+            "an explicit non-reserved category wins over a reserved-looking id"
+        );
         assert!(!option("speed", Some(OptionCategory::Other("speed".into()))).is_reserved());
     }
 }

@@ -304,6 +304,42 @@ async fn add_worktree_reuses_existing_branch_and_rejects_checked_out() -> TestRe
 }
 
 #[tokio::test]
+async fn add_worktree_rejects_head_flags_and_malformed_branches() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let (repository, _root) = repository(outer.path()).await?;
+    for branch in ["", "HEAD", "@{-1}", "-flag", "-b", "bad..name", "bad name"] {
+        let error = repository
+            .add_worktree(&outer.path().join("invalid"), branch)
+            .await
+            .expect_err("invalid branch must be refused");
+        assert!(
+            matches!(&error, GitError::Invalid("branch name")),
+            "{branch:?}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_all_cancellable_uses_viz_identity_when_git_identity_is_empty() -> TestResult<()> {
+    let outer = tempfile::tempdir()?;
+    let root = outer.path().join("repo");
+    std::fs::create_dir_all(&root)?;
+    let repository = Repository::init(&root).await?;
+    git(&root, &["config", "user.name", ""])?;
+    git(&root, &["config", "user.email", ""])?;
+    write(&root, "fallback.txt", "fallback\n")?;
+    assert!(
+        repository
+            .commit_all_cancellable("fallback identity", &CancellationToken::new())
+            .await?
+    );
+    let ident = git(&root, &["log", "-1", "--format=%an <%ae>"])?;
+    assert_eq!(ident.trim(), "viz <viz@local>");
+    Ok(())
+}
+
+#[tokio::test]
 async fn branches_list_local_remote_and_current() -> TestResult<()> {
     let outer = tempfile::tempdir()?;
     let (repository, root) = repository(outer.path()).await?;

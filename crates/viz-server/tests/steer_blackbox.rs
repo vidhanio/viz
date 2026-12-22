@@ -1189,3 +1189,113 @@ async fn pending_steer_admission_failure_is_visible_and_recovers() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one opening-steer workflow verifies merged text, attachments, and single harness dispatch"
+)]
+async fn steering_during_opening_merges_the_undispatched_prompt_and_attachments() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let gate = daemon.root.join("opening-steer-gate");
+    let gate_text = gate.display().to_string();
+    let gate_secret =
+        common::secret_file(&daemon.root.join("opening-steer-gate.secret"), &gate_text);
+    let prompt_log = daemon.root.join("opening-steer-prompts.jsonl");
+    let log_secret = common::secret_file(
+        &daemon.root.join("opening-steer-log.secret"),
+        &prompt_log.to_string_lossy(),
+    );
+    let env = format!(
+        "[server.harnesses.echo.env]\n{}",
+        common::harness_env(&[
+            ("VIZ_MOCK_ACP_LIVE_OPEN_GATE", &gate_secret),
+            ("VIZ_MOCK_ACP_PROMPT_LOG", &log_secret),
+        ])
+    );
+    daemon.write_config(&format!("{}{env}", echo_harness("")));
+    let work = daemon.root.join("work");
+    fs::create_dir(&work).expect("work");
+    let (server, client) = daemon.start().await;
+    let thread = launch(&client, &work).await;
+
+    let first_bytes = b"first-opening-attachment";
+    let first = send_turn(
+        &client,
+        &thread,
+        "first opening prompt",
+        vec![attachment("first.txt", first_bytes)],
+    )
+    .await;
+    wait_for_file(
+        &PathBuf::from(format!("{gate_text}.started")),
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let steer_id = TurnId::new();
+    let steer_bytes = b"steer-attachment";
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: thread.clone(),
+            text: "steer follow-up".to_owned(),
+            attachments: vec![attachment("steer.txt", steer_bytes)],
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+    fs::write(&gate, "go").expect("release opening gate");
+
+    let answer = completed_answer_from(wait_turn(&client, &thread, &steer_id, 20_000).await);
+    let first_at = answer
+        .find("first opening prompt")
+        .expect("merged answer includes the undispatched prompt");
+    let steer_at = answer
+        .find("steer follow-up")
+        .expect("merged answer includes the steer prompt");
+    assert!(first_at < steer_at, "prompt order is preserved: {answer}");
+    let first_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
+    assert!(
+        matches!(
+            first_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Cancelled,
+                ..
+            }
+        ),
+        "the undispatched first turn still ends cancelled: {first_outcome:?}"
+    );
+
+    for (name, bytes) in [
+        ("first.txt", &first_bytes[..]),
+        ("steer.txt", &steer_bytes[..]),
+    ] {
+        let Response::Attachment(attachment) = rpc_ok(
+            &client,
+            Request::AttachmentGet(methods::AttachmentGet {
+                thread_id: thread.clone(),
+                digest: digest(bytes),
+            }),
+        )
+        .await
+        else {
+            panic!("expected merged attachment {name}");
+        };
+        assert_eq!(attachment.name, name);
+    }
+    let log = fs::read_to_string(&prompt_log).expect("prompt log");
+    let lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "only one prompt reached the harness: {log}");
+    assert!(
+        lines[0].contains("first opening prompt") && lines[0].contains("steer follow-up"),
+        "merged prompt reached the harness: {log}"
+    );
+    server.shutdown().await;
+}

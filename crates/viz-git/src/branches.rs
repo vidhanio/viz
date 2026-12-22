@@ -93,8 +93,13 @@ impl Repository {
         if !path.is_absolute() {
             return Err(Error::Invalid("absolute worktree path"));
         }
+        if branch.is_empty() || branch == "HEAD" || branch == "@{-1}" || branch.starts_with('-') {
+            return Err(Error::Invalid("branch name"));
+        }
         let mut validate = command(self.open_path());
-        validate.args(["check-ref-format", "--branch", branch]);
+        validate
+            .arg("check-ref-format")
+            .arg(format!("refs/heads/{branch}"));
         if run(validate).await.is_err() {
             return Err(Error::Invalid("branch name"));
         }

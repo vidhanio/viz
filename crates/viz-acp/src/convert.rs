@@ -223,6 +223,15 @@ impl ToolInput {
     fn command_str(&self) -> Option<&str> {
         self.command.as_ref().map(|command| command.text.as_str())
     }
+
+    const fn is_empty(&self) -> bool {
+        self.command.is_none()
+            && self.path.is_none()
+            && self.old_text.is_none()
+            && self.new_text.is_none()
+            && self.content.is_none()
+            && self.remote.is_none()
+    }
 }
 
 fn first_location(locations: Vec<acp::ToolCallLocation>) -> Option<BoundedText> {
@@ -290,11 +299,16 @@ impl ToolProjection {
         if let Some(content) = fields.content {
             self.set_content(content);
         }
-        if let Some(locations) = fields.locations {
-            self.location = first_location(locations);
+        if let Some(locations) = fields.locations
+            && let Some(location) = first_location(locations)
+        {
+            self.location = Some(location);
         }
         if let Some(raw_input) = fields.raw_input {
-            self.input = ToolInput::from(Some(raw_input));
+            let input = ToolInput::from(Some(raw_input));
+            if !input.is_empty() || self.input.is_empty() {
+                self.input = input;
+            }
         }
         if let Some(raw_output) = fields.raw_output {
             self.raw_output = Some(raw_text(&raw_output, MAX_TOOL_TEXT));
@@ -537,7 +551,9 @@ impl ToolProjection {
             }
         }
         self.content_text = text;
-        self.diff = diff;
+        if diff.is_some() {
+            self.diff = diff;
+        }
     }
 }
 impl ToViz for acp::PlanEntry {

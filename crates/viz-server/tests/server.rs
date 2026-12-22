@@ -1117,7 +1117,9 @@ async fn rejects_mismatched_database_schema_with_actionable_error() {
         .expect_err("mismatched database must be rejected");
     let message = error.to_string();
     assert!(message.contains("does not match"), "{message}");
-    assert!(message.contains("move or delete"), "{message}");
+    assert!(message.contains("upgrade viz"), "{message}");
+    assert!(message.contains("backup"), "{message}");
+    assert!(!message.contains("delete"), "{message}");
     assert!(!sandbox.socket.exists());
 
     fs::remove_file(&database).expect("remove foreign database");

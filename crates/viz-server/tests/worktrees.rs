@@ -191,7 +191,22 @@ async fn worktree_launch_uses_main_repo_and_managed_path() {
 
     let launched =
         thread(rpc_ok(&client, launch_worktree(&repo, "feature/build", "Worktree")).await);
-    let expected_path = sandbox.worktrees_root().join("repo").join("feature-build");
+    let expected_path = PathBuf::from(launched.summary.cwd.clone());
+    assert!(
+        expected_path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name.to_string_lossy().starts_with("repo-")),
+        "managed path keeps readable repository prefix: {}",
+        expected_path.display()
+    );
+    assert!(
+        expected_path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("feature-build-")),
+        "managed path sanitizes branch and adds a collision hash: {}",
+        expected_path.display()
+    );
     assert_eq!(launched.summary.title, "Worktree");
     assert_eq!(launched.summary.repo, canonical_repo.to_string_lossy());
     assert_eq!(
@@ -451,7 +466,10 @@ async fn startup_sweep_removes_only_empty_orphan_directories() {
 
     fs::write(dirty_path.join(".git"), "gitdir: /nonexistent/worktree\n")
         .expect("break worktree git link");
-    let root = sandbox.worktrees_root().join("repo");
+    let root = referenced_path
+        .parent()
+        .expect("referenced worktree repository directory")
+        .to_path_buf();
     let outside = sandbox.root().join("outside");
     fs::create_dir_all(outside.join("empty-target")).expect("outside dir");
     let linked_repository = sandbox.worktrees_root().join("linked-repo");
@@ -754,7 +772,14 @@ async fn fork_with_worktree_branch_creates_an_isolated_worktree() {
         )
         .await,
     );
-    let expected_path = sandbox.worktrees_root().join("repo").join("fork-work");
+    let expected_path = PathBuf::from(&forked.summary.cwd);
+    assert!(
+        expected_path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("fork-work-")),
+        "fork worktree path uses the sanitized branch plus hash: {}",
+        expected_path.display()
+    );
     assert_eq!(forked.summary.title, "Fork");
     assert_eq!(
         forked.summary.repo,
@@ -1117,15 +1142,20 @@ async fn launch_and_move_through_symlinks_persist_canonical_paths() {
 }
 
 #[tokio::test]
-async fn plain_launch_and_move_cannot_acquire_a_managed_worktree() {
+async fn plain_launch_inherits_existing_managed_worktree_and_move_stays_rejected() {
     let sandbox = Sandbox::new();
     let repo = sandbox.root().join("repo");
     init_repo(&repo);
     let (server, client) = sandbox.start().await;
     let owner = thread(rpc_ok(&client, launch_worktree(&repo, "owner", "Owner")).await);
     let worktree = PathBuf::from(owner.summary.cwd.clone());
-    let error = rpc_err(&client, launch(&worktree, "Plain")).await;
-    assert_eq!(error.code, ErrorCode::InvalidInput);
+    let plain = thread(rpc_ok(&client, launch(&worktree, "Plain")).await);
+    assert_eq!(plain.summary.cwd, worktree.to_string_lossy());
+    assert_eq!(plain.summary.repo, owner.summary.repo);
+    assert_eq!(
+        plain.summary.worktree, None,
+        "launching into a referenced worktree inherits it without claiming ownership"
+    );
     let normal = thread(rpc_ok(&client, launch(&repo, "Normal")).await);
     let error = rpc_err(
         &client,
@@ -1136,5 +1166,175 @@ async fn plain_launch_and_move_cannot_acquire_a_managed_worktree() {
     )
     .await;
     assert_eq!(error.code, ErrorCode::Conflict);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one reopen, keep-dirty, clean, and remove workflow reads in order"
+)]
+async fn reopening_a_kept_dirty_worktree_adopts_ownership_until_cleaned() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let (server, client) = sandbox.start().await;
+    let owner = thread(rpc_ok(&client, launch_worktree(&repo, "kept", "Owner")).await);
+    let worktree = PathBuf::from(owner.summary.cwd.clone());
+    fs::write(worktree.join("scratch.txt"), "dirty\n").expect("dirty worktree");
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete(methods::ThreadDelete {
+                id: owner.summary.id.clone(),
+            }),
+        )
+        .await,
+    );
+    assert!(matches!(outcome, ThreadDeleted::Kept { .. }), "{outcome:?}");
+
+    let reopened = thread(rpc_ok(&client, launch(&worktree, "Reopened")).await);
+    assert_eq!(reopened.summary.cwd, worktree.to_string_lossy());
+    assert_eq!(reopened.summary.repo, owner.summary.repo);
+    assert_eq!(
+        reopened.summary.worktree.as_deref(),
+        Some(worktree.to_string_lossy().as_ref()),
+        "an unowned managed worktree is adopted by a fresh launch"
+    );
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete(methods::ThreadDelete {
+                id: reopened.summary.id,
+            }),
+        )
+        .await,
+    );
+    assert!(
+        matches!(&outcome, ThreadDeleted::Kept { path, reason }
+            if path == &worktree.to_string_lossy() && reason.contains("local changes")),
+        "adopted dirty worktree is kept: {outcome:?}"
+    );
+
+    fs::remove_file(worktree.join("scratch.txt")).expect("clean worktree");
+    let clean = thread(rpc_ok(&client, launch(&worktree, "Clean")).await);
+    assert_eq!(
+        clean.summary.worktree.as_deref(),
+        Some(worktree.to_string_lossy().as_ref())
+    );
+    let outcome = deleted(
+        rpc_ok(
+            &client,
+            Request::ThreadDelete(methods::ThreadDelete {
+                id: clean.summary.id,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        outcome,
+        ThreadDeleted::Removed {
+            path: worktree.to_string_lossy().into_owned(),
+        }
+    );
+    assert!(!worktree.exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn worktree_paths_disambiguate_same_basename_repos_and_long_branches() {
+    let sandbox = Sandbox::new();
+    let repo_a = sandbox.root().join("a/repo");
+    let repo_b = sandbox.root().join("b/repo");
+    init_repo(&repo_a);
+    init_repo(&repo_b);
+    let (server, client) = sandbox.start().await;
+
+    let first = thread(rpc_ok(&client, launch_worktree(&repo_a, "same-branch", "Repo A")).await);
+    let second = thread(rpc_ok(&client, launch_worktree(&repo_b, "same-branch", "Repo B")).await);
+    assert_ne!(
+        first.summary.cwd, second.summary.cwd,
+        "repositories sharing a basename get distinct worktree roots"
+    );
+    assert!(PathBuf::from(&first.summary.cwd).is_dir());
+    assert!(PathBuf::from(&second.summary.cwd).is_dir());
+
+    let prefix = "x".repeat(60);
+    let branch_a = format!("long-{prefix}-a");
+    let branch_b = format!("long-{prefix}-b");
+    let long_a = thread(rpc_ok(&client, launch_worktree(&repo_a, &branch_a, "Long A")).await);
+    let long_b = thread(rpc_ok(&client, launch_worktree(&repo_a, &branch_b, "Long B")).await);
+    assert_ne!(
+        long_a.summary.cwd, long_b.summary.cwd,
+        "long branch names sharing a slug prefix get distinct worktree paths"
+    );
+    assert_eq!(
+        git(
+            Path::new(&long_a.summary.cwd),
+            &["branch", "--show-current"]
+        )
+        .trim(),
+        branch_a
+    );
+    assert_eq!(
+        git(
+            Path::new(&long_b.summary.cwd),
+            &["branch", "--show-current"]
+        )
+        .trim(),
+        branch_b
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_deletes_sharing_a_worktree_never_race_git_removal() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root().join("repo");
+    init_repo(&repo);
+    let (server, client) = sandbox.start().await;
+    let owner = thread(rpc_ok(&client, launch_worktree(&repo, "shared", "Owner")).await);
+    let worktree = PathBuf::from(owner.summary.cwd.clone());
+    let fork = thread(
+        rpc_ok(
+            &client,
+            Request::ThreadFork(methods::ThreadFork {
+                id: owner.summary.id.clone(),
+                up_to_seq: None,
+                title: Some("Fork".to_owned()),
+                worktree_branch: None,
+            }),
+        )
+        .await,
+    );
+    let owner_client = client.clone();
+    let fork_client = client.clone();
+    let (owner_result, fork_result) = tokio::join!(
+        owner_client.call_raw(Request::ThreadDelete(methods::ThreadDelete {
+            id: owner.summary.id,
+        })),
+        fork_client.call_raw(Request::ThreadDelete(methods::ThreadDelete {
+            id: fork.summary.id,
+        })),
+    );
+    let owner_outcome = deleted(owner_result.expect("owner delete response"));
+    let fork_outcome = deleted(fork_result.expect("fork delete response"));
+    assert!(
+        !worktree.exists(),
+        "the shared worktree is removed after both deletes: owner={owner_outcome:?}, fork={fork_outcome:?}"
+    );
+    for outcome in [&owner_outcome, &fork_outcome] {
+        if let ThreadDeleted::Kept { reason, .. } = outcome {
+            assert!(
+                reason.contains("another thread uses"),
+                "no concurrent delete reports a false git removal failure: {outcome:?}"
+            );
+        }
+    }
+    assert!(
+        matches!(owner_outcome, ThreadDeleted::Removed { .. })
+            || matches!(fork_outcome, ThreadDeleted::Removed { .. }),
+        "one delete owns the actual removal: {owner_outcome:?} / {fork_outcome:?}"
+    );
     server.shutdown().await;
 }

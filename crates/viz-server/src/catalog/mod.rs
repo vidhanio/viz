@@ -2,7 +2,7 @@
 //! the single validated settings admission gate.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -232,6 +232,9 @@ struct HarnessEntry {
     /// Advertised default thinking value per model, captured only by clean
     /// startup and targeted probes; live sessions never set defaults.
     model_default_thinking: BTreeMap<String, String>,
+    /// Models whose default thinking value has already been probed (even if
+    /// the harness advertised no usable default), preventing rediscovery loops.
+    model_default_probed: BTreeSet<String>,
     has_ready: bool,
     /// Monotonic version bumped by refresh results and invalidations so stale
     /// async observations cannot overwrite newer catalog state.
@@ -264,6 +267,19 @@ fn prune_model_default_thinking(entry: &mut HarnessEntry) {
     entry
         .model_default_thinking
         .retain(|model, value| thinking_knowledge_allows(model_thinking.get(model), value));
+}
+
+fn purge_non_default_model_thinking(entry: &mut HarnessEntry) {
+    let default = entry.default_model.clone();
+    let is_default = |model: &str| default.as_deref() == Some(model);
+    entry
+        .info
+        .model_thinking
+        .retain(|model, _| is_default(model));
+    entry
+        .model_default_thinking
+        .retain(|model, _| is_default(model));
+    entry.model_default_probed.retain(|model| is_default(model));
 }
 
 async fn wait_probe(rx: &mut watch::Receiver<bool>) {
@@ -357,6 +373,7 @@ impl HarnessCatalog {
                 info,
                 default_model: None,
                 model_default_thinking: BTreeMap::new(),
+                model_default_probed: BTreeSet::new(),
                 has_ready: false,
                 epoch: 0,
             };
@@ -428,9 +445,11 @@ impl HarnessCatalog {
         };
         let mut changed = false;
         slot.state.send_modify(|entry| {
-            let next = HarnessProbeState::Stale { message };
-            changed = entry.info.probe_state != next;
-            entry.info.probe_state = next;
+            let before = entry.clone();
+            entry.info.probe_state = HarnessProbeState::Stale { message };
+            purge_non_default_model_thinking(entry);
+            entry.epoch = entry.epoch.saturating_add(1);
+            changed = *entry != before;
         });
         if changed {
             self.emit_changed();
@@ -493,6 +512,7 @@ impl HarnessCatalog {
                 }
                 changed = true;
             }
+            let _inserted = entry.model_default_probed.insert(model.to_owned());
             prune_model_default_thinking(entry);
         });
         if changed {
@@ -563,8 +583,11 @@ fn observe_live_entry(
             if entry.default_model.is_none() {
                 entry.default_model = Some(model.clone());
             }
-            let knowledge = thinking_from_options(options);
-            let _previous = entry.info.model_thinking.insert(model, knowledge);
+            if HarnessOption::find_thinking_option(options).is_some() {
+                let knowledge = thinking_from_options(options);
+                let _previous = entry.info.model_thinking.insert(model.clone(), knowledge);
+                let _removed = entry.model_default_probed.remove(&model);
+            }
         }
         if entry.info.options.is_empty() {
             entry.info.options = options.to_vec();

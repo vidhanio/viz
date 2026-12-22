@@ -2404,6 +2404,18 @@ async fn cancelling_during_initial_reconcile_preserves_the_preamble() {
     std::fs::write(&gate, "").expect("release reconcile");
     let events = harnessed.finish().await;
     assert_eq!(end(&events), &TurnEnd::Cancelled);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::CancelSent)),
+        "cancel during reconcile must not send session/cancel before a prompt: {events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, HarnessEvent::PromptDispatched { .. })),
+        "cancelled reconcile must not dispatch a prompt: {events:#?}"
+    );
     let reply = text(&harnessed.turn("second").await);
     assert!(
         reply.contains("user: earlier transcript") && reply.ends_with("</context>\n\nsecond"),

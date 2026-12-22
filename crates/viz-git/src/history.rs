@@ -46,16 +46,30 @@ impl Repository {
             _ => return Err(failure(&git, &status.stderr)),
         }
         let mut git = command(checkout);
-        git.args([
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "--no-verify",
-            "-m",
-            message,
-        ]);
+        let fallback_identity = self.missing_identity(checkout, cancel).await?;
+        git.args(["-c", "commit.gpgsign=false"]);
+        for (key, value) in fallback_identity {
+            git.arg("-c").arg(format!("{key}={value}"));
+        }
+        git.args(["commit", "--quiet", "--no-verify", "-m", message]);
         run_until(git, Some(cancel)).await?;
         Ok(true)
+    }
+
+    async fn missing_identity(
+        &self,
+        checkout: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<(&'static str, &'static str)>, Error> {
+        let mut missing = Vec::new();
+        for (key, fallback) in [("user.name", "viz"), ("user.email", "viz@local")] {
+            let mut git = command(checkout);
+            git.args(["config", "--get", key]);
+            let output = output_until(&mut git, Some(cancel)).await?;
+            if !output.status.success() || output.stdout.trim_ascii().is_empty() {
+                missing.push((key, fallback));
+            }
+        }
+        Ok(missing)
     }
 }

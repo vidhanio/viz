@@ -307,6 +307,10 @@ impl Server {
         ]
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "session/new keeps every gate and response option visible in order"
+    )]
     fn new_session(
         &mut self,
         conn: &mut Connection,
@@ -319,6 +323,16 @@ impl Server {
             return Err(Error::auth_required());
         }
         if let Some(gate) = &self.config.new_session_gate {
+            let started = format!("{}.started", gate.display());
+            fs::write(&started, "")
+                .map_err(|error| Error::new(-32603, format!("write open gate: {error}")))?;
+            while !gate.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if request.system_prompt.is_some()
+            && let Some(gate) = &self.config.live_open_gate
+        {
             let started = format!("{}.started", gate.display());
             fs::write(&started, "")
                 .map_err(|error| Error::new(-32603, format!("write open gate: {error}")))?;

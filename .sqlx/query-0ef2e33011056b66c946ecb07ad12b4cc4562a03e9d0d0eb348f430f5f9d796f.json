@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries\n             WHERE thread_id = ?\n               AND (? IS NULL OR seq < ?)\n               AND (? IS NULL OR seq > ?)\n             ORDER BY CASE WHEN ? IS NOT NULL THEN seq END ASC,\n                      CASE WHEN ? IS NULL THEN seq END DESC\n             LIMIT ?",
+  "query": "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries\n                     WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -71,7 +71,7 @@
       }
     ],
     "parameters": {
-      "Right": 8
+      "Right": 3
     },
     "nullable": [
       false,
@@ -82,5 +82,5 @@
       false
     ]
   },
-  "hash": "e05d1c9441fceb59e5b47614fdacf8e440becdb9fdfdbd0d85a4b1e578b1a31f"
+  "hash": "0ef2e33011056b66c946ecb07ad12b4cc4562a03e9d0d0eb348f430f5f9d796f"
 }

@@ -260,24 +260,29 @@ impl Agents {
             .await?
             .ok_or_else(|| RpcError::not_found(format!("no thread {parent_id}")))?;
         let links = self.store.list_children(parent_id).await?;
-        let mut children = Vec::with_capacity(links.len());
-        for link in links {
-            match self.link_summary(link.clone()).await {
-                Ok(summary) => children.push(summary),
-                Err(error) => children.push(ChildSummary {
-                    parent: ThreadRef {
-                        env: self.environment.clone(),
-                        thread_id: link.parent_id,
+        let children = futures_util::future::join_all(links.into_iter().map(|link| {
+            let parent = ThreadRef {
+                env: self.environment.clone(),
+                thread_id: link.parent_id.clone(),
+            };
+            let child = link.child.clone();
+            let title = link.title.clone();
+            async move {
+                match self.link_summary(link).await {
+                    Ok(summary) => summary,
+                    Err(error) => ChildSummary {
+                        parent,
+                        child,
+                        title,
+                        status: ThreadStatus::Error,
+                        pending_question: None,
+                        last_answer: None,
+                        error: Some(error.to_string()),
                     },
-                    child: link.child,
-                    title: link.title,
-                    status: ThreadStatus::Error,
-                    pending_question: None,
-                    last_answer: None,
-                    error: Some(error.to_string()),
-                }),
+                }
             }
-        }
+        }))
+        .await;
         Ok(children)
     }
 

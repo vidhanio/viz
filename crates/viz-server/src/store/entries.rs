@@ -45,35 +45,44 @@ impl Store {
     ) -> Result<EntryPage, StoreError> {
         let limit = validated_limit(limit)?;
         let fetch_limit = i64::from(limit) + 1;
-        let before = match cursor {
-            EntryCursor::Before { seq } => Some(seq),
-            EntryCursor::Latest | EntryCursor::After { .. } => None,
-        };
-        let after = match cursor {
-            EntryCursor::After { seq } => Some(seq),
-            EntryCursor::Latest | EntryCursor::Before { .. } => None,
-        };
         let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query_as!(
-            EntryRow,
-            "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
-             WHERE thread_id = ?
-               AND (? IS NULL OR seq < ?)
-               AND (? IS NULL OR seq > ?)
-             ORDER BY CASE WHEN ? IS NOT NULL THEN seq END ASC,
-                      CASE WHEN ? IS NULL THEN seq END DESC
-             LIMIT ?",
-            thread_id.as_str(),
-            before,
-            before,
-            after,
-            after,
-            after,
-            after,
-            fetch_limit
-        )
-        .fetch_all(&mut *tx)
-        .await?;
+        let rows = match cursor {
+            EntryCursor::Latest => {
+                sqlx::query_as!(
+                    EntryRow,
+                    "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+                     WHERE thread_id = ? ORDER BY seq DESC LIMIT ?",
+                    thread_id.as_str(),
+                    fetch_limit
+                )
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            EntryCursor::Before { seq } => {
+                sqlx::query_as!(
+                    EntryRow,
+                    "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+                     WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                    thread_id.as_str(),
+                    seq,
+                    fetch_limit
+                )
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            EntryCursor::After { seq } => {
+                sqlx::query_as!(
+                    EntryRow,
+                    "SELECT seq, id, thread_id, turn_id, data_json, created_at FROM entries
+                     WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                    thread_id.as_str(),
+                    seq,
+                    fetch_limit
+                )
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
         let (entries, has_more) = page_entries(rows, cursor, limit)?;
         let turns = fetch_turns_for(&mut tx, &thread_id, cursor, &entries, has_more).await?;
         tx.commit().await?;
@@ -376,7 +385,7 @@ async fn empty_page_turns(
         }
         EntryCursor::Before { .. } => Ok(Vec::new()),
         EntryCursor::After { seq } => {
-            if max_entry_seq.is_some_and(|max| seq >= max) {
+            if max_entry_seq.is_none_or(|max| seq >= max) {
                 let rows = trailing_turns(conn, thread_id).await?;
                 summarize_turns(rows)
             } else {

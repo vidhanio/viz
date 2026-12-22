@@ -161,7 +161,10 @@ impl Actor {
     }
 
     async fn on_prompt_dispatched(&mut self, session_id: String) {
-        let settings = self.active_turn().map(|turn| turn.settings().clone());
+        let settings = self.active_turn_mut().map(|turn| {
+            turn.dispatched = true;
+            turn.settings().clone()
+        });
         if let Some(settings) = settings {
             self.execution.record_applied_settings(settings);
         }

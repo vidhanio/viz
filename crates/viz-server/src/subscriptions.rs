@@ -277,8 +277,8 @@ async fn response_text(response: reqwest::Response) -> Result<String, Diagnostic
 }
 
 struct CodexAppServer {
-    _group: ProcessGroup,
     _child: Child,
+    group: ProcessGroup,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
@@ -296,8 +296,8 @@ impl CodexAppServer {
         let stdin = child.stdin.take().ok_or(Diagnostic::Fixed("CLI failed"))?;
         let stdout = child.stdout.take().ok_or(Diagnostic::Fixed("CLI failed"))?;
         Ok(Self {
-            _group: group,
             _child: child,
+            group,
             stdin,
             stdout: BufReader::new(stdout).lines(),
             next_id: 1,
@@ -381,6 +381,12 @@ impl CodexAppServer {
     }
 }
 
+impl Drop for CodexAppServer {
+    fn drop(&mut self) {
+        self.group.kill();
+    }
+}
+
 fn spawn_probe(
     program: &str,
     args: &[&str],
@@ -417,16 +423,20 @@ impl ProcessGroup {
     const fn disarm(&mut self) {
         self.0 = None;
     }
-}
 
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
+    fn kill(&mut self) {
         if let Some(group) = self.0.take()
             && let Err(error) =
                 rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
         {
             tracing::trace!(%error, "usage probe process group was already gone");
         }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 

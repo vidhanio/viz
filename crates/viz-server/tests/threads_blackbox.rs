@@ -415,6 +415,7 @@ async fn durable_terminal_finish_failure_exits_actor_and_retry_recovers() {
 
     let mut saw_notice = false;
     let mut terminal_upsert = false;
+    let mut invalidated = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !saw_notice {
         let event = tokio::time::timeout_at(deadline, events.recv())
@@ -436,22 +437,34 @@ async fn durable_terminal_finish_failure_exits_actor_and_retry_recovers() {
             } if turn.thread_id == thread && !matches!(turn.status, TurnStatus::Running) => {
                 terminal_upsert = true;
             }
+            Event::WorkspaceInvalidated => invalidated = true,
             _ => {}
         }
     }
     while let Ok(event) = events.try_recv() {
-        if let Event::Thread {
-            change: ThreadEvent::TurnUpserted { turn },
-            ..
-        } = event
-            && turn.thread_id == thread
-            && !matches!(turn.status, TurnStatus::Running)
-        {
-            terminal_upsert = true;
+        match event {
+            Event::Thread {
+                change: ThreadEvent::TurnUpserted { turn },
+                ..
+            } if turn.thread_id == thread && !matches!(turn.status, TurnStatus::Running) => {
+                terminal_upsert = true;
+            }
+            Event::WorkspaceInvalidated => invalidated = true,
+            _ => {}
         }
     }
     assert!(saw_notice);
     assert!(!terminal_upsert, "terminal turn event must not be emitted");
+    if !invalidated {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !invalidated {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("failed-actor invalidation before timeout")
+                .expect("event channel open");
+            invalidated = matches!(event, Event::WorkspaceInvalidated);
+        }
+    }
 
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
         .await

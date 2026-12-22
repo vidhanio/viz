@@ -363,8 +363,29 @@ impl Bots {
     /// # Errors
     /// Returns [`Error`] when the store cannot read due timers.
     pub async fn tick(&self, threads: &Threads, now_ms: i64) -> Result<(), Error> {
-        for timer in self.store.due_timers(now_ms).await? {
-            self.fire_due(threads, timer, now_ms).await;
+        let due = self.store.due_timers(now_ms).await?;
+        let threads_by_bot: BTreeMap<String, ThreadId> = self
+            .by_handle
+            .borrow()
+            .iter()
+            .map(|(handle, bot)| (handle.clone(), bot.thread.clone()))
+            .collect();
+        let mut busy_at_start = BTreeMap::new();
+        for timer in &due {
+            if let Some(thread) = threads_by_bot.get(&timer.bot)
+                && !busy_at_start.contains_key(thread)
+            {
+                let running = self.store.running_turn(thread.clone()).await?.is_some();
+                let _previous = busy_at_start.insert(thread.clone(), running);
+            }
+        }
+        for timer in due {
+            let busy = threads_by_bot
+                .get(&timer.bot)
+                .and_then(|thread| busy_at_start.get(thread))
+                .copied()
+                .unwrap_or(false);
+            self.fire_due(threads, timer, now_ms, busy).await;
         }
         Ok(())
     }
@@ -592,7 +613,7 @@ impl Bots {
             .map(|(handle, bot)| (handle.clone(), bot.clone()))
     }
 
-    async fn fire_due(&self, threads: &Threads, timer: Timer, now_ms: i64) {
+    async fn fire_due(&self, threads: &Threads, timer: Timer, now_ms: i64, busy_at_start: bool) {
         let Some(thread) = self
             .by_handle
             .borrow()
@@ -607,7 +628,9 @@ impl Bots {
             Some(expression) => match parse_recurrence(expression) {
                 Ok(cron) => {
                     let next = timers::next_due(&cron, now_ms);
-                    if now_ms.saturating_sub(timer.due_at) > timers::STALE_AFTER_MS {
+                    if now_ms.saturating_sub(timer.due_at) > timers::STALE_AFTER_MS
+                        && !busy_at_start
+                    {
                         if let Err(error) = self.store.advance_timer(&timer, next).await {
                             tracing::warn!(%error, timer = %timer.id, "skipping stale timer");
                         }
@@ -624,8 +647,16 @@ impl Bots {
                 }
             },
         };
-        if let Err(error) = threads.fire_timer(thread, timer.clone(), next_due_at).await {
-            tracing::warn!(%error, bot = %timer.bot, "firing timer");
+        match threads.fire_timer(thread, timer.clone(), next_due_at).await {
+            Ok(None) if timer.recurrence.is_some() => {
+                if let Err(error) = self.store.advance_timer(&timer, Some(now_ms)).await {
+                    tracing::warn!(%error, timer = %timer.id, "deferring busy timer");
+                }
+            }
+            Ok(Some(_) | None) => {}
+            Err(error) => {
+                tracing::warn!(%error, bot = %timer.bot, "firing timer");
+            }
         }
     }
 

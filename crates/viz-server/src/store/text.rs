@@ -81,20 +81,78 @@ pub(super) fn search_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Bounded best-effort excerpt of an entry's searchable text.
+/// Bounded best-effort excerpt centered on the first matching term.
 ///
 /// Contentless FTS5 tables cannot return matched text via `snippet()`, so this
-/// flattens control characters and keeps a leading window without re-tokenizing
-/// the query. Matches past the window intentionally keep the leading excerpt.
-pub(super) fn excerpt(text: &str) -> String {
+/// flattens control characters and centers a bounded window around the first
+/// matched query term.
+pub(super) fn excerpt(text: &str, terms: &[String]) -> String {
     const MAX_CHARS: usize = 160;
     let flattened: String = text
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    let mut excerpt: String = flattened.chars().take(MAX_CHARS).collect();
-    if flattened.chars().nth(MAX_CHARS).is_some() {
+    let chars: Vec<char> = flattened.chars().collect();
+    if chars.len() <= MAX_CHARS {
+        return flattened;
+    }
+    let (start, end) = match match_span(&chars, terms) {
+        Some((position, length)) => {
+            let has_leading = position > 0;
+            let has_trailing = position + length < chars.len();
+            let max_width = if has_leading && has_trailing {
+                MAX_CHARS - 1
+            } else {
+                MAX_CHARS
+            };
+            let width = max_width.max(length.min(MAX_CHARS));
+            let desired = if position + length <= width && has_trailing {
+                0
+            } else if chars.len().saturating_sub(position) <= width && has_leading {
+                chars.len().saturating_sub(width)
+            } else {
+                position
+                    .saturating_sub(width.saturating_sub(length) / 2)
+                    .min(chars.len().saturating_sub(width))
+            };
+            (desired, (desired + width).min(chars.len()))
+        }
+        None => (0, MAX_CHARS),
+    };
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push('…');
+    }
+    excerpt.extend(&chars[start..end]);
+    if end < chars.len() {
         excerpt.push('…');
     }
     excerpt
+}
+
+fn match_span(chars: &[char], terms: &[String]) -> Option<(usize, usize)> {
+    let lowered: Vec<(char, usize)> = chars
+        .iter()
+        .enumerate()
+        .flat_map(|(index, ch)| ch.to_lowercase().map(move |lower| (lower, index)))
+        .collect();
+    let mut best: Option<(usize, usize)> = None;
+    for term in terms {
+        let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() || needle.len() > lowered.len() {
+            continue;
+        }
+        let window = lowered.windows(needle.len());
+        if let Some(offset) = window
+            .into_iter()
+            .position(|window| window.iter().map(|(ch, _)| *ch).eq(needle.iter().copied()))
+        {
+            let start = lowered[offset].1;
+            let end = lowered[offset + needle.len() - 1].1 + 1;
+            if best.is_none_or(|(best_start, _)| start < best_start) {
+                best = Some((start, end - start));
+            }
+        }
+    }
+    best
 }

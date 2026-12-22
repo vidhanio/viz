@@ -86,6 +86,19 @@ pub(super) const fn failed_outcome(message: String) -> WaitOutcome {
     }
 }
 
+pub(super) fn cancel_questions(turn: &mut ActiveTurn) {
+    let withdrawn = std::mem::take(&mut turn.questions);
+    turn.withdrawn_questions.extend(withdrawn.into_values());
+}
+
+impl Actor {
+    pub(super) fn withdraw_active_questions(&mut self) {
+        if let Some(turn) = self.active_turn_mut() {
+            cancel_questions(turn);
+        }
+    }
+}
+
 pub(super) fn deliver<T>(sender: oneshot::Sender<T>, value: T) {
     if sender.send(value).is_err() {
         tracing::trace!("requester went away before receiving its reply");
@@ -209,10 +222,11 @@ impl Actor {
 
     pub(super) async fn stop_with_harness(
         &mut self,
-        turn: ActiveTurn,
+        mut turn: ActiveTurn,
         harness: ReadyHarness,
         deadline: Option<Instant>,
     ) {
+        cancel_questions(&mut turn);
         match harness.session.cancel(CancelMode::Immediate) {
             Ok(()) => {
                 let deadline =

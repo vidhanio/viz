@@ -538,7 +538,11 @@ const fn numeric_timestamp(value: i64) -> Option<i64> {
 
 #[expect(clippy::cast_possible_truncation, reason = "percent is 0..=100 as f32")]
 const fn percent(value: f64) -> f32 {
-    value.clamp(0.0, 100.0) as f32
+    if value.is_finite() {
+        value.clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    }
 }
 
 fn window_instance(
