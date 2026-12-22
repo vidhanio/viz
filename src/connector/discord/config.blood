@@ -1,0 +1,8 @@
+/// Direct messages between a bot and its owner on Discord.
+namespace viz.connector.discord
+
+pub struct Config {
+    pub token: std.Redacted<str>
+    /// The Discord user id of the only person the bot answers.
+    pub owner: str
+}

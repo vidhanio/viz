@@ -1,0 +1,23 @@
+/// Carries one bot's conversations to and from outside services, one namespace per service.
+namespace viz.connector
+
+/// A message the bot's owner sent it.
+@derive(Eq, Show)
+pub struct Incoming {
+    /// Where the answer goes, in the service's own terms.
+    pub reply_to: str
+    pub text: str
+}
+
+/// What viz asks a connector to deliver.
+@derive(Eq, Show)
+pub enum Outgoing {
+    /// The bot started working on an answer.
+    Working { reply_to: str }
+    Reply { reply_to: str, text: str }
+}
+
+/// One configured service. A new service is a new variant.
+pub enum Config {
+    Discord(viz.connector.discord.Config)
+}

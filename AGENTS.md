@@ -9,4 +9,4 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - Search `blood map --sig 'std.*word*'` and `blood guide packages` before writing a helper.
 - Never touch `~/.local/state/viz` or a running viz.
 
-Inner loop: `blood test`. Before a commit: `blood check && blood lint && blood test && blood build viz.main`, with no lint findings.
+Inner loop: `blood test`. Before a commit: `blood check && blood lint src && blood test && blood build viz.main`, with no lint findings.
