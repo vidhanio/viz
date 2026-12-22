@@ -20,6 +20,52 @@ pub enum Secret {
     Env(str)
 }
 
+@derive(std.Json)
+priv struct SecretFields {
+    @std.Json(omit_empty) file: Option<str> = .None
+    @std.Json(omit_empty) env: Option<str> = .None
+}
+
+impl std.Json for Secret {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .File(file) => {
+                std.json.put(mut out, mut at, "{\"file\":")
+                std.json.put_str(mut out, mut at, file)
+                std.json.put(mut out, mut at, "}")
+            }
+            .Env(name) => {
+                std.json.put(mut out, mut at, "{\"env\":")
+                std.json.put_str(mut out, mut at, name)
+                std.json.put(mut out, mut at, "}")
+            }
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Secret fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Secret fails { std.json.Bad } {
+        let fields: SecretFields = std.Json.from_json_at(bytes, mut at, depth) catch {
+            std.json.Bad { at: offset, field, expected, found } => {
+                let expected = if field is .None { "{ file = \"..\" } or { env = \"..\" }" } else { expected.clone() }
+                fail std.json.Bad { at: offset, field, expected, found }
+            }
+        }
+        match (move fields.file, move fields.env) {
+            (.Some(file), .None) => .File(file)
+            (.None, .Some(name)) => .Env(name)
+            (.Some(_), .Some(_)) => fail std.json.Bad { at: 0, field: .None, expected: "only one of file or env", found: .Other }
+            (.None, .None) => fail std.json.Bad { at: 0, field: .None, expected: "{ file = \"..\" } or { env = \"..\" }", found: .Other }
+        }
+    }
+
+    fn absent() -> Secret fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Secret", found: .Missing }
+    }
+}
+
 /// A bot's instructions: inline text, or a file read when the config loads.
 @derive(Eq, Show)
 pub enum Instructions {
@@ -27,42 +73,110 @@ pub enum Instructions {
     File(str)
 }
 
+@derive(std.Json)
+priv struct InstructionFile {
+    file: str
+}
+
+impl std.Json for Instructions {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(text) => std.json.put_str(mut out, mut at, text)
+            .File(file) => std.Json.to_json(InstructionFile { file: file.clone() }, mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Instructions fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Instructions fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len && bytes[start] == '"' {
+            return .Text(std.Json.from_json_at(bytes, mut at, depth)?)
+        }
+        if start < bytes.len && bytes[start] == '{' {
+            let file: InstructionFile = std.Json.from_json_at(bytes, mut at, depth)?
+            return .File(file.file)
+        }
+        let pos = start
+        let found = std.json.lex(bytes, mut pos)
+        fail std.json.Bad { at: start, field: .None, expected: "str or { file = \"..\" }", found }
+    }
+
+    fn absent() -> Instructions fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Instructions", found: .Missing }
+    }
+}
+
 /// One scheduled prompt for a bot.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Schedule {
     pub name: str
     pub cron: str
     pub prompt: str
 }
 
+pub fn Schedule.check(s: Schedule, path: str) fails { Error } {
+    if s.name.len == 0 { fail Error { message: "${path}.name: must not be empty" } }
+    if s.prompt.len == 0 { fail Error { message: "${path}.prompt: must not be empty" } }
+}
+
 /// A Discord connector before its secret is read.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct DiscordSpec {
     pub token: Secret
     pub owner: str
 }
 
+pub fn DiscordSpec.check(s: DiscordSpec, path: str) fails { Error } {
+    let bytes: [u8] = s.owner
+    let ok = bytes.len > 0 && bytes.len <= 20
+    if ok {
+        for b in bytes { if !std.text.is_ascii_digit(b) { ok = false } }
+    }
+    if !ok { fail Error { message: "${path}.owner: must be a Discord user id" } }
+}
+
 /// A harness before its secrets are read.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct HarnessSpec {
     pub command: Vec<str>
-    pub env: Map<str, Secret>
+    pub env: Map<str, Secret> = Map.new<str, Secret>()
+}
+
+pub fn HarnessSpec.check(s: HarnessSpec, path: str) fails { Error } {
+    if s.command.is_empty() {
+        fail Error { message: "${path}.command: must be a non-empty array of strings" }
+    }
 }
 
 /// A bot before its secrets and instructions are read.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct BotSpec {
-    pub name: str
-    pub harness: str
-    pub instructions: Option<Instructions>
-    pub discord: Option<DiscordSpec>
-    pub schedule: Vec<Schedule>
+    pub name: str = ""
+    pub harness: str = ""
+    pub instructions: Option<Instructions> = .None
+    pub discord: Option<DiscordSpec> = .None
+    pub schedule: Vec<Schedule> = []
+}
+
+pub fn BotSpec.check(s: BotSpec, path: str) fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..s.schedule.len() {
+        let schedule = s.schedule[i]
+        schedule.check("${path}.schedule[${i}]")?
+        if names.contains(schedule.name) {
+            fail Error { message: "${path}.schedule[${i}].name: duplicate schedule name \"${schedule.name}\"" }
+        }
+        names.push(schedule.name.clone())
+    }
 }
 
 /// What `parse` returns: the config with secrets and files still unread.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct File {
-    pub default_harness: Option<str>
+    pub default_harness: Option<str> = .None
     pub harnesses: Map<str, HarnessSpec>
     pub bots: Vec<BotSpec>
 }
@@ -93,7 +207,7 @@ pub struct Bot {
 impl std.Show for Bot {
     fn show(x: Self, mut s: str) {
         s.push("Bot { name: ${x.name}, harness: ${x.harness}, instructions: ${x.instructions}, schedule: ${x.schedule}, problem: ${x.problem}, connectors: [")
-        let first: bool = true
+        let first = true
         for connector in x.connectors {
             if !first { s.push(", ") }
             first = false

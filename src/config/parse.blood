@@ -6,378 +6,111 @@ pub fn parse(text: str) -> File fails { Error } {
     let doc = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail Error { message: "line ${line}, column ${col}: $msg" }
     }
-    let entries: Vec<toml.Entry> = match move doc {
-        toml.Value.Table { entries } => entries,
-        _ => fail Error { message: "config root: must be a table" },
+    known(doc, "", ["default_harness", "harnesses", "bots"])?
+    let default_harness: Option<str> = match doc.get("default_harness") {
+        .Some(value) => .Some(decode<str>(value, "default_harness")?)
+        .None => .None
     }
-    let default_value: Option<toml.Value> = .None
-    let harnesses_value: Option<toml.Value> = .None
-    let bots_value: Option<toml.Value> = .None
-    for entry in move entries {
-        let toml.Entry { key, value } = move entry
-        if key == "default_harness" {
-            default_value = .Some(value)
-        } else if key == "harnesses" {
-            harnesses_value = .Some(value)
-        } else if key == "bots" {
-            bots_value = .Some(value)
-        } else {
-            fail Error { message: "${key}: unknown key" }
-        }
+    let harnesses: Map<str, HarnessSpec> = Map.new()
+    for entry in move entries(doc.get("harnesses"), "harnesses")? {
+        let toml.Entry { key: name, value } = move entry
+        check_name("harnesses", name)?
+        let path = "harnesses.${name}"
+        known(value, path, ["command", "env"])?
+        check_env(value.get("env"), "${path}.env")?
+        let spec: HarnessSpec = decode(value, path)?
+        spec.check(path)?
+        harnesses.insert(name, spec)
     }
-    let raw_default = parse_default(move default_value)?
-    let harnesses = parse_harnesses(move harnesses_value)?
-    let default_harness = resolve_default(move raw_default, harnesses)?
-    let bots = parse_bots(move bots_value, default_harness, harnesses)?
+    let default_harness = resolve_default(default_harness, harnesses)?
+    let bots: Vec<BotSpec> = []
+    for entry in move entries(doc.get("bots"), "bots")? {
+        let toml.Entry { key: name, value } = move entry
+        check_name("bots", name)?
+        bots.push(parse_bot(value, name, default_harness, harnesses)?)
+    }
     File { default_harness, harnesses, bots }
 }
 
-/// 1-64 ASCII letters, digits, `-` or `_`.
-priv fn valid_name(name: str) -> bool {
+priv fn check_name(kind: str, name: str) fails { Error } {
     let bytes: [u8] = name
-    if bytes.len == 0u64 || bytes.len > 64u64 { return false }
-    for b in bytes {
-        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    let ok = bytes.len > 0 && bytes.len <= 64
+    if ok {
+        for b in bytes { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { ok = false } }
     }
-    true
+    if !ok { fail Error { message: "${kind}.${name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'" } }
 }
 
-/// 1-20 ASCII digits.
-priv fn valid_owner(owner: str) -> bool {
-    let bytes: [u8] = owner
-    if bytes.len == 0u64 || bytes.len > 20u64 { return false }
-    for b in bytes {
-        if !std.text.is_ascii_digit(b) { return false }
-    }
-    true
+priv fn check_secret(value: toml.Value, path: str) fails { Error } {
+    known(value, path, ["file", "env"])?
+    let _: Secret = decode(value, path)?
 }
 
-priv fn table_entries(move v: toml.Value, path: str) -> Vec<toml.Entry> fails { Error } {
-    match move v {
-        toml.Value.Table { entries } => entries,
-        _ => fail Error { message: "$path: must be a table" },
-    }
+priv fn check_env(move value: Option<toml.Value>, path: str) fails { Error } {
+    let .Some(env) = value else { return }
+    let .Table { entries } = env else { return }
+    for entry in entries { check_secret(entry.value, "${path}.${entry.key}")? }
 }
 
-priv fn parse_default(move value: Option<toml.Value>) -> Option<str> fails { Error } {
-    match move value {
-        .None => .None,
-        .Some(v) => match move v {
-            toml.Value.Str { v } => .Some(v),
-            _ => fail Error { message: "default_harness: must be a string" },
-        },
+priv fn resolve_default(raw: Option<str>, harnesses: Map<str, HarnessSpec>) -> Option<str> fails { Error } {
+    let .Some(name) = raw else {
+        return if harnesses.len() == 1 { .Some(harnesses.keys_view()[0].clone()) } else { .None }
     }
+    if !harnesses.contains_str(name) { fail Error { message: "default_harness: undefined harness \"${name}\"" } }
+    .Some(name.clone())
 }
 
-/// Fills in the one-harness default and rejects a default that names nothing.
-priv fn resolve_default(move raw: Option<str>, harnesses: Map<str, HarnessSpec>) -> Option<str> fails { Error } {
-    match move raw {
-        .Some(name) => {
-            if !harnesses.contains_str(name) {
-                fail Error { message: "default_harness: undefined harness \"${name}\"" }
-            }
-            .Some(name)
-        },
-        .None => {
-            if harnesses.len() == 1u64 {
-                let keys = harnesses.keys_view()
-                .Some(keys[0].clone())
-            } else {
-                .None
-            }
-        },
-    }
-}
-
-priv fn parse_harnesses(move value: Option<toml.Value>) -> Map<str, HarnessSpec> fails { Error } {
-    let out: Map<str, HarnessSpec> = Map.new<str, HarnessSpec>()
-    match move value {
-        .None => out,
-        .Some(v) => {
-            let entries = table_entries(move v, "harnesses")?
-            for entry in move entries {
-                let toml.Entry { key, value: harness_value } = move entry
-                if !valid_name(key) {
-                    fail Error { message: "harnesses.${key}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'" }
-                }
-                let spec = parse_harness(move harness_value, "harnesses.${key}")?
-                out.insert(key, spec)
-            }
-            out
-        },
-    }
-}
-
-priv fn parse_harness(move v: toml.Value, path: str) -> HarnessSpec fails { Error } {
-    let entries = table_entries(move v, path)?
-    let command: Option<Vec<str>> = .None
-    let env: Map<str, Secret> = Map.new<str, Secret>()
-    for entry in move entries {
-        let toml.Entry { key, value } = move entry
-        if key == "command" {
-            command = .Some(parse_command(move value, "${path}.command")?)
-        } else if key == "env" {
-            env = parse_env(move value, "${path}.env")?
-        } else {
-            fail Error { message: "${path}.${key}: unknown key" }
+priv fn parse_bot(value: toml.Value, name: str, default_harness: Option<str>, harnesses: Map<str, HarnessSpec>) -> BotSpec fails { Error } {
+    let path = "bots.${name}"
+    known(value, path, ["harness", "instructions", "discord", "schedule"])?
+    check_instructions(value.get("instructions"), "${path}.instructions")?
+    check_discord(value.get("discord"), "${path}.discord")?
+    check_schedule(value.get("schedule"), "${path}.schedule")?
+    let has_harness = value.get("harness") is .Some
+    let spec: BotSpec = decode(value, path)?
+    spec.name = name.clone()
+    if has_harness {
+        if !harnesses.contains_str(spec.harness) {
+            fail Error { message: "${path}.harness: undefined harness \"${spec.harness}\"" }
         }
+    } else {
+        let .Some(fallback) = default_harness else {
+            fail Error { message: "${path}.harness: must be set when there is no default harness" }
+        }
+        spec.harness = fallback.clone()
     }
-    let command: Vec<str> = match move command {
-        .Some(command) => command,
-        .None => fail Error { message: "${path}.command: required" },
-    }
-    HarnessSpec { command, env }
+    spec.check(path)?
+    spec
 }
 
-priv fn parse_command(move v: toml.Value, path: str) -> Vec<str> fails { Error } {
+priv fn check_instructions(move value: Option<toml.Value>, path: str) fails { Error } {
+    let .Some(v) = value else { return }
+    if v is toml.Value.Table { .. } { known(v, path, ["file"])? }
+    let _: Instructions = decode(v, path)?
+}
+
+priv fn check_discord(move value: Option<toml.Value>, path: str) fails { Error } {
+    let .Some(v) = value else { return }
+    known(v, path, ["token", "owner"])?
+    match v.get("token") {
+        .Some(token) => check_secret(token, "${path}.token")?
+        .None => ()
+    }
+    let spec: DiscordSpec = decode(v, path)?
+    spec.check(path)?
+}
+
+priv fn check_schedule(move value: Option<toml.Value>, path: str) fails { Error } {
+    let .Some(v) = value else { return }
     let items: Vec<toml.Value> = match move v {
-        toml.Value.Array { items } => items,
-        _ => fail Error { message: "$path: must be a non-empty array of strings" },
+        toml.Value.Array { items } => items
+        _ => fail Error { message: "${path}: must be an array of tables" }
     }
-    if items.len() == 0u64 {
-        fail Error { message: "$path: must be a non-empty array of strings" }
-    }
-    let out: Vec<str> = Vec.with_capacity(items.len())
-    let i: u64 = 0u64
+    let i: u64 = 0
     for item in move items {
-        let arg: str = match move item {
-            toml.Value.Str { v: text } => text,
-            _ => fail Error { message: "${path}[${i}]: must be a string" },
-        }
-        out.push(arg)
-        i += 1u64
+        let at = "${path}[${i}]"
+        known(item, at, ["name", "cron", "prompt"])?
+        let _: Schedule = decode(item, at)?
+        i += 1
     }
-    out
-}
-
-priv fn parse_env(move v: toml.Value, path: str) -> Map<str, Secret> fails { Error } {
-    let entries = table_entries(move v, path)?
-    let out: Map<str, Secret> = Map.new<str, Secret>()
-    for entry in move entries {
-        let toml.Entry { key, value } = move entry
-        let secret = parse_secret(move value, "${path}.${key}")?
-        out.insert(key, secret)
-    }
-    out
-}
-
-priv fn parse_secret(move v: toml.Value, path: str) -> Secret fails { Error } {
-    let entries: Vec<toml.Entry> = match move v {
-        toml.Value.Table { entries } => entries,
-        _ => fail Error { message: "$path: must be { file = \"..\" } or { env = \"..\" }" },
-    }
-    let file_path: Option<str> = .None
-    let env_name: Option<str> = .None
-    for entry in move entries {
-        let toml.Entry { key, value } = move entry
-        if key == "file" {
-            if env_name is .Some(_) {
-                fail Error { message: "$path: must have only one of file or env" }
-            }
-            let path_value: str = match move value {
-                toml.Value.Str { v: text } => text,
-                _ => fail Error { message: "${path}.file: must be a string" },
-            }
-            file_path = .Some(path_value)
-        } else if key == "env" {
-            if file_path is .Some(_) {
-                fail Error { message: "$path: must have only one of file or env" }
-            }
-            let env_value: str = match move value {
-                toml.Value.Str { v: text } => text,
-                _ => fail Error { message: "${path}.env: must be a string" },
-            }
-            env_name = .Some(env_value)
-        } else {
-            fail Error { message: "${path}.${key}: unknown key" }
-        }
-    }
-    match move file_path {
-        .Some(file_path) => Secret.File(file_path),
-        .None => match move env_name {
-            .Some(env_name) => Secret.Env(env_name),
-            .None => fail Error { message: "$path: must be { file = \"..\" } or { env = \"..\" }" },
-        },
-    }
-}
-
-priv fn parse_instructions(move v: toml.Value, path: str) -> Instructions fails { Error } {
-    match move v {
-        toml.Value.Str { v: text } => Instructions.Text(text),
-        toml.Value.Table { entries } => {
-            let file_path: Option<str> = .None
-            for entry in move entries {
-                let toml.Entry { key, value } = move entry
-                if key != "file" {
-                    fail Error { message: "${path}.${key}: unknown key" }
-                }
-                let path_value: str = match move value {
-                    toml.Value.Str { v: text } => text,
-                    _ => fail Error { message: "${path}.file: must be a string" },
-                }
-                file_path = .Some(path_value)
-            }
-            let file_path: str = match move file_path {
-                .Some(file_path) => file_path,
-                .None => fail Error { message: "$path: must be a string or { file = \"..\" }" },
-            }
-            Instructions.File(file_path)
-        },
-        _ => fail Error { message: "$path: must be a string or { file = \"..\" }" },
-    }
-}
-
-priv fn parse_bots(move value: Option<toml.Value>, default_harness: Option<str>, harnesses: Map<str, HarnessSpec>) -> Vec<BotSpec> fails { Error } {
-    let out: Vec<BotSpec> = []
-    let entries: Vec<toml.Entry> = match move value {
-        .None => return out,
-        .Some(v) => table_entries(move v, "bots")?,
-    }
-    for entry in move entries {
-        let toml.Entry { key: bot_name, value: bot_value } = move entry
-        if !valid_name(bot_name) {
-            fail Error { message: "bots.${bot_name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'" }
-        }
-        let path = "bots.${bot_name}"
-        let fields = table_entries(move bot_value, path)?
-        let harness: Option<str> = .None
-        let instructions: Option<Instructions> = .None
-        let discord: Option<DiscordSpec> = .None
-        let schedule: Vec<Schedule> = []
-        for field in move fields {
-            let toml.Entry { key: field_key, value: field_value } = move field
-            if field_key == "harness" {
-                let name: str = match move field_value {
-                    toml.Value.Str { v } => v,
-                    _ => fail Error { message: "${path}.harness: must be a string" },
-                }
-                harness = .Some(name)
-            } else if field_key == "instructions" {
-                instructions = .Some(parse_instructions(move field_value, "${path}.instructions")?)
-            } else if field_key == "discord" {
-                discord = .Some(parse_discord(move field_value, "${path}.discord")?)
-            } else if field_key == "schedule" {
-                schedule = parse_schedule(move field_value, "${path}.schedule")?
-            } else {
-                fail Error { message: "${path}.${field_key}: unknown key" }
-            }
-        }
-        let resolved_harness: str = match move harness {
-            .Some(name) => {
-                if !harnesses.contains_str(name) {
-                    fail Error { message: "${path}.harness: undefined harness \"${name}\"" }
-                }
-                name
-            },
-            .None => match default_harness {
-                .Some(name) => name.clone(),
-                .None => fail Error { message: "${path}.harness: must be set when there is no default harness" },
-            },
-        }
-        out.push(BotSpec { name: bot_name, harness: resolved_harness, instructions, discord, schedule })
-    }
-    out
-}
-
-priv fn parse_discord(move v: toml.Value, path: str) -> DiscordSpec fails { Error } {
-    let entries = table_entries(move v, path)?
-    let token: Option<Secret> = .None
-    let owner: Option<str> = .None
-    for entry in move entries {
-        let toml.Entry { key, value } = move entry
-        if key == "token" {
-            token = .Some(parse_secret(move value, "${path}.token")?)
-        } else if key == "owner" {
-            let owner_value: str = match move value {
-                toml.Value.Str { v: text } => text,
-                _ => fail Error { message: "${path}.owner: must be a Discord user id" },
-            }
-            if !valid_owner(owner_value) {
-                fail Error { message: "${path}.owner: must be a Discord user id" }
-            }
-            owner = .Some(owner_value)
-        } else {
-            fail Error { message: "${path}.${key}: unknown key" }
-        }
-    }
-    let token: Secret = match move token {
-        .Some(token) => token,
-        .None => fail Error { message: "${path}.token: required" },
-    }
-    let owner: str = match move owner {
-        .Some(owner) => owner,
-        .None => fail Error { message: "${path}.owner: required" },
-    }
-    DiscordSpec { token, owner }
-}
-
-priv fn parse_schedule(move v: toml.Value, path: str) -> Vec<Schedule> fails { Error } {
-    let items: Vec<toml.Value> = match move v {
-        toml.Value.Array { items } => items,
-        _ => fail Error { message: "$path: must be an array of tables" },
-    }
-    let out: Vec<Schedule> = Vec.with_capacity(items.len())
-    let names: Vec<str> = []
-    let i: u64 = 0u64
-    for item in move items {
-        let entry_path = "${path}[${i}]"
-        let schedule = parse_schedule_item(move item, entry_path)?
-        if names.contains(schedule.name) {
-            fail Error { message: "${entry_path}.name: duplicate schedule name \"${schedule.name}\"" }
-        }
-        names.push(schedule.name.clone())
-        out.push(schedule)
-        i += 1u64
-    }
-    out
-}
-
-priv fn parse_schedule_item(move v: toml.Value, path: str) -> Schedule fails { Error } {
-    let entries = table_entries(move v, path)?
-    let name: Option<str> = .None
-    let cron: Option<str> = .None
-    let prompt: Option<str> = .None
-    for entry in move entries {
-        let toml.Entry { key, value } = move entry
-        if key == "name" {
-            let name_value: str = match move value {
-                toml.Value.Str { v: text } => text,
-                _ => fail Error { message: "${path}.name: must be a string" },
-            }
-            if name_value.len == 0u64 {
-                fail Error { message: "${path}.name: must not be empty" }
-            }
-            name = .Some(name_value)
-        } else if key == "cron" {
-            let cron_value: str = match move value {
-                toml.Value.Str { v: text } => text,
-                _ => fail Error { message: "${path}.cron: must be a string" },
-            }
-            cron = .Some(cron_value)
-        } else if key == "prompt" {
-            let prompt_value: str = match move value {
-                toml.Value.Str { v: text } => text,
-                _ => fail Error { message: "${path}.prompt: must be a string" },
-            }
-            if prompt_value.len == 0u64 {
-                fail Error { message: "${path}.prompt: must not be empty" }
-            }
-            prompt = .Some(prompt_value)
-        } else {
-            fail Error { message: "${path}.${key}: unknown key" }
-        }
-    }
-    let name: str = match move name {
-        .Some(name) => name,
-        .None => fail Error { message: "${path}.name: required" },
-    }
-    let cron: str = match move cron {
-        .Some(cron) => cron,
-        .None => fail Error { message: "${path}.cron: required" },
-    }
-    let prompt: str = match move prompt {
-        .Some(prompt) => prompt,
-        .None => fail Error { message: "${path}.prompt: required" },
-    }
-    Schedule { name, cron, prompt }
 }

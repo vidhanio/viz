@@ -7,14 +7,14 @@ pub fn load(path: str, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fa
     let exists: bool = try {
         std.sys.Fs.exists(path)?
     } catch {
-        std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" },
+        std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" }
     }
     let text: str = if exists {
         try {
             std.sys.Fs.read_text(path)?
         } catch {
-            std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" },
-            std.Malformed { .. } => fail Error { message: "${path}: not valid UTF-8" },
+            std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" }
+            std.Malformed { .. } => fail Error { message: "${path}: not valid UTF-8" }
         }
     } else {
         ""
@@ -51,7 +51,7 @@ priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { st
         let BotSpec { name, harness, instructions, discord, schedule } = move spec
         let problems: Vec<str> = []
         let instructions: Option<str> = match move instructions {
-            .None => .None,
+            .None => .None
             .Some(spec) => {
                 let location = "bots.${name}.instructions"
                 try {
@@ -62,11 +62,11 @@ priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { st
                         .None
                     }
                 }
-            },
+            }
         }
         let connectors: Vec<viz.connector.Config> = []
         match move discord {
-            .None => (),
+            .None => ()
             .Some(spec) => {
                 let DiscordSpec { token, owner } = move spec
                 let location = "bots.${name}.discord.token"
@@ -79,10 +79,10 @@ priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { st
                     }
                 }
                 match move token {
-                    .Some(token) => connectors.push(viz.connector.Config.Discord(viz.connector.discord.Config { token, owner })),
-                    .None => (),
+                    .Some(token) => connectors.push(viz.connector.Config.Discord(viz.connector.discord.Config { token, owner }))
+                    .None => ()
                 }
-            },
+            }
         }
         let problem: Option<str> = if problems.is_empty() {
             .None
@@ -96,16 +96,16 @@ priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { st
 
 priv fn resolve_instructions(move instructions: Instructions, home: str, location: str) -> str needs { std.sys.Fs } fails { Error } {
     match move instructions {
-        .Text(text) => text,
+        .Text(text) => text
         .File(raw) => {
             let file_path = expand_home(raw, home)
             try {
                 std.sys.Fs.read_text(file_path)?
             } catch {
-                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" },
-                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" },
+                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" }
+                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" }
             }
-        },
+        }
     }
 }
 
@@ -116,22 +116,22 @@ priv fn resolve_secret(move secret: Secret, home: str, location: str) -> std.Red
             try {
                 std.sys.Fs.read_text(file_path)?
             } catch {
-                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" },
-                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" },
+                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" }
+                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" }
             }
-        },
+        }
         .Env(name) => {
             let found: Option<str> = std.sys.Env.var_strict(name) catch {
                 std.Malformed { .. } => fail Error { message: "${location}: environment variable ${name} is not valid UTF-8" }
             }
             match move found {
-                .Some(value) => value,
-                .None => fail Error { message: "${location}: environment variable ${name} is not set" },
+                .Some(value) => value
+                .None => fail Error { message: "${location}: environment variable ${name} is not set" }
             }
-        },
+        }
     }
     let value = drop_one_newline(move raw)
-    if value.len == 0u64 {
+    if value.len == 0 {
         fail Error { message: "${location}: secret is empty" }
     }
     std.Redacted.new<str>(value)
@@ -149,7 +149,7 @@ priv fn expand_home(path: str, home: str) -> str {
 /// Drops one trailing `\n`, keeping any others.
 priv fn drop_one_newline(move text: str) -> str {
     if text.ends_with("\n") {
-        let cut: u64 = text.len() - 1u64
+        let cut: u64 = text.len() - 1
         text[0..cut].clone()
     } else {
         text
