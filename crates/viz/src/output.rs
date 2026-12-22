@@ -309,6 +309,7 @@ impl Text for WaitOutcome {
             }
             Self::WaitingQuestion { question } => question.write_text(out),
             Self::Timeout => writeln!(out, "timed out"),
+            Self::Discarded => writeln!(out, "discarded"),
         }
     }
 }

@@ -291,8 +291,6 @@ async fn wait_probe(rx: &mut watch::Receiver<bool>) {
 }
 
 type ProbeDone = watch::Receiver<bool>;
-type RefreshResult = Option<Vec<HarnessInfo>>;
-type RefreshDone = watch::Receiver<RefreshResult>;
 type ThinkingFlight = Result<ThinkingProbe, viz_acp::ProbeError>;
 type ThinkingSender = watch::Sender<Option<ThinkingFlight>>;
 type ThinkingReceiver = watch::Receiver<Option<ThinkingFlight>>;
@@ -328,7 +326,6 @@ struct CatalogInner {
     cancel: CancellationToken,
     tasks: TaskTracker,
     startup: SyncMutex<Option<ProbeDone>>,
-    refresh: SyncMutex<Option<RefreshDone>>,
     thinking: SyncMutex<ThinkingFlights>,
 }
 
@@ -399,7 +396,6 @@ impl HarnessCatalog {
                 cancel,
                 tasks,
                 startup: SyncMutex::new(None),
-                refresh: SyncMutex::new(None),
                 thinking: SyncMutex::new(HashMap::new()),
             }),
         }

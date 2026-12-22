@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
 
-use tokio::{sync::oneshot, time::Instant};
+use tokio::time::Instant;
 use viz_acp::{
     Error as AcpError, Events, PendingQuestion, PromptInput, Session, SessionSetup, TurnEnd,
 };
@@ -12,11 +12,8 @@ use viz_protocol::{
 };
 
 use super::{
-    Actor, OPEN_TIMEOUT, TurnIdReservation,
-    idle::{SessionGeneration, Warm},
-    prepare_input, seed,
-    stream::Block,
-    waiters::{cancelled_outcome, failed_outcome},
+    Actor, OPEN_TIMEOUT, TurnIdReservation, events::ThreadLifecycleEvent, idle::Warm,
+    prepare_input, seed, stream::Block,
 };
 use crate::{
     catalog::ResolvedSettings,
@@ -98,7 +95,6 @@ pub(super) struct ReadyHarness {
     pub(super) session: Session,
     pub(super) events: Events,
     pub(super) harness_id: String,
-    pub(super) generation: SessionGeneration,
     pub(super) applied_settings: Option<ThreadSettings>,
 }
 
@@ -146,7 +142,6 @@ pub(super) enum Execution {
     Running(Running),
     Cancelling(Cancelling),
     Steering(Steering),
-    Pending(PendingSteer),
     Warm(Warm),
 }
 
@@ -157,7 +152,7 @@ impl Execution {
             | Self::Running(Running { turn, .. })
             | Self::Cancelling(Cancelling { turn, .. })
             | Self::Steering(Steering { turn, .. }) => Some(turn),
-            Self::Cold | Self::Pending(_) | Self::Warm(_) => None,
+            Self::Cold | Self::Warm(_) => None,
         }
     }
 
@@ -167,23 +162,18 @@ impl Execution {
             | Self::Running(Running { turn, .. })
             | Self::Cancelling(Cancelling { turn, .. })
             | Self::Steering(Steering { turn, .. }) => Some(turn),
-            Self::Cold | Self::Pending(_) | Self::Warm(_) => None,
+            Self::Cold | Self::Warm(_) => None,
         }
     }
 
     pub(super) const fn pending_steer(&self) -> Option<&PendingSteer> {
         match self {
             Self::Steering(steering) => Some(&steering.pending),
-            Self::Warm(Warm {
-                pending: Some(pending),
-                ..
-            })
-            | Self::Pending(pending) => Some(pending),
             Self::Cold
             | Self::Opening(_)
             | Self::Running(_)
             | Self::Cancelling(_)
-            | Self::Warm(Warm { pending: None, .. }) => None,
+            | Self::Warm(_) => None,
         }
     }
 
@@ -191,29 +181,15 @@ impl Execution {
         matches!(
             self,
             Self::Opening(_) | Self::Running(_) | Self::Cancelling(_) | Self::Steering(_)
-        ) || matches!(
-            self,
-            Self::Warm(Warm {
-                pending: Some(_),
-                ..
-            })
-        ) || matches!(self, Self::Pending(_))
+        )
     }
 
     pub(super) const fn is_idle(&self) -> bool {
-        matches!(self, Self::Cold | Self::Warm(Warm { pending: None, .. }))
+        matches!(self, Self::Cold | Self::Warm(_))
     }
 
     pub(super) const fn is_steering(&self) -> bool {
         matches!(self, Self::Steering(_))
-            || matches!(
-                self,
-                Self::Warm(Warm {
-                    pending: Some(_),
-                    ..
-                })
-            )
-            || matches!(self, Self::Pending(_))
     }
 
     pub(super) const fn presence(&self) -> HarnessPresence {
@@ -226,7 +202,7 @@ impl Execution {
             Self::Running(_) | Self::Cancelling(_) | Self::Warm(_) | Self::Steering(_) => {
                 HarnessPresence::Ready
             }
-            Self::Cold | Self::Pending(_) => HarnessPresence::Closed,
+            Self::Cold => HarnessPresence::Closed,
         }
     }
 
@@ -244,8 +220,7 @@ impl Execution {
             | Self::Opening(_)
             | Self::Running(_)
             | Self::Steering(_)
-            | Self::Warm(_)
-            | Self::Pending(_) => None,
+            | Self::Warm(_) => None,
         }
     }
 
@@ -255,8 +230,8 @@ impl Execution {
             | Self::Running(Running { turn, .. })
             | Self::Cancelling(Cancelling { turn, .. })
             | Self::Steering(Steering { turn, .. }) => Some(turn.harness_id()),
-            Self::Warm(Warm { harness, .. }) => Some(harness.harness_id.as_str()),
-            Self::Cold | Self::Pending(_) => None,
+            Self::Warm(Warm { harness }) => Some(harness.harness_id.as_str()),
+            Self::Cold => None,
         }
     }
 
@@ -268,11 +243,7 @@ impl Execution {
                 stage: SteeringStage::Active(active),
                 ..
             }) => active.harness.applied_settings = Some(settings),
-            Self::Cold
-            | Self::Opening(_)
-            | Self::Steering(_)
-            | Self::Pending(_)
-            | Self::Warm(_) => {}
+            Self::Cold | Self::Opening(_) | Self::Steering(_) | Self::Warm(_) => {}
         }
     }
 }
@@ -439,7 +410,6 @@ impl Actor {
                         session,
                         events,
                         harness_id: opened_harness_id,
-                        generation: SessionGeneration::next(),
                         applied_settings: None,
                     },
                     input,
@@ -504,7 +474,6 @@ impl Actor {
             | Execution::Running(_)
             | Execution::Cancelling(_)
             | Execution::Steering(_)
-            | Execution::Pending(_)
             | Execution::Warm(_)) => {
                 self.execution = other;
                 tracing::debug!("unexpected harness opened result");
@@ -566,7 +535,7 @@ impl Actor {
                 SteeringStage::Opening(_) => (steering.turn, None, Some(steering.pending)),
             },
             Execution::Opening(opening) => (opening.turn, None, None),
-            other @ (Execution::Cold | Execution::Pending(_) | Execution::Warm(_)) => {
+            other @ (Execution::Cold | Execution::Warm(_)) => {
                 self.execution = other;
                 return;
             }
@@ -617,7 +586,7 @@ impl Actor {
             if let Some(error) = merge_error {
                 let message = format!("could not merge undispatched prompt: {error}");
                 if let Some(queued) = pending.take() {
-                    self.fail_pending_steer(&queued, message.clone());
+                    self.discard_pending_steer(&queued);
                 }
                 self.emit(viz_protocol::ThreadEvent::Notice {
                     level: NoticeLevel::Error,
@@ -642,34 +611,7 @@ impl Actor {
             .await;
         match finished {
             Ok(summary) => {
-                self.last_turn = summary.status.outcome();
-                self.emit_turn(summary.clone());
-                self.workspace_changed();
-                let outcome = summary.status.outcome().unwrap_or(TurnOutcome::Completed);
-                let result = viz_protocol::WaitOutcome::Completed {
-                    status: outcome,
-                    answer: answer.clone(),
-                    error: summary.error.clone(),
-                };
-                self.waiters.resolve_turn(&summary.id, &result);
-                let settled = if self.bot {
-                    let (settled, barrier) = oneshot::channel();
-                    self.settle_barrier = Some(barrier);
-                    Some(settled)
-                } else {
-                    self.settle_barrier = None;
-                    None
-                };
-                self.bus
-                    .publish(super::events::ThreadLifecycleEvent::TurnEnded {
-                        thread_id: self.thread_id.clone(),
-                        turn_id,
-                        outcome,
-                        answer: answer.clone(),
-                        error: summary.error.clone(),
-                        reply_to,
-                        settled,
-                    });
+                let outcome = self.publish_turn_ended(&summary, answer.clone(), reply_to);
                 let steered_cancellation = pending.is_some() && outcome == TurnOutcome::Cancelled;
                 if !steered_cancellation {
                     self.publish_child_finished(outcome, answer.clone(), summary.error.clone());
@@ -684,23 +626,14 @@ impl Actor {
                     harness
                 };
                 if let Some(pending) = pending {
-                    if self.settle_barrier.is_some() {
-                        self.execution = match live_harness {
-                            Some(harness) => Execution::Warm(Warm::new(harness, Some(pending))),
-                            None => Execution::Pending(pending),
-                        };
-                        self.emit_live(None, None);
-                        return;
-                    }
                     self.execution = Execution::Cold;
                     Box::pin(self.start_pending(pending, live_harness)).await;
                     return;
                 }
-                if let Some(harness) = live_harness {
-                    self.execution = Execution::Warm(Warm::new(harness, None));
-                } else {
-                    self.execution = Execution::Cold;
-                }
+                self.execution = live_harness.map_or_else(
+                    || Execution::Cold,
+                    |harness| Execution::Warm(Warm::new(harness)),
+                );
                 self.settle_idle().await;
                 Box::pin(self.maybe_start_child_wakeup()).await;
             }
@@ -708,7 +641,7 @@ impl Actor {
                 let message = format!("could not finish turn: {error}");
                 drop(harness);
                 if let Some(pending) = pending {
-                    self.fail_pending_steer(&pending, message.clone());
+                    self.discard_pending_steer(&pending);
                 }
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 self.options.clear();
@@ -718,48 +651,56 @@ impl Actor {
         }
     }
 
+    pub(super) fn publish_turn_ended(
+        &mut self,
+        summary: &viz_protocol::TurnSummary,
+        answer: Option<String>,
+        reply_to: Option<String>,
+    ) -> TurnOutcome {
+        self.last_turn = summary.status.outcome();
+        self.emit_turn(summary.clone());
+        self.workspace_changed();
+        let outcome = summary.status.outcome().unwrap_or(TurnOutcome::Completed);
+        let result = viz_protocol::WaitOutcome::Completed {
+            status: outcome,
+            answer: answer.clone(),
+            error: summary.error.clone(),
+        };
+        self.waiters.resolve_turn(&summary.id, &result);
+        self.bus.publish(ThreadLifecycleEvent::TurnEnded {
+            thread_id: self.thread_id.clone(),
+            turn_id: summary.id.clone(),
+            outcome,
+            answer,
+            error: summary.error.clone(),
+            reply_to,
+        });
+        outcome
+    }
+
     pub(super) fn discard_pending_steer(&mut self, pending: &PendingSteer) {
-        let turn_id = pending.turn_id.clone();
-        let outcome = cancelled_outcome();
-        self.waiters.resolve_turn(&turn_id, &outcome);
-        self.remember_discarded(turn_id, outcome);
+        self.resolve_discarded(pending.turn_id.clone());
     }
 
-    pub(super) fn fail_pending_steer(&mut self, pending: &PendingSteer, message: String) {
-        let turn_id = pending.turn_id.clone();
-        let outcome = failed_outcome(message);
+    pub(super) fn resolve_discarded(&mut self, turn_id: TurnId) {
+        let outcome = viz_protocol::WaitOutcome::Discarded;
         self.waiters.resolve_turn(&turn_id, &outcome);
-        self.remember_discarded(turn_id, outcome);
+        self.remember_discarded(turn_id);
     }
 
-    pub(super) fn resolve_discarded(
-        &mut self,
-        turn_id: TurnId,
-        outcome: viz_protocol::WaitOutcome,
-    ) {
-        self.waiters.resolve_turn(&turn_id, &outcome);
-        self.remember_discarded(turn_id, outcome);
-    }
-
-    pub(super) fn remember_discarded(
-        &mut self,
-        turn_id: TurnId,
-        outcome: viz_protocol::WaitOutcome,
-    ) {
+    pub(super) fn remember_discarded(&mut self, turn_id: TurnId) {
         self.forget_discarded(&turn_id);
         if self.discarded_turns.len() == super::DISCARDED_TURN_CAP {
             let _evicted = self.discarded_turns.pop_front();
         }
-        self.discarded_turns.push_back((turn_id, outcome));
+        self.discarded_turns.push_back(turn_id);
     }
 
     pub(super) fn forget_discarded(&mut self, turn_id: &TurnId) {
-        self.discarded_turns.retain(|(id, _)| id != turn_id);
+        self.discarded_turns.retain(|id| id != turn_id);
     }
 
-    pub(super) fn discarded_outcome(&self, turn_id: &TurnId) -> Option<viz_protocol::WaitOutcome> {
-        self.discarded_turns
-            .iter()
-            .find_map(|(id, outcome)| (id == turn_id).then(|| outcome.clone()))
+    pub(super) fn was_discarded(&self, turn_id: &TurnId) -> bool {
+        self.discarded_turns.iter().any(|id| id == turn_id)
     }
 }

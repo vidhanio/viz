@@ -141,9 +141,6 @@ pub struct ServerConfig {
     /// Default idle timeout for harness sessions, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
-    /// Maximum warm idle harness sessions kept across all threads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_idle_harnesses: Option<usize>,
     /// How long startup waits for initial harness probes, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_grace_ms: Option<u64>,
@@ -238,7 +235,6 @@ impl ConfigBuilder {
                     cwd: root.join("work"),
                     default_harness: None,
                     idle_timeout_secs: None,
-                    max_idle_harnesses: None,
                     boot_grace_ms: None,
                     harness_wait_ms: None,
                     probe_settle_ms: None,
@@ -289,13 +285,6 @@ impl ConfigBuilder {
     #[must_use]
     pub const fn idle_timeout_secs(mut self, idle_timeout_secs: u64) -> Self {
         self.config.server.idle_timeout_secs = Some(idle_timeout_secs);
-        self
-    }
-
-    /// Sets `[server] max_idle_harnesses`.
-    #[must_use]
-    pub const fn max_idle_harnesses(mut self, max_idle_harnesses: usize) -> Self {
-        self.config.server.max_idle_harnesses = Some(max_idle_harnesses);
         self
     }
 

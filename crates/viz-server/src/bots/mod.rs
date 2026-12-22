@@ -1,14 +1,10 @@
-mod admit;
 mod config;
 mod discord;
 mod home;
+mod schedule;
 mod timers;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use tokio::{
     sync::{mpsc, watch},
@@ -19,9 +15,9 @@ use viz_config::{ConfigRoot, StateRoot};
 use viz_protocol::{BotInfo, ThreadId, Timer, TurnId, TurnOutcome};
 
 use self::{
-    admit::{PendingBot, spawn_worker, sync_schedules, validate_schedules},
     config::{Declaration, Declarations, Instructions},
     home::BotHome,
+    schedule::{sync_schedules, validate_schedules},
 };
 pub use self::{
     discord::{TypingGuard, deliver_answer},
@@ -29,7 +25,6 @@ pub use self::{
     timers::{TIMER_INTERVAL, parse_recurrence},
 };
 use crate::{
-    catalog::{HarnessCatalog, SettingsError},
     store::{CreateKind, NewThread, Store, StoreError, StoredThread, ThreadCreate},
     threads::{ChildFinished, ThreadLifecycleEvent, Threads},
 };
@@ -49,14 +44,7 @@ const DELIVERY_CAPACITY: usize = 64;
     reason = "brief synchronous worker lookup; never held across await"
 )]
 type SyncMutex<T> = std::sync::Mutex<T>;
-type Workers = Arc<SyncMutex<BTreeMap<ThreadId, mpsc::UnboundedSender<BotWork>>>>;
-
-enum BotWork {
-    TurnEnded {
-        turn_id: TurnId,
-        settled: Option<tokio::sync::oneshot::Sender<()>>,
-    },
-}
+type Workers = Arc<SyncMutex<BTreeMap<ThreadId, mpsc::UnboundedSender<TurnId>>>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -85,14 +73,10 @@ struct Bot {
 #[derive(Debug, Clone)]
 pub struct Bots {
     by_handle: watch::Sender<BTreeMap<String, Bot>>,
-    pending: Vec<PendingBot>,
     homes: BotHomes,
-    root: ConfigRoot,
     store: Store,
     replies: mpsc::Sender<DiscordReply>,
     timer_origin: Instant,
-    catalog: HarnessCatalog,
-    state: StateRoot,
 }
 
 impl Bots {
@@ -111,8 +95,6 @@ impl Bots {
         explicit: Option<&Path>,
         state: &StateRoot,
         store: Store,
-        catalog: &HarnessCatalog,
-        startup_deadline: Instant,
     ) -> Result<(Self, mpsc::Receiver<DiscordReply>), Error> {
         let declarations = Declarations::load(explicit)?;
         validate_schedules(&declarations)?;
@@ -121,60 +103,19 @@ impl Bots {
         let existing = store.list_threads().await?;
         let (replies, events) = mpsc::channel(DELIVERY_CAPACITY);
         let mut by_handle = BTreeMap::new();
-        let mut pending = Vec::new();
-        let mut active_handles = BTreeSet::new();
         for (handle, declaration) in declarations.iter() {
             let home = BotHome::new(state, handle);
+            home.prepare()
+                .await
+                .map_err(io_error(handle, "creating home directory"))?;
             let thread = if let Some(summary) = existing
                 .iter()
                 .find(|summary| summary.bot.as_deref() == Some(handle))
             {
                 // Existing homes keep their stored settings intact; turn
                 // claim validates them instead of creation-time defaults.
-                home.prepare()
-                    .await
-                    .map_err(io_error(handle, "creating home directory"))?;
                 summary.id.clone()
             } else {
-                match catalog
-                    .resolve_before(
-                        declaration.harness.as_deref(),
-                        &declaration.settings,
-                        startup_deadline,
-                    )
-                    .await
-                {
-                    Ok(_resolved) => {}
-                    Err(error @ SettingsError::Invalid { .. }) => {
-                        return Err(Error::bot(handle, error.to_string()));
-                    }
-                    Err(
-                        error @ (SettingsError::Discovering { .. }
-                        | SettingsError::Retryable { .. }),
-                    ) => {
-                        tracing::debug!(
-                            bot = handle,
-                            %error,
-                            "deferring bot home admission after boot grace"
-                        );
-                        pending.push(PendingBot {
-                            handle: handle.to_owned(),
-                            declaration: declaration.clone(),
-                        });
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            bot = handle,
-                            %error,
-                            "skipping bot home creation: harness is not ready"
-                        );
-                        continue;
-                    }
-                }
-                home.prepare()
-                    .await
-                    .map_err(io_error(handle, "creating home directory"))?;
                 create_home_thread(&store, handle, declaration, &home)
                     .await?
                     .summary
@@ -194,7 +135,6 @@ impl Bots {
                 .map(|settings| discord::Bridge::new(handle, settings))
                 .transpose()?
                 .flatten();
-            active_handles.insert(handle.to_owned());
             homes.insert(
                 thread.clone(),
                 handle.to_owned(),
@@ -217,16 +157,12 @@ impl Bots {
         let (by_handle, _receiver) = watch::channel(by_handle);
         let bots = Self {
             by_handle,
-            pending,
             homes,
-            root,
             store,
             replies,
             timer_origin: Instant::now(),
-            catalog: catalog.clone(),
-            state: state.clone(),
         };
-        sync_schedules(&bots.store, &declarations, &active_handles, now_ms()).await?;
+        sync_schedules(&bots.store, &declarations, now_ms()).await?;
         Ok((bots, events))
     }
 
@@ -439,15 +375,6 @@ impl Bots {
                 &tasks,
             );
         }
-        for pending in self.pending.clone() {
-            self.spawn_pending(
-                pending,
-                threads.clone(),
-                Arc::clone(&workers),
-                shutdown.clone(),
-                tasks.clone(),
-            );
-        }
         let subscriber = self.clone();
         let subscriber_shutdown = shutdown.clone();
         let subscriber_threads = threads.clone();
@@ -514,7 +441,6 @@ impl Bots {
                     answer,
                     error,
                     reply_to,
-                    settled,
                 }) => {
                     drop(typing.remove(&(thread_id.clone(), turn_id.clone())));
                     if let Some(error) = error.as_deref() {
@@ -526,19 +452,10 @@ impl Bots {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&thread_id)
                         .cloned();
-                    let settled = match worker {
-                        Some(worker) => {
-                            match worker.send(BotWork::TurnEnded { turn_id, settled }) {
-                                Err(mpsc::error::SendError(BotWork::TurnEnded {
-                                    settled, ..
-                                })) => settled,
-                                Ok(()) => None,
-                            }
-                        }
-                        None => settled,
-                    };
-                    if let Some(settled) = settled {
-                        let _resolved = settled.send(());
+                    if let Some(worker) = worker
+                        && worker.send(turn_id).is_err()
+                    {
+                        tracing::trace!(%thread_id, "bot worker went away");
                     }
                 }
                 Some(ThreadLifecycleEvent::Halted { thread_id }) => {
@@ -579,7 +496,7 @@ impl Bots {
     async fn worker(
         self,
         handle: String,
-        mut work: mpsc::UnboundedReceiver<BotWork>,
+        mut work: mpsc::UnboundedReceiver<TurnId>,
         shutdown: CancellationToken,
     ) {
         loop {
@@ -589,18 +506,11 @@ impl Bots {
                 next = work.recv() => next,
             };
             let Some(next) = next else { break };
-            match next {
-                BotWork::TurnEnded { turn_id, settled } => {
-                    let result = self.commit_home(&handle, &turn_id, &shutdown).await;
-                    if let Some(settled) = settled {
-                        let _resolved = settled.send(());
-                    }
-                    if let Err(error) = result
-                        && !shutdown.is_cancelled()
-                    {
-                        tracing::warn!(%error, bot = %handle, "committing bot home");
-                    }
-                }
+            let result = self.commit_home(&handle, &next, &shutdown).await;
+            if let Err(error) = result
+                && !shutdown.is_cancelled()
+            {
+                tracing::warn!(%error, bot = %handle, "committing bot home");
             }
         }
     }
@@ -677,6 +587,32 @@ impl Bots {
             }
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker spawning wires the bot runtime, thread, shared workers, shutdown, and task tracker"
+)]
+fn spawn_worker(
+    bots: &Bots,
+    handle: String,
+    thread: ThreadId,
+    workers: &Workers,
+    shutdown: &CancellationToken,
+    tasks: &TaskTracker,
+) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    {
+        let mut map = workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _previous = map.insert(thread, sender);
+    }
+    let bots = bots.clone();
+    let worker_shutdown = shutdown.clone();
+    tasks.spawn(async move {
+        bots.worker(handle, receiver, worker_shutdown).await;
+    });
 }
 
 async fn record_child_task(threads: Threads, parent_id: ThreadId, result: ChildFinished) {

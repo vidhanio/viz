@@ -145,12 +145,10 @@ impl Server {
         );
         catalog.start_startup();
         let idle_timeout_secs = settings.idle_timeout_secs;
-        let max_idle_harnesses = settings.max_idle_harnesses;
         let cleanup_cancel = cancel.clone();
         let cleanup_tasks = tasks.clone();
         let cleanup_processes = processes.clone();
         let started: Result<Self, ServeError> = async move {
-            let startup_deadline = tokio::time::Instant::now() + timing.boot_grace;
             catalog.wait_for_startup(timing.boot_grace).await;
             let store = Store::open(state_dir.join("viz.sqlite")).await?;
             let interrupted = store.mark_running_interrupted().await?;
@@ -165,14 +163,12 @@ impl Server {
                 })?;
             worktrees.sweep(&store.list_threads().await?).await;
             let (bus, lifecycle) = ThreadBus::new();
-            let (bots, discord_replies) =
-                Bots::open(config, &state, store.clone(), &catalog, startup_deadline).await?;
+            let (bots, discord_replies) = Bots::open(config, &state, store.clone()).await?;
             let threads = Threads::new(
                 store.clone(),
                 ThreadsConfig {
                     harnesses,
                     idle_timeout: Duration::from_secs(idle_timeout_secs),
-                    max_idle_harnesses,
                     cancel_grace: DEFAULT_CANCEL_GRACE,
                     worktrees: worktrees.clone(),
                     config_path,

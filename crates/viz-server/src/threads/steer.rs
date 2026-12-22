@@ -8,7 +8,6 @@ use super::{
     Actor,
     execution::{ActiveTurn, Execution, PendingSteer, PromptExitPolicy, ReadyHarness},
     idle::Warm,
-    waiters::{cancelled_outcome, failed_outcome},
 };
 use crate::{
     catalog::ResolvedSettings,
@@ -38,7 +37,7 @@ impl Actor {
             Ok(stored) => stored,
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
-                self.fail_pending_steer(&pending, message.clone());
+                self.discard_pending_steer(&pending);
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 drop(harness);
                 self.terminal_failure(message);
@@ -52,7 +51,7 @@ impl Actor {
             Ok(resolved) => resolved,
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
-                self.fail_pending_steer(&pending, message.clone());
+                self.discard_pending_steer(&pending);
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 self.emit(ThreadEvent::Notice {
                     level: NoticeLevel::Error,
@@ -97,7 +96,15 @@ impl Actor {
                     {
                         Ok(crate::store::TurnWait::Finished(outcome)) => outcome,
                         Ok(crate::store::TurnWait::Missing | crate::store::TurnWait::Active)
-                        | Err(_) => cancelled_outcome(),
+                        | Err(_) => WaitOutcome::Completed {
+                            status: started
+                                .summary
+                                .status
+                                .outcome()
+                                .unwrap_or(TurnOutcome::Cancelled),
+                            answer: None,
+                            error: started.summary.error.clone(),
+                        },
                     };
                     self.waiters.resolve_turn(&turn_id, &outcome);
                     match outcome {
@@ -106,7 +113,9 @@ impl Actor {
                             answer,
                             error,
                         } => self.publish_child_finished(status, answer, error),
-                        WaitOutcome::WaitingQuestion { .. } | WaitOutcome::Timeout => {
+                        WaitOutcome::WaitingQuestion { .. }
+                        | WaitOutcome::Timeout
+                        | WaitOutcome::Discarded => {
                             self.publish_child_finished(
                                 TurnOutcome::Failed,
                                 None,
@@ -119,13 +128,13 @@ impl Actor {
             }
             Err(StoreError::Conflict(message)) => {
                 tracing::debug!(%message, thread = %self.thread_id, "pending steer conflicted");
-                self.resolve_discarded(turn_id, cancelled_outcome());
+                self.resolve_discarded(turn_id);
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message));
                 self.finish_pending_failure(harness).await;
             }
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
-                self.resolve_discarded(turn_id, failed_outcome(message.clone()));
+                self.resolve_discarded(turn_id);
                 self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 drop(harness);
                 self.terminal_failure(message);
@@ -134,11 +143,9 @@ impl Actor {
     }
 
     async fn finish_pending_failure(&mut self, harness: Option<ReadyHarness>) {
-        if let Some(harness) = harness {
-            self.execution = Execution::Warm(Warm::new(harness, None));
-        } else {
-            self.execution = Execution::Cold;
-        }
+        self.execution = harness.map_or(Execution::Cold, |harness| {
+            Execution::Warm(Warm::new(harness))
+        });
         self.settle_idle().await;
         Box::pin(self.maybe_start_child_wakeup()).await;
     }

@@ -10,9 +10,8 @@ use viz_protocol::{
 };
 
 use super::{
-    HarnessCatalog, HarnessEntry, RefreshDone, RefreshResult, ResolvedSettings, SettingsError,
-    Slot, ThinkingReceiver, ThinkingSender, merge_model_defaults, merge_model_thinking,
-    offered_models,
+    HarnessCatalog, HarnessEntry, ResolvedSettings, SettingsError, Slot, ThinkingReceiver,
+    ThinkingSender, merge_model_defaults, merge_model_thinking, offered_models,
     resolve::{DiscoveryKind, Resolution, invalid, resolve_entry},
 };
 
@@ -90,56 +89,10 @@ impl HarnessCatalog {
         }
     }
 
-    /// Re-probes every configured harness single-flight and returns the
-    /// updated catalog snapshot.
+    /// Re-probes every configured harness and returns the updated snapshot.
     pub async fn refresh(&self) -> Vec<HarnessInfo> {
-        let rx: RefreshDone = {
-            let mut refresh = self
-                .inner
-                .refresh
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let existing = refresh.as_ref().cloned();
-            let rx = existing.unwrap_or_else(|| {
-                let (tx, rx) = watch::channel(None);
-                *refresh = Some(rx.clone());
-                let catalog = self.clone();
-                self.inner.tasks.spawn(async move {
-                    catalog.run_refresh(tx).await;
-                });
-                rx
-            });
-            drop(refresh);
-            rx
-        };
-        let mut rx = rx;
-        loop {
-            let value = rx.borrow_and_update().clone();
-            if let Some(infos) = value {
-                return infos;
-            }
-            tokio::select! {
-                biased;
-                () = self.inner.cancel.cancelled() => return self.infos(),
-                changed = rx.changed() => if changed.is_err() {
-                    return self.infos();
-                },
-            }
-        }
-    }
-
-    async fn run_refresh(&self, tx: watch::Sender<RefreshResult>) {
         self.probe_all().await;
-        let infos = self.infos();
-        {
-            let mut refresh = self
-                .inner
-                .refresh
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *refresh = None;
-        }
-        let _sent = tx.send(Some(infos));
+        self.infos()
     }
 
     /// Joins an in-flight probe for `id` or starts a new one.
@@ -330,23 +283,6 @@ impl HarnessCatalog {
     ) -> Result<ResolvedSettings, SettingsError> {
         let harness_id = self.select_harness(harness)?;
         let deadline = Instant::now() + self.inner.timing.admission_wait;
-        self.resolve_selected(harness_id, desired, deadline).await
-    }
-
-    /// Resolves and validates `desired` settings within an absolute
-    /// `deadline`, used by startup paths such as bot home admission.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::resolve`], plus
-    /// [`SettingsError::Discovering`] when the deadline expires.
-    pub async fn resolve_before(
-        &self,
-        harness: Option<&str>,
-        desired: &ThreadSettings,
-        deadline: Instant,
-    ) -> Result<ResolvedSettings, SettingsError> {
-        let harness_id = self.select_harness(harness)?;
         self.resolve_selected(harness_id, desired, deadline).await
     }
 

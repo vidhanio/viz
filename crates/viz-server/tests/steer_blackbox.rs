@@ -421,15 +421,10 @@ async fn steer_id_is_idempotent_second_steer_conflicts_and_stop_drops_orphans() 
     )
     .await;
     let pending_outcome = wait_turn(&client, &thread, &steer_id, 20_000).await;
-    assert!(
-        matches!(
-            pending_outcome,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Cancelled,
-                ..
-            }
-        ),
-        "pending steer waiter resolves cancelled on stop: {pending_outcome:?}"
+    assert_eq!(
+        pending_outcome,
+        WaitOutcome::Discarded,
+        "pending steer waiter resolves discarded on stop"
     );
     let active_outcome = wait_turn(&client, &thread, &first.id, 20_000).await;
     assert!(
@@ -518,15 +513,10 @@ async fn explicit_stop_hard_cancels_open_tool_and_discards_pending_steer() {
     .await;
     let pending = wait_turn(&client, &thread, &steer_id, 20_000).await;
     let active = wait_turn(&client, &thread, &first.id, 20_000).await;
-    assert!(
-        matches!(
-            pending,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Cancelled,
-                ..
-            }
-        ),
-        "pending steer waiter wakes cancelled: {pending:?}"
+    assert_eq!(
+        pending,
+        WaitOutcome::Discarded,
+        "pending steer waiter wakes discarded"
     );
     assert!(
         matches!(
@@ -930,15 +920,10 @@ async fn cross_thread_pending_turn_id_conflicts_and_late_store_conflict_does_not
         "{active_outcome:?}"
     );
     let pending_outcome = wait_turn(&client, &thread_a, &shared_id, 20_000).await;
-    assert!(
-        matches!(
-            pending_outcome,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Cancelled,
-                ..
-            }
-        ),
-        "late store conflict discards the pending steer cleanly: {pending_outcome:?}"
+    assert_eq!(
+        pending_outcome,
+        WaitOutcome::Discarded,
+        "late store conflict discards the pending steer cleanly"
     );
     assert_eq!(
         attachment_get_error(&client, &thread_a, pending_bytes)
@@ -999,15 +984,10 @@ async fn discarded_pending_steer_turn_id_can_be_retried_and_wait_turn_sees_succe
     )
     .await;
     let discarded = wait_turn(&client, &thread, &steer_id, 20_000).await;
-    assert!(
-        matches!(
-            discarded,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Cancelled,
-                ..
-            }
-        ),
-        "stop discards pending turn id: {discarded:?}"
+    assert_eq!(
+        discarded,
+        WaitOutcome::Discarded,
+        "stop discards pending turn id"
     );
     let active = wait_turn(&client, &thread, &first.id, 20_000).await;
     assert!(matches!(
@@ -1112,16 +1092,10 @@ async fn pending_steer_admission_failure_is_visible_and_recovers() {
         "active turn cancels at the steer boundary: {active:?}"
     );
     let pending = wait_turn(&client, &thread, &steer_id, 20_000).await;
-    assert!(
-        matches!(
-            &pending,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Failed,
-                error: Some(message),
-                ..
-            } if message.contains("authentication")
-        ),
-        "pending steer admission failure is a visible failure: {pending:?}"
+    assert_eq!(
+        pending,
+        WaitOutcome::Discarded,
+        "pending steer admission failure never persisted a turn"
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut noticed = false;

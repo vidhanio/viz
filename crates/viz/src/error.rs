@@ -45,6 +45,7 @@ impl Exit {
             },
             WaitOutcome::WaitingQuestion { .. } => Self::Question,
             WaitOutcome::Timeout => Self::TimedOut,
+            WaitOutcome::Discarded => Self::Cancelled,
         }
     }
 }

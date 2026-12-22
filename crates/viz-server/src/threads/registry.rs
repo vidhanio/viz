@@ -14,9 +14,8 @@ use viz_protocol::{
 };
 
 use super::{
-    Actor, ChildFinished, EVENT_CAPACITY, PendingTurnIds, Reply, SpawnAdmission, Subscription,
-    ThreadResult, ThreadsConfig, ThreadsError, UpdateAdmission, Waiters, events::ThreadBus,
-    idle::IdleBudget,
+    Actor, ChildFinished, EVENT_CAPACITY, PendingTurnIds, Reply, Subscription, ThreadResult,
+    ThreadsConfig, ThreadsError, UpdateAdmission, Waiters, events::ThreadBus,
 };
 use crate::store::{NewTurn, Store, StoreError, StoredThread, ThreadPatch};
 
@@ -41,10 +40,6 @@ pub(super) enum Command {
     WaitTurn {
         turn_id: TurnId,
         reply: Reply<WaitOutcome>,
-    },
-    ReserveSpawn {
-        key: String,
-        reply: Reply<SpawnAdmission>,
     },
     ChildFinished {
         result: ChildFinished,
@@ -92,7 +87,6 @@ pub(super) struct Registry {
     pub(super) pending_turn_ids: PendingTurnIds,
     pub(super) workspace: broadcast::Sender<Event>,
     pub(super) actors: HashMap<ThreadId, ActorHandle>,
-    pub(super) idle_budget: Arc<IdleBudget>,
     pub(super) processes: ProcessTracker,
     pub(super) cancel: CancellationToken,
     pub(super) tasks: TaskTracker,
@@ -135,10 +129,6 @@ impl Registry {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "actor creation wires storage, catalog, bus, cancellation, and task tracking in one place"
-    )]
     async fn handle(&mut self, thread_id: ThreadId) -> StoreResult<mpsc::Sender<Command>> {
         let stale_actor = match self.actors.get(&thread_id) {
             Some(actor) if !actor.commands.is_closed() => return Ok(actor.commands.clone()),
@@ -155,7 +145,6 @@ impl Registry {
             return Err(StoreError::NoThread(thread_id));
         };
         let (commands, command_rx) = mpsc::channel(super::COMMAND_CAPACITY);
-        let (eviction_tx, evictions) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (status_tx, status_rx) = watch::channel(stored.summary.status);
         let actor = Actor {
@@ -163,13 +152,9 @@ impl Registry {
             store: self.store.clone(),
             settings: Arc::clone(&self.settings),
             child: stored.summary.parent.is_some(),
-            bot: stored.summary.bot.is_some(),
             archived: stored.summary.archived,
             workspace: self.workspace.clone(),
             commands: command_rx,
-            eviction_tx,
-            evictions,
-            idle_budget: Arc::clone(&self.idle_budget),
             processes: self.processes.clone(),
             events,
             revision: 0,
@@ -177,10 +162,8 @@ impl Registry {
             execution: super::execution::Execution::Cold,
             waiters: Waiters::default(),
             pending_turn_ids: self.pending_turn_ids.clone(),
-            settle_barrier: None,
             pending_child: None,
             discarded_turns: VecDeque::new(),
-            reserved_spawns: BTreeMap::new(),
             idle_deadline: None,
             last_turn: (stored.summary.status == ThreadStatus::Error)
                 .then_some(viz_protocol::TurnOutcome::Failed),

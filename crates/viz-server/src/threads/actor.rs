@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, ops::ControlFlow};
 
-use tokio::{sync::oneshot, time::Instant};
+use tokio::time::Instant;
 use viz_acp::{CancelMode, HarnessEvent, TurnEnd};
 use viz_config::{CONFIG_ENV, THREAD_ENV};
 use viz_protocol::{
@@ -11,14 +11,12 @@ use viz_protocol::{
 };
 
 use super::{
-    Actor, ChildFinished, MAX_PAGE_SIZE, SpawnAdmission, SpawnToken, StoreResult, Subscription,
-    ThreadResult, ThreadsError,
+    Actor, ChildFinished, MAX_PAGE_SIZE, StoreResult, Subscription, ThreadResult, ThreadsError,
     events::turn_started,
     execution::{
         ActiveTurn, Execution, PendingSteer, PromptExitPolicy, ReadyHarness, SteerActive,
         SteerCancel, Steering, SteeringStage,
     },
-    idle::IdleTicket,
     registry::Command,
     waiters::deliver,
 };
@@ -29,10 +27,8 @@ use crate::{
 
 pub(super) enum Wake {
     Command(Option<Command>),
-    Evict(Option<IdleTicket>),
     Opened(Box<super::execution::Opened>),
     Event(Option<HarnessEvent>),
-    Settled,
     Timer,
     Stop,
 }
@@ -47,15 +43,7 @@ pub(super) async fn next_harness_wake(execution: &mut Execution) -> Wake {
             SteeringStage::Active(active) => Wake::Event(active.harness.events.recv().await),
         },
         Execution::Warm(warm) => Wake::Event(warm.harness.events.recv().await),
-        Execution::Cold | Execution::Pending(_) => std::future::pending().await,
-    }
-}
-
-async fn next_settle(barrier: &mut Option<oneshot::Receiver<()>>) {
-    if let Some(receiver) = barrier {
-        let _settled = receiver.await;
-    } else {
-        std::future::pending::<()>().await;
+        Execution::Cold => std::future::pending().await,
     }
 }
 
@@ -63,54 +51,41 @@ impl Actor {
     pub(super) async fn run(mut self) {
         loop {
             let deadline = self.deadline();
-            let awaiting_settle = self.settle_barrier.is_some();
             let wake = {
                 let Self {
                     execution,
                     commands,
-                    evictions,
                     cancel,
-                    settle_barrier,
                     ..
                 } = &mut self;
                 let timer = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now));
                 tokio::select! {
                     () = cancel.cancelled() => Wake::Stop,
                     command = commands.recv() => Wake::Command(command),
-                    eviction = evictions.recv() => Wake::Evict(eviction),
                     wake = next_harness_wake(execution) => wake,
-                    () = next_settle(settle_barrier), if awaiting_settle => Wake::Settled,
                     () = timer, if deadline.is_some() => Wake::Timer,
                 }
             };
             match wake {
-                Wake::Stop | Wake::Command(None) | Wake::Evict(None) => break,
+                Wake::Stop | Wake::Command(None) => break,
                 Wake::Command(Some(command)) => {
                     if self.handle_command(command).await.is_break() {
                         break;
                     }
                 }
-                Wake::Evict(Some(ticket)) => self.on_evict_idle(ticket),
                 Wake::Opened(result) => self.handle_opened(*result).await,
                 Wake::Event(Some(event)) => self.handle_event(event).await,
                 Wake::Event(None) => {
                     self.harness_gone("harness event stream closed".to_owned())
                         .await;
                 }
-                Wake::Settled => {
-                    self.settle_barrier = None;
-                    Box::pin(self.resume_after_settle()).await;
-                }
                 Wake::Timer => self.handle_deadline().await,
             }
-            if self.settle_barrier.is_none()
-                && self.execution.is_idle()
-                && self.pending_child.is_some()
-            {
+            if self.execution.is_idle() && self.pending_child.is_some() {
                 self.maybe_start_child_wakeup().await;
             }
-            if self.settle_barrier.is_none() && self.execution.is_idle() {
-                self.sync_idle_registration();
+            if self.execution.is_idle() {
+                self.sync_idle_timer();
             }
             self.publish_summary().await;
             if self.exit_reason.is_some() {
@@ -157,9 +132,6 @@ impl Actor {
         match command {
             Command::Send { turn, reply } => deliver(reply, self.submit_turn(turn).await),
             Command::WaitTurn { turn_id, reply } => self.on_wait_turn(turn_id, reply).await,
-            Command::ReserveSpawn { key, reply } => {
-                deliver(reply, self.on_reserve_spawn(key).await);
-            }
             Command::ChildFinished { result, reply } => {
                 deliver(reply, self.on_child_finished(result).await);
             }
@@ -200,27 +172,6 @@ impl Actor {
         ControlFlow::Continue(())
     }
 
-    async fn on_reserve_spawn(&mut self, key: String) -> ThreadResult<SpawnAdmission> {
-        self.reserved_spawns.retain(|_, sender| !sender.is_closed());
-        if let Some(link) = self
-            .store
-            .find_child_by_key(self.thread_id.clone(), &key)
-            .await?
-        {
-            return Ok(SpawnAdmission::Existing(link));
-        }
-        if self.reserved_spawns.contains_key(&key) {
-            return Err(ThreadsError::Conflict(format!(
-                "spawn key {key:?} is already in progress"
-            )));
-        }
-        let (sender, receiver) = oneshot::channel();
-        self.reserved_spawns.insert(key, sender);
-        Ok(SpawnAdmission::Reserved(SpawnToken {
-            _receiver: receiver,
-        }))
-    }
-
     async fn on_child_finished(&mut self, result: ChildFinished) -> ThreadResult<bool> {
         let summary = result.summary();
         let wakeup = result.wakeup_prompt();
@@ -239,9 +190,9 @@ impl Actor {
             )
             .await?;
         self.emit(ThreadEvent::EntryUpserted { entry });
-        if self.execution.is_busy() || self.settle_barrier.is_some() {
+        if self.execution.is_busy() {
             self.pending_child.get_or_insert_with(Vec::new).push(wakeup);
-            self.clear_idle_registration();
+            self.clear_idle_timer();
         } else {
             let _ = self
                 .submit_turn(NewTurn {
@@ -264,14 +215,7 @@ impl Actor {
         if !self.execution.is_idle() {
             return Ok(None);
         }
-        self.wait_settle().await;
-        let stored = match self.thread().await {
-            Ok(stored) => stored,
-            Err(error) => {
-                self.sync_idle_registration();
-                return Err(error.into());
-            }
-        };
+        let stored = self.thread().await?;
         let resolved = match self
             .resolve_settings(stored.summary.harness.as_deref(), &stored.summary.settings)
             .await
@@ -279,19 +223,11 @@ impl Actor {
             Ok(resolved) => resolved,
             Err(error) => return Err(error),
         };
-        let fired = match self
+        let fired = self
             .store
             .fire_timer(self.thread_id.clone(), &timer, next_due_at)
-            .await
-        {
-            Ok(fired) => fired,
-            Err(error) => {
-                self.sync_idle_registration();
-                return Err(error.into());
-            }
-        };
+            .await?;
         let Some(started) = fired else {
-            self.sync_idle_registration();
             return Ok(None);
         };
         let summary = started.summary.clone();
@@ -452,7 +388,6 @@ impl Actor {
             }
         }
         if self.execution.is_idle() {
-            self.wait_settle().await;
             if let Some(turn_id) = &turn.turn_id
                 && let Some(existing) = self.store.turn(turn_id).await?
             {
@@ -461,16 +396,9 @@ impl Actor {
                         "turn {turn_id} belongs to another thread"
                     )));
                 }
-                self.sync_idle_registration();
                 return Ok(SendOutcome::Started(existing));
             }
-            let stored = match self.thread().await {
-                Ok(stored) => stored,
-                Err(error) => {
-                    self.sync_idle_registration();
-                    return Err(error.into());
-                }
-            };
+            let stored = self.thread().await?;
             let resolved = match self
                 .resolve_settings(stored.summary.harness.as_deref(), &stored.summary.settings)
                 .await
@@ -481,10 +409,7 @@ impl Actor {
             let reservation = match &turn.turn_id {
                 Some(turn_id) => match self.pending_turn_ids.reserve(turn_id) {
                     Ok(reservation) => Some(reservation),
-                    Err(error) => {
-                        self.sync_idle_registration();
-                        return Err(error);
-                    }
+                    Err(error) => return Err(error),
                 },
                 None => None,
             };
@@ -492,16 +417,11 @@ impl Actor {
             drop(reservation);
             let started = match started {
                 Ok(TurnStart::Created(started) | TurnStart::Existing(started)) => started,
-                Err(error) => {
-                    self.sync_idle_registration();
-                    return Err(error.into());
-                }
+                Err(error) => return Err(error.into()),
             };
             let summary = started.summary.clone();
             if started.summary.status == TurnStatus::Running {
                 self.start_claimed(started, resolved).await;
-            } else {
-                self.sync_idle_registration();
             }
             return Ok(SendOutcome::Started(summary));
         }
@@ -606,10 +526,7 @@ impl Actor {
                 });
                 self.emit_live(None, None);
             }
-            other @ (Execution::Cold
-            | Execution::Steering(_)
-            | Execution::Warm(_)
-            | Execution::Pending(_)) => {
+            other @ (Execution::Cold | Execution::Steering(_) | Execution::Warm(_)) => {
                 self.execution = other;
                 return Err(ThreadsError::Conflict(
                     "a steer is already pending for this thread".to_owned(),
@@ -643,8 +560,7 @@ impl Actor {
             | Execution::Opening(_)
             | Execution::Running(_)
             | Execution::Cancelling(_)
-            | Execution::Steering(_)
-            | Execution::Pending(_)) => {
+            | Execution::Steering(_)) => {
                 self.execution = other;
                 None
             }

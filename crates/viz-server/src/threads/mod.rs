@@ -4,7 +4,7 @@
 //! turn, pending steer, questions, waiters, and broadcast.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -85,7 +85,6 @@ impl Harnesses {
 pub struct ThreadsConfig {
     pub harnesses: Harnesses,
     pub idle_timeout: Duration,
-    pub max_idle_harnesses: usize,
     pub cancel_grace: Duration,
     pub worktrees: ManagedWorktrees,
     /// The daemon's config file when one was chosen explicitly, passed to
@@ -136,18 +135,64 @@ impl ChildFinished {
     }
 }
 
-/// Lifetime token for one keyed-spawn reservation; dropping it closes the
-/// parent actor's admission endpoint.
-#[derive(Debug)]
-pub struct SpawnToken {
-    _receiver: oneshot::Receiver<()>,
-}
-
 /// Result of keyed-spawn admission.
 #[derive(Debug)]
 pub enum SpawnAdmission {
     Existing(crate::store::ChildLink),
-    Reserved(SpawnToken),
+    Reserved(SpawnReservation),
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "synchronous in-memory spawn key reservation; never held across await"
+)]
+type PendingSpawnSet = std::sync::Mutex<HashSet<(ThreadId, String)>>;
+
+/// Process-wide reservation of in-flight keyed child spawns.
+#[derive(Debug, Clone, Default)]
+pub struct PendingSpawns {
+    keys: Arc<PendingSpawnSet>,
+}
+
+impl PendingSpawns {
+    pub fn reserve(&self, parent_id: ThreadId, key: String) -> ThreadResult<SpawnReservation> {
+        let entry = (parent_id, key);
+        let inserted = {
+            let mut keys = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            keys.insert(entry.clone())
+        };
+        if !inserted {
+            return Err(ThreadsError::Conflict(format!(
+                "spawn key {:?} is already in progress",
+                entry.1
+            )));
+        }
+        Ok(SpawnReservation {
+            keys: self.clone(),
+            entry,
+        })
+    }
+}
+
+/// RAII reservation released when the keyed spawn finishes or its caller drops.
+#[derive(Debug)]
+pub struct SpawnReservation {
+    keys: PendingSpawns,
+    entry: (ThreadId, String),
+}
+
+impl Drop for SpawnReservation {
+    fn drop(&mut self) {
+        let mut keys = self
+            .keys
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _removed = keys.remove(&self.entry);
+    }
 }
 
 /// A subscription baseline taken in one actor step, and the receiver for
@@ -250,13 +295,9 @@ struct Actor {
     store: Store,
     settings: Arc<ThreadsConfig>,
     child: bool,
-    bot: bool,
     archived: bool,
     workspace: broadcast::Sender<Event>,
     commands: mpsc::Receiver<Command>,
-    eviction_tx: mpsc::UnboundedSender<idle::IdleTicket>,
-    evictions: mpsc::UnboundedReceiver<idle::IdleTicket>,
-    idle_budget: Arc<idle::IdleBudget>,
     processes: ProcessTracker,
     events: broadcast::Sender<Revisioned>,
     revision: u64,
@@ -264,10 +305,8 @@ struct Actor {
     execution: Execution,
     waiters: Waiters,
     pending_turn_ids: PendingTurnIds,
-    settle_barrier: Option<oneshot::Receiver<()>>,
     pending_child: Option<Vec<String>>,
-    discarded_turns: VecDeque<(TurnId, WaitOutcome)>,
-    reserved_spawns: BTreeMap<String, oneshot::Sender<()>>,
+    discarded_turns: VecDeque<TurnId>,
     idle_deadline: Option<Instant>,
     last_turn: Option<TurnOutcome>,
     status: ThreadStatus,
@@ -293,6 +332,7 @@ pub struct Threads {
     settings: Arc<ThreadsConfig>,
     processes: ProcessTracker,
     pub(super) pending_turn_ids: PendingTurnIds,
+    pending_spawns: PendingSpawns,
 }
 
 impl Threads {
@@ -312,7 +352,6 @@ impl Threads {
     ) -> Self {
         let (registry, requests) = mpsc::channel(COMMAND_CAPACITY);
         let settings = Arc::new(config);
-        let idle_budget = Arc::new(idle::IdleBudget::new(settings.max_idle_harnesses));
         let pending_turn_ids = PendingTurnIds::default();
         let threads = Self {
             store,
@@ -321,6 +360,7 @@ impl Threads {
             settings,
             processes: processes.clone(),
             pending_turn_ids: pending_turn_ids.clone(),
+            pending_spawns: PendingSpawns::default(),
         };
         let manager = Registry {
             store: threads.store.clone(),
@@ -329,7 +369,6 @@ impl Threads {
             pending_turn_ids,
             workspace: threads.workspace.clone(),
             actors: std::collections::HashMap::new(),
-            idle_budget,
             processes,
             cancel,
             tasks,
@@ -393,7 +432,9 @@ impl Threads {
             .ok_or_else(|| StoreError::Invalid(format!("thread {thread_id} is not a subagent")))?;
         let (last_answer, error) = match self.store.last_outcome(thread_id.clone()).await? {
             WaitOutcome::Completed { answer, error, .. } => (answer, error),
-            WaitOutcome::WaitingQuestion { .. } | WaitOutcome::Timeout => (None, None),
+            WaitOutcome::WaitingQuestion { .. } | WaitOutcome::Timeout | WaitOutcome::Discarded => {
+                (None, None)
+            }
         };
         let title = if detail.summary.title.trim().is_empty() {
             "Subagent".to_owned()
@@ -429,8 +470,15 @@ impl Threads {
         parent_id: ThreadId,
         key: String,
     ) -> ThreadResult<SpawnAdmission> {
-        self.command(parent_id, |reply| Command::ReserveSpawn { key, reply })
-            .await
+        if let Some(link) = self
+            .store
+            .find_child_by_key(parent_id.clone(), &key)
+            .await?
+        {
+            return Ok(SpawnAdmission::Existing(link));
+        }
+        let reservation = self.pending_spawns.reserve(parent_id, key)?;
+        Ok(SpawnAdmission::Reserved(reservation))
     }
 
     /// Records a finished child subagent in a parent thread and wakes it.

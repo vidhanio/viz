@@ -5,13 +5,12 @@ use std::{future::Future, time::Duration};
 use tokio::{sync::oneshot, time::Instant};
 use viz_acp::{CancelMode, InvalidAnswer, PendingQuestion, TurnEnd};
 use viz_protocol::{
-    NoticeLevel, Patch, QuestionAnswer, RequestId, ThreadEvent, TurnId, TurnOutcome, WaitOutcome,
+    NoticeLevel, Patch, QuestionAnswer, RequestId, ThreadEvent, TurnId, WaitOutcome,
 };
 
 use super::{
     Actor, Reply, ThreadResult, ThreadsError, UpdateAdmission,
     execution::{ActiveTurn, Cancelling, Execution, ReadyHarness, SteerCancel, Steering},
-    idle::Warm,
 };
 use crate::store::{StoreError, StoredThread, ThreadPatch, TurnWait};
 
@@ -70,22 +69,6 @@ impl Waiters {
     }
 }
 
-pub(super) const fn cancelled_outcome() -> WaitOutcome {
-    WaitOutcome::Completed {
-        status: TurnOutcome::Cancelled,
-        answer: None,
-        error: None,
-    }
-}
-
-pub(super) const fn failed_outcome(message: String) -> WaitOutcome {
-    WaitOutcome::Completed {
-        status: TurnOutcome::Failed,
-        answer: None,
-        error: Some(message),
-    }
-}
-
 pub(super) fn cancel_questions(turn: &mut ActiveTurn) {
     let withdrawn = std::mem::take(&mut turn.questions);
     turn.withdrawn_questions.extend(withdrawn.into_values());
@@ -138,8 +121,8 @@ impl Actor {
         {
             Ok(TurnWait::Finished(outcome)) => deliver(reply, Ok(outcome)),
             Ok(TurnWait::Missing) => {
-                if let Some(outcome) = self.discarded_outcome(&turn_id) {
-                    deliver(reply, Ok(outcome));
+                if self.was_discarded(&turn_id) {
+                    deliver(reply, Ok(WaitOutcome::Discarded));
                 } else {
                     deliver(reply, Err(StoreError::NoTurn(turn_id).into()));
                 }
@@ -149,35 +132,14 @@ impl Actor {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one stop transition dispatches every execution state"
-    )]
     pub(super) async fn on_stop(&mut self) -> ThreadResult<()> {
+        if matches!(self.execution, Execution::Warm(_)) {
+            self.drop_idle_harness();
+            return Ok(());
+        }
         let execution = std::mem::replace(&mut self.execution, Execution::Cold);
         match execution {
-            Execution::Cold => self.execution = Execution::Cold,
-            Execution::Warm(Warm {
-                harness,
-                pending: None,
-                idle,
-            }) => {
-                self.execution = Execution::Warm(Warm {
-                    harness,
-                    pending: None,
-                    idle,
-                });
-                self.drop_idle_harness();
-            }
-            Execution::Warm(Warm {
-                harness,
-                pending: Some(pending),
-                ..
-            }) => {
-                self.discard_pending_steer(&pending);
-                self.execution = Execution::Warm(Warm::new(harness, None));
-                self.settle_idle().await;
-            }
+            Execution::Cold | Execution::Warm(_) => {}
             Execution::Opening(opening) => {
                 self.complete_without_pending(opening.turn, TurnEnd::Cancelled, false)
                     .await;
@@ -211,10 +173,6 @@ impl Actor {
                         self.stop_with_harness(turn, active.harness, deadline).await;
                     }
                 }
-            }
-            Execution::Pending(pending) => {
-                self.discard_pending_steer(&pending);
-                self.settle_idle().await;
             }
         }
         Ok(())
@@ -322,35 +280,6 @@ impl Actor {
                 .await;
             return;
         }
-        if matches!(
-            &self.execution,
-            Execution::Warm(Warm {
-                pending: Some(_),
-                ..
-            })
-        ) {
-            let execution = std::mem::replace(&mut self.execution, Execution::Cold);
-            let Execution::Warm(Warm {
-                harness,
-                pending: Some(pending),
-                idle,
-            }) = execution
-            else {
-                return;
-            };
-            drop(idle);
-            drop(harness);
-            self.options.clear();
-            self.slash_commands.clear();
-            self.idle_deadline = None;
-            self.emit_live(Some(Vec::new()), Some(Vec::new()));
-            if self.settle_barrier.is_some() {
-                self.execution = Execution::Pending(pending);
-            } else {
-                Box::pin(self.start_pending(pending, None)).await;
-            }
-            return;
-        }
         self.drop_idle_harness();
     }
 
@@ -417,8 +346,7 @@ impl Actor {
             })?;
         self.archived = updated.thread.summary.archived;
         if updated.harness_changed
-            || (self.archived
-                && matches!(self.execution, Execution::Warm(Warm { pending: None, .. })))
+            || (self.archived && matches!(self.execution, Execution::Warm(_)))
         {
             self.drop_idle_harness();
         }

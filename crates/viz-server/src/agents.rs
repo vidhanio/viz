@@ -112,14 +112,16 @@ impl Agents {
             return Err(RpcError::invalid_input("subagent prompt must not be empty"));
         }
         if let Some(key) = spawn.dedup_key.clone() {
-            match self
+            let reservation = match self
                 .threads
                 .reserve_spawn(spawn.parent_id.clone(), key)
                 .await?
             {
                 SpawnAdmission::Existing(link) => return self.link_summary(link).await,
-                SpawnAdmission::Reserved(_token) => return self.spawn_ready(spawn).await,
-            }
+                SpawnAdmission::Reserved(reservation) => reservation,
+            };
+            let _reservation = reservation;
+            return self.spawn_ready(spawn).await;
         }
         self.spawn_ready(spawn).await
     }

@@ -493,7 +493,12 @@ impl Session {
         let consumed = Arc::clone(&self.preamble_consumed);
         let accepts = self.accepts.clone();
         let session_id = self.id.clone();
-        let (link, turn, stop) = (self.link.clone(), self.turn.clone(), self.stop.clone());
+        let (link, turn, stop, gate) = (
+            self.link.clone(),
+            self.turn.clone(),
+            self.stop.clone(),
+            self.gate.clone(),
+        );
         tokio::spawn(async move {
             let reconciled = {
                 let reconcile = link.reconcile(&session_id, &settings);
@@ -506,21 +511,20 @@ impl Session {
             };
             match reconciled {
                 None => {
-                    link.reported.mark_unconfirmed();
+                    gate.close();
                     let cancelled = PromptResponse::new(StopReason::Cancelled);
                     link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
+                    stop.cancel();
                     return;
                 }
                 Some(Ok(())) => {}
                 Some(Err(error)) => {
                     if turn.is_cancelled() {
-                        link.reported.mark_unconfirmed();
+                        gate.close();
                         let cancelled = PromptResponse::new(StopReason::Cancelled);
                         link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
-                    } else if matches!(error, crate::ReconcileError::TransportClosed) {
-                        return;
-                    } else if matches!(error, crate::ReconcileError::TimedOut) {
                         stop.cancel();
+                    } else if matches!(error, crate::ReconcileError::TransportClosed) {
                         return;
                     } else {
                         link.inbox.send(Inbound::ReconcileFailed(error.to_string()));

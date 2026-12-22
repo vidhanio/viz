@@ -52,9 +52,6 @@ light = "tokyo-night-light"
 # Keep idle harness sessions warm for this many seconds before closing them
 # (default 300). 0 releases them immediately when a turn finishes.
 # idle_timeout_secs = 300
-# Maximum number of warm idle harness sessions kept across all threads (default
-# 4). 0 keeps none warm; the oldest idle session is evicted first.
-# max_idle_harnesses = 4
 
 # Enable incoming connections only on hosts running tailscaled.
 # Both ends require distinct untagged devices owned by the same user.

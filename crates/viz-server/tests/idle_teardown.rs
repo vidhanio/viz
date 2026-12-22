@@ -4,7 +4,7 @@
     reason = "black-box test assertions extract expected wire variants and scenarios read in order"
 )]
 
-//! Black-box idle LRU, idle timeout, immediate idle release, and tracked ACP
+//! Black-box idle timeout, immediate idle release, and tracked ACP
 //! process-group teardown coverage.
 
 mod common;
@@ -110,64 +110,36 @@ async fn run_turn(client: &Client, id: &ThreadId, text: &str) -> String {
 }
 
 #[tokio::test]
-async fn idle_lru_evicts_oldest_and_refreshes_on_use() {
-    let daemon = Daemon::new_with_limits(&echo_harness(""), None, Some(2));
+async fn default_idle_timeout_closes_harness() {
+    let daemon = Daemon::new_with_idle_timeout(&echo_harness(""), Some(1));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
     let (server, client) = daemon.start().await;
-
-    let first = launch(&client, &work).await;
-    let second = launch(&client, &work).await;
-    run_turn(&client, &first, "one").await;
-    run_turn(&client, &second, "two").await;
-    wait_for_presence(&client, &first, HarnessPresence::Ready).await;
-    wait_for_presence(&client, &second, HarnessPresence::Ready).await;
-
+    let thread = launch(&client, &work).await;
     let mut events = client.subscribe_events().expect("events");
-    subscribe_thread(&client, &first).await;
-    let third = launch(&client, &work).await;
-    run_turn(&client, &third, "three").await;
+    subscribe_thread(&client, &thread).await;
+
+    run_turn(&client, &thread, "hello").await;
+    let idle_start = tokio::time::Instant::now();
     let (options, commands) =
-        wait_live_presence(&mut events, &first, HarnessPresence::Closed).await;
+        wait_live_presence(&mut events, &thread, HarnessPresence::Closed).await;
+    let elapsed = idle_start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(5),
+        "default idle timeout closed after {elapsed:?}"
+    );
     assert_eq!(options, Some(Vec::new()));
     assert_eq!(commands, Some(Vec::new()));
     assert_eq!(
-        thread_detail(&client, &first).await.presence,
+        thread_detail(&client, &thread).await.presence,
         HarnessPresence::Closed
-    );
-    assert_eq!(
-        thread_detail(&client, &second).await.presence,
-        HarnessPresence::Ready
-    );
-    assert_eq!(
-        thread_detail(&client, &third).await.presence,
-        HarnessPresence::Ready
-    );
-
-    subscribe_thread(&client, &third).await;
-    run_turn(&client, &second, "two again").await;
-    wait_for_presence(&client, &second, HarnessPresence::Ready).await;
-    let fourth = launch(&client, &work).await;
-    run_turn(&client, &fourth, "four").await;
-    wait_live_presence(&mut events, &third, HarnessPresence::Closed).await;
-    assert_eq!(
-        thread_detail(&client, &third).await.presence,
-        HarnessPresence::Closed
-    );
-    assert_eq!(
-        thread_detail(&client, &second).await.presence,
-        HarnessPresence::Ready
-    );
-    assert_eq!(
-        thread_detail(&client, &fourth).await.presence,
-        HarnessPresence::Ready
     );
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn max_idle_zero_closes_harness_on_idle() {
-    let daemon = Daemon::new_with_limits(&echo_harness(""), Some(300), Some(0));
+async fn zero_idle_timeout_closes_harness_on_idle() {
+    let daemon = Daemon::new_with_idle_timeout(&echo_harness(""), Some(0));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
     let (server, client) = daemon.start().await;
@@ -195,7 +167,7 @@ async fn per_harness_idle_timeout_overrides_server_default() {
         harness_toml("slow", Some(60)),
         harness_toml("zero", Some(0))
     );
-    let daemon = Daemon::new_with_limits(&extra, Some(1), Some(4));
+    let daemon = Daemon::new_with_idle_timeout(&extra, Some(1));
     let work = daemon.root.join("work");
     fs::create_dir(&work).expect("work dir");
     let (server, client) = daemon.start().await;
@@ -403,55 +375,6 @@ fn setup_stalled_bot_home(daemon: &Daemon, home_path: &Path) -> StalledBotHome {
     }
 }
 
-#[tokio::test]
-async fn stalled_bot_settlement_defers_idle_registration_and_eviction() {
-    let extra = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
-    let daemon = Daemon::new_with_limits(&extra, None, Some(2));
-    let work = daemon.root.join("work");
-    fs::create_dir(&work).expect("work dir");
-    let (server, client) = daemon.start().await;
-    let home = bot_home_thread(&client, "keeper").await;
-    let home_path = daemon.state.join("bots/keeper");
-    let stalled = setup_stalled_bot_home(&daemon, &home_path);
-
-    let first = launch(&client, &work).await;
-    let second = launch(&client, &work).await;
-    run_turn(&client, &first, "first").await;
-    run_turn(&client, &second, "second").await;
-    wait_for_presence(&client, &first, HarnessPresence::Ready).await;
-    wait_for_presence(&client, &second, HarnessPresence::Ready).await;
-
-    let bot_turn = send_turn(&client, &home, "remember blocked", Vec::new()).await;
-    let _ = common::completed_answer_from(wait_turn(&client, &home, &bot_turn.id, 20_000).await);
-    wait_for_file(&stalled.commit_started, Duration::from_secs(10)).await;
-    let _ = thread_detail(&client, &home).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        thread_detail(&client, &first).await.presence,
-        HarnessPresence::Ready,
-        "stalled settlement must not evict another warm harness"
-    );
-    assert_eq!(
-        thread_detail(&client, &second).await.presence,
-        HarnessPresence::Ready,
-        "stalled settlement must not evict another warm harness"
-    );
-
-    let mut events = client.subscribe_events().expect("events");
-    subscribe_thread(&client, &first).await;
-    fs::write(&stalled.commit_gate, "go").expect("release home commit");
-    wait_live_presence(&mut events, &first, HarnessPresence::Closed).await;
-    assert_eq!(
-        thread_detail(&client, &second).await.presence,
-        HarnessPresence::Ready
-    );
-    assert_eq!(
-        thread_detail(&client, &home).await.presence,
-        HarnessPresence::Ready
-    );
-    server.shutdown().await;
-}
-
 fn session_id_from_answer(answer: &str) -> &str {
     answer
         .split_once("session=")
@@ -460,9 +383,9 @@ fn session_id_from_answer(answer: &str) -> &str {
 }
 
 #[tokio::test]
-async fn stalled_settlement_releases_zero_retention_harness_and_reopens_fresh_session() {
+async fn stalled_home_commit_does_not_block_zero_timeout_teardown_or_reopen() {
     let extra = format!("{}[bots.keeper]\nharness = \"echo\"\n", echo_harness(""));
-    let daemon = Daemon::new_with_limits(&extra, None, Some(0));
+    let daemon = Daemon::new_with_idle_timeout(&extra, Some(0));
     let (server, client) = daemon.start().await;
     let home = bot_home_thread(&client, "keeper").await;
     let home_path = daemon.state.join("bots/keeper");
@@ -476,21 +399,25 @@ async fn stalled_settlement_releases_zero_retention_harness_and_reopens_fresh_se
         common::completed_answer_from(wait_turn(&client, &home, &first_turn.id, 20_000).await);
     let first_session = session_id_from_answer(&first_answer).to_owned();
     wait_for_file(&stalled.commit_started, Duration::from_secs(10)).await;
-    let _ = thread_detail(&client, &home).await;
-    assert!(!stalled.commit_gate.exists(), "settlement is still stalled");
+    assert!(
+        !stalled.commit_gate.exists(),
+        "home commit is still stalled"
+    );
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         wait_live_presence(&mut events, &home, HarnessPresence::Closed),
     )
     .await
-    .expect("zero-retention harness closes before stalled settlement finishes");
+    .expect("zero-timeout harness closes before the stalled home commit finishes");
     assert_eq!(
         thread_detail(&client, &home).await.presence,
         HarnessPresence::Closed
     );
-    assert!(!stalled.commit_gate.exists(), "settlement is still stalled");
+    assert!(
+        !stalled.commit_gate.exists(),
+        "home commit is still stalled"
+    );
 
-    fs::write(&stalled.commit_gate, "go").expect("release home commit");
     let second_turn = send_turn(&client, &home, "session-id", Vec::new()).await;
     let second_answer =
         common::completed_answer_from(wait_turn(&client, &home, &second_turn.id, 20_000).await);
@@ -499,6 +426,11 @@ async fn stalled_settlement_releases_zero_retention_harness_and_reopens_fresh_se
         second_session, first_session,
         "subsequent send must open a fresh harness session"
     );
+    assert!(
+        !stalled.commit_gate.exists(),
+        "home commit is still stalled"
+    );
+    fs::write(&stalled.commit_gate, "go").expect("release home commit");
     server.shutdown().await;
 }
 

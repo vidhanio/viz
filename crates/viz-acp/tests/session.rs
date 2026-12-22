@@ -2387,11 +2387,12 @@ async fn empty_plan_update_is_reported() {
 }
 
 #[tokio::test]
-async fn cancelling_during_initial_reconcile_preserves_the_preamble() {
+async fn cancelling_during_initial_reconcile_kills_session_and_preserves_preamble() {
     let gate_dir = tempfile::tempdir().expect("gate tempdir");
     let gate = gate_dir.path().join("reconcile-gate");
     let gate_env = format!("VIZ_MOCK_ACP_CONFIG_GATE={}", gate.display());
-    let mut harnessed = Harnessed::open(&fixture(&[&gate_env]), |setup| {
+    let harness = fixture(&[&gate_env]);
+    let mut harnessed = Harnessed::open(&harness, |setup| {
         setup.seed = Some("user: earlier transcript".to_owned());
     })
     .await;
@@ -2416,7 +2417,15 @@ async fn cancelling_during_initial_reconcile_preserves_the_preamble() {
             .all(|event| !matches!(event, HarnessEvent::PromptDispatched { .. })),
         "cancelled reconcile must not dispatch a prompt: {events:#?}"
     );
-    let reply = text(&harnessed.turn("second").await);
+    assert!(
+        harnessed.session.is_closed(),
+        "cancelling reconcile kills the session"
+    );
+    let mut fresh = Harnessed::open(&harness, |setup| {
+        setup.seed = Some("user: earlier transcript".to_owned());
+    })
+    .await;
+    let reply = text(&fresh.turn("second").await);
     assert!(
         reply.contains("user: earlier transcript") && reply.ends_with("</context>\n\nsecond"),
         "preamble must survive cancelled reconcile: {reply}"
@@ -2424,13 +2433,14 @@ async fn cancelling_during_initial_reconcile_preserves_the_preamble() {
 }
 
 #[tokio::test]
-async fn cancelling_mid_reconcile_never_runs_the_next_turn_on_the_wrong_model() {
+async fn cancelling_mid_reconcile_kills_session_so_next_turn_opens_fresh() {
     let gate_dir = tempfile::tempdir().expect("gate tempdir");
     let gate = gate_dir.path().join("model-reconcile-gate");
     let started = PathBuf::from(format!("{}.started", gate.display()));
     let gate_env = format!("VIZ_MOCK_ACP_CONFIG_GATE={}", gate.display());
     std::fs::write(&gate, "").expect("open config gate for warm turn");
-    let mut harnessed = Harnessed::open(&fixture(&[&gate_env]), |_setup| {}).await;
+    let harness = fixture(&[&gate_env]);
+    let mut harnessed = Harnessed::open(&harness, |_setup| {}).await;
     let warm = harnessed
         .turn_with(
             "settings",
@@ -2461,14 +2471,18 @@ async fn cancelling_mid_reconcile_never_runs_the_next_turn_on_the_wrong_model() 
         .expect("cancel mid-set_config_option");
     let cancelled = harnessed.finish().await;
     assert_eq!(end(&cancelled), &TurnEnd::Cancelled);
+    assert!(
+        harnessed.session.is_closed(),
+        "cancelling mid-reconcile kills the session"
+    );
 
     let echo = ThreadSettings {
         model: Some("echo".to_owned()),
         ..ThreadSettings::default()
     };
-    harnessed.prompt_with("settings", echo);
     std::fs::write(&gate, "").expect("release blocked deep mutation");
-    let events = harnessed.finish().await;
+    let mut fresh = Harnessed::open(&harness, |_setup| {}).await;
+    let events = fresh.turn_with("settings", echo).await;
     let reply = text(&events);
     assert!(
         reply.contains("model=echo"),

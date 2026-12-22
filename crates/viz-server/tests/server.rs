@@ -301,10 +301,17 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
     )
     .await
     .snapshot();
+    let bot = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "sample")
+        .expect("configured bot is admitted regardless of harness readiness");
     assert!(
-        snapshot.bots.is_empty(),
-        "a bot whose new home cannot be validated is skipped: {:?}",
-        snapshot.bots
+        snapshot
+            .threads
+            .iter()
+            .any(|thread| thread.id == bot.home_thread && thread.bot.as_deref() == Some("sample")),
+        "bot home thread row is created synchronously"
     );
 
     let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
@@ -364,7 +371,6 @@ async fn handshake_snapshot_catalog_and_socket_permissions() {
         echo.probe_state
     );
     assert_eq!(echo.capabilities, HarnessCapabilities::default());
-    assert!(snapshot.threads.is_empty(), "no unvalidated bot home row");
     let error = rpc_err(
         &client,
         Request::ThreadWait(methods::ThreadWait {
@@ -518,15 +524,10 @@ async fn thread_update_move_steer_stop_and_delete() {
     let Response::Wait { outcome } = steer_wait else {
         panic!("expected wait response");
     };
-    assert!(
-        matches!(
-            outcome,
-            WaitOutcome::Completed {
-                status: viz_protocol::TurnOutcome::Cancelled,
-                ..
-            }
-        ),
-        "pending steer must resolve cancelled on stop: {outcome:?}"
+    assert_eq!(
+        outcome,
+        WaitOutcome::Discarded,
+        "pending steer that never persisted a turn is discarded on stop"
     );
     assert_eq!(
         rpc_ok(

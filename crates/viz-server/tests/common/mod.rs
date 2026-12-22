@@ -28,19 +28,14 @@ pub struct Daemon {
     pub socket: PathBuf,
     pub state: PathBuf,
     pub idle_timeout_secs: Option<u64>,
-    pub max_idle_harnesses: Option<usize>,
 }
 
 impl Daemon {
     pub fn new(extra: &str) -> Self {
-        Self::new_with_limits(extra, None, None)
+        Self::new_with_idle_timeout(extra, None)
     }
 
-    pub fn new_with_limits(
-        extra: &str,
-        idle_timeout_secs: Option<u64>,
-        max_idle_harnesses: Option<usize>,
-    ) -> Self {
+    pub fn new_with_idle_timeout(extra: &str, idle_timeout_secs: Option<u64>) -> Self {
         let dir = SandboxDir::ephemeral().expect("temp dir");
         let root = dir.path().to_path_buf();
         let socket = root.join("run/rpc.sock");
@@ -53,7 +48,6 @@ impl Daemon {
             socket,
             state,
             idle_timeout_secs,
-            max_idle_harnesses,
         };
         daemon.write_config(extra);
         daemon
@@ -69,9 +63,6 @@ impl Daemon {
             .probe_settle_ms(20);
         if let Some(secs) = self.idle_timeout_secs {
             builder = builder.idle_timeout_secs(secs);
-        }
-        if let Some(max) = self.max_idle_harnesses {
-            builder = builder.max_idle_harnesses(max);
         }
         builder
             .extra_toml(extra)

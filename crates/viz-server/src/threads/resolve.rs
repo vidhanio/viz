@@ -38,8 +38,6 @@ impl Actor {
                             }
                             Wake::Opened(result) => self.handle_opened(*result).await,
                             Wake::Command(_)
-                            | Wake::Evict(_)
-                            | Wake::Settled
                             | Wake::Timer
                             | Wake::Stop => {}
                         }

@@ -266,4 +266,6 @@ pub enum WaitOutcome {
     },
     /// The caller's timeout elapsed before the thread settled.
     Timeout,
+    /// A pending steer was dropped before it ever persisted a turn.
+    Discarded,
 }

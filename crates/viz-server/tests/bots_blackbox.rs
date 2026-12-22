@@ -12,6 +12,8 @@ mod common;
 use std::{
     fmt::Write as _,
     fs,
+    os::unix::fs::PermissionsExt as _,
+    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -515,6 +517,12 @@ async fn home_commit_ordering_clean_homes_and_failure() {
 
     let first = send_turn(&client, &keeper, "remember one", Vec::new()).await;
     await_completion(&client, &keeper, &first.id).await;
+    wait_until(Duration::from_secs(10), || {
+        let home = keeper_home.clone();
+        let expected = format!("Home turn {}", first.id);
+        async move { commit_exists(&home, &expected) }
+    })
+    .await;
     let second = send_turn(&client, &keeper, "remember two", Vec::new()).await;
     await_completion(&client, &keeper, &second.id).await;
     wait_until(Duration::from_secs(10), || {
@@ -563,16 +571,28 @@ async fn home_commit_ordering_clean_homes_and_failure() {
     let clean_log = common::git(&clean_home, &["log", "--format=%s"]);
     assert_eq!(clean_log.trim(), "Initial", "clean home must not commit");
 
-    fs::write(keeper_home.join(".git/index.lock"), "locked").expect("lock");
+    let failed_commit = daemon.root.join("failed-commit");
+    let fail_hook = keeper_home.join(".git/hooks/prepare-commit-msg");
+    fs::write(
+        &fail_hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", failed_commit.display()),
+    )
+    .expect("write failing hook");
+    fs::set_permissions(&fail_hook, fs::Permissions::from_mode(0o755)).expect("chmod hook");
     let blocked = send_turn(&client, &keeper, "remember blocked", Vec::new()).await;
     await_completion(&client, &keeper, &blocked.id).await;
+    wait_until(Duration::from_secs(10), || {
+        let marker = PathBuf::from(&failed_commit);
+        async move { marker.exists() }
+    })
+    .await;
     let detail = thread_detail(&client, &keeper).await;
     assert_eq!(detail.summary.status, viz_protocol::ThreadStatus::Idle);
     assert!(
         !commit_exists(&keeper_home, &format!("Home turn {}", blocked.id)),
-        "commit should fail while index.lock exists"
+        "blocked turn is not committed when its commit attempt fails"
     );
-    fs::remove_file(keeper_home.join(".git/index.lock")).expect("unlock");
+    fs::remove_file(&fail_hook).expect("remove failing hook");
     let recovered = send_turn(&client, &keeper, "remember recovered", Vec::new()).await;
     await_completion(&client, &keeper, &recovered.id).await;
     wait_until(Duration::from_secs(10), || {
@@ -815,7 +835,7 @@ async fn child_finish_while_parent_busy_defers_wakeup_without_steering() {
 }
 
 #[tokio::test]
-async fn unavailable_new_bot_home_creates_no_directory_or_thread_row() {
+async fn unavailable_new_bot_home_is_created_and_first_turn_validates_settings() {
     let extra = format!(
         "{}[server.harnesses.missing]\nname = \"Missing fixture\"\n\
          command = \"/nonexistent/viz-missing-bot-harness\"\n\n\
@@ -833,24 +853,37 @@ async fn unavailable_new_bot_home_creates_no_directory_or_thread_row() {
         Response::WorkspaceSnapshot(snapshot) => snapshot,
         other => panic!("expected snapshot: {other:?}"),
     };
-    assert!(
-        snapshot.bots.iter().all(|bot| bot.handle != "ghost"),
-        "unavailable bot was skipped: {:?}",
-        snapshot.bots
-    );
+    let bot = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "ghost")
+        .expect("configured bot is always admitted");
+    let home_thread = &bot.home_thread;
     assert!(
         snapshot
             .threads
             .iter()
-            .all(|thread| thread.bot.as_deref() != Some("ghost")),
-        "no unvalidated bot home thread row was created"
+            .any(|thread| thread.id == *home_thread && thread.bot.as_deref() == Some("ghost")),
+        "bot home thread row was created synchronously"
     );
-    let home = daemon.state.join("bots/ghost");
+    let home_dir = daemon.state.join("bots/ghost");
     assert!(
-        !home.exists(),
-        "no unvalidated bot home directory was created at {}",
-        home.display()
+        home_dir.is_dir(),
+        "bot home directory was created at {}",
+        home_dir.display()
     );
+    let error = rpc_err(
+        &client,
+        Request::ThreadSend(methods::ThreadSend {
+            id: home_thread.clone(),
+            text: "hello".to_owned(),
+            attachments: Vec::new(),
+            turn_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::Unavailable, "{error}");
+    assert!(error.message.contains("missing"), "{error}");
     server.shutdown().await;
 }
 
@@ -952,16 +985,10 @@ async fn steered_child_failure_notifies_parent_with_failed_task_result() {
     .await;
     fs::write(&gate, "go").expect("release child tool");
     let steer_outcome = wait_turn(&client, &child_id, &steer_id, 20_000).await;
-    assert!(
-        matches!(
-            &steer_outcome,
-            WaitOutcome::Completed {
-                status: TurnOutcome::Failed,
-                error: Some(message),
-                ..
-            } if message.contains("authentication")
-        ),
-        "pending child steer fails visibly: {steer_outcome:?}"
+    assert_eq!(
+        steer_outcome,
+        WaitOutcome::Discarded,
+        "pending child steer never materialized as a turn"
     );
 
     wait_until(Duration::from_secs(10), || {

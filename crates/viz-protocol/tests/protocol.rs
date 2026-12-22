@@ -790,6 +790,9 @@ fn all_requests_responses_and_events_roundtrip() {
         Response::Wait {
             outcome: WaitOutcome::Timeout,
         },
+        Response::Wait {
+            outcome: WaitOutcome::Discarded,
+        },
         Response::Child(child.clone()),
         Response::Children {
             children: vec![child],

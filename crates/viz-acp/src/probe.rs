@@ -304,24 +304,9 @@ impl ProbeProcess {
 
     async fn shutdown(mut self) {
         if self.delete_session
-            && let (Some(connection), Some(session_id)) =
-                (self.connection.as_ref(), self.session_id.as_ref())
+            && let Some(session_id) = self.session_id.clone()
         {
-            let connection = connection.clone();
-            let session_id = session_id.clone();
-            let delete = async move {
-                let (sender, receiver) = oneshot::channel();
-                if connection
-                    .prepare_request(DeleteSessionRequest::new(session_id))
-                    .on_receiving_result(async move |result| {
-                        let _sent = sender.send(result);
-                        Ok(())
-                    })
-                    .is_ok()
-                {
-                    let _result = receiver.await;
-                }
-            };
+            let delete = self.call(DeleteSessionRequest::new(session_id));
             let _timeout = tokio::time::timeout(DELETE_TIMEOUT, delete).await;
         }
         drop(self.connection.take());
@@ -560,25 +545,11 @@ async fn run_tracked_probe<T, F, Fut>(
 where
     T: Send + 'static,
     F: FnOnce(CancellationToken) -> Fut + Send + 'static,
-    Fut: Future<Output = T> + Send,
+    Fut: Future<Output = T> + Send + 'static,
 {
-    let local = CancellationToken::new();
-    let _drop_guard = local.clone().drop_guard();
-    let task_cancel = local.clone();
-    let lifecycle_cancel = local.clone();
-    let parent = cancel.clone();
-    let task = tracker.clone().spawn(async move {
-        let lifecycle = run(lifecycle_cancel);
-        tokio::pin!(lifecycle);
-        tokio::select! {
-            biased;
-            () = parent.cancelled() => {
-                task_cancel.cancel();
-                lifecycle.await
-            }
-            result = &mut lifecycle => result,
-        }
-    });
+    let child = cancel.child_token();
+    let _drop_guard = child.clone().drop_guard();
+    let task = tracker.spawn(run(child));
     match task.await {
         Ok(result) => Ok(result),
         Err(error) => Err(ProbeError::Unavailable(format!(

@@ -1,6 +1,6 @@
 //! Per-thread revisioned events and the reliable in-process lifecycle bus.
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use viz_protocol::{
     Event, HarnessOption, SlashCommand, ThreadEvent, ThreadId, TurnId, TurnOutcome,
 };
@@ -32,9 +32,6 @@ pub enum ThreadLifecycleEvent {
         answer: Option<String>,
         error: Option<String>,
         reply_to: Option<String>,
-        /// Resolved after the bot-side home commit barrier, or immediately for
-        /// non-bot threads.
-        settled: Option<oneshot::Sender<()>>,
     },
     /// The thread halted and can no longer run turns.
     Halted { thread_id: ThreadId },

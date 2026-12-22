@@ -19,7 +19,7 @@ use catalog_support::{
 use common::{rpc_err, rpc_ok, wait_for_file, wait_turn};
 use viz_protocol::{
     ErrorCode, HarnessCapabilities, HarnessProbeState, Knowledge, OptionKind, OptionValue, Patch,
-    Request, Response, ThreadSettings, TurnOutcome, WaitOutcome, methods,
+    Request, Response, SendOutcome, ThreadSettings, TurnOutcome, WaitOutcome, methods,
 };
 use viz_testkit::{HarnessConfig, NamedHarness, mock_acp_harness};
 
@@ -810,7 +810,7 @@ async fn loud_live_reconcile_failure_on_rejected_option_fails_turn() {
 }
 
 #[tokio::test]
-async fn slow_probing_bot_home_respects_boot_grace_budget() {
+async fn slow_probing_bot_home_is_created_without_waiting_for_probe() {
     let fixture = Fixture::new();
     let open_gate = fixture.root.join("open-gate");
     let open_gate_value = fixture.secret("open-gate-path", &open_gate.to_string_lossy());
@@ -843,24 +843,30 @@ async fn slow_probing_bot_home_respects_boot_grace_budget() {
             .iter()
             .filter(|thread| thread.bot.as_deref() == Some("ghost"))
             .count(),
-        0,
-        "a still-probing bot creates no home thread row"
+        1,
+        "bot home row is created without waiting for the probe"
+    );
+    let bot = snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.handle == "ghost")
+        .expect("bot is admitted while its harness is still probing");
+    assert!(
+        snapshot
+            .threads
+            .iter()
+            .any(|thread| thread.id == bot.home_thread)
     );
     assert!(
-        snapshot.bots.iter().all(|bot| bot.handle != "ghost"),
-        "a still-probing bot is skipped: {:?}",
-        snapshot.bots
-    );
-    assert!(
-        !fixture.state.join("bots/ghost").exists(),
-        "a still-probing bot creates no unvalidated home directory"
+        fixture.state.join("bots/ghost").is_dir(),
+        "bot home directory is created without waiting for the probe"
     );
     fs::write(&open_gate, "").expect("release startup probe");
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn valid_deferred_bot_finishes_targeted_discovery_after_boot_grace() {
+async fn bot_home_is_created_synchronously_and_first_turn_validates_settings() {
     let fixture = Fixture::new();
     let config_gate = fixture.root.join("config-gate");
     let config_gate_value = fixture.secret("config-gate-path", &config_gate.to_string_lossy());
@@ -887,38 +893,67 @@ async fn valid_deferred_bot_finishes_targeted_discovery_after_boot_grace() {
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_millis(600),
-        "startup must return near the boot grace instead of awaiting discovery: {elapsed:?}"
+        "startup must return without awaiting discovery: {elapsed:?}"
     );
     let client = fixture.connect().await;
-    let mut events = client.subscribe_events().expect("events");
-    let config_started = PathBuf::from(format!("{}.started", config_gate.display()));
-    wait_for_file(&config_started, Duration::from_secs(5)).await;
-    fs::write(&config_gate, "").expect("release targeted probe");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut invalidated = false;
-    while !invalidated {
-        let event = tokio::time::timeout_at(deadline, events.recv())
-            .await
-            .expect("workspace invalidation event before timeout")
-            .expect("event stream open");
-        if matches!(event, viz_protocol::Event::WorkspaceInvalidated) {
-            invalidated = true;
-        }
-    }
     let snapshot = workspace_snapshot(&client).await;
     let bot = snapshot
         .bots
         .iter()
         .find(|bot| bot.handle == "ghost")
-        .expect("deferred bot in connected client's catalog");
+        .expect("bot in connected client's catalog");
     let thread = snapshot
         .threads
         .iter()
         .find(|thread| thread.id == bot.home_thread)
-        .expect("deferred bot home thread");
+        .expect("bot home thread");
     assert_eq!(thread.bot.as_deref(), Some("ghost"));
     assert_eq!(thread.settings.model.as_deref(), Some("deep"));
     assert_eq!(thread.settings.thinking.as_deref(), Some("low"));
+    assert!(
+        fixture.state.join("bots/ghost").is_dir(),
+        "bot home directory was created"
+    );
+    let config_started = PathBuf::from(format!("{}.started", config_gate.display()));
+    assert!(
+        !config_started.exists(),
+        "startup does not run targeted discovery for bot declaration defaults"
+    );
+
+    let home = bot.home_thread.clone();
+    let send_client = client.clone();
+    let send_home = home.clone();
+    let send = tokio::spawn(async move {
+        send_client
+            .call(methods::ThreadSend {
+                id: send_home,
+                text: "hello".to_owned(),
+                attachments: Vec::new(),
+                turn_id: None,
+            })
+            .await
+    });
+    wait_for_file(&config_started, Duration::from_secs(5)).await;
+    fs::write(&config_gate, "").expect("release targeted probe");
+    let SendOutcome::Started(turn) = send
+        .await
+        .expect("join send")
+        .expect("first bot home turn resolves settings")
+    else {
+        panic!("expected a started turn");
+    };
+    let outcome = wait_turn(&client, &home, &turn.id, 20_000).await;
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "bot home first turn validates settings and runs: {outcome:?}"
+    );
+    let snapshot = workspace_snapshot(&client).await;
     assert!(
         matches!(
             find_harness(&snapshot.harnesses, "echo")
@@ -926,17 +961,13 @@ async fn valid_deferred_bot_finishes_targeted_discovery_after_boot_grace() {
                 .get("deep"),
             Some(Knowledge::Known(_))
         ),
-        "targeted discovery finished for the deferred bot"
-    );
-    assert!(
-        fixture.state.join("bots/ghost").is_dir(),
-        "deferred bot home directory was created"
+        "first turn triggered targeted discovery"
     );
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn malformed_bot_schedules_fail_startup_before_deferred_admission() {
+async fn malformed_bot_schedules_fail_startup_without_creating_homes() {
     let malformed = [
         "[[bots.ghost.schedule]]\nname = \"bad\"\ncron = \"not cron\"\nprompt = \"x\"\n",
         "[[bots.ghost.schedule]]\nname = \"dup\"\ncron = \"* * * * *\"\nprompt = \"x\"\n\

@@ -1037,33 +1037,19 @@ async fn stalled_bot_home_does_not_delay_other_bot_child_wakeup() {
     }
     let beta_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if task_result_present(&client, &beta).await {
+        if task_result_present(&client, &beta).await && wakeup_prompt_present(&client, &alpha).await
+        {
             break;
         }
         assert!(!gate.exists(), "test gate must stay closed");
         assert!(
             tokio::time::Instant::now() < beta_deadline,
-            "stalled alpha home delayed beta child completion"
-        );
-        assert!(
-            !wakeup_prompt_present(&client, &alpha).await,
-            "alpha child wakeup must remain blocked until its commit finishes"
+            "stalled alpha home commit delayed child wakeup"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(task_result_present(&client, &beta).await);
     fs::write(&gate, "go").expect("release alpha commit");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if wakeup_prompt_present(&client, &alpha).await {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "alpha wakeup never resumed"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     server.shutdown().await;
 }
 
@@ -1591,9 +1577,9 @@ async fn overlapping_child_parent_completion_and_new_send_do_not_deadlock() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one controlled settlement window exercises wait, update, and harness exit"
+    reason = "one stalled home commit and pending steer workflow reads in order"
 )]
-async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
+async fn stalled_bot_home_commit_does_not_block_pending_steer() {
     let extra = format!(
         "{}[bots.keeper]\nharness = \"echo\"\n",
         harness_toml("echo"),
@@ -1615,73 +1601,22 @@ async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
         .expect("keeper")
         .home_thread
         .clone();
-    let initial = completed_answer(&client, &home, "session-id").await;
-    let session = session_id(&initial);
-    let pid: u32 = session
-        .strip_prefix("echo-")
-        .and_then(|rest| rest.split('-').next())
-        .and_then(|pid| pid.parse().ok())
-        .expect("harness pid in session id");
     let home_path = daemon.state.join("bots/keeper");
-    for args in [
-        vec![
-            "init".to_owned(),
-            "--quiet".to_owned(),
-            "--initial-branch=main".to_owned(),
-        ],
-        vec![
-            "config".to_owned(),
-            "user.name".to_owned(),
-            "Test".to_owned(),
-        ],
-        vec![
-            "config".to_owned(),
-            "user.email".to_owned(),
-            "test@example.com".to_owned(),
-        ],
-    ] {
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&home_path)
-            .args(&args)
-            .status()
-            .expect("git command");
-        assert!(status.success(), "git {args:?}");
-    }
-    let gate = daemon.root.join("settlement-gate");
-    let started = daemon.root.join("settlement-started");
-    let filter = daemon.root.join("settlement-filter.sh");
-    fs::write(
-        &filter,
-        format!(
-            "#!/bin/sh\ntouch {}\nwhile [ ! -f {} ]; \
-             do sleep 0.01; done\ncat\n",
-            started.display(),
-            gate.display()
-        ),
-    )
-    .expect("filter");
-    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod");
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&home_path)
-        .args(["config", "filter.stall.clean"])
-        .arg(&filter)
-        .status()
-        .expect("git config");
-    assert!(status.success());
-    fs::write(home_path.join(".gitattributes"), "MEMORY.md filter=stall\n").expect("gitattributes");
+    let gate = daemon.root.join("bot-commit-gate");
+    let started = daemon.root.join("bot-commit-started");
+    let filter = daemon.root.join("bot-commit-filter.sh");
+    init_stalled_home(&home_path, &gate, &started, &filter);
 
-    let hold = daemon.root.join("settlement-hold");
+    let hold = daemon.root.join("bot-commit-hold");
     let parent_turn = send(&client, &home, &format!("hold {}", hold.display())).await;
     wait_for_file_async(&PathBuf::from(format!("{}.started", hold.display()))).await;
-    fs::write(home_path.join("MEMORY.md"), "settlement memory\n").expect("memory write");
+    fs::write(home_path.join("MEMORY.md"), "bot memory\n").expect("memory write");
     let steer_id = TurnId::new();
     let pending = rpc_ok(
         &client,
         Request::ThreadSend(methods::ThreadSend {
             id: home.clone(),
-            text: "pending settlement".to_owned(),
+            text: "pending steer".to_owned(),
             attachments: Vec::new(),
             turn_id: Some(steer_id.clone()),
         }),
@@ -1715,92 +1650,34 @@ async fn warm_pending_settlement_holds_wait_and_update_and_settles_on_exit() {
             ..
         }
     ));
-    wait_for_file_async(&started).await;
-
-    let wait_client = client.clone();
-    let wait_home = home.clone();
-    let mut thread_wait = tokio::spawn(async move {
-        wait_client
-            .call_raw(Request::ThreadWait(methods::ThreadWait {
-                id: wait_home,
-                timeout_ms: Some(20_000),
-            }))
-            .await
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), &mut thread_wait)
-            .await
-            .is_err(),
-        "thread.wait must stay pending while a deferred steer is settling"
-    );
-    let denied = rpc_err(
+    let Response::Wait {
+        outcome: steer_outcome,
+    } = rpc_ok(
         &client,
-        Request::ThreadUpdate(methods::ThreadUpdate {
+        Request::ThreadWaitTurn(methods::ThreadWaitTurn {
             id: home.clone(),
-            title: None,
-            archived: None,
-            unread: None,
-            harness: Patch::Clear,
-            settings: None,
+            turn_id: steer_id,
+            timeout_ms: Some(20_000),
         }),
     )
-    .await;
-    assert_eq!(denied.code, ErrorCode::Conflict, "{denied}");
-
-    let steer_client = client.clone();
-    let steer_home = home.clone();
-    let steer_turn = steer_id.clone();
-    let steer_wait = tokio::spawn(async move {
-        steer_client
-            .call_raw(Request::ThreadWaitTurn(methods::ThreadWaitTurn {
-                id: steer_home,
-                turn_id: steer_turn,
-                timeout_ms: Some(20_000),
-            }))
-            .await
-    });
-    let status = std::process::Command::new("kill")
-        .arg("-9")
-        .arg(pid.to_string())
-        .status()
-        .expect("kill harness");
-    assert!(status.success());
+    .await
+    else {
+        panic!("expected pending steer wait");
+    };
+    assert!(
+        matches!(
+            &steer_outcome,
+            WaitOutcome::Completed {
+                status: viz_protocol::TurnOutcome::Completed,
+                answer: Some(answer),
+                ..
+            } if answer.ends_with("pending steer")
+        ),
+        "pending steer runs while the bot home commit is stalled: {steer_outcome:?}"
+    );
+    wait_for_file_async(&started).await;
+    assert!(!gate.exists(), "home commit is still stalled");
     fs::write(&gate, "go").expect("release home commit");
-    let steer_response = tokio::time::timeout(Duration::from_secs(10), steer_wait)
-        .await
-        .expect("pending steer waiter woke after harness exit")
-        .expect("join steer waiter")
-        .expect("steer wait rpc");
-    assert!(
-        matches!(
-            &steer_response,
-            Response::Wait {
-                outcome: WaitOutcome::Completed {
-                    status: viz_protocol::TurnOutcome::Completed,
-                    answer: Some(answer),
-                    ..
-                }
-            } if answer.ends_with("pending settlement")
-        ),
-        "pending steer outcome after exit: {steer_response:?}"
-    );
-    let wait_response = tokio::time::timeout(Duration::from_secs(10), thread_wait)
-        .await
-        .expect("thread waiter woke after harness exit")
-        .expect("join thread waiter")
-        .expect("thread wait rpc");
-    assert!(
-        matches!(
-            wait_response,
-            Response::Wait {
-                outcome: WaitOutcome::Completed {
-                    status: viz_protocol::TurnOutcome::Completed,
-                    ..
-                }
-            }
-        ),
-        "thread waiter outcome after exit: {wait_response:?}"
-    );
     server.shutdown().await;
 }
 
@@ -1855,9 +1732,9 @@ fn init_stalled_home(home: &Path, gate: &Path, started: &Path, filter: &Path) {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one stalled commit, child completion, same-id retry, and wakeup workflow reads in order"
+    reason = "one stalled home commit, child completion, wakeup, and retry workflow reads in order"
 )]
-async fn same_id_retry_after_consuming_settlement_still_starts_deferred_child_wakeup() {
+async fn stalled_bot_home_commit_does_not_block_child_wakeup_or_same_id_retry() {
     let extra = format!(
         "{}[bots.keeper]\nharness = \"echo\"\n",
         harness_toml("echo"),
@@ -1948,86 +1825,39 @@ async fn same_id_retry_after_consuming_settlement_still_starts_deferred_child_wa
     ));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if task_result_present(&client, &home).await {
+        if task_result_present(&client, &home).await && wakeup_prompt_present(&client, &home).await
+        {
             break;
         }
         assert!(
+            !gate.exists(),
+            "home commit must stay stalled during wakeup"
+        );
+        assert!(
             tokio::time::Instant::now() < deadline,
-            "child task result was not recorded"
+            "stalled home commit delayed child wakeup"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        !wakeup_prompt_present(&client, &home).await,
-        "child wakeup must wait for the stalled home commit"
-    );
 
-    let retry_client = client.clone();
-    let retry_home = home.clone();
-    let retry_turn = parent_turn.clone();
-    let mut retry_task = tokio::spawn(async move {
-        retry_client
-            .call_raw(Request::ThreadSend(methods::ThreadSend {
-                id: retry_home,
-                text: "retry existing".to_owned(),
-                attachments: Vec::new(),
-                turn_id: Some(retry_turn),
-            }))
-            .await
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), &mut retry_task)
-            .await
-            .is_err(),
-        "same-id retry must wait for the settlement barrier"
-    );
-    fs::write(&gate, "go").expect("release home commit");
-    let retry_response = tokio::time::timeout(Duration::from_secs(10), retry_task)
-        .await
-        .expect("retry completed after commit")
-        .expect("join retry")
-        .expect("retry rpc");
-    let Response::Send(SendOutcome::Started(summary)) = retry_response else {
-        panic!("expected existing started turn: {retry_response:?}");
+    let retry = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call_raw(Request::ThreadSend(methods::ThreadSend {
+            id: home.clone(),
+            text: "retry existing".to_owned(),
+            attachments: Vec::new(),
+            turn_id: Some(parent_turn.clone()),
+        })),
+    )
+    .await
+    .expect("same-id retry is not blocked by the stalled home commit")
+    .expect("retry rpc");
+    let Response::Send(SendOutcome::Started(summary)) = retry else {
+        panic!("expected existing started turn: {retry:?}");
     };
     assert_eq!(summary.id, parent_turn);
     assert_eq!(summary.status, viz_protocol::TurnStatus::Completed);
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let entries = match rpc_ok(
-            &client,
-            Request::ThreadEntries(methods::ThreadEntries {
-                id: home.clone(),
-                cursor: EntryCursor::Latest,
-                limit: Some(100),
-            }),
-        )
-        .await
-        {
-            Response::Entries(page) => page.entries,
-            other => panic!("expected entries: {other:?}"),
-        };
-        let woke = entries.iter().any(|entry| {
-            matches!(
-                &entry.data,
-                EntryData::Prompt { text, .. } if text.starts_with("Subagent \"Deferred Child\"")
-            )
-        }) && entries.iter().any(|entry| {
-            matches!(
-                &entry.data,
-                EntryData::Text { text } if text.contains("Deferred Child")
-            )
-        });
-        if woke {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "deferred child wakeup did not start after the same-id retry consumed settlement"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(!gate.exists(), "home commit is still stalled");
+    fs::write(&gate, "go").expect("release home commit");
     server.shutdown().await;
 }

@@ -99,7 +99,12 @@ impl Gate {
     }
 
     pub fn finish(&self) {
-        self.0.store(Self::IDLE, Ordering::Release);
+        let _previous = self.0.compare_exchange(
+            Self::RUNNING,
+            Self::IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub fn close(&self) -> bool {

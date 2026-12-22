@@ -13,64 +13,12 @@ pub struct Repository {
 }
 
 impl Repository {
-    /// Opens the Git repository containing `path`.
-    ///
-    /// Resolves the checkout root and Git directories.
-    ///
-    /// # Errors
-    /// Returns [`Error::NotRepository`] outside a repository and an error when
-    /// Git cannot inspect the repository.
-    pub async fn open(path: &Path) -> Result<Self, Error> {
+    async fn discover(path: &Path) -> Result<Option<Self>, Error> {
         let mut git = command(path);
         git.args([
             "rev-parse",
             "--path-format=absolute",
             "--absolute-git-dir",
-            "--git-common-dir",
-            "--is-bare-repository",
-        ]);
-        let output = match run(git).await {
-            Ok(output) => output,
-            Err(Error::Git { stderr, .. }) if stderr.contains("not a git repository") => {
-                return Err(Error::NotRepository);
-            }
-            Err(error) => return Err(error),
-        };
-        let lines = output.split(|byte| *byte == b'\n').collect::<Vec<_>>();
-        let [git_dir, common_dir, bare, ..] = lines.as_slice() else {
-            return Err(Error::Invalid("git rev-parse output"));
-        };
-        let git_dir = canonical(git_dir).await?;
-        let common_dir = canonical(common_dir).await?;
-        let checkout = if *bare == b"true" {
-            None
-        } else {
-            let mut git = command(path);
-            git.args(["rev-parse", "--show-toplevel"]);
-            let top = run(git).await?;
-            Some(canonical(trim_newline(&top)).await?)
-        };
-        Ok(Self {
-            checkout,
-            git_dir,
-            common_dir,
-        })
-    }
-
-    /// Resolves the main checkout root of the Git repository containing `path`.
-    ///
-    /// Linked worktrees resolve to the repository's main checkout, including
-    /// managed worktrees under `$STATE/worktrees/`. Returns `Ok(None)` outside
-    /// a Git repository and for bare repositories, which have no worktree.
-    ///
-    /// # Errors
-    /// Returns an error when Git cannot inspect the repository.
-    pub async fn main_root(path: &Path) -> Result<Option<PathBuf>, Error> {
-        let mut git = command(path);
-        git.args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
             "--git-common-dir",
             "--is-bare-repository",
         ]);
@@ -85,16 +33,56 @@ impl Repository {
         let [git_dir, common_dir, bare, ..] = lines.as_slice() else {
             return Err(Error::Invalid("git rev-parse output"));
         };
-        if *bare == b"true" {
-            return Ok(None);
-        }
         let git_dir = canonical(git_dir).await?;
         let common_dir = canonical(common_dir).await?;
-        if git_dir == common_dir {
+        let checkout = if *bare == b"true" {
+            None
+        } else {
             let mut git = command(path);
             git.args(["rev-parse", "--path-format=absolute", "--show-toplevel"]);
             let top = run(git).await?;
-            return Ok(Some(canonical(trim_newline(&top)).await?));
+            Some(canonical(trim_newline(&top)).await?)
+        };
+        Ok(Some(Self {
+            checkout,
+            git_dir,
+            common_dir,
+        }))
+    }
+
+    /// Opens the Git repository containing `path`.
+    ///
+    /// Resolves the checkout root and Git directories.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotRepository`] outside a repository and an error when
+    /// Git cannot inspect the repository.
+    pub async fn open(path: &Path) -> Result<Self, Error> {
+        Self::discover(path).await?.ok_or(Error::NotRepository)
+    }
+
+    /// Resolves the main checkout root of the Git repository containing `path`.
+    ///
+    /// Linked worktrees resolve to the repository's main checkout, including
+    /// managed worktrees under `$STATE/worktrees/`. Returns `Ok(None)` outside
+    /// a Git repository and for bare repositories, which have no worktree.
+    ///
+    /// # Errors
+    /// Returns an error when Git cannot inspect the repository.
+    pub async fn main_root(path: &Path) -> Result<Option<PathBuf>, Error> {
+        let Some(repository) = Self::discover(path).await? else {
+            return Ok(None);
+        };
+        let Self {
+            checkout: Some(checkout),
+            git_dir,
+            common_dir,
+        } = repository
+        else {
+            return Ok(None);
+        };
+        if git_dir == common_dir {
+            return Ok(Some(checkout));
         }
         if common_dir.file_name().is_some_and(|name| name == ".git") {
             let root = common_dir
