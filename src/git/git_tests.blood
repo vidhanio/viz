@@ -1,0 +1,598 @@
+namespace viz.git
+
+priv layer MissingGitProcess: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "git")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "git")
+    }
+
+    fn pid() -> u32 {
+        0
+    }
+
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(_code: u8) {
+        ()
+    }
+}
+
+priv fn fixture_pairs(host_path: str) -> Vec<(str, str)> {
+    [
+        ("PATH", host_path.clone()),
+        ("HOME", "/tmp"),
+        ("TMPDIR", "/tmp"),
+        ("LC_ALL", "C"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ("GIT_AUTHOR_NAME", "Test"),
+        ("GIT_AUTHOR_EMAIL", "test@example.com"),
+        ("GIT_COMMITTER_NAME", "Test"),
+        ("GIT_COMMITTER_EMAIL", "test@example.com"),
+    ]
+}
+
+priv fn fixture_map(host_path: str) -> std.sys.EnvMap fails { std.Malformed } {
+    let pairs = fixture_pairs(host_path)
+    std.sys.EnvMap.from(pairs.view_of())?
+}
+
+priv fn fixture_words(host_path: str, extra: Vec<(str, str)>) -> Vec<str> {
+    let words: Vec<str> = []
+    let pairs = fixture_pairs(host_path)
+    for (key, value) in pairs {
+        words.push("${key}=${value}")
+    }
+    for (key, value) in extra {
+        words.push("${key}=${value}")
+    }
+    words
+}
+
+priv fn fixture_cmd(
+    root: str,
+    host_path: str,
+    extra: Vec<(str, str)>,
+    args: Vec<str>,
+) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Test")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=test@example.com")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(fixture_words(host_path, extra))
+    cmd
+}
+
+priv fn git_ok(
+    root: str,
+    host_path: str,
+    extra: Vec<(str, str)>,
+    args: Vec<str>,
+) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let output = std.sys.Process.run(fixture_cmd(root, host_path, extra, args))?
+    output.stdout.clone()
+}
+
+priv fn init_repo(root: str, host_path: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    std.sys.Fs.make_dir_all(root)?
+    let _ = git_ok(root, host_path, [], ["init", "-q", "--initial-branch=main"])?
+    let _ = git_ok(root, host_path, [], ["config", "user.name", "Test"])?
+    let _ = git_ok(root, host_path, [], ["config", "user.email", "test@example.com"])?
+    let _ = git_ok(root, host_path, [], ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn commit_file(root: str, host_path: str, date: str, text: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let file = std.path.join(root, "file.txt")
+    std.sys.write_text(file, text)?
+    let _ = git_ok(root, host_path, [], ["add", "-A"])?
+    let _ = git_ok(root, host_path, [
+        ("GIT_AUTHOR_DATE", date.clone()),
+        ("GIT_COMMITTER_DATE", date.clone()),
+    ], ["commit", "-q", "-m", text.clone()])?
+}
+
+test "worktree paths hash the full root and branch and slug their names" {
+    assert short_hash("abc") == "ba7816bf8f01"
+    assert short_hash("") == "e3b0c44298fc"
+    assert short_hash("/work/a") != short_hash("/work/b")
+
+    assert slug("My_Repo 2024!!", "repo") == "my-repo-2024"
+    assert slug("---", "worktree") == "worktree"
+    assert slug("caf\u{00e9}", "repo") == "caf"
+    assert slug("01234567890123456789012345678901234567890", "worktree") == "worktree"
+    assert slug("aaaa bbbb cccc dddd eeee ffff gggg hhhhh", "repo")
+        == "aaaa-bbbb-cccc-dddd-eeee-ffff-gggg-hhhhh"
+    assert slug("aaaa bbbb cccc dddd eeee ffff gggg hhhhh iiii", "repo")
+        == "aaaa-bbbb-cccc-dddd-eeee-ffff-gggg-hhhhh"
+
+    assert worktree_path("/state dir", "/work/My Repo", "Feature/One Two")
+        == "/state dir/worktrees/my-repo-7e8fbf89b5e3/feature-one-two-06cb5f2ad0d2"
+    assert worktree_path("/state", "/a/repo", "feature")
+        != worktree_path("/state", "/b/repo", "feature")
+    assert worktree_path("/state", "/a/repo", "feature")
+        != worktree_path("/state", "/a/repo", "feature-other")
+    assert worktree_path("/state", "/", "---").starts_with("/state/worktrees/repo-")
+    assert worktree_path("/state", "/", "---").contains("/worktree-")
+}
+
+test "branch parsing reads names and marks checked-out branches" {
+    let sep = "\0"
+    let raw = "newest${sep}\nrecent${sep}\nmain${sep}/work/main\nold${sep}\n"
+    let parsed = parse_branches(raw)?
+    assert parsed.len() == 4
+    assert parsed[0].name == "newest" && !parsed[0].checked_out
+    assert parsed[1].name == "recent" && !parsed[1].checked_out
+    assert parsed[2].name == "main" && parsed[2].checked_out
+    assert parsed[3].name == "old" && !parsed[3].checked_out
+    let malformed = try {
+        let _ = parse_branches("bad\n")?
+        false
+    } catch {
+        Error.InvalidOutput { .. } => true,
+        _ => ?,
+    }
+    assert malformed
+}
+
+test "git command carries argv and overrides terminal prompt and locale" {
+    let env = std.sys.EnvMap.from([
+        ("PATH", "/bin:/usr/bin"),
+        ("LC_ALL", "en_US.UTF-8"),
+        ("GIT_TERMINAL_PROMPT", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_DIR", "/wrong"),
+        ("GIT_WORK_TREE", "/wrong"),
+        ("GIT_INDEX_FILE", "/wrong"),
+        ("KEEP", "yes"),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cmd = command("/work dir", ["rev-parse", "HEAD"])
+        assert cmd.program == "git"
+        assert cmd.args.len() == 4
+        assert cmd.args[0] == "-C"
+        assert cmd.args[1] == "/work dir"
+        assert cmd.args[2] == "rev-parse"
+        assert cmd.args[3] == "HEAD"
+        let entries = match cmd.env {
+            .Some(items) => items,
+            .None => [],
+        }
+        let saw_locale = false
+        let saw_prompt = false
+        let saw_keep = false
+        let saw_config = false
+        let saw_stale = false
+        for entry in entries {
+            if entry == "LC_ALL=C" { saw_locale = true }
+            if entry == "GIT_TERMINAL_PROMPT=0" { saw_prompt = true }
+            if entry == "KEEP=yes" { saw_keep = true }
+            if entry == "GIT_CONFIG_GLOBAL=/dev/null" { saw_config = true }
+            if entry == "LC_ALL=en_US.UTF-8" || entry == "GIT_TERMINAL_PROMPT=1" { saw_stale = true }
+            if entry == "GIT_DIR=/wrong" || entry == "GIT_WORK_TREE=/wrong" || entry == "GIT_INDEX_FILE=/wrong" {
+                saw_stale = true
+            }
+        }
+        assert saw_locale && saw_prompt && saw_keep && saw_config && !saw_stale
+    }
+}
+
+test "a path with spaces supports discovery, branches, nested worktrees, and removal" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-space")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let state = std.path.join(base, "state dir")
+        let repo = std.path.join(base, "repo with spaces")
+        init_repo(repo, host_path)?
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let root = std.sys.Fs.resolve(repo)?
+        assert main_root(repo)? == .Some(root.clone())
+
+        let listed = branches(repo)?
+        assert listed.len() == 1 && listed[0].name == "main" && listed[0].checked_out
+
+        let added = add_worktree(state, repo, "feature/spaces")?
+        assert added.root == root
+        assert added.path == worktree_path(state, root, "feature/spaces")
+        assert added.path.contains("state dir")
+
+        let nested = std.path.join(std.path.join(added.path, "nested dir"), "deeper")
+        std.sys.Fs.make_dir_all(nested)?
+        assert main_root(nested)? == .Some(root.clone())
+
+        let both = branches(nested)?
+        let feature_checked = false
+        let main_checked = false
+        for item in both {
+            if item.name == "feature/spaces" { feature_checked = item.checked_out }
+            if item.name == "main" { main_checked = item.checked_out }
+        }
+        assert feature_checked && main_checked
+
+        assert remove_worktree(added.path)? == Removal.Removed
+        assert !(std.sys.Fs.exists(added.path)?)
+        let after = branches(repo)?
+        let branch_kept = false
+        for item in after {
+            if item.name == "feature/spaces" { branch_kept = !item.checked_out }
+        }
+        assert branch_kept
+    }
+}
+
+test "add_worktree checks out a free branch, creates a missing one from HEAD, and rejects clashes" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-add")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        init_repo(repo, host_path)?
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let base_commit = std.text.trim(git_ok(repo, host_path, [], ["rev-parse", "HEAD"])?)
+        let _ = git_ok(repo, host_path, [], ["branch", "existing"])?
+        commit_file(repo, host_path, "2020-01-02T00:00:00Z", "second")?
+        let head_commit = std.text.trim(git_ok(repo, host_path, [], ["rev-parse", "HEAD"])?)
+        assert head_commit != base_commit
+        let root = std.sys.Fs.resolve(repo)?
+
+        let existing = add_worktree(state, repo, "existing")?
+        assert existing.root == root
+        assert existing.path == worktree_path(state, root, "existing")
+        assert std.text.trim(git_ok(existing.path, host_path, [], ["branch", "--show-current"])?) == "existing"
+        assert std.text.trim(git_ok(repo, host_path, [], ["rev-parse", "existing"])?) == base_commit
+
+        let fresh = add_worktree(state, repo, "fresh")?
+        assert std.text.trim(git_ok(fresh.path, host_path, [], ["branch", "--show-current"])?) == "fresh"
+        assert std.text.trim(git_ok(repo, host_path, [], ["rev-parse", "fresh"])?) == head_commit
+
+        let checked_out = try {
+            let _ = add_worktree(state, repo, "main")?
+            false
+        } catch {
+            Error.BranchCheckedOut => true,
+            _ => ?,
+        }
+        assert checked_out
+
+        let clash = worktree_path(state, root, "clash")
+        std.sys.Fs.make_dir_all(clash)?
+        let exists = try {
+            let _ = add_worktree(state, repo, "clash")?
+            false
+        } catch {
+            Error.WorktreeExists => true,
+            _ => ?,
+        }
+        assert exists
+
+        let side = std.path.join(base, "side")
+        let _ = git_ok(repo, host_path, [], ["worktree", "add", "-q", "-b", "busy", side.clone()])?
+        let busy = try {
+            let _ = add_worktree(state, repo, "busy")?
+            false
+        } catch {
+            Error.BranchCheckedOut => true,
+            _ => ?,
+        }
+        assert busy
+
+        let plain = std.path.join(base, "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        let outside = try {
+            let _ = add_worktree(state, plain, "topic")?
+            false
+        } catch {
+            Error.OutsideRepository => true,
+            _ => ?,
+        }
+        assert outside
+    }
+}
+
+test "add_worktree rejects invalid names and seeds no worktree from an unborn HEAD" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-unborn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        init_repo(repo, host_path)?
+        let root = std.sys.Fs.resolve(repo)?
+        assert main_root(repo)? == .Some(root.clone())
+        let unborn_branches = branches(repo)?
+        assert unborn_branches.len() == 0
+        let unborn_target = worktree_path(state, root, "topic")
+        let unborn = try {
+            let _ = add_worktree(state, repo, "topic")?
+            false
+        } catch {
+            Error.Git { stderr } => stderr.contains("HEAD") && std.text.trim(stderr) == stderr,
+            _ => ?,
+        }
+        assert unborn
+        assert !(std.sys.Fs.exists(unborn_target)?)
+
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let bad: Vec<str> = [
+            "",
+            "HEAD",
+            "@{-1}",
+            "-b",
+            "--force",
+            "bad..name",
+            "bad name",
+            "foo.lock",
+            "a@{b",
+        ]
+        for branch in move bad {
+            let rejected = try {
+                let _ = add_worktree(state, repo, branch)?
+                false
+            } catch {
+                Error.InvalidBranch => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "a detached HEAD is not checked out and seeds a new branch at its commit" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-detached")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        init_repo(repo, host_path)?
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let head = std.text.trim(git_ok(repo, host_path, [], ["rev-parse", "HEAD"])?)
+        let _ = git_ok(repo, host_path, [], ["checkout", "-q", "--detach", "HEAD"])?
+        let root = std.sys.Fs.resolve(repo)?
+        let listed = branches(repo)?
+        assert listed.len() == 1 && listed[0].name == "main" && !listed[0].checked_out
+
+        let added = add_worktree(state, repo, "detached-child")?
+        assert added.root == root
+        assert std.text.trim(git_ok(added.path, host_path, [], ["branch", "--show-current"])?) == "detached-child"
+        assert std.text.trim(git_ok(repo, host_path, [], ["rev-parse", "detached-child"])?) == head
+
+        let detached = std.path.join(base, "detached clean")
+        let _ = git_ok(repo, host_path, [], ["worktree", "add", "-q", "--detach", detached.clone(), "HEAD"])?
+        assert main_root(detached)? == .Some(root)
+        assert remove_worktree(detached)? == Removal.Removed
+        assert !(std.sys.Fs.exists(detached)?)
+    }
+}
+
+test "remove_worktree keeps a dirty worktree and removes a clean one without its branch" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-dirty")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        init_repo(repo, host_path)?
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let added = add_worktree(state, repo, "topic")?
+
+        let scratch = std.path.join(added.path, "scratch.txt")
+        std.sys.write_text(scratch, "untracked\n")?
+        let kept = remove_worktree(added.path)?
+        let untracked_kept = match kept {
+            .Kept { reason } => reason.contains("modified or untracked files"),
+            .Removed => false,
+        }
+        assert untracked_kept
+        assert std.sys.Fs.exists(added.path)?
+
+        let _ = std.sys.Fs.remove(scratch)?
+        let tracked = std.path.join(added.path, "file.txt")
+        std.sys.write_text(tracked, "modified\n")?
+        let kept_modified = match remove_worktree(added.path)? {
+            .Kept { reason } => reason.contains("modified or untracked files"),
+            .Removed => false,
+        }
+        assert kept_modified
+        assert std.sys.Fs.exists(added.path)?
+
+        std.sys.write_text(tracked, "base")?
+        assert remove_worktree(added.path)? == Removal.Removed
+        assert !(std.sys.Fs.exists(added.path)?)
+        let after = branches(repo)?
+        let branch_kept = false
+        let branch_free = false
+        for item in after {
+            if item.name == "topic" {
+                branch_kept = true
+                branch_free = !item.checked_out
+            }
+        }
+        assert branch_kept && branch_free
+
+        let main_kept = try {
+            let _ = remove_worktree(repo)?
+            false
+        } catch {
+            Error.Git { stderr } => stderr.len() > 0 && std.text.trim(stderr) == stderr,
+            _ => ?,
+        }
+        assert main_kept
+        assert std.sys.Fs.exists(repo)?
+    }
+}
+
+test "branches are ordered by most recent commit and checked out across worktrees" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-branches")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let repo = std.path.join(base, "repo")
+        init_repo(repo, host_path)?
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let _ = git_ok(repo, host_path, [], ["branch", "old"])?
+        let _ = git_ok(repo, host_path, [], ["checkout", "-q", "-b", "recent"])?
+        commit_file(repo, host_path, "2020-01-02T00:00:00Z", "recent")?
+        let _ = git_ok(repo, host_path, [], ["checkout", "-q", "-b", "newest"])?
+        commit_file(repo, host_path, "2020-01-03T00:00:00Z", "newest")?
+        let _ = git_ok(repo, host_path, [], ["checkout", "-q", "main"])?
+
+        let listed = branches(repo)?
+        assert listed.len() == 4
+        assert listed[0].name == "newest" && !listed[0].checked_out
+        assert listed[1].name == "recent" && !listed[1].checked_out
+        assert listed[2].name == "main" && listed[2].checked_out
+        assert listed[3].name == "old" && !listed[3].checked_out
+
+        let linked = std.path.join(base, "linked")
+        let _ = git_ok(repo, host_path, [], ["worktree", "add", "-q", linked.clone(), "recent"])?
+        let nested = std.path.join(linked, "sub dir")
+        std.sys.Fs.make_dir_all(nested)?
+        let again = branches(nested)?
+        assert again.len() == 4
+        assert again[1].name == "recent" && again[1].checked_out
+        assert again[2].name == "main" && again[2].checked_out
+        let root = std.sys.Fs.resolve(repo)?
+        assert main_root(nested)? == .Some(root)
+    }
+}
+
+test "branches and worktrees work in a reftable repository" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-reftable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = git_ok(repo, host_path, [], ["init", "-q", "--ref-format=reftable", "--initial-branch=main"])?
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let listed = branches(repo)?
+        assert listed.len() == 1
+        assert listed[0].name == "main" && listed[0].checked_out
+
+        let added = add_worktree(state, repo, "ref-branch")?
+        let dirty = std.path.join(added.path, "dirty.txt")
+        std.sys.write_text(dirty, "dirty\n")?
+        let kept = match remove_worktree(added.path)? {
+            .Kept { reason } => reason.contains("modified or untracked files"),
+            .Removed => false,
+        }
+        assert kept
+        let _ = std.sys.Fs.remove(dirty)?
+        assert remove_worktree(added.path)? == Removal.Removed
+        assert !(std.sys.Fs.exists(added.path)?)
+    }
+}
+
+test "main_root resolves submodules and bare repositories and is none outside git" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-root")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        let source = std.path.join(base, "sub source")
+        init_repo(source, host_path)?
+        commit_file(source, host_path, "2020-01-01T00:00:00Z", "sub")?
+        let repo = std.path.join(base, "parent repo")
+        init_repo(repo, host_path)?
+        commit_file(repo, host_path, "2020-01-01T00:00:00Z", "base")?
+        let _ = git_ok(repo, host_path, [], ["-c", "protocol.file.allow=always", "submodule", "add", "-q", source.clone(), "sub"])?
+        let sub = std.path.join(repo, "sub")
+        let sub_root = std.sys.Fs.resolve(sub)?
+        let repo_root = std.sys.Fs.resolve(repo)?
+        assert sub_root != repo_root
+        assert main_root(sub)? == .Some(sub_root.clone())
+        let sub_nested = std.path.join(sub, "nested dir")
+        std.sys.Fs.make_dir_all(sub_nested)?
+        assert main_root(sub_nested)? == .Some(sub_root.clone())
+
+        let plain = std.path.join(base, "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        assert main_root(plain)? == .None
+        let bare = std.path.join(base, "bare.git")
+        let _ = git_ok(base, host_path, [], ["clone", "-q", "--bare", repo.clone(), bare.clone()])?
+        assert main_root(bare)? == .None
+        let bare_root = std.sys.Fs.resolve(bare)?
+        let bare_worktree = std.path.join(base, "bare worktree")
+        let _ = git_ok(bare, host_path, [], ["worktree", "add", "-q", "-b", "bare-feature", bare_worktree.clone()])?
+        assert main_root(bare_worktree)? == .Some(bare_root)
+    }
+}
+
+test "missing directories and a missing git program are errors" {
+    let host_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin"
+    let env = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-missing-dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let missing = std.path.join(base, "missing dir")
+        let missing_dir = try {
+            let _ = main_root(missing)?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => kind is std.sys.IoKind.NotFound && path == missing,
+            _ => ?,
+        }
+        assert missing_dir
+    }
+    let env2 = fixture_map(host_path)?
+    provide { std.sys.Env.Fixed(move env2), std.sys.SystemFs, MissingGitProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-git-missing-git")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let repo = std.path.join(base, "repo")
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        let missing_git = try {
+            let _ = branches(repo)?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => kind is std.sys.IoKind.NotFound && path == "git",
+            _ => ?,
+        }
+        assert missing_git
+    }
+}

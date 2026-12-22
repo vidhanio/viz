@@ -1,0 +1,178 @@
+/// Repository discovery, local branches, and managed Git worktrees.
+namespace viz.git
+
+/// A local branch.
+@derive(Eq, Show)
+pub struct Branch { pub name: str, pub checked_out: bool }
+
+/// A linked worktree created for a branch.
+@derive(Eq, Show)
+pub struct Worktree { pub path: str, pub root: str }
+
+/// What happened when a worktree was removed.
+@derive(Eq, Show)
+pub enum Removal {
+    Removed
+    Kept { reason: str }
+}
+
+/// Why a Git operation failed.
+@derive(Eq, Show)
+pub enum Error {
+    OutsideRepository, BranchCheckedOut, WorktreeExists, InvalidBranch,
+    Git { stderr: str }, InvalidOutput { what: str },
+}
+
+priv const SLUG_MAX: u64 = 40
+priv const HASH_CHARS: u64 = 12
+priv const REPO_FALLBACK: str = "repo"
+priv const WORKTREE_FALLBACK: str = "worktree"
+
+/// Root of the main repository containing `dir`, even from one of its worktrees. `None` outside Git and in a bare one.
+pub fn main_root(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { fail std.sys.io(.NotFound, dir) }
+    let output = try {
+        run_git(dir, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])?
+    } catch {
+        Error.OutsideRepository => return .None
+        Error.Git { stderr } if stderr.contains("must be run in a work tree") => return .None
+        _ => ?
+    }
+    let lines = std.text.split(output.stdout, "\n")
+    if lines.len() < 3 { fail Error.InvalidOutput { what: "git rev-parse" } }
+    let common = lines[2]
+    if lines[1] == common { return .Some(lines[0].clone()) }
+    // A linked worktree: its main repository holds the common directory, or is one if bare.
+    .Some(if common.ends_with("/.git") { common[0..common.len - 5].clone() } else { common.clone() })
+}
+
+/// Local branches, most recently committed first, with whether each is checked out anywhere.
+pub fn branches(dir: str) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = run_git(dir, [
+        "for-each-ref", "--sort=-committerdate",
+        "--format=%(refname:lstrip=2)%00%(worktreepath)", "refs/heads",
+    ])?
+    parse_branches(output.stdout)?
+}
+
+/// Managed worktree path for `branch` under `state_dir`, keyed by the full root and branch name.
+pub fn worktree_path(state_dir: str, repo_root: str, branch: str) -> str {
+    let repo_name = match std.path.file_name_view(repo_root) {
+        .Some(name) => name.to_owned(),
+        .None => REPO_FALLBACK.clone(),
+    }
+    let repo = "${slug(repo_name, REPO_FALLBACK)}-${short_hash(repo_root)}"
+    let branch_dir = "${slug(branch, WORKTREE_FALLBACK)}-${short_hash(branch)}"
+    std.path.join(std.path.join(std.path.join(state_dir, "worktrees"), repo), branch_dir)
+}
+
+/// Adds a worktree for `branch`, checking out an existing free branch or creating it from HEAD.
+pub fn add_worktree(state_dir: str, dir: str, branch: str) -> Worktree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let root = if main_root(dir)? is .Some(root) { root } else { fail Error.OutsideRepository }
+    validate_branch(dir, branch)?
+    let path = worktree_path(state_dir, root, branch)
+    if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
+    let exists = false
+    let taken = false
+    for item in branches(dir)? {
+        if item.name == branch {
+            exists = true
+            taken = item.checked_out
+        }
+    }
+    if taken { fail Error.BranchCheckedOut }
+    let args: Vec<str> = ["worktree", "add"]
+    if !exists {
+        args.push("-b")
+        args.push(branch.clone())
+    }
+    args.push("--")
+    args.push(path.clone())
+    args.push(if exists { branch.clone() } else { "HEAD" })
+    let _ = run_git(dir, args)?
+    Worktree { path, root }
+}
+
+/// Removes a clean worktree and keeps a dirty one; never deletes the branch.
+pub fn remove_worktree(path: str) -> Removal needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = std.sys.Process.run_status(command(path, ["worktree", "remove", "--", path.clone()]))?
+    if is_exit_zero(output.status) { return .Removed }
+    let stderr = std.text.trim(output.stderr)
+    if stderr.contains("modified or untracked files") { return .Kept { reason: stderr } }
+    if stderr.contains("not a git repository") { fail Error.OutsideRepository }
+    fail Error.Git { stderr }
+}
+
+priv fn parse_branches(raw: str) -> Vec<Branch> fails { Error } {
+    let out: Vec<Branch> = []
+    for line in std.text.split(raw, "\n") {
+        if line.len == 0 { continue }
+        let fields = std.text.split(line, "\0")
+        if fields.len() != 2 { fail Error.InvalidOutput { what: "git for-each-ref" } }
+        out.push(Branch { name: fields[0].clone(), checked_out: fields[1].len > 0 })
+    }
+    out
+}
+
+priv fn validate_branch(dir: str, branch: str) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    // A leading '-' would be read as an option instead of a name.
+    if branch.starts_with("-") { fail Error.InvalidBranch }
+    let output = std.sys.Process.run_status(command(dir, ["check-ref-format", "--branch", branch.clone()]))?
+    if !is_exit_zero(output.status) { fail Error.InvalidBranch }
+}
+
+priv fn command(dir: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        let keep = key != "LC_ALL" && key != "GIT_TERMINAL_PROMPT" && key != "GIT_DIR"
+            && key != "GIT_WORK_TREE" && key != "GIT_INDEX_FILE"
+        if keep { env.push("${key}=${value}") }
+    }
+    env.push("LC_ALL=C")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    cmd.env = .Some(env)
+    cmd
+}
+
+priv fn run_git(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = std.sys.Process.run_status(command(dir, args))?
+    if is_exit_zero(output.status) { return output }
+    let stderr = std.text.trim(output.stderr)
+    if stderr.contains("not a git repository") { fail Error.OutsideRepository }
+    fail Error.Git { stderr }
+}
+
+priv fn is_exit_zero(status: std.sys.Exit) -> bool { status is .Code { code: 0 } }
+
+priv fn slug(text: str, fallback: str) -> str {
+    let out: str = ""
+    let i = 0
+    let n = text.len
+    while i < n {
+        while i < n && !std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
+        let sep = if out.len > 0 { 1 } else { 0 }
+        if out.len + sep + i - start > SLUG_MAX { break }
+        if out.len > 0 { std.text.push_byte(mut out, '-') }
+        let j = start
+        while j < i {
+            let b = text.byte(j)
+            let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            std.text.push_byte(mut out, lower & 127u8)
+            j += 1
+        }
+    }
+    if out.len == 0 { fallback.clone() } else { out }
+}
+
+priv fn short_hash(value: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(value)
+    let hex = std.enc.hex_32(digest)
+    hex[0..HASH_CHARS].clone()
+}
