@@ -65,6 +65,8 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `Bytes.consume` moves the rest of the buffer, so call it once per read, not once per line.
 - `std.os.args()` leaves out the program name. Wall time is `std.sys.Clock.wall().ns`; there is no `println`.
 
+- `@cli.Command(...)` silently ignores a setting it doesn't know. Check spelling against `std/cli`, and run the command.
+
 **Tasks**
 - `fork` only borrows, only `Shareable` values, and only from things that outlive the scope. Data made inside a loop can't
   enter a task: send it through a `Channel` the task already borrows.

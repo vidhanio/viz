@@ -1,0 +1,81 @@
+/// What a person or an agent types at a shell. Each command asks the daemon once and prints the answer.
+namespace viz.command
+
+/// The daemon understood and said no.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+pub fn threads(socket: str)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError }
+{
+    if viz.client.ask(socket, .Threads)? is .Threads { threads } {
+        for thread in threads { print("${thread.id}\t${thread.status ?? "new"}\t${thread.harness}\t${thread.title}")? }
+    }
+}
+
+pub fn create(socket: str, cwd: str, harness: str, title: str)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError, Refused }
+{
+    let reply = viz.client.ask(socket, .Create { cwd: cwd.clone(), harness: harness.clone(), title: title.clone() })?
+    match reply {
+        .Created { thread } => print("$thread")?
+        _ => accepted(reply)?
+    }
+}
+
+/// Asks for something whose only answer is yes or no.
+pub fn tell(socket: str, request: viz.protocol.Request)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+    fails { viz.client.Error, Refused }
+{
+    accepted(viz.client.ask(socket, request)?)?
+}
+
+/// Prints a thread's turns as Markdown.
+pub fn show(socket: str, thread: i64)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError, Refused }
+{
+    let reply = viz.client.ask(socket, .Open { thread })?
+    let .Opened { turns, questions, .. } = reply else { return accepted(reply)? }
+    for past in turns { print(turn_text(past))? }
+    for question in questions { print("\n? ${question.id}: ${question.text}")? }
+}
+
+/// Prints every change as one line of JSON until the daemon stops.
+pub fn watch(socket: str)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error }
+{
+    viz.client.listen(socket) { news =>
+        let line = match news {
+            .Changed(update) => std.json.encode(update)
+            .Behind => r#"{"changed":"behind"}"#
+        }
+        // Whoever was reading has gone.
+        (try print(line)) is .Ok(_)
+    }?
+}
+
+fn turn_text(past: viz.protocol.PastTurn) -> str {
+    let parts: Vec<str> = ["> ${past.turn.prompt.replace("\n", "\n> ")}"]
+    for entry in past.entries {
+        parts.push(match entry {
+            .Text { text } => text.clone()
+            .Thought { text } => "*${text}*"
+            .Tool { title, status, .. } => "- $title ($status)"
+            .Plan { steps } => std.text.join(["- ${step.content} (${step.status})" for step in steps], "\n")
+        })
+    }
+    if past.turn.error is .Some(error) { parts.push("**Failed:** $error") }
+    else if past.turn.status != "completed" { parts.push("*${past.turn.status}*") }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+priv fn accepted(reply: viz.protocol.Reply) fails { Refused } {
+    if reply is .Refused { why } { fail Refused { why: why.clone() } }
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

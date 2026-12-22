@@ -1,0 +1,54 @@
+/// Talks to the daemon serving a socket.
+namespace viz.client
+
+/// Why the daemon couldn't be asked.
+@derive(Eq, Show)
+pub enum Error {
+    /// Nothing is serving the socket.
+    Down
+    /// It answered with something other than what was asked for.
+    Confused { why: str }
+}
+
+/// What a listener hears.
+pub enum News {
+    Changed(viz.protocol.Update)
+    /// Updates were missed: open the thread again.
+    Behind
+}
+
+pub fn ask(socket: str, request: viz.protocol.Request) -> viz.protocol.Reply
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
+{
+    let stream = open(socket, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)))?
+    defer http.HttpStream.close(move stream)
+    let body = stream.read_all_text() catch { e => fail Error.Confused { why: "$e" } }
+    if !stream.is_ok() { fail Error.Confused { why: body } }
+    std.json.decode<viz.protocol.Reply>(body) catch { e => fail Error.Confused { why: "$e" } }
+}
+
+/// Passes on every update until `on` returns false or the daemon goes away.
+pub fn listen(socket: str, on: |News| -> bool)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
+{
+    let stream = open(socket, http.ClientRequest.get("http://viz/updates").with_timeout(http.ClientTimeout.streaming()))?
+    defer http.HttpStream.close(move stream)
+    let parser = http.SseParser.new()
+    let last: Option<u64> = .None
+    loop {
+        let next = stream.next_sse(mut parser) catch { e => fail Error.Confused { why: "$e" } }
+        let .Some(event) = next else { fail Error.Down }
+        let number = std.num.parse_u64(event.id) catch { _ => fail Error.Confused { why: "an update has no number" } }
+        if last is .Some(before) && number != before + 1 && !on(.Behind) { return }
+        last = .Some(number)
+        let update = std.json.decode<viz.protocol.Update>(event.data) catch { e => fail Error.Confused { why: "$e" } }
+        if !on(.Changed(update)) { return }
+    }
+}
+
+priv fn open(socket: str, request: http.ClientRequest) -> http.HttpStream
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
+{
+    let fd = std.sys.Unix.connect(socket) catch { _ => fail Error.Down }
+    http.HttpStream.open_fd(move fd, request, http.StreamConfig.default()) catch { e => fail Error.Confused { why: "$e" } }
+}

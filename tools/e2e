@@ -9,6 +9,7 @@ if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
 mock=$(realpath "${VIZ_MOCK:-../viz/target/debug/viz-mock-acp}") || exit 1
 dir=$(mktemp -d /tmp/viz-e2e.XXXXXX); failed=0
 blood build viz.main -o "$dir/viz" >/dev/null || { echo "FAIL  build"; exit 1; }
+export VIZ_DIR=$dir; viz=$dir/viz
 # The fixture resumes sessions only when told to.
 export VIZ_MOCK_ACP_RESUME=load
 # A name of our own, so that leftover harnesses can be told from anyone else's.
@@ -19,7 +20,7 @@ finish() {
 }
 trap finish EXIT
 
-serve() { "$dir/viz" serve --dir "$dir" --name mock -- "$dir/harness" >>"$dir/log" 2>&1 & daemon=$!; within 5 ready; }
+serve() { "$dir/viz" serve --name mock -- "$dir/harness" >>"$dir/log" 2>&1 & daemon=$!; within 5 ready; }
 ready() { [ "$(ask '{"do":"threads"}' | jq -r .is)" = threads ]; }
 ask() { curl -s -m 5 --unix-socket "$dir/viz.sock" -d "$1" http://viz/ask; }
 listen() { curl -sN --unix-socket "$dir/viz.sock" http://viz/updates >"$dir/updates" & listener=$!; sleep 0.1; }
@@ -33,6 +34,7 @@ within() { # SECONDS COMMAND...: waits until the command succeeds
   local end=$((SECONDS + $1)); shift
   until "$@" 2>/dev/null; do [ $SECONDS -ge $end ] && return 1; sleep 0.05; done
 }
+has() { "${@:2}" | grep -q "$1"; }
 is() { [ "$("${@:2}")" = "$1" ]; }
 once() { local said; said=$("${@:3}"); if [ "$said" = "$2" ]; then echo "ok    $1"; else echo "FAIL  $1 (got: $said)"; failed=1; fi; }
 check() { # NAME COMMAND...
@@ -55,7 +57,19 @@ check "a resumed session's history isn't repeated" is 0 sh -c "curl -s --unix-so
 b=$(create); send "$b" crash >/dev/null
 check "a crashed harness fails its turn"         is failed statuses "$b"
 check "a bad request is refused, not fatal"      is 422 curl -s -o /dev/null -w '%{http_code}' --unix-socket "$dir/viz.sock" -d '{"do":"dance"}' http://viz/ask
-check "a second daemon won't start"              is 1 sh -c "'$dir/viz' serve --dir '$dir' --name m -- x >/dev/null 2>&1; echo \$?"
+check "a second daemon won't start"              is 1 sh -c "'$dir/viz' serve --name m -- x >/dev/null 2>&1; echo \$?"
+
+"$viz" watch >"$dir/watched" & sleep 0.1
+c=$("$viz" new --harness mock "from the shell")
+check "a command starts a thread"                has "^$c	new	mock	from the shell$" "$viz" threads
+"$viz" send "$c" "remember the milk"
+check "a command shows what was said"            has "^> remember the milk$" "$viz" show "$c"
+check "its turn completes"                       is completed statuses "$c"
+"$viz" send "$c" wait-cancel
+once  "a refusal reaches the shell"              "viz: the thread is busy" sh -c "'$viz' send $c more 2>&1"
+"$viz" send --interrupt "$c" "and then"; "$viz" stop "$c"
+check "watching prints every change"             has '"changed":"entry"' cat "$dir/watched"
+once  "watching misses nothing"                  0 grep -c '"behind"' "$dir/watched"
 
 many=(); for _ in $(seq 12); do many+=("$(create)"); done
 for t in "${many[@]}"; do send "$t" wait-cancel >/dev/null & done; sleep 0.05
@@ -68,6 +82,7 @@ before=$(ticks); sleep 2; echo "info  cpu with twelve waiting turns: $(( ($(tick
 kill -TERM "$daemon"
 check "a signal stops the daemon"                sh -c "! kill -0 $daemon"
 check "no harness outlives it"                   is 0 harnesses
+once  "a command says when nothing is serving"   "viz: nothing is serving there; start it with viz serve" sh -c "'$viz' threads 2>&1"
 serve
 check "cut-off turns are marked interrupted"     is interrupted statuses "${many[0]}"
 send "${many[0]}" "back again" >/dev/null

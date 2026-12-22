@@ -3,32 +3,72 @@ namespace viz
 
 priv const VERSION: str = "0.2.0"
 
-/// Keep coding agents running, and talk to them.
+/// Keep coding agents running, and talk to them. VIZ_DIR is where the database and the socket live.
 @derive(cli.Command)
 pub enum Cli {
     @cli.Command(help: "Serve clients until told to stop")
     Serve {
-        @cli.Command(value_name: "DIR", help: "Keep the database and the socket in DIR")
-        dir: str
         @cli.Command(value_name: "NAME", help: "Call the harness NAME")
         name: str
         @cli.Command(positional: true, help: "The harness command, after --")
         harness: Vec<str>
     }
+    @cli.Command(help: "List threads: id, status, harness and title")
+    Threads
+    @cli.Command(help: "Start a thread in the current directory, and print its id")
+    New {
+        @cli.Command(value_name: "NAME", help: "The harness to use")
+        harness: str
+        @cli.Command(positional: true, help: "What to call it")
+        title: str
+    }
+    @cli.Command(help: "Give a thread a prompt")
+    Send {
+        @cli.Command(help: "Stop what it is doing first")
+        interrupt: bool
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: i64
+        @cli.Command(positional: true, help: "What to ask")
+        prompt: str
+    }
+    @cli.Command(help: "Stop a thread's running turn")
+    Stop {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: i64
+    }
+    @cli.Command(help: "Print a thread")
+    Show {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: i64
+    }
+    @cli.Command(help: "Print every change as it happens, as JSON")
+    Watch
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone } {
         let args = cli.parse_versioned<Cli>("viz", VERSION, std.os.args()) catch { usage => return cli.report(usage) }
         try {
+            let .Some(dir) = std.sys.Env.var_non_empty("VIZ_DIR") else { return report("set VIZ_DIR to the directory viz keeps its data in") }
+            let socket = "$dir/viz.sock"
             match args {
-                .Serve { dir, name, harness } => {
-                    provide { log.Stderr(.{}) } { serve(std.path.resolve(dir)?, name, harness)? }
+                .Serve { name, harness } => {
+                    provide { log.Stderr(.{}) } { serve(dir, socket, name, harness)? }
                 }
+                .Threads => viz.command.threads(socket)?
+                .New { harness, title } => viz.command.create(socket, std.path.resolve(".")?, harness, title)?
+                .Send { interrupt, thread, prompt } =>
+                    viz.command.tell(socket, .Send { thread, prompt: prompt.clone(), interrupt })?
+                .Stop { thread } => viz.command.tell(socket, .Stop { thread })?
+                .Show { thread } => viz.command.show(socket, thread)?
+                .Watch => viz.command.watch(socket)?
             }
             0
         } catch {
             std.sys.IoError { kind, path } => report("$path: ${kind.message()}")
+            viz.client.Error.Down => report("nothing is serving there; start it with viz serve")
+            viz.client.Error.Confused { why } => report("the daemon's answer made no sense: $why")
+            viz.command.Refused { why } => report(why)
             AlreadyServing {} => report("another viz is serving this directory")
             e => report("database: $e")
         }
@@ -38,7 +78,7 @@ pub fn main() -> u8 {
 @derive(Copy, Show)
 priv struct AlreadyServing {}
 
-priv fn serve(dir: str, name: str, harness: Vec<str>)
+priv fn serve(dir: str, socket: str, name: str, harness: Vec<str>)
     needs {
         std.Log, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
         std.sys.Signals, std.sys.Unix, std.tasks.Tasks,
@@ -46,7 +86,6 @@ priv fn serve(dir: str, name: str, harness: Vec<str>)
     fails { sql.Error, std.sys.IoError, AlreadyServing }
 {
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
-    let socket = "$dir/viz.sock"
     if (try std.sys.Unix.connect(socket)) is .Ok(fd) {
         std.sys.Net.close_quiet(move fd)
         fail AlreadyServing {}
