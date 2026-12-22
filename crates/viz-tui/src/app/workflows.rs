@@ -8,8 +8,6 @@ mod git;
 mod tests;
 mod thread;
 
-use std::collections::BTreeSet;
-
 use viz_app::{
     FleetState, ThreadKey,
     actions::ActionContext,
@@ -38,8 +36,6 @@ pub struct WorkflowState {
     pub git_next: u64,
     pub search_next: u64,
     pub usage_next: u64,
-    pub unread_clearing: BTreeSet<ThreadKey>,
-    pub manual_unread: BTreeSet<ThreadKey>,
 }
 
 impl super::App {
@@ -131,7 +127,7 @@ impl super::App {
                 key,
                 target,
                 outcome,
-            } => Some(self.history_loaded(&key, &target, outcome, fleet)),
+            } => Some(self.history_loaded(&key, &target, outcome)),
             _ => None,
         }
     }

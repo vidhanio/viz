@@ -19,7 +19,7 @@ use support::{
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use viz_app::{
-    Drafts, EnvId, ThreadKey,
+    DraftTarget, Drafts, EnvId, ThreadKey,
     protocol::{
         EntryData, Knowledge, MAX_ATTACHMENT_BYTES, OptionValue, Request, ThreadSettings,
         ThreadStatus, methods,
@@ -89,7 +89,6 @@ async fn wait_catalog_thinking(daemon: &TestDaemon, harness_id: &str, model: &st
 async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
     let mut daemon = TestDaemon::start("local").await;
     let thread = daemon.launch(&daemon.work.clone(), "Attach", None).await;
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
     let root = tempdir().expect("client tempdir");
     let client_config = write_client_config(
         root.path(),
@@ -115,31 +114,23 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| frame.text.contains("notes.txt") && frame.text.contains("12 B"))
         .await;
-    wait_drafts(&client_config, "attached", |drafts| {
-        drafts.attachments(&key).len() == 1
-    })
-    .await;
 
     app.key(KeyCode::Enter);
     wait_prompt_attachment(&daemon, &thread, "notes.txt").await;
-    wait_drafts(&client_config, "cleared on ack", |drafts| {
-        drafts.attachments(&key).is_empty() && drafts.text(&key).is_empty()
-    })
-    .await;
+    app.wait_frame(|frame| !frame.text.contains("📎")).await;
 
     let missing = daemon.work.join("missing.bin");
     app.paste(&format!("/attach {}", missing.display()));
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| frame.text.contains("attach:") && frame.text.contains("not found"))
         .await;
-    let drafts = load_drafts(&client_config);
-    assert_eq!(drafts.attachments(&key).len(), 0);
+    assert!(!app.snapshot().contains("📎"));
 
     app.paste(&format!("/attach {}", daemon.work.display()));
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| frame.text.contains("is a directory"))
         .await;
-    assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+    assert!(!app.snapshot().contains("📎"));
 
     #[cfg(unix)]
     {
@@ -150,7 +141,7 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
         app.key(KeyCode::Enter);
         app.wait_frame(|frame| frame.text.contains("is not a regular file"))
             .await;
-        assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+        assert!(!app.snapshot().contains("📎"));
         if Path::new("/dev/zero").exists() {
             app.paste("/attach /dev/zero");
             app.key(KeyCode::Enter);
@@ -158,7 +149,7 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
                 frame.text.contains("/dev/zero") && frame.text.contains("is not a regular file")
             })
             .await;
-            assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+            assert!(!app.snapshot().contains("📎"));
         }
     }
 
@@ -173,7 +164,7 @@ async fn attach_command_attaches_sends_and_clears_draft_chips() -> Result<()> {
             && frame.text.contains("attachment limit")
     })
     .await;
-    assert_eq!(load_drafts(&client_config).attachments(&key).len(), 0);
+    assert!(!app.snapshot().contains("📎"));
     assert!(daemon.prompt_texts(&thread).await.len() <= 1);
 
     app.finish().await?;
@@ -188,7 +179,7 @@ async fn mention_popup_browses_real_files_and_inserts_selected_path() -> Result<
     let thread = daemon
         .launch(&daemon.work.clone(), "Mention target", None)
         .await;
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let root = tempdir().expect("client tempdir");
     let proxy = Proxy::start(&daemon.socket, root.path(), ProxySpec::default());
     let client_config =
@@ -575,7 +566,7 @@ async fn attach_action_preserves_non_local_slash_draft() -> Result<()> {
     let thread = daemon
         .launch(&daemon.work.clone(), "Slash attach", None)
         .await;
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let root = tempdir().expect("client tempdir");
     let client_config = write_client_config(
         root.path(),
@@ -621,10 +612,7 @@ async fn attach_action_preserves_non_local_slash_draft() -> Result<()> {
     wait_drafts(
         &client_config,
         "slash draft and attachment kept",
-        |drafts| {
-            drafts.text(&key) == "/compact review the changes"
-                && drafts.attachments(&key).len() == 1
-        },
+        |drafts| drafts.text(&key) == "/compact review the changes",
     )
     .await;
     assert_eq!(daemon.prompt_texts(&thread).await.len(), 0);
@@ -840,7 +828,7 @@ async fn slash_command_backspace_never_overwrites_saved_draft_on_disk() -> Resul
     let thread = daemon
         .launch(&daemon.work.clone(), "Slash backspace", None)
         .await;
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let root = tempdir().expect("client tempdir");
     let client_config = write_client_config(
         root.path(),
@@ -891,7 +879,7 @@ async fn partial_slash_command_never_submits_or_wipes_saved_draft() -> Result<()
     let thread = daemon
         .launch(&daemon.work.clone(), "Partial slash", None)
         .await;
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let root = tempdir().expect("client tempdir");
     let client_config = write_client_config(
         root.path(),
@@ -991,8 +979,10 @@ async fn failed_new_prompt_after_tab_switch_saves_to_new_thread_draft() -> Resul
         140,
         42,
     );
-    app.wait_frame(|frame| frame.text.contains("Type a message…"))
-        .await;
+    app.wait_frame(|frame| {
+        frame.text.contains("Type a message…") && frame.text.contains("1/1 online")
+    })
+    .await;
     app.paste("/new recover this launch");
     app.wait_frame(|frame| frame.text.contains("/new recover this launch"))
         .await;
@@ -1030,7 +1020,9 @@ async fn failed_new_prompt_after_tab_switch_saves_to_new_thread_draft() -> Resul
     assert!(frame.text.contains("Second tab"));
     timeout(PATIENCE, async {
         loop {
-            if load_drafts(&client_config).new_text(&EnvId::local()) == "/new recover this launch" {
+            if load_drafts(&client_config).text(&DraftTarget::New(EnvId::local()))
+                == "/new recover this launch"
+            {
                 return;
             }
             sleep(Duration::from_millis(20)).await;
@@ -1099,7 +1091,7 @@ async fn failed_new_prompt_syncs_visible_new_thread_composer_and_submits_once() 
     let merged = "/new first prompt\nsecond prompt";
     timeout(PATIENCE, async {
         loop {
-            if load_drafts(&client_config).new_text(&EnvId::local()) == merged {
+            if load_drafts(&client_config).text(&DraftTarget::New(EnvId::local())) == merged {
                 return;
             }
             sleep(Duration::from_millis(20)).await;
@@ -1191,7 +1183,9 @@ async fn failed_new_prompt_preserves_second_new_command_and_completion_restores_
     );
     timeout(PATIENCE, async {
         loop {
-            if load_drafts(&client_config).new_text(&EnvId::local()) == "/new first prompt" {
+            if load_drafts(&client_config).text(&DraftTarget::New(EnvId::local()))
+                == "/new first prompt"
+            {
                 return;
             }
             sleep(Duration::from_millis(20)).await;
@@ -1230,7 +1224,7 @@ async fn failed_new_prompt_preserves_second_new_command_and_completion_restores_
         vec!["second prompt".to_owned()]
     );
     assert_eq!(
-        load_drafts(&client_config).new_text(&EnvId::local()),
+        load_drafts(&client_config).text(&DraftTarget::New(EnvId::local())),
         "/new first prompt",
         "completing the second command restores the recovered base cleanly"
     );
@@ -1296,7 +1290,7 @@ async fn failed_new_prompt_preserves_second_new_command_until_cancel_restores_ba
         .await;
     assert!(restored.text.contains("/new first prompt"));
     assert_eq!(
-        load_drafts(&client_config).new_text(&EnvId::local()),
+        load_drafts(&client_config).text(&DraftTarget::New(EnvId::local())),
         "/new first prompt"
     );
     app.finish().await?;

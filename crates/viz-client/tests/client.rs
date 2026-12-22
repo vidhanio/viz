@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use support::{
     ServerData, TestServer, fast_options, sample_detail, sample_entry, sample_harness,
@@ -419,6 +419,68 @@ async fn close_thread_unloads_view_and_unsubscribes() {
         request,
         Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id }) if id == &thread_id
     )));
+}
+
+#[tokio::test]
+async fn sync_open_threads_reconciles_desired_set_and_reports_not_found() {
+    let first_id = ThreadId::new();
+    let second_id = ThreadId::new();
+    let missing_id = ThreadId::new();
+    let mut data = ServerData::new(sample_thread(first_id.clone(), "First"));
+    data.add_thread(sample_thread(second_id.clone(), "Second"));
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
+    data.log = Some(log_tx);
+    let server = TestServer::start(data);
+    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
+    client.wait_connected().await.expect("connect");
+
+    let sync = client
+        .sync_open_threads(BTreeSet::from([first_id.clone(), second_id.clone()]))
+        .expect("sync desired");
+    assert!(sync.wait().await.expect("sync results").is_empty());
+    wait_for(&client, |state| {
+        state.workspace.thread(&first_id).is_some() && state.workspace.thread(&second_id).is_some()
+    })
+    .await;
+    let requests = drain_requests(&mut log_rx);
+    assert!(requests.iter().any(|request| matches!(
+        request,
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &first_id
+    )));
+    assert!(requests.iter().any(|request| matches!(
+        request,
+        Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &second_id
+    )));
+
+    let sync = client
+        .sync_open_threads(BTreeSet::from([second_id.clone(), missing_id.clone()]))
+        .expect("sync desired shrink and missing");
+    let failures = sync.wait().await.expect("sync results");
+    assert_eq!(
+        failures.len(),
+        1,
+        "only the missing open fails: {failures:?}"
+    );
+    assert_eq!(failures[0].0, missing_id);
+    assert!(failures[0].1.is_not_found(), "{}", failures[0].1);
+    wait_for(&client, |state| {
+        state.workspace.thread(&first_id).is_none()
+            && state.workspace.thread(&second_id).is_some()
+            && state.workspace.thread(&missing_id).is_none()
+    })
+    .await;
+    let requests = drain_requests(&mut log_rx);
+    assert!(requests.iter().any(|request| matches!(
+        request,
+        Request::ThreadUnsubscribe(methods::ThreadUnsubscribe { id }) if id == &first_id
+    )));
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            Request::ThreadSubscribe(methods::ThreadSubscribe { id }) if id == &second_id
+        )),
+        "existing open thread must not resubscribe"
+    );
 }
 
 #[tokio::test]
@@ -915,7 +977,7 @@ async fn targeted_workspace_events_apply_in_place_without_refetch() {
 }
 
 #[tokio::test]
-async fn workspace_invalidated_refetches_snapshot_and_loaded_details() {
+async fn workspace_invalidated_reconnects_and_refreshes_snapshot() {
     let thread_id = ThreadId::new();
     let thread = sample_thread(thread_id.clone(), "Before");
     let data = ServerData::new(thread);
@@ -947,6 +1009,7 @@ async fn workspace_invalidated_refetches_snapshot_and_loaded_details() {
     updated.thread_mut(&thread_id).detail = detail.clone();
     server.update(updated);
     control.push(Event::WorkspaceInvalidated).await;
+    let _next = server.next_connection().await;
 
     let state = wait_for(&client, |state| {
         state.workspace.thread_summary(&third_id).is_some()
@@ -1349,9 +1412,9 @@ async fn reconnect_unloads_failed_subscription_without_dropping_siblings() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one scenario verifies background invalidation refresh plus independent per-thread detail failures"
+    reason = "one scenario verifies reconnect resubscription and isolated per-thread failures"
 )]
-async fn workspace_invalidated_refreshes_in_background_and_isolates_thread_failures() {
+async fn workspace_invalidated_reconnects_and_isolates_subscription_failures() {
     let first_id = ThreadId::new();
     let second_id = ThreadId::new();
     let third_id = ThreadId::new();
@@ -1394,7 +1457,6 @@ async fn workspace_invalidated_refreshes_in_background_and_isolates_thread_failu
         name: "review".into(),
         description: None,
     }];
-    let (snapshot_gate_tx, snapshot_gate_rx) = watch::channel(false);
     let mut recovered = data;
     recovered.snapshot = sample_snapshot(
         vec![
@@ -1406,62 +1468,23 @@ async fn workspace_invalidated_refreshes_in_background_and_isolates_thread_failu
     );
     recovered.thread_mut(&first_id).detail = detail.clone();
     recovered
-        .thread_get_errors
+        .subscribe_errors
         .insert(second_id.clone(), RpcError::not_found("deleted"));
-    recovered.thread_get_errors.insert(
+    recovered.subscribe_errors.insert(
         third_id.clone(),
         RpcError::unavailable("temporarily unavailable"),
     );
-    recovered.snapshot_gate = Some(snapshot_gate_rx);
     server.update(recovered);
     control.push(Event::WorkspaceInvalidated).await;
-    wait_request(&mut log_rx, |request| {
-        matches!(
-            request,
-            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot)
-        )
-    })
-    .await;
-
-    let live_id = EntryId::new();
-    control
-        .push_thread(
-            &first_id,
-            ThreadEvent::StreamDelta {
-                entry_id: live_id.clone(),
-                kind: DeltaKind::Text,
-                chunk: "while refreshing".into(),
-            },
-        )
-        .await;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        wait_for(&client, |state| {
-            state
-                .workspace
-                .thread(&first_id)
-                .is_some_and(|view| view.overlay().get(&live_id).is_some())
-        }),
-    )
-    .await
-    .expect("events while workspace refresh pending");
-    tokio::time::timeout(Duration::from_secs(2), client.stop(first_id.clone()))
-        .await
-        .expect("command while workspace refresh pending")
-        .expect("stop ok");
-
-    let _sent = snapshot_gate_tx.send(true);
+    let _next = server.next_connection().await;
     let state = wait_for(&client, |state| {
         matches!(state.connection, ConnectionStatus::Connected { .. })
-            && state
-                .workspace
-                .thread_summary(&first_id)
-                .is_some_and(|summary| summary.title == "After")
             && state
                 .workspace
                 .thread(&first_id)
                 .is_some_and(|view| view.detail().commands == detail.commands)
             && state.workspace.thread(&second_id).is_none()
+            && state.workspace.thread(&third_id).is_none()
     })
     .await;
     assert!(state.workspace.thread(&first_id).is_some());
@@ -1470,8 +1493,8 @@ async fn workspace_invalidated_refreshes_in_background_and_isolates_thread_failu
         "deleted thread must be removed from the snapshot summary list"
     );
     assert!(
-        state.workspace.thread(&third_id).is_some(),
-        "transient per-thread detail failure must not unload the thread"
+        state.workspace.thread_summary(&third_id).is_some(),
+        "transient subscription failure keeps the workspace summary"
     );
 }
 
@@ -2835,198 +2858,6 @@ async fn failed_subscribe_propagates_error_to_all_waiters() {
             .iter()
             .any(|request| matches!(request, Request::ThreadSubscribe(_))),
         "expected exactly one ThreadSubscribe RPC: {remaining:?}"
-    );
-}
-
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario covers a gated snapshot, concurrent summary updates, and accepted merge"
-)]
-async fn workspace_snapshot_accepts_concurrent_mutations_without_refetch() {
-    let first_id = ThreadId::new();
-    let second_id = ThreadId::new();
-    let mut data = ServerData::new(sample_thread(first_id.clone(), "First"));
-    data.add_thread(sample_thread(second_id.clone(), "Second"));
-    data.snapshot
-        .threads
-        .retain(|summary| summary.id != second_id);
-    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
-    data.log = Some(log_tx);
-    let mut server = TestServer::start(data);
-    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
-    client.wait_connected().await.expect("connect");
-    let control = server.next_connection().await;
-    client
-        .open_thread(first_id.clone())
-        .await
-        .expect("open first");
-    wait_for(&client, |state| state.workspace.thread(&first_id).is_some()).await;
-    let (gate_tx, gate_rx) = watch::channel(false);
-    let mut gated = server.snapshot_data();
-    gated.snapshot_gate = Some(gate_rx);
-    server.update(gated);
-    let _ = drain_requests(&mut log_rx);
-    control.push(Event::WorkspaceInvalidated).await;
-    wait_request(&mut log_rx, |request| {
-        matches!(
-            request,
-            Request::WorkspaceSnapshot(methods::WorkspaceSnapshot)
-        )
-    })
-    .await;
-
-    control
-        .push(Event::ThreadSummaryUpserted(sample_thread(
-            second_id.clone(),
-            "Second",
-        )))
-        .await;
-    wait_for(&client, |state| {
-        state.workspace.thread_summary(&second_id).is_some()
-    })
-    .await;
-    client
-        .open_thread(second_id.clone())
-        .await
-        .expect("open second");
-    wait_for(&client, |state| {
-        state.workspace.thread(&second_id).is_some()
-    })
-    .await;
-
-    let mut updated = server.snapshot_data();
-    updated.snapshot = sample_snapshot(
-        vec![
-            sample_thread(first_id.clone(), "First refreshed"),
-            sample_thread(second_id.clone(), "Second"),
-        ],
-        Vec::new(),
-    );
-    server.update(updated);
-    let _sent = gate_tx.send(true);
-    wait_request(&mut log_rx, |request| {
-        matches!(
-            request,
-            Request::ThreadGet(methods::ThreadGet { id }) if id == &first_id
-        )
-    })
-    .await;
-    let state = wait_for(&client, |state| {
-        state
-            .workspace
-            .thread_summary(&first_id)
-            .is_some_and(|summary| summary.title == "First")
-    })
-    .await;
-    assert!(
-        state.workspace.thread(&second_id).is_some(),
-        "stale snapshot must not wipe the reopened thread"
-    );
-    assert!(state.workspace.thread_summary(&second_id).is_some());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let requests = drain_requests(&mut log_rx);
-    assert!(
-        !requests
-            .iter()
-            .any(|request| matches!(request, Request::WorkspaceSnapshot(_))),
-        "concurrent summary events must not trigger a refetch: {requests:?}"
-    );
-}
-
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario covers a gated ThreadGet, live events, and stale detail discard"
-)]
-async fn background_detail_refresh_discards_older_result_after_live_events() {
-    let thread_id = ThreadId::new();
-    let turn_id = TurnId::new();
-    let running = sample_turn(&thread_id, turn_id.clone(), 1, TurnStatus::Running, "work");
-    let thread = sample_thread(thread_id.clone(), "Detail");
-    let mut detail = sample_detail(thread.clone());
-    detail.running_turn = Some(running.clone());
-    let mut data = ServerData::new(thread);
-    data.thread_mut(&thread_id).detail = detail;
-    data.set_page(&thread_id, Vec::new(), vec![running.clone()]);
-    let (log_tx, mut log_rx) = mpsc::unbounded_channel();
-    data.log = Some(log_tx);
-    let mut server = TestServer::start(data);
-    let client = WorkspaceClient::connect(server.endpoint(), fast_options());
-    client.wait_connected().await.expect("connect");
-    let control = server.next_connection().await;
-    client
-        .open_thread(thread_id.clone())
-        .await
-        .expect("open thread");
-    wait_for(&client, |state| {
-        state.workspace.thread(&thread_id).is_some_and(|view| {
-            view.detail()
-                .running_turn
-                .as_ref()
-                .is_some_and(|turn| turn.id == turn_id)
-        })
-    })
-    .await;
-    let (gate_tx, gate_rx) = watch::channel(false);
-    let mut gated = server.snapshot_data();
-    gated.thread_get_gate = Some(gate_rx);
-    server.update(gated);
-    let _ = drain_requests(&mut log_rx);
-    control.push(Event::WorkspaceInvalidated).await;
-    wait_request(&mut log_rx, |request| {
-        matches!(
-            request,
-            Request::ThreadGet(methods::ThreadGet { id }) if id == &thread_id
-        )
-    })
-    .await;
-    let mut completed = running.clone();
-    completed.status = TurnStatus::Completed;
-    completed.ended_at = Some(1_700_000_010_000);
-    control
-        .push_thread(&thread_id, ThreadEvent::TurnUpserted { turn: completed })
-        .await;
-    control
-        .push_thread(
-            &thread_id,
-            ThreadEvent::Live {
-                state: ThreadLiveState::Idle,
-                presence: HarnessPresence::Ready,
-                available_options: None,
-                commands: None,
-            },
-        )
-        .await;
-    let state = wait_for(&client, |state| {
-        state.workspace.thread(&thread_id).is_some_and(|view| {
-            view.detail().summary.status == ThreadStatus::Idle
-                && view.detail().running_turn.is_none()
-                && view
-                    .turns()
-                    .iter()
-                    .any(|turn| turn.id == turn_id && turn.status == TurnStatus::Completed)
-        })
-    })
-    .await;
-    let thread_rev = state
-        .workspace
-        .thread(&thread_id)
-        .expect("view")
-        .thread_rev();
-    let _sent = gate_tx.send(true);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let state = client.snapshot();
-    let view = state.workspace.thread(&thread_id).expect("view");
-    assert_eq!(view.thread_rev(), thread_rev);
-    assert!(view.detail().running_turn.is_none());
-    assert_eq!(view.detail().summary.status, ThreadStatus::Idle);
-    assert_eq!(
-        view.turns()
-            .iter()
-            .find(|turn| turn.id == turn_id)
-            .map(|turn| turn.status),
-        Some(TurnStatus::Completed)
     );
 }
 

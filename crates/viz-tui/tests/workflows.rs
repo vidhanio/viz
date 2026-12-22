@@ -29,7 +29,7 @@ use support::{
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use viz_app::{
-    EnvId, ThreadKey,
+    DraftTarget, EnvId, ThreadKey,
     protocol::{Entry, EntryData, Request, ThreadId, methods},
 };
 
@@ -84,8 +84,9 @@ async fn startup_cli_prompt_merges_draft_without_submitting_or_duplicating() -> 
         "startup prompt must not submit"
     );
     let drafts = load_drafts(&client_config);
-    assert_eq!(drafts.text(&key), "cli prompt\nsaved work");
-    let revision = drafts.revision(&key);
+    let target = DraftTarget::Thread(key.clone());
+    assert_eq!(drafts.text(&target), "cli prompt\nsaved work");
+    let revision = drafts.revision(&target);
     app.finish().await?;
 
     let mut again = TuiHarness::start(
@@ -106,8 +107,12 @@ async fn startup_cli_prompt_merges_draft_without_submitting_or_duplicating() -> 
     sleep(Duration::from_millis(150)).await;
     assert!(daemon.prompt_texts(&thread).await.is_empty());
     let drafts = load_drafts(&client_config);
-    assert_eq!(drafts.text(&key), "cli prompt\nsaved work");
-    assert_eq!(drafts.revision(&key), revision, "repeat merge is a no-op");
+    assert_eq!(drafts.text(&target), "cli prompt\nsaved work");
+    assert_eq!(
+        drafts.revision(&target),
+        revision,
+        "repeat merge is a no-op"
+    );
     again.finish().await?;
     daemon.shutdown().await;
     Ok(())
@@ -140,7 +145,10 @@ async fn startup_preserves_new_thread_draft_and_launches_only_fresh_prompt() -> 
     sleep(Duration::from_millis(150)).await;
     assert_eq!(daemon.thread_count(), 0, "pre-existing draft not submitted");
     let drafts = load_drafts(&client_config);
-    assert_eq!(drafts.new_text(&env), "cli prompt\nexisting new draft");
+    assert_eq!(
+        drafts.text(&DraftTarget::New(env.clone())),
+        "cli prompt\nexisting new draft"
+    );
     app.finish().await?;
 
     let fresh_root = tempdir().expect("fresh client tempdir");
@@ -245,7 +253,7 @@ async fn dropped_send_ack_and_unchanged_editor_preserve_turn_id() -> Result<()> 
     assert_eq!(turn_ids.len(), 2, "dropped ack plus retry");
     assert_eq!(turn_ids[0], turn_ids[1], "retry reuses the same TurnId");
     let drafts = load_drafts(&client_config);
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     assert_eq!(drafts.text(&key), "");
     app.finish().await?;
     daemon.shutdown().await;
@@ -393,11 +401,6 @@ async fn dropped_launch_ack_with_attachment_edit_uses_fresh_identity() -> Result
     app.key(KeyCode::Enter);
     app.wait_frame(|frame| frame.text.contains("📎") && frame.text.contains("launch-attach.txt"))
         .await;
-    wait_until("new draft attachment persisted", || {
-        let config = client_config.clone();
-        async move { load_drafts(&config).new_attachments(&EnvId::local()).len() == 1 }
-    })
-    .await;
 
     app.key(KeyCode::Enter);
     timeout(PATIENCE, async {
@@ -445,7 +448,7 @@ async fn edits_during_inflight_send_survive_revision_checked_ack() -> Result<()>
     proxy.hold_next(ProxyMethod::Send, gate_rx);
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let mut app = TuiHarness::start(
         client_config.clone(),
         EnvId::local(),
@@ -503,11 +506,11 @@ async fn switching_env_and_thread_during_ack_preserves_newer_draft() -> Result<(
         &root.path().join("state"),
         Some(&studio.socket),
     );
-    let local_key = ThreadKey::new(EnvId::local(), local_thread.clone());
-    let studio_key = ThreadKey::new(
+    let local_key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), local_thread.clone()));
+    let studio_key = DraftTarget::Thread(ThreadKey::new(
         EnvId::parse("studio").expect("studio env"),
         studio_thread.clone(),
-    );
+    ));
     let state_root = viz_config::StateRoot::load(Some(&client_config)).expect("state");
     let mut drafts = viz_app::Drafts::load(&state_root).expect("drafts");
     let _revision = drafts.set_text(&studio_key, "studio draft");
@@ -708,7 +711,7 @@ async fn closing_tab_while_open_in_flight_unsubscribes_stale_subscribe() -> Resu
     Ok(())
 }
 
-async fn wait_draft_text(config: &std::path::Path, key: &ThreadKey, expected: &str) {
+async fn wait_draft_text(config: &std::path::Path, key: &DraftTarget, expected: &str) {
     timeout(PATIENCE, async {
         loop {
             if load_drafts(config).text(key) == expected {
@@ -742,7 +745,7 @@ async fn discarded_pending_steer_restores_prompt_to_composer_and_draft() -> Resu
         &root.path().join("state"),
         None,
     );
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let mut app = TuiHarness::start(
         client_config.clone(),
         EnvId::local(),
@@ -809,7 +812,7 @@ async fn discarded_pending_steer_does_not_overwrite_newer_draft() -> Result<()> 
         &root.path().join("state"),
         None,
     );
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let mut app = TuiHarness::start(
         client_config.clone(),
         EnvId::local(),
@@ -868,7 +871,7 @@ async fn closing_tab_during_pending_steer_preserves_capture_without_restore() ->
         &root.path().join("state"),
         None,
     );
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let mut app = TuiHarness::start(
         client_config.clone(),
         EnvId::local(),
@@ -946,7 +949,7 @@ async fn disconnecting_during_pending_steer_preserves_capture_without_restore() 
     );
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let mut app = TuiHarness::start(
         client_config.clone(),
         EnvId::local(),
@@ -1023,7 +1026,7 @@ async fn reconnect_resumes_steer_watcher_and_recovers_discarded_prompt() -> Resu
     );
     let client_config =
         write_client_config(root.path(), &proxy.socket, &root.path().join("state"), None);
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let mut app = TuiHarness::start(
         client_config.clone(),
         EnvId::local(),

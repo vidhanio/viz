@@ -1,17 +1,19 @@
 //! Multi-environment fleet client and merged state.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use viz_config::{ConfiguredEndpoint, Endpoint, EnvId, ResolveEndpointError};
 use viz_protocol::{
-    DirectMethod, HarnessInfo, Hello, SendOutcome, SubscriptionUsage, ThreadStatus, ThreadSummary,
+    DirectMethod, HarnessInfo, Hello, SendOutcome, SubscriptionUsage, ThreadId, ThreadStatus,
+    ThreadSummary,
 };
 
 use crate::{
     client::{
-        ClientOptions, ClientState, ConnectionStatus, Notice, PromptSubmission, WorkspaceClient,
+        ClientOptions, ClientState, ConnectionStatus, Notice, OpenSync, PromptSubmission,
+        WorkspaceClient,
     },
     config::{ClientConfig, deduplicate_local_endpoints},
     error::{Error, Result},
@@ -399,6 +401,16 @@ impl FleetClient {
         self.require_env(&key.env)?
             .close_thread(key.id.clone())
             .await
+    }
+
+    /// Reconciles `env`'s desired open thread set, returning a handle that
+    /// awaits any newly attempted opens. Call synchronously so mailbox order
+    /// matches tab intent order.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnknownEnv`] or [`Error::NotConnected`].
+    pub fn sync_open_threads(&self, env: &EnvId, desired: BTreeSet<ThreadId>) -> Result<OpenSync> {
+        self.require_env(env)?.sync_open_threads(desired)
     }
 
     /// Loads one older entry page for a thread on its addressed environment.

@@ -28,7 +28,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use viz_app::{
-    Drafts, EnvId, ThreadKey,
+    DraftTarget, Drafts, EnvId, ThreadKey,
     protocol::{
         AttachmentInput, EntryCursor, EntryData, ThreadDetail, ThreadId, ThreadSettings, Timer,
         TimerId, methods,
@@ -364,9 +364,9 @@ pub fn seed_drafts(
     let root = StateRoot::load(Some(client_config)).expect("state root");
     let mut drafts = Drafts::load(&root).expect("drafts");
     if let Some(key) = thread {
-        let _revision = drafts.set_text(key, thread_text);
+        let _revision = drafts.set_text(&DraftTarget::Thread(key.clone()), thread_text);
     }
-    let _revision = drafts.set_new_text(env, new_text);
+    let _revision = drafts.set_text(&DraftTarget::New(env.clone()), new_text);
     drafts.save(&root).expect("save seeds");
 }
 

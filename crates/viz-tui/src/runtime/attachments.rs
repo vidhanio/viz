@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 use ratatui::backend::Backend;
 use viz_app::{ThreadKey, protocol::methods};
 
-use super::{JobGuard, Runtime, jobs::Done};
+use super::{Runtime, jobs::Done};
 use crate::images::{ATTACHMENT_CAPACITY, AttachmentAsset, AttachmentKey};
 
 /// Maximum attachment fetch/decode jobs running at once.
@@ -93,8 +93,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             let digest = key.digest.clone();
             let picker = self.images.picker_clone();
             let job_key = key;
-            let guard_key = job_key.clone();
-            self.spawn_job(Some(JobGuard::Attachment(guard_key, token)), async move {
+            self.spawn(async move {
                 let job_digest = digest.clone();
                 let result = match fleet
                     .call(&env, methods::AttachmentGet { thread_id, digest })

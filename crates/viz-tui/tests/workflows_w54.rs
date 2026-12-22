@@ -19,12 +19,12 @@ use support::{
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use viz_app::{
-    EnvId, ThreadKey,
+    DraftTarget, EnvId, ThreadKey,
     protocol::{Request, ThreadStatus},
 };
 use viz_testkit::mock_acp_harness;
 
-async fn wait_drafts_empty(config: &std::path::Path, key: &ThreadKey) {
+async fn wait_drafts_empty(config: &std::path::Path, key: &DraftTarget) {
     timeout(PATIENCE, async {
         loop {
             if load_drafts(config).text(key).is_empty() {
@@ -387,7 +387,7 @@ async fn rename_archive_unarchive_unread_and_delete_with_confirmation() -> Resul
             detail.summary.status == ThreadStatus::Idle && detail.running_turn.is_none()
         })
         .await;
-    let key = ThreadKey::new(EnvId::local(), thread.clone());
+    let key = DraftTarget::Thread(ThreadKey::new(EnvId::local(), thread.clone()));
     let root = tempdir().expect("client tempdir");
     let client_config = write_client_config(
         root.path(),
@@ -535,7 +535,7 @@ async fn rename_archive_unarchive_unread_and_delete_with_confirmation() -> Resul
     Ok(())
 }
 
-async fn wait_drafts_contains(config: &std::path::Path, key: &ThreadKey, expected: &str) {
+async fn wait_drafts_contains(config: &std::path::Path, key: &DraftTarget, expected: &str) {
     timeout(PATIENCE, async {
         loop {
             if load_drafts(config).text(key) == expected {
@@ -679,10 +679,11 @@ async fn search_jumps_to_hit_on_final_older_history_page() -> Result<()> {
     app.wait_frame(|frame| frame.text.contains("Search transcripts"))
         .await;
     app.type_text(marker);
+    let query_line = format!("⌕  {marker}");
     let results = app
         .wait_frame(|frame| {
             frame.text.contains("Search transcripts")
-                && frame.text.contains(marker)
+                && frame.text.contains(&query_line)
                 && (frame.text.contains("1 match") || frame.text.contains("matches"))
         })
         .await;

@@ -18,6 +18,7 @@ pub mod fixture;
 pub mod highlight;
 pub mod presentation;
 pub mod question;
+pub mod read_intent;
 pub mod tabs;
 pub mod theme;
 pub mod timeline;
@@ -33,8 +34,9 @@ pub use crate::{
     completion::MentionItem,
     config::AppConfig,
     context::{BotContext, ContextUsage, SessionContext, SubagentSummary, ThreadContext},
-    drafts::{Draft, DraftSubmission, Drafts, DraftsError},
+    drafts::{Draft, DraftSubmission, DraftTarget, Drafts, DraftsError},
     fixture::Fixture,
+    read_intent::ReadIntent,
     tabs::{TabView, Tabs},
     timeline::{
         CompactionItem, EntrylessTurnItem, ErrorItem, PlanCard, PromptItem, SubagentLink, TextItem,

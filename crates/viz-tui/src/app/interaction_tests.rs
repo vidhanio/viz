@@ -426,7 +426,7 @@ fn attachment_only_drafts_submit_and_chips_detach_through_pointer_hits() {
 
     let mut drafts = Drafts::new();
     let _revision = drafts.add_attachment(
-        &fixture.active_key,
+        &DraftTarget::Thread(fixture.active_key.clone()),
         AttachmentInput {
             name: "shot.png".into(),
             mime: "image/png".into(),

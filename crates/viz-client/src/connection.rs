@@ -10,20 +10,18 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    EntryCursor, EntryPage, ErrorCode, Event, HarnessInfo, NoticeLevel, SubscriptionId,
-    SubscriptionUsage, ThreadBaseline, ThreadDetail, ThreadEvent, ThreadId, ThreadSummary,
-    TurnSummary, WorkspaceSnapshot,
+    EntryCursor, EntryPage, ErrorCode, Event, NoticeLevel, SubscriptionId, ThreadBaseline,
+    ThreadEvent, ThreadId, ThreadSummary, TurnSummary,
 };
 use viz_rpc::Client;
 
 use crate::{
-    client::{ClientState, ConnectionStatus, LiveConnection, Notice},
+    client::{ClientState, ConnectionStatus, LiveConnection, Notice, ThreadOpenBatch},
     error::{Error, Result},
     link::{Link, LinkEvent},
     workspace::{ThreadSync, ThreadView, Workspace},
 };
 
-mod refresh;
 mod subscriptions;
 
 pub type Reply<T> = oneshot::Sender<Result<T>>;
@@ -33,6 +31,10 @@ pub enum Command {
     CloseThread {
         id: ThreadId,
         reply: Reply<()>,
+    },
+    SyncOpenThreads {
+        desired: BTreeSet<ThreadId>,
+        reply: Reply<ThreadOpenBatch>,
     },
     ApplySend {
         generation: u64,
@@ -77,13 +79,6 @@ struct PendingSubscribe {
     latest_summary: Option<ThreadSummary>,
 }
 
-enum WorkspaceMutation {
-    Summary(Box<ThreadSummary>),
-    Removed(ThreadId),
-    Harnesses(Vec<HarnessInfo>),
-    Subscriptions(Vec<SubscriptionUsage>),
-}
-
 enum WireOp {
     Subscribe {
         attempt_id: u64,
@@ -113,18 +108,6 @@ enum RpcEvent {
         generation: u64,
         id: ThreadId,
         result: std::result::Result<(), viz_rpc::Error>,
-    },
-    WorkspaceSnapshot {
-        generation: u64,
-        start_loaded: Vec<(ThreadId, SubscriptionId)>,
-        result: std::result::Result<WorkspaceSnapshot, viz_rpc::Error>,
-    },
-    ThreadDetail {
-        generation: u64,
-        id: ThreadId,
-        subscription_id: SubscriptionId,
-        start_thread_rev: u64,
-        result: Box<std::result::Result<ThreadDetail, viz_rpc::Error>>,
     },
 }
 
@@ -157,9 +140,6 @@ pub struct ConnectionTask {
     /// Threads explicitly requested open by a client; survives disconnects so
     /// offline tab opens subscribe as soon as a connection is installed.
     open_threads: BTreeSet<ThreadId>,
-    refreshing_workspace: bool,
-    workspace_refresh_dirty: bool,
-    workspace_refresh_buffer: Vec<WorkspaceMutation>,
 }
 
 impl ConnectionTask {
@@ -193,9 +173,6 @@ impl ConnectionTask {
             next_attempt_id: 0,
             subs: BTreeMap::new(),
             open_threads: BTreeSet::new(),
-            refreshing_workspace: false,
-            workspace_refresh_dirty: false,
-            workspace_refresh_buffer: Vec::new(),
         }
     }
 
@@ -241,9 +218,6 @@ impl ConnectionTask {
         }
         let _previous = self.live_tx.send_replace(None);
         self.workspace.clear_ephemeral_live_state();
-        self.refreshing_workspace = false;
-        self.workspace_refresh_dirty = false;
-        self.workspace_refresh_buffer.clear();
         let subs = std::mem::take(&mut self.subs);
         for (_, state) in subs {
             if let Some(pending) = state.pending {
@@ -309,6 +283,9 @@ impl ConnectionTask {
         match command {
             Command::OpenThread(id, reply) => self.open_thread(id, reply),
             Command::CloseThread { id, reply } => self.close_thread(&id, reply),
+            Command::SyncOpenThreads { desired, reply } => {
+                self.sync_open_threads(desired, reply);
+            }
             Command::ApplySend {
                 generation,
                 thread_id,
@@ -353,26 +330,6 @@ impl ConnectionTask {
                 id,
                 result,
             } => self.handle_unsubscribed(generation, &id, &result),
-            RpcEvent::WorkspaceSnapshot {
-                generation,
-                start_loaded,
-                result,
-            } => {
-                self.handle_workspace_snapshot(generation, &start_loaded, result);
-            }
-            RpcEvent::ThreadDetail {
-                generation,
-                id,
-                subscription_id,
-                start_thread_rev,
-                result,
-            } => self.handle_thread_detail(
-                generation,
-                &id,
-                &subscription_id,
-                start_thread_rev,
-                result,
-            ),
         }
     }
 
@@ -637,10 +594,6 @@ impl ConnectionTask {
     fn apply_event(&mut self, event: Event) {
         match event {
             Event::ThreadSummaryUpserted(summary) => {
-                if self.refreshing_workspace {
-                    self.workspace_refresh_buffer
-                        .push(WorkspaceMutation::Summary(Box::new(summary.clone())));
-                }
                 if let Some(pending) = self
                     .subs
                     .get_mut(&summary.id)
@@ -651,10 +604,6 @@ impl ConnectionTask {
                 self.workspace.upsert_summary(summary);
             }
             Event::ThreadRemoved { id } => {
-                if self.refreshing_workspace {
-                    self.workspace_refresh_buffer
-                        .push(WorkspaceMutation::Removed(id.clone()));
-                }
                 self.open_threads.remove(&id);
                 if let Some(pending) = self
                     .subs
@@ -677,21 +626,13 @@ impl ConnectionTask {
                 }
             }
             Event::HarnessesChanged { harnesses } => {
-                if self.refreshing_workspace {
-                    self.workspace_refresh_buffer
-                        .push(WorkspaceMutation::Harnesses(harnesses.clone()));
-                }
                 self.workspace.apply_harnesses(harnesses);
             }
             Event::SubscriptionsChanged { subscriptions } => {
-                if self.refreshing_workspace {
-                    self.workspace_refresh_buffer
-                        .push(WorkspaceMutation::Subscriptions(subscriptions.clone()));
-                }
                 self.workspace.apply_subscriptions(subscriptions);
             }
             Event::WorkspaceInvalidated => {
-                self.request_workspace_refresh();
+                self.reconnecting("workspace invalidated".into(), None);
                 return;
             }
             Event::Thread {
@@ -748,18 +689,28 @@ impl ConnectionTask {
         self.prune_sub(id);
     }
 
-    pub(super) fn clear_removed_subscription(&mut self, id: &ThreadId, error: viz_rpc::Error) {
-        self.open_threads.remove(id);
-        let Some(state) = self.subs.remove(id) else {
-            return;
-        };
-        let Some(pending) = state.pending else {
-            return;
-        };
-        let failure = Error::from(error);
-        for waiter in pending.waiters {
-            let _sent = waiter.send(Err(duplicate_error(&failure)));
+    fn sync_open_threads(&mut self, desired: BTreeSet<ThreadId>, reply: Reply<ThreadOpenBatch>) {
+        let removed: Vec<ThreadId> = self.open_threads.difference(&desired).cloned().collect();
+        for id in removed {
+            let (done_tx, _done_rx) = oneshot::channel();
+            self.close_thread(&id, done_tx);
         }
+        let mut opened = Vec::new();
+        for id in desired {
+            let needs_attempt = !self.open_threads.contains(&id)
+                || (self.workspace.thread(&id).is_none()
+                    && self
+                        .subs
+                        .get(&id)
+                        .is_none_or(|state| state.pending.is_none()));
+            if !needs_attempt {
+                continue;
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            self.open_thread(id.clone(), done_tx);
+            opened.push((id, done_rx));
+        }
+        let _sent = reply.send(Ok(opened));
     }
 }
 

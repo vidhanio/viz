@@ -1,9 +1,7 @@
 use viz_app::{
-    EnvId, ThreadKey,
+    DraftTarget, EnvId, ThreadKey,
     protocol::{Patch, QuestionAnswer, RequestId, ThreadSettings},
 };
-
-use crate::pickers::DraftTarget;
 
 /// One discrete `thread.update` metadata mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -9,7 +9,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use viz_app::{
-    Drafts, EnvId, ThreadKey,
+    DraftTarget, Drafts, EnvId, ThreadKey,
     protocol::{
         EntryCursor, EntryData, Request, SendOutcome, ThreadSettings, WireMessage, methods,
     },
@@ -93,11 +93,12 @@ async fn exercise(fleet: &FleetClient, dir: &SandboxDir) -> Result<()> {
     fleet.wait_connected(&env).await?;
     assert_eq!(fleet.state().envs().len(), 2);
     let key = launch(fleet, dir, env.clone()).await?;
+    let target = DraftTarget::Thread(key.clone());
     let mut drafts = Drafts::new();
     let gate = dir.path().join("gate");
     let text = format!("hold {}", gate.display());
-    drafts.set_text(&key, &text);
-    let first = drafts.begin_submission(&key).expect("submission");
+    drafts.set_text(&target, &text);
+    let first = drafts.begin_submission(&target).expect("submission");
     let turn = first.turn_id.clone();
     fleet
         .send(&env, first.into_prompt_submission(key.id.clone()))
@@ -110,7 +111,7 @@ async fn exercise(fleet: &FleetClient, dir: &SandboxDir) -> Result<()> {
     {
         sleep(Duration::from_millis(20)).await;
     }
-    let retry = drafts.begin_submission(&key).expect("retry");
+    let retry = drafts.begin_submission(&target).expect("retry");
     assert_eq!(retry.turn_id, turn);
     let sent = fleet
         .send(&env, retry.into_prompt_submission(key.id.clone()))

@@ -7,7 +7,7 @@ use viz_app::{
     protocol::{FileEntry, Patch, ThreadSettings, methods},
 };
 
-use super::{JobGuard, Runtime, jobs::Done};
+use super::{Runtime, jobs::Done};
 use crate::Msg;
 
 /// One coalesced file browse request plus its monotonic popup token.
@@ -45,7 +45,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         };
         self.mention_inflight = Some(request.request_id);
         let fleet = self.fleet.clone();
-        self.spawn_job(Some(JobGuard::Browse), async move {
+        self.spawn(async move {
             let result = match fleet.client(&request.env) {
                 Some(client) => client
                     .browse_files(&request.root, &request.query)
@@ -96,7 +96,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
     ) {
         let fleet = self.fleet.clone();
         let env = key.env.clone();
-        self.spawn_job(Some(JobGuard::ThreadUpdate(key.clone())), async move {
+        self.spawn(async move {
             let request = methods::ThreadUpdate {
                 id: key.id.clone(),
                 title: None,
@@ -116,7 +116,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     pub(super) fn refresh_harnesses(&mut self, env: EnvId) {
         let fleet = self.fleet.clone();
-        self.spawn_job(None, async move {
+        self.spawn(async move {
             let result = fleet
                 .refresh_harnesses(&env)
                 .await

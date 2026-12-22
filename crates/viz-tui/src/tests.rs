@@ -6,7 +6,7 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use viz_app::{
-    Drafts, Fixture, FleetState, ThreadKey, Workspace,
+    DraftTarget, Drafts, Fixture, FleetState, ThreadKey, Workspace,
     protocol::{QuestionAnswer, SendOutcome, ThreadId, ThreadStatus, TurnId},
     theme::{Appearance, Scheme},
 };
@@ -108,19 +108,22 @@ fn busy_enter_preserves_later_edits_and_peer_draft() {
     let mut app = shell(&fixture);
     assert!(app.busy(&fixture.fleet));
     let mut drafts = Drafts::new();
-    let key = &fixture.active_key;
-    let peer = ThreadKey::new(fixture.studio_env, key.id.clone());
+    let key = DraftTarget::Thread(fixture.active_key.clone());
+    let peer = DraftTarget::Thread(ThreadKey::new(
+        fixture.studio_env.clone(),
+        fixture.active_key.id.clone(),
+    ));
     drafts.set_text(&peer, "studio");
     let input = app.reduce(Msg::Input(Event::Paste("steer".into())), &fixture.fleet);
     if let [Effect::Save(text)] = input.as_slice() {
-        drafts.set_text(key, text);
+        drafts.set_text(&key, text);
     }
     let newline = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
     assert!(
         matches!(app.reduce(Msg::Input(Event::Key(newline)),&fixture.fleet).as_slice(),[Effect::Save(text)] if text=="steer\n")
     );
     assert!(
-        matches!(app.reduce(press(KeyCode::Enter),&fixture.fleet).as_slice(),[Effect::Send(thread)] if thread==key)
+        matches!(app.reduce(press(KeyCode::Enter),&fixture.fleet).as_slice(),[Effect::Send(thread)] if thread==&fixture.active_key)
     );
     // Competing submissions for the same target are rejected while in flight.
     let duplicate = app.reduce(press(KeyCode::Enter), &fixture.fleet);
@@ -128,7 +131,7 @@ fn busy_enter_preserves_later_edits_and_peer_draft() {
     assert!(app.notice.contains("already in progress"));
     let _ignored = app.reduce(
         Msg::Sent {
-            key: key.clone(),
+            key: fixture.active_key.clone(),
             revision: 1,
             outcome: Err("offline".into()),
         },
@@ -136,12 +139,12 @@ fn busy_enter_preserves_later_edits_and_peer_draft() {
     );
     assert!(app.notice.contains("send failed"));
     assert!(
-        matches!(app.reduce(press(KeyCode::Enter), &fixture.fleet).as_slice(),[Effect::Send(thread)] if thread==key)
+        matches!(app.reduce(press(KeyCode::Enter), &fixture.fleet).as_slice(),[Effect::Send(thread)] if thread==&fixture.active_key)
     );
-    let submitted = drafts.begin_submission(key).expect("steer");
-    drafts.set_text(key, "new edit");
-    assert!(!drafts.ack_submission(key, submitted.revision));
-    assert_eq!(drafts.text(key), "new edit");
+    let submitted = drafts.begin_submission(&key).expect("steer");
+    drafts.set_text(&key, "new edit");
+    assert!(!drafts.ack_submission(&key, submitted.revision));
+    assert_eq!(drafts.text(&key), "new edit");
     assert_eq!(drafts.text(&peer), "studio");
 }
 

@@ -78,9 +78,9 @@ impl App {
         }
         let next = !summary.unread;
         if next {
-            let _inserted = self.workflow.manual_unread.insert(key.clone());
+            self.read_intent.mark_manual_unread();
         } else {
-            let _removed = self.workflow.manual_unread.remove(&key);
+            self.read_intent.clear_manual_unread();
         }
         vec![Effect::UpdateMetadata {
             key,

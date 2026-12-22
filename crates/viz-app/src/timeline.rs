@@ -478,6 +478,12 @@ pub struct TurnGroup<'a> {
 }
 
 impl TurnGroup<'_> {
+    /// Whether this group carries entries or summary for `turn_id`.
+    #[must_use]
+    pub fn contains(&self, turn_id: &TurnId) -> bool {
+        self.turn_id == Some(turn_id) || self.summary.is_some_and(|summary| &summary.id == turn_id)
+    }
+
     /// Origin label of this group's turn summary.
     #[must_use]
     pub fn origin_label(&self) -> Option<&'static str> {

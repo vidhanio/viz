@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
+pub use viz_app::DraftTarget;
 use viz_app::{
-    EnvId, ThreadKey,
+    EnvId,
     protocol::{
         HarnessInfo, HarnessOption, HarnessProbeState, Knowledge, OptionChoice, OptionKind,
         OptionValue, ThreadSettings,
@@ -15,26 +16,6 @@ use crate::{
     attach::{AttachmentMeta, format_size},
     dialog::Item,
 };
-
-/// Which composer draft a picker or command writes to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftTarget {
-    /// An active thread's saved draft and thread settings.
-    Thread(ThreadKey),
-    /// The new-thread draft for one environment.
-    New(EnvId),
-}
-
-impl DraftTarget {
-    /// Environment owning the target draft.
-    #[must_use]
-    pub const fn env(&self) -> &EnvId {
-        match self {
-            Self::Thread(key) => &key.env,
-            Self::New(env) => env,
-        }
-    }
-}
 
 /// Pending settings applied to the next `thread.launch` from a new draft.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

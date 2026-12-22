@@ -1,32 +1,32 @@
 //! Side-effect execution and async job completion dispatch.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use ratatui::backend::Backend;
 use viz_app::{
-    EnvId, ThreadKey,
-    protocol::{AttachmentInput, FileEntry, SendOutcome, TurnId, methods},
+    DraftTarget, EnvId, ThreadKey,
+    protocol::{AttachmentInput, FileEntry, SendOutcome, ThreadId, TurnId, methods},
 };
+use viz_client::Error as ClientError;
 
 use super::{
-    JobGuard, OpenFailure, PendingSteerCapture, Runtime, SteerResolution,
+    PendingSteerCapture, Runtime, SteerResolution,
     startup::{is_connected, launch_target},
 };
 use crate::{
     Effect, LaunchOrigin, Msg,
     dialog::SearchHitRow,
     images::{AttachmentAsset, AttachmentKey},
-    pickers::DraftTarget,
 };
+
+type ThreadSyncResult = Result<Vec<(ThreadId, ClientError)>, String>;
 
 pub(super) enum Done {
     Msg(Msg),
-    Opened {
-        key: ThreadKey,
-        result: Result<(), OpenFailure>,
-    },
-    Closed {
-        key: ThreadKey,
-        result: Result<(), String>,
+    ThreadsSynced {
+        env: EnvId,
+        result: ThreadSyncResult,
     },
     Sent {
         key: ThreadKey,
@@ -70,6 +70,45 @@ pub(super) enum Done {
     },
 }
 
+/// Where a new thread launch resolves its working directory.
+pub(super) enum LaunchCwd {
+    /// Resolve from the active thread or environment default.
+    Auto,
+    /// Explicit directory with fallback harness from the active thread.
+    Explicit(String),
+}
+
+/// Inputs to one `thread.launch` request.
+pub(super) struct LaunchSpec {
+    pub env: EnvId,
+    pub origin: LaunchOrigin,
+    pub cwd: LaunchCwd,
+    pub title: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub thread_id: Option<ThreadId>,
+    pub turn_id: Option<TurnId>,
+    pub prompt: Option<String>,
+    pub attachments: Vec<AttachmentInput>,
+    pub revision: Option<u64>,
+}
+
+impl LaunchSpec {
+    pub(super) const fn new(env: EnvId, origin: LaunchOrigin) -> Self {
+        Self {
+            env,
+            origin,
+            cwd: LaunchCwd::Auto,
+            title: None,
+            worktree_branch: None,
+            thread_id: None,
+            turn_id: None,
+            prompt: None,
+            attachments: Vec::new(),
+            revision: None,
+        }
+    }
+}
+
 impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
     pub(super) fn dispatch(&mut self, msg: Msg) -> Result<bool> {
         let effects = self.app.reduce(msg, &self.fleet.state());
@@ -104,10 +143,30 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     self.flush_drafts_if_dirty();
                     self.close(&key);
                 }
-                Effect::CreateEmptyThread(env) => self.launch_empty(env)?,
+                Effect::CreateEmptyThread(env) => {
+                    self.launch(LaunchSpec::new(env, LaunchOrigin::NewThread))?;
+                }
                 Effect::LaunchDraft { env, origin } => {
                     self.flush_drafts_if_dirty();
-                    self.launch_draft(env, origin)?;
+                    let Some(submission) =
+                        self.drafts.begin_submission(&DraftTarget::New(env.clone()))
+                    else {
+                        let _quit = self.dispatch(Msg::Launched {
+                            env,
+                            origin,
+                            result: Err("empty draft".into()),
+                        })?;
+                        continue;
+                    };
+                    let revision = submission.revision;
+                    let thread_id = Some(self.launch_ids.entry(env.clone()).or_default().clone());
+                    let mut spec = LaunchSpec::new(env, origin);
+                    spec.thread_id = thread_id;
+                    spec.turn_id = Some(submission.turn_id);
+                    spec.prompt = Some(submission.text);
+                    spec.attachments = submission.attachments;
+                    spec.revision = Some(revision);
+                    self.launch(spec)?;
                 }
                 Effect::Answer(key, request_id, answer) => {
                     self.answer(key, request_id, answer);
@@ -151,7 +210,13 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     cwd,
                     worktree_branch,
                     title,
-                } => self.launch_thread_in(env, cwd, worktree_branch, title),
+                } => {
+                    let mut spec = LaunchSpec::new(env, LaunchOrigin::NewThread);
+                    spec.cwd = LaunchCwd::Explicit(cwd);
+                    spec.worktree_branch = worktree_branch;
+                    spec.title = title;
+                    self.launch(spec)?;
+                }
                 Effect::ClearDraft { key } => self.clear_draft(&key),
                 Effect::RecoverNewThreadDraft { env, text } => {
                     self.recover_new_thread_draft(&env, &text);
@@ -173,7 +238,9 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 } => self.load_history(key, target, entry_seq),
                 Effect::LaunchNew { env, prompt } => {
                     self.flush_drafts_if_dirty();
-                    self.launch_new(env, prompt)?;
+                    let mut spec = LaunchSpec::new(env, LaunchOrigin::NewThread);
+                    spec.prompt = Some(prompt);
+                    self.launch(spec)?;
                 }
             }
         }
@@ -189,35 +256,26 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             Done::Msg(msg) => {
                 let _quit = self.dispatch(msg)?;
             }
-            Done::Opened { key, result } => {
-                self.opening.remove(&key);
-                match result {
-                    Ok(()) => {
-                        let _inserted = self.opened.insert(key.clone());
-                        self.kick_thread_sync(&key);
-                    }
-                    Err(failure) => {
-                        let was_desired = self.desired.remove(&key);
-                        if failure.not_found {
+            Done::ThreadsSynced { env, result } => match result {
+                Ok(failures) => {
+                    for (id, error) in failures {
+                        let key = ThreadKey::new(env.clone(), id);
+                        if !self.app.tabs.contains(&key) {
+                            continue;
+                        }
+                        if error.is_not_found() {
                             let _quit = self.dispatch(Msg::OpenFailed {
-                                key: key.clone(),
+                                key,
                                 not_found: true,
                             })?;
                         }
-                        if was_desired || failure.not_found {
-                            self.app.notice = format!("open thread: {}", failure.message);
-                        }
+                        self.app.notice = format!("open thread: {error}");
                     }
                 }
-            }
-            Done::Closed { key, result } => {
-                self.closing.remove(&key);
-                let _removed = self.opened.remove(&key);
-                if let Err(error) = result {
-                    self.app.notice = format!("close thread: {error}");
+                Err(error) => {
+                    self.app.notice = format!("open thread: {error}");
                 }
-                self.kick_thread_sync(&key);
-            }
+            },
             Done::Sent {
                 key,
                 revision,
@@ -229,7 +287,11 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                     Ok(SendOutcome::Steering { turn_id }) => Some(turn_id.clone()),
                     _ => None,
                 };
-                if outcome.is_ok() && self.drafts.ack_submission(&key, revision) {
+                if outcome.is_ok()
+                    && self
+                        .drafts
+                        .ack_submission(&DraftTarget::Thread(key.clone()), revision)
+                {
                     if self.app.active() == Some(&key) {
                         self.restore();
                     }
@@ -264,7 +326,9 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
                 let result = match key {
                     Ok(thread_key) => {
                         if let Some(revision) = revision
-                            && self.drafts.ack_new_submission(&env, revision)
+                            && self
+                                .drafts
+                                .ack_submission(&DraftTarget::New(env.clone()), revision)
                         {
                             self.persist_now();
                         }
@@ -313,131 +377,14 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one error dispatcher releases every runtime in-flight guard"
-    )]
-    pub(super) fn handle_job_error(
-        &mut self,
-        guard: Option<JobGuard>,
-        error: &tokio::task::JoinError,
-    ) -> Result<()> {
-        let message = format!("background task failed: {error}");
-        match guard {
-            None => self.app.notice = message,
-            Some(JobGuard::Browse) => {
-                self.mention_inflight = None;
-                self.pump_browse();
-                self.app.notice = message;
-            }
-            Some(JobGuard::Search(request_id)) => {
-                self.search_inflight = None;
-                self.pump_search();
-                let _quit = self.dispatch(Msg::SearchResults {
-                    request_id,
-                    result: Err(message),
-                    warning: None,
-                })?;
-            }
-            Some(JobGuard::Attachment(key, token)) => {
-                self.attachment_active = self.attachment_active.saturating_sub(1);
-                if self.attachment_pending.get(&key) == Some(&token) {
-                    let _removed = self.attachment_pending.remove(&key);
-                }
-                self.pump_attachments();
-                self.app.notice = message;
-            }
-            Some(JobGuard::Send(key)) => {
-                let _quit = self.dispatch(Msg::Sent {
-                    key,
-                    revision: 0,
-                    outcome: Err(message),
-                })?;
-            }
-            Some(JobGuard::Launch { env, origin }) => {
-                let _quit = self.dispatch(Msg::Launched {
-                    env,
-                    origin,
-                    result: Err(message),
-                })?;
-            }
-            Some(JobGuard::Open(key)) => {
-                self.opening.remove(&key);
-                self.app.notice = format!("open thread: {message}");
-            }
-            Some(JobGuard::Close(key)) => {
-                self.closing.remove(&key);
-                self.app.notice = format!("close thread: {message}");
-            }
-            Some(JobGuard::ThreadUpdate(key)) => {
-                let _quit = self.dispatch(Msg::ThreadUpdated {
-                    key,
-                    result: Err(message),
-                })?;
-            }
-            Some(JobGuard::BotTimers { env, bot }) => {
-                let _quit = self.dispatch(Msg::BotTimersLoaded {
-                    env,
-                    bot,
-                    result: Err(message),
-                })?;
-            }
-            Some(JobGuard::Answer { key, request_id }) => {
-                let _quit = self.dispatch(Msg::Answered {
-                    key,
-                    request_id,
-                    outcome: Err(message),
-                })?;
-            }
-            Some(JobGuard::Usage(request_id)) => {
-                let _quit = self.dispatch(Msg::UsageRefreshed {
-                    request_id,
-                    result: Err(message),
-                })?;
-            }
-            Some(JobGuard::Worktrees(request_id)) => {
-                let _quit = self.dispatch(Msg::WorktreesLoaded {
-                    request_id,
-                    result: Err(message),
-                })?;
-            }
-            Some(JobGuard::Branches(request_id)) => {
-                let _quit = self.dispatch(Msg::BranchesLoaded {
-                    request_id,
-                    result: Err(message),
-                })?;
-            }
-            Some(JobGuard::History { key, target }) => {
-                let _quit = self.dispatch(Msg::HistoryLoaded {
-                    key,
-                    target,
-                    outcome: Err(message),
-                })?;
-            }
-            Some(JobGuard::Metadata { key, change }) => {
-                let _quit = self.dispatch(Msg::MetadataUpdated {
-                    key,
-                    change,
-                    result: Err(message),
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     fn save(&mut self, text: String) {
-        if let Some(key) = self.app.active().cloned() {
-            if self.drafts.text(&key) == text {
-                return;
-            }
-            let _revision = self.drafts.set_text(&key, text);
-        } else {
-            let env = self.app.env.clone();
-            if self.drafts.new_text(&env) == text {
-                return;
-            }
+        let target = self.app.current_target();
+        if self.drafts.text(&target) == text {
+            return;
+        }
+        let _revision = self.drafts.set_text(&target, text);
+        if let DraftTarget::New(env) = target {
             let _launch = self.launch_ids.remove(&env);
-            let _revision = self.drafts.set_new_text(&env, text);
         }
         self.schedule_draft_save();
     }
@@ -451,7 +398,10 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
             })?;
             return Ok(());
         }
-        let Some(submission) = self.drafts.begin_submission(&key) else {
+        let Some(submission) = self
+            .drafts
+            .begin_submission(&DraftTarget::Thread(key.clone()))
+        else {
             let _quit = self.dispatch(Msg::Sent {
                 key,
                 revision: 0,
@@ -465,7 +415,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
         let captured_attachments = submission.attachments.clone();
         let fleet = self.fleet.clone();
         let env = key.env.clone();
-        self.spawn_job(Some(JobGuard::Send(key.clone())), async move {
+        self.spawn(async move {
             let outcome = fleet
                 .send(&env, submission)
                 .await
@@ -482,243 +432,102 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
     }
 
     fn open(&mut self, key: &ThreadKey) {
-        let _inserted = self.desired.insert(key.clone());
-        if self.fleet.state().thread(key).is_none() {
-            let _removed = self.opened.remove(key);
-        }
         self.clear_attachment_failures(key);
-        self.kick_thread_sync(key);
+        self.sync_open_threads(&key.env);
     }
 
     fn close(&mut self, key: &ThreadKey) {
-        let _removed = self.desired.remove(key);
         self.cancel_attachment_thread(key);
-        self.kick_thread_sync(key);
+        self.sync_open_threads(&key.env);
     }
 
-    fn kick_thread_sync(&mut self, key: &ThreadKey) {
-        if self.opening.contains(key) || self.closing.contains(key) {
-            return;
-        }
-        let want_open = self.desired.contains(key);
-        let is_open = self.opened.contains(key);
-        if want_open && !is_open {
-            self.start_open(key.clone());
-        } else if !want_open && is_open {
-            self.start_close(key.clone());
-        }
-    }
-
-    fn start_open(&mut self, key: ThreadKey) {
-        let _inserted = self.opening.insert(key.clone());
-        let fleet = self.fleet.clone();
-        let wait = self.handoff && !is_connected(&self.fleet, &key.env);
-        self.spawn_job(Some(JobGuard::Open(key.clone())), async move {
-            if wait && let Err(error) = fleet.wait_connected(&key.env).await {
-                return Done::Opened {
-                    key,
-                    result: Err(OpenFailure {
-                        message: error.to_string(),
-                        not_found: false,
-                    }),
-                };
+    fn sync_open_threads(&mut self, env: &EnvId) {
+        let desired: BTreeSet<ThreadId> = self
+            .app
+            .tabs
+            .open()
+            .iter()
+            .filter(|key| &key.env == env)
+            .map(|key| key.id.clone())
+            .collect();
+        let env = env.clone();
+        match self.fleet.sync_open_threads(&env, desired) {
+            Ok(sync) => {
+                self.spawn(async move {
+                    let result = sync.wait().await.map_err(|error| error.to_string());
+                    Done::ThreadsSynced { env, result }
+                });
             }
-            let result = match fleet.open_thread(&key).await {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    let message = error.to_string();
-                    Err(OpenFailure {
-                        not_found: message.starts_with("not_found: no thread"),
-                        message,
-                    })
-                }
-            };
-            Done::Opened { key, result }
-        });
-    }
-
-    fn start_close(&mut self, key: ThreadKey) {
-        let _inserted = self.closing.insert(key.clone());
-        let fleet = self.fleet.clone();
-        self.spawn_job(Some(JobGuard::Close(key.clone())), async move {
-            let result = fleet
-                .close_thread(&key)
-                .await
-                .map_err(|error| error.to_string());
-            Done::Closed { key, result }
-        });
-    }
-
-    fn launch_empty(&mut self, env: EnvId) -> Result<()> {
-        let state = self.fleet.state();
-        let (cwd, active_harness) = match launch_target(&self.app, &state, &env) {
-            Ok(target) => target,
-            Err(error) => {
-                let _quit = self.dispatch(Msg::Launched {
-                    env,
-                    origin: LaunchOrigin::NewThread,
-                    result: Err(error),
-                })?;
-                return Ok(());
-            }
-        };
-        let (harness, settings) = self.app.launch_settings(&env, active_harness);
-        let fleet = self.fleet.clone();
-        self.spawn_job(
-            Some(JobGuard::Launch {
-                env: env.clone(),
-                origin: LaunchOrigin::NewThread,
-            }),
-            async move {
-                let request = methods::ThreadLaunch {
-                    cwd,
-                    parent: None,
-                    thread_id: None,
-                    turn_id: None,
-                    title: None,
-                    worktree_branch: None,
-                    harness,
-                    settings,
-                    prompt: None,
-                    attachments: Vec::new(),
-                };
-                let key = fleet
-                    .call(&env, request)
-                    .await
-                    .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
-                    .map_err(|error| error.to_string());
-                Done::Launched {
-                    env,
-                    origin: LaunchOrigin::NewThread,
-                    key,
-                    revision: None,
-                }
-            },
-        );
-        Ok(())
+            Err(error) => self.app.notice = format!("open thread: {error}"),
+        }
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "draft launch resolves cwd, settings, identity, and async retry capture together"
+        reason = "one launch resolves cwd, settings, wait-for-connect, and the async request"
     )]
-    fn launch_draft(&mut self, env: EnvId, origin: LaunchOrigin) -> Result<()> {
-        let Some(submission) = self.drafts.begin_new_submission(&env) else {
-            let _quit = self.dispatch(Msg::Launched {
+    pub(super) fn launch(&mut self, spec: LaunchSpec) -> Result<()> {
+        let state = self.fleet.state();
+        let resolved = match &spec.cwd {
+            LaunchCwd::Auto => launch_target(&self.app, &state, &spec.env),
+            LaunchCwd::Explicit(cwd) => {
+                let fallback = self
+                    .app
+                    .active()
+                    .and_then(|key| state.summary(key))
+                    .and_then(|summary| summary.harness.clone());
+                Ok((cwd.clone(), fallback))
+            }
+        };
+        let (cwd, fallback_harness) = match resolved {
+            Ok(target) => target,
+            Err(error) => {
+                let _quit = self.dispatch(Msg::Launched {
+                    env: spec.env,
+                    origin: spec.origin,
+                    result: Err(error),
+                })?;
+                return Ok(());
+            }
+        };
+        let (harness, settings) = self.app.launch_settings(&spec.env, fallback_harness);
+        let fleet = self.fleet.clone();
+        let wait = spec.origin == LaunchOrigin::Startup;
+        self.spawn(async move {
+            let env = spec.env;
+            let origin = spec.origin;
+            if wait && let Err(error) = fleet.wait_connected(&env).await {
+                return Done::Launched {
+                    env,
+                    origin,
+                    key: Err(error.to_string()),
+                    revision: spec.revision,
+                };
+            }
+            let request = methods::ThreadLaunch {
+                cwd,
+                parent: None,
+                thread_id: spec.thread_id,
+                turn_id: spec.turn_id,
+                title: spec.title,
+                worktree_branch: spec.worktree_branch,
+                harness,
+                settings,
+                prompt: spec.prompt,
+                attachments: spec.attachments,
+            };
+            let key = fleet
+                .call(&env, request)
+                .await
+                .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
+                .map_err(|error| error.to_string());
+            Done::Launched {
                 env,
                 origin,
-                result: Err("empty draft".into()),
-            })?;
-            return Ok(());
-        };
-        let revision = submission.revision;
-        let thread_id = Some(self.launch_ids.entry(env.clone()).or_default().clone());
-        let turn_id = submission.turn_id;
-        let prompt = submission.text;
-        let attachments = submission.attachments;
-        let state = self.fleet.state();
-        let (cwd, active_harness) = match launch_target(&self.app, &state, &env) {
-            Ok(target) => target,
-            Err(error) => {
-                let _quit = self.dispatch(Msg::Launched {
-                    env,
-                    origin,
-                    result: Err(error),
-                })?;
-                return Ok(());
+                key,
+                revision: spec.revision,
             }
-        };
-        let (harness, settings) = self.app.launch_settings(&env, active_harness);
-        let fleet = self.fleet.clone();
-        let wait = origin == LaunchOrigin::Startup;
-        self.spawn_job(
-            Some(JobGuard::Launch {
-                env: env.clone(),
-                origin,
-            }),
-            async move {
-                if wait && let Err(error) = fleet.wait_connected(&env).await {
-                    return Done::Launched {
-                        env,
-                        origin,
-                        key: Err(error.to_string()),
-                        revision: Some(revision),
-                    };
-                }
-                let request = methods::ThreadLaunch {
-                    cwd,
-                    parent: None,
-                    thread_id,
-                    turn_id: Some(turn_id),
-                    title: None,
-                    worktree_branch: None,
-                    harness,
-                    settings,
-                    prompt: Some(prompt),
-                    attachments,
-                };
-                let key = fleet
-                    .call(&env, request)
-                    .await
-                    .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
-                    .map_err(|error| error.to_string());
-                Done::Launched {
-                    env,
-                    origin,
-                    key,
-                    revision: Some(revision),
-                }
-            },
-        );
-        Ok(())
-    }
-
-    fn launch_new(&mut self, env: EnvId, prompt: String) -> Result<()> {
-        let state = self.fleet.state();
-        let (cwd, active_harness) = match launch_target(&self.app, &state, &env) {
-            Ok(target) => target,
-            Err(error) => {
-                let _quit = self.dispatch(Msg::Launched {
-                    env,
-                    origin: LaunchOrigin::NewThread,
-                    result: Err(error),
-                })?;
-                return Ok(());
-            }
-        };
-        let (harness, settings) = self.app.launch_settings(&env, active_harness);
-        let fleet = self.fleet.clone();
-        self.spawn_job(
-            Some(JobGuard::Launch {
-                env: env.clone(),
-                origin: LaunchOrigin::NewThread,
-            }),
-            async move {
-                let request = methods::ThreadLaunch {
-                    cwd,
-                    parent: None,
-                    thread_id: None,
-                    turn_id: None,
-                    title: None,
-                    worktree_branch: None,
-                    harness,
-                    settings,
-                    prompt: Some(prompt),
-                    attachments: Vec::new(),
-                };
-                let key = fleet
-                    .call(&env, request)
-                    .await
-                    .map(|detail| ThreadKey::new(env.clone(), detail.summary.id))
-                    .map_err(|error| error.to_string());
-                Done::Launched {
-                    env,
-                    origin: LaunchOrigin::NewThread,
-                    key,
-                    revision: None,
-                }
-            },
-        );
+        });
         Ok(())
     }
 
@@ -730,36 +539,29 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
     ) {
         let fleet = self.fleet.clone();
         let request_id_string = request_id.to_string();
-        let guard_id = request_id_string.clone();
-        self.spawn_job(
-            Some(JobGuard::Answer {
-                key: key.clone(),
-                request_id: guard_id,
-            }),
-            async move {
-                let outcome = fleet
-                    .call(
-                        &key.env,
-                        methods::QuestionAnswer {
-                            thread_id: key.id.clone(),
-                            request_id,
-                            answer,
-                        },
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
-                Done::Msg(Msg::Answered {
-                    key,
-                    request_id: request_id_string,
-                    outcome,
-                })
-            },
-        );
+        self.spawn(async move {
+            let outcome = fleet
+                .call(
+                    &key.env,
+                    methods::QuestionAnswer {
+                        thread_id: key.id.clone(),
+                        request_id,
+                        answer,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string());
+            Done::Msg(Msg::Answered {
+                key,
+                request_id: request_id_string,
+                outcome,
+            })
+        });
     }
 
     fn stop(&mut self, key: ThreadKey) {
         let fleet = self.fleet.clone();
-        self.spawn_job(None, async move {
+        self.spawn(async move {
             match fleet
                 .call(&key.env, methods::ThreadStop { id: key.id.clone() })
                 .await
@@ -772,7 +574,7 @@ impl<B: Backend<Error = std::io::Error> + Send + 'static> Runtime<B> {
 
     fn older(&mut self, key: ThreadKey) {
         let fleet = self.fleet.clone();
-        self.spawn_job(None, async move {
+        self.spawn(async move {
             match fleet.load_older(&key).await {
                 Ok(_has_more) => Done::Msg(Msg::Refresh),
                 Err(error) => Done::Msg(Msg::Notice(format!("load older: {error}"))),

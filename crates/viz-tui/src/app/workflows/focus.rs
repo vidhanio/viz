@@ -37,12 +37,8 @@ impl App {
         self.dismissed_popup = None;
         let mut effects = vec![Effect::Restore];
         if previous != active.as_ref() {
-            if let Some(previous) = previous {
-                self.workflow.unread_clearing.remove(previous);
-            }
+            self.read_intent.on_focus_change();
             if let Some(key) = &active {
-                self.workflow.unread_clearing.remove(key);
-                self.workflow.manual_unread.remove(key);
                 self.clear_unread_on_focus(key, fleet, &mut effects);
             }
         }
@@ -89,6 +85,9 @@ impl App {
             .iter()
             .any(|entry| entry.id == pending.entry_id)
         {
+            if let Some(focus) = self.workflow.focus.as_mut() {
+                focus.history_requested = false;
+            }
             return vec![];
         }
         let older_needed = view.has_more_older()
@@ -136,19 +135,12 @@ impl App {
         fleet: &FleetState,
         effects: &mut Vec<Effect>,
     ) {
-        if !connected(fleet, &key.env) {
-            self.workflow.unread_clearing.remove(key);
-            return;
-        }
-        if self.workflow.manual_unread.contains(key) {
-            return;
-        }
         let unread = Self::thread_unread(fleet, key);
-        if !unread {
-            self.workflow.unread_clearing.remove(key);
+        if !connected(fleet, &key.env) || !unread {
+            self.read_intent.rearm();
             return;
         }
-        if self.workflow.unread_clearing.insert(key.clone()) {
+        if self.read_intent.begin_auto_read() {
             effects.push(Effect::UpdateMetadata {
                 key: key.clone(),
                 change: MetadataChange::AutoRead,
@@ -162,11 +154,8 @@ impl App {
         }
         let was_active = self.active() == Some(key);
         let _closed = self.tabs.close(key);
-        let _removed_pending = self.pending_open_tabs.remove(key);
         self.steering.remove(key);
         self.expanded.remove(key);
-        self.workflow.unread_clearing.remove(key);
-        self.workflow.manual_unread.remove(key);
         if self
             .workflow
             .focus
@@ -232,7 +221,6 @@ impl App {
         key: &ThreadKey,
         target: &viz_app::protocol::EntryId,
         outcome: Result<HistoryOutcome, String>,
-        fleet: &FleetState,
     ) -> Vec<Effect> {
         let Some(pending) = self.workflow.focus.clone() else {
             return vec![];
@@ -241,12 +229,7 @@ impl App {
             return vec![];
         }
         match outcome {
-            Ok(HistoryOutcome::Found) => {
-                if let Some(focus) = self.workflow.focus.as_mut() {
-                    focus.history_requested = false;
-                }
-                self.check_pending_focus(fleet)
-            }
+            Ok(HistoryOutcome::Found) => vec![],
             Ok(HistoryOutcome::Exhausted) => {
                 self.workflow.focus = None;
                 self.notice = "search match is no longer in the loaded transcript".into();
@@ -274,18 +257,23 @@ impl App {
     ) -> Vec<Effect> {
         match change {
             MetadataChange::SetUnread(true) => {
-                self.workflow.unread_clearing.remove(key);
-                if result.is_err() {
-                    self.workflow.manual_unread.remove(key);
+                if self.active() == Some(key) {
+                    if result.is_err() {
+                        self.read_intent.mark_read();
+                    } else {
+                        self.read_intent.rearm();
+                    }
                 }
             }
             MetadataChange::SetUnread(false) => {
-                self.workflow.unread_clearing.remove(key);
-                self.workflow.manual_unread.remove(key);
+                if self.active() == Some(key) {
+                    self.read_intent.mark_read();
+                }
             }
             MetadataChange::AutoRead => {
-                if result.is_ok() && !Self::thread_unread(fleet, key) {
-                    self.workflow.unread_clearing.remove(key);
+                if result.is_ok() && !Self::thread_unread(fleet, key) && self.active() == Some(key)
+                {
+                    self.read_intent.rearm();
                 }
             }
             MetadataChange::Rename { .. } | MetadataChange::Archive | MetadataChange::Unarchive => {
@@ -325,10 +313,8 @@ impl App {
                 let was_active = self.active() == Some(&key);
                 let previous = was_active.then(|| key.clone());
                 let existed = self.tabs.close(&key);
-                let _removed_pending = self.pending_open_tabs.remove(&key);
                 self.steering.remove(&key);
                 self.expanded.remove(&key);
-                self.workflow.unread_clearing.remove(&key);
                 if self
                     .workflow
                     .focus
@@ -383,28 +369,5 @@ impl App {
             .as_ref()
             .filter(|pending| &pending.key == key)
             .map(|pending| &pending.entry_id)
-    }
-
-    pub(crate) fn prune_missing_tabs(&mut self, fleet: &FleetState) -> Vec<ThreadKey> {
-        let missing = self
-            .tabs
-            .open()
-            .iter()
-            .filter(|key| !self.pending_open_tabs.contains(*key))
-            .filter(|key| {
-                let Some(env) = fleet.env(&key.env) else {
-                    return true;
-                };
-                if env.workspace.snapshot().is_none() {
-                    return false;
-                }
-                env.workspace.thread_summary(&key.id).is_none()
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in &missing {
-            let _closed = self.tabs.close(key);
-        }
-        missing
     }
 }

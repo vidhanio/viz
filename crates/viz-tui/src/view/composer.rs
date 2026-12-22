@@ -23,17 +23,11 @@ use crate::{
 };
 
 pub(super) fn has_pending_attachments(app: &App, drafts: &Drafts) -> bool {
-    app.active().map_or_else(
-        || !drafts.new_attachments(&app.env).is_empty(),
-        |key| !drafts.attachments(key).is_empty(),
-    )
+    !drafts.attachments(&app.current_target()).is_empty()
 }
 
 fn pending_attachment_meta(app: &App, drafts: &Drafts) -> Vec<AttachmentMeta> {
-    let inputs = app.active().map_or_else(
-        || drafts.new_attachments(&app.env),
-        |key| drafts.attachments(key),
-    );
+    let inputs = drafts.attachments(&app.current_target());
     inputs.iter().map(AttachmentMeta::from_input).collect()
 }
 

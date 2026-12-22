@@ -1,6 +1,6 @@
 //! Per-environment connection task handle and public state types.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use backon::ExponentialBuilder;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -96,6 +96,38 @@ impl Default for ClientOptions {
                 .without_max_times(),
             page_size: DEFAULT_PAGE_SIZE,
         }
+    }
+}
+
+/// Result handle for newly attempted thread opens after reconciling one
+/// environment's desired open set.
+#[derive(Debug)]
+pub struct OpenSync {
+    receivers: oneshot::Receiver<Result<ThreadOpenBatch>>,
+}
+
+pub(crate) type ThreadOpenResult = oneshot::Receiver<Result<()>>;
+pub(crate) type ThreadOpenBatch = Vec<(ThreadId, ThreadOpenResult)>;
+
+impl OpenSync {
+    /// Waits for every newly attempted open to settle and returns failures.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotConnected`] if the connection task stops.
+    pub async fn wait(self) -> Result<Vec<(ThreadId, Error)>> {
+        let receivers = self
+            .receivers
+            .await
+            .map_err(|_closed| Error::NotConnected)??;
+        let mut failures = Vec::new();
+        for (id, receiver) in receivers {
+            match receiver.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failures.push((id, error)),
+                Err(_closed) => failures.push((id, Error::NotConnected)),
+            }
+        }
+        Ok(failures)
     }
 }
 
@@ -265,6 +297,26 @@ impl WorkspaceClient {
     pub async fn close_thread(&self, id: ThreadId) -> Result<()> {
         self.send_command(|reply| Command::CloseThread { id, reply })
             .await
+    }
+
+    /// Reconciles this environment's desired open thread set and returns a
+    /// handle awaiting any newly attempted opens. Call synchronously to keep
+    /// mailbox ordering aligned with tab intent order.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotConnected`] if the connection task has stopped.
+    pub fn sync_open_threads(&self, desired: BTreeSet<ThreadId>) -> Result<OpenSync> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::SyncOpenThreads {
+                desired,
+                reply: reply_tx,
+            })
+            .map_err(|_closed| Error::NotConnected)?;
+        Ok(OpenSync {
+            receivers: reply_rx,
+        })
     }
 
     /// Loads the next older page of entries for an open thread. Returns whether

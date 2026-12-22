@@ -1,6 +1,9 @@
 //! In-memory mirror of one environment's workspace.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use viz_protocol::{
     BotInfo, DeltaKind, Entry, EntryCursor, EntryData, EntryId, EntryPage, HarnessInfo,
@@ -202,11 +205,6 @@ impl ThreadView {
         let status = detail.summary.status;
         detail.summary.clone_from(summary);
         detail.summary.status = status;
-    }
-
-    pub(crate) fn update_detail(&mut self, detail: ThreadDetail) {
-        self.detail = Arc::new(detail);
-        self.merge_live_turns();
     }
 
     pub(crate) fn apply_turn(&mut self, turn: &TurnSummary) {
@@ -497,60 +495,23 @@ impl Workspace {
         self.threads.keys().cloned().collect()
     }
 
-    pub(crate) fn loaded_subscriptions(&self) -> Vec<(ThreadId, SubscriptionId)> {
-        self.threads
-            .iter()
-            .map(|(id, view)| (id.clone(), view.subscription_id().clone()))
-            .collect()
-    }
-
     pub(crate) fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
-        self.replace_snapshot_preserving(snapshot, &[]);
-    }
-
-    /// Replaces the workspace snapshot while keeping loaded threads opened
-    /// after the refresh began, until a detail refresh reconciles them.
-    pub(crate) fn replace_snapshot_preserving(
-        &mut self,
-        mut snapshot: WorkspaceSnapshot,
-        preserve: &[ThreadId],
-    ) {
-        let ids: Vec<ThreadId> = self.threads.keys().cloned().collect();
-        for thread_id in ids {
-            let preserved = preserve.contains(&thread_id);
-            let Some(index) = snapshot
-                .threads
-                .iter()
-                .position(|summary| summary.id == thread_id)
-            else {
-                if !preserved {
-                    self.threads.remove(&thread_id);
-                    continue;
-                }
-                let summary = self
-                    .threads
-                    .get(&thread_id)
-                    .map(|view| view.detail.summary.clone());
-                if let Some(summary) = summary {
-                    snapshot.threads.push(summary);
-                }
-                let rev = self.next_thread_rev(&thread_id);
-                if let Some(view) = self.threads.get_mut(&thread_id) {
-                    Arc::make_mut(view).thread_rev = rev;
-                }
+        let present: BTreeSet<ThreadId> = snapshot
+            .threads
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect();
+        self.threads.retain(|id, _view| present.contains(id));
+        for summary in &snapshot.threads {
+            if !self.threads.contains_key(&summary.id) {
                 continue;
-            };
-            let rev = self.next_thread_rev(&thread_id);
-            let Some(view) = self.threads.get_mut(&thread_id) else {
-                continue;
-            };
-            let view = Arc::make_mut(view);
-            if preserved {
-                snapshot.threads[index] = view.detail.summary.clone();
-            } else {
-                view.adopt_summary(&snapshot.threads[index]);
             }
-            view.thread_rev = rev;
+            let rev = self.next_thread_rev(&summary.id);
+            if let Some(view) = self.threads.get_mut(&summary.id) {
+                let view = Arc::make_mut(view);
+                view.adopt_summary(summary);
+                view.thread_rev = rev;
+            }
         }
         self.snapshot = Some(Arc::new(snapshot));
         self.bump_workspace();
@@ -630,18 +591,6 @@ impl Workspace {
             }
         }
         self.bump_workspace();
-    }
-
-    pub(crate) fn update_detail(&mut self, id: &ThreadId, detail: ThreadDetail) {
-        if !self.threads.contains_key(id) {
-            return;
-        }
-        let rev = self.next_thread_rev(id);
-        if let Some(view) = self.threads.get_mut(id) {
-            let view = Arc::make_mut(view);
-            view.thread_rev = rev;
-            view.update_detail(detail);
-        }
     }
 
     pub(crate) fn apply_turn(&mut self, turn: &TurnSummary) -> bool {

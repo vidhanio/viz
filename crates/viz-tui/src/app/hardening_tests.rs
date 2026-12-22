@@ -1,15 +1,12 @@
 use crossterm::event::{Event, KeyCode as Code, KeyEvent, KeyModifiers as Mods};
 use ratatui::{Terminal, backend::TestBackend};
 use viz_app::{
-    Drafts, Fixture, Workspace,
+    DraftTarget, Drafts, Fixture, ReadIntent, Workspace,
     theme::{Appearance, Scheme},
 };
 
 use super::App;
-use crate::{
-    Effect, Msg,
-    pickers::{DraftTarget, PickerAction},
-};
+use crate::{Effect, Msg, pickers::PickerAction};
 
 fn fixture_app() -> (Fixture, App) {
     let fixture = Fixture::new();
@@ -195,17 +192,14 @@ fn external_fleet_update_clears_stale_accepted_settings() {
 }
 
 #[test]
-fn rename_does_not_clear_inflight_unread_clearing() {
+fn rename_preserves_auto_read_attempt() {
     let (fixture, mut app) = fixture_app();
     let source = fixture
         .fleet
         .summary(&fixture.active_key)
         .expect("summary")
         .clone();
-    let _inserted = app
-        .workflow
-        .unread_clearing
-        .insert(fixture.active_key.clone());
+    app.read_intent = ReadIntent::AutoReadAttempted;
     let _ignored = app.reduce(
         Msg::MetadataUpdated {
             key: fixture.active_key.clone(),
@@ -216,9 +210,10 @@ fn rename_does_not_clear_inflight_unread_clearing() {
         },
         &fixture.fleet,
     );
-    assert!(
-        app.workflow.unread_clearing.contains(&fixture.active_key),
-        "Rename must not clear a concurrent unread-clearing marker"
+    assert_eq!(
+        app.read_intent,
+        ReadIntent::AutoReadAttempted,
+        "Rename must not clear a concurrent read-attempt marker"
     );
     let _ignored = app.reduce(
         Msg::MetadataUpdated {
@@ -228,7 +223,7 @@ fn rename_does_not_clear_inflight_unread_clearing() {
         },
         &fixture.fleet,
     );
-    assert!(!app.workflow.unread_clearing.contains(&fixture.active_key));
+    assert_eq!(app.read_intent, ReadIntent::Fresh);
 }
 
 #[test]

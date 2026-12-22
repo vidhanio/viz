@@ -1,15 +1,13 @@
-use std::{
-    collections::HashMap,
-    io::{self, Write as _},
-};
+use std::io::{self, Write as _};
 
 use serde::Serialize;
 use serde_json::Value;
+use viz_app::timeline::group_turns;
 use viz_protocol::{
     ChildSummary, Entry, EntryData, EntryPage, HarnessInfo, HarnessOption, HarnessProbeState,
     Knowledge, OptionChoice, OptionKind, PlanStatus, Question, SearchHit, SendOutcome,
-    SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnId, TurnOutcome, TurnSummary,
-    UsageStatus, WaitOutcome,
+    SubscriptionUsage, ThreadDetail, ThreadSummary, Timer, TurnOutcome, TurnSummary, UsageStatus,
+    WaitOutcome,
 };
 
 use crate::error::Result;
@@ -63,62 +61,8 @@ impl Output {
     }
 }
 
-struct PageTurn<'a> {
-    turn_id: Option<&'a TurnId>,
-    summary: Option<&'a TurnSummary>,
-    entries: Vec<&'a Entry>,
-}
-
-impl PageTurn<'_> {
-    fn contains(&self, id: &TurnId) -> bool {
-        self.turn_id == Some(id) || self.summary.is_some_and(|summary| &summary.id == id)
-    }
-}
-
-fn page_turns<'a>(entries: &'a [Entry], turns: &'a [TurnSummary]) -> Vec<PageTurn<'a>> {
-    let summaries: HashMap<&TurnId, &TurnSummary> =
-        turns.iter().map(|summary| (&summary.id, summary)).collect();
-    let mut groups: Vec<PageTurn<'a>> = Vec::new();
-    for entry in entries {
-        let turn_id = entry.turn_id.as_ref();
-        let extends_last = groups.last().is_some_and(|group| group.turn_id == turn_id);
-        if !extends_last {
-            groups.push(PageTurn {
-                turn_id,
-                summary: turn_id.and_then(|id| summaries.get(id).copied()),
-                entries: Vec::new(),
-            });
-        }
-        if let Some(group) = groups.last_mut() {
-            group.entries.push(entry);
-        }
-    }
-    let mut ordered: Vec<&TurnSummary> = turns.iter().collect();
-    ordered.sort_by_key(|summary| summary.seq);
-    for summary in ordered {
-        if summary.status.outcome().is_none()
-            || groups.iter().any(|group| group.contains(&summary.id))
-        {
-            continue;
-        }
-        let position = groups
-            .iter()
-            .position(|group| group.summary.is_some_and(|known| known.seq > summary.seq))
-            .unwrap_or(groups.len());
-        groups.insert(
-            position,
-            PageTurn {
-                turn_id: Some(&summary.id),
-                summary: Some(summary),
-                entries: Vec::new(),
-            },
-        );
-    }
-    groups
-}
-
 fn write_entry_page(page: &EntryPage, out: &mut dyn io::Write) -> io::Result<()> {
-    let groups = page_turns(&page.entries, &page.turns);
+    let groups = group_turns(&page.entries, &page.turns);
     for (index, group) in groups.iter().enumerate() {
         for &entry in &group.entries {
             entry.write_text(out)?;

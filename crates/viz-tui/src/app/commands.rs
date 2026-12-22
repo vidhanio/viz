@@ -1,7 +1,7 @@
 //! Local slash-command dispatch and catalog picker actions.
 
 use viz_app::{
-    EnvId, FleetState, ThreadKey,
+    DraftTarget, EnvId, FleetState, ThreadKey,
     commands::{LocalCommand, ParsedCommand},
     protocol::{
         HarnessInfo, HarnessOption, HarnessProbeState, Knowledge, OptionValue, Patch,
@@ -15,7 +15,7 @@ use crate::{
     attach::AttachmentMeta,
     dialog::{Dialog, SelectDialog},
     pickers::{
-        DraftTarget, NewThreadSettings, PickerAction, attachment_picker_items, effective_harness,
+        NewThreadSettings, PickerAction, attachment_picker_items, effective_harness,
         effective_model, harness_picker_items, model_picker_items, option_choice_items,
         option_picker_items, thinking_choices, thinking_picker_items,
     },

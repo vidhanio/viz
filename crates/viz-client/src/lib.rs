@@ -22,7 +22,8 @@ pub use viz_rpc::{Endpoint, SocketPath};
 
 pub use crate::{
     client::{
-        ClientOptions, ClientState, ConnectionStatus, Notice, PromptSubmission, WorkspaceClient,
+        ClientOptions, ClientState, ConnectionStatus, Notice, OpenSync, PromptSubmission,
+        WorkspaceClient,
     },
     config::{ClientConfig, OneShotClient},
     error::{Error, Result},

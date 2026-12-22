@@ -9,7 +9,7 @@ use base64::Engine as _;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
 use viz_app::{
-    Drafts, Fixture, ThreadKey,
+    DraftTarget, Drafts, Fixture, ThreadKey,
     protocol::{AttachmentInput, EntryId, FileEntry, FileEntryKind, ThreadId},
     theme::{Appearance, LEGIBLE, Rgba, Roles, Scheme},
 };
@@ -390,7 +390,7 @@ fn mention_popup_and_attachment_chip() {
     let mut app = fixture_app(&fixture, Appearance::Dark);
     let mut drafts = Drafts::new();
     let _revision = drafts.add_attachment(
-        &fixture.active_key,
+        &DraftTarget::Thread(fixture.active_key.clone()),
         AttachmentInput {
             name: "screenshot.png".into(),
             mime: "image/png".into(),

@@ -28,7 +28,7 @@ use ratatui::{
 };
 use tui_textarea::{TextArea, WrapMode};
 use viz_app::{
-    EnvId, EnvState, FleetState, Tabs, ThreadKey,
+    DraftTarget, EnvId, EnvState, FleetState, ReadIntent, Tabs, ThreadKey,
     actions::Action,
     protocol::{EntryId, Question, SendOutcome, ThreadStatus, Timer, TurnId},
     theme::{Appearance, Roles, Scheme},
@@ -41,7 +41,7 @@ use crate::{
     attach::AttachmentMeta,
     dialog::{ConfirmChoice, Dialog, DialogStack, Form},
     keymap::{self, Command},
-    pickers::{DraftTarget, NewThreadSettings},
+    pickers::NewThreadSettings,
     popup::{InlinePopup, PopupKey},
     sidebar::{Sidebar, Target},
 };
@@ -110,7 +110,7 @@ pub struct App {
     pub(crate) thread_updates: BTreeMap<ThreadKey, ThreadUpdateState>,
     pub(crate) workflow: workflows::WorkflowState,
     pub(crate) pending_new_prompt: Option<commands::PendingNewPrompt>,
-    pending_open_tabs: BTreeSet<ThreadKey>,
+    pub(crate) read_intent: ReadIntent,
     pub(crate) composer_touched: bool,
     pub(crate) view_cache: RefCell<crate::view::DocumentCache>,
     bot_timers: BTreeMap<(EnvId, String), Vec<Timer>>,
@@ -157,7 +157,7 @@ impl App {
             thread_updates: BTreeMap::new(),
             workflow: workflows::WorkflowState::default(),
             pending_new_prompt: None,
-            pending_open_tabs: BTreeSet::new(),
+            read_intent: ReadIntent::default(),
             composer_touched: false,
             view_cache: RefCell::new(crate::view::DocumentCache::default()),
             bot_timers: BTreeMap::new(),
@@ -216,11 +216,12 @@ impl App {
     }
 
     fn open(&mut self, key: &ThreadKey, fleet: &FleetState) -> Vec<Effect> {
-        if Self::summary(fleet, key).is_none() && fleet.thread(key).is_none() {
-            let _inserted = self.pending_open_tabs.insert(key.clone());
-        }
+        let missing = Self::summary(fleet, key).is_none() && fleet.thread(key).is_none();
         let previous = self.active().cloned();
         let opened = self.tabs.open_or_focus(key);
+        if missing {
+            self.tabs.mark_pending(key);
+        }
         let mut effects = self.switched(previous.as_ref(), fleet);
         if opened || fleet.thread(key).is_none() {
             effects.push(Effect::Open(key.clone()));
@@ -349,23 +350,12 @@ impl App {
                 self.geometry = geometry;
             }
             Msg::Refresh => {
-                self.workflow
-                    .unread_clearing
-                    .retain(|key| Self::thread_unread(fleet, key));
-                self.pending_open_tabs
-                    .retain(|key| fleet.summary(key).is_none() && fleet.thread(key).is_none());
                 let active_before = self.active().cloned();
-                let removed = if self.pending_open_tabs.is_empty() {
-                    self.tabs.prune_missing(fleet)
-                } else {
-                    self.prune_missing_tabs(fleet)
-                };
+                let removed = self.tabs.prune(fleet);
                 let mut effects = Vec::new();
                 for key in &removed {
-                    let _removed_pending = self.pending_open_tabs.remove(key);
                     self.steering.remove(key);
                     self.expanded.remove(key);
-                    self.workflow.unread_clearing.remove(key);
                     if self
                         .workflow
                         .focus
@@ -457,7 +447,7 @@ impl App {
             }
             Msg::OpenFailed { key, not_found } => {
                 if not_found {
-                    let _removed = self.pending_open_tabs.remove(&key);
+                    self.tabs.resolve_pending(&key);
                 }
             }
             Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {

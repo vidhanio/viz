@@ -89,7 +89,7 @@ fn close_others_keeps_only_target_and_returns_closed_tabs() {
 }
 
 #[test]
-fn prune_missing_drops_deleted_threads_and_selects_fallback() {
+fn prune_drops_deleted_threads_and_selects_fallback() {
     let fixture = fixture::Fixture::new();
     let mut tabs = Tabs::new();
     let missing_local = key(&fixture.local_env, 999);
@@ -98,7 +98,7 @@ fn prune_missing_drops_deleted_threads_and_selects_fallback() {
     let _opened = tabs.open_or_focus(&missing_local);
     let _opened = tabs.open_or_focus(&fixture.studio_child_key);
     let _opened = tabs.open_or_focus(&missing_env);
-    let removed = tabs.prune_missing(&fixture.fleet);
+    let removed = tabs.prune(&fixture.fleet);
     assert_eq!(removed, vec![missing_local.clone(), missing_env.clone()]);
     assert_eq!(
         tabs.open(),
@@ -109,7 +109,22 @@ fn prune_missing_drops_deleted_threads_and_selects_fallback() {
 }
 
 #[test]
-fn prune_missing_keeps_tabs_for_environments_without_a_snapshot_yet() {
+fn pending_open_tab_is_exempt_from_prune_until_resolved() {
+    let fixture = fixture::Fixture::new();
+    let pending = key(&fixture.local_env, 999);
+    let mut tabs = Tabs::new();
+    let _opened = tabs.open_or_focus(&fixture.active_key);
+    let _opened = tabs.open_or_focus(&pending);
+    tabs.mark_pending(&pending);
+    assert_eq!(tabs.prune(&fixture.fleet).len(), 0);
+    assert!(tabs.contains(&pending));
+    tabs.resolve_pending(&pending);
+    assert_eq!(tabs.prune(&fixture.fleet), vec![pending.clone()]);
+    assert!(!tabs.contains(&pending));
+}
+
+#[test]
+fn prune_keeps_tabs_for_environments_without_a_snapshot_yet() {
     use viz_app::{EnvState, protocol::WorkspaceSnapshot};
     use viz_client::{ConnectionStatus, Endpoint, SocketPath, Workspace};
 
@@ -129,7 +144,7 @@ fn prune_missing_keeps_tabs_for_environments_without_a_snapshot_yet() {
     let pending = key(&env_id, 1);
     let mut tabs = Tabs::new();
     let _opened = tabs.open_or_focus(&pending);
-    assert_eq!(tabs.prune_missing(&fleet).len(), 0);
+    assert_eq!(tabs.prune(&fleet).len(), 0);
     assert!(tabs.contains(&pending));
 
     let snapshot = WorkspaceSnapshot {
@@ -146,14 +161,15 @@ fn prune_missing_keeps_tabs_for_environments_without_a_snapshot_yet() {
         ..fleet.env(&env_id).expect("env").clone()
     };
     let fleet = viz_app::FleetState::new(vec![loaded], EnvId::local());
-    assert_eq!(tabs.prune_missing(&fleet), vec![pending]);
+    assert_eq!(tabs.prune(&fleet), vec![pending]);
 }
 
 #[test]
 fn tab_views_project_title_env_badge_status_presence_and_dirty_drafts() {
     let fixture = fixture::Fixture::new();
     let mut drafts = Drafts::new();
-    let _revision = drafts.set_text(&fixture.active_key, "typing a follow-up");
+    let active_target = viz_app::DraftTarget::Thread(fixture.active_key.clone());
+    let _revision = drafts.set_text(&active_target, "typing a follow-up");
     let tabs = fixture.tabs();
     let views = tabs.views(&fixture.fleet, &drafts);
     assert_eq!(views.len(), 2);

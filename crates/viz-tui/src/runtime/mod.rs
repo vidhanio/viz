@@ -23,7 +23,7 @@ use futures_util::{Stream, StreamExt as _};
 use ratatui::{Terminal, backend::Backend};
 use tokio::task::{Id, JoinError, JoinSet};
 use viz_app::{
-    Drafts, EnvId, EnvState, FleetState, ThreadKey,
+    DraftTarget, Drafts, EnvId, EnvState, FleetState, ThreadKey,
     protocol::{AttachmentInput, ThreadId, TurnId},
 };
 use viz_client::{FleetClient, ThreadView};
@@ -32,7 +32,7 @@ use viz_config::StateRoot;
 pub use self::startup::{run, run_with, run_with_images};
 use self::{jobs::Done, startup::EditorHost};
 use crate::{
-    App, LaunchOrigin, Msg,
+    App, Msg,
     images::{AttachmentKey, Images},
 };
 
@@ -82,40 +82,6 @@ impl EventSource {
     }
 }
 
-/// Runtime-only async completion guards cleared if a task panics/cancels.
-enum JobGuard {
-    Browse,
-    Search(u64),
-    Attachment(AttachmentKey, u64),
-    Send(ThreadKey),
-    Launch {
-        env: EnvId,
-        origin: LaunchOrigin,
-    },
-    Open(ThreadKey),
-    Close(ThreadKey),
-    ThreadUpdate(ThreadKey),
-    BotTimers {
-        env: EnvId,
-        bot: String,
-    },
-    Answer {
-        key: ThreadKey,
-        request_id: String,
-    },
-    Usage(u64),
-    Worktrees(u64),
-    Branches(u64),
-    History {
-        key: ThreadKey,
-        target: viz_app::protocol::EntryId,
-    },
-    Metadata {
-        key: ThreadKey,
-        change: crate::effect::MetadataChange,
-    },
-}
-
 struct PendingSteerCapture {
     turn_id: TurnId,
     text: String,
@@ -128,11 +94,6 @@ pub enum SteerResolution {
     Materialized,
     Discarded,
     Undecided,
-}
-
-pub struct OpenFailure {
-    pub message: String,
-    pub not_found: bool,
 }
 
 enum LoopEvent {
@@ -151,21 +112,12 @@ struct Runtime<B: Backend<Error = io::Error>> {
     editor: EditorHost,
     terminal: Terminal<B>,
     jobs: JoinSet<Done>,
-    job_guards: BTreeMap<Id, JobGuard>,
     events: EventSource,
     pending_editor: Option<String>,
-    drafts_dirty: bool,
     draft_flush_at: Option<tokio::time::Instant>,
     images: Images,
     // An initial prompt retry must address the very same thread on the daemon.
     launch_ids: BTreeMap<EnvId, ThreadId>,
-    // Tabs whose thread views should remain open.
-    desired: BTreeSet<ThreadKey>,
-    opening: BTreeSet<ThreadKey>,
-    closing: BTreeSet<ThreadKey>,
-    opened: BTreeSet<ThreadKey>,
-    // Only the initial startup handoff may wait for a connection.
-    handoff: bool,
     attachment_queue: VecDeque<(AttachmentKey, u64)>,
     attachment_pending: BTreeMap<AttachmentKey, u64>,
     attachment_failed: BTreeSet<AttachmentKey>,
@@ -188,18 +140,15 @@ impl<B: Backend<Error = io::Error>> Drop for Runtime<B> {
 
 impl<B: Backend<Error = io::Error>> Runtime<B> {
     fn schedule_draft_save(&mut self) {
-        self.drafts_dirty = true;
         self.draft_flush_at = Some(tokio::time::Instant::now() + DRAFT_DEBOUNCE);
     }
 
     fn flush_drafts(&mut self) {
         match self.drafts.save(&self.root) {
             Ok(()) => {
-                self.drafts_dirty = false;
                 self.draft_flush_at = None;
             }
             Err(error) => {
-                self.drafts_dirty = true;
                 self.draft_flush_at = None;
                 self.app.notice = error.to_string();
             }
@@ -207,7 +156,7 @@ impl<B: Backend<Error = io::Error>> Runtime<B> {
     }
 
     fn flush_drafts_if_dirty(&mut self) {
-        if self.drafts_dirty {
+        if self.drafts.is_dirty() {
             self.flush_drafts();
         }
     }
@@ -218,14 +167,20 @@ impl<B: Backend<Error = io::Error>> Runtime<B> {
 }
 
 impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
-    pub(super) fn spawn_job<F>(&mut self, guard: Option<JobGuard>, future: F)
+    pub(super) fn spawn<F>(&mut self, future: F)
     where
         F: Future<Output = Done> + Send + 'static,
     {
-        let handle = self.jobs.spawn(future);
-        if let Some(guard) = guard {
-            let _previous = self.job_guards.insert(handle.id(), guard);
-        }
+        let _handle = self.jobs.spawn(future);
+    }
+
+    /// Temporary bridge for the untouched `recovery.rs` call site, deleted
+    /// together with `recovery.rs`.
+    pub(super) fn spawn_job<F>(&mut self, _guard: Option<()>, future: F)
+    where
+        F: Future<Output = Done> + Send + 'static,
+    {
+        self.spawn(future);
     }
 
     pub(super) fn startup(
@@ -237,34 +192,34 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         let prompt = prompt.filter(|text| !text.trim().is_empty());
         if let Some(id) = thread {
             let key = ThreadKey::new(env, id);
-            let existing = self.drafts.text(&key).to_owned();
+            let target = DraftTarget::Thread(key.clone());
+            let existing = self.drafts.text(&target).to_owned();
             if let Some(prompt) = prompt
                 && let Some(merged) = startup::merge_prompt(&existing, &prompt)
             {
-                let _revision = self.drafts.set_text(&key, merged);
+                let _revision = self.drafts.set_text(&target, merged);
                 self.persist_now();
                 if !existing.is_empty() {
                     self.app.notice = "CLI prompt merged with existing draft".into();
                 }
             }
-            self.handoff = true;
             let _quit = self.dispatch(Msg::Open(key))?;
-            self.handoff = false;
             return Ok(());
         }
-        let existing = self.drafts.new_text(&env).to_owned();
+        let target = DraftTarget::New(env);
+        let existing = self.drafts.text(&target).to_owned();
         let Some(prompt) = prompt else {
             let _quit = self.dispatch(Msg::Restore(existing))?;
             self.sync_attachments_to_app();
             return Ok(());
         };
-        let fresh = !self.drafts.is_new_dirty(&env);
+        let fresh = !self.drafts.has_draft(&target);
         let merged = if fresh {
-            let _revision = self.drafts.set_new_text(&env, prompt.clone());
+            let _revision = self.drafts.set_text(&target, prompt.clone());
             self.persist_now();
             prompt
         } else if let Some(merged) = startup::merge_prompt(&existing, &prompt) {
-            let _revision = self.drafts.set_new_text(&env, merged.clone());
+            let _revision = self.drafts.set_text(&target, merged.clone());
             self.persist_now();
             self.app.notice = "CLI prompt merged with existing draft".into();
             merged
@@ -280,13 +235,9 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
     }
 
     fn restore(&mut self) {
-        let text = self.app.active().map_or_else(
-            || self.drafts.new_text(&self.app.env),
-            |key| self.drafts.text(key),
-        );
-        let effects = self
-            .app
-            .reduce(Msg::Restore(text.to_owned()), &self.fleet.state());
+        let target = self.app.current_target();
+        let text = self.drafts.text(&target).to_owned();
+        let effects = self.app.reduce(Msg::Restore(text), &self.fleet.state());
         if let Err(error) = self.apply_effects(effects) {
             self.app.notice = error.to_string();
         }
@@ -324,7 +275,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                 dirty = false;
             }
             let draft_deadline = self.draft_flush_at;
-            let draft_dirty = self.drafts_dirty;
+            let draft_dirty = self.drafts.is_dirty();
             let mut draft_timer = Box::pin(async move {
                 if let Some(deadline) = draft_deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -373,13 +324,11 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
                     }
                 }
                 LoopEvent::Job(result) => match result {
-                    Ok((id, done)) => {
-                        let _guard = self.job_guards.remove(&id);
+                    Ok((_id, done)) => {
                         self.completed(done)?;
                     }
                     Err(error) => {
-                        let guard = self.job_guards.remove(&error.id());
-                        self.handle_job_error(guard, &error)?;
+                        return Err(anyhow::anyhow!("background task panicked: {error}"));
                     }
                 },
                 LoopEvent::DraftTimer => {
@@ -454,15 +403,16 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
     }
 
     fn recover_steer(&mut self, key: &ThreadKey, capture: PendingSteerCapture) {
-        if self.drafts.is_dirty(key) {
+        let target = DraftTarget::Thread(key.clone());
+        if self.drafts.has_draft(&target) {
             if self.app.active() == Some(key) {
                 self.app.notice = "steer was not applied — newer draft kept".into();
             }
             return;
         }
-        let _revision = self.drafts.set_text(key, capture.text);
+        let _revision = self.drafts.set_text(&target, capture.text);
         for attachment in capture.attachments {
-            let _revision = self.drafts.add_attachment(key, attachment);
+            let _revision = self.drafts.add_attachment(&target, attachment);
         }
         self.persist_now();
         if self.app.active() == Some(key) {

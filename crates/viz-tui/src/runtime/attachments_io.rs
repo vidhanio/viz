@@ -8,21 +8,20 @@ use std::{
 
 use base64::Engine as _;
 use ratatui::backend::Backend;
-use viz_app::protocol::{AttachmentInput, MAX_ATTACHMENT_BYTES};
+use viz_app::{
+    DraftTarget,
+    protocol::{AttachmentInput, MAX_ATTACHMENT_BYTES},
+};
 
 use super::{Runtime, jobs::Done};
 use crate::{
     Msg,
     attach::{AttachmentMeta, detect_mime, resolve_path},
-    pickers::DraftTarget,
 };
 
 impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
     pub(super) fn current_attachments_meta(&self) -> Vec<AttachmentMeta> {
-        let inputs = self.app.active().map_or_else(
-            || self.drafts.new_attachments(&self.app.env),
-            |key| self.drafts.attachments(key),
-        );
+        let inputs = self.drafts.attachments(&self.app.current_target());
         inputs.iter().map(AttachmentMeta::from_input).collect()
     }
 
@@ -55,7 +54,7 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let resolved = resolve_path(raw_path, &cwd, home.as_deref());
-        self.spawn_job(None, async move {
+        self.spawn(async move {
             let result = tokio::task::spawn_blocking(move || read_attachment(&resolved))
                 .await
                 .unwrap_or_else(|error| Err(format!("read attachment task: {error}")));
@@ -70,13 +69,10 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
     ) {
         match result {
             Ok(input) => {
-                let _revision = match target {
-                    DraftTarget::Thread(key) => self.drafts.add_attachment(key, input),
-                    DraftTarget::New(env) => {
-                        let _invalidated = self.launch_ids.remove(env);
-                        self.drafts.add_new_attachment(env, input)
-                    }
-                };
+                if let DraftTarget::New(env) = target {
+                    let _invalidated = self.launch_ids.remove(env);
+                }
+                let _revision = self.drafts.add_attachment(target, input);
                 self.persist_now();
                 if self.target_is_current(target) {
                     self.sync_attachments_to_app();
@@ -92,16 +88,12 @@ impl<B: Backend<Error = io::Error> + Send + 'static> Runtime<B> {
     }
 
     pub(super) fn detach_attachment(&mut self, target: &DraftTarget, index: usize) {
-        let revision = match target {
-            DraftTarget::Thread(key) => self.drafts.remove_attachment(key, index),
-            DraftTarget::New(env) => {
-                let revision = self.drafts.remove_new_attachment(env, index);
-                if revision.is_some() {
-                    let _invalidated = self.launch_ids.remove(env);
-                }
-                revision
-            }
-        };
+        let revision = self.drafts.remove_attachment(target, index);
+        if revision.is_some()
+            && let DraftTarget::New(env) = target
+        {
+            let _invalidated = self.launch_ids.remove(env);
+        }
         if revision.is_some() {
             self.persist_now();
             if self.target_is_current(target) {

@@ -1,9 +1,11 @@
 //! Open tab strip keyed by [`ThreadKey`] with MRU close fallback.
 
+use std::collections::BTreeSet;
+
 use viz_client::{FleetState, ThreadKey, short_thread_id};
 use viz_protocol::{HarnessPresence, ThreadStatus};
 
-use crate::drafts::Drafts;
+use crate::drafts::{DraftTarget, Drafts};
 
 /// One open tab's rendered metadata.
 #[expect(
@@ -36,6 +38,7 @@ pub struct Tabs {
     open: Vec<ThreadKey>,
     active: Option<ThreadKey>,
     mru: Vec<ThreadKey>,
+    pending: BTreeSet<ThreadKey>,
 }
 
 impl Tabs {
@@ -46,6 +49,7 @@ impl Tabs {
             open: Vec::new(),
             active: None,
             mru: Vec::new(),
+            pending: BTreeSet::new(),
         }
     }
 
@@ -113,6 +117,7 @@ impl Tabs {
         };
         self.open.remove(index);
         self.mru.retain(|candidate| candidate != key);
+        let _removed_pending = self.pending.remove(key);
         if self.active.as_ref() == Some(key) {
             self.active = self
                 .mru
@@ -150,6 +155,7 @@ impl Tabs {
             .collect();
         self.open.retain(|candidate| candidate == keep);
         self.mru.retain(|candidate| candidate == keep);
+        self.pending.retain(|candidate| candidate == keep);
         if self.mru.is_empty() {
             self.mru.push(keep.clone());
         }
@@ -199,14 +205,28 @@ impl Tabs {
         self.active.as_ref()
     }
 
+    /// Marks an open tab as pending until its thread appears in `fleet`.
+    pub fn mark_pending(&mut self, key: &ThreadKey) {
+        if self.open.contains(key) {
+            let _inserted = self.pending.insert(key.clone());
+        }
+    }
+
+    /// Clears the pending-open exemption for `key`.
+    pub fn resolve_pending(&mut self, key: &ThreadKey) {
+        let _removed = self.pending.remove(key);
+    }
+
     /// Drops tabs whose thread no longer exists in `fleet`. Tabs for
-    /// environments that have not produced a snapshot yet are kept. Returns
-    /// the removed keys in strip order.
-    pub fn prune_missing(&mut self, fleet: &FleetState) -> Vec<ThreadKey> {
+    /// environments that have not produced a snapshot yet and tabs explicitly
+    /// marked pending are kept. Returns the removed keys in strip order.
+    pub fn prune(&mut self, fleet: &FleetState) -> Vec<ThreadKey> {
+        self.pending
+            .retain(|key| fleet.summary(key).is_none() && fleet.thread(key).is_none());
         let missing: Vec<ThreadKey> = self
             .open
             .iter()
-            .filter(|key| is_missing(fleet, key))
+            .filter(|key| !self.pending.contains(*key) && is_missing(fleet, key))
             .cloned()
             .collect();
         for key in &missing {
@@ -261,7 +281,7 @@ impl Tabs {
             attention,
             unread,
             presence,
-            dirty: drafts.is_dirty(key),
+            dirty: drafts.has_draft(&DraftTarget::Thread(key.clone())),
         }
     }
 }

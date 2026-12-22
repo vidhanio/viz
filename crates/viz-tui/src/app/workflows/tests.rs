@@ -8,7 +8,7 @@
 use crossterm::event::{Event, KeyCode as Code, KeyEvent, KeyEventKind, KeyModifiers as Mods};
 use ratatui::{Terminal, backend::TestBackend};
 use viz_app::{
-    Drafts, Fixture, ThreadKey,
+    Drafts, Fixture, ReadIntent, ThreadKey,
     actions::Action,
     protocol::{
         EntryId, GitBranch, GitWorktree, HarnessPresence, SearchHit, SubscriptionId,
@@ -622,12 +622,12 @@ fn offline_unread_focus_emits_zero_auto_read_effects_and_does_not_spin() {
         let effects = app.reduce(Msg::Refresh, &offline);
         assert!(!has_auto_read(&effects), "{effects:?}");
     }
-    let effects = app.reduce(Msg::Open(idle_key.clone()), &offline);
+    let effects = app.reduce(Msg::Open(idle_key), &offline);
     assert!(
         !has_auto_read(&effects),
         "offline focus must not emit AutoRead: {effects:?}"
     );
-    assert!(!app.workflow.unread_clearing.contains(&idle_key));
+    assert_eq!(app.read_intent, ReadIntent::Fresh);
     for _ in 0..3 {
         let effects = app.reduce(Msg::Refresh, &offline);
         assert!(
@@ -647,18 +647,19 @@ fn failed_auto_read_rpc_does_not_retrigger_on_refresh() {
     );
     let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
     assert!(has_auto_read(&effects), "{effects:?}");
-    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    assert_eq!(app.read_intent, ReadIntent::AutoReadAttempted);
     let _ignored = app.reduce(
         Msg::MetadataUpdated {
-            key: idle_key.clone(),
+            key: idle_key,
             change: MetadataChange::AutoRead,
             result: Err("injected offline failure".into()),
         },
         &fixture.fleet,
     );
     assert!(app.notice.contains("unread: injected offline failure"));
-    assert!(
-        app.workflow.unread_clearing.contains(&idle_key),
+    assert_eq!(
+        app.read_intent,
+        ReadIntent::AutoReadAttempted,
         "failed AutoRead must not clear its clearing guard"
     );
     let effects = app.reduce(Msg::Refresh, &fixture.fleet);
@@ -680,7 +681,7 @@ fn failed_auto_read_guard_clears_on_genuine_tab_switch_and_rearms() {
     );
     let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
     assert!(has_auto_read(&effects), "{effects:?}");
-    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    assert_eq!(app.read_intent, ReadIntent::AutoReadAttempted);
     let _ignored = app.reduce(
         Msg::MetadataUpdated {
             key: idle_key.clone(),
@@ -692,7 +693,7 @@ fn failed_auto_read_guard_clears_on_genuine_tab_switch_and_rearms() {
     let effects = app.reduce(Msg::Refresh, &fixture.fleet);
     assert!(!has_auto_read(&effects), "{effects:?}");
     let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
-    assert!(!app.workflow.unread_clearing.contains(&idle_key));
+    assert_eq!(app.read_intent, ReadIntent::Fresh);
     let effects = app.reduce(Msg::Open(idle_key), &fixture.fleet);
     assert_eq!(
         effects
@@ -711,7 +712,7 @@ fn failed_auto_read_guard_clears_on_genuine_tab_switch_and_rearms() {
 }
 
 #[test]
-fn refresh_prunes_unread_clearing_once_summary_is_read() {
+fn refresh_rearms_after_summary_is_read() {
     let fixture = Fixture::new();
     let idle_key = unread_idle_key(&fixture);
     let mut app = App::new(
@@ -720,12 +721,12 @@ fn refresh_prunes_unread_clearing_once_summary_is_read() {
     );
     let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
     assert!(has_auto_read(&effects), "{effects:?}");
-    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    assert_eq!(app.read_intent, ReadIntent::AutoReadAttempted);
     let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
-    assert!(!app.workflow.unread_clearing.contains(&idle_key));
+    assert_eq!(app.read_intent, ReadIntent::Fresh);
     let effects = app.reduce(Msg::Open(idle_key.clone()), &fixture.fleet);
     assert!(has_auto_read(&effects), "{effects:?}");
-    assert!(app.workflow.unread_clearing.contains(&idle_key));
+    assert_eq!(app.read_intent, ReadIntent::AutoReadAttempted);
     let mut read_fleet = fixture.fleet.clone();
     let env = read_fleet
         .envs
@@ -742,9 +743,10 @@ fn refresh_prunes_unread_clearing_once_summary_is_read() {
     env.workspace_rev = env.workspace.workspace_rev();
     let effects = app.reduce(Msg::Refresh, &read_fleet);
     assert!(!has_auto_read(&effects), "{effects:?}");
-    assert!(
-        !app.workflow.unread_clearing.contains(&idle_key),
-        "Refresh must prune unread_clearing once the summary is read"
+    assert_eq!(
+        app.read_intent,
+        ReadIntent::Fresh,
+        "Refresh must rearm once the summary is read"
     );
 }
 
@@ -754,26 +756,30 @@ fn reselecting_active_or_closing_other_tab_preserves_manual_unread() {
     let _ignored = app.reduce(Msg::Open(fixture.studio_child_key.clone()), &fixture.fleet);
     let _ignored = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
     let _ignored = app.action(Action::ToggleUnread, &fixture.fleet);
-    assert!(
-        app.workflow.manual_unread.contains(&fixture.active_key),
-        "marking unread records manual_unread"
+    assert_eq!(
+        app.read_intent,
+        ReadIntent::ManuallyUnread,
+        "marking unread records manual intent"
     );
     let effects = app.reduce(Msg::Open(fixture.active_key.clone()), &fixture.fleet);
-    assert!(
-        app.workflow.manual_unread.contains(&fixture.active_key),
-        "re-selecting the active tab must preserve manual_unread: {effects:?}"
+    assert_eq!(
+        app.read_intent,
+        ReadIntent::ManuallyUnread,
+        "re-selecting the active tab must preserve manual unread: {effects:?}"
     );
     let _ignored = app.action(Action::CloseOtherTabs, &fixture.fleet);
     assert_eq!(app.active(), Some(&fixture.active_key));
     assert_eq!(app.tabs.len(), 1);
-    assert!(
-        app.workflow.manual_unread.contains(&fixture.active_key),
-        "closing an unrelated tab must preserve manual_unread"
+    assert_eq!(
+        app.read_intent,
+        ReadIntent::ManuallyUnread,
+        "closing an unrelated tab must preserve manual unread"
     );
     let _ignored = app.action(Action::NextTab, &fixture.fleet);
     let _ignored = app.action(Action::PrevTab, &fixture.fleet);
-    assert!(
-        app.workflow.manual_unread.contains(&fixture.active_key),
-        "cycling a single tab must preserve manual_unread"
+    assert_eq!(
+        app.read_intent,
+        ReadIntent::ManuallyUnread,
+        "cycling a single tab must preserve manual unread"
     );
 }
