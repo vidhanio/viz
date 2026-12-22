@@ -2422,3 +2422,60 @@ async fn cancelling_during_initial_reconcile_preserves_the_preamble() {
         "preamble must survive cancelled reconcile: {reply}"
     );
 }
+
+#[tokio::test]
+async fn cancelling_mid_reconcile_never_runs_the_next_turn_on_the_wrong_model() {
+    let gate_dir = tempfile::tempdir().expect("gate tempdir");
+    let gate = gate_dir.path().join("model-reconcile-gate");
+    let started = PathBuf::from(format!("{}.started", gate.display()));
+    let gate_env = format!("VIZ_MOCK_ACP_CONFIG_GATE={}", gate.display());
+    std::fs::write(&gate, "").expect("open config gate for warm turn");
+    let mut harnessed = Harnessed::open(&fixture(&[&gate_env]), |_setup| {}).await;
+    let warm = harnessed
+        .turn_with(
+            "settings",
+            ThreadSettings {
+                model: Some("echo".to_owned()),
+                ..ThreadSettings::default()
+            },
+        )
+        .await;
+    assert!(
+        text(&warm).contains("model=echo"),
+        "warm turn runs on echo: {warm:#?}"
+    );
+
+    std::fs::remove_file(&gate).expect("close config gate");
+    drop(std::fs::remove_file(&started));
+    harnessed.prompt_with(
+        "settings",
+        ThreadSettings {
+            model: Some("deep".to_owned()),
+            ..ThreadSettings::default()
+        },
+    );
+    wait_for(&started).await;
+    harnessed
+        .session
+        .cancel(CancelMode::WhenToolsIdle)
+        .expect("cancel mid-set_config_option");
+    let cancelled = harnessed.finish().await;
+    assert_eq!(end(&cancelled), &TurnEnd::Cancelled);
+
+    let echo = ThreadSettings {
+        model: Some("echo".to_owned()),
+        ..ThreadSettings::default()
+    };
+    harnessed.prompt_with("settings", echo);
+    std::fs::write(&gate, "").expect("release blocked deep mutation");
+    let events = harnessed.finish().await;
+    let reply = text(&events);
+    assert!(
+        reply.contains("model=echo"),
+        "next turn must run on echo: {reply}"
+    );
+    assert!(
+        !reply.contains("model=deep"),
+        "next turn must not run on deep: {reply}"
+    );
+}

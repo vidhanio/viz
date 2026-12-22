@@ -20,7 +20,7 @@ use crate::{
 
 const REQUEST_QUEUE_CAPACITY: usize = 64;
 const OUTGOING_QUEUE_CAPACITY: usize = 256;
-const EOF_DRAIN_GRACE: Duration = Duration::from_millis(100);
+const EOF_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// One RPC request received from a connected client.
 #[derive(Debug)]

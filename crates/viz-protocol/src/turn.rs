@@ -154,11 +154,11 @@ pub struct Usage {
     pub cost_usd: Option<f64>,
 }
 
-const fn sanitize_cost(value: f64) -> f64 {
+const fn sanitize_cost(value: f64) -> Option<f64> {
     if value.is_finite() {
-        value.max(0.0)
+        Some(value.max(0.0))
     } else {
-        0.0
+        None
     }
 }
 
@@ -175,14 +175,18 @@ mod finite_cost {
     where
         S: Serializer,
     {
-        value.map(sanitize_cost).serialize(serializer)
+        value
+            .as_ref()
+            .copied()
+            .and_then(sanitize_cost)
+            .serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Option::<f64>::deserialize(deserializer).map(|value| value.map(sanitize_cost))
+        Option::<f64>::deserialize(deserializer).map(|value| value.and_then(sanitize_cost))
     }
 }
 
@@ -200,14 +204,14 @@ mod tests {
     use super::Usage;
 
     #[test]
-    fn non_finite_usage_cost_serializes_as_a_number() {
+    fn non_finite_usage_cost_serializes_as_none() {
         let usage = Usage {
             cost_usd: Some(f64::NAN),
             ..Usage::default()
         };
         let json = serde_json::to_string(&usage).expect("finite JSON");
-        assert!(json.contains("\"cost_usd\":0.0"), "{json}");
+        assert!(json.contains("\"cost_usd\":null"), "{json}");
         let decoded: Usage = serde_json::from_str(&json).expect("round-trip");
-        assert_eq!(decoded.cost_usd, Some(0.0));
+        assert_eq!(decoded.cost_usd, None);
     }
 }

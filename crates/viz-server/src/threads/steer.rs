@@ -1,6 +1,8 @@
 //! Pending-steer claim and failure handling.
 
-use viz_protocol::{NoticeLevel, ThreadEvent, ThreadSettings, TurnStatus};
+use viz_protocol::{
+    NoticeLevel, ThreadEvent, ThreadSettings, TurnOutcome, TurnStatus, WaitOutcome,
+};
 
 use super::{
     Actor,
@@ -37,6 +39,7 @@ impl Actor {
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
                 self.fail_pending_steer(&pending, message.clone());
+                self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 drop(harness);
                 self.terminal_failure(message);
                 return;
@@ -50,6 +53,7 @@ impl Actor {
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
                 self.fail_pending_steer(&pending, message.clone());
+                self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 self.emit(ThreadEvent::Notice {
                     level: NoticeLevel::Error,
                     message,
@@ -96,17 +100,33 @@ impl Actor {
                         | Err(_) => cancelled_outcome(),
                     };
                     self.waiters.resolve_turn(&turn_id, &outcome);
+                    match outcome {
+                        WaitOutcome::Completed {
+                            status,
+                            answer,
+                            error,
+                        } => self.publish_child_finished(status, answer, error),
+                        WaitOutcome::WaitingQuestion { .. } | WaitOutcome::Timeout => {
+                            self.publish_child_finished(
+                                TurnOutcome::Failed,
+                                None,
+                                Some("pending steer turn did not finish".to_owned()),
+                            );
+                        }
+                    }
                     self.finish_pending_failure(harness).await;
                 }
             }
             Err(StoreError::Conflict(message)) => {
                 tracing::debug!(%message, thread = %self.thread_id, "pending steer conflicted");
                 self.resolve_discarded(turn_id, cancelled_outcome());
+                self.publish_child_finished(TurnOutcome::Failed, None, Some(message));
                 self.finish_pending_failure(harness).await;
             }
             Err(error) => {
                 let message = format!("could not start steer turn: {error}");
                 self.resolve_discarded(turn_id, failed_outcome(message.clone()));
+                self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 drop(harness);
                 self.terminal_failure(message);
             }
@@ -142,6 +162,23 @@ impl Actor {
         }
     }
 
+    pub(super) fn publish_child_finished(
+        &self,
+        outcome: TurnOutcome,
+        answer: Option<String>,
+        error: Option<String>,
+    ) {
+        if self.child && !self.cancel.is_cancelled() {
+            self.bus
+                .publish(super::ThreadLifecycleEvent::ChildFinished {
+                    child_thread_id: self.thread_id.clone(),
+                    outcome,
+                    answer,
+                    error,
+                });
+        }
+    }
+
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "&mut keeps the actor future Send without requiring Actor to be Sync"
@@ -149,40 +186,37 @@ impl Actor {
     pub(super) async fn merge_undispatched_prompt(
         &mut self,
         turn: &ActiveTurn,
-        mut pending: PendingSteer,
-    ) -> PendingSteer {
+        pending: &mut PendingSteer,
+    ) -> Result<(), StoreError> {
         let prompt = &turn.started.summary.prompt;
+        let first = if prompt.attachments.is_empty() {
+            None
+        } else {
+            Some(
+                self.store
+                    .attachments(self.thread_id.clone(), &prompt.attachments)
+                    .await?,
+            )
+        };
         if pending.text.is_empty() {
-            pending.text = prompt.text.clone();
+            pending.text.clone_from(&prompt.text);
         } else if !prompt.text.is_empty() {
             pending.text = format!("{}\n\n{}", prompt.text, pending.text);
         }
-        if !prompt.attachments.is_empty() {
-            match self
-                .store
-                .attachments(self.thread_id.clone(), &prompt.attachments)
-                .await
-            {
-                Ok(first) => {
-                    let mut merged = first;
-                    let missing: Vec<_> = pending
-                        .attachments
-                        .into_iter()
-                        .filter(|attachment| {
-                            !merged
-                                .iter()
-                                .any(|existing| existing.digest == attachment.digest)
-                        })
-                        .collect();
-                    merged.extend(missing);
-                    pending.attachments = merged;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "loading attachments for merged steer prompt");
-                }
-            }
+        if let Some(first) = first {
+            let mut merged = first;
+            let missing: Vec<_> = std::mem::take(&mut pending.attachments)
+                .into_iter()
+                .filter(|attachment| {
+                    !merged
+                        .iter()
+                        .any(|existing| existing.digest == attachment.digest)
+                })
+                .collect();
+            merged.extend(missing);
+            pending.attachments = merged;
         }
-        pending
+        Ok(())
     }
 }
 

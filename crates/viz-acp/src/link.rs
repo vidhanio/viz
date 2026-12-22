@@ -1,5 +1,10 @@
 //! Reported session facts and the live ACP connection link.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use agent_client_protocol::{
     Agent, JsonRpcRequest,
     v1::{
@@ -70,13 +75,51 @@ impl CallFailure {
 pub struct Reported {
     options: watch::Sender<Option<Vec<SessionConfigOption>>>,
     modes: watch::Sender<Option<SessionModeState>>,
+    in_flight: watch::Sender<usize>,
+    unconfirmed: Arc<AtomicBool>,
 }
 impl Reported {
     pub fn new() -> Self {
         Self {
             options: watch::Sender::new(None),
             modes: watch::Sender::new(None),
+            in_flight: watch::Sender::new(0),
+            unconfirmed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn begin_call(&self) {
+        self.in_flight
+            .send_modify(|count| *count = count.saturating_add(1));
+    }
+
+    fn end_call(&self) {
+        self.in_flight
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+
+    async fn wait_idle(&self) {
+        let mut receiver = self.in_flight.subscribe();
+        loop {
+            if *receiver.borrow_and_update() == 0 {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn mark_unconfirmed(&self) {
+        self.unconfirmed.store(true, Ordering::Release);
+    }
+
+    fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed.load(Ordering::Acquire)
+    }
+
+    fn confirm(&self) {
+        self.unconfirmed.store(false, Ordering::Release);
     }
 
     fn observe(&self, options: &[SessionConfigOption]) {
@@ -142,15 +185,19 @@ impl Link {
     {
         let (sender, receiver) = oneshot::channel();
         let inbox = self.inbox.clone();
+        let reported = self.reported.clone();
+        self.reported.begin_call();
         if let Err(error) = self
             .connection
             .prepare_request(request)
             .on_receiving_result(async move |result| {
                 report(&result, &inbox);
+                reported.end_call();
                 let _abandoned = sender.send(result);
                 Ok(())
             })
         {
+            self.reported.end_call();
             return Err(CallFailure::from_acp(error));
         }
         match receiver.await {
@@ -170,20 +217,26 @@ impl Link {
         id: &SessionId,
         settings: &ThreadSettings,
     ) -> Result<(), ReconcileError> {
+        self.reported.wait_idle().await;
+        let force = self.reported.is_unconfirmed();
         self.reject_reserved_options(settings)?;
         if let Some(model) = settings.model.as_deref() {
-            self.reconcile_select(id, "model", model, model_option)
+            self.reconcile_select(id, "model", model, model_option, force)
                 .await?;
         }
         if let Some(thinking) = settings.thinking.as_deref() {
-            self.reconcile_select(id, "thinking", thinking, thinking_option)
+            self.reconcile_select(id, "thinking", thinking, thinking_option, force)
                 .await?;
         }
         for (option_id, value) in &settings.options {
-            self.reconcile_option(id, option_id, value).await?;
+            self.reconcile_option(id, option_id, value, force).await?;
         }
         self.reconcile_full_access(id).await?;
-        self.verify_reconciled(settings)
+        let result = self.verify_reconciled(settings);
+        if result.is_ok() {
+            self.reported.confirm();
+        }
+        result
     }
 
     fn reject_reserved_options(&self, settings: &ThreadSettings) -> Result<(), ReconcileError> {
@@ -299,12 +352,17 @@ impl Link {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reconcile selection carries the session, field finder, and retry force flag"
+    )]
     async fn reconcile_select(
         &self,
         id: &SessionId,
         field: &str,
         value: &str,
         find: SelectFinder,
+        force: bool,
     ) -> Result<(), ReconcileError> {
         let options = self.reported.latest().unwrap_or_default();
         let option = find(&options).ok_or_else(|| ReconcileError::Missing {
@@ -318,7 +376,7 @@ impl Link {
                 offered: Vec::new(),
             });
         };
-        if current != value {
+        if force || current != value {
             if !choices.iter().any(|choice| choice == value) {
                 return Err(ReconcileError::Unsupported {
                     field: field.to_owned(),
@@ -347,6 +405,7 @@ impl Link {
         id: &SessionId,
         option_id: &str,
         desired: &OptionValue,
+        force: bool,
     ) -> Result<(), ReconcileError> {
         if is_reserved_option_id(option_id) {
             return Err(ReconcileError::ForbiddenOption {
@@ -378,7 +437,7 @@ impl Link {
                         offered: Vec::new(),
                     });
                 };
-                if current != *value {
+                if force || current != *value {
                     if !choices.iter().any(|choice| choice == value) {
                         return Err(ReconcileError::Unsupported {
                             field,
@@ -414,7 +473,7 @@ impl Link {
                         offered: Vec::new(),
                     });
                 };
-                if current != *value {
+                if force || current != *value {
                     let request = boolean_request(id, option, *value);
                     self.apply(Selection::Option(request))
                         .await

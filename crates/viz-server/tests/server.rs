@@ -7,16 +7,18 @@ use std::{
     os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use viz_protocol::{
     AttachmentData, AttachmentInput, EntryCursor, ErrorCode, FileContent, FileEntry, FileEntryKind,
     GitBranch, GitTarget, GitWorktree, HarnessCapabilities, HarnessProbeState, Hello, OptionValue,
     PROTOCOL_VERSION, Patch, Request, Response, RpcError, SearchHit, SendOutcome, ThreadDeleted,
-    ThreadDetail, ThreadId, ThreadSettings, Timer, TurnSummary, WaitOutcome, WorkspaceSnapshot,
-    methods,
+    ThreadDetail, ThreadId, ThreadSettings, Timer, TurnSummary, WaitOutcome, WireMessage,
+    WorkspaceSnapshot, methods,
 };
 use viz_rpc::{Client, Error as RpcClientError};
 use viz_server::{ServeError, Server};
@@ -446,9 +448,9 @@ async fn thread_update_move_steer_stop_and_delete() {
     )
     .await;
     let tool_open = PathBuf::from(format!("{}.tool_open", gate.display()));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !tool_open.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -490,7 +492,7 @@ async fn thread_update_move_steer_stop_and_delete() {
         }),
     );
     let stop = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         rpc_ok(
             &client,
             Request::ThreadStop(methods::ThreadStop {
@@ -935,9 +937,9 @@ async fn second_daemon_same_state_fails_and_preserves_running_turn() {
     )
     .await;
     let started = PathBuf::from(format!("{}.started", hold.display()));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !started.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1138,4 +1140,72 @@ async fn shutdown_preserves_replaced_socket_path() {
         fs::read_to_string(&sandbox.socket).expect("replacement survives"),
         "replacement"
     );
+}
+
+async fn write_wire(
+    stream: &mut tokio::net::UnixStream,
+    message: &WireMessage,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = viz_rpc::encode_message(message)?;
+    let length = u32::try_from(payload.len())?;
+    stream.write_all(&length.to_be_bytes()).await?;
+    stream.write_all(&payload).await?;
+    Ok(())
+}
+
+async fn read_wire(
+    stream: &mut tokio::net::UnixStream,
+) -> Result<WireMessage, Box<dyn std::error::Error>> {
+    let mut length = [0_u8; 4];
+    stream.read_exact(&mut length).await?;
+    let length = u32::from_be_bytes(length) as usize;
+    let mut payload = vec![0_u8; length];
+    stream.read_exact(&mut payload).await?;
+    Ok(viz_rpc::decode_message(&payload)?)
+}
+
+#[tokio::test]
+async fn client_half_close_receives_every_queued_reply() -> Result<(), Box<dyn std::error::Error>> {
+    let sandbox = Sandbox::new();
+    let (server, _client) = sandbox.start().await;
+    let mut stream = tokio::net::UnixStream::connect(&sandbox.socket).await?;
+    write_wire(
+        &mut stream,
+        &WireMessage::Request {
+            id: 0,
+            request: Request::Hello(methods::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            }),
+        },
+    )
+    .await?;
+    for id in 1..100 {
+        write_wire(
+            &mut stream,
+            &WireMessage::Request {
+                id,
+                request: Request::WorkspaceSnapshot(methods::WorkspaceSnapshot),
+            },
+        )
+        .await?;
+    }
+    stream.shutdown().await?;
+    let mut ids = Vec::new();
+    for _ in 0..100 {
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_wire(&mut stream)).await??;
+        let WireMessage::Response { id, result } = frame else {
+            panic!("expected response frame, got {frame:?}");
+        };
+        if let Err(error) = result {
+            assert!(
+                error.code == ErrorCode::Unavailable,
+                "response {id} failed unexpectedly: {error:?}"
+            );
+        }
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, (0..100).collect::<Vec<_>>());
+    server.shutdown().await;
+    Ok(())
 }

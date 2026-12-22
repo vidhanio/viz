@@ -585,8 +585,10 @@ fn observe_live_entry(
             }
             if HarnessOption::find_thinking_option(options).is_some() {
                 let knowledge = thinking_from_options(options);
-                let _previous = entry.info.model_thinking.insert(model.clone(), knowledge);
-                let _removed = entry.model_default_probed.remove(&model);
+                if entry.info.model_thinking.get(&model) != Some(&knowledge) {
+                    let _previous = entry.info.model_thinking.insert(model.clone(), knowledge);
+                    let _removed = entry.model_default_probed.remove(&model);
+                }
             }
         }
         if entry.info.options.is_empty() {

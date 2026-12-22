@@ -608,11 +608,23 @@ impl Actor {
         closed: bool,
     ) {
         drop(std::mem::take(&mut turn.withdrawn_questions));
-        if matches!(&end, TurnEnd::Cancelled)
-            && !turn.dispatched
-            && let Some(queued) = pending.take()
-        {
-            pending = Some(self.merge_undispatched_prompt(&turn, queued).await);
+        if matches!(&end, TurnEnd::Cancelled) && !turn.dispatched {
+            let merge_error = if let Some(queued) = pending.as_mut() {
+                self.merge_undispatched_prompt(&turn, queued).await.err()
+            } else {
+                None
+            };
+            if let Some(error) = merge_error {
+                let message = format!("could not merge undispatched prompt: {error}");
+                if let Some(queued) = pending.take() {
+                    self.fail_pending_steer(&queued, message.clone());
+                }
+                self.emit(viz_protocol::ThreadEvent::Notice {
+                    level: NoticeLevel::Error,
+                    message: message.clone(),
+                });
+                self.publish_child_finished(TurnOutcome::Failed, None, Some(message));
+            }
         }
         let completion = match &end {
             TurnEnd::Completed => TurnCompletion::Completed,
@@ -658,14 +670,9 @@ impl Actor {
                         reply_to,
                         settled,
                     });
-                if self.child && !self.cancel.is_cancelled() && pending.is_none() {
-                    self.bus
-                        .publish(super::events::ThreadLifecycleEvent::ChildFinished {
-                            child_thread_id: self.thread_id.clone(),
-                            outcome,
-                            answer: answer.clone(),
-                            error: summary.error.clone(),
-                        });
+                let steered_cancellation = pending.is_some() && outcome == TurnOutcome::Cancelled;
+                if !steered_cancellation {
+                    self.publish_child_finished(outcome, answer.clone(), summary.error.clone());
                 }
                 if closed {
                     self.emit_live(Some(Vec::new()), Some(Vec::new()));
@@ -703,6 +710,7 @@ impl Actor {
                 if let Some(pending) = pending {
                     self.fail_pending_steer(&pending, message.clone());
                 }
+                self.publish_child_finished(TurnOutcome::Failed, None, Some(message.clone()));
                 self.options.clear();
                 self.slash_commands.clear();
                 self.terminal_failure(message);

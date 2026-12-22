@@ -502,6 +502,7 @@ impl Session {
             };
             match reconciled {
                 None => {
+                    link.reported.mark_unconfirmed();
                     let cancelled = PromptResponse::new(StopReason::Cancelled);
                     link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
                     return;
@@ -509,6 +510,7 @@ impl Session {
                 Some(Ok(())) => {}
                 Some(Err(error)) => {
                     if turn.is_cancelled() {
+                        link.reported.mark_unconfirmed();
                         let cancelled = PromptResponse::new(StopReason::Cancelled);
                         link.inbox.send(Inbound::TurnDone(Ok(cancelled)));
                     } else if matches!(error, crate::ReconcileError::TransportClosed) {

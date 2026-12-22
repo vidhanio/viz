@@ -876,3 +876,124 @@ async fn existing_bot_home_is_kept_when_declaration_is_unavailable() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn steered_child_failure_notifies_parent_with_failed_task_result() {
+    let daemon = Daemon::new(&echo_harness(""));
+    let needs_auth = common::secret_file(&daemon.root.join("child-needs-auth.secret"), "0");
+    let env = format!(
+        "[server.harnesses.echo.env]\n{}",
+        common::harness_env(&[("VIZ_MOCK_ACP_NEEDS_AUTH", &needs_auth)])
+    );
+    daemon.write_config(&format!(
+        "{}[bots.keeper]\nharness = \"echo\"\n{}",
+        echo_harness(""),
+        env
+    ));
+    let (server, client) = daemon.start().await;
+    let home = home_thread(&client, "keeper").await;
+    let gate = daemon.root.join("child-steer-failure-gate");
+    let gate_text = gate.display().to_string();
+    let Response::Child(child) = rpc_ok(
+        &client,
+        Request::AgentSpawn(methods::AgentSpawn {
+            parent_id: home.clone(),
+            prompt: format!("steer-tool {gate_text}"),
+            title: Some("Steered Child".to_owned()),
+            env: None,
+            worktree: WorktreeMode::Inherit,
+            harness: Some("echo".to_owned()),
+            settings: ThreadSettings::default(),
+            dedup_key: None,
+        }),
+    )
+    .await
+    else {
+        panic!("expected child");
+    };
+    let child_id = child.child.thread_id;
+    wait_until(Duration::from_secs(10), || {
+        let client = client.clone();
+        let child_id = child_id.clone();
+        async move {
+            entries(&client, &child_id).await.iter().any(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Tool(call)
+                        if call.title == "Steer tool" && call.status == ToolStatus::Running
+                )
+            })
+        }
+    })
+    .await;
+
+    let steer_id = TurnId::new();
+    let steering = call(
+        &client,
+        methods::ThreadSend {
+            id: child_id.clone(),
+            text: "pending child steer".to_owned(),
+            attachments: Vec::new(),
+            turn_id: Some(steer_id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        steering,
+        SendOutcome::Steering {
+            turn_id: steer_id.clone()
+        }
+    );
+    fs::write(&needs_auth, "1").expect("require auth");
+    rpc_ok(
+        &client,
+        Request::HarnessesRefresh(methods::HarnessesRefresh),
+    )
+    .await;
+    fs::write(&gate, "go").expect("release child tool");
+    let steer_outcome = wait_turn(&client, &child_id, &steer_id, 20_000).await;
+    assert!(
+        matches!(
+            &steer_outcome,
+            WaitOutcome::Completed {
+                status: TurnOutcome::Failed,
+                error: Some(message),
+                ..
+            } if message.contains("authentication")
+        ),
+        "pending child steer fails visibly: {steer_outcome:?}"
+    );
+
+    wait_until(Duration::from_secs(10), || {
+        let client = client.clone();
+        let home = home.clone();
+        async move {
+            entries(&client, &home)
+                .await
+                .iter()
+                .any(|entry| matches!(&entry.data, EntryData::TaskResult { .. }))
+        }
+    })
+    .await;
+    let parent_entries = entries(&client, &home).await;
+    let result = parent_entries
+        .iter()
+        .find_map(|entry| match &entry.data {
+            EntryData::TaskResult {
+                title,
+                status,
+                summary,
+                ..
+            } => Some((title.clone(), *status, summary.clone())),
+            _ => None,
+        })
+        .expect("parent records the failed child result");
+    assert_eq!(result.0, "Steered Child");
+    assert_eq!(result.1, TurnOutcome::Failed);
+    assert!(
+        result.2.contains("authentication"),
+        "failed steer summary reaches the parent: {}",
+        result.2
+    );
+    server.shutdown().await;
+}

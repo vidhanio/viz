@@ -373,6 +373,52 @@ fn partial_model_only_live_update_preserves_thinking_knowledge() {
 }
 
 #[test]
+fn repeated_live_options_keep_the_default_thinking_probed_marker() {
+    let choice = |value: &str| OptionChoice {
+        value: value.to_owned(),
+        name: value.to_owned(),
+        description: None,
+        group: None,
+    };
+    let mut entry = make_entry(HarnessProbeState::Ready);
+    entry.default_model = Some("deep".to_owned());
+    let _ = entry.info.model_thinking.insert(
+        "deep".to_owned(),
+        Knowledge::Known(vec![choice("low"), choice("high")]),
+    );
+    let _inserted = entry.model_default_probed.insert("deep".to_owned());
+    let live = vec![
+        HarnessOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some(OptionCategory::Model),
+            kind: OptionKind::Select {
+                value: "deep".into(),
+                choices: vec![choice("echo"), choice("deep")],
+            },
+        },
+        HarnessOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            description: None,
+            category: Some(OptionCategory::ThoughtLevel),
+            kind: OptionKind::Select {
+                value: "low".into(),
+                choices: vec![choice("low"), choice("high")],
+            },
+        },
+    ];
+    let _first = observe_live_entry(&mut entry, Some(&live), None);
+    let _second = observe_live_entry(&mut entry, Some(&live), None);
+    assert!(
+        entry.model_default_probed.contains("deep"),
+        "unchanged live thinking choices must not clear the probed marker: {:?}",
+        entry.model_default_probed
+    );
+}
+
+#[test]
 fn unadvertised_default_thinking_is_not_rediscovered_forever() {
     let choice = |value: &str| OptionChoice {
         value: value.to_owned(),

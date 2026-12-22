@@ -3,7 +3,8 @@
 //! Git owns worktree registration and branch checkout. This module owns the
 //! directory layout, worktree creation and removal, and the shallow
 //! empty-directory sweep. A thread owns a worktree only through its `worktree`
-//! field; plain launches and moves cannot acquire paths under the root.
+//! field; plain launches inherit or adopt unowned managed checkouts, while
+//! moves cannot acquire paths under the root.
 
 use std::path::{Path, PathBuf};
 
@@ -79,7 +80,9 @@ impl ManagedWorktrees {
     ///
     /// An existing local branch is checked out when it is free; otherwise a
     /// new branch is created from `HEAD`. The worktree lives at
-    /// `<root>/<repo-slug>/<branch-slug>`.
+    /// `<root>/<repo-slug>-<repo-hash>/<branch-slug>-<branch-hash>`, where the
+    /// repository root and original branch are hashed to disambiguate shared
+    /// basenames and long or punctuation-only branch differences.
     ///
     /// # Errors
     /// Returns an error when `cwd` is outside a Git repository, the branch is

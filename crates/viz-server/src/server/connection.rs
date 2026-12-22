@@ -1,6 +1,6 @@
 //! Per-connection request owner, thread subscriptions, and event forwarding.
 
-use std::{collections::BTreeMap, ops::ControlFlow, pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, ops::ControlFlow, pin::Pin, sync::Arc, time::Duration};
 
 use futures_util::{
     StreamExt as _,
@@ -27,6 +27,8 @@ use crate::{
     api::Rpc,
     threads::{Revisioned, Subscription},
 };
+
+const CONNECTION_FLUSH_GRACE: Duration = Duration::from_secs(3);
 
 pub(super) async fn serve_connection<S>(
     stream: S,
@@ -57,8 +59,18 @@ pub(super) async fn serve_connection<S>(
     tokio::select! {
         () = cancel.cancelled() => {}
         () = &mut driver => {}
-        () = owner.run(rpc, owner_cancel) => {}
+        exit = owner.run(rpc, owner_cancel) => {
+            if matches!(exit, OwnerExit::Drained) {
+                let _flushed =
+                    tokio::time::timeout(CONNECTION_FLUSH_GRACE, &mut driver).await;
+            }
+        }
     }
+}
+
+enum OwnerExit {
+    Drained,
+    Closed,
 }
 
 enum Admission {
@@ -200,21 +212,24 @@ impl ConnectionOwner {
         clippy::too_many_lines,
         reason = "one connection loop multiplexes requests, workspace events, thread feeds, and waits"
     )]
-    async fn run(mut self, rpc: Arc<Rpc>, cancel: CancellationToken) {
+    async fn run(mut self, rpc: Arc<Rpc>, cancel: CancellationToken) -> OwnerExit {
         loop {
             tokio::select! {
-                () = cancel.cancelled() => return,
+                () = cancel.cancelled() => return OwnerExit::Closed,
                 incoming = self.requests.recv() => {
-                    let Some(incoming) = incoming else { return };
+                    let Some(incoming) = incoming else {
+                        self.drain_after_eof(&cancel).await;
+                        return OwnerExit::Drained;
+                    };
                     if self.handle(incoming, Arc::clone(&rpc)).await.is_break() {
-                        return;
+                        return OwnerExit::Closed;
                     }
                 }
                 Some(wake) = self.threads.next(), if !self.threads.is_empty() => {
                     match wake {
                         ThreadFeedWake::Event(event) => {
                             if self.events.send(*event).await.is_err() {
-                                return;
+                                return OwnerExit::Closed;
                             }
                         }
                         ThreadFeedWake::Closed {
@@ -233,7 +248,7 @@ impl ConnectionOwner {
                             if self.events.send(Event::WorkspaceInvalidated).await.is_err()
                                 || self.events.send(gap).await.is_err()
                             {
-                                return;
+                                return OwnerExit::Closed;
                             }
                         }
                     }
@@ -242,13 +257,13 @@ impl ConnectionOwner {
                     let event = match received {
                         Some(Ok(event)) => event,
                         Some(Err(_lagged)) => Event::WorkspaceInvalidated,
-                        None => return,
+                        None => return OwnerExit::Closed,
                     };
                     if let Event::ThreadRemoved { id } = &event {
                         self.threads.cancel_subscribe(id);
                     }
                     if self.events.send(event).await.is_err() {
-                        return;
+                        return OwnerExit::Closed;
                     }
                 }
                 Some(result) = self.inflight.join_next(), if !self.inflight.is_empty() => {
@@ -263,7 +278,7 @@ impl ConnectionOwner {
                 }
                 Some(done) = self.subscription_done.recv() => {
                     if self.finish_subscribe(done).await.is_break() {
-                        return;
+                        return OwnerExit::Closed;
                     }
                 }
                 Some(result) = self.subscribe_tasks.join_next(), if !self.subscribe_tasks.is_empty() => {
@@ -271,6 +286,42 @@ impl ConnectionOwner {
                         tracing::warn!("subscription task failed");
                     }
                 }
+            }
+        }
+    }
+
+    async fn drain_after_eof(&mut self, cancel: &CancellationToken) {
+        self.waits.abort_all();
+        while self.waits.join_next().await.is_some() {}
+        loop {
+            if self.inflight.is_empty()
+                && self.subscribe_tasks.is_empty()
+                && self.subscription_done.is_empty()
+            {
+                break;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                Some(result) = self.inflight.join_next(), if !self.inflight.is_empty() => {
+                    if result.is_err() {
+                        tracing::warn!("ordinary RPC task failed");
+                    }
+                }
+                Some(result) = self.subscribe_tasks.join_next(), if !self.subscribe_tasks.is_empty() => {
+                    if result.is_err() {
+                        tracing::warn!("subscription task failed");
+                    }
+                }
+                Some(done) = self.subscription_done.recv() => {
+                    if self.finish_subscribe(done).await.is_break() {
+                        break;
+                    }
+                }
+            }
+        }
+        while let Ok(done) = self.subscription_done.try_recv() {
+            if self.finish_subscribe(done).await.is_break() {
+                break;
             }
         }
     }

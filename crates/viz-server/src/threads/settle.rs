@@ -31,7 +31,7 @@ impl Actor {
             }
         };
         if let Some((pending, harness)) = deferred {
-            self.start_pending(pending, harness).await;
+            Box::pin(self.start_pending(pending, harness)).await;
             return;
         }
         self.maybe_start_child_wakeup().await;
