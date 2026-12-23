@@ -157,6 +157,9 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     }
 }
 
+/// How strongly changed lines take the colour of what happened to them, out of 255.
+priv const PATCH_TINT: u8 = 45
+
 priv fn paint_line(mut v: tui.View<Msg>, line: Line) {
     let meaning: ui.tokens.Ink = match line.ink {
         .Body | .Prompt => .Text
@@ -165,8 +168,15 @@ priv fn paint_line(mut v: tui.View<Msg>, line: Line) {
         .Bad => .Danger
         .Good => .Ok
         .Question => .Accent
+        .Kept => .Quiet
+        .Added | .Removed => .Text
     }
-    let background = if line.ink == .Prompt || line.ink == .From { v.theme.raised } else { v.theme.base }
+    let background = match line.ink {
+        .Prompt | .From => v.theme.raised
+        .Added => tui.Color.tint(v.theme.base, ink(v, .Ok), PATCH_TINT)
+        .Removed => tui.Color.tint(v.theme.base, ink(v, .Danger), PATCH_TINT)
+        _ => v.theme.base
+    }
     v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2), background: background) { v =>
         if line.spans.is_empty() {
             label(mut v, line.text, meaning, line.ink == .Question)

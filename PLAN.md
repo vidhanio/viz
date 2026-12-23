@@ -124,8 +124,10 @@ threads by repository, model, effort, mode and harness switching with a handoff.
 
 1. **Keys and editor.** Done. Recent models moved to step 6.
 2. **Checkpoints and Git.** A hidden checkpoint around every turn and tool call, so any tool's edits show as an inline diff.
-   Diffs by turn and thread, line comments to the agent, rewind, commit, merge, clean up. No GitHub yet. The handoff then
-   lists commands and changed files.
+   *Done.* Next: diffs by turn and thread, line comments to the agent, rewind, commit, merge, clean up. No GitHub yet. The
+   handoff then lists commands and changed files.
+   Rewind puts back only the files the undone turns touched, each to how it was before the first of them, after taking a
+   snapshot to undo the rewind with. Everyone else's edits stay.
 3. **Orchestration in the CLI.** Presets (`viz new --as flash`), a setup command for new worktrees, several children at once,
    `viz wait` for any or all, only the final answer, stopping a whole tree, limits on depth and number. Starting children
    from the TUI, moving between parent and child, what needs you, cost per tree. Parents wait; nothing notifies them.
@@ -143,7 +145,7 @@ one namespace per service, configured per bot; Discord is required.
 
 2026-12-23: permissions are always granted. Busy threads are steered, not queued. The CLI does everything, without MCP. Parents
 run `viz wait`; children never notify them. Tool calls fold, they don't hide. Herdr is told by the TUI, not the daemon. No
-desktop notifications. Threads and bots move between harnesses. Colours are Base16 throughout. GitHub waits; Git doesn't.
+desktop notifications. Snapshots learn from T3 Code, opencode, Cline and Zed. Threads and bots move between harnesses. Colours are Base16 throughout. GitHub waits; Git doesn't.
 
 ## Toolchain
 

@@ -70,6 +70,12 @@ once  "a busy thread refuses a prompt"           refused send "$a" "me too"
 send "$a" "after" true >/dev/null
 check "interrupting cancels, then runs"          is "completed cancelled completed" statuses "$a"
 check "a resumed session's history isn't repeated" is 0 sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"open\",\"thread\":$a}' http://viz/ask | grep -c 'replayed history'"
+git init -q "$dir/repo"; p=$(ask "{\"do\":\"create\",\"dir\":\"$dir/repo\",\"title\":\"files\"}" | jq .thread)
+changes() { open "$1" | jq -c '[.turns[].entries[].changes[]?.files[] | [.path, .added, .removed]]'; }
+send "$p" "run printf '1\n2\n' > made" >/dev/null
+check "a script's edits are seen"                is '[["made",2,0]]' changes "$p"
+send "$p" "run rm made" >/dev/null
+check "and so is what it deletes"                is '[["made",2,0],["made",0,2]]' changes "$p"
 m=$("$viz" new "models")
 "$viz" send "$m" "good morning"
 check "a harness says what it offers"            has $'model\tsmall\tsmall large' "$viz" settings "$m"

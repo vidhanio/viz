@@ -1,0 +1,56 @@
+/// Changes to files, shown where they happened.
+namespace viz.screen
+
+/// Lines of one change shown before the rest is only counted. Details show them all.
+priv const PATCH_ROWS: u64 = 40
+
+/// Numbers up to 9999, a sign and the space around them.
+priv const GUTTER: u64 = 9
+
+fn Timeline.change(mut t: Timeline, change: viz.change.Change, details: bool) {
+    let shown = if change.patch.is_empty() { Vec.new<str>() } else { viz.change.worth_showing(change.files) }
+    let limit = if details { std.u64.MAX } else { PATCH_ROWS }
+    let bytes: [u8] = change.patch
+    let rows = diff.patch_rows(bytes)
+    let (file, drawn, hunks): (u64, u64, u64) = (0, 0, 0)
+    while rows.next() is .Some(row) {
+        match row {
+            // Git lists files in one order everywhere, so the patch follows the list.
+            .Meta { text, .. } if std.text.from_utf8_lossy(text.slice(bytes)).starts_with("diff --git ") => {
+                if file < shown.len() { t.file(change.files, shown[file]) }
+                file += 1
+                hunks = 0
+            }
+            .HunkHeader { .. } => {
+                if hunks > 0 && drawn < limit { t.row("", "⋮", "", .Kept) }
+                hunks += 1
+            }
+            .Context { new_line, text, .. } => { drawn += 1; if drawn <= limit { t.row("$new_line", " ", std.text.from_utf8_lossy(text.slice(bytes)), .Kept) } }
+            .Add { new_line, text, .. } => { drawn += 1; if drawn <= limit { t.row("$new_line", "+", std.text.from_utf8_lossy(text.slice(bytes)), .Added) } }
+            .Delete { old_line, text, .. } => { drawn += 1; if drawn <= limit { t.row("$old_line", "-", std.text.from_utf8_lossy(text.slice(bytes)), .Removed) } }
+            _ => {}
+        }
+    }
+    if drawn > limit { t.write("   … ${drawn - limit} more lines  ·  /details", .Kept) }
+    for one in change.files { if !shown.contains(one.path) { t.file(change.files, one.path) } }
+}
+
+priv fn Timeline.file(mut t: Timeline, files: [viz.change.File], path: str) {
+    for one in files { if one.path == path { t.write("   ${viz.change.describe([one.clone()])}", .Aside) } }
+}
+
+/// One line of a file, with what doesn't fit carried under it.
+priv fn Timeline.row(mut t: Timeline, number: str, sign: str, text: str, ink: Ink) {
+    let width = std.num.max(8u64, std.u64.saturating_sub(t.width, 4 + GUTTER))
+    let line = std.text.replace(terminal.sanitize(std.text.replace(text, "\t", "    ")), "\n", "")
+    let start = "${" ".repeat(std.u64.saturating_sub(GUTTER - 3, number.len()))}$number $sign "
+    if line.is_empty() { t.lines.push(Line { text: start, ink }); return }
+    let under = " ".repeat(GUTTER)
+    let pos = 0u64
+    while pos < line.len() {
+        let part = ui.tokens.wrap_break(line, pos, line.len(), width)
+        let gutter: view str = if pos == 0 { start } else { under }
+        t.lines.push(Line { text: "$gutter${line[pos..part.end]}", ink })
+        pos = part.next
+    }
+}

@@ -1,0 +1,85 @@
+/// What happened to files between two moments, whoever changed them and however.
+namespace viz.change
+
+/// One file. A binary one has no lines to count.
+@derive(Eq, Show, std.Json)
+pub struct File {
+    pub path: str
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub binary: bool = false
+}
+
+/// `patch` is a unified diff of the files small enough to show, so a file can be listed without being in it.
+@derive(Eq, Show, std.Json)
+pub struct Change { pub files: Vec<File>, pub patch: str }
+
+/// Git's list wasn't `--numstat -z`.
+@derive(Copy, Eq, Show)
+pub struct NotAList {}
+
+/// A patch stops growing before a file that would take it past this many changed lines.
+priv const LINES_SHOWN: u64 = 1_500
+priv const FILES_SHOWN: u64 = 100
+
+/// Reads what `git diff --numstat -z --no-renames` prints.
+pub fn parse_files(raw: str) -> Vec<File> fails { NotAList } {
+    let files: Vec<File> = []
+    for record in std.text.split(raw, "\0") {
+        if record.is_empty() { continue }
+        let one = std.text.find(record, "\t") ?? fail NotAList {}
+        let two = std.text.find(record[one + 1..], "\t") ?? fail NotAList {}
+        let path = record[one + two + 2..]
+        if path.is_empty() { fail NotAList {} }
+        files.push(if record.starts_with("-\t-\t") { File { path: path.clone(), binary: true } } else {
+            File { path: path.clone(), added: count(record[0..one])?, removed: count(record[one + 1..one + 1 + two])? }
+        })
+    }
+    files
+}
+
+priv fn count(text: str) -> u64 fails { NotAList } {
+    try { std.num.parse_u64(text)? } catch { _ => fail NotAList {} }
+}
+
+/// The files whose lines a patch should show.
+pub fn worth_showing(files: [File]) -> Vec<str> {
+    let shown: Vec<str> = []
+    let lines: u64 = 0
+    for file in files {
+        if file.binary || shown.len() == FILES_SHOWN { continue }
+        let more = std.u64.saturating_add(file.added, file.removed)
+        if std.u64.saturating_add(lines, more) > LINES_SHOWN { continue }
+        lines += more
+        shown.push(file.path.clone())
+    }
+    shown
+}
+
+/// `3 files  +20 −4`, or the file's name when there is only one.
+pub fn describe(files: [File]) -> str {
+    let (added, removed): (u64, u64) = (0, 0)
+    for file in files {
+        added = std.u64.saturating_add(added, file.added)
+        removed = std.u64.saturating_add(removed, file.removed)
+    }
+    let what = if files.len() == 1 { files[0].path.clone() } else { "${files.len()} files" }
+    if added == 0 && removed == 0 { what } else { "$what  +$added −$removed" }
+}
+
+/// Every file these changes touched, each once with its lines added up.
+pub fn files_of(changes: [Change]) -> Vec<File> {
+    let all: Vec<File> = []
+    for change in changes {
+        for file in change.files {
+            let known: Option<u64> = .None
+            for i in 0..all.len() { if all[i].path == file.path { known = .Some(i) } }
+            if known is .Some(i) {
+                all[i].added = std.u64.saturating_add(all[i].added, file.added)
+                all[i].removed = std.u64.saturating_add(all[i].removed, file.removed)
+                all[i].binary = all[i].binary || file.binary
+            } else { all.push(file.clone()) }
+        }
+    }
+    all
+}

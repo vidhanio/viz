@@ -42,8 +42,11 @@ done
 if [ "$ready" != 1 ]; then echo "Demo daemon did not start" >&2; cat log >&2; exit 1; fi
 root=$(./viz new "Reconnect stream")
 child=$(VIZ_THREAD=$root ./viz new "Check coverage")
-mkdir site
+git init -q site
+printf 'port = 8000\nhost = "localhost"\nretries = 3\n' >site/server.toml
 other=$(cd site && ../viz new "Review changes")
+./viz send "$other" "run sed -i 's/8000/8080/; /retries/d' server.toml && echo tests >notes.md"
+timeout 8 ./viz wait "$other" >/dev/null || { echo "Demo agent did not finish" >&2; cat log >&2; exit 1; }
 ./viz send "$root" $'Check the client after a dropped connection.\npreview'
 timeout 8 ./viz wait "$root" >/dev/null || { echo "Demo agent did not finish" >&2; cat log >&2; exit 1; }
 if [ $# = 0 ]; then ./viz tui; exit; fi
@@ -140,6 +143,9 @@ expect 'New title'
 keys 'Fresh tab' Enter
 expect 'Fresh tab'
 expect 'keep this draft'
+# What a script did to files shows under the tool that ran it.
+keys C-u C-x l 'Review' Enter
+expect '1 + port = 8080'
 keys C-q
 for _ in {1..60}; do
   if ! mux has-session -t app 2>/dev/null; then

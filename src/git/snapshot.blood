@@ -1,0 +1,125 @@
+/// Snapshots of a thread's files, kept in the repository's own object store.
+///
+/// A snapshot is a Git tree. `refs/viz/<thread>/<turn>/start` and `end` point straight at trees, so Git never collects
+/// them, and `git log --all`, clones and pushes never show them. They are written through an index of viz's own: the
+/// owner's index, stash and branches are never touched.
+namespace viz.git
+
+/// How every file Git tracks, or would add, was at one moment.
+@derive(Eq, Show)
+pub struct Tree { priv id: str }
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Start, End }
+
+/// A checkout whose files are followed for one thread.
+@derive(Eq, Show)
+pub struct Watch { priv top: str, priv index: str, priv thread: viz.types.ThreadId }
+
+/// An untracked file bigger than this is left out: more likely a model or a video than work.
+priv const UNTRACKED_MAX: u64 = 2 * 1024 * 1024
+priv const PATCH_MAX: u64 = 256 * 1024
+
+/// Settings of the owner's that would make a lasting index miss edits, or scatter files and run hooks in their repository.
+priv const PINNED: [str; 9] = [
+    "--literal-pathspecs", "-c", "core.ignorestat=false", "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+]
+
+/// Starts following the checkout around `dir`. `None` outside Git, and for a home folder or `/`, which hold far more than work.
+pub fn watch(dir: str, thread: viz.types.ThreadId) -> Option<Watch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = try {
+        run_git(dir, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "viz"])?
+    } catch {
+        Error.OutsideRepository => return .None
+        Error.Git { stderr } if stderr.contains("must be run in a work tree") => return .None
+        _ => ?
+    }
+    let lines = std.text.split(output.stdout, "\n")
+    if lines.len() < 2 { fail Error.InvalidOutput { what: "git rev-parse" } }
+    let top = lines[0].clone()
+    if top == "/" || top == (std.sys.Env.var("HOME") ?? "/") { return .None }
+    .Some(Watch { top, index: std.path.join(lines[1], "$thread.index"), thread })
+}
+
+/// Takes a snapshot. Git remembers which files it has read, so only what changed since the last one costs anything.
+pub fn Watch.take(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    try { w.capture()? } catch {
+        // A killed Git leaves a lock or half an index behind. The index is only a cache, so start it again.
+        Error.Git { .. } => {
+            for path in [w.index.clone(), "${w.index}.lock"] { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+            w.capture()?
+        }
+        _ => ?
+    }
+}
+
+priv fn Watch.capture(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(w.index)? { w.seed()? }
+    let _ = w.git(["add", "-u"])?
+    let fresh: Vec<str> = []
+    for path in std.text.split(w.git(["ls-files", "--others", "--exclude-standard", "-z"])?.stdout, "\0") {
+        // A repository inside this one ends in a slash. A name that isn't UTF-8 couldn't be handed back to Git.
+        if path.is_empty() || path.ends_with("/") || path.contains("\u{fffd}") { continue }
+        let size: Option<std.sys.Stat> = try std.sys.Fs.lstat(std.path.join(w.top, path))
+        if size is .Some(stat) && stat.len <= UNTRACKED_MAX { fresh.push(path.clone()) }
+    }
+    if !fresh.is_empty() {
+        let list = "${w.index}.paths"
+        std.sys.Fs.write_atomic(list, std.text.join(fresh, "\0"))?
+        let _ = w.git(["add", "--pathspec-from-file=$list", "--pathspec-file-nul"])?
+        std.sys.Fs.remove(list)?
+    }
+    Tree { id: std.text.trim(w.git(["write-tree"])?.stdout) }
+}
+
+/// Starts from a copy of the owner's index, which knows the tracked files already. `-p` keeps its time, by which Git
+/// tells that a file may have changed since. Without a copy the first snapshot only takes longer.
+priv fn Watch.seed(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(w.index) ?? ".")?
+    let index = std.text.trim_end(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.stdout)
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["cp", "-p", "--", index, w.index.clone()])) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        _ => ?
+    }
+}
+
+/// What changed from one snapshot to another.
+pub fn Watch.compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    if from == to { return viz.change.Change { files: [], patch: "" } }
+    let files = viz.change.parse_files(w.diff(["--numstat", "-z", from.id.clone(), to.id.clone()])?) catch {
+        viz.change.NotAList {} => fail Error.InvalidOutput { what: "git diff --numstat" }
+        _ => ?
+    }
+    let shown = viz.change.worth_showing(files)
+    if shown.is_empty() { return viz.change.Change { files, patch: "" } }
+    let args: Vec<str> = ["--unified=3", "--src-prefix=a/", "--dst-prefix=b/", from.id.clone(), to.id.clone(), "--"]
+    args.append_move(move shown)
+    let patch = w.diff(args)?
+    viz.change.Change { files, patch: if patch.len() > PATCH_MAX { "" } else { patch } }
+}
+
+priv fn Watch.diff(w: Watch, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let all: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+    all.append_move(args.clone())
+    w.git(all)?.stdout.clone()
+}
+
+/// Keeps a snapshot as the start or end of a turn.
+pub fn Watch.keep(w: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree)
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let _ = w.git(["update-ref", ref_name(w.thread, turn, edge), tree.id.clone()])?
+}
+
+priv fn ref_name(thread: viz.types.ThreadId, turn: viz.types.TurnId, edge: Edge) -> str {
+    "refs/viz/$thread/$turn/${match edge { .Start => "start", .End => "end" }}"
+}
+
+priv fn Watch.git(w: Watch, args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let all = PINNED.to_vec()
+    all.append_move(args.clone())
+    run_git(w.top, all, .Some(w.index.clone()))?
+}

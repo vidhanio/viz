@@ -46,6 +46,7 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 |---|---|
 | `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD` |
 | `Scripted` in `src/run/script_tests.blood` | A whole turn in memory: random delivery, `SimClock`, one seed per case. Ten simulated seconds cost nothing |
+| `Files.Unwatched`, `Busy` in `src/run/script_tests.blood` | A turn's files, without Git |
 | `tools/fake-agent` | The same script as a process, for `tools/e2e` |
 | `discord.Client.Memory` | REST calls against `http.StubRoute` values without a network, token or clock |
 | `tools/fake-discord` | A Discord on localhost for any number of bots; `curl` speaks as a person. `tools/e2e-discord` shows how |
@@ -66,6 +67,7 @@ A failing seed prints a `blood test --replay` line that repeats it exactly.
 
 | Need | Use |
 |---|---|
+| Reading a patch | `diff.patch_rows`; `viz.git.Watch` takes snapshots and compares them |
 | Splitting a stream of JSON values | `std.json.Framer` |
 | Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
 | Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |
@@ -86,6 +88,8 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 
 **Language**
 - `"$name"` interpolates in every ordinary string. Use `r#"..."#` for JSON and shell. There is no `+` on strings.
+- `BorrowedWrite` from `blood test`, not from `check`: a payload bound in the same condition as a later `is .Some(x)` was used.
+  Move the second half into a function.
 - `catch` arms name the whole error, `Error.Busy`, not `.Busy`. With several error types, name the others before a final `e =>`.
 - Match arms on one line are separated by commas.
 - A `priv` method stays in its file, and a `priv` type's methods can't be called from sibling files. Leave both bare to share

@@ -84,9 +84,9 @@ priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
 }
 
 /// Runs turns, one after another, until the desk closes.
-priv fn run_turns() needs { Desk, std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn run_turns() needs { Desk, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     while Desk.next_turn() is .Some(start) {
-        let end = provide { ForDesk(start.turn) } { play(start.spec) }
+        let end = provide { ForDesk(start.turn), GitFiles(start.spec.cwd, start.spec.thread, start.turn) } { play(start.spec) }
         // A turn cut short by the daemon closing is marked interrupted with the others.
         if std.tasks.scope_cancelled() { return }
         // Restarting the daemon marks a turn whose ending wasn't saved as interrupted.
@@ -98,9 +98,15 @@ priv layer ForDesk(turn: viz.types.TurnId): viz.run.Owner needs { Desk } {
     fn commands() -> Vec<viz.run.Command> { Desk.commands(turn) }
     fn heard(event: acp.Event) fails { sql.Error } { Desk.heard(turn, event)? }
     fn settled(settings: Vec<viz.settings.Setting>) fails { sql.Error } { Desk.settled(turn, settings)? }
+    fn changed(tool: Option<acp.ToolCallId>, change: viz.change.Change) fails { sql.Error } { Desk.changed(turn, tool, change)? }
 }
 
-priv fn play(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Owner, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn play(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Files, viz.run.Owner, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let end = run_to_end(spec)
+    try { viz.run.sweep()?; end } catch { e => .Failed { error: "could not save what changed: $e" } }
+}
+
+priv fn run_to_end(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Files, viz.run.Owner, std.sys.Clock, std.sys.Env, std.sys.Process } {
     try {
         if viz.run.run(spec)? is .Cancelled { .Cancelled } else { .Completed }
     } catch {

@@ -2,7 +2,7 @@
 namespace viz.screen
 
 @derive(Copy, Eq, Show)
-enum Ink { Body, Prompt, From, Aside, Bad, Good, Question }
+enum Ink { Body, Prompt, From, Aside, Bad, Good, Question, Kept, Added, Removed }
 
 @derive(Copy, Eq, Show)
 struct Face {
@@ -26,7 +26,7 @@ struct Timeline {
     summary: viz.session.Summary = viz.session.Summary {}
 }
 
-priv fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
+fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
     let width = std.num.max(1u64, std.u64.saturating_sub(t.width, 4))
     for line in std.text.split(terminal.sanitize(text), "\n") {
         if line.is_empty() { t.lines.push(Line { text: "", ink }) }
@@ -233,13 +233,15 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
     }
 }
 
-priv fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
+fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
     match entry {
         .Text { text } => t.markdown(text)
         .Thought { text } => if details { t.write(text, .Aside) } else { t.write("› Thinking", .Aside) }
-        .Tool { title, status, .. } => {
+        .Changed { change } => t.change(change, details)
+        .Tool { title, status, changes, .. } => {
             let mark = match status { .Completed => "✓", .Failed => "×", _ => "•" }
             t.write("$mark  $title", if status is .Failed { .Bad } else { .Aside })
+            for change in changes { t.change(change, details) }
         }
         .Plan { steps } => {
             if details { for step in steps { t.write("·  ${step.content}", .Aside) } }
@@ -263,9 +265,10 @@ priv fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bo
 }
 
 /// Tool calls in a row, told as one.
-struct Fold { calls: u64 = 0, failed: u64 = 0, running: Option<str> = .None }
+struct Fold { calls: u64 = 0, failed: u64 = 0, running: Option<str> = .None, changes: Vec<viz.change.Change> = [] }
 
-priv fn Fold.add(mut f: Fold, title: str, status: acp.ToolStatus) {
+priv fn Fold.add(mut f: Fold, title: str, status: acp.ToolStatus, changes: Vec<viz.change.Change>) {
+    for change in changes { f.changes.push(change.clone()) }
     f.calls += 1
     match status {
         .Failed => f.failed += 1
@@ -276,17 +279,18 @@ priv fn Fold.add(mut f: Fold, title: str, status: acp.ToolStatus) {
 
 priv fn Fold.text(f: Fold) -> str {
     let text = if f.calls == 1 { "▸  1 tool call" } else { "▸  ${f.calls} tool calls" }
+    if !f.changes.is_empty() { text.push("  ·  ${viz.change.describe(viz.change.files_of(f.changes))}") }
     if f.failed > 0 { text.push("  ·  ${f.failed} failed") }
     if f.running is .Some(title) { text.push("  ·  $title") }
     text
 }
 
 /// Writes entries with each run of tool calls on one line. Thinking between calls folds with them unless details are shown.
-priv fn Timeline.folded(mut t: Timeline, entries: [viz.transcript.Entry], details: bool) {
+fn Timeline.folded(mut t: Timeline, entries: [viz.transcript.Entry], details: bool) {
     let fold = Fold {}
     for entry in entries {
         match entry {
-            .Tool { title, status, .. } => { fold.add(title, status); continue }
+            .Tool { title, status, changes, .. } => { fold.add(title, status, changes); continue }
             .Usage { .. } => continue
             .Thought { .. } | .Plan { .. } if !details && fold.calls > 0 => continue
             _ => {}

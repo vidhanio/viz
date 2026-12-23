@@ -7,7 +7,10 @@ pub enum Entry {
     Usage { context: acp.Usage }
     Text { text: str }
     Thought { text: str }
-    Tool { id: acp.ToolCallId, title: str, status: acp.ToolStatus }
+    /// `changes` are to files, seen by comparing them before and after, so a script's edits count as much as an editor's.
+    Tool { id: acp.ToolCallId, title: str, status: acp.ToolStatus, @std.Json(omit_empty) changes: Vec<viz.change.Change> = [] }
+    /// Files that changed during the turn, but not while any one tool ran.
+    Changed { change: viz.change.Change }
     Plan { steps: Vec<acp.PlanStep> }
     /// Something done on Discord. No outcome yet means it is on its way.
     Discord { call: viz.types.CallId, action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome> }
@@ -22,7 +25,7 @@ pub fn Entry.words(entry: Entry) -> str {
         .Tool { title, .. } => title.clone()
         .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
-        .Discord { .. } | .Usage { .. } => ""
+        .Discord { .. } | .Usage { .. } | .Changed { .. } => ""
     }
 }
 
@@ -45,6 +48,21 @@ pub fn Transcript.settle(mut t: Transcript, id: viz.types.CallId, how: viz.conne
         }
     }
     .None
+}
+
+/// Adds what a tool did to files, or what happened outside any, and returns its place.
+pub fn Transcript.changed(mut t: Transcript, tool: Option<acp.ToolCallId>, change: viz.change.Change) -> u64 {
+    if tool is .Some(id) {
+        for i in 0..t.entries.len() {
+            if t.entries[i] is .Tool { id: known, title, status, changes } && known == id {
+                let all = changes.clone()
+                all.push(change.clone())
+                t.entries[i] = .Tool { id: id.clone(), title: title.clone(), status: status.clone(), changes: all }
+                return i
+            }
+        }
+    }
+    t.push(.Changed { change: change.clone() })
 }
 
 /// Folds in one event and returns the index of the entry it added or changed.
@@ -94,8 +112,8 @@ priv fn Transcript.say(mut t: Transcript, move next: Entry) -> u64 {
 priv fn Transcript.update_tool(mut t: Transcript, id: acp.ToolCallId, title: str, status: acp.ToolStatus) -> u64 {
     for i in 0..t.entries.len() {
         let changed: Option<Entry> = match t.entries[i] {
-            .Tool { id: known, .. } if known == id =>
-                .Some(.Tool { id: id.clone(), title: title.clone(), status: status.clone() })
+            .Tool { id: known, changes, .. } if known == id =>
+                .Some(.Tool { id: id.clone(), title: title.clone(), status: status.clone(), changes: changes.clone() })
             _ => .None
         }
         if changed is .Some(entry) {

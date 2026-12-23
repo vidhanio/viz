@@ -31,6 +31,8 @@ pub service Owner {
     fn heard(event: acp.Event) fails { sql.Error }
     /// What the harness offers and is set to, once it is ready for the prompt and whenever that changes later.
     fn settled(settings: Vec<viz.settings.Setting>) fails { sql.Error }
+    /// `tool` changed files, or something did outside any tool.
+    fn changed(tool: Option<acp.ToolCallId>, change: viz.change.Change) fails { sql.Error }
 }
 
 /// The agent at the other end of a turn, already started. Dropping the layer ends it.
@@ -40,19 +42,28 @@ pub service Agent {
     fn hear() -> Option<std.bytes.Bytes> fails { std.sys.IoError }
 }
 
+/// The files a turn works on, followed since before its agent started.
+pub service Files {
+    /// What changed since this was last asked. `None` when nothing did, or when nobody can tell.
+    fn changed() -> Option<viz.change.Change>
+}
+
+/// For a turn outside any repository.
+pub layer Files.Unwatched: Files { fn changed() -> Option<viz.change.Change> { .None } }
+
 /// How long a harness told to stop may take before it is killed.
 priv const PATIENCE_NS: u64 = 10_000_000_000
 
 /// Runs one turn with a harness process and returns why it stopped. The process group never outlives the turn.
 pub fn run(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
-    needs { Owner, std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
+    needs { Files, Owner, std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
 {
     provide { Process(spec) } { converse(spec, patience_ns)? }
 }
 
 /// Runs one turn with the agent that is there.
 pub fn converse(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
-    needs { Agent, Owner, std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
+    needs { Agent, Files, Owner, std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
 {
     let client = acp.Client.new(spec.cwd, spec.origin.clone())?
     let input = std.bytes.Bytes.new()
@@ -78,6 +89,7 @@ pub fn converse(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
             let event = client.receive(input.view_range(at, end))?
             at = end + 1
             if event is .Some(e) { Owner.heard(e)? }
+            if event is .Some(.Tool(call)) && call.may_have_written() { look(.Some(call.id.clone()))? }
             if event is .Some(.Ready { .. }) { ready = true }
             if prompted && event is .Some(.Config(_)) | .Some(.Modes(_)) { Owner.settled(settings_of(client))? }
             if ready && !prompted && !client.is_setting() {
@@ -95,6 +107,20 @@ pub fn converse(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
         }
         input.consume(at)
     }
+}
+
+/// Whether a tool is done and could have changed files. Anything a harness calls by an unknown kind could.
+priv fn acp.ToolCall.may_have_written(call: acp.ToolCall) -> bool {
+    call.status is .Completed | .Failed && !(call.kind is .Read | .Search | .Think | .Fetch)
+}
+
+/// Tells the owner what changed after the last tool, once nothing of the turn runs any more.
+pub fn sweep() needs { Files, Owner } fails { sql.Error } { look(.None)? }
+
+/// Tells the owner what `tool` changed, if anything did.
+priv fn look(tool: Option<acp.ToolCallId>) needs { Files, Owner } fails { sql.Error } {
+    let .Some(change) = Files.changed() else { return }
+    Owner.changed(tool, change)?
 }
 
 priv fn settings_of(client: acp.Client) -> Vec<viz.settings.Setting> { viz.settings.report(client.modes(), client.options()) }

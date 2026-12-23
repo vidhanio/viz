@@ -96,8 +96,9 @@ pub fn Script.receive(mut s: Script, line: [u8]) -> Effect {
     .Nothing
 }
 
-/// Says what a command printed, and ends the turn.
+/// Finishes the tool that ran a command, says what it printed, and ends the turn.
 pub fn Script.ran(mut s: Script, printed: str) {
+    s.update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"run","status":"completed"}"#)
     s.say(printed)
     s.end("end_turn")
 }
@@ -141,7 +142,10 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
         let at = std.text.find(order, " ") ?? 0
         if at > 0 { order = order[at + 1..].clone() }
     }
-    if order.starts_with("run ") { return .Run { command: order[4..].clone() } }
+    if order.starts_with("run ") {
+        s.update(r#"{"sessionUpdate":"tool_call","toolCallId":"run","title":"Run a command","kind":"execute","status":"in_progress"}"#)
+        return .Run { command: order[4..].clone() }
+    }
     match order {
         "preview" => {
             s.update(r#"{"sessionUpdate":"plan","entries":[{"content":"Trace the request","priority":"medium","status":"completed"},{"content":"Verify the fix","priority":"medium","status":"in_progress"}]}"#)

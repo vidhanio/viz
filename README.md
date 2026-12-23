@@ -70,6 +70,16 @@ Enter while an agent works stops its current step and continues the same session
 with a literal slash. The session pane shows context and cost when the agent reports them.
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
 
+## What changed
+
+In a Git repository, viz compares the files before and after every tool call. What changed shows under the call as a diff,
+whether an editor, `sed`, `jq` or a Python script did it. Long diffs are cut at 40 lines until `/details`.
+
+Snapshots are trees in the repository's own object store, kept from Git's cleaning by `refs/viz/<thread>/<turn>/start` and
+`end`. Your index, stash, branches and log are never touched, and clones and ordinary pushes leave them out. Ignored files,
+new files over 2 MB and repositories inside the repository aren't included. Agents that share a folder see each other's edits
+in their diffs; give each its own branch with `viz new --branch` to keep them apart.
+
 ## Models and harnesses
 
 The line under the prompt shows what the next turn runs with. A choice is kept for the thread, takes effect with its next

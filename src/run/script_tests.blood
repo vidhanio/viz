@@ -23,7 +23,8 @@ priv fn Pretend.take(mut p: Pretend, bytes: std.bytes.Bytes) {
     while !p.gone && line_end(p.unread, at) is .Some(end) {
         match p.script.receive(p.unread.view_range(at, end)) {
             .Exit => p.gone = true
-            .Run { .. } | .Nothing => {}
+            .Run { command } => p.script.ran("ran $command")
+            .Nothing => {}
         }
         at = end + 1
     }
@@ -51,8 +52,20 @@ priv layer Fickle(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_at: Opti
     fn settled(settings: Vec<viz.settings.Setting>) {
         heard.with_mutex { mut h => h.said.push(std.text.join([s.current.clone() for s in settings], ",")) }
     }
+    fn changed(tool: Option<acp.ToolCallId>, change: viz.change.Change) {
+        let who = if tool is .Some(id) { id.as_str().clone() } else { "nobody" }
+        heard.with_mutex { mut h => h.said.push("$who: ${viz.change.describe(change.files)}") }
+    }
     fn heard(event: acp.Event) {
         if event is .Text(text) { heard.with_mutex { mut h => h.said.push(text.clone()) } }
+    }
+}
+
+/// Files that changed every time anyone looks, noting each look.
+priv layer Busy(heard: std.sync.Shared<std.sync.Mutex<Heard>>): Files {
+    fn changed() -> Option<viz.change.Change> {
+        heard.with_mutex { mut h => h.said.push("looked") }
+        .Some(viz.change.Change { files: [viz.change.File { path: "a.txt", added: 1 }], patch: "" })
     }
 }
 
@@ -76,7 +89,7 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: 
     let spec = harness("")
     spec.prompt = prompt.clone()
     spec.picks = picks.clone()
-    let reason: Option<acp.StopReason> = provide { Scripted(pretend), Fickle(heard, cancel_at) } {
+    let reason: Option<acp.StopReason> = provide { Scripted(pretend), Fickle(heard, cancel_at), Busy(heard) } {
         try { .Some(converse(spec, PATIENCE)?) } catch { Exited {} => .None, _ => ? }
     }
     Went { reason, said: heard.with_mutex { mut h => std.text.join(h.said, "|") }, took_ns: std.sys.Clock.now() - began }
@@ -126,5 +139,12 @@ test "an agent without the model asked for is never prompted" (seed: u64) {
             _ => ?
         }
         assert why == "no huge"
+    }
+}
+
+test "files are compared once a tool that may have written them is done, and not after reading" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        assert converse_with("run jq", seed, .None)?.said == "small,low,build|looked|run: a.txt  +1 −0|ran jq"
+        assert !converse_with("preview", seed, .None)?.said.contains("looked")
     }
 }

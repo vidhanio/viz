@@ -210,6 +210,15 @@ pub fn Workspace.settled(mut w: Workspace, turn: viz.types.TurnId, settings: Vec
     w.thread_changed(id)?
 }
 
+/// Files changed while `turn` ran, by `tool` if one was running.
+pub fn Workspace.changed(mut w: Workspace, turn: viz.types.TurnId, tool: Option<acp.ToolCallId>, change: viz.change.Change)
+    needs { sql.Db } fails { sql.Error }
+{
+    let .Some(i) = w.find_turn(turn) else { return }
+    let place = w.live[i].transcript.changed(tool, change)
+    w.note(i, place)?
+}
+
 /// Stores something the bot did through viz among the things its turn said.
 priv fn Workspace.note(mut w: Workspace, i: u64, place: u64) needs { sql.Db } fails { sql.Error } {
     w.save_streamed(i)?

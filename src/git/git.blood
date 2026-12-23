@@ -121,7 +121,7 @@ priv fn validate_branch(dir: str, branch: str) needs { std.sys.Env, std.sys.Proc
     if !is_exit_zero(output.status) { fail Error.InvalidBranch }
 }
 
-priv fn command(dir: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+priv fn command(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("git")
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, dir)
@@ -132,14 +132,15 @@ priv fn command(dir: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env
             && key != "GIT_WORK_TREE" && key != "GIT_INDEX_FILE"
         if keep { env.push("${key}=${value}") }
     }
+    if index is .Some(path) { env.push("GIT_INDEX_FILE=$path") }
     env.push("LC_ALL=C")
     env.push("GIT_TERMINAL_PROMPT=0")
     cmd.env = .Some(env)
     cmd
 }
 
-priv fn run_git(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    let output = std.sys.Process.run_status(command(dir, args))?
+fn run_git(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = std.sys.Process.run_status(command(dir, args, index))?
     if is_exit_zero(output.status) { return output }
     let stderr = std.text.trim(output.stderr)
     if stderr.contains("not a git repository") { fail Error.OutsideRepository }

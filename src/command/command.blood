@@ -163,7 +163,11 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
             .Usage { .. } => continue
             .Text { text } => text.clone()
             .Thought { text } => "*${text}*"
-            .Tool { title, status, .. } => "- $title (${status.as_str()})"
+            .Tool { title, status, changes, .. } => {
+                let files = viz.change.files_of(changes)
+                if files.is_empty() { "- $title (${status.as_str()})" } else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
+            }
+            .Changed { change } => "- ${viz.change.describe(change.files)}"
             .Plan { steps } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
             .Discord { action, outcome, .. } => discord_text(action, outcome)
             .Told { bot, text } => "→ $bot: $text"
