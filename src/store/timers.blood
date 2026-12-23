@@ -9,12 +9,11 @@ pub struct Timer {
     pub name: Option<str>
     pub cron: Option<str>
     pub prompt: str
-    pub reply_to: Option<str>
 }
 
-pub fn add_reminder(thread: i64, due_at: i64, prompt: str, reply_to: Option<str>) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn add_reminder(thread: i64, due_at: i64, prompt: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"""
-        INSERT INTO timers (thread, due_at, prompt, reply_to) VALUES ($thread, $due_at, $prompt, $reply_to) RETURNING id
+        INSERT INTO timers (thread, due_at, prompt) VALUES ($thread, $due_at, $prompt) RETURNING id
     """.returning_one<Id>()?.id
 }
 
@@ -30,7 +29,7 @@ pub fn set_schedule(thread: i64, name: str, cron: str, due_at: i64, prompt: str)
 
 /// Every timer, soonest first.
 pub fn timers() -> Vec<Timer> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, thread, due_at, name, cron, prompt, reply_to FROM timers ORDER BY due_at, id".query_as<Timer>()?
+    sql"SELECT id, thread, due_at, name, cron, prompt FROM timers ORDER BY due_at, id".query_as<Timer>()?
 }
 
 pub fn move_timer(id: i64, due_at: i64) needs { sql.Db } fails { sql.Error } {

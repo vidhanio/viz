@@ -20,6 +20,10 @@ pub enum Request {
     Remind { thread: i64, when: str, prompt: str }
     Timers
     Forget { timer: i64 }
+    /// Gives another bot a message from the bot whose thread this is.
+    Message { thread: i64, bot: str, text: str }
+    /// Has the thread's bot do something on Discord. How it went follows as a `Did` update.
+    Discord { thread: i64, action: viz.connector.discord.Action }
     /// Finds old turns by their words.
     Search { query: str }
 }
@@ -33,6 +37,8 @@ pub enum Reply {
     Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
     Timers { timers: Vec<viz.store.Timer> }
     Hits { hits: Vec<viz.store.Hit> }
+    /// The call was passed on.
+    Calling { call: u64 }
     Refused { why: str }
 }
 
@@ -62,6 +68,7 @@ pub enum Update {
     /// The entry at `place` in the turn is now this.
     Entry { thread: i64, turn: i64, place: u64, entry: viz.transcript.Entry }
     Questions { thread: i64, questions: Vec<Question> }
+    Did { call: u64, outcome: viz.connector.Outcome }
 }
 
 @derive(Eq, Show, std.Json)

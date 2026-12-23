@@ -21,7 +21,7 @@ CREATE TABLE turns (
     thread     INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     status     TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')),
     prompt     TEXT NOT NULL,
-    reply_to   TEXT,
+    source     TEXT,
     error      TEXT,
     started_at INTEGER NOT NULL,
     ended_at   INTEGER
@@ -44,7 +44,6 @@ CREATE TABLE timers (
     name     TEXT,
     cron     TEXT,
     prompt   TEXT NOT NULL,
-    reply_to TEXT,
     UNIQUE (thread, name)
 ) STRICT;
 CREATE INDEX timers_due ON timers(due_at);

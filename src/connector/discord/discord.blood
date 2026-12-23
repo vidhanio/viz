@@ -6,45 +6,80 @@ priv const TYPING_INTERVAL_NS: u64 = 8_000_000_000
 /// How often the REST worker looks up from waiting to see whether to stop. A message wakes it at once.
 priv const WAIT_SLICE_NS: u64 = 500_000_000
 
-/// Runs the connector until `outgoing` closes or Discord closes the gateway fatally.
-pub fn run(
-    config: Config,
-    outgoing: std.sync.Channel<viz.connector.Outgoing>,
-    gateway_url: str = discord.GATEWAY,
-    rest_base: str = discord.API,
-    on: viz.connector.Incoming -> (),
-) -> discord.Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
-    let owner: std.Result<discord.UserId, discord.InvalidId> = try {
-        std.Result<discord.UserId, discord.InvalidId>.Ok(discord.UserId.from_str(config.owner)?)
-    } catch { err => std.Result<discord.UserId, discord.InvalidId>.Err(err) }
-    let .Ok(owner_id) = owner else {
-        std.Log.error("discord: owner id is not a decimal snowflake")
-        return discord.Stopped.Fatal { reason: "Discord owner id is not a decimal snowflake" }
+/// viz's bots on Discord: each one's name and id, once it has logged in.
+pub struct Crew { pub bots: Vec<(str, discord.UserId)> }
+
+priv fn join(crew: std.sync.Shared<std.sync.Mutex<Crew>>, name: str, id: discord.UserId) {
+    crew.with_mutex { mut c =>
+        for bot in c.bots { if bot.1 == id { return } }
+        c.bots.push((name.clone(), id))
     }
+}
+
+priv fn ids(crew: std.sync.Shared<std.sync.Mutex<Crew>>) -> Vec<discord.UserId> {
+    crew.with_mutex { mut c => [bot.1 for bot in c.bots] }
+}
+
+/// Runs the bot called `name` until `outgoing` closes or Discord closes the gateway fatally.
+pub fn run(
+    name: str, config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
+    notes: std.sync.Channel<viz.connector.Note>,
+) -> discord.Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let seen: Seen = Seen.new()
+    let attention = Attention.new()
+    let names: Map<str, Option<str>> = Map.new()
+    let me: Option<discord.UserId> = .None
     scope {
-        let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
-            rest_worker(config.token, outgoing, stop, rest_base)
-        }
-        let stopped: discord.Stopped = discord.run(
-            config.token,
-            discord.DIRECT_MESSAGES,
-            stop,
-            gateway_url,
-        ) { event =>
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { rest_worker(config, crew, outgoing, notes, stop) }
+        let intents = discord.GUILD_MESSAGES | discord.DIRECT_MESSAGES | discord.MESSAGE_CONTENT
+        let stopped = discord.run(config.token, intents, stop, config.gateway) { event =>
             match event {
+                .Ready { me: id } => {
+                    me = .Some(id)
+                    join(crew, name, id)
+                }
                 .MessageCreate(message) => {
-                    if is_owner_dm(message, owner_id) && Seen.accept(mut seen, message.id) {
-                        on(incoming(message))
+                    let .Some(id) = me else { return }
+                    if !Seen.accept(mut seen, message.id) { return }
+                    if attention.notice(message, id, config, ids(crew)) is .Some(why) {
+                        let post = post_of(message, why, config, mut names)
+                        let _ = notes.send(.Message { bot: name.clone(), text: message.readable(), source: .Discord { post } })
                     }
-                },
-                _ => (),
+                }
+                _ => {}
             }
         }
+        // Whoever is waiting on a call still gets an answer.
+        if stopped is .Fatal { reason } { refuse_calls(outgoing, notes, reason) }
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
         stopped
+    }
+}
+
+priv fn post_of(message: discord.Message, why: Why, config: Config, mut names: Map<str, Option<str>>) -> Post
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log }
+{
+    let channel = message.channel_id.to_str()
+    if message.guild_id is .Some && !names.contains_str(channel) {
+        let found = discord.perform(config.api, config.token, discord.get_channel(message.channel_id))
+        if found is .Done { body } { names.insert(channel.clone(), discord.decode_channel_name(body)) }
+    }
+    let name: Option<str> = .None
+    if message.guild_id is .Some {
+        let known = names.get_str(channel) catch { _ => .None }
+        name = .Some(if known is .Some(n) { n } else { channel.clone() })
+    }
+    let quote: Option<Quote> = .None
+    if message.reply_to is .Some(replied) {
+        let trusted = replied.author.bot || config.users.contains(replied.author.id.to_str())
+        quote = .Some(Quote { author: replied.author.name.clone(), text: replied.content.clone(), trusted })
+    }
+    Post {
+        channel_name: name, channel, message: message.id.to_str(), author: message.author.name.clone(), author_id: message.author.id.to_str(),
+        by_bot: message.author.bot, why, quote, files: message.files.clone(),
+        link: discord.link(message.guild_id, message.channel_id, message.id),
     }
 }
 
@@ -134,82 +169,126 @@ pub fn TypingSet.take_due(mut s: TypingSet, now: u64) -> Vec<discord.ChannelId> 
     due
 }
 
-priv fn is_owner_dm(message: discord.Message, owner: discord.UserId) -> bool {
-    message.guild_id is .None
-        && !message.author.bot
-        && message.author.id == owner
-        && message.content.trim_view().len > 0
-}
-
-priv fn incoming(message: discord.Message) -> viz.connector.Incoming {
-    viz.connector.Incoming {
-        reply_to: discord.ChannelId.to_str(message.channel_id)
-        text: message.content.clone()
-    }
-}
-
-priv fn channel_id(text: str) -> Option<discord.ChannelId> {
-    try { Option.Some(discord.ChannelId.from_str(text)?) } catch {
-        discord.InvalidId { .. } => .None
-    }
-}
+priv fn channel_id(text: str) -> Option<discord.ChannelId> { (try discord.ChannelId.from_str(text)).ok() }
 
 priv fn rest_worker(
-    token: std.Redacted<str>,
-    outgoing: std.sync.Channel<viz.connector.Outgoing>,
-    stop: std.sync.Atomic<bool>,
-    rest_base: str,
-) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
+    config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
+    notes: std.sync.Channel<viz.connector.Note>, stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
     let typing: TypingSet = TypingSet.new()
     loop {
         if stop.load(std.sync.Ordering.Acquire) { return }
         let now: u64 = std.sys.Clock.now()
-        let due: Vec<discord.ChannelId> = TypingSet.take_due(mut typing, now)
-        for channel in due {
-            let _ = discord.perform(rest_base, token, discord.trigger_typing(channel))
+        for channel in TypingSet.take_due(mut typing, now) {
+            let _ = discord.perform(config.api, config.token, discord.trigger_typing(channel))
         }
         let wait_ns: u64 = match TypingSet.next_due(typing) {
-            .Some(due_ns) => if due_ns <= now { 0u64 } else { std.num.min<u64>(due_ns - now, WAIT_SLICE_NS) },
-            .None => WAIT_SLICE_NS,
+            .Some(due_ns) => if due_ns <= now { 0 } else { std.num.min<u64>(due_ns - now, WAIT_SLICE_NS) }
+            .None => WAIT_SLICE_NS
         }
-        match move std.sync.Channel.recv_timeout<viz.connector.Outgoing>(outgoing, wait_ns) {
-            std.Result.Ok { value } => handle_outgoing(value, mut typing, token, rest_base),
-            std.Result.Err { error: std.sync.RecvTimeoutError.Timeout } => (),
-            std.Result.Err { error: std.sync.RecvTimeoutError.Closed } => {
+        match outgoing.recv_timeout(wait_ns) {
+            .Ok(.Typing { channel }) => if channel_id(channel) is .Some(id) { TypingSet.start(mut typing, id, std.sys.Clock.now()) }
+            .Ok(.Idle { channel }) => if channel_id(channel) is .Some(id) { TypingSet.stop(mut typing, id) }
+            .Ok(.Do(call)) => {
+                let outcome = try { carry_out(config, crew, call.action)? } catch {
+                    discord.InvalidId {} => failed("channel and message ids are numbers")
+                    Refused { why } => failed(why)
+                    std.json.Bad { .. } => failed("Discord's answer made no sense")
+                }
+                let _ = notes.send(.Did { call: call.id, outcome })
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => {
                 stop.store(true, std.sync.Ordering.Release)
                 return
-            },
+            }
         }
     }
 }
 
-priv fn handle_outgoing(
-    message: viz.connector.Outgoing,
-    mut typing: TypingSet,
-    token: std.Redacted<str>,
-    rest_base: str,
-) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
-    match message {
-        .Working { reply_to } => {
-            let .Some(channel) = channel_id(reply_to) else {
-                std.Log.warn("discord: dropping typing for invalid channel id")
-                return
-            }
-            let now: u64 = std.sys.Clock.now()
-            TypingSet.start(mut typing, channel, now)
-        },
-        .Reply { reply_to, text } => {
-            let .Some(channel) = channel_id(reply_to) else {
-                std.Log.warn("discord: dropping reply for invalid channel id")
-                return
-            }
-            TypingSet.stop(mut typing, channel)
-            if discord.is_silent(text) { return }
-            let trimmed: str = text.trim()
-            let chunks: Vec<str> = discord.split_message(trimmed)
-            for chunk in move chunks {
-                let _ = discord.perform(rest_base, token, discord.create_message(channel, chunk))
-            }
-        },
+priv fn refuse_calls(
+    outgoing: std.sync.Channel<viz.connector.Outgoing>, notes: std.sync.Channel<viz.connector.Note>, why: str,
+) {
+    while (try outgoing.recv()) is .Ok(next) {
+        if next is .Do(call) { let _ = notes.send(.Did { call: call.id, outcome: failed(why) }) }
     }
+}
+
+priv fn failed(why: str) -> viz.connector.Outcome { viz.connector.Outcome { ok: false, text: why.clone(), link: .None } }
+
+priv struct Refused { why: str }
+
+priv fn ask(config: Config, request: discord.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } fails { Refused }
+{
+    match discord.perform(config.api, config.token, request) {
+        .Done { body } => body
+        .Dropped { reason } => fail Refused { why: "Discord refused: $reason" }
+        _ => fail Refused { why: "Discord didn't answer" }
+    }
+}
+
+priv fn carry_out(config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, action: Action) -> viz.connector.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log }
+    fails { discord.InvalidId, Refused, std.json.Bad }
+{
+    check_channel(config, action.channel())?
+    match action {
+        .Send { channel, text } => say(config, crew, channel, text, .None)?
+        .Reply { channel, message, text } => say(config, crew, channel, text, .Some(discord.MessageId.from_str(message)?))?
+        .React { channel, message, emoji } => {
+            let to = discord.MessageId.from_str(message)?
+            let _ = ask(config, discord.add_reaction(discord.ChannelId.from_str(channel)?, to, emoji))?
+            viz.connector.Outcome { ok: true, text: "reacted", link: .None }
+        }
+        .Read { channel, last } => {
+            let body = ask(config, discord.read_messages(discord.ChannelId.from_str(channel)?, last))?
+            let lines = [line_of(m, config.users) for m in discord.decode_messages(body)?]
+            viz.connector.Outcome { ok: true, text: std.text.join(lines, "\n"), link: .None }
+        }
+    }
+}
+
+/// A bot acts where it may listen: in its allowed channels, and in direct messages.
+priv fn check_channel(config: Config, channel: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log }
+    fails { discord.InvalidId, Refused }
+{
+    if config.channels.contains(channel) { return }
+    let found = ask(config, discord.get_channel(discord.ChannelId.from_str(channel)?))?
+    if !discord.is_direct(found) { fail Refused { why: "channel $channel is not on your allowlist" } }
+}
+
+/// Posts `text`, in several messages if it is long. Only the first is a reply.
+priv fn say(
+    config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, channel: str, text: str, reply_to: Option<discord.MessageId>,
+) -> viz.connector.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log }
+    fails { discord.InvalidId, Refused, std.json.Bad }
+{
+    let to = discord.ChannelId.from_str(channel)?
+    let tagged = crew.with_mutex { mut c => tag_bots(text, c.bots) }
+    let first: Option<discord.MessageId> = .None
+    for part in discord.split_message(tagged) {
+        let body = ask(config, discord.create_message(to, part, if first is .None { reply_to } else { .None }))?
+        if first is .None { first = .Some(discord.decode_message_id(body)?) }
+    }
+    let .Some(id) = first else { fail Refused { why: "there is nothing to send" } }
+    viz.connector.Outcome { ok: true, text: "sent as message ${id.to_str()}", link: .Some(discord.link(.None, to, id)) }
+}
+
+/// Turns `@ava` into a real tag for each of viz's bots.
+priv fn tag_bots(text: str, bots: [(str, discord.UserId)]) -> str {
+    let out = text.clone()
+    for (name, id) in bots { out = out.replace("@$name", "<@${id.to_str()}>") }
+    out
+}
+
+/// One message as a bot reads it back.
+priv fn line_of(m: discord.Message, users: Vec<str>) -> str {
+    let stranger = !m.author.bot && !users.contains(m.author.id.to_str())
+    let who = if stranger { "${m.author.name}, not on your allowlist" } else { m.author.name.clone() }
+    let reply = if m.reply_to is .Some(r) { ", replying to ${r.id.to_str()}" } else { "" }
+    let files = std.text.join([" [file: $file]" for file in m.files], "")
+    "[${m.id.to_str()}] $who$reply: ${m.readable()}$files"
 }

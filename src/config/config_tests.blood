@@ -38,10 +38,10 @@ priv fn discord_token(bot: Bot) -> Option<str> {
     }
 }
 
-priv fn discord_owner(bot: Bot) -> Option<str> {
+priv fn discord_users(bot: Bot) -> Option<str> {
     if bot.connectors.is_empty() { return .None }
     match bot.connectors[0] {
-        viz.connector.Config.Discord(d) => .Some(d.owner.clone())
+        viz.connector.Config.Discord(d) => .Some(std.text.join(d.users, ","))
     }
 }
 
@@ -60,7 +60,8 @@ instructions = { file = "~/keeper.md" }
 
 [bots.keeper.discord]
 token = { file = "/run/secrets/discord-bot" }
-owner = "123456789012345678"
+users = ["123456789012345678"]
+channels = ["7"]
 
 [[bots.keeper.schedule]]
 name = "morning"
@@ -89,7 +90,7 @@ prompt = "Plan tomorrow"
     assert bot.schedule[1].name == "evening"
     let discord = bot.discord.get()?
     assert discord.token == Secret.File("/run/secrets/discord-bot")
-    assert discord.owner == "123456789012345678"
+    assert discord.users == ["123456789012345678"] && discord.channels == ["7"]
 }
 
 test "a lone harness is the default when default_harness is absent" {
@@ -179,7 +180,7 @@ test "unknown keys are rejected and named" {
         ("[harnesses.a]\ncommand = [\"x\"]\nextra = 1\n", "harnesses.a.extra: unknown key"),
         ("[harnesses.a]\ncommand = [\"x\"]\nenv.KEY = { file = \"/x\", extra = 1 }\n", "harnesses.a.env.KEY.extra: unknown key"),
         ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\nextra = 1\n", "bots.b.extra: unknown key"),
-        ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b.discord]\ntoken = { file = \"/x\" }\nowner = \"1\"\nextra = 1\n", "bots.b.discord.extra: unknown key"),
+        ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b.discord]\ntoken = { file = \"/x\" }\nusers = [\"1\"]\nextra = 1\n", "bots.b.discord.extra: unknown key"),
         ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\ninstructions = { file = \"/x\", extra = 1 }\n", "bots.b.instructions.extra: unknown key"),
         ("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.b.schedule]]\nname = \"m\"\ncron = \"* * * * *\"\nprompt = \"p\"\nextra = 1\n", "bots.b.schedule[0].extra: unknown key"),
     ]
@@ -211,7 +212,7 @@ env.PATH = { file = "/secret/file" }
     assert harness.env.get_str("KEY")? == Secret.Env("KEY_VAR")
     assert harness.env.get_str("PATH")? == Secret.File("/secret/file")
     let leaked = "SUPER_SECRET_INLINE_VALUE"
-    let message = parse_error("[bots.b.discord]\ntoken = \"${leaked}\"\nowner = \"1\"\n")
+    let message = parse_error("[bots.b.discord]\ntoken = \"${leaked}\"\nusers = [\"1\"]\n")
     assert message.contains("bots.b.discord.token: expected { file = \"..\" } or { env = \"..\" }, found Str")
     assert !message.contains(leaked)
     let env_message = parse_error("[harnesses.a]\ncommand = [\"x\"]\nenv.KEY = \"${leaked}\"\n")
@@ -253,21 +254,15 @@ instructions = { file = "~/b.md" }
     assert bad_file.contains("bots.b.instructions: file: expected str, found Number")
 }
 
-test "a Discord owner must be 1-20 ASCII digits" {
-    let base = "default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper.discord]\ntoken = { file = \"/t\" }\nowner = "
-    let one = parse("${base}\"1\"\n")?
-    let one_bot = one.bots.get(0)?
-    assert one_bot.discord.get()?.owner == "1"
-    let twenty = parse("${base}\"12345678901234567890\"\n")?
-    let twenty_bot = twenty.bots.get(0)?
-    assert twenty_bot.discord.get()?.owner == "12345678901234567890"
-    let bad_values = ["\"\"", "\"123456789012345678901\"", "\"12a\""]
-    for bad in bad_values {
-        let message = parse_error("${base}${bad}\n")
-        assert message == "bots.keeper.discord.owner: must be a Discord user id"
+test "Discord users and channels must be ids" {
+    let base = "default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper.discord]\ntoken = { file = \"/t\" }\n"
+    let bot = parse("${base}users = [\"1\"]\n")?.bots.get(0)?
+    assert bot.discord.get()?.channels.is_empty()
+    for bad in ["", "123456789012345678901", "12a"] {
+        assert parse_error("${base}users = [\"$bad\"]\n") == "bots.keeper.discord.users: \"$bad\" is not a Discord id"
+        assert parse_error("${base}users = [\"1\"]\nchannels = [\"$bad\"]\n") == "bots.keeper.discord.channels: \"$bad\" is not a Discord id"
     }
-    let not_string = parse_error("${base}123\n")
-    assert not_string == "bots.keeper.discord: owner: expected str, found Number"
+    assert parse_error("${base}channels = [\"1\"]\n").contains("users")
 }
 
 test "schedules keep cron text and require unique non-empty names and prompts" {
@@ -331,8 +326,8 @@ test "errors print one readable line" {
     let syntax = parse_error("x = [\n")
     assert syntax.contains("line ") && syntax.contains("column ")
     assert !syntax.contains("\n")
-    let owner = parse_error_show("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper.discord]\ntoken = { file = \"/t\" }\nowner = \"abc\"\n")
-    assert owner == "bots.keeper.discord.owner: must be a Discord user id"
+    let owner = parse_error_show("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper.discord]\ntoken = { file = \"/t\" }\nusers = [\"abc\"]\n")
+    assert owner == "bots.keeper.discord.users: \"abc\" is not a Discord id"
 }
 
 test "loading reads secrets, expands home paths and builds connectors" {
@@ -354,7 +349,8 @@ instructions = { file = "~/keeper.md" }
 
 [bots.keeper.discord]
 token = { file = "~/discord-token" }
-owner = "123456789012345678"
+users = ["123456789012345678"]
+channels = ["7"]
 
 [[bots.keeper.schedule]]
 name = "morning"
@@ -383,7 +379,7 @@ prompt = "Summarise my inbox"
         assert bot.instructions == .Some("Be kind.\n")
         assert bot.problem is .None
         assert discord_token(bot) == .Some("discord-secret\n")
-        assert discord_owner(bot) == .Some("123456789012345678")
+        assert discord_users(bot) == .Some("123456789012345678")
         assert bot.schedule.len() == 1
         assert bot.schedule[0].name == "morning"
         assert bot.schedule[0].cron == "0 9 * * *"
@@ -432,25 +428,29 @@ command = ["x"]
 instructions = { file = "/home/me/good.md" }
 [bots.good.discord]
 token = { file = "/home/me/good-token" }
-owner = "1"
+users = ["1"]
+channels = ["7"]
 
 [bots.bad_token]
 instructions = "still here"
 [bots.bad_token.discord]
 token = { file = "/missing/token" }
-owner = "2"
+users = ["2"]
+channels = ["7"]
 
 [bots.bad_instructions]
 instructions = { file = "/missing/instructions" }
 [bots.bad_instructions.discord]
 token = { file = "/home/me/good-token" }
-owner = "3"
+users = ["3"]
+channels = ["7"]
 
 [bots.both]
 instructions = { file = "/missing/instructions-2" }
 [bots.both.discord]
 token = { file = "/missing/token-2" }
-owner = "4"
+users = ["4"]
+channels = ["7"]
 "#)?
         put("/home/me/good.md", "good instructions")?
         put("/home/me/good-token", "good-token\n")?
@@ -464,7 +464,7 @@ owner = "4"
         assert good.problem is .None
         assert good.instructions == .Some("good instructions")
         assert discord_token(good) == .Some("good-token")
-        assert discord_owner(good) == .Some("1")
+        assert discord_users(good) == .Some("1")
         let bad_token = config.bots.get(1)?
         let token_problem = bad_token.problem.clone().get()?
         assert token_problem.contains("bots.bad_token.discord.token")
@@ -478,7 +478,7 @@ owner = "4"
         assert instructions_problem.contains("/missing/instructions")
         assert bad_instructions.instructions is .None
         assert discord_token(bad_instructions) == .Some("good-token")
-        assert discord_owner(bad_instructions) == .Some("3")
+        assert discord_users(bad_instructions) == .Some("3")
         let both = config.bots.get(3)?
         let both_problem = both.problem.clone().get()?
         assert both_problem.contains("bots.both.instructions")
@@ -501,10 +501,11 @@ command = ["x"]
 [bots.good]
 [bots.bad.discord]
 token = { file = "/t" }
-owner = "not-digits"
+users = ["not-digits"]
+channels = ["7"]
 "#)?
         let schema = load_error("/cfg/schema.toml", "/home/me")
-        assert schema == "bots.bad.discord.owner: must be a Discord user id"
+        assert schema == "bots.bad.discord.users: \"not-digits\" is not a Discord id"
     }
 }
 
@@ -520,7 +521,8 @@ env.KEY = { env = "SHOW_ENV_SECRET" }
 env.FILE = { file = "/home/me/show-secret" }
 [bots.keeper.discord]
 token = { file = "/home/me/show-token" }
-owner = "1"
+users = ["1"]
+channels = ["7"]
 "#)?
         put("/home/me/show-secret", "SHOW_FILE_SECRET\n")?
         put("/home/me/show-token", "SHOW_TOKEN_SECRET\n")?
@@ -540,7 +542,7 @@ owner = "1"
         assert !bot_shown.contains("SHOW_TOKEN_SECRET")
         assert bot_shown.contains("<REDACTED>")
         let inline = "INLINE_SECRET_VALUE"
-        let message = parse_error_show("[bots.keeper.discord]\ntoken = \"${inline}\"\nowner = \"1\"\n")
+        let message = parse_error_show("[bots.keeper.discord]\ntoken = \"${inline}\"\nusers = [\"1\"]\n")
         assert !message.contains(inline)
         assert message.contains("bots.keeper.discord.token: expected { file = \"..\" } or { env = \"..\" }, found Str")
     }

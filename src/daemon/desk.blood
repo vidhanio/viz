@@ -31,7 +31,9 @@ priv struct State {
 }
 
 priv fn State.shared(config: viz.config.Config, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
-    std.sync.Shared.new_mutex(State { workspace: viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone), sent: 0, told_at: 0 })
+    let on_discord = [bot.name.clone() for bot in config.bots if !bot.connectors.is_empty()]
+    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, on_discord)
+    std.sync.Shared.new_mutex(State { workspace, sent: 0, told_at: 0 })
 }
 
 priv fn new_starts() -> std.sync.Channel<viz.workspace.Start> { std.sync.Channel.unbounded<viz.workspace.Start>() }
@@ -42,7 +44,7 @@ priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.syn
 /// say. Clients hear through `server`.
 layer OpenDesk(
     config: viz.config.Config, bots: Vec<i64>, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
-    notes: std.sync.Channel<Note>, zone: time.TimeZone, server: http.ServerHandle,
+    notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
     needs { sql.Db, std.sys.Clock, http.SseHub, viz.workspace.Places }
 {
@@ -66,8 +68,14 @@ layer OpenDesk(
         }
         let wait = std.num.min(TIMER_CHECK_MS, std.num.max(0, (due ?? std.i64.MAX) - now()))
         match notes.recv_timeout(wait.to_u64() * 1_000_000) {
-            .Ok(.Message { bot, message }) => state.with_mutex { mut s =>
-                s.workspace.deliver(bots[bot], message.text, .Some(message.reply_to.clone()), now())?
+            .Ok(.Message { bot, text, source }) => state.with_mutex { mut s =>
+                for i in 0..bots.len() {
+                    if config.bots[i].name == bot { s.workspace.deliver(bots[i], text, .Some(source.clone()), now())? }
+                }
+                s.pass_on(config, mail, starts, server)
+            }
+            .Ok(.Did { call, outcome }) => state.with_mutex { mut s =>
+                s.workspace.did(call, outcome)?
                 s.pass_on(config, mail, starts, server)
             }
             .Err(.Closed) => return false

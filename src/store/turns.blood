@@ -8,15 +8,38 @@ pub enum End {
     Failed { error: str }
 }
 
-@derive(Eq, Show, sql.Row, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct Turn {
     pub id: i64
     pub status: str
     pub prompt: str
-    pub reply_to: Option<str>
+    /// Where the prompt came from, unless it was typed in viz.
+    pub source: Option<viz.connector.Source>
     pub error: Option<str>
     pub started_at: i64
     pub ended_at: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct TurnRow {
+    id: i64
+    status: str
+    prompt: str
+    source: Option<str>
+    error: Option<str>
+    started_at: i64
+    ended_at: Option<i64>
+}
+
+priv fn turn_of(row: TurnRow) -> Turn fails { sql.Error } {
+    let source: Option<viz.connector.Source> = .None
+    if row.source is .Some(json) {
+        source = .Some(try { std.json.decode<viz.connector.Source>(json)? } catch { std.json.Bad { .. } => fail sql.Error.Decode })
+    }
+    Turn {
+        id: row.id, status: row.status.clone(), prompt: row.prompt.clone(), source, error: row.error.clone(),
+        started_at: row.started_at, ended_at: row.ended_at,
+    }
 }
 
 /// The thread already has a running turn.
@@ -24,13 +47,16 @@ pub struct Turn {
 pub struct Busy {}
 
 /// Records a prompt as running, before anything acts on it.
-pub fn start_turn(thread: i64, prompt: str, reply_to: Option<str>, now: i64) -> i64 needs { sql.Db } fails { sql.Error, Busy } {
+pub fn start_turn(thread: i64, prompt: str, source: Option<viz.connector.Source>, now: i64) -> i64
+    needs { sql.Db } fails { sql.Error, Busy }
+{
+    let origin: Option<str> = if source is .Some(s) { .Some(std.json.encode(s)) } else { .None }
     try {
         sql.tx_write { tx =>
             let _ = tx.exec(sql"UPDATE threads SET updated_at = $now, archived = 0 WHERE id = $thread")?
             let turn = tx.returning_one<Id>(sql"""
-                INSERT INTO turns (thread, status, prompt, reply_to, started_at)
-                VALUES ($thread, 'running', $prompt, $reply_to, $now) RETURNING id
+                INSERT INTO turns (thread, status, prompt, source, started_at)
+                VALUES ($thread, 'running', $prompt, $origin, $now) RETURNING id
             """)?.id
             let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, $prompt)")?
             turn
@@ -60,11 +86,13 @@ pub fn interrupt_turns(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
 pub fn turns(thread: i64, before: Option<i64>, limit: u64) -> Vec<Turn> needs { sql.Db } fails { sql.Error } {
     let upto = before ?? std.i64.MAX
     let page = sql"""
-        SELECT id, status, prompt, reply_to, error, started_at, ended_at FROM turns
+        SELECT id, status, prompt, source, error, started_at, ended_at FROM turns
         WHERE thread = $thread AND id < $upto ORDER BY id DESC LIMIT $limit
-    """.query_as<Turn>()?
+    """.query_as<TurnRow>()?
     page.reverse()
-    page
+    let out: Vec<Turn> = []
+    for row in page { out.push(turn_of(row)?) }
+    out
 }
 
 /// Stores the entry at `place` in a turn, replacing what was there.

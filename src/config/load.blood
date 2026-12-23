@@ -48,7 +48,7 @@ priv fn resolve_harnesses(move specs: Map<str, HarnessSpec>, home: str) -> Map<s
 priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Bot> = Vec.with_capacity(specs.len())
     for spec in move specs {
-        let BotSpec { name, harness, instructions, discord, schedule } = move spec
+        let BotSpec { name, harness, instructions, discord: on_discord, schedule } = move spec
         let problems: Vec<str> = []
         let instructions: Option<str> = match move instructions {
             .None => .None
@@ -65,10 +65,10 @@ priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { st
             }
         }
         let connectors: Vec<viz.connector.Config> = []
-        match move discord {
+        match move on_discord {
             .None => ()
             .Some(spec) => {
-                let DiscordSpec { token, owner } = move spec
+                let DiscordSpec { token, users, channels, gateway, api } = move spec
                 let location = "bots.${name}.discord.token"
                 let token: Option<std.Redacted<str>> = try {
                     .Some(resolve_secret(move token, home, location)?)
@@ -79,7 +79,9 @@ priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { st
                     }
                 }
                 match move token {
-                    .Some(token) => connectors.push(viz.connector.Config.Discord(viz.connector.discord.Config { token, owner }))
+                    .Some(token) => connectors.push(viz.connector.Config.Discord(viz.connector.discord.Config {
+                        token, users, channels, gateway: gateway ?? discord.GATEWAY, api: api ?? discord.API,
+                    }))
                     .None => ()
                 }
             }

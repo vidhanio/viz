@@ -74,8 +74,62 @@ pub enum Cli {
         @cli.Command(positional: true, allow_hyphen_values: true, help: "Words to look for")
         words: Vec<str>
     }
+    @cli.Command(help: "For bots: write to another bot")
+    Message {
+        @cli.Command(positional: true, help: "The bot's name")
+        bot: str
+        @cli.Command(positional: true, help: "What to say")
+        text: str
+    }
+    @cli.Command(help: "For bots: read, post and react on Discord")
+    Discord { cmd: DiscordCommand }
     @cli.Command(help: "Print every change as it happens, as JSON")
     Watch
+}
+
+@derive(cli.Command)
+pub enum DiscordCommand {
+    @cli.Command(help: "Reply to a message")
+    Reply {
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: str
+        @cli.Command(positional: true, help: "The message's id")
+        message: str
+        @cli.Command(positional: true, help: "What to say")
+        text: str
+    }
+    @cli.Command(help: "Post in a channel")
+    Send {
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: str
+        @cli.Command(positional: true, help: "What to say")
+        text: str
+    }
+    @cli.Command(help: "React to a message")
+    React {
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: str
+        @cli.Command(positional: true, help: "The message's id")
+        message: str
+        @cli.Command(positional: true, help: "An emoji, or name:id for one of the server's")
+        emoji: str
+    }
+    @cli.Command(help: "Print a channel's latest messages, oldest first")
+    Read {
+        @cli.Command(value_name: "N", help: "How many, up to 100. 20 unless you say")
+        last: Option<u64>
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: str
+    }
+}
+
+fn DiscordCommand.action(c: DiscordCommand) -> viz.connector.discord.Action {
+    match c {
+        .Reply { channel, message, text } => .Reply { channel: channel.clone(), message: message.clone(), text: text.clone() }
+        .Send { channel, text } => .Send { channel: channel.clone(), text: text.clone() }
+        .React { channel, message, emoji } => .React { channel: channel.clone(), message: message.clone(), emoji: emoji.clone() }
+        .Read { channel, last } => .Read { channel: channel.clone(), last: last ?? 20 }
+    }
 }
 
 pub fn main() -> u8 {
@@ -107,6 +161,14 @@ pub fn main() -> u8 {
                 .Timers => viz.command.timers(socket)?
                 .Forget { timer } => viz.command.tell(socket, .Forget { timer })?
                 .Search { words } => viz.command.search(socket, words)?
+                .Message { bot, text } => {
+                    let .Some(thread) = own_thread() else { return report("only bots can do this") }
+                    viz.command.tell(socket, .Message { thread, bot, text })?
+                }
+                .Discord { cmd } => {
+                    let .Some(thread) = own_thread() else { return report("only bots can do this") }
+                    viz.command.discord(socket, thread, cmd.action())?
+                }
                 .Watch => viz.command.watch(socket)?
             }
             0

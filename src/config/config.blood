@@ -126,16 +126,20 @@ pub fn Schedule.check(s: Schedule, path: str) fails { Error } {
 @derive(Eq, Show, std.Json)
 pub struct DiscordSpec {
     pub token: Secret
-    pub owner: str
+    /// Ids of the people the bot listens to, and of the server channels it does so in. Both must match.
+    pub users: Vec<str>
+    pub channels: Vec<str> = []
+    /// Where Discord is, for a fake one.
+    pub gateway: Option<str> = .None
+    pub api: Option<str> = .None
 }
 
 pub fn DiscordSpec.check(s: DiscordSpec, path: str) fails { Error } {
-    let bytes: [u8] = s.owner
-    let ok = bytes.len > 0 && bytes.len <= 20
-    if ok {
-        for b in bytes { if !std.text.is_ascii_digit(b) { ok = false } }
+    for (key, ids) in [("users", s.users.clone()), ("channels", s.channels.clone())] {
+        for id in ids {
+            let _ = discord.UserId.from_str(id) catch { _ => fail Error { message: "${path}.$key: \"$id\" is not a Discord id" } }
+        }
     }
-    if !ok { fail Error { message: "${path}.owner: must be a Discord user id" } }
 }
 
 /// A harness before its secrets are read.
@@ -213,7 +217,7 @@ impl std.Show for Bot {
             first = false
             match connector {
                 viz.connector.Config.Discord(d) => {
-                    s.push("Discord { token: ${d.token}, owner: ${d.owner} }")
+                    s.push("Discord { token: ${d.token}, users: ${d.users}, channels: ${d.channels} }")
                 }
             }
         }

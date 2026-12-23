@@ -1,20 +1,53 @@
-/// Carries one bot's conversations to and from outside services, one namespace per service.
+/// Carries bots' conversations to and from outside services, one namespace per service.
 namespace viz.connector
 
-/// A message the bot's owner sent it.
-@derive(Eq, Show)
-pub struct Incoming {
-    /// Where the answer goes, in the service's own terms.
-    pub reply_to: str
-    pub text: str
+/// Where a prompt came from, when nobody typed it in viz.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "from", rename_all: "snake_case")
+pub enum Source {
+    Discord { post: viz.connector.discord.Post }
+    /// Another bot. `hops` counts the messages bots have sent each other since a person last spoke.
+    Bot { name: str, hops: u64 }
+    Timer { name: Option<str> }
+    /// viz itself, when a person seems to have been left without an answer.
+    Nudge
 }
 
-/// What viz asks a connector to deliver.
+/// The prompt as the bot sees it, saying where it came from.
+pub fn Source.introduce(source: Source, prompt: str) -> str {
+    match source {
+        .Discord { post } => "${post.heading()}\n$prompt"
+        .Bot { name, .. } => "[From the bot $name, in viz. Reply with: viz message $name \"...\"]\n$prompt"
+        .Timer { name: .Some(name) } => "[Your schedule \"$name\"]\n$prompt"
+        .Timer { name: .None } => "[Your reminder]\n$prompt"
+        .Nudge => "[viz] $prompt"
+    }
+}
+
+/// Something a bot asked a service to do. `id` is unique while the daemon runs; nobody waits for 0.
+@derive(Eq, Show)
+pub struct Call { pub id: u64, pub action: viz.connector.discord.Action }
+
+/// How a call went. `text` is what the bot reads.
+@derive(Eq, Show, std.Json)
+pub struct Outcome { pub ok: bool, pub text: str, pub link: Option<str> }
+
+/// What viz asks a connector to do.
 @derive(Eq, Show)
 pub enum Outgoing {
-    /// The bot started working on an answer.
-    Working { reply_to: str }
-    Reply { reply_to: str, text: str }
+    /// Shows that the bot is writing in `channel`, until it is `Idle`.
+    Typing { channel: str }
+    Idle { channel: str }
+    Do(Call)
+}
+
+/// What the desk is told between turns.
+pub enum Note {
+    /// Someone said something to the bot.
+    Message { bot: str, text: str, source: Source }
+    Did { call: u64, outcome: Outcome }
+    /// The next timer may be due sooner than before.
+    TimersChanged
 }
 
 /// One configured service. A new service is a new variant.

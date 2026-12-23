@@ -98,6 +98,37 @@ pub fn timers(socket: str)
     }
 }
 
+/// Has a bot do something on Discord, waits for it, and prints how it went.
+pub fn discord(socket: str, thread: i64, action: viz.connector.discord.Action)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError, Refused }
+{
+    let asked: Option<std.Result<viz.protocol.Reply, viz.client.Error>> = .None
+    let waiting_for: u64 = 0
+    let outcome: Option<viz.connector.Outcome> = .None
+    // Listening starts first, so that a quick answer isn't missed.
+    viz.client.listen(socket) { news =>
+        match news {
+            .Behind => {
+                if asked is .Some { return false }
+                let reply = try viz.client.ask(socket, .Discord { thread, action: action.clone() })
+                if reply is .Ok(.Calling { call }) { waiting_for = call }
+                asked = .Some(reply)
+                waiting_for != 0
+            }
+            .Changed(.Did { call, outcome: how }) if call == waiting_for => {
+                outcome = .Some(how.clone())
+                false
+            }
+            _ => true
+        }
+    }?
+    if asked is .Some(reply) { accepted(reply?)? }
+    let .Some(done) = outcome else { fail Refused { why: "lost track of it; read the channel to see whether it worked" } }
+    if !done.ok { fail Refused { why: done.text.clone() } }
+    print(done.text)?
+}
+
 /// Prints every change as one line of JSON until the daemon stops.
 pub fn watch(socket: str)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
@@ -115,17 +146,48 @@ pub fn watch(socket: str)
 
 fn turn_text(past: viz.protocol.PastTurn) -> str {
     let parts: Vec<str> = ["> ${past.turn.prompt.replace("\n", "\n> ")}"]
+    if past.turn.source is .Some(source) { parts.push("*${source_text(source)}*") }
     for entry in past.entries {
         parts.push(match entry {
             .Text { text } => text.clone()
             .Thought { text } => "*${text}*"
             .Tool { title, status, .. } => "- $title ($status)"
             .Plan { steps } => std.text.join(["- ${step.content} (${step.status})" for step in steps], "\n")
+            .Discord { action, outcome, .. } => discord_text(action, outcome)
+            .Told { bot, text } => "→ $bot: $text"
         })
     }
     if past.turn.error is .Some(error) { parts.push("**Failed:** $error") }
     else if past.turn.status != "completed" { parts.push("*${past.turn.status}*") }
     "${std.text.join(parts, "\n\n")}\n"
+}
+
+/// Where a prompt came from, for people.
+fn source_text(source: viz.connector.Source) -> str {
+    match source {
+        .Discord { post } => {
+            let place = if post.channel_name is .Some(name) { "in #$name" } else { "in a direct message" }
+            "from ${post.author} via Discord, $place · ${post.link}"
+        }
+        .Bot { name, .. } => "from $name"
+        .Timer { name: .Some(name) } => "schedule $name"
+        .Timer { name: .None } => "reminder"
+        .Nudge => "from viz"
+    }
+}
+
+priv fn discord_text(action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome>) -> str {
+    let what = match action {
+        .Send { text, .. } => "→ Discord: $text"
+        .Reply { text, .. } => "↳ Discord: $text"
+        .React { emoji, .. } => "reacted $emoji on Discord"
+        .Read { last, .. } => "read the last $last messages on Discord"
+    }
+    match outcome {
+        .None => "$what (sending)"
+        .Some(done) if !done.ok => "$what (failed: ${done.text})"
+        .Some(done) => if done.link is .Some(link) { "$what · $link" } else { what }
+    }
 }
 
 fn question_text(question: viz.protocol.Question) -> str {

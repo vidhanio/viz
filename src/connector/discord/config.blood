@@ -1,8 +1,11 @@
-/// Direct messages between a bot and its owner on Discord.
 namespace viz.connector.discord
 
 pub struct Config {
     pub token: std.Redacted<str>
-    /// The Discord user id of the only person the bot answers.
-    pub owner: str
+    /// The ids of the people the bot listens to.
+    pub users: Vec<str>
+    /// The ids of the server channels the bot hears and acts in. Direct messages need only an allowed user.
+    pub channels: Vec<str>
+    pub gateway: str = discord.GATEWAY
+    pub api: str = discord.API
 }

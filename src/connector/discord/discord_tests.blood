@@ -6,36 +6,7 @@ priv fn test_token() -> std.Redacted<str> {
     std.Redacted.new<str>(TEST_TOKEN.clone())
 }
 
-priv fn test_config(owner: str) -> Config {
-    Config { token: test_token(), owner: owner.clone() }
-}
-
-priv fn message(id: str, channel: str, author: str, guild: Option<str>, bot: bool, content: str) -> discord.Message fails { discord.InvalidId } {
-    discord.Message {
-        id: discord.MessageId.from_str(id)?
-        channel_id: discord.ChannelId.from_str(channel)?
-        guild_id: match guild {
-            .Some(g) => .Some(discord.GuildId.from_str(g)?),
-            .None => .None,
-        }
-        author: discord.User { id: discord.UserId.from_str(author)?, name: "v", bot }
-        content: content.clone(), mentions: [], reply_to: .None, files: [],
-    }
-}
-
-test "only direct messages from the owner that are not bots and not blank pass" {
-    let owner: discord.UserId = discord.UserId.from_str("42")?
-    assert is_owner_dm(message("1", "123", "42", .None, false, "hello")?, owner)
-    assert !is_owner_dm(message("1", "123", "42", .Some("77"), false, "hello")?, owner)
-    assert !is_owner_dm(message("1", "123", "43", .None, false, "hello")?, owner)
-    assert !is_owner_dm(message("1", "123", "42", .None, true, "hello")?, owner)
-    assert !is_owner_dm(message("1", "123", "42", .None, false, "   \n")?, owner)
-}
-
-test "incoming maps the channel id and text" {
-    let mapped: viz.connector.Incoming = incoming(message("1", "123", "42", .None, false, "hello")?)
-    assert mapped == viz.connector.Incoming { reply_to: "123", text: "hello" }
-}
+priv fn test_config() -> Config { Config { token: test_token(), users: ["42"], channels: ["123"] } }
 
 test "dedup remembers the last 256 message ids" {
     let seen: Seen = Seen.new()
@@ -82,7 +53,7 @@ test "invalid channel ids are rejected before a URL is built" {
 }
 
 test "the token is redacted in config output" {
-    let cfg: Config = test_config("42")
+    let cfg: Config = test_config()
     let shown: str = std.text.show(cfg.token)
     assert !shown.contains(TEST_TOKEN)
     assert shown == "<REDACTED>"
@@ -202,107 +173,73 @@ priv fn ws_receive(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.I
     }
 }
 
-priv fn fake_connector_server(ws_listener: std.os.Fd, rest_listener: std.os.Fd, port: u16) -> Vec<str>
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+/// Plays Discord for one bot: sends it a tagged message, then answers whatever it asks over REST.
+priv fn fake_discord(ws_listener: std.os.Fd, rest_listener: std.os.Fd) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
     std.sys.Net.set_nonblocking(ws_listener, true)?
     std.sys.Net.set_nonblocking(rest_listener, true)?
     let log: Vec<str> = []
-    {
-        let ws: std.os.Fd = accept_until(ws_listener, std.sys.Clock.now() + 5_000_000_000u64)?
-        defer std.sys.Net.close_quiet(move ws)
-        std.sys.Net.set_nonblocking(ws, false)?
-        ws_handshake(ws)?
-        ws_send(ws, r#"{"op":10,"d":{"heartbeat_interval":45000}}"#)?
-        log.push("identify:${ws_receive(ws)?}")
-        let ready: str = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"user\":{\"id\":\"9\"},\"session_id\":\"sess-1\",\"resume_gateway_url\":\"ws://127.0.0.1:${port}/gateway?v=10&encoding=json\"}}"
-        ws_send(ws, ready)?
-        ws_send(ws, r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"123","author":{"id":"42","bot":false},"content":"hello"}}"#)?
-        for i in 0..2 {
-            {
-                let rest: std.os.Fd = accept_until(rest_listener, std.sys.Clock.now() + 5_000_000_000u64)?
-                defer std.sys.Net.close_quiet(move rest)
-                std.sys.Net.set_nonblocking(rest, false)?
-                let request: str = read_request(rest)?
-                log.push("rest:${request_line(request)}|${header_of(request, "authorization") ?? ""}|${body_of(request)}")
-                if i == 0 {
-                    respond(rest, 204, "")?
-                } else {
-                    respond(rest, 200, "{}")?
-                }
-            }
-        }
-    }
-    {
-        let ws: std.os.Fd = accept_until(ws_listener, std.sys.Clock.now() + 5_000_000_000u64)?
-        defer std.sys.Net.close_quiet(move ws)
-        std.sys.Net.set_nonblocking(ws, false)?
-        ws_handshake(ws)?
-        ws_send(ws, r#"{"op":10,"d":{"heartbeat_interval":45000}}"#)?
-        log.push("resume:${ws_receive(ws)?}")
-        ws_send(ws, r#"{"op":0,"s":3,"t":"RESUMED","d":{}}"#)?
-        ws_send(ws, r#"{"op":0,"s":4,"t":"MESSAGE_CREATE","d":{"id":"2","channel_id":"123","author":{"id":"42","bot":false},"content":"second"}}"#)?
+    let ws = accept_until(ws_listener, std.sys.Clock.now() + 5_000_000_000)?
+    defer std.sys.Net.close_quiet(move ws)
+    std.sys.Net.set_nonblocking(ws, false)?
+    ws_handshake(ws)?
+    ws_send(ws, r#"{"op":10,"d":{"heartbeat_interval":45000}}"#)?
+    log.push(ws_receive(ws)?)
+    ws_send(ws, r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"s","user":{"id":"9"}}}"#)?
+    ws_send(ws, r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"123","guild_id":"7","author":{"id":"42","username":"vee"},"content":"<@9> look","mentions":[{"id":"9","username":"ava"}]}}"#)?
+    for _ in 0..3 {
+        let rest = accept_until(rest_listener, std.sys.Clock.now() + 5_000_000_000)?
+        defer std.sys.Net.close_quiet(move rest)
+        std.sys.Net.set_nonblocking(rest, false)?
+        let request = read_request(rest)?
+        log.push("${request_line(request)} ${body_of(request)}")
+        let is_channel = request_line(request).starts_with("GET /channels/123 ")
+        respond(rest, 200, if is_channel { r#"{"type":0,"name":"general"}"# } else { r#"{"id":"55","type":0}"# })?
     }
     log
 }
 
-test "connector identifies, answers one DM, and resumes after a dropped socket" {
+test "a tagged message reaches the bot with its place, and its reply goes back" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
-        let ws_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let ws_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move ws_listener)
-        let rest_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let rest_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move rest_listener)
-        let ws_port: u16 = std.sys.Net.local_port(ws_listener)?
-        let rest_port: u16 = std.sys.Net.local_port(rest_listener)?
-        let gateway_url: str = "ws://127.0.0.1:${ws_port}/gateway?v=10&encoding=json"
-        let rest_base: str = "http://127.0.0.1:${rest_port}"
-        let outgoing: std.sync.Channel<viz.connector.Outgoing> = std.sync.Channel.new<viz.connector.Outgoing>(8)
+        let config = test_config()
+        config.gateway = "ws://127.0.0.1:${std.sys.Net.local_port(ws_listener)?}/?v=10&encoding=json"
+        config.api = "http://127.0.0.1:${std.sys.Net.local_port(rest_listener)?}"
+        let outgoing = std.sync.Channel.unbounded<viz.connector.Outgoing>()
         defer std.sync.Channel.release(move outgoing)
-        let got: Vec<viz.connector.Incoming> = []
+        let notes = std.sync.Channel.unbounded<viz.connector.Note>()
+        defer std.sync.Channel.release(move notes)
+        let crew = std.sync.Shared.new_mutex(Crew { bots: [("john", discord.UserId.from_str("8")?)] })
+        defer std.sync.Shared.release_mutex(move crew)
         let log: Vec<str> = []
-        let stopped: discord.Stopped = discord.Stopped.Closed
+        let heard: Vec<viz.connector.Note> = []
         scope {
-            let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
-                fake_connector_server(ws_listener, rest_listener, ws_port)?
-            }
-            stopped = run(test_config("42"), outgoing, gateway_url, rest_base) { incoming =>
-                got.push(incoming.clone())
-                if got.len() == 1u64 {
-                    let _ = outgoing.try_send(.Working { reply_to: incoming.reply_to.clone() })
-                    let _ = outgoing.try_send(.Reply { reply_to: incoming.reply_to.clone(), text: "reply text" })
-                } else {
-                    std.sync.Channel.close(outgoing)
-                }
-            }
-            let joined: std.Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join<Vec<str>, std.sys.IoError>(move server)
-            match joined {
-                .Ok(entries) => for entry in move entries { log.push(entry) },
-                .Err(_) => (),
-            }
+            let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_discord(ws_listener, rest_listener)? }
+            let bot = fork { let _ = run("ava", config, crew, outgoing, notes) }
+            if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) }
+            let reply = Action.Reply { channel: "123", message: "1", text: "on it, @john" }
+            let _ = outgoing.send(.Do(viz.connector.Call { id: 1, action: reply }))
+            let _ = outgoing.send(.Do(viz.connector.Call { id: 2, action: .Send { channel: "666", text: "psst" } }))
+            for _ in 0..2 { if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) } }
+            outgoing.close()
+            let _ = std.tasks.Task.join(move bot)
+            if std.tasks.Task.join(move server) is .Ok(lines) { log = lines }
         }
-        assert stopped is discord.Stopped.Closed
-        assert got.len() == 2u64
-        assert got[0] == viz.connector.Incoming { reply_to: "123", text: "hello" }
-        assert got[1] == viz.connector.Incoming { reply_to: "123", text: "second" }
-        assert log.len() == 4u64
-        assert log[0].starts_with("identify:")
-        assert log[0].contains("\"op\":2")
-        assert log[0].contains("\"intents\":4096")
-        assert log[0].contains(TEST_TOKEN)
-        assert log[1] == "rest:POST /channels/123/typing HTTP/1.1|Bot ${TEST_TOKEN}|"
-        assert log[2].starts_with("rest:POST /channels/123/messages HTTP/1.1|Bot ${TEST_TOKEN}|")
-        assert log[2].contains(r#"{"content":"reply text","allowed_mentions":{"parse":["users"],"replied_user":true}}"#)
-        assert log[3].starts_with("resume:")
-        assert log[3].contains("\"op\":6")
-        assert log[3].contains("\"session_id\":\"sess-1\"")
-        assert log[3].contains("\"seq\":2")
-    }
-}
-
-test "an invalid owner id fails before connecting" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
-        let outgoing: std.sync.Channel<viz.connector.Outgoing> = std.sync.Channel.new<viz.connector.Outgoing>(1)
-        defer std.sync.Channel.release(move outgoing)
-        let stopped: discord.Stopped = run(test_config("not-digits"), outgoing, "ws://127.0.0.1:1", "http://127.0.0.1:1") { _ => () }
-        assert stopped is discord.Stopped.Fatal { .. }
+        assert heard.len() == 3 && log.len() == 4
+        assert log[0].contains(r#""intents":37376"#)
+        assert log[2] == r#"POST /channels/123/messages HTTP/1.1 {"content":"on it, <@8>","allowed_mentions":{"parse":["users"],"replied_user":true},"message_reference":{"message_id":"1"}}"#
+        assert heard[0] is .Message { .. }
+        if heard[0] is .Message { bot, text, source: .Discord { post } } {
+            assert bot == "ava" && text == "@ava look"
+            assert post.channel_name == .Some("general") && post.author == "vee" && post.why == .Tagged
+            assert post.link == "https://discord.com/channels/7/123/1"
+        }
+        assert heard[1] is .Did { call: 1, .. }
+        if heard[1] is .Did { outcome, .. } { assert outcome.ok && outcome.text == "sent as message 55" }
+        if heard[2] is .Did { outcome, .. } { assert outcome.text == "channel 666 is not on your allowlist" }
     }
 }

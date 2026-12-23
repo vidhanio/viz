@@ -6,46 +6,114 @@ priv fn with_bot() -> (Workspace, i64) needs { sql.Db } fails { sql.Error } {
     let thread = viz.store.create_thread(viz.store.NewThread {
         title: "keeper", repo: "/k", cwd: "/k", harness: "claude", bot: .Some("keeper"),
     }, 1)?
-    (Workspace.new(harnesses(), .None, time.TimeZone.utc()), thread)
+    (Workspace.new(harnesses(), .None, time.TimeZone.utc(), ["keeper"]), thread)
 }
 
-priv fn reply(to: str, text: str) -> Post {
-    Post { bot: "keeper", message: .Reply { reply_to: to.clone(), text: text.clone() } }
+/// A message from a person on Discord, in the channel `to`.
+priv fn from_discord(to: str, why: viz.connector.discord.Why = .Direct) -> Option<viz.connector.Source> {
+    .Some(.Discord { post: viz.connector.discord.Post {
+        channel: to.clone(), channel_name: .None, message: "m", author: "vee", author_id: "42", by_bot: false, why,
+        quote: .None, files: [], link: "",
+    } })
 }
 
-test "messages to a busy bot wait in order, and each answer goes back where its message came from" {
-    provide { sql.sqlite.Memory } {
+priv fn typing(to: str) -> Post { Post { bot: "keeper", message: .Typing { channel: to.clone() } } }
+
+priv fn idle(to: str) -> Post { Post { bot: "keeper", message: .Idle { channel: to.clone() } } }
+
+priv fn says(to: str, text: str) -> Post {
+    let action = viz.connector.discord.Action.Reply { channel: to.clone(), message: "m", text: text.clone() }
+    Post { bot: "keeper", message: .Do(viz.connector.Call { id: 0, action }) }
+}
+
+/// Has the bot react, so that nobody is left hanging.
+priv fn react(mut w: Workspace, thread: i64) -> u64 needs { sql.Db, Places, std.test.Asserts } fails { sql.Error } {
+    let reply = w.handle(.Discord { thread, action: .React { channel: "a", message: "m", emoji: "👍" } }, 5)?
+    assert reply is .Calling { .. }
+    match reply { .Calling { call } => call, _ => 0 }
+}
+
+test "messages to a busy bot wait in order, and it types where each came from" {
+    provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = with_bot()?
-        w.deliver(thread, "one", .Some("a"), 2)?
-        w.deliver(thread, "two", .Some("b"), 3)?
-        w.deliver(thread, "three", .Some("c"), 4)?
-        for (to, prompt) in [("a", "one"), ("b", "two"), ("c", "three")] {
+        for to in ["a", "b", "c"] { w.deliver(thread, to, from_discord(to), 2)? }
+        for to in ["a", "b", "c"] {
             let starts = w.take_starts()
-            assert [s.spec.prompt.clone() for s in starts] == [prompt.clone()]
-            assert w.take_posts() == [Post { bot: "keeper", message: .Working { reply_to: to.clone() } }]
-            w.heard(starts[0].turn, .Text("re $prompt"))?
+            assert starts.len() == 1
+            assert starts[0].spec.prompt.starts_with("[Discord, direct message, from vee")
+            assert starts[0].spec.prompt.ends_with("\n$to")
+            assert w.take_posts() == [typing(to)]
+            let _ = react(mut w, thread)?
+            let _ = w.take_posts()
             w.ended(starts[0].turn, .Completed, 5)?
-            // The next message's "working" follows this answer.
-            let posts = w.take_posts()
-            assert posts[0] == reply(to, "re $prompt")
-            for post in posts[1..] { w.posts.push(post.clone()) }
+            assert w.posts[0] == idle(to)
+            let _ = w.posts.remove(0)?
         }
         assert w.take_starts().is_empty()
     }
 }
 
-test "a reminder fires once, however late, and answers where it was asked for" {
+test "a bot that leaves a person hanging is nudged once" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = with_bot()?
+        w.deliver(thread, "hello?", from_discord("a"), 2)?
+        w.ended(started(w.take_starts()), .Completed, 3)?
+        let nudged = w.take_starts()
+        assert nudged.len() == 1 && nudged[0].spec.prompt.starts_with("[viz] ")
+        w.ended(nudged[0].turn, .Completed, 4)?
+        assert w.take_starts().is_empty()
+        let _ = w.take_posts()
+        w.deliver(thread, "chatting", from_discord("a", .Nearby), 5)?
+        assert w.take_posts().is_empty()
+        w.ended(started(w.take_starts()), .Completed, 6)?
+        assert w.take_starts().is_empty()
+    }
+}
+
+test "a call to Discord is kept with its turn, but not what it read" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = with_bot()?
-        w.deliver(thread, "remind me", .Some("dm"), 0)?
+        w.deliver(thread, "look", from_discord("a"), 2)?
+        let turn = started(w.take_starts())
+        let action = viz.connector.discord.Action.Read { channel: "a", last: 5 }
+        let .Calling { call } = w.handle(.Discord { thread, action: action.clone() }, 3)? else { assert false; return }
+        w.did(call, viz.connector.Outcome { ok: true, text: "secrets", link: .None })?
+        let kept = viz.connector.Outcome { ok: true, text: "", link: .None }
+        assert viz.store.entries(turn)? == [.Discord { call, action, outcome: .Some(kept) }]
+    }
+}
+
+test "bots write to each other, but not forever" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, keeper) = with_bot()?
+        let ava = viz.store.create_thread(viz.store.NewThread {
+            title: "ava", repo: "/a", cwd: "/a", harness: "claude", bot: .Some("ava"),
+        }, 1)?
+        w.deliver(keeper, "say hi to ava", .None, 2)?
+        let turn = started(w.take_starts())
+        let sent: u64 = 0
+        loop {
+            let (from, to) = if sent % 2 == 0 { (keeper, "ava") } else { (ava, "keeper") }
+            if w.handle(.Message { thread: from, bot: to, text: "hi" }, 3)? is .Refused { .. } { break }
+            sent += 1
+            w.ended(turn, .Completed, 4)?
+            let next = w.take_starts()
+            assert next.len() == 1 && next[0].spec.prompt.contains("in viz. Reply with: viz message")
+            turn = next[0].turn
+        }
+        assert sent == 20
+        assert w.handle(.Message { thread: keeper, bot: "nobody", text: "hi" }, 3)? is .Refused { .. }
+    }
+}
+
+test "a reminder fires once, however late" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = with_bot()?
         assert w.handle(.Remind { thread, when: "1h", prompt: "stretch" }, 0)? == .Done
-        w.ended(started(w.take_starts()), .Completed, 1)?
-        let _ = w.take_posts()
         assert w.fire_timers(3_599_999)? == .Some(3_600_000)
         assert w.take_starts().is_empty()
         assert w.fire_timers(90_000_000)? == .None
-        assert [s.spec.prompt.clone() for s in w.take_starts()] == ["stretch"]
-        assert w.take_posts() == [Post { bot: "keeper", message: .Working { reply_to: "dm" } }]
+        assert [s.spec.prompt.clone() for s in w.take_starts()] == ["[Your reminder]\nstretch"]
         assert w.fire_timers(90_000_001)? == .None
         assert w.take_starts().is_empty()
     }
@@ -79,8 +147,8 @@ test "a prompt that can't start says so and lets the next one through" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = with_bot()?
         viz.store.change_harness(thread, "gone")?
-        w.deliver(thread, "hello", .Some("dm"), 2)?
-        assert w.take_posts() == [reply("dm", "I couldn't start: no harness is called gone")]
+        w.deliver(thread, "hello", from_discord("dm"), 2)?
+        assert w.take_posts() == [says("dm", "I couldn't start: no harness is called gone")]
         assert [t.status.clone() for t in viz.store.turns(thread, .None, 9)?] == ["failed"]
     }
 }
@@ -106,49 +174,48 @@ test "a bot on another harness starts a new session" {
     }
 }
 
-/// Does random things to a bot's thread, then lets it finish. Every message's answer names the message.
-test "in any order of events, each message to a bot is answered once, in order" (seed: u64) {
+/// Does random things to a bot's thread, then lets it finish.
+test "in any order of events, each message to a bot starts one turn, in order" (seed: u64) {
     provide { sql.sqlite.Memory, NoGit } {
         let rng = std.rand.seeded(seed)
         let (w, thread) = with_bot()?
         let said: Vec<str> = []
-        let answered: Vec<str> = []
+        let started: Vec<str> = []
         let running: Vec<Start> = []
         for step in 0..60u64 {
             let now = step.to_i64() * 1000
-            match rng.below(6) {
+            match rng.below(7) {
                 0 | 1 => {
-                    w.deliver(thread, "p$step", .Some("m$step"), now)?
-                    said.push("m$step")
+                    w.deliver(thread, "p$step", from_discord("c"), now)?
+                    said.push("p$step")
                 }
                 2 => { let _ = w.handle(.Stop { thread }, now)? }
                 3 => { let _ = w.handle(.Remind { thread, when: "${1 + rng.below(9)}s", prompt: "later" }, now)? }
                 4 => { let _ = w.fire_timers(now)? }
+                5 => { let _ = react(mut w, thread)? }
                 _ => if (try running.pop()) is .Ok(start) {
                     w.ended(start.turn, if rng.below(2) == 0 { .Cancelled } else { .Completed }, now)?
                 }
             }
-            running.append_move(w.take_starts())
+            running.append_move(note_starts(mut w, mut started))
             assert running.len() <= 1
-            note_answers(mut w, mut answered)
         }
         let _ = w.fire_timers(1_000_000)?
-        running.append_move(w.take_starts())
+        running.append_move(note_starts(mut w, mut started))
         while (try running.pop()) is .Ok(start) {
             w.ended(start.turn, .Completed, 1_000_001)?
-            running.append_move(w.take_starts())
-            note_answers(mut w, mut answered)
+            running.append_move(note_starts(mut w, mut started))
         }
         assert viz.store.timers()?.is_empty()
-        // Reminders answer to a message already said, so only first answers count.
-        let first: Vec<str> = []
-        for to in answered { if !first.contains(to) { first.push(to.clone()) } }
-        assert first == said
+        assert started == said
     }
 }
 
-priv fn note_answers(mut w: Workspace, mut answered: Vec<str>) {
-    for post in w.take_posts() {
-        if post.message is .Reply { reply_to, .. } { answered.push(reply_to.clone()) }
+/// Takes the new turns, noting the prompts that came from Discord.
+priv fn note_starts(mut w: Workspace, mut started: Vec<str>) -> Vec<Start> {
+    let starts = w.take_starts()
+    for start in starts {
+        if start.spec.prompt.starts_with("[Discord") { started.push(std.text.split(start.spec.prompt, "\n")[1].clone()) }
     }
+    starts
 }

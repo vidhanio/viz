@@ -8,6 +8,10 @@ pub enum Entry {
     Thought { text: str }
     Tool { id: str, title: str, status: str }
     Plan { steps: Vec<acp.PlanStep> }
+    /// Something done on Discord. No outcome yet means it is on its way.
+    Discord { call: u64, action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome> }
+    /// A message to another bot.
+    Told { bot: str, text: str }
 }
 
 /// The words of an entry that search should find.
@@ -16,6 +20,8 @@ pub fn Entry.words(entry: Entry) -> str {
         .Text { text } | .Thought { text } => text.clone()
         .Tool { title, .. } => title.clone()
         .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
+        .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
+        .Discord { .. } => ""
     }
 }
 
@@ -26,11 +32,18 @@ pub fn Transcript.new() -> Transcript { Transcript { entries: [] } }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
-/// The last thing the harness said, which is its answer.
-pub fn Transcript.last_words(t: Transcript) -> str {
-    let last = ""
-    for entry in t.entries { if entry is .Text { text } { last = text.clone() } }
-    last
+/// Adds something the bot did through viz, and returns its place.
+pub fn Transcript.note(mut t: Transcript, entry: Entry) -> u64 { t.push(entry.clone()) }
+
+/// Records how a call went, and returns its place.
+pub fn Transcript.settle(mut t: Transcript, id: u64, how: viz.connector.Outcome) -> Option<u64> {
+    for i in 0..t.entries.len() {
+        if t.entries[i] is .Discord { call, action, .. } && call == id {
+            t.entries[i] = .Discord { call: id, action: action.clone(), outcome: .Some(how.clone()) }
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 /// Folds in one event and returns the index of the entry it added or changed.

@@ -91,7 +91,7 @@ priv fn check_instructions(move value: Option<toml.Value>, path: str) fails { Er
 
 priv fn check_discord(move value: Option<toml.Value>, path: str) fails { Error } {
     let .Some(v) = value else { return }
-    known(v, path, ["token", "owner"])?
+    known(v, path, ["token", "users", "channels", "gateway", "api"])?
     match v.get("token") {
         .Some(token) => check_secret(token, "${path}.token")?
         .None => ()

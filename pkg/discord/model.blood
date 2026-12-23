@@ -182,7 +182,17 @@ pub fn decode_message_id(json: str) -> MessageId fails { std.json.Bad, InvalidId
 }
 
 @derive(std.Json)
-priv struct WireChannel { name: Option<str> = .None }
+priv struct WireChannel {
+    @std.Json(rename: "type")
+    kind: Option<u64> = .None
+    name: Option<str> = .None
+}
+
+/// Whether the answer to `get_channel` is a direct message with one person.
+pub fn is_direct(json: str) -> bool {
+    let raw = std.json.decode<WireChannel>(json) catch { _ => return false }
+    raw.kind == .Some(1)
+}
 
 /// The answer to `get_channel`: its name, which a direct message has none of.
 pub fn decode_channel_name(json: str) -> Option<str> {
