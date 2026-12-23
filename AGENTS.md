@@ -7,6 +7,8 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`. See [Already built](#already-built).
 - Protocol and state logic does no I/O and is tested as plain values. Real processes, sockets and files sit in thin loops around it.
 - `pkg/` holds libraries that know nothing about viz (`acp`, `discord`). `src/` is viz.
+- Shared client behavior belongs in `src/session`. Keep it independent of terminal APIs, rendering, sockets and clocks.
+  `src/screen` owns keys, menus, the editor and cell layout. A desktop view can reuse the same model and `viz.client`.
 - Types say what a value is. An id is a one-field struct with a private value, a name or other checked text has a `parse`
   that can fail, a number with limits is a refinement (`type Hops = u64 where self <= 20`), a status is an enum. Plain `str`
   is for text people or models wrote. Viz's own are in `src/types`. Text becomes a type once, where it enters. Never refine

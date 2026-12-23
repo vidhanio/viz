@@ -1,0 +1,54 @@
+namespace viz.session
+
+struct Draft { thread: Option<viz.types.ThreadId>, text: str }
+
+/// Tabs live in one client. Closing a tab never changes a thread on the server.
+pub fn Model.tab_index(s: Model) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.active == .Some(s.tabs[i]) { return .Some(i) } }
+    .None
+}
+
+pub fn Model.created(mut s: Model, id: viz.types.ThreadId) {
+    s.active = .Some(id)
+    if s.tab_index() is .None { s.tabs.push(id) }
+}
+
+/// Trade the current editor contents for the draft belonging to the new selection.
+pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, text: str) -> str {
+    if s.active == next { return text.clone() }
+    if !text.is_empty() { s.drafts.push(Draft { thread: s.active, text: text.clone() }) }
+    s.turns.clear()
+    s.questions.clear()
+    s.active = next
+    if next is .Some(id) { s.created(id) }
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].thread == next {
+            let draft = s.drafts.swap_remove(i) ?? { break }
+            return draft.text
+        }
+    }
+    ""
+}
+
+pub fn Model.neighbor(s: Model, back: bool) -> Option<viz.types.ThreadId> {
+    let n = s.tabs.len()
+    if n == 0 { return .None }
+    let index = if s.tab_index() is .Some(i) {
+        (i + if back { n - 1 } else { 1 }) % n
+    } else { if back { n - 1 } else { 0 } }
+    .Some(s.tabs[index])
+}
+
+pub fn Model.close_tab(mut s: Model) -> Option<viz.types.ThreadId> {
+    let i = s.tab_index() ?? s.tabs.len()
+    if i < s.tabs.len() { let _ = s.tabs.remove(i) ?? { return .None } }
+    if s.tabs.is_empty() { return .None }
+    .Some(s.tabs[std.num.min(i, s.tabs.len() - 1)])
+}
+
+pub fn Model.replace_threads(mut s: Model, threads: [viz.store.Thread]) {
+    s.threads = threads.to_vec()
+    let open: Vec<viz.types.ThreadId> = []
+    for id in s.tabs { if s.index(id) is .Some { open.push(id) } }
+    s.tabs = open
+}

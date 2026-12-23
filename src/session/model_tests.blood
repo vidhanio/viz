@@ -1,0 +1,65 @@
+namespace viz.session
+
+priv fn thread(number: i64, parent: Option<viz.types.ThreadId> = .None) -> viz.store.Thread {
+    viz.store.Thread {
+        id: viz.types.ThreadId.new(number), title: "Thread $number", repo: "/r", cwd: "/r",
+        harness: viz.types.HarnessName.new("example"), parent, session: .None, bot: .None, archived: false,
+        updated_at: viz.types.Moment { ms: 0 }, status: .None,
+    }
+}
+
+test "session tree orders siblings and promotes children of missing parents" {
+    let root = thread(1)
+    let child = thread(2, .Some(root.id))
+    let grandchild = thread(3, .Some(child.id))
+    let peer = thread(4, .Some(root.id))
+    let rows = tree([grandchild.clone(), root.clone(), peer.clone(), child.clone()])
+    assert [row.index for row in rows] == [1, 2, 3, 0]
+    assert [row.depth for row in rows] == [0, 1, 1, 2]
+    let orphans = tree([grandchild, peer, child])
+    assert [row.depth for row in orphans] == [0, 0, 1]
+}
+
+test "session tabs cycle in both directions and keep drafts even across a close" {
+    let s = Model {}
+    let a = thread(1)
+    let b = thread(2)
+    s.replace_threads([a.clone(), b.clone()])
+    assert s.select(.Some(a.id), "new") == ""
+    assert s.select(.Some(b.id), "a") == ""
+    assert s.neighbor(false) == .Some(a.id)
+    assert s.neighbor(true) == .Some(a.id)
+    assert s.close_tab() == .Some(a.id)
+    assert s.select(.Some(a.id), "b") == "a"
+    assert s.tabs == [a.id]
+    assert s.select(.Some(b.id), "") == "b"
+    assert s.select(.None, "") == "new"
+    s.replace_threads([b.clone()])
+    assert s.tabs == [b.id]
+}
+
+test "session ignores another thread's updates and late snapshots, reopens after a gap" {
+    let s = Model {}
+    let a = thread(1)
+    let b = thread(2)
+    let id = viz.types.TurnId.new(1)
+    let turn = viz.store.Turn {
+        id, prompt: "hello", status: .Running, error: .None, source: .None,
+        started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+    }
+    let _ = s.select(.Some(a.id), "")
+    assert s.update(.Turn { thread: b.id, turn: turn.clone() }) == .None
+    s.opened(b, [viz.protocol.PastTurn { turn: turn.clone(), entries: [] }], [])
+    assert s.turns.is_empty()
+    assert s.update(.Turn { thread: a.id, turn: turn.clone() }) == .Conversation
+    let entry = viz.transcript.Entry.Text { text: "answer" }
+    assert s.update(.Entry { thread: a.id, turn: id, place: 1, entry: entry.clone() }) == .Reopen(a.id)
+    assert s.turns[0].entries.is_empty()
+    for _ in 0..2 {
+        assert s.update(.Entry { thread: a.id, turn: id, place: 0, entry: entry.clone() }) == .Conversation
+    }
+    assert s.turns[0].entries == [entry]
+    let usage = acp.Usage { size: 2000, used: 100, cost: .None }
+    let _ = s.update(.Entry { thread: a.id, turn: id, place: 1, entry: .Usage { context: usage.clone() } })
+    assert s.summary().usage == .Some(usage)
+}

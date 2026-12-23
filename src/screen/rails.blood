@@ -1,10 +1,10 @@
 namespace viz.screen
 
 fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
-    let nodes = tree(s.threads)
+    let nodes = viz.session.tree(s.model.threads)
     let cursor = 0u64
     for i in 0..nodes.len() {
-        if s.current() == .Some(nodes[i].index) { cursor = i; break }
+        if s.model.current() == .Some(nodes[i].index) { cursor = i; break }
     }
     let count = std.num.min(nodes.len(), height - 7)
     let start = window(cursor, nodes.len(), count)
@@ -20,8 +20,8 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
         blank(mut v)
         for i in start..start + count {
             let node = nodes[i]
-            let thread = s.threads[node.index]
-            let selected = s.active == .Some(thread.id)
+            let thread = s.model.threads[node.index]
+            let selected = s.model.active == .Some(thread.id)
             let indent = std.num.min(node.depth, 5u64) * 2
             let mark = if thread.bot is .Some { "@" } else if node.depth > 0 { "↳" } else { "•" }
             let ink = match thread.status {
@@ -37,7 +37,7 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
             v.on_click(.Pick(thread.id))
         }
         v.spacer(.Fill, .Fill)
-        let total = s.threads.len()
+        let total = s.model.threads.len()
         label(mut v, if s.offline { " Offline" } else { " $total open" }, DIM)
         blank(mut v)
     }
@@ -54,18 +54,18 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
     v.col(width: cells(width), height: .Fill, padding: tui.Insets.xy(2, 1), background: color(RAIL), clip: true) { v =>
         label(mut v, "Session", TEXT, true)
         blank(mut v)
-        if s.current() is .Some(i) {
-            let t = s.threads[i]
+        if s.model.current() is .Some(i) {
+            let t = s.model.threads[i]
             let state = match t.status { .Some(status) => "$status", .None => "new" }
             stat(mut v, "Status", state)
             stat(mut v, "Harness", "${t.harness}")
             stat(mut v, "Thread", "#${t.id}")
-            stat(mut v, "Turns", "${s.turns.len()}")
-            stat(mut v, "Tools", "${s.timeline.tools}")
+            stat(mut v, "Turns", "${s.model.turns.len()}")
+            stat(mut v, "Tools", "${s.timeline.summary.tools}")
             blank(mut v)
             label(mut v, "Context", TEXT, true)
             blank(mut v)
-            if s.timeline.usage is .Some(u) && u.size > 0 {
+            if s.timeline.summary.usage is .Some(u) && u.size > 0 {
                 let permille = std.num.min(1000u64, std.u64.saturating_mul(u.used, 1000) / u.size)
                 v.progress(foreground: color(if permille > 850 { ACCENT } else { BLUE }), track_color: color(SELECTED), permille: permille.to_u16())
                 stat(mut v, "${u.used} / ${u.size}", "${permille / 10}%")
@@ -74,13 +74,13 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
         } else if s.preferred is .Some(name) { stat(mut v, "Harness", "$name") }
         blank(mut v)
         label(mut v, "Directory", TEXT, true)
-        let path = if s.current() is .Some(i) { s.threads[i].cwd.clone() } else { s.dir.clone() }
+        let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.dir.clone() }
         v.text_untrusted(path, width: .Fill, wrap: true, foreground: color(SOFT))
-        if !s.timeline.plan.is_empty() {
+        if !s.timeline.summary.plan.is_empty() {
             blank(mut v)
             label(mut v, "Plan", TEXT, true)
             blank(mut v)
-            for step in s.timeline.plan {
+            for step in s.timeline.summary.plan {
                 let (mark, ink) = match step.status {
                     .Completed => ("✓", GREEN)
                     .InProgress => ("•", BLUE)

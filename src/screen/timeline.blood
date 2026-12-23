@@ -10,9 +10,7 @@ struct Timeline {
     lines: Vec<Line> = []
     width: u64 = 0
     dirty: bool = true
-    usage: Option<acp.Usage> = .None
-    plan: Vec<acp.PlanStep> = []
-    tools: u64 = 0
+    summary: viz.session.Summary = viz.session.Summary {}
 }
 
 priv fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
@@ -55,15 +53,13 @@ priv fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bo
         .Text { text } => t.markdown(text)
         .Thought { text } => if details { t.write(text, .Aside) } else { t.write("› Thinking", .Aside) }
         .Tool { title, status, .. } => {
-            t.tools += 1
             let mark = match status { .Completed => "✓", .Failed => "×", _ => "•" }
             t.write("$mark  $title", if status is .Failed { .Bad } else { .Aside })
         }
         .Plan { steps } => {
-            t.plan = steps.clone()
             if details { for step in steps { t.write("·  ${step.content}", .Aside) } }
         }
-        .Usage { context } => t.usage = .Some(context.clone())
+        .Usage { .. } => {}
         .Told { bot, text } => { t.write(text, .Body); t.write("→ $bot", .Aside) }
         .Discord { action, outcome, .. } => {
             let label = match action {
@@ -83,8 +79,8 @@ priv fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bo
 
 fn Screen.measure(mut s: Screen, width: u64) {
     if !s.timeline.dirty && s.timeline.width == width { return }
-    let t = Timeline { width, dirty: false }
-    for past in s.turns {
+    let t = Timeline { width, dirty: false, summary: s.model.summary() }
+    for past in s.model.turns {
         if !t.lines.is_empty() { t.write("", .Body) }
         t.write("", .Prompt)
         t.write(past.turn.prompt, .Prompt)
@@ -95,7 +91,7 @@ fn Screen.measure(mut s: Screen, width: u64) {
         if past.turn.error is .Some(reason) { t.write(reason, .Bad) }
         else if past.turn.status != .Completed && past.turn.status != .Running { t.write("${past.turn.status}", .Aside) }
     }
-    for q in s.questions {
+    for q in s.model.questions {
         t.write(q.text, .Question)
         match q.kind {
             .Choice { choices } => for c in choices { t.write("${c.id.as_str()}  ·  ${c.name}", .Body) }

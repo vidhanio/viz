@@ -1,0 +1,23 @@
+namespace viz.session
+
+/// The latest reported context and plan, plus tools used across the loaded turns.
+pub struct Summary {
+    pub usage: Option<acp.Usage> = .None
+    pub plan: Vec<acp.PlanStep> = []
+    pub tools: u64 = 0
+}
+
+pub fn Model.summary(s: Model) -> Summary {
+    let summary = Summary {}
+    for past in s.turns {
+        for entry in past.entries {
+            match entry {
+                .Tool { .. } => summary.tools += 1
+                .Usage { context } => summary.usage = .Some(context.clone())
+                .Plan { steps } => summary.plan = steps.clone()
+                _ => {}
+            }
+        }
+    }
+    summary
+}

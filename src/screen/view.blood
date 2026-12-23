@@ -49,22 +49,22 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
 }
 
 priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
-    let total = s.tabs.len() + if s.active is .None { 1u64 } else { 0u64 }
+    let total = s.model.tabs.len() + if s.model.active is .None { 1u64 } else { 0u64 }
     let shown = std.num.min(total, std.num.max(1u64, (width - 5) / 18))
-    let start = window(s.tab_index() ?? s.tabs.len(), total, shown)
+    let start = window(s.model.tab_index() ?? s.model.tabs.len(), total, shown)
     let size = std.num.min(32u64, (width - 5) / std.num.max(1u64, shown))
     v.row(width: .Fill, height: cells(3), background: color(RAIL)) { v =>
         for i in start..start + shown {
-            let draft = i == s.tabs.len()
-            let active = if draft { true } else { s.active == .Some(s.tabs[i]) }
-            let title = if draft { "New thread" } else if s.index(s.tabs[i]) is .Some(j) {
-                s.threads[j].title.clone()
+            let draft = i == s.model.tabs.len()
+            let active = if draft { true } else { s.model.active == .Some(s.model.tabs[i]) }
+            let title = if draft { "New thread" } else if s.model.index(s.model.tabs[i]) is .Some(j) {
+                s.model.threads[j].title.clone()
             } else { "Opening…" }
             v.row_keyed("tab-$i", width: cells(size), height: .Fill, padding: tui.Insets.xy(2, 1),
                 background: color(if active { BASE } else { RAIL }), hover_background: color(FIELD)) { v =>
                 label(mut v, title, if active { TEXT } else { DIM }, active)
             }
-            if !draft { v.on_click(.Pick(s.tabs[i])) }
+            if !draft { v.on_click(.Pick(s.model.tabs[i])) }
         }
         v.col_keyed("plus", width: cells(5), height: .Fill, padding: tui.Insets.xy(2, 1), hover_background: color(FIELD)) { v =>
             label(mut v, "+", ACCENT, true)
@@ -118,11 +118,11 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
         .Results => "Search results"
-        .Write => if !s.questions.is_empty() { "Answer  ·  /decline" } else { "Ask anything…   / commands" }
+        .Write => if !s.model.questions.is_empty() { "Answer  ·  /decline" } else { "Ask anything…   / commands" }
     }
-    let agent = if s.current() is .Some(i) { "${s.threads[i].harness}" }
+    let agent = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
         else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
-    let busy = if s.current() is .Some(i) { s.threads[i].status == .Some(.Running) } else { false }
+    let busy = if s.model.current() is .Some(i) { s.model.threads[i].status == .Some(.Running) } else { false }
     s.editor.sync_scroll((width - 4).to_u16(), lines.to_u16())
     v.col(width: .Fill, height: cells(lines + 3), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: color(FIELD)) { v =>
         tui.text_input(mut v, "prompt", mut s.editor, hint, height: cells(lines), foreground: color(TEXT), background: color(FIELD), placeholder_color: color(DIM))
@@ -130,7 +130,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         v.row(width: .Fill, height: cells(1)) { v =>
             label(mut v, agent, ACCENT, true)
             let status = if s.offline { "Offline" } else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
-                else if !s.questions.is_empty() { "Needs answer" } else if busy { "● Working   ctrl+x stop" }
+                else if !s.model.questions.is_empty() { "Needs answer" } else if busy { "● Working   ctrl+x stop" }
                 else if s.scroll > 0 { "↓ Latest   esc" } else { "enter send" }
             v.text(status, foreground: color(if busy { BLUE } else { DIM }))
         }

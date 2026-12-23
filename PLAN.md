@@ -31,7 +31,7 @@ Conversations outlive processes and stay readable when execution fails. Everythi
 | Discord inside the server | A **connector** in its own namespace, configured per bot | Other services can be added without touching the engine. See [Connectors](#connectors). |
 | Bots | A named thread with a home directory | No second execution model. |
 | Timers | Keep in viz, rebuilt on a `Clock` service | Portable without systemd, and testable on a fake clock. See [Timers](#timers). |
-| `viz-client` / `viz-app` / `viz-tui` split | One TUI | The split existed to share code with the desktop app. |
+| Client | One TUI now | Share the session model, agent tree, tabs, drafts and live updates with any future desktop view. |
 
 ## Shape
 

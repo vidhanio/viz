@@ -1,0 +1,68 @@
+/// A terminal or graphical client can apply the same daemon snapshots and updates.
+/// The view owns input and rendering. The model never opens a socket.
+namespace viz.session
+
+pub struct Model {
+    pub threads: Vec<viz.store.Thread> = []
+    pub active: Option<viz.types.ThreadId> = .None
+    pub tabs: Vec<viz.types.ThreadId> = []
+    pub turns: Vec<viz.protocol.PastTurn> = []
+    pub questions: Vec<viz.protocol.Question> = []
+    drafts: Vec<Draft> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change { None, Threads, Conversation, Reload, Reopen(viz.types.ThreadId) }
+
+pub fn Model.index(s: Model, id: viz.types.ThreadId) -> Option<u64> {
+    for i in 0..s.threads.len() { if s.threads[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
+
+pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol.PastTurn], questions: [viz.protocol.Question]) {
+    if s.active != .Some(thread.id) { return }
+    s.upsert(thread)
+    s.turns = turns.to_vec()
+    s.questions = questions.to_vec()
+}
+
+priv fn Model.upsert(mut s: Model, thread: viz.store.Thread) {
+    if s.index(thread.id) is .Some(i) { s.threads[i] = thread.clone() }
+    else { s.threads.push(thread.clone()) }
+}
+
+pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
+    match change {
+        .Deleted { .. } => return .Reload
+        .Thread { thread } => {
+            if thread.archived { return .Reload }
+            s.upsert(thread)
+            return .Threads
+        }
+        .Questions { thread, questions } if s.active == .Some(thread) => { s.questions = questions.clone() }
+        .Turn { thread, turn } if s.active == .Some(thread) => {
+            for i in 0..s.turns.len() {
+                if s.turns[i].turn.id == turn.id {
+                    s.turns[i].turn = turn.clone()
+                    return .Conversation
+                }
+            }
+            s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] })
+        }
+        .Entry { thread, turn, place, entry } if s.active == .Some(thread) => {
+            for i in 0..s.turns.len() {
+                if s.turns[i].turn.id != turn { continue }
+                let count = s.turns[i].entries.len()
+                if place > count { return .Reopen(thread) }
+                if place == count { s.turns[i].entries.push(entry.clone()) }
+                else { s.turns[i].entries[place] = entry.clone() }
+                return .Conversation
+            }
+            return .Reopen(thread)
+        }
+        _ => return .None
+    }
+    .Conversation
+}

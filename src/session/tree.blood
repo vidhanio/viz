@@ -1,0 +1,29 @@
+namespace viz.session
+
+/// A visible thread and its indentation, in parent-first order.
+@derive(Copy, Eq, Show)
+pub struct Node { pub index: u64, pub depth: u64 }
+
+/// Preserve sibling order. Hiding a parent promotes its children to roots.
+pub fn tree(threads: [viz.store.Thread]) -> Vec<Node> {
+    let indices: Map<viz.types.ThreadId, u64> = Map.new()
+    for i in 0..threads.len() { indices.insert(threads[i].id, i) }
+    let children: Map<u64, Vec<u64>> = Map.new()
+    let stack: Vec<Node> = []
+    let out: Vec<Node> = []
+    let i = threads.len()
+    while i > 0 {
+        i -= 1
+        if threads[i].parent is .Some(parent) && indices.get_cloned(parent) is .Some(index) {
+            children.push_entry(index, i)
+        } else { stack.push(Node { index: i, depth: 0 }) }
+    }
+    while !stack.is_empty() {
+        let node = stack.pop() ?? { break }
+        out.push(node)
+        if children.get_view(node.index) is .Some(group) {
+            for child in group.view_of() { stack.push(Node { index: child, depth: node.depth + 1 }) }
+        }
+    }
+    out
+}

@@ -34,8 +34,8 @@ fn Screen.items(s: Screen) -> Vec<Item> {
             query = text[1..].clone()
             options = commands()
         }
-        .Threads => for node in tree(s.threads) {
-            let t = s.threads[node.index]
+        .Threads => for node in viz.session.tree(s.model.threads) {
+            let t = s.model.threads[node.index]
             options.push(Item { title: t.title.clone(), hint: "${t.harness}", index: node.index })
         }
         .Harnesses => for i in 0..s.names.len() { options.push(Item { title: "${s.names[i]}", index: i }) }
@@ -78,7 +78,7 @@ priv fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect
     }
     match cmd {
         .Quit => return .Quit
-        .Close => return s.close_tab()
+        .Close => return if s.model.close_tab() is .Some(id) { s.pick(id) } else { s.new_chat() }
         .New => return s.new_chat()
         .Switch => return s.menu(.Threads)
         .Harness => return s.menu(.Harnesses)
@@ -87,11 +87,11 @@ priv fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect
         .Info => s.right = !s.right
         .Details => { s.details = !s.details; s.timeline.dirty = true }
         .Stop | .Rename | .Interrupt | .Decline => {
-            let .Some(thread) = s.active else { s.notice = "Open a thread first"; return .Draw }
+            let .Some(thread) = s.model.active else { s.notice = "Open a thread first"; return .Draw }
             if cmd == .Stop { return .Ask(.Stop { thread }) }
             if cmd == .Rename { return .Ask(.Rename { thread, title: argument.clone() }) }
             if cmd == .Interrupt { return .Ask(.Send { thread, prompt: argument.clone(), interrupt: true }) }
-            if !s.questions.is_empty() { return .Ask(.Answer { thread, question: s.questions[0].id, answer: .None }) }
+            if !s.model.questions.is_empty() { return .Ask(.Answer { thread, question: s.model.questions[0].id, answer: .None }) }
             s.notice = "No pending question"
         }
     }
@@ -114,7 +114,7 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
             s.preferred = .Some(name)
             return .Draw
         }
-        let id = if mode == .Threads { s.threads[item.index].id } else { s.hits[item.index].thread }
+        let id = if mode == .Threads { s.model.threads[item.index].id } else { s.hits[item.index].thread }
         return s.pick(id)
     }
     if std.text.trim(prompt).is_empty() { return .None }
@@ -131,9 +131,9 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
         return .Draw
     }
     if prompt.starts_with("//") { s.editor.set_text(prompt[1..].clone()) }
-    if s.active is .Some(thread) {
-        if !s.questions.is_empty() {
-            let q = s.questions[0]
+    if s.model.active is .Some(thread) {
+        if !s.model.questions.is_empty() {
+            let q = s.model.questions[0]
             return .Ask(.Answer { thread, question: q.id, answer: .Some(s.editor.text()) })
         }
         return .Ask(.Send { thread, prompt: s.editor.text(), interrupt })
@@ -158,7 +158,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
     if kind == terminal.KEY_RELEASE { return .None }
     s.notice = ""
     if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .Quit }
-    if tui.matches_chord(tui.chord('w', terminal.MOD_CTRL), ev) { return s.close_tab() }
+    if tui.matches_chord(tui.chord('w', terminal.MOD_CTRL), ev) { return if s.model.close_tab() is .Some(id) { s.pick(id) } else { s.new_chat() } }
     if tui.matches_chord(tui.chord('t', terminal.MOD_CTRL), ev) { return s.menu(.Threads) }
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
     if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
@@ -182,7 +182,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
             s.cursor = (s.cursor + if code == terminal.KEY_UP { n - 1 } else { 1 }) % n
             return .Draw
         }
-        if code == terminal.KEY_TAB { return s.cycle((mods & terminal.MOD_SHIFT) != 0) }
+        if code == terminal.KEY_TAB { return if s.model.neighbor((mods & terminal.MOD_SHIFT) != 0) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
     let action = s.editor.handle_key(tui.KeyEvent { code, mods, kind })
     if action == .Changed { s.cursor = 0 }
