@@ -238,7 +238,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
             s.cursor = (s.cursor + if code == terminal.KEY_UP { n - 1 } else { 1 }) % n
             return .Draw
         }
-        if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.want(.Step { key: viz.settings.MODE.clone() }) }
+        if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(.Harder, "") }
         if code == terminal.KEY_TAB { return if s.model.neighbor(false) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {

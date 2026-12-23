@@ -142,13 +142,14 @@ threads by repository, model, effort, mode and harness switching with a handoff.
 Neon read the code with fresh eyes, as a viz thread. Its bugs that held up are fixed: redo after a branch was given up, a
 harness that lost its session, words lost when viz closes, endless Discord retries. Still to do, in this order:
 
-1. **Slow work off the desk's lock.** `Desk.ask` holds one mutex while Git adds a worktree or undoes a turn, so every running
-   turn and screen waits. Then a Discord call can answer its own request, and `CallId`, `Calling` and `Did` can go.
-2. **Diffs by turn and thread**, line comments to the agent, then commit and clean up (step 2 above).
-3. **`viz wait ID... --any`**, a mark in the agent tree for threads that need you, and a key that goes to the next one.
-4. **What a harness printed to stderr** goes with its failure. Now it says only "exited before finishing".
-5. **`Screen`'s popups as one value** instead of a mode, a saved draft and a cursor that must agree.
-6. Later: more than the latest 50 turns, forking a thread, derived ACP codecs, one decode for the config.
+1. **Diffs by turn and thread**, line comments to the agent, then commit and clean up (step 2 above).
+2. **`viz wait ID... --any`**, a mark in the agent tree for threads that need you, and a key that goes to the next one.
+3. **What a harness printed to stderr** goes with its failure. Now it says only "exited before finishing".
+4. **`Screen`'s popups as one value** instead of a mode, a saved draft and a cursor that must agree.
+5. Later: more than the latest 50 turns, forking a thread, derived ACP codecs, one decode for the config.
+
+Not now: Git's work under the desk's lock. Neon put it first, but adding a worktree took 8 ms on viz, 18 ms on vidhanix and 256 ms
+on 30,000 files (measured 2026-12-23), and Blood's server runs one handler at a time anyway.
 
 ## Owner decisions
 

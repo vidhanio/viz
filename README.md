@@ -47,8 +47,8 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Action | Keys or command |
 |---|---|
 | New thread in the current directory | Ctrl+N or `/new` |
-| Choose the model, how hard it thinks, the mode | Ctrl+X M, T or A; `/model`, `/effort`, `/mode` |
-| Next effort, next mode | Ctrl+T, Shift+Tab |
+| Choose the model, how hard it thinks, the mode | Ctrl+X M, Ctrl+X T; `/model`, `/effort`, `/mode` |
+| Next effort | Shift+Tab |
 | Move to another harness, or start with one | `/harness` |
 | Every key that follows Ctrl+X | Ctrl+X, then look |
 | Switch agent | Ctrl+X L, type a name, then Enter |
@@ -65,7 +65,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
 | Rename, search saved conversations | `/rename title`, `/search words` |
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc |
-| Show thoughts, commands and long changes in full, or a row each | Ctrl+O, `/details` |
+| Show thoughts, commands and long changes in full, or a row each | Ctrl+T, `/details` |
 | Toggle agents, session | Ctrl+B, Ctrl+R |
 | Empty the prompt, quit | Ctrl+C, then Ctrl+C or Ctrl+Q |
 

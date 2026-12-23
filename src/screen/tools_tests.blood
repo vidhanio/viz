@@ -26,6 +26,6 @@ test "screen gives thoughts and finished tools a row each, with their changes, u
         assert app.contains("✓  sh -c") && app.contains("make all") == details
         assert app.contains("Reading the log") && app.contains("It fails late") == details
         assert app.contains("×  Run tests") && app.contains("+ hi")
-        let _ = s.key(.Key { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+        let _ = s.key(.Key { code: 't', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
     }
 }

@@ -12,9 +12,9 @@ enum Command {
     Model
     @Bound(hint: "How hard it thinks", after: "t")
     Effort
-    @Bound(hint: "Next effort", ctrl: "t")
+    @Bound(hint: "Think harder, or least again   shift+tab")
     Harder
-    @Bound(hint: "Switch mode", after: "a")
+    @Bound(hint: "Switch mode")
     Mode
     @Bound(hint: "Switch harness", after: "h")
     Harness
@@ -40,7 +40,7 @@ enum Command {
     Search
     @Bound(hint: "Rename thread", after: "r")
     Rename
-    @Bound(hint: "Everything in full, or a row each", after: "d", ctrl: "o")
+    @Bound(hint: "Everything in full, or a row each", after: "d", ctrl: "t")
     Details
     @Bound(hint: "Agents pane", after: "b", ctrl: "b")
     Tree
