@@ -22,10 +22,27 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `tools/e2e` drives the real `viz serve` with `curl` and a scripted harness; the gate runs it. `KEEP=1` keeps its log, database
   and every update. Add a scenario there for anything a client can see.
 - `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.
+- `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
 - Suspicious of an easy `ok`? Check that the file was loaded: `blood map 'viz.name.*'` must list your functions.
 - When you check something by hand twice, make it a tool here.
+- Blood refuses two builds of a workspace at once (`superseded by a newer owner`). `tools/build DIR` builds everything once;
+  `BUILT=DIR` hands the result to the end-to-end scripts. Two agents need two worktrees.
+
+## Fakes
+
+Reach for one before a real process, socket or clock. None of them is Rust.
+
+| Stand-in | Use it for |
+|---|---|
+| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD` |
+| `Scripted` in `src/run/script_tests.blood` | A whole turn in memory: random delivery, `SimClock`, one seed per case. Ten simulated seconds cost nothing |
+| `tools/fake-agent` | The same script as a process, for `tools/e2e` |
+| `tools/fake-discord` | A Discord on localhost for any number of bots; `curl` speaks as a person. `tools/e2e-discord` shows how |
+| `std.sim`, `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, `sql.sqlite.Memory`, `std.sys.Dns.Memory`, `*.Test`, `*.Fixed` | Clock, scheduler, files, database, names, processes, environment |
+
+A failing seed prints a `blood test --replay` line that repeats it exactly.
 
 ## Prove it
 
@@ -71,6 +88,15 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 
 - `@cli.Command(...)` silently ignores a setting it doesn't know. Check spelling against `std/cli`, and run the command.
 
+- Closures are second-class: none can be stored in a `let`, and one that itself takes a closure to `Shared.with_mutex` may
+  have to move into a named `fn`.
+- `[T]` and fixed arrays have no `contains` or `push`; take a `Vec<T>`. A `Vec` can't change while it is iterated.
+- A local named like a package (`discord`) hides the package.
+- Implement `std.Show` by hand for an id or name, so that `"$id"` prints `3`. The derived one prints `ThreadId { raw: 3 }`,
+  and nothing warns you when that ends up in a message.
+- `sql"..$x.."` needs `sql.Param` as well as `sql.ToVal` for a type of our own. `src/types` has the three lines.
+- A constructor for values known to be good uses `requires` (traps); `parse` is for text from outside (fails).
+
 **Tasks**
 - `fork` only borrows, only `Shareable` values, and only from things that outlive the scope. Data made inside a loop can't
   enter a task: send it through a `Channel` the task already borrows.
@@ -86,6 +112,11 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `IoChild` lends no descriptor, so a run reads its harness in 20 ms slices.
 
 **Services, layers and `http`**
+- A layer keeps mutable state in a `std.sync.Mutex`, even a linear one: `with_try` for calls that can fail, and `into_inner`
+  in its `defer` (`src/run/process.blood`).
+- `cannot provide layer X in a non-entry function`: X needs a service provided in that same function. Provide that one from
+  the test or `main` instead.
+- A `204` answer with a `Content-Length` is refused as malformed. The client is right.
 - Share state between tasks and request handlers with a service whose layer owns a `Shared<Mutex<..>>` (`src/daemon/desk.blood`).
   `sql.Db`, `SseHub` and `ServerHandle` all work from many tasks inside it.
 - A layer's `let` or `defer` is one plain call: a nested call, an operator, a block or a written type argument is refused with

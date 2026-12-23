@@ -40,7 +40,7 @@ viz tui ──┐
 viz CLI ──┴─ Unix socket ─ Workspace ─┬─ Store       (threads, turns, entries, timers, search)
                                       ├─ Git         (worktrees)
                                       ├─ Timers      (one loop, next due time)
-                                      ├─ Run*        (one scope: ACP child, commands, questions, unfinished output)
+                                      ├─ Run*        (a conversation with an `Agent`: a harness process, or a script in tests)
                                       └─ Connector*  (one task per bot and service, e.g. Discord)
 ```
 
@@ -62,7 +62,8 @@ A connector carries one bot's conversations to and from an outside service. Conn
 ```toml
 [bots.keeper.discord]
 token = { file = "/run/secrets/discord-bot" }
-owner = "123456789012345678"
+users = ["198273645091827364"]       # who the bot listens to
+channels = ["1319482207996870718"]   # and where; both must match. Direct messages need only an allowed user
 ```
 
 - `viz.connector.Config` is an enum with a variant per service, so a new service is a new variant and the compiler lists
@@ -70,6 +71,14 @@ owner = "123456789012345678"
 - A connector knows two things: hand viz an incoming message, and deliver a reply or a typing state. Login, formatting,
   message splitting and who may write to the bot stay in its own namespace.
 - Each one runs in its own task. A failure shows on its bot and is retried; threads and other connectors carry on.
+- A bot is one lasting chat with one memory. A message from Discord, another bot or a timer arrives as a prompt that says
+  where it is from. What the bot writes is seen in viz only; it reaches anyone else with a command (`viz discord reply`,
+  `send`, `react`, `read`, `viz message BOT`), and doing nothing ends the exchange.
+- On Discord a bot wakes for a direct message, a tag or a reply. An untagged message wakes it only if it spoke in the channel's
+  last 5, and it judges whether that was meant for it. Bots hear each other only when tagged, and stop after 20 messages
+  without a person.
+- A stranger's words reach a bot only as a quote in an allowed person's reply, or when it reads a channel, marked as untrusted.
+- viz's database holds every message, with Discord's ids and a link. Screens show the bot's chat, never a copy of Discord.
 - Discord uses Blood's own TLS, which its authors call unaudited. The bot token passes through it.
 
 ## Timers
@@ -88,7 +97,7 @@ share it.
 
 | Need | State | Evidence |
 |---|---|---|
-| ACP over a piped child | Good | **ran**: `initialize` round trip with `viz-mock-acp` |
+| ACP over a piped child | Good | **ran**: DeepSeek, and thousands of scripted turns |
 | Killing process groups | Good | **ran**: 200 spawn/kill rounds on 8 workers, 0 surviving grandchildren, descriptors 4 → 4 |
 | SQLite schema | Good | **ran**: `0001_schema.sql` unchanged on `bsqlite`; partial unique index, upsert, `RETURNING`, cascades; stock SQLite reports `integrity_check` ok |
 | Full-text search | Usable | **ran**: contentless-delete FTS5 inserts, `MATCH`, trigger deletes. `bm25()` and `rank` fail |
@@ -96,7 +105,7 @@ share it.
 | Unix socket, signals | Likely | **read**: `std.sys.Unix`, pollable signal watchers |
 | JSON, JSON-RPC | Likely | **read**: unknown fields skipped, tagged enums, bidirectional `pkg/jsonrpc`. No untagged enums; ACP types are ours to write |
 | TUI | Likely | **read**: `pkg/tui`, virtual list, wake channel, headless `TestApp`; `pkg/md` streams block events |
-| Waiting on a child *and* commands | **Risky** | **read**: `IoChild` exposes no descriptor or waker, only reads with a timeout |
+| Waiting on a child *and* commands | Good enough | **ran**: `IoChild` lends no descriptor, so a run reads in 20 ms slices; twelve cost 1% of a core |
 | Crash durability | Good | **ran**: 60 `kill -9`s across 4 writers, 150,166 acknowledged turns, none lost, stock `integrity_check` ok. Power loss untested |
 | Weeks of uptime | **Unknown** | No evidence exists for anyone yet |
 | Inline images in the TUI | Missing | **read**: no outgoing image renderer in `pkg/tui` |
@@ -107,8 +116,8 @@ a blocking compiler bug waits on upstream.
 
 ## Plan
 
-**Where it is (2026-12-22):** 1 and 2 are done. 3 works with DeepSeek; Claude and Codex are untried. 4 is written and tested
-against a scripted Discord, not a real one. 5 has the socket and every command; the TUI comes next.
+**Where it is (2026-12-22):** 1 and 2 are done. 3 works with DeepSeek; Claude and Codex are untried. 4 runs
+end to end against a fake Discord, not yet the real one. 5 has the socket and every command; the TUI comes next.
 
 Rust viz stays the daily driver until step 6, and the port uses its own state directory. A *stop* means pausing to ask the owner.
 
