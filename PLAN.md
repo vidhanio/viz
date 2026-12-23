@@ -77,7 +77,8 @@ channels = ["1319482207996870718"]   # and where; both must match. Direct messag
   last 5, and it judges whether that was meant for it. Bots hear each other only when tagged, and stop after 20 messages
   without a person.
 - A stranger's words reach a bot only as a quote in an allowed person's reply, or when it reads a channel, marked as untrusted.
-- viz stores prompts when turns start, with source IDs and links. Messages queued behind a busy bot live in memory. Screens show the bot's chat, never a copy of Discord.
+- SQLite holds prompts, source IDs, links and the inbox for each busy bot. Starting a turn consumes its queued message
+  in the same transaction. After a restart unfinished messages appear as interrupted turns for the owner to retry. Screens show the bot's chat, never a copy of Discord.
 - Discord uses Blood's own TLS, which its authors call unaudited. The bot token passes through it.
 
 ## Timers

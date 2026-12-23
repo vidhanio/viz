@@ -12,16 +12,12 @@ pub struct Workspace {
     /// The bots that can use Discord.
     on_discord: Vec<viz.types.BotName>
     last_call: viz.types.CallId
-    /// Prompts that came while their thread was busy, oldest first.
-    waiting: Vec<Waiting>
     updates: Vec<viz.protocol.Update>
 }
 
 /// Something for a bot's connector to deliver.
 @derive(Eq, Show)
 pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoing }
-
-priv struct Waiting { thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source> }
 
 /// Where a thread works.
 pub struct Place { pub repo: str, pub cwd: str }
@@ -60,7 +56,7 @@ priv struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
 pub fn Workspace.new(harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone, on_discord: Vec<viz.types.BotName> = []) -> Workspace {
     Workspace {
         harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], starts: [],
-        posts: [], on_discord: on_discord.clone(), last_call: viz.types.CallId.new(0), waiting: [], updates: [],
+        posts: [], on_discord: on_discord.clone(), last_call: viz.types.CallId.new(0), updates: [],
     }
 }
 
@@ -131,10 +127,10 @@ pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: s
     needs { sql.Db } fails { sql.Error }
 {
     if w.find(thread) is .Some {
-        w.waiting.push(Waiting { thread, prompt: prompt.clone(), source: source.clone() })
+        viz.store.enqueue(thread, prompt, source, now)?
         return
     }
-    if w.start(thread, prompt, source, now)? is .Refused { why } { w.record_refusal(thread, prompt, source, why, now)? }
+    w.dispatch(thread, viz.store.Prompt.new(prompt, source), now)?
 }
 
 /// Gives every due timer's prompt to its thread. Returns when the next one is due.
@@ -263,34 +259,27 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     let order = w.live[i].lane.ended()
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
-    if nudge { let _ = (try w.waiting.insert(0, Waiting { thread, prompt: NUDGE.clone(), source: .Some(.Nudge) })).is_ok() }
+    if nudge { viz.store.enqueue(thread, NUDGE, .Some(.Nudge), now)? }
     if order is .Some(.Start { prompt }) {
-        w.deliver(thread, prompt, .None, now)?
-        return
+        w.dispatch(thread, viz.store.Prompt.new(prompt, .None), now)?
     }
     // One that can't start leaves the thread free for the one behind it.
     while w.find(thread) is .None {
-        let .Some(next) = w.next_waiting(thread) else { return }
-        w.deliver(thread, next.prompt, next.source, now)?
+        let .Some(next) = viz.store.waiting(thread)? else { return }
+        w.dispatch(thread, next, now)?
     }
 }
 
-priv fn Workspace.next_waiting(mut w: Workspace, thread: viz.types.ThreadId) -> Option<Waiting> {
-    for n in 0..w.waiting.len() {
-        if w.waiting[n].thread == thread { return .Some(w.waiting.remove(n) ?? { return .None }) }
-    }
-    .None
-}
-
-/// A prompt nobody is waiting on couldn't start; say so where the owner will look.
-priv fn Workspace.record_refusal(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, why: str, now: viz.types.Moment)
+/// A prompt nobody is waiting on couldn't start. Keep the failure and tell the sender.
+priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt: viz.store.Prompt, now: viz.types.Moment)
     needs { sql.Db } fails { sql.Error }
 {
-    let turn = viz.store.start_turn(thread, prompt, source, now) ?? { return }
+    let .Refused { why } = w.start(thread, prompt, now)? else { return }
+    let turn = prompt.start(thread, now) catch { viz.store.Busy {} => fail sql.Error.Busy, _ => ? }
     viz.store.end_turn(turn, .Failed { error: why.clone() }, now)?
     w.turn_changed(thread)?
     let bot: Option<viz.types.BotName> = match viz.store.thread(thread)? { .Some(found) => found.bot.clone(), .None => .None }
-    w.tell_person(bot, source, "I couldn't start: $why")
+    w.tell_person(bot, prompt.source, "I couldn't start: $why")
 }
 
 /// Stops showing the bot as typing.
@@ -366,7 +355,7 @@ priv fn Workspace.open(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Rep
 priv fn Workspace.send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, interrupt: bool, now: viz.types.Moment) -> viz.protocol.Reply
     needs { sql.Db } fails { sql.Error }
 {
-    let .Some(i) = w.find(thread) else { return w.start(thread, prompt, .None, now)? }
+    let .Some(i) = w.find(thread) else { return w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
     let order = try { w.live[i].lane.send(prompt, interrupt)? } catch {
         Occupied {} => return refused("the thread is busy")
     }
@@ -374,12 +363,14 @@ priv fn Workspace.send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str
     .Done
 }
 
-priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment) -> viz.protocol.Reply
+priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply
     needs { sql.Db } fails { sql.Error }
 {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let harness = w.harnesses.get(thread.harness) catch { std.NotFound {} => return refused("no harness is called ${thread.harness}") }
-    let turn = try { viz.store.start_turn(id, prompt, source, now)? } catch {
+    let prompt = incoming.text
+    let source = incoming.source
+    let turn = try { incoming.start(id, now)? } catch {
         viz.store.Busy {} => return refused("the thread is busy")
         _ => ?
     }

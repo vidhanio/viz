@@ -234,3 +234,39 @@ test "no query text makes search fail" (seed: u64) {
         }
     }
 }
+
+test "a queued message survives a busy start and can only be claimed once" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let id = add_thread("busy", 1)?
+        let first = start_turn(id, "one", .None, at(2))?
+        enqueue(id, "two", .Some(.Timer { name: .None }), at(3))?
+        let next = waiting(id)? ?? fail std.NotFound {}
+        assert try { let _ = next.start(id, at(4))?; false } catch { Busy {} => true, _ => ? }
+        assert waiting(id)? is .Some
+        end_turn(first, .Completed, at(5))?
+        let second = next.start(id, at(6))?
+        assert waiting(id)? is .None
+        end_turn(second, .Completed, at(7))?
+        assert try { let _ = next.start(id, at(8))?; false } catch { sql.Error.NotFound => true, _ => ? }
+        assert [t.prompt.clone() for t in turns(id, .None, 10)?] == ["one", "two"]
+    }
+}
+
+test "a restart keeps every queued prompt, in order and searchable, without replay" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let id = add_thread("busy", 1)?
+        let _ = start_turn(id, "running", .None, at(2))?
+        let source: Option<viz.connector.Source> = .Some(.Bot { name: viz.types.BotName.new("ava"), hops: 2 })
+        for text in ["two", "three"] { enqueue(id, text, source, at(3))? }
+        assert interrupt_turns(at(4))? == 3
+        assert interrupt_turns(at(5))? == 0
+        assert waiting(id)? is .None
+        let past = turns(id, .None, 10)?
+        assert [t.prompt.clone() for t in past] == ["running", "two", "three"]
+        for turn in past { assert turn.status == .Interrupted && turn.ended_at == .Some(at(4)) }
+        assert past[1].source == source && past[2].source == source
+        assert search("three", 10)?[0].turn == past[2].id
+    }
+}

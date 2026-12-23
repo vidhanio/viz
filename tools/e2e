@@ -17,6 +17,8 @@ command = ["$dir/harness"]
 [bots.keeper]
 harness = "mock"
 schedule = [{ name = "tidy", cron = "0 3 * * *", prompt = "tidy up" }]
+[bots.relay]
+harness = "mock"
 TOML
 finish() {
   kill "$daemon" "$listener" 2>/dev/null; wait 2>/dev/null; pkill -f "^$dir/harness"
@@ -118,8 +120,15 @@ check "cut-off turns are marked interrupted"     is interrupted statuses "${many
 send "${many[0]}" "back again" >/dev/null
 check "and their threads carry on"               is "interrupted completed" statuses "${many[0]}"
 before=$(ticks); sleep 2; echo "info  cpu when idle: $(( ($(ticks) - before) / 2 ))% of a core"
+helper=$("$viz" threads | awk -F'\t' '$4 == "relay" {print $1}')
+"$viz" send "$helper" wait-cancel
+check "a bot is busy"                            is running statuses "$helper"
+VIZ_THREAD=$k "$viz" message relay "quartz delivery" || failed=1
 kill -KILL "$daemon"; wait "$daemon" 2>/dev/null
 serve
 check "a killed daemon starts again"             is "interrupted completed" statuses "${many[0]}"
+check "a queued message survives the crash"       is "interrupted interrupted" statuses "$helper"
+check "it keeps the sender"                      has "from keeper" "$viz" show "$helper"
+check "it can be searched without replay"        has "quartz delivery" "$viz" search quartz
 [ -s "$dir/log" ] && { echo "info  daemon log:"; tail -5 "$dir/log"; }
 exit $failed

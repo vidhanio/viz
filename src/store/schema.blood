@@ -52,7 +52,22 @@ CREATE VIRTUAL TABLE prompt_fts USING fts5(words);
 CREATE VIRTUAL TABLE entry_fts USING fts5(words);
 "#
 
+priv const INBOX: str = r#"
+CREATE TABLE inbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread      INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    prompt      TEXT NOT NULL,
+    source      TEXT,
+    received_at INTEGER NOT NULL,
+    priority    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX inbox_order ON inbox(thread, priority DESC, id);
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() }])?
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() },
+        sql.Migration { version: 2, name: "inbox", up: INBOX.clone() },
+    ])?
 }

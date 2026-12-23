@@ -68,6 +68,9 @@ The bot writes normally to answer you in viz. Its other actions are explicit com
 | `viz discord read CHANNEL --last 20` | Read channel history, oldest first |
 | `viz search build` | Search saved prompts and entries |
 
+Messages to a busy bot wait in SQLite. When the daemon stops, queued and running work remains in the
+transcript as interrupted turns. You choose which ones to retry.
+
 Use Discord's own numeric IDs. `viz show` includes the source, channel and message links. Quotes and requested
 history can include strangers' words, marked as untrusted. Only give trusted people access to a bot that runs
 commands on your machine. Discord has been tested against the local fake. Blood's TLS is still unaudited.

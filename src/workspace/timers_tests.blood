@@ -129,7 +129,7 @@ test "a schedule repeats, but not to catch up on what was missed" {
         // Asleep until half past four.
         assert w.fire_timers(at(16_200_000))? == .Some(at(18_000_000))
         assert w.take_starts().is_empty()
-        assert w.waiting.is_empty()
+        assert viz.store.waiting(thread)? is .None
     }
 }
 
