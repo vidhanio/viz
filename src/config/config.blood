@@ -127,19 +127,11 @@ pub fn Schedule.check(s: Schedule, path: str) fails { Error } {
 pub struct DiscordSpec {
     pub token: Secret
     /// Ids of the people the bot listens to, and of the server channels it does so in. Both must match.
-    pub users: Vec<str>
-    pub channels: Vec<str> = []
+    pub users: Vec<discord.UserId>
+    pub channels: Vec<discord.ChannelId> = []
     /// Where Discord is, for a fake one.
     pub gateway: Option<str> = .None
     pub api: Option<str> = .None
-}
-
-pub fn DiscordSpec.check(s: DiscordSpec, path: str) fails { Error } {
-    for (key, ids) in [("users", s.users.clone()), ("channels", s.channels.clone())] {
-        for id in ids {
-            let _ = discord.UserId.from_str(id) catch { _ => fail Error { message: "${path}.$key: \"$id\" is not a Discord id" } }
-        }
-    }
 }
 
 /// A harness before its secrets are read.

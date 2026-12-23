@@ -1,0 +1,50 @@
+/// ACP's ids, each its own type so one can't stand in for another. The harness makes them up, so any text is valid.
+namespace acp
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct SessionId { priv raw: str }
+
+pub fn SessionId.new(raw: str) -> SessionId { SessionId { raw: raw.clone() } }
+
+pub fn SessionId.as_str(id: SessionId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ToolCallId { priv raw: str }
+
+pub fn ToolCallId.new(raw: str) -> ToolCallId { ToolCallId { raw: raw.clone() } }
+
+pub fn ToolCallId.as_str(id: ToolCallId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ChoiceId { priv raw: str }
+
+pub fn ChoiceId.new(raw: str) -> ChoiceId { ChoiceId { raw: raw.clone() } }
+
+pub fn ChoiceId.as_str(id: ChoiceId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ModeId { priv raw: str }
+
+pub fn ModeId.new(raw: str) -> ModeId { ModeId { raw: raw.clone() } }
+
+pub fn ModeId.as_str(id: ModeId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ConfigId { priv raw: str }
+
+pub fn ConfigId.new(raw: str) -> ConfigId { ConfigId { raw: raw.clone() } }
+
+pub fn ConfigId.as_str(id: ConfigId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct AuthMethodId { priv raw: str }
+
+pub fn AuthMethodId.new(raw: str) -> AuthMethodId { AuthMethodId { raw: raw.clone() } }
+
+pub fn AuthMethodId.as_str(id: AuthMethodId) -> str { id.raw.clone() }

@@ -1,11 +1,21 @@
 /// The Discord Gateway v10 state machine: JSON frames in, typed events and queued frames out.
 namespace discord
 
-/// Gateway intents: which messages Discord sends.
-pub const GUILD_MESSAGES: u64 = 1 << 9
-pub const DIRECT_MESSAGES: u64 = 1 << 12
-/// Fills in the text of messages that don't tag the bot. Turned on per bot in Discord's developer portal.
-pub const MESSAGE_CONTENT: u64 = 1 << 15
+@derive(Copy, Eq, Show)
+pub struct Intents {
+    pub guild_messages: bool = false
+    pub direct_messages: bool = false
+    /// Requires Message Content Intent in the developer portal.
+    pub message_content: bool = false
+}
+
+priv fn bits(intents: Intents) -> u64 {
+    let mask = 0u64
+    if intents.guild_messages { mask |= 1 << 9 }
+    if intents.direct_messages { mask |= 1 << 12 }
+    if intents.message_content { mask |= 1 << 15 }
+    mask
+}
 
 /// Something the gateway did.
 @derive(Eq, Show)
@@ -17,7 +27,7 @@ pub enum Event {
     /// Reconnect to the gateway; `fresh` starts a new session and `after_ms` is the minimum wait.
     Reconnect { fresh: bool, after_ms: u64 },
     /// Discord closed the connection with a code that cannot recover.
-    Fatal { reason: str },
+    Fatal { reason: Fatal },
 }
 
 @derive(Copy, Eq)
@@ -26,7 +36,7 @@ priv enum Phase { Down, Open, Stopped }
 /// One gateway connection's protocol state, reusable across reconnects.
 pub struct Session {
     priv token: std.Redacted<str>
-    priv intents: u64
+    priv intents: Intents
     priv jitter: f64
     priv phase: Phase = .Down
     priv interval_ns: u64 = 0
@@ -39,7 +49,7 @@ pub struct Session {
 }
 
 /// Starts a session with the bot token, gateway intents, and heartbeat jitter in 0..1.
-pub fn Session.new(token: std.Redacted<str>, intents: u64, jitter: f64) -> Session requires jitter >= 0.0 && jitter < 1.0 {
+pub fn Session.new(token: std.Redacted<str>, intents: Intents, jitter: f64) -> Session requires jitter >= 0.0 && jitter < 1.0 {
     Session { token: std.Redacted.new<str>(token.expose().to_owned()), intents, jitter }
 }
 
@@ -129,7 +139,7 @@ priv struct HelloData { heartbeat_interval: u64 }
 
 @derive(std.Json)
 priv struct ReadyData {
-    user: WireUser = WireUser {}
+    user: WireUser
     session_id: str = ""
     resume_gateway_url: str = ""
 }
@@ -163,7 +173,7 @@ priv fn identify_frame(s: Session) -> str {
         op: 2
         d: IdentifyData {
             token
-            intents: s.intents
+            intents: bits(s.intents)
             properties: Properties { os: "linux", browser: "viz", device: "viz" }
         }
     })
@@ -216,7 +226,7 @@ priv fn dispatch(mut s: Session, f: Frame) -> Option<Event> {
 
 priv fn ready(mut s: Session, raw: str) -> Option<Event> {
     let data: ReadyData = try { std.json.decode<ReadyData>(raw)? } catch { std.json.Bad { .. } => return .None }
-    let me = UserId.from_str(data.user.id) catch { _ => return .None }
+    let me = data.user.id
     s.session_id = .Some(data.session_id)
     s.resume_url = if data.resume_gateway_url.len > 0 { .Some(data.resume_gateway_url) } else { .None }
     .Some(Event.Ready { me })
@@ -257,14 +267,30 @@ priv fn reconnect(mut s: Session, fresh: bool, after_ms: u64) -> Option<Event> {
     .Some(Event.Reconnect { fresh, after_ms })
 }
 
-priv fn fatal_reason(code: Option<u16>) -> Option<str> {
+@derive(Copy, Eq)
+pub enum Fatal { InvalidToken, InvalidShard, ShardingRequired, InvalidVersion, InvalidIntents, DisallowedIntents }
+
+priv fn fatal_reason(code: Option<u16>) -> Option<Fatal> {
     match code {
-        .Some(4004) => .Some("Discord rejected the bot token"),
-        .Some(4010) => .Some("Discord rejected the shard"),
-        .Some(4011) => .Some("Discord requires sharding"),
-        .Some(4012) => .Some("Discord rejected the API version"),
-        .Some(4013) => .Some("Discord rejected the gateway intents"),
-        .Some(4014) => .Some("turn on Message Content Intent for the bot in Discord's developer portal"),
-        _ => .None,
+        .Some(4004) => .Some(.InvalidToken)
+        .Some(4010) => .Some(.InvalidShard)
+        .Some(4011) => .Some(.ShardingRequired)
+        .Some(4012) => .Some(.InvalidVersion)
+        .Some(4013) => .Some(.InvalidIntents)
+        .Some(4014) => .Some(.DisallowedIntents)
+        _ => .None
+    }
+}
+
+impl std.Show for Fatal {
+    fn show(reason: Self, mut s: str) {
+        s.push(match reason {
+            .InvalidToken => "Discord rejected the bot token"
+            .InvalidShard => "Discord rejected the shard"
+            .ShardingRequired => "Discord requires sharding"
+            .InvalidVersion => "Discord rejected the API version"
+            .InvalidIntents => "Discord rejected the gateway intents"
+            .DisallowedIntents => "turn on Message Content Intent for the bot in Discord's developer portal"
+        })
     }
 }

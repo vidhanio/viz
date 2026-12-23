@@ -15,7 +15,8 @@ priv fn said(author: str, tags: [str], guild: bool) -> discord.Message fails { d
 
 /// What ava makes of each message in turn.
 priv fn notices(messages: [discord.Message], channels: [str]) -> Vec<Option<Why>> fails { discord.InvalidId } {
-    let config = Config { token: std.Redacted.new("t"), users: ["42"], channels: [c.clone() for c in channels] }
+    let config = Config { token: std.Redacted.new("t"), users: [discord.UserId.from_str("42")?], channels: [] }
+    for c in channels { config.channels.push(discord.ChannelId.from_str(c)?) }
     let ava = discord.UserId.from_str("9")?
     let bots: Vec<discord.UserId> = [ava, discord.UserId.from_str("8")?]
     let attention = Attention.new()
@@ -54,4 +55,20 @@ test "bots stop hearing each other after twenty messages, until a person speaks"
     talk.push(said("8", ["9"], true)?)
     let seen = notices(talk, ["123"])?
     assert seen[19] is .Some && seen[20] is .None && seen[22] is .Some
+}
+
+test "a stranger cannot restart a conversation between bots" {
+    let talk: Vec<discord.Message> = []
+    for _ in 0..20 { talk.push(said("8", ["9"], true)?) }
+    talk.push(said("43", [], true)?)
+    talk.push(said("8", ["9"], true)?)
+    assert notices(talk, ["123"])?[21] is .None
+}
+
+test "a tag names the whole bot and leaves email and existing mentions alone" {
+    let bots = [
+        (viz.types.BotName.new("ava"), discord.UserId.from_str("9")?),
+        (viz.types.BotName.new("ava-2"), discord.UserId.from_str("8")?),
+    ]
+    assert tag_bots("@ava-2, hi @ava! @avatar a@ava.com <@9> 👋", bots) == "<@8>, hi <@9>! @avatar a@ava.com <@9> 👋"
 }

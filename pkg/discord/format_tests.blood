@@ -4,13 +4,21 @@ priv fn letters(n: u64, letter: str) -> str {
     std.text.repeat(letter, n)
 }
 
+priv fn chunks_of(text: str) -> Vec<str> { [part.text.clone() for part in split_message(text)] }
+
+test "one post fits two thousand Unicode characters and rejects the next" {
+    let text = letters(2000, "😀")
+    assert Content.from_str(text)?.text == text
+    assert (try Content.from_str("${text}x")) is .Err(TooLong {})
+}
+
 test "short text is one chunk" {
-    assert split_message("hello world") == ["hello world"]
+    assert chunks_of("hello world") == ["hello world"]
 }
 
 test "exact limit is one chunk" {
     let text: str = letters(MESSAGE_LIMIT, "a")
-    let chunks = split_message(text)
+    let chunks = chunks_of(text)
     assert chunks.len() == 1
     assert std.text.char_count(chunks[0]) == MESSAGE_LIMIT
 }
@@ -18,7 +26,7 @@ test "exact limit is one chunk" {
 test "a newline near the limit is preferred over cutting mid-line" {
     let first: str = letters(1990, "a")
     let text: str = "${first}\n${letters(20, "b")}"
-    let chunks = split_message(text)
+    let chunks = chunks_of(text)
     assert chunks.len() == 2
     assert chunks[0] == "${first}\n"
     assert chunks[1] == letters(20, "b")
@@ -26,15 +34,15 @@ test "a newline near the limit is preferred over cutting mid-line" {
 
 test "multibyte characters are counted and never split" {
     let text: str = letters(2001, "é")
-    let chunks = split_message(text)
+    let chunks = chunks_of(text)
     assert chunks.len() == 2
     assert std.text.char_count(chunks[0]) == MESSAGE_LIMIT
     assert chunks[1] == "é"
 }
 
 test "whitespace-only chunks are dropped" {
-    assert split_message("   \n\t ") == []
-    assert split_message(letters(2001, " ")) == []
+    assert chunks_of("   \n\t ") == []
+    assert chunks_of(letters(2001, " ")) == []
 }
 
 test "silent replies are blank or NO_REPLY" {
@@ -49,7 +57,7 @@ test "silent replies are blank or NO_REPLY" {
 test "a cut inside a fence closes it and reopens it with the same language" {
     let body: str = letters(2000, "x")
     let text: str = "```rust\n${body}\n```"
-    let chunks = split_message(text)
+    let chunks = chunks_of(text)
     assert chunks.len() == 3
     assert chunks[0] == "```rust\n```"
     assert chunks[1] == "```rust\n${letters(1988, "x")}\n```"
@@ -62,7 +70,7 @@ test "a cut inside a fence closes it and reopens it with the same language" {
 test "a cut inside a fence ending at a newline closes on the next line" {
     let line: str = "${letters(999, "a")}\n"
     let text: str = "```\n${std.text.repeat(line, 3)}tail\n```"
-    let chunks = split_message(text)
+    let chunks = chunks_of(text)
     assert chunks.len() == 3
     assert chunks[0] == "```\n${line}```"
     assert chunks[1] == "```\n${line}```"
@@ -74,7 +82,7 @@ test "a cut inside a fence ending at a newline closes on the next line" {
 
 test "a fence line near the boundary moves whole to the next chunk" {
     let text: str = "${letters(1995, "a")}\n```\ncode\n```"
-    let chunks = split_message(text)
+    let chunks = chunks_of(text)
     assert chunks.len() == 2
     assert chunks[0] == "${letters(1995, "a")}\n"
     assert chunks[1] == "```\ncode\n```"
@@ -82,12 +90,12 @@ test "a fence line near the boundary moves whole to the next chunk" {
 
 test "fence markers alone are kept as written" {
     let text: str = "```\n```"
-    assert split_message(text) == [text]
+    assert chunks_of(text) == [text]
 }
 
 test "a fence with no language reopens as a bare fence" {
     let text: str = "```\n${letters(2000, "z")}\n```"
-    let chunks = split_message(text)
+    let chunks = chunks_of(text)
     assert chunks.len() == 3
     assert chunks[0] == "```\n```"
     assert chunks[1].starts_with("```\n")
@@ -141,14 +149,14 @@ test "property: chunks stay within the limit and joining loses only dropped blan
             }
         }
         if std.text.join(content, "") != text { return false }
-        split_message(text) == chunks
+        chunks_of(text) == chunks
     }
 }
 
 test "property: fence-free generated lines join back unchanged within the limit" {
     verify.property(.{ name: "discord_split_plain", seed: 0x1234_abcdu64, trials: 80, shrink_replays: 64 }) { mut t =>
         let text: str = generated_lines(mut t)
-        let chunks: Vec<str> = split_message(text)
+        let chunks: Vec<str> = chunks_of(text)
         let ok: bool = true
         for chunk in chunks {
             if std.text.char_count(chunk) > MESSAGE_LIMIT { ok = false }

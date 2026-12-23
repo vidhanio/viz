@@ -1,0 +1,86 @@
+namespace discord
+
+@derive(Copy, Eq, Show)
+pub struct InvalidId {}
+
+/// Discord writes snowflakes as strings so even a JSON reader using doubles keeps every digit.
+@derive(Copy, Eq, Hash)
+priv struct Snowflake { raw: u64 }
+
+priv fn snowflake(text: str) -> Snowflake fails { InvalidId } {
+    if text.starts_with("+") { fail InvalidId {} }
+    let raw = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow {} => fail InvalidId {} }
+    Snowflake { raw }
+}
+
+impl std.Json for Snowflake {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { "${x.raw}".to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Snowflake.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+        snowflake(text) catch { InvalidId {} => fail std.json.Bad { at: start, field: .None, expected: "a Discord id", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a Discord id", found: .Missing } }
+}
+
+priv fn read_id(move texts: Vec<str>) -> Snowflake fails { cli.ValueError } {
+    let text: str = cli.Value.read(move texts)?
+    snowflake(text) catch { InvalidId {} => fail cli.ValueError { text, expected: "a Discord id" } }
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+@std.Json(transparent)
+pub struct MessageId { priv id: Snowflake }
+
+pub fn MessageId.from_str(text: str) -> MessageId fails { InvalidId } { MessageId { id: snowflake(text)? } }
+
+impl std.Show for MessageId { fn show(x: Self, mut s: str) { s.push("${x.id.raw}") } }
+
+impl cli.Value for MessageId {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { MessageId { id: read_id(move texts)? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+@std.Json(transparent)
+pub struct ChannelId { priv id: Snowflake }
+
+pub fn ChannelId.from_str(text: str) -> ChannelId fails { InvalidId } { ChannelId { id: snowflake(text)? } }
+
+impl std.Show for ChannelId { fn show(x: Self, mut s: str) { s.push("${x.id.raw}") } }
+
+impl cli.Value for ChannelId {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { ChannelId { id: read_id(move texts)? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+@std.Json(transparent)
+pub struct UserId { priv id: Snowflake }
+
+pub fn UserId.from_str(text: str) -> UserId fails { InvalidId } { UserId { id: snowflake(text)? } }
+
+impl std.Show for UserId { fn show(x: Self, mut s: str) { s.push("${x.id.raw}") } }
+
+impl cli.Value for UserId {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { UserId { id: read_id(move texts)? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+@std.Json(transparent)
+pub struct GuildId { priv id: Snowflake }
+
+pub fn GuildId.from_str(text: str) -> GuildId fails { InvalidId } { GuildId { id: snowflake(text)? } }
+
+impl std.Show for GuildId { fn show(x: Self, mut s: str) { s.push("${x.id.raw}") } }
+
+impl cli.Value for GuildId {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { GuildId { id: read_id(move texts)? } }
+    fn choices() -> Vec<str> { [] }
+}

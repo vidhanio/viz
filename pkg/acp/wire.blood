@@ -95,7 +95,7 @@ priv fn auth_methods_of(raw: str) -> Vec<AuthMethod> fails { std.json.Bad } {
 }
 
 priv fn auth_method_of(item: std.json.Cursor) -> AuthMethod fails { std.json.Bad } {
-    let id: str = item.field("id").as_str()?
+    let id: AuthMethodId = AuthMethodId.new(item.field("id").as_str()?)
     let name: str = item.field("name").as_str()?
     let description: Option<str> = try {
         item.opt_str("description")?
@@ -168,19 +168,19 @@ priv struct NewSessionParams { cwd: str, mcp_servers: Vec<McpServer> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct LoadSessionParams { session_id: str, cwd: str, mcp_servers: Vec<McpServer> }
+priv struct LoadSessionParams { session_id: SessionId, cwd: str, mcp_servers: Vec<McpServer> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ResumeParams { session_id: str, cwd: str }
+priv struct ResumeParams { session_id: SessionId, cwd: str }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ModeWire { id: str, name: str, description: Option<str> = .None }
+priv struct ModeWire { id: ModeId, name: str, description: Option<str> = .None }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ModesWire { current_mode_id: str, available_modes: Vec<ModeWire> }
+priv struct ModesWire { current_mode_id: ModeId, available_modes: Vec<ModeWire> }
 
 priv fn modes_of(move wire: ModesWire) -> Modes {
     let available: Vec<Mode> = []
@@ -193,7 +193,7 @@ priv fn modes_of(move wire: ModesWire) -> Modes {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct NewSessionResultWire {
-    session_id: str
+    session_id: SessionId
     modes: Option<ModesWire> = .None
     @std.Json(raw: true)
     config_options: str = ""
@@ -213,25 +213,25 @@ priv struct PromptResultWire { stop_reason: StopReason }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct PromptParams { session_id: str, prompt: Vec<ContentBlock> }
+priv struct PromptParams { session_id: SessionId, prompt: Vec<ContentBlock> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct CancelParams { session_id: str }
+priv struct CancelParams { session_id: SessionId }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct AuthenticateParams { method_id: str }
+priv struct AuthenticateParams { method_id: AuthMethodId }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct SetConfigValueParams { session_id: str, config_id: str, value: str }
+priv struct SetConfigValueParams { session_id: SessionId, config_id: ConfigId, value: str }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct SetConfigBoolParams {
-    session_id: str
-    config_id: str
+    session_id: SessionId
+    config_id: ConfigId
     @std.Json(rename: "type")
     kind: str
     value: bool
@@ -239,7 +239,7 @@ priv struct SetConfigBoolParams {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct SetModeParams { session_id: str, mode_id: str }
+priv struct SetModeParams { session_id: SessionId, mode_id: ModeId }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -257,7 +257,7 @@ priv struct ConfigOptionsUpdateWire {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct CurrentModeWire { current_mode_id: str }
+priv struct CurrentModeWire { current_mode_id: ModeId }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -334,7 +334,7 @@ priv struct ElicitationParams {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct ToolFields {
-    tool_call_id: str
+    tool_call_id: ToolCallId
     title: Option<str> = .None
     status: Option<str> = .None
 }
@@ -345,7 +345,7 @@ priv struct PermissionParams { tool_call: ToolFields, options: Vec<Choice> }
 
 @derive(std.Json)
 @std.Json(tag: "outcome", rename_all: "camelCase")
-priv enum PermissionOutcome { Selected { @std.Json(rename: "optionId") option_id: str }, Cancelled }
+priv enum PermissionOutcome { Selected { @std.Json(rename: "optionId") option_id: ChoiceId }, Cancelled }
 
 @derive(std.Json)
 priv struct PermissionResult { outcome: PermissionOutcome }
@@ -380,7 +380,7 @@ priv fn config_options_of(raw: str) -> Vec<ConfigOption> fails { std.json.Bad } 
 }
 
 priv fn config_option_of(item: std.json.Cursor) -> ConfigOption fails { std.json.Bad } {
-    let id: str = item.field("id").as_str()?
+    let id: ConfigId = ConfigId.new(item.field("id").as_str()?)
     let name: str = item.field("name").as_str()?
     let description: Option<str> = item.opt_str("description")?
     let category: Option<ConfigCategory> = match item.opt_str("category")? {
@@ -449,7 +449,7 @@ priv fn config_group_of(item: std.json.Cursor) -> ConfigGroup fails { std.json.B
 
 /// One tool call's changed fields; absent ones were not in the update.
 priv struct ToolChanges {
-    id: str
+    id: ToolCallId
     title: Option<str>
     name: Option<str>
     kind: Option<ToolKind>
@@ -463,7 +463,7 @@ priv struct ToolChanges {
 priv fn tool_changes_of(body: str) -> ToolChanges fails { std.json.Bad } {
     let bytes = std.bytes.of_str(body)
     let root = std.json.Cursor.new(bytes.view_of())
-    let id: str = root.field("toolCallId").as_str()?
+    let id: ToolCallId = ToolCallId.new(root.field("toolCallId").as_str()?)
     let title: Option<str> = root.opt_str("title")?
     let name: Option<str> = root.opt_str("name")?
     let kind: Option<ToolKind> = match root.opt_str("kind")? {

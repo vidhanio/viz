@@ -6,10 +6,10 @@ priv const NEARBY: u64 = 5
 priv const CHATTER_LIMIT: u64 = 20
 
 @derive(Copy, Eq, Show)
-priv enum Speaker { Me, Bot, Person }
+priv enum Speaker { Me, Bot, Person, Stranger }
 
 /// Who spoke last in each channel, oldest first. Forgotten when the daemon stops: a tag starts it again.
-struct Attention { channels: Map<str, Vec<Speaker>> }
+struct Attention { channels: Map<discord.ChannelId, Vec<Speaker>> }
 
 fn Attention.new() -> Attention { Attention { channels: Map.new() } }
 
@@ -17,10 +17,10 @@ fn Attention.new() -> Attention { Attention { channels: Map.new() } }
 /// must be allowed. `bots` are the ids of all of viz's bots.
 fn Attention.notice(mut a: Attention, message: discord.Message, me: discord.UserId, config: Config, bots: Vec<discord.UserId>) -> Option<Why> {
     let author = message.author.id
-    let speaker: Speaker = if author == me { .Me } else if message.author.bot { .Bot } else { .Person }
-    let channel = message.channel_id.to_str()
+    let speaker: Speaker = if author == me { .Me } else if message.author.bot { .Bot } else if config.users.contains(author) { .Person } else { .Stranger }
+    let channel = message.channel_id
     if message.guild_id is .Some && !config.channels.contains(channel) { return .None }
-    let recent = a.channels.get_str(channel) catch { _ => [] }
+    let recent = a.channels.get(channel) ?? []
     let near = recent.len() - std.num.min(NEARBY, recent.len())
     let spoke_nearby = false
     for one in recent[near..] { if one is .Me { spoke_nearby = true } }
@@ -34,7 +34,7 @@ fn Attention.notice(mut a: Attention, message: discord.Message, me: discord.User
     if speaker is .Bot {
         return if bots.contains(author) && message.is_for(me) && !only_bots { .Some(.Tagged) } else { .None }
     }
-    if !config.users.contains(author.to_str()) { return .None }
+    if speaker is .Stranger { return .None }
     if message.guild_id is .None { return .Some(.Direct) }
     if message.is_for(me) { return .Some(.Tagged) }
     if spoke_nearby { .Some(.Nearby) } else { .None }

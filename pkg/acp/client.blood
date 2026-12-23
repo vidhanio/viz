@@ -6,7 +6,7 @@ namespace acp
 pub enum Event {
     /// The session is open, with the modes and configuration options it started with.
     Ready {
-        session: str
+        session: SessionId
         modes: Option<Modes>
         options: Vec<ConfigOption>
     }
@@ -45,7 +45,7 @@ pub enum Error {
 
 /// How a session begins.
 @derive(Eq)
-pub enum Origin { New, Resume(str) }
+pub enum Origin { New, Resume(SessionId) }
 
 @derive(Copy, Eq)
 priv enum Phase {
@@ -84,7 +84,7 @@ pub struct Client {
     priv phase: Phase
     priv request: i64 = 1
     priv pending: Map<i64, RequestKind> = Map.new<i64, RequestKind>()
-    priv session: str = ""
+    priv session: Option<SessionId> = .None
     priv cwd: str
     priv origin: Origin
     priv out: std.bytes.Bytes
@@ -95,11 +95,11 @@ pub struct Client {
     priv auth_reopens: bool = false
     priv modes: Option<Modes> = .None
     priv options: Vec<ConfigOption> = []
-    priv tools: Map<str, ToolCall> = Map.new<str, ToolCall>()
+    priv tools: Map<ToolCallId, ToolCall> = Map.new<ToolCallId, ToolCall>()
     priv questions: Vec<Question> = []
     priv setting_config: bool = false
     priv setting_mode: bool = false
-    priv requested_mode: str = ""
+    priv requested_mode: Option<ModeId> = .None
 }
 
 /// Starts a session in `cwd`. The first output is the handshake.
@@ -146,7 +146,8 @@ pub fn Client.prompt_blocks(mut c: Client, move blocks: Vec<ContentBlock>) fails
         if block is .Image { has_image = true }
     }
     if has_image && !c.accepts_image { fail .ImageUnsupported }
-    let params = PromptParams { session_id: c.session.clone(), prompt: blocks }
+    let .Some(session_id) = c.session.clone() else { fail .Busy }
+    let params = PromptParams { session_id, prompt: blocks }
     send(mut c, "session/prompt", .Prompt, params)?
     c.phase = .Prompting
 }
@@ -154,7 +155,8 @@ pub fn Client.prompt_blocks(mut c: Client, move blocks: Vec<ContentBlock>) fails
 /// Asks the harness to stop the running turn. It still answers with `Ended`.
 pub fn Client.cancel(mut c: Client) fails { Error } {
     if !(c.phase is .Prompting) { return }
-    jsonrpc.encode_notification_typed_into("session/cancel", CancelParams { session_id: c.session.clone() }, mut c.out) catch {
+    let .Some(session_id) = c.session.clone() else { return }
+    jsonrpc.encode_notification_typed_into("session/cancel", CancelParams { session_id }, mut c.out) catch {
         jsonrpc.Error { message, .. } => fail .Protocol { message }
     }
     c.out.push_byte('\n')
@@ -162,7 +164,7 @@ pub fn Client.cancel(mut c: Client) fails { Error } {
 }
 
 /// Answers a permission request; no choice declines it. A request is answered at most once.
-pub fn Client.choose(mut c: Client, id: jsonrpc.Id, choice: Option<str>) {
+pub fn Client.choose(mut c: Client, id: jsonrpc.Id, choice: Option<ChoiceId>) {
     if !take_question(mut c, id, .Permission) { return }
     let outcome = match choice {
         .Some(option) => PermissionOutcome.Selected { option_id: option.clone() }
@@ -184,7 +186,7 @@ pub fn Client.submit(mut c: Client, id: jsonrpc.Id, content: Option<str>) {
 }
 
 /// Authenticates with a method the agent listed in `AuthRequired`.
-pub fn Client.authenticate(mut c: Client, method_id: str) fails { Error } {
+pub fn Client.authenticate(mut c: Client, method_id: AuthMethodId) fails { Error } {
     if !(c.phase is .AwaitingOpenAuth | .AwaitingAuth) { fail .Busy }
     let reopens: bool = c.phase is .AwaitingOpenAuth
     let params = AuthenticateParams { method_id: method_id.clone() }
@@ -194,17 +196,17 @@ pub fn Client.authenticate(mut c: Client, method_id: str) fails { Error } {
 }
 
 /// Sets one session configuration option. The agent answers with the full current list.
-pub fn Client.set_config_option(mut c: Client, config_id: str, move value: ConfigValue) fails { Error } {
-    if !(c.phase is .Idle | .Prompting) || c.session.len() == 0u64 || c.setting_config { fail .Busy }
-    let session = c.session.clone()
+pub fn Client.set_config_option(mut c: Client, config_id: ConfigId, move value: ConfigValue) fails { Error } {
+    if !(c.phase is .Idle | .Prompting) || c.session is .None || c.setting_config { fail .Busy }
+    let .Some(session_id) = c.session.clone() else { fail .Busy }
     match value {
         .Value(text) => send(mut c, "session/set_config_option", .SetConfig, SetConfigValueParams {
-            session_id: session
+            session_id
             config_id: config_id.clone()
             value: text
         })?
         .Boolean(flag) => send(mut c, "session/set_config_option", .SetConfig, SetConfigBoolParams {
-            session_id: session
+            session_id
             config_id: config_id.clone()
             kind: "boolean"
             value: flag
@@ -214,12 +216,13 @@ pub fn Client.set_config_option(mut c: Client, config_id: str, move value: Confi
 }
 
 /// Sets the session's mode. The agent answers with an empty result.
-pub fn Client.set_mode(mut c: Client, mode_id: str) fails { Error } {
-    if !(c.phase is .Idle | .Prompting) || c.session.len() == 0u64 || c.setting_mode { fail .Busy }
-    let params = SetModeParams { session_id: c.session.clone(), mode_id: mode_id.clone() }
+pub fn Client.set_mode(mut c: Client, mode_id: ModeId) fails { Error } {
+    if !(c.phase is .Idle | .Prompting) || c.session is .None || c.setting_mode { fail .Busy }
+    let .Some(session_id) = c.session.clone() else { fail .Busy }
+    let params = SetModeParams { session_id, mode_id: mode_id.clone() }
     send(mut c, "session/set_mode", .SetMode, params)?
     c.setting_mode = true
-    c.requested_mode = mode_id.clone()
+    c.requested_mode = .Some(mode_id.clone())
 }
 
 /// Reads one line from the harness and answers the event it caused, if the caller cares about it.
@@ -304,7 +307,8 @@ priv fn settle(mut c: Client, move response: jsonrpc.Response) -> Option<Event> 
         }
         .NewSession => {
             let wire: NewSessionResultWire = read<NewSessionResultWire>(result)?
-            c.session = wire.session_id
+            let session = wire.session_id
+            c.session = .Some(session.clone())
             let modes: Option<Modes> = match wire.modes {
                 .Some(state) => .Some(modes_of(move state))
                 .None => .None
@@ -316,7 +320,7 @@ priv fn settle(mut c: Client, move response: jsonrpc.Response) -> Option<Event> 
             c.modes = modes.clone()
             c.options = options.clone()
             c.phase = .Idle
-            .Some(.Ready { session: c.session.clone(), modes, options })
+            .Some(.Ready { session, modes, options })
         }
         .LoadSession | .ResumeSession => {
             let wire: RestoreResultWire = read<RestoreResultWire>(result)?
@@ -331,7 +335,8 @@ priv fn settle(mut c: Client, move response: jsonrpc.Response) -> Option<Event> 
             c.modes = modes.clone()
             c.options = options.clone()
             c.phase = .Idle
-            .Some(.Ready { session: c.session.clone(), modes, options })
+            let .Some(session) = c.session.clone() else { return .None }
+            .Some(.Ready { session, modes, options })
         }
         .Prompt => {
             let wire: PromptResultWire = read<PromptResultWire>(result)?
@@ -347,7 +352,7 @@ priv fn settle(mut c: Client, move response: jsonrpc.Response) -> Option<Event> 
         }
         .SetMode => {
             c.setting_mode = false
-            let current = c.requested_mode.clone()
+            let .Some(current) = c.requested_mode.clone() else { return .None }
             let modes: Modes = match c.modes.clone() {
                 .Some(existing) => Modes { current: current.clone(), available: existing.available }
                 .None => Modes { current: current.clone(), available: [] }
@@ -371,12 +376,12 @@ priv fn open_session(mut c: Client) fails { Error } {
     if c.origin is .Resume(id) {
         if c.can_resume {
             let session_id = id.clone()
-            c.session = session_id.clone()
+            c.session = .Some(session_id.clone())
             c.phase = .Resuming
             send(mut c, "session/resume", .ResumeSession, ResumeParams { session_id, cwd: c.cwd.clone() })?
         } else if c.can_load {
             let session_id = id.clone()
-            c.session = session_id.clone()
+            c.session = .Some(session_id.clone())
             c.phase = .Loading
             send(mut c, "session/load", .LoadSession, LoadSessionParams {
                 session_id
@@ -384,12 +389,12 @@ priv fn open_session(mut c: Client) fails { Error } {
                 mcp_servers: []
             })?
         } else {
-            c.session = ""
+            c.session = .None
             c.phase = .Creating
             send(mut c, "session/new", .NewSession, NewSessionParams { cwd: c.cwd.clone(), mcp_servers: [] })?
         }
     } else {
-        c.session = ""
+        c.session = .None
         c.phase = .Creating
         send(mut c, "session/new", .NewSession, NewSessionParams { cwd: c.cwd.clone(), mcp_servers: [] })?
     }
@@ -405,7 +410,7 @@ priv fn refused(mut c: Client, kind: RequestKind, error: jsonrpc.RpcError) -> Op
     if error.code == AUTH_REQUIRED {
         match kind {
             .NewSession | .LoadSession | .ResumeSession => {
-                c.session = ""
+                c.session = .None
                 c.phase = .AwaitingOpenAuth
             }
             .Prompt | .SetConfig | .SetMode => c.phase = .AwaitingAuth
@@ -424,8 +429,9 @@ priv fn refused(mut c: Client, kind: RequestKind, error: jsonrpc.RpcError) -> Op
             if c.can_load {
                 c.can_resume = false
                 c.phase = .Loading
+                let .Some(session_id) = c.session.clone() else { return .None }
                 send(mut c, "session/load", .LoadSession, LoadSessionParams {
-                    session_id: c.session.clone()
+                    session_id
                     cwd: c.cwd.clone()
                     mcp_servers: []
                 })?
@@ -518,7 +524,7 @@ priv fn upsert_tool(mut c: Client, body: str, is_new: bool) -> ToolCall fails { 
         .None => {
             let initial_title: str = match title {
                 .Some(value) => value.clone()
-                .None => id.clone()
+                .None => id.as_str()
             }
             ToolCall {
                 id: id.clone()

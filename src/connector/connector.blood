@@ -36,8 +36,8 @@ pub struct Outcome { pub ok: bool, pub text: str, pub link: Option<str> }
 @derive(Eq, Show)
 pub enum Outgoing {
     /// Shows that the bot is writing in `channel`, until it is `Idle`.
-    Typing { channel: str }
-    Idle { channel: str }
+    Typing { channel: discord.ChannelId }
+    Idle { channel: discord.ChannelId }
     Do(Call)
 }
 

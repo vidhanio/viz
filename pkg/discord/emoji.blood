@@ -1,0 +1,47 @@
+namespace discord
+
+@derive(Eq)
+pub enum Emoji { Unicode(str), Custom { name: str, id: u64 } }
+
+@derive(Copy, Eq, Show)
+pub struct InvalidEmoji {}
+
+/// Discord checks which graphemes are emoji and whether the bot can use a server's emoji.
+pub fn Emoji.parse(text: str) -> Emoji fails { InvalidEmoji } {
+    if (try std.text.split_once(text, ":")) is .Ok(pair) {
+        if pair.before.len == 0 { fail InvalidEmoji {} }
+        let id = snowflake(pair.after) catch { InvalidId {} => fail InvalidEmoji {} }
+        return .Custom { name: pair.before, id: id.raw }
+    }
+    if text.trim_view().len == 0 || std.text.grapheme_count(text) != 1 { fail InvalidEmoji {} }
+    .Unicode(text.clone())
+}
+
+impl std.Show for Emoji {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Unicode(text) => s.push(text)
+            .Custom { name, id } => s.push("$name:$id")
+        }
+    }
+}
+
+impl cli.Value for Emoji {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text: str = cli.Value.read(move texts)?
+        Emoji.parse(text) catch { InvalidEmoji {} => fail cli.ValueError { text, expected: "an emoji or name:id" } }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl std.Json for Emoji {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { "$x".to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Emoji.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Emoji.parse(text) catch { InvalidEmoji {} => fail std.json.Bad { at: start, field: .None, expected: "an emoji or name:id", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "an emoji or name:id", found: .Missing } }
+}

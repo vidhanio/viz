@@ -3,26 +3,17 @@ namespace discord
 
 /// A Discord REST call before the bot token is attached.
 @derive(Eq, Show)
-pub struct Request {
-    pub method: http.Method
-    pub path: str
-    pub body: str
-}
-
-/// How a REST response should be handled.
-@derive(Eq, Show)
-pub enum Outcome {
-    Done { body: str },
-    RateLimited { after_ns: u64 },
-    Retryable,
-    Dropped { reason: str },
+priv struct Request {
+    method: http.Method
+    path: str
+    body: str
 }
 
 @derive(std.Json)
 priv struct AllowedMentions { parse: Vec<str>, replied_user: bool = true }
 
-@derive(std.Json)
-priv struct Reference { message_id: str }
+@derive(Copy, std.Json)
+priv struct Reference { message_id: MessageId }
 
 @derive(std.Json)
 priv struct MessageBody {
@@ -33,48 +24,62 @@ priv struct MessageBody {
 }
 
 /// Posts a message, as a reply if `reply_to` is given. It can ping people it tags, but never everyone or a role.
-pub fn create_message(channel: ChannelId, content: str, reply_to: Option<MessageId> = .None) -> Request {
+priv fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId> = .None) -> Request {
     let message_reference: Option<Reference> = .None
-    if reply_to is .Some(id) { message_reference = .Some(Reference { message_id: id.to_str() }) }
+    if reply_to is .Some(id) { message_reference = .Some(Reference { message_id: id }) }
     let body = std.json.encode(MessageBody {
-        content: content.clone(), allowed_mentions: AllowedMentions { parse: ["users"] }, message_reference,
+        content: content.text.clone(), allowed_mentions: AllowedMentions { parse: ["users"] }, message_reference,
     })
-    Request { method: .Post, path: "/channels/${ChannelId.to_str(channel)}/messages", body }
+    Request { method: .Post, path: "/channels/$channel/messages", body }
 }
 
 /// Reacts to a message with an emoji: a Unicode one, or `name:id` for a server's own.
-pub fn add_reaction(channel: ChannelId, message: MessageId, emoji: str) -> Request {
+priv fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) -> Request {
     let name = ""
-    std.url.encode_component(mut name, emoji)
-    Request { method: .Put, path: "/channels/${channel.to_str()}/messages/${message.to_str()}/reactions/$name/@me", body: "" }
+    std.url.encode_component(mut name, "$emoji")
+    Request { method: .Put, path: "/channels/$channel/messages/$message/reactions/$name/@me", body: "" }
 }
 
 /// Asks for a channel's latest messages, or those before `before`. Discord gives at most 100.
-pub fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId> = .None) -> Request {
-    let older = if before is .Some(id) { "&before=${id.to_str()}" } else { "" }
-    Request { method: .Get, path: "/channels/${channel.to_str()}/messages?limit=${std.num.clamp(limit, 1, 100)}$older", body: "" }
+priv fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId> = .None) -> Request {
+    let older = if before is .Some(id) { "&before=$id" } else { "" }
+    Request { method: .Get, path: "/channels/$channel/messages?limit=${std.num.clamp(limit, 1, 100)}$older", body: "" }
 }
 
-pub fn get_channel(channel: ChannelId) -> Request {
-    Request { method: .Get, path: "/channels/${channel.to_str()}", body: "" }
+priv fn get_channel(channel: ChannelId) -> Request {
+    Request { method: .Get, path: "/channels/$channel", body: "" }
 }
 
 /// Builds a `POST /channels/{id}/typing` request.
-pub fn trigger_typing(channel: ChannelId) -> Request {
-    Request { method: .Post, path: "/channels/${ChannelId.to_str(channel)}/typing", body: "" }
+priv fn trigger_typing(channel: ChannelId) -> Request {
+    Request { method: .Post, path: "/channels/$channel/typing", body: "" }
 }
 
 @derive(Copy, std.Json)
 priv struct RateLimitBody { retry_after: Option<f64> = .None }
 
-/// Interprets a REST response status and body, including Discord rate limits.
-pub fn interpret(status: u16, retry_after_header: Option<str>, body: str) -> Outcome {
-    if status >= 200 && status < 300 { return .Done { body: body.clone() } }
+@derive(std.Json)
+priv struct Refusal { code: Option<u64> = .None, message: Option<str> = .None }
+
+priv fn refused(status: u16, body: str) -> Error {
+    let detail = std.json.decode<Refusal>(body) catch { std.json.Bad { .. } => Refusal {} }
+    .Refused { status, code: detail.code, message: detail.message }
+}
+
+@derive(Eq, Show)
+priv struct Attempt {
+    error: Error
+    retry: bool = false
+    after_ns: Option<u64> = .None
+}
+
+priv fn interpret(status: u16, header: Option<str>, body: str, attempt: u64) -> Result<str, Attempt> {
+    if status >= 200 && status < 300 { return .Ok(body.clone()) }
+    let error = refused(status, body)
     if status == 429 {
-        return Outcome.RateLimited { after_ns: retry_after_ns(retry_after_header, body) }
+        return .Err(Attempt { error, retry: true, after_ns: .Some(retry_after_ns(header, body)) })
     }
-    if status >= 500 && status < 600 { return Outcome.Retryable }
-    Outcome.Dropped { reason: "HTTP ${status}" }
+    .Err(Attempt { error, retry: status >= 500 && status < 600 && attempt < 2 })
 }
 
 priv fn retry_after_ns(header: Option<str>, body: str) -> u64 {
@@ -93,34 +98,25 @@ priv fn retry_after_ns(header: Option<str>, body: str) -> u64 {
     if ns >= 1.8446744e19 { std.u64.MAX } else { ns.to_u64() }
 }
 
-/// Performs `request` against `base` with the bot token, retrying rate limits and transient failures.
-pub fn perform(base: str, token: std.Redacted<str>, request: Request) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
+priv fn perform(base: str, token: std.Redacted<str>, request: Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } fails { Error }
+{
+    let req = build_http_request(base, token, request)?
     provide { http.ClientFetch(fetch_config(base)), http.DnsLookup } {
-        let seed: u64 = random_word()
-        let result: std.Result<str, Attempt> = schedule.retry_with<str, Attempt>(
-            schedule.spaced(0u64),
-            seed,
-            |attempt: u64| -> std.Result<str, Attempt> { attempt_once(base, token, request, attempt) },
-            |err: Attempt| -> bool { should_retry(err) },
-            |err: Attempt| -> Option<u64> { retry_hint(err) },
+        let result = schedule.retry_with<str, Attempt>(
+            schedule.spaced(0), random_word(),
+            { attempt => attempt_once(req, attempt) },
+            { err => err.retry },
+            { err => err.after_ns },
         )
         match result {
-            .Ok(body) => .Done { body },
+            .Ok(body) => body
             .Err(err) => {
-                let reason: str = describe_attempt(err)
-                std.Log.warn("discord: REST request dropped: ${reason}")
-                Outcome.Dropped { reason }
-            },
+                std.Log.warn("discord: REST request dropped: ${err.error}")
+                fail err.error
+            }
         }
     }
-}
-
-@derive(Eq, Show)
-priv enum Attempt {
-    RateLimited { after_ns: u64 }
-    Retryable { attempt: u64, reason: str }
-    Dropped { reason: str }
 }
 
 priv fn fetch_config(base: str) -> http.ClientFetchConfig {
@@ -128,29 +124,6 @@ priv fn fetch_config(base: str) -> http.ClientFetchConfig {
     http.ClientFetchConfig {
         allow_http: parsed.scheme is .Http
         allow_private_ips: is_local_host(parsed.host)
-    }
-}
-
-priv fn should_retry(err: Attempt) -> bool {
-    match err {
-        .RateLimited { .. } => true,
-        .Retryable { attempt, .. } => attempt < 2u64,
-        .Dropped { .. } => false,
-    }
-}
-
-priv fn retry_hint(err: Attempt) -> Option<u64> {
-    match err {
-        .RateLimited { after_ns } => .Some(after_ns),
-        _ => .None,
-    }
-}
-
-priv fn describe_attempt(err: Attempt) -> str {
-    match err {
-        .RateLimited { after_ns } => "rate limited for ${after_ns} ns",
-        .Retryable { reason, .. } => reason.clone(),
-        .Dropped { reason } => reason.clone(),
     }
 }
 
@@ -170,47 +143,31 @@ priv fn network_error(err: http.ClientError) -> bool {
     }
 }
 
-priv fn attempt_once(base: str, token: std.Redacted<str>, request: Request, attempt: u64) -> std.Result<str, Attempt>
-    needs { http.Client } {
-    let req: http.ClientRequest = match build_http_request(base, token, request) {
-        .Ok(r) => r,
-        .Err(err) => return .Err(err),
+priv fn attempt_once(req: http.ClientRequest, attempt: u64) -> Result<str, Attempt> needs { http.Client } {
+    let resp = http.Client.execute(req) catch {
+        err => {
+            if err is .Response { .. } { return .Err(Attempt { error: .InvalidResponse }) }
+            let network = network_error(err)
+            let error: Error = if network { .Unreachable(err.describe()) } else { .InvalidRequest(err.describe()) }
+            return .Err(Attempt { error, retry: network && attempt < 2 })
+        }
     }
-    let resp_res: std.Result<http.ClientResponse, http.ClientError> = try {
-        std.Result<http.ClientResponse, http.ClientError>.Ok(http.Client.execute(req)?)
-    } catch { err => std.Result<http.ClientResponse, http.ClientError>.Err(err) }
-    match resp_res {
-        .Ok(resp) => {
-            let header: Option<str> = resp.header("retry-after")
-            let body: str = std.text.from_utf8_lossy(resp.body.view_of())
-            match interpret(resp.status, header, body) {
-                .Done { body } => .Ok(body),
-                .RateLimited { after_ns } => .Err(Attempt.RateLimited { after_ns }),
-                .Retryable => .Err(Attempt.Retryable { attempt, reason: "HTTP ${resp.status}" }),
-                .Dropped { reason } => .Err(Attempt.Dropped { reason }),
-            }
-        },
-        .Err(err) => if network_error(err) {
-            .Err(Attempt.Retryable { attempt, reason: err.describe() })
-        } else {
-            .Err(Attempt.Dropped { reason: err.describe() })
-        },
+    let body = std.bytes.to_str(resp.body.view_of()) catch {
+        std.Malformed { .. } => {
+            if resp.is_ok() { return .Err(Attempt { error: .InvalidResponse }) }
+            return interpret(resp.status, resp.header("retry-after"), "", attempt)
+        }
     }
+    interpret(resp.status, resp.header("retry-after"), body, attempt)
 }
 
-priv fn build_http_request(base: str, token: std.Redacted<str>, request: Request) -> std.Result<http.ClientRequest, Attempt> {
-    let url: str = "${base}${request.path}"
-    let auth: str = std.text.with_capacity(4u64 + token.expose().len)
+priv fn build_http_request(base: str, token: std.Redacted<str>, request: Request) -> http.ClientRequest fails { Error } {
+    let auth = std.text.with_capacity(4 + token.expose().len)
     auth.push("Bot ")
     auth.push(token.expose())
-    let built: std.Result<http.ClientRequest, http.InvalidHeader> = try {
-        std.Result<http.ClientRequest, http.InvalidHeader>.Ok(
-            http.ClientRequest.new(request.method, url).with_header("Authorization", auth)?
-        )
-    } catch { err => std.Result<http.ClientRequest, http.InvalidHeader>.Err(err) }
-    std.text.zeroize(mut auth)
-    match built {
-        .Ok(req) => if request.body.len > 0 { .Ok(req.with_json_body(request.body)) } else { .Ok(req) },
-        .Err(err) => .Err(Attempt.Dropped { reason: "invalid request: ${err}" }),
+    defer std.text.zeroize(mut auth)
+    let req = http.ClientRequest.new(request.method, "$base${request.path}").with_header("Authorization", auth) catch {
+        err => fail .InvalidRequest("invalid request: $err")
     }
+    if request.body.len > 0 { req.with_json_body(request.body) } else { req }
 }

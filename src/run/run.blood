@@ -5,7 +5,7 @@ namespace viz.run
 @derive(Eq, Show)
 pub enum Command {
     Cancel
-    Choose { id: jsonrpc.Id, choice: Option<str> }
+    Choose { id: jsonrpc.Id, choice: Option<acp.ChoiceId> }
     Submit { id: jsonrpc.Id, content: Option<str> }
 }
 

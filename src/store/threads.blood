@@ -9,7 +9,7 @@ pub struct Thread {
     pub cwd: str
     pub harness: viz.types.HarnessName
     /// The harness's own name for the conversation, once it has one.
-    pub session: Option<str>
+    pub session: Option<Session>
     pub parent: Option<viz.types.ThreadId>
     pub bot: Option<viz.types.BotName>
     pub archived: bool
@@ -57,8 +57,9 @@ pub fn bot_thread(bot: viz.types.BotName) -> Option<Thread> needs { sql.Db } fai
     select_threads(sql"WHERE t.bot = $bot").query_opt<Thread>()?
 }
 
-pub fn set_session(id: viz.types.ThreadId, session: Option<str>) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE threads SET session = $session WHERE id = $id".exec()?
+pub fn set_session(id: viz.types.ThreadId, session: Option<acp.SessionId>) needs { sql.Db } fails { sql.Error } {
+    let raw: Option<str> = match session { .Some(value) => .Some(value.as_str()), .None => .None }
+    let _ = sql"UPDATE threads SET session = $raw WHERE id = $id".exec()?
 }
 
 /// Moves a thread to another harness, whose sessions are its own.
@@ -87,4 +88,15 @@ pub fn delete_thread(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error 
         """)?
         let _ = tx.exec(sql"DELETE FROM threads WHERE id = $id")?
     }?
+}
+
+/// Keep ACP independent of SQL. Only the store needs to decode a session from a row.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Session { pub id: acp.SessionId }
+impl sql.FromVal for Session {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let text: str = sql.FromVal.from_val(v)?
+        Session { id: acp.SessionId.new(text) }
+    }
 }

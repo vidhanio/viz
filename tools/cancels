@@ -2,12 +2,12 @@
 # Starts and stops turns as fast as it can on eight threads, at every stage of a harness starting up, then checks that
 # each one ended as cancelled and that nothing leaked. Usage: tools/cancels [PER THREAD, default 125]
 set -uo pipefail
+unset VIZ_THREAD VIZ_CONFIG
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
 each=${1:-125}
 dir=$(mktemp -d /tmp/viz-cancels.XXXXXX); export VIZ_DIR=$dir; viz=$dir/viz
-blood build viz.main -o "$viz" >"$dir/build" 2>&1 || { cat "$dir/build"; exit 1; }
-blood build fake_agent.main -o "$dir/harness" >"$dir/build" 2>&1 || { cat "$dir/build"; exit 1; }
+if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir" || exit 1; else tools/build "$dir" || exit 1; fi
 cat >"$dir/config.toml" <<TOML
 default_harness = "mock"
 [harnesses.mock]

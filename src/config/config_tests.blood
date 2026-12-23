@@ -41,7 +41,7 @@ priv fn discord_token(bot: Bot) -> Option<str> {
 priv fn discord_users(bot: Bot) -> Option<str> {
     if bot.connectors.is_empty() { return .None }
     match bot.connectors[0] {
-        viz.connector.Config.Discord(d) => .Some(std.text.join(d.users, ","))
+        viz.connector.Config.Discord(d) => .Some(std.text.join(["$id" for id in d.users], ","))
     }
 }
 
@@ -88,9 +88,9 @@ prompt = "Plan tomorrow"
     assert bot.schedule[0].cron == "0 9 * * *"
     assert bot.schedule[0].prompt == "Summarise my inbox"
     assert bot.schedule[1].name == "evening"
-    let discord = bot.discord.get()?
-    assert discord.token == Secret.File("/run/secrets/discord-bot")
-    assert discord.users == ["123456789012345678"] && discord.channels == ["7"]
+    let spec = bot.discord.get()?
+    assert spec.token == Secret.File("/run/secrets/discord-bot")
+    assert spec.users == [discord.UserId.from_str("123456789012345678")?] && spec.channels == [discord.ChannelId.from_str("7")?]
 }
 
 test "a lone harness is the default when default_harness is absent" {

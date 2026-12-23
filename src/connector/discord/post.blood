@@ -19,12 +19,12 @@ pub struct Quote { pub author: str, pub text: str, pub trusted: bool }
 /// Where a message is on Discord, and how it got to the bot. Its text is the turn's prompt.
 @derive(Eq, Show, std.Json)
 pub struct Post {
-    pub channel: str
+    pub channel: discord.ChannelId
     /// Absent for a direct message.
     pub channel_name: Option<str>
-    pub message: str
+    pub message: discord.MessageId
     pub author: str
-    pub author_id: str
+    pub author_id: discord.UserId
     pub by_bot: bool
     pub why: Why
     pub quote: Option<Quote>
@@ -54,13 +54,13 @@ pub fn Post.heading(p: Post) -> str {
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "act", rename_all: "snake_case")
 pub enum Action {
-    Send { channel: str, text: str }
-    Reply { channel: str, message: str, text: str }
-    React { channel: str, message: str, emoji: str }
+    Send { channel: discord.ChannelId, text: str }
+    Reply { channel: discord.ChannelId, message: discord.MessageId, text: str }
+    React { channel: discord.ChannelId, message: discord.MessageId, emoji: discord.Emoji }
     /// Shows the bot a channel's latest messages.
-    Read { channel: str, last: u64 }
+    Read { channel: discord.ChannelId, last: u64 }
 }
 
-fn Action.channel(a: Action) -> str {
-    match a { .Send { channel, .. } | .Reply { channel, .. } | .React { channel, .. } | .Read { channel, .. } => channel.clone() }
+fn Action.channel(a: Action) -> discord.ChannelId {
+    match a { .Send { channel, .. } | .Reply { channel, .. } | .React { channel, .. } | .Read { channel, .. } => channel }
 }

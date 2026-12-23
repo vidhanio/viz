@@ -5,7 +5,10 @@ test "a turn reads as the prompt, what was done, and how it ended" {
         id: viz.types.TurnId.new(1), status: .Failed, prompt: "fix it\nplease", source: .None, error: .Some("it crashed"), started_at: viz.types.Moment { ms: 1 }, ended_at: .Some(viz.types.Moment { ms: 2 }),
     }
     let text = turn_text(viz.protocol.PastTurn {
-        turn, entries: [.Text { text: "On it." }, .Tool { id: "1", title: "Read a.txt", status: "completed" }],
+        turn, entries: [
+            .Text { text: "On it." },
+            .Tool { id: acp.ToolCallId.new("1"), title: "Read a.txt", status: acp.ToolStatus.Completed },
+        ],
     })
     assert text == "> fix it\n> please\n\nOn it.\n\n- Read a.txt (completed)\n\n**Failed:** it crashed\n"
 }

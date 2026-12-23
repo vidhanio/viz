@@ -6,6 +6,18 @@ priv fn add_thread(title: str, now: i64) -> viz.types.ThreadId needs { sql.Db } 
     create_thread(NewThread { title: title.clone(), repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(now))?
 }
 
+test "a thread's session is a plain string in the row and JSON" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let id = add_thread("a", 1)?
+        set_session(id, .Some(acp.SessionId.new("s1")))?
+        assert sql"SELECT session FROM threads WHERE id = $id".scalar<str>()? == "s1"
+        let seen = thread(id)? ?? fail std.NotFound {}
+        assert seen.session == .Some(viz.store.Session { id: acp.SessionId.new("s1") })
+        assert std.json.encode(seen).contains("\"session\":\"s1\"")
+    }
+}
+
 test "a thread runs one turn at a time" {
     provide { sql.sqlite.Memory } {
         migrate()?
@@ -64,9 +76,11 @@ test "saving an entry twice keeps the second and its place" {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
         save_entry(turn, 1, .Text { text: "after" })?
-        save_entry(turn, 0, .Tool { id: "1", title: "Read", status: "pending" })?
-        save_entry(turn, 0, .Tool { id: "1", title: "Read", status: "completed" })?
-        assert entries(turn)? == [.Tool { id: "1", title: "Read", status: "completed" }, .Text { text: "after" }]
+        save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Pending })?
+        save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Completed })?
+        assert entries(turn)? == [
+            .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Completed }, .Text { text: "after" },
+        ]
     }
 }
 

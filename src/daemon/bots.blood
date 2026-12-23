@@ -92,8 +92,7 @@ priv fn connect_next_bot(
     for connector in config.bots[bot].connectors {
         match connector {
             .Discord(discord) => {
-                let stopped = viz.connector.discord.run(name, discord, crew, mail[bot], notes)
-                if stopped is .Fatal { reason } { std.Log.error("bot $name: Discord: $reason") }
+                let _ = viz.connector.discord.run(name, discord, crew, mail[bot], notes)
             }
         }
     }

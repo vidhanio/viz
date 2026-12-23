@@ -15,7 +15,7 @@ test "streamed text becomes one entry until something interrupts it" {
     assert entries == [.Text { text: "ab" }, .Thought { text: "hm" }, .Text { text: "c" }]
 }
 
-priv fn tool(id: str, title: str, move status: acp.ToolStatus) -> acp.Event {
+priv fn tool(id: acp.ToolCallId, title: str, move status: acp.ToolStatus) -> acp.Event {
     .Tool(acp.ToolCall {
         id: id.clone()
         title: title.clone()
@@ -31,27 +31,29 @@ priv fn tool(id: str, title: str, move status: acp.ToolStatus) -> acp.Event {
 
 test "a tool event replaces the entry it started" {
     let (touched, entries) = fold([
-        tool("1", "Read a file", .Pending),
+        tool(acp.ToolCallId.new("1"), "Read a file", .Pending),
         .Text("meanwhile"),
-        tool("1", "Read a file", .Completed),
+        tool(acp.ToolCallId.new("1"), "Read a file", .Completed),
     ])
     assert touched == [0, 1, 0]
-    assert entries[0] == .Tool { id: "1", title: "Read a file", status: "completed" }
+    assert entries[0] == .Tool { id: acp.ToolCallId.new("1"), title: "Read a file", status: .Completed }
 }
 
 test "a turn keeps only the latest plan" {
-    let step = acp.PlanStep { content: "x", status: "pending" }
+    let step = acp.PlanStep { content: "x", status: .Pending }
     let (touched, entries) = fold([.Plan([step]), .Text("t"), .Plan([])])
     assert touched == [0, 1, 0]
     assert entries[0] == .Plan { steps: [] }
 }
 
 test "questions and endings leave no entry" {
-    let (touched, _) = fold([.Ready { session: "s", modes: .None, options: [] }, .Ended { reason: .EndTurn }])
+    let (touched, _) = fold([.Ready { session: acp.SessionId.new("s"), modes: .None, options: [] }, .Ended { reason: .EndTurn }])
     assert touched.is_empty()
 }
 
 test "an entry survives being stored as JSON" {
-    let entry = Entry.Tool { id: "1", title: "say \"hi\"", status: "completed" }
-    assert std.json.decode<Entry>(std.json.encode(entry))? == entry
+    let entry = Entry.Tool { id: acp.ToolCallId.new("1"), title: "say \"hi\"", status: .Completed }
+    let encoded = std.json.encode(entry)
+    assert encoded.contains("\"id\":\"1\"") && encoded.contains("\"status\":\"completed\"")
+    assert std.json.decode<Entry>(encoded)? == entry
 }

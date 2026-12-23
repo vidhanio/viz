@@ -40,7 +40,7 @@ priv fn started(starts: [Start]) -> viz.types.TurnId { if starts.is_empty() { vi
 
 priv fn read_file(move status: acp.ToolStatus) -> acp.Event {
     .Tool(acp.ToolCall {
-        id: "1", title: "Read", name: .None, kind: .Read, status, content: [], locations: [],
+        id: acp.ToolCallId.new("1"), title: "Read", name: .None, kind: .Read, status, content: [], locations: [],
         raw_input: .None, raw_output: .None,
     })
 }
@@ -96,7 +96,8 @@ test "everything said is stored once the turn ends, however it ended" {
         w.heard(turn, read_file(.Completed))?
         w.ended(turn, .Failed { error: "harness exited" }, at(3))?
         assert viz.store.entries(turn)? == [
-            .Text { text: "a" }, .Tool { id: "1", title: "Read", status: "completed" }, .Text { text: "b" },
+            .Text { text: "a" }, .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Completed },
+            .Text { text: "b" },
         ]
     }
 }
@@ -119,7 +120,7 @@ test "an answer reaches the harness once" {
         w.heard(turn, .Permission { id: .Int(7), title: "Run ls?", choices: [] })?
         let answer = viz.protocol.Request.Answer { thread, question: viz.types.QuestionId.new(1), answer: .Some("allow") }
         assert w.handle(answer, at(3))? == .Done
-        assert w.take_commands(turn) == [.Choose { id: .Int(7), choice: .Some("allow") }]
+        assert w.take_commands(turn) == [.Choose { id: .Int(7), choice: .Some(acp.ChoiceId.new("allow")) }]
         assert w.take_commands(turn).is_empty()
         assert w.handle(answer, at(3))? is .Refused { .. }
     }
@@ -129,12 +130,12 @@ test "the next turn resumes the harness's session" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
-        w.heard(turn, .Ready { session: "abc", modes: .None, options: [] })?
+        w.heard(turn, .Ready { session: acp.SessionId.new("abc"), modes: .None, options: [] })?
         w.ended(turn, .Completed, at(3))?
         let _ = w.handle(.Send { thread, prompt: "two", interrupt: false }, at(4))?
         let starts = w.take_starts()
         assert starts.len() == 1
-        assert starts[0].spec.origin == .Resume("abc")
+        assert starts[0].spec.origin == .Resume(acp.SessionId.new("abc"))
     }
 }
 

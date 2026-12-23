@@ -2,7 +2,7 @@ namespace discord
 
 test "snowflake ids accept digits and reject everything else" {
     assert MessageId.from_str("123456789012345678")? == MessageId.from_str("123456789012345678")?
-    assert ChannelId.to_str(ChannelId.from_str("42")?) == "42"
+    assert std.text.show(ChannelId.from_str("42")?) == "42"
     for bad in ["", "12a", "+12", " 12", "12 ", "-1", "18446744073709551616"] {
         let rejected: bool = try {
             let _ = ChannelId.from_str(bad)?
@@ -69,6 +69,34 @@ test "a message is for whoever it tags or replies to, ping or no ping" {
 }
 
 test "history comes back oldest first" {
-    let messages = decode_messages(r#"[{"id":"2","channel_id":"1","author":{"id":"4"},"content":"new"},{"id":"1","channel_id":"1","author":{"id":"4"},"content":"old"}]"#)?
+    let messages = history(r#"[{"id":"2","channel_id":"1","author":{"id":"4"},"content":"new"},{"id":"1","channel_id":"1","author":{"id":"4"},"content":"old"}]"#)?
     assert [m.content.clone() for m in messages] == ["old", "new"]
+}
+
+test "each kind of id reads the same decimal digits from JSON and the command line" {
+    let digits = "18446744073709551615"
+    let json = std.json.encode(digits)
+    let message: MessageId = cli.Value.read([digits.clone()])?
+    let channel: ChannelId = cli.Value.read([digits.clone()])?
+    let user: UserId = cli.Value.read([digits.clone()])?
+    let guild: GuildId = cli.Value.read([digits.clone()])?
+    assert std.json.decode<MessageId>(json)? == message && std.json.encode(message) == json
+    assert std.json.decode<ChannelId>(json)? == channel && std.json.encode(channel) == json
+    assert std.json.decode<UserId>(json)? == user && std.json.encode(user) == json
+    assert std.json.decode<GuildId>(json)? == guild && std.json.encode(guild) == json
+    for bad in ["1", "null", "{}", r#""+1""#, r#""18446744073709551616""#] {
+        assert (try std.json.decode<ChannelId>(bad)) is .Err
+    }
+    assert (try cli.Value.read<MessageId>(["+1"])) is .Err
+}
+
+test "all snowflakes survive JSON and a map lookup" {
+    verify.property(seed: 107, trials: 100) { mut tape =>
+        let digits = "${tape.draw<u64>()}"
+        let .Ok(id) = try UserId.from_str(digits) else { return false }
+        let .Ok(key) = try std.json.decode<UserId>(std.json.encode(id)) else { return false }
+        let names: Map<UserId, str> = Map.new()
+        names.insert(id, "vee")
+        "$id" == digits && names.get_cloned(key) == .Some("vee")
+    }
 }

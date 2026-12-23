@@ -3,7 +3,7 @@ namespace discord
 priv const TOKEN: str = "bot-token-123"
 
 priv fn session_with(jitter: f64) -> Session {
-    Session.new(std.Redacted.new<str>(TOKEN.clone()), DIRECT_MESSAGES, jitter)
+    Session.new(std.Redacted.new<str>(TOKEN.clone()), Intents { direct_messages: true }, jitter)
 }
 
 priv fn session() -> Session {
@@ -59,7 +59,7 @@ test "hello queues identify with the requested intents and schedules the first h
     let id: SentIdentify = decode(frames[0])?
     assert id.op == 2
     assert id.d.token == TOKEN
-    assert id.d.intents == DIRECT_MESSAGES
+    assert id.d.intents == 4096
     assert id.d.properties.browser == "viz"
     assert id.d.properties.os == "linux"
     assert id.d.properties.device == "viz"
@@ -189,15 +189,20 @@ test "fatal close codes stop the session with readable reasons" {
     assert Session.receive(mut s, hello_frame(1000), 0) == .None
     let _ = sent(mut s)
     let event = Session.closed(mut s, .Some(4004))
-    assert event == .Some(Event.Fatal { reason: "Discord rejected the bot token" })
+    assert event == .Some(Event.Fatal { reason: .InvalidToken })
+    assert std.text.show(Fatal.InvalidToken) == "Discord rejected the bot token"
     assert Session.next_deadline(s) == .None
     assert Session.tick(mut s, 100_000_000_000) == .None
     assert Session.receive(mut s, hello_frame(1000), 100_000_000_001) == .None
     assert Session.closed(mut s, .Some(1000)) == .None
-    for code in [4010u16, 4011, 4012, 4013, 4014] {
+    let closes: Vec<(u16, Fatal)> = [
+        (4010, .InvalidShard), (4011, .ShardingRequired), (4012, .InvalidVersion),
+        (4013, .InvalidIntents), (4014, .DisallowedIntents),
+    ]
+    for (code, expected) in closes {
         let other = session()
         let .Some(Event.Fatal { reason }) = Session.closed(mut other, .Some(code)) else { assert false; return }
-        assert reason.len > 0
+        assert reason == expected && std.text.show(reason).len > 0
     }
 }
 

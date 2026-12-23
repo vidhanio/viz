@@ -207,7 +207,7 @@ test "connection identifies, receives messages, and resumes after a dropped sock
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
                 fake_gateway(listener, port)?
             }
-            let stopped: Stopped = run(test_token(), DIRECT_MESSAGES, stop, gateway_url) { event =>
+            let stopped: Stopped = run(test_token(), Intents { direct_messages: true }, stop, gateway_url) { event =>
                 match event {
                     .MessageCreate(message) => {
                         got.push(message.clone())
@@ -258,12 +258,12 @@ priv fn fake_rest_429(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.
         std.sys.Net.set_nonblocking(second, false)?
         let req2: str = read_request(second)?
         log.push(request_line(req2))
-        respond(second, 200, "{}", "")?
+        respond(second, 200, r#"{"id":"77"}"#, "")?
     }
     log
 }
 
-test "rest perform sends the bot header and waits for retry_after on 429" {
+test "the client sends the bot header and waits for retry_after on 429" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -271,14 +271,15 @@ test "rest perform sends the bot header and waits for retry_after on 429" {
         let base: str = "http://127.0.0.1:${port}/api/v10"
         let channel: ChannelId = ChannelId.from_str("123")?
         let log: Vec<str> = []
-        let outcome: Outcome = Outcome.Dropped { reason: "" }
+        let outcome: Result<MessageId, Error> = .Err(.InvalidResponse)
+        let content = Content.from_str("hello")?
         let elapsed: u64 = 0u64
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork {
                 fake_rest_429(listener)?
             }
             let started: u64 = std.sys.Clock.now()
-            let result: Outcome = perform(base, test_token(), create_message(channel, "hello"))
+            let result = provide { Client.Live(test_token(), base) } { try Client.create_message(channel, content, .None) }
             elapsed = std.sys.Clock.now() - started
             outcome = result
             let joined: std.Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join<Vec<str>, std.sys.IoError>(move server)
@@ -287,7 +288,7 @@ test "rest perform sends the bot header and waits for retry_after on 429" {
                 .Err(_) => (),
             }
         }
-        assert outcome is .Done { .. }
+        assert outcome == .Ok(MessageId.from_str("77")?)
         assert elapsed >= 10_000_000u64
         assert log.len() == 4u64
         assert log[0] == "POST /api/v10/channels/123/messages HTTP/1.1"
@@ -318,7 +319,7 @@ priv fn fake_rest_500(listener: std.os.Fd, successes_on: Option<u64>) -> Vec<str
     log
 }
 
-test "rest perform retries a 5xx up to three attempts and succeeds when it recovers" {
+test "the client retries a 5xx up to three attempts and succeeds when it recovers" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -326,22 +327,22 @@ test "rest perform retries a 5xx up to three attempts and succeeds when it recov
         let base: str = "http://127.0.0.1:${port}"
         let channel: ChannelId = ChannelId.from_str("9")?
         let log: Vec<str> = []
-        let outcome: Outcome = Outcome.Dropped { reason: "" }
+        let outcome: Result<(), Error> = .Err(.InvalidResponse)
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_rest_500(listener, .Some(2u64))? }
-            outcome = perform(base, test_token(), trigger_typing(channel))
+            outcome = provide { Client.Live(test_token(), base) } { try Client.trigger_typing(channel) }
             let joined: std.Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join<Vec<str>, std.sys.IoError>(move server)
             match joined {
                 .Ok(entries) => for entry in move entries { log.push(entry) },
                 .Err(_) => (),
             }
         }
-        assert outcome is .Done { .. }
+        assert outcome is .Ok
         assert log.len() == 3u64
     }
 }
 
-test "rest perform drops after three 5xx failures" {
+test "the client drops after three 5xx failures" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -349,17 +350,17 @@ test "rest perform drops after three 5xx failures" {
         let base: str = "http://127.0.0.1:${port}"
         let channel: ChannelId = ChannelId.from_str("9")?
         let log: Vec<str> = []
-        let outcome: Outcome = Outcome.Retryable
+        let outcome: Result<(), Error> = .Err(.InvalidResponse)
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_rest_500(listener, .None)? }
-            outcome = perform(base, test_token(), trigger_typing(channel))
+            outcome = provide { Client.Live(test_token(), base) } { try Client.trigger_typing(channel) }
             let joined: std.Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join<Vec<str>, std.sys.IoError>(move server)
             match joined {
                 .Ok(entries) => for entry in move entries { log.push(entry) },
                 .Err(_) => (),
             }
         }
-        assert outcome is Outcome.Dropped { .. }
+        assert outcome is .Err(.Refused { status: 503, .. })
         assert log.len() == 3u64
     }
 }
@@ -375,13 +376,13 @@ priv fn fake_rest_400(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.
             std.sys.Net.set_nonblocking(fd, false)?
             let req: str = read_request(fd)?
             log.push(request_line(req))
-            respond(fd, 400, r#"{"message":"bad"}"#, "")?
+            respond(fd, 400, r#"{"code":50035,"message":"bad"}"#, "")?
         }
     }
     log
 }
 
-test "rest perform reports and drops other 4xx without retrying" {
+test "the client reports and drops other 4xx without retrying" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -389,17 +390,17 @@ test "rest perform reports and drops other 4xx without retrying" {
         let base: str = "http://127.0.0.1:${port}"
         let channel: ChannelId = ChannelId.from_str("9")?
         let log: Vec<str> = []
-        let outcome: Outcome = Outcome.Retryable
+        let outcome: Result<(), Error> = .Err(.InvalidResponse)
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_rest_400(listener)? }
-            outcome = perform(base, test_token(), trigger_typing(channel))
+            outcome = provide { Client.Live(test_token(), base) } { try Client.trigger_typing(channel) }
             let joined: std.Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join<Vec<str>, std.sys.IoError>(move server)
             match joined {
                 .Ok(entries) => for entry in move entries { log.push(entry) },
                 .Err(_) => (),
             }
         }
-        assert outcome == Outcome.Dropped { reason: "HTTP 400" }
+        assert outcome is .Err(.Refused { status: 400, code: .Some(50035), message: .Some("bad") })
         assert !std.text.show(outcome).contains(TEST_TOKEN)
         assert log.len() == 1u64
     }
@@ -418,7 +419,7 @@ priv fn fake_rest_drop(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.
     accepted
 }
 
-test "rest perform retries a network error three times in all" {
+test "the client retries a network error three times in all" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
         defer std.sys.Net.close_quiet(move listener)
@@ -426,17 +427,17 @@ test "rest perform retries a network error three times in all" {
         let base: str = "http://127.0.0.1:${port}"
         let channel: ChannelId = ChannelId.from_str("9")?
         let accepted: u64 = 0u64
-        let outcome: Outcome = Outcome.Retryable
+        let outcome: Result<(), Error> = .Err(.InvalidResponse)
         scope {
             let server: std.tasks.Task<u64, std.sys.IoError> = fork { fake_rest_drop(listener)? }
-            outcome = perform(base, test_token(), trigger_typing(channel))
+            outcome = provide { Client.Live(test_token(), base) } { try Client.trigger_typing(channel) }
             let joined: std.Result<u64, std.sys.IoError> = std.tasks.Task.join<u64, std.sys.IoError>(move server)
             match joined {
                 .Ok(value) => accepted = value,
                 .Err(_) => (),
             }
         }
-        assert outcome is Outcome.Dropped { .. }
+        assert outcome is .Err(.Unreachable(_))
         assert accepted == 3u64
     }
 }

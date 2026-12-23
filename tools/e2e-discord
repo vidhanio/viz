@@ -3,6 +3,7 @@
 #   BUILT=DIR   use what `tools/build DIR` built
 #   KEEP=1       keep the scratch directory, with the daemon's log
 set -uo pipefail
+unset VIZ_THREAD VIZ_CONFIG
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
 dir=$(mktemp -d /tmp/viz-discord.XXXXXX); failed=0; export VIZ_DIR=$dir; viz=$dir/viz
@@ -54,9 +55,10 @@ check "the bot replies with a command"           logged "ava posted to $((m - 1)
 m=$(say $vee $general "<@$ava> run $viz discord react $general $((m + 2)) 👍")
 check "a tag wakes it in a channel, and it reacts" logged "ava reacted 👍 to $((m)) in $general"
 never "the other bot wasn't woken"               shown "$B" "react"
-say $vee $general "<@$ava> run $viz discord send $general 'morning @ben'" >/dev/null
+tag=$(say $vee $general "<@$ava> run $viz discord send $general 'morning @ben'")
 check "a bot tags another by name"               logged "ava posted in $general: morning <@$ben>"
 check "and that wakes it"                        shown "$B" "morning"
+check "the sent post links to its server"        shown "$A" "→ Discord: morning @ben · https://discord.com/channels/1319482207153946701/$general/$((tag + 1))"
 say $vee $general "untagged chatter" >/dev/null
 check "a bot that just spoke hears untagged messages" shown "$A" "untagged chatter"
 never "one that didn't, doesn't"                 shown "$B" "untagged chatter"
@@ -68,6 +70,13 @@ say $vee $general "<@$ava> run $viz discord read $general --last 5" >/dev/null
 check "a bot can read a channel back"            shown "$A" "not on your allowlist"
 say $vee $general "<@$ava> run $viz discord send $private boo" >/dev/null
 never "and can't post off its allowlist"         logged "in $private: boo"
+say $vee $general "reply with ping turned off" "{reply_to:\"$((tag + 1))\"}" >/dev/null
+check "a reply works even without a ping"        shown "$A" "reply with ping turned off"
+unknown=1319490021447860256
+say $stranger $unknown "private from stranger" "{dm:\"$ava\"}" >/dev/null
+denied() { local msg; msg=$(VIZ_THREAD=$A "$viz" discord "$@" 2>&1) && return 1; [[ "$msg" == *"not on your allowlist"* ]]; }
+check "a bot cannot read an unapproved DM"       denied read "$unknown"
+check "a bot cannot post in an unapproved DM"    denied send "$unknown" hi
 VIZ_THREAD=$A "$viz" message ben "just between us"
 check "bots can talk without Discord"            shown "$B" "just between us"
 curl -s "$url/fake/drop" -d '' >/dev/null

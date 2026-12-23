@@ -1,0 +1,89 @@
+namespace discord
+
+@derive(Eq, Show)
+pub enum Error {
+    Refused { status: u16, code: Option<u64>, message: Option<str> }
+    Unreachable(str)
+    InvalidRequest(str)
+    InvalidResponse
+}
+
+pub shareable service Client {
+    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error }
+    fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error }
+    /// Oldest first. Discord returns at most 100.
+    fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error }
+    fn get_channel(channel: ChannelId) -> Channel fails { Error }
+    fn trigger_typing(channel: ChannelId) fails { Error }
+}
+
+@derive(Copy, std.Json)
+priv struct Created { id: MessageId }
+
+priv fn answer<T: std.Json>(body: str) -> T fails { Error } {
+    std.json.decode<T>(body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+}
+
+priv fn history(body: str) -> Vec<Message> fails { Error } {
+    let messages = [message_of(raw) for raw in answer<Vec<WireMessage>>(body)?]
+    messages.reverse()
+    messages
+}
+
+priv fn channel_of(body: str) -> Channel fails { Error } {
+    let raw = answer<WireChannel>(body)?
+    Channel {
+        kind: if raw.kind == 1 { .Direct } else { .Other(raw.kind) }, name: raw.name,
+        guild_id: raw.guild_id, recipients: [user.id for user in raw.recipients],
+    }
+}
+
+pub layer Client.Live(token: std.Redacted<str>, base: str): Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log }
+{
+    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+        answer<Created>(perform(base, token, create_message(channel, content, reply_to))?)?.id
+    }
+    fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } {
+        let _ = perform(base, token, add_reaction(channel, message, emoji))?
+    }
+    fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error } {
+        history(perform(base, token, read_messages(channel, limit, before))?)?
+    }
+    fn get_channel(channel: ChannelId) -> Channel fails { Error } {
+        channel_of(perform(base, token, get_channel(channel))?)?
+    }
+    fn trigger_typing(channel: ChannelId) fails { Error } {
+        let _ = perform(base, token, trigger_typing(channel))?
+    }
+}
+
+/// A fixed reply per route, without a network, token or clock.
+pub layer Client.Memory(routes: Vec<http.StubRoute>): Client {
+    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+        answer<Created>(stub(routes, create_message(channel, content, reply_to))?)?.id
+    }
+    fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } {
+        let _ = stub(routes, add_reaction(channel, message, emoji))?
+    }
+    fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error } {
+        history(stub(routes, read_messages(channel, limit, before))?)?
+    }
+    fn get_channel(channel: ChannelId) -> Channel fails { Error } {
+        channel_of(stub(routes, get_channel(channel))?)?
+    }
+    fn trigger_typing(channel: ChannelId) fails { Error } {
+        let _ = stub(routes, trigger_typing(channel))?
+    }
+}
+
+priv fn stub(routes: Vec<http.StubRoute>, request: Request) -> str fails { Error } {
+    let config = http.ClientStubConfig { routes: routes.clone() }
+    let req = build_http_request("https://discord.test", std.Redacted.new("test"), request)?
+    provide { http.Client.Stub(move config) } {
+        match attempt_once(req, 0) {
+            .Ok(body) => body
+            .Err(err) => fail err.error
+        }
+    }
+}

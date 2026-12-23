@@ -54,13 +54,12 @@ pub struct HarnessName { priv text: str }
 
 /// Names end up in paths, commands and tags, so they keep to letters, digits, `-` and `_`.
 pub fn is_name(text: str) -> bool {
-    for i in 0..text.len {
-        let b = text.byte(i)
-        let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
-        if !fine { return false }
-    }
-    text.len > 0
+    if text.len == 0 || text.len > 64 { return false }
+    for i in 0..text.len { if !is_name_byte(text.byte(i)) { return false } }
+    true
 }
+
+pub fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
 
 /// A name already known to be good. `parse` is for text from outside.
 pub fn BotName.new(text: str) -> BotName requires is_name(text) { BotName { text: text.clone() } }

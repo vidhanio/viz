@@ -2,16 +2,16 @@
 namespace discord
 
 /// Why the gateway loop stopped.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Stopped {
     Closed,
-    Fatal { reason: str },
+    Fatal { reason: Fatal },
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 priv enum Pump {
     Stopped,
-    Fatal { reason: str },
+    Fatal { reason: Fatal },
     Reconnect { after_ms: u64 },
 }
 
@@ -20,7 +20,7 @@ priv const SLICE_NS: u64 = 20_000_000
 /// Runs the gateway until `stop` is set or Discord closes it fatally, passing events to `on`.
 pub fn run(
     token: std.Redacted<str>,
-    intents: u64,
+    intents: Intents,
     stop: std.sync.Atomic<bool>,
     gateway_url: str = GATEWAY,
     on: Event -> (),
@@ -179,7 +179,7 @@ priv fn pump_loop(
                         .Some(event) => {
                             match event {
                                 .Reconnect { after_ms, .. } => return Pump.Reconnect { after_ms },
-                                .Fatal { reason } => return Pump.Fatal { reason: reason.clone() },
+                                .Fatal { reason } => return Pump.Fatal { reason },
                                 .Ready { .. } => {
                                     backoff.reset()
                                     on(event)

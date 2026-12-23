@@ -255,9 +255,9 @@ pub struct EnvVariable {
 /// One way the agent offers to authenticate.
 @derive(Eq, Show)
 pub enum AuthMethod {
-    Agent { id: str, name: str, description: Option<str> },
+    Agent { id: AuthMethodId, name: str, description: Option<str> },
     Terminal {
-        id: str,
+        id: AuthMethodId,
         name: str,
         description: Option<str>,
         args: Vec<str>,
@@ -266,7 +266,7 @@ pub enum AuthMethod {
 }
 
 /// The identifier to pass to `authenticate`.
-pub fn AuthMethod.id(method: AuthMethod) -> str {
+pub fn AuthMethod.id(method: AuthMethod) -> AuthMethodId {
     match method {
         .Agent { id, .. } | .Terminal { id, .. } => id.clone()
     }
@@ -290,14 +290,58 @@ pub fn AuthMethod.description(method: AuthMethod) -> Option<str> {
 @derive(std.Json, Eq, Show)
 pub struct PlanStep {
     pub content: str,
-    pub status: str,
+    pub status: PlanStatus,
+}
+
+/// How far one plan step has got.
+@derive(Eq, Show)
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Other(str),
+}
+
+/// The wire spelling of `status`.
+pub fn PlanStatus.as_str(status: PlanStatus) -> str {
+    match status {
+        .Pending => "pending"
+        .InProgress => "in_progress"
+        .Completed => "completed"
+        .Other(name) => name.clone()
+    }
+}
+
+priv fn plan_status_from(name: str) -> PlanStatus {
+    match name {
+        "pending" => .Pending
+        "in_progress" => .InProgress
+        "completed" => .Completed
+        _ => .Other(name.clone())
+    }
+}
+
+impl std.Json for PlanStatus {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, PlanStatus.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PlanStatus fails { std.json.Bad } {
+        PlanStatus.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PlanStatus fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        plan_status_from(name)
+    }
+    fn absent() -> PlanStatus fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "PlanStatus", found: .Missing }
+    }
 }
 
 /// One way to answer a permission request.
 @derive(std.Json, Eq, Show)
 pub struct Choice {
     @std.Json(rename: "optionId")
-    pub id: str,
+    pub id: ChoiceId,
     pub name: str,
 }
 
@@ -319,7 +363,7 @@ pub enum ToolContent {
 /// A tool call as it currently stands.
 @derive(Eq, Show)
 pub struct ToolCall {
-    pub id: str,
+    pub id: ToolCallId,
     pub title: str,
     pub name: Option<str>,
     pub kind: ToolKind,
@@ -365,7 +409,7 @@ pub enum ConfigKind {
 /// One session configuration option and its current value.
 @derive(Eq, Show)
 pub struct ConfigOption {
-    pub id: str,
+    pub id: ConfigId,
     pub name: str,
     pub description: Option<str>,
     pub category: Option<ConfigCategory>,
@@ -375,7 +419,7 @@ pub struct ConfigOption {
 /// One mode the agent can work in.
 @derive(Eq, Show)
 pub struct Mode {
-    pub id: str,
+    pub id: ModeId,
     pub name: str,
     pub description: Option<str>,
 }
@@ -383,7 +427,7 @@ pub struct Mode {
 /// The agent's modes and which one is current.
 @derive(Eq, Show)
 pub struct Modes {
-    pub current: str,
+    pub current: ModeId,
     pub available: Vec<Mode>,
 }
 

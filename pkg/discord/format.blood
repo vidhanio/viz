@@ -4,6 +4,18 @@ namespace discord
 /// Discord's maximum message length in Unicode code points.
 pub const MESSAGE_LIMIT: u64 = 2000
 
+/// One outgoing message. Incoming messages from people can be longer.
+@derive(Eq, Show)
+pub struct Content { priv text: str }
+
+@derive(Copy, Eq, Show)
+pub struct TooLong {}
+
+pub fn Content.from_str(text: str) -> Content fails { TooLong } {
+    if std.text.char_count(text) > MESSAGE_LIMIT { fail TooLong {} }
+    Content { text: text.clone() }
+}
+
 /// Whether `text` is blank or the literal `NO_REPLY` once trimmed.
 pub fn is_silent(text: str) -> bool {
     let trimmed: str = text.trim()
@@ -11,11 +23,14 @@ pub fn is_silent(text: str) -> bool {
 }
 
 /// Splits `text` into chunks of at most 2000 code points, closing and reopening a code fence a cut lands inside.
-pub fn split_message(text: str) -> Vec<str> {
-    let out: Vec<str> = []
+pub fn split_message(text: str) -> Vec<Content> {
+    let out: Vec<Content> = []
     let parts: Vec<(str, str, bool, str, str)> = split_parts(text)
     for (chunk, _, dropped, _, _) in move parts {
-        if !dropped { out.push(chunk) }
+        if !dropped {
+            assert std.text.char_count(chunk) <= MESSAGE_LIMIT
+            out.push(Content { text: chunk })
+        }
     }
     out
 }

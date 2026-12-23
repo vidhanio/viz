@@ -296,7 +296,7 @@ priv fn Workspace.record_refusal(mut w: Workspace, thread: viz.types.ThreadId, p
 /// Stops showing the bot as typing.
 priv fn Workspace.rest(mut w: Workspace, i: u64) {
     if w.live[i].bot is .Some(bot) && w.live[i].source is .Some(.Discord { post }) {
-        w.posts.push(Post { bot: bot.clone(), message: .Idle { channel: post.channel.clone() } })
+        w.posts.push(Post { bot: bot.clone(), message: .Idle { channel: post.channel } })
     }
 }
 
@@ -311,7 +311,7 @@ priv fn Live.left_hanging(live: Live) -> bool {
 /// Lets a person on Discord know something the bot can't tell them itself.
 priv fn Workspace.tell_person(mut w: Workspace, from: Option<viz.types.BotName>, source: Option<viz.connector.Source>, text: str) {
     if from is .Some(bot) && source is .Some(.Discord { post }) && !post.by_bot && post.why != .Nearby {
-        let action = viz.connector.discord.Action.Reply { channel: post.channel.clone(), message: post.message.clone(), text: text.clone() }
+        let action = viz.connector.discord.Action.Reply { channel: post.channel, message: post.message, text: text.clone() }
         w.posts.push(Post { bot: bot.clone(), message: .Do(viz.connector.Call { id: viz.types.CallId.new(0), action }) })
     }
 }
@@ -384,7 +384,7 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, prompt: str, s
         _ => ?
     }
     let origin: acp.Origin = match thread.session {
-        .Some(session) => .Resume(session.clone())
+        .Some(session) => .Resume(session.id.clone())
         .None => .New
     }
     let lane = Lane.Idle
@@ -396,7 +396,7 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, prompt: str, s
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
     w.starts.push(Start { turn, spec: viz.run.Spec { harness, thread: id, cwd: thread.cwd.clone(), origin, prompt: told } })
     if thread.bot is .Some(bot) && source is .Some(.Discord { post }) && post.why != .Nearby {
-        w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel.clone() } })
+        w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel } })
     }
     w.turn_changed(id)?
     .Done
@@ -428,7 +428,10 @@ priv fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question:
     for n in 0..w.live[i].questions.len() {
         if w.live[i].questions[n].question.id != question { continue }
         let command: viz.run.Command = match w.live[i].questions[n].question.kind {
-            .Choice { .. } => .Choose { id: w.live[i].questions[n].rpc.clone(), choice: answer.clone() }
+            .Choice { .. } => .Choose {
+                id: w.live[i].questions[n].rpc.clone()
+                choice: match answer { .Some(id) => .Some(acp.ChoiceId.new(id)), .None => .None }
+            }
             .Form { .. } => {
                 let content = try { form_content(answer)? } catch { NotAnObject {} => return refused("a form's answer is a JSON object") }
                 .Submit { id: w.live[i].questions[n].rpc.clone(), content }

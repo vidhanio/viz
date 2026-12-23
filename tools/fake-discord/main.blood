@@ -91,26 +91,33 @@ priv fn World.bot(mut w: World, token: str) -> User {
 }
 
 /// Answers one REST request with a status and a body.
-priv fn World.answer(mut w: World, method: str, path: str, token: str, body: str) -> (u16, str) fails { std.json.Bad } {
+priv fn World.answer(mut w: World, method: str, path: str, request: str) -> (u16, str) fails { std.json.Bad } {
     match path {
         "/fake/log" => return (200, std.text.join(["$line\n" for line in w.log], ""))
         "/fake/say" => {
-            let said = std.json.decode<Said>(body)?
+            let said = std.json.decode<Said>(body_of(request))?
             if said.dm is .Some(bot) { w.directs.insert(said.channel.clone(), bot.clone()) }
             let author = w.meet(said.author, said.name, false)
             return (200, w.post(move author, said.channel, said.content, said.reply_to).id.clone())
         }
         _ => {}
     }
-    let me = w.bot(token)
+    let me = w.bot(header(request, "authorization"))
     let bare = std.text.split(path, "?")
     let parts = std.text.split(bare[0], "/")
     // "", "channels", CHANNEL, "messages", MESSAGE, "reactions", EMOJI, "@me"
     if parts.len() < 3 || parts[1] != "channels" { return (404, "{}") }
     let channel = parts[2].clone()
     if parts.len() == 3 {
-        let kind: u8 = if w.directs.contains_str(channel) { 1 } else { 0 }
-        return (200, "{\"type\":$kind,\"name\":\"general\"}")
+        if w.directs.contains_str(channel) {
+            for m in w.messages {
+                if m.channel_id == channel && !m.author.bot {
+                    return (200, "{\"type\":1,\"recipients\":[${std.json.encode(m.author)}]}")
+                }
+            }
+            return (404, "{}")
+        }
+        return (200, "{\"type\":0,\"name\":\"general\",\"guild_id\":\"$GUILD\"}")
     }
     if parts[3] == "typing" {
         w.log.push("${me.username} typing in $channel")
@@ -118,7 +125,7 @@ priv fn World.answer(mut w: World, method: str, path: str, token: str, body: str
     }
     if parts.len() == 7 || parts.len() == 8 {
         let emoji = ""
-        std.url.decode_component(parts[6], mut emoji) catch { _ => { emoji = parts[6].clone() } }
+        std.url.decode_component(parts[6], mut emoji) catch { std.Malformed { .. } => { emoji = parts[6].clone() } }
         w.log.push("${me.username} reacted $emoji to ${parts[4]} in $channel")
         return (204, "")
     }
@@ -127,7 +134,7 @@ priv fn World.answer(mut w: World, method: str, path: str, token: str, body: str
         found.reverse()
         return (200, std.json.encode(found))
     }
-    let posted = std.json.decode<Posted>(body)?
+    let posted = std.json.decode<Posted>(body_of(request))?
     let reply_to: Option<str> = if posted.message_reference is .Some(r) { .Some(r.message_id.clone()) } else { .None }
     let to = if reply_to is .Some(id) { " to $id" } else { "" }
     w.log.push("${me.username} posted$to in $channel: ${posted.content}")
@@ -137,7 +144,7 @@ priv fn World.answer(mut w: World, method: str, path: str, token: str, body: str
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let port = std.num.parse_u64(if args.is_empty() { "" } else { args[0].clone() }) catch { _ => {
+        let port = std.num.parse_u64(if args.is_empty() { "" } else { args[0].clone() }) catch { std.Malformed { .. } | std.Overflow {} => {
             std.sys.Stdio.eprintln("usage: fake-discord PORT")
             return 1
         } }
@@ -164,11 +171,19 @@ priv fn serve(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.Io
         }
         match move accepted {
             .Some(fd) => {
-                let _ = try std.sys.Net.set_nonblocking(fd, false)
+                if (try std.sys.Net.set_nonblocking(fd, false)) is .Err {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
                 let request = read_request(fd)
                 if request.starts_with("GET /?") {
                     // A bot's gateway connection: greet it, learn who it is, and keep it.
-                    let owner = greet(fd, request, mut world) catch { std.sys.IoError { .. } => "" }
+                    let owner = greet(fd, request, mut world) catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Net.close_quiet(move fd)
+                            continue
+                        }
+                    }
                     sockets.push(fd)
                     owners.push(owner)
                 } else {
@@ -181,12 +196,14 @@ priv fn serve(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.Io
                         }
                         owners.clear()
                     }
-                    let answered: (u16, str) = world.answer(first[0], path, header(request, "authorization"), body_of(request)) catch {
+                    let answered: (u16, str) = world.answer(first[0], path, request) catch {
                         std.json.Bad { .. } => (400, "{}")
                     }
                     // An answer without content may not state a length.
                     let length = if answered.0 == 204 { "" } else { "Content-Length: ${answered.1.len}\r\n" }
-                    let _ = try send(fd, "HTTP/1.1 ${answered.0} Fake\r\n${length}Connection: close\r\n\r\n${answered.1}")
+                    if (try send(fd, "HTTP/1.1 ${answered.0} Fake\r\n${length}Connection: close\r\n\r\n${answered.1}")) is .Err {
+                        world.log.push("client disconnected before the reply")
+                    }
                     std.sys.Net.close_quiet(move fd)
                 }
             }
@@ -195,9 +212,10 @@ priv fn serve(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.Io
         for message in std.mem.take(mut world.fresh) {
             world.sent += 1
             let event = std.json.encode(Event { op: 0, s: world.sent, t: "MESSAGE_CREATE", d: message.clone() })
-            let only = world.directs.get_str(message.channel_id) catch { std.NotFound {} => "" }
+            let only = world.directs.get_cloned_str(message.channel_id)
             for i in 0..sockets.len() {
-                if only == "" || only == owners[i] { let _ = try send_frame(sockets[i], event) }
+                if only is .Some(owner) && owner != owners[i] { continue }
+                if (try send_frame(sockets[i], event)) is .Err { world.log.push("bot ${owners[i]} disconnected") }
             }
         }
     }

@@ -33,12 +33,7 @@ pub fn parse(text: str) -> File fails { Error } {
 }
 
 priv fn check_name(kind: str, name: str) fails { Error } {
-    let bytes: [u8] = name
-    let ok = bytes.len > 0 && bytes.len <= 64
-    if ok {
-        for b in bytes { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { ok = false } }
-    }
-    if !ok { fail Error { message: "${kind}.${name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'" } }
+    if !viz.types.is_name(name) { fail Error { message: "${kind}.${name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'" } }
 }
 
 priv fn check_secret(value: toml.Value, path: str) fails { Error } {
@@ -96,8 +91,24 @@ priv fn check_discord(move value: Option<toml.Value>, path: str) fails { Error }
         .Some(token) => check_secret(token, "${path}.token")?
         .None => ()
     }
-    let spec: DiscordSpec = decode(v, path)?
-    spec.check(path)?
+    let _: DiscordSpec = decode(v, path) catch {
+        error => {
+            // Include the bad id in the diagnostic without showing the token.
+            for key in ["users", "channels"] {
+                let .Some(.Array { items }) = v.get(key) else { continue }
+                for item in items {
+                    let .Str { v: text } = item else { continue }
+                    let valid = if key == "users" {
+                        (try discord.UserId.from_str(text)) is .Ok
+                    } else {
+                        (try discord.ChannelId.from_str(text)) is .Ok
+                    }
+                    if !valid { fail Error { message: "${path}.$key: \"$text\" is not a Discord id" } }
+                }
+            }
+            fail error
+        }
+    }
 }
 
 priv fn check_schedule(move value: Option<toml.Value>, path: str) fails { Error } {

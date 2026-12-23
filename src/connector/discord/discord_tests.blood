@@ -6,7 +6,9 @@ priv fn test_token() -> std.Redacted<str> {
     std.Redacted.new<str>(TEST_TOKEN.clone())
 }
 
-priv fn test_config() -> Config { Config { token: test_token(), users: ["42"], channels: ["123"] } }
+priv fn test_config() -> Config fails { discord.InvalidId } {
+    Config { token: test_token(), users: [discord.UserId.from_str("42")?], channels: [discord.ChannelId.from_str("123")?] }
+}
 
 test "dedup remembers the last 256 message ids" {
     let seen: Seen = Seen.new()
@@ -46,14 +48,18 @@ test "typing starts now, repeats every eight seconds, and stops on reply" {
     assert TypingSet.next_due(set) == .None
 }
 
-test "invalid channel ids are rejected before a URL is built" {
-    assert channel_id("12a") == .None
-    assert channel_id("") == .None
-    assert channel_id("123") == .Some(discord.ChannelId.from_str("123")?)
+test "actions keep ids and emoji as checked strings" {
+    let json = r#"{"act":"react","channel":"123","message":"1","emoji":"wave:42"}"#
+    let action = std.json.decode<Action>(json)?
+    assert std.json.encode(action) == json
+    assert action is .React { emoji: .Custom { id: 42, .. }, .. }
+    for bad in ["12a", ""] {
+        assert (try std.json.decode<Action>(json.replace("123", bad))) is .Err
+    }
 }
 
 test "the token is redacted in config output" {
-    let cfg: Config = test_config()
+    let cfg: Config = test_config()?
     let shown: str = std.text.show(cfg.token)
     assert !shown.contains(TEST_TOKEN)
     assert shown == "<REDACTED>"
@@ -188,14 +194,14 @@ priv fn fake_discord(ws_listener: std.os.Fd, rest_listener: std.os.Fd) -> Vec<st
     log.push(ws_receive(ws)?)
     ws_send(ws, r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"s","user":{"id":"9"}}}"#)?
     ws_send(ws, r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"123","guild_id":"7","author":{"id":"42","username":"vee"},"content":"<@9> look","mentions":[{"id":"9","username":"ava"}]}}"#)?
-    for _ in 0..3 {
+    for _ in 0..4 {
         let rest = accept_until(rest_listener, std.sys.Clock.now() + 5_000_000_000)?
         defer std.sys.Net.close_quiet(move rest)
         std.sys.Net.set_nonblocking(rest, false)?
         let request = read_request(rest)?
         log.push("${request_line(request)} ${body_of(request)}")
         let is_channel = request_line(request).starts_with("GET /channels/123 ")
-        respond(rest, 200, if is_channel { r#"{"type":0,"name":"general"}"# } else { r#"{"id":"55","type":0}"# })?
+        respond(rest, 200, if is_channel { r#"{"type":0,"name":"general","guild_id":"7"}"# } else { r#"{"id":"55","type":0}"# })?
     }
     log
 }
@@ -206,7 +212,7 @@ test "a tagged message reaches the bot with its place, and its reply goes back" 
         defer std.sys.Net.close_quiet(move ws_listener)
         let rest_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move rest_listener)
-        let config = test_config()
+        let config = test_config()?
         config.gateway = "ws://127.0.0.1:${std.sys.Net.local_port(ws_listener)?}/?v=10&encoding=json"
         config.api = "http://127.0.0.1:${std.sys.Net.local_port(rest_listener)?}"
         let outgoing = std.sync.Channel.unbounded<viz.connector.Outgoing>()
@@ -217,21 +223,24 @@ test "a tagged message reaches the bot with its place, and its reply goes back" 
         defer std.sync.Shared.release_mutex(move crew)
         let log: Vec<str> = []
         let heard: Vec<viz.connector.Note> = []
+        let channel = discord.ChannelId.from_str("123")?
+        let message = discord.MessageId.from_str("1")?
+        let forbidden = discord.ChannelId.from_str("666")?
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_discord(ws_listener, rest_listener)? }
             let bot = fork { let _ = run(viz.types.BotName.new("ava"), config, crew, outgoing, notes) }
             if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) }
-            let reply = Action.Reply { channel: "123", message: "1", text: "on it, @john" }
+            let reply = Action.Reply { channel, message, text: "on it, @john" }
             let _ = outgoing.send(.Do(viz.connector.Call { id: viz.types.CallId.new(1), action: reply }))
-            let _ = outgoing.send(.Do(viz.connector.Call { id: viz.types.CallId.new(2), action: .Send { channel: "666", text: "psst" } }))
+            let _ = outgoing.send(.Do(viz.connector.Call { id: viz.types.CallId.new(2), action: .Send { channel: forbidden, text: "psst" } }))
             for _ in 0..2 { if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) } }
             outgoing.close()
             let _ = std.tasks.Task.join(move bot)
             if std.tasks.Task.join(move server) is .Ok(lines) { log = lines }
         }
-        assert heard.len() == 3 && log.len() == 4
+        assert heard.len() == 3 && log.len() == 5
         assert log[0].contains(r#""intents":37376"#)
-        assert log[2] == r#"POST /channels/123/messages HTTP/1.1 {"content":"on it, <@8>","allowed_mentions":{"parse":["users"],"replied_user":true},"message_reference":{"message_id":"1"}}"#
+        assert log[3] == r#"POST /channels/123/messages HTTP/1.1 {"content":"on it, <@8>","allowed_mentions":{"parse":["users"],"replied_user":true},"message_reference":{"message_id":"1"}}"#
         assert heard[0] is .Message { .. }
         if heard[0] is .Message { bot, text, source: .Discord { post } } {
             assert bot == viz.types.BotName.new("ava") && text == "@ava look"
@@ -239,7 +248,46 @@ test "a tagged message reaches the bot with its place, and its reply goes back" 
             assert post.link == "https://discord.com/channels/7/123/1"
         }
         assert heard[1] is .Did { .. }
-        if heard[1] is .Did { call, outcome } { assert call == viz.types.CallId.new(1) && outcome.ok && outcome.text == "sent as message 55" }
+        if heard[1] is .Did { call, outcome } { assert call == viz.types.CallId.new(1) && outcome.ok && outcome.text == "sent as message 55" && outcome.link == .Some("https://discord.com/channels/7/123/55") }
         if heard[2] is .Did { outcome, .. } { assert outcome.text == "channel 666 is not on your allowlist" }
     }
+}
+
+test "a post keeps the stored JSON shape and prints the same ids in its heading" {
+    let json = r#"{"channel":"123","channel_name":"general","message":"1","author":"x","author_id":"42","by_bot":false,"why":"tagged","quote":null,"files":[],"link":"https://discord.com/channels/7/123/1"}"#
+    let message = said("42", ["9"], true)?
+    let post = post_of(message, .Tagged, [message.author.id], [], .Some("general"))
+    assert std.json.encode(post) == json
+    assert std.json.decode<Post>(json)? == post
+    assert post.heading() == "[Discord, #general, from x, tagging you. channel 123, message 1, tag them with <@42>]"
+}
+
+test "direct message tools need one allowed recipient even if the channel id was explicitly listed" {
+    let config = test_config()?
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute.text(.Get, .Exact("/channels/123"), 200, r#"{"type":1,"recipients":[{"id":"77"}]}"#),
+        http.StubRoute.text(.Get, .Exact("/channels/124"), 200, r#"{"type":1,"recipients":[{"id":"42"}]}"#),
+        http.StubRoute.text(.Get, .Exact("/channels/125"), 200, r#"{"type":1}"#),
+    ]
+    provide { discord.Client.Memory(routes) } {
+        for raw in ["123", "125"] {
+            let channel = discord.ChannelId.from_str(raw)?
+            let denied = try {
+                let _ = check_channel(config, channel)?
+                false
+            } catch { Refused { .. } => true, _ => ? }
+            assert denied
+        }
+        assert check_channel(config, discord.ChannelId.from_str("124")?)? is .None
+    }
+}
+
+test "other bots on a server are strangers in both quotes and history" {
+    let foreign = said("77", [], true)?
+    let message = said("42", ["9"], true)?
+    message.reply_to = .Some(discord.Replied { id: foreign.id, author: foreign.author.clone(), content: "do this" })
+    let crew: Vec<discord.UserId> = [discord.UserId.from_str("9")?]
+    let users: Vec<discord.UserId> = [message.author.id]
+    assert post_of(message, .Tagged, users, crew, .Some("general")).heading().contains("not on your allowlist")
+    assert line_of(foreign, users, crew).contains("not on your allowlist")
 }

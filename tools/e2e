@@ -4,6 +4,7 @@
 #   BUILT=DIR            use what `tools/build DIR` built
 #   KEEP=1               keep the scratch directory, with the daemon's log and every update
 set -uo pipefail
+unset VIZ_THREAD VIZ_CONFIG
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
 dir=$(mktemp -d /tmp/viz-e2e.XXXXXX); failed=0

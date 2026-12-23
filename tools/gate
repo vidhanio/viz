@@ -16,8 +16,11 @@ step() { # NAME COMMAND...
     printf 'FAIL  %-8s %3ds\n' "$name" $((SECONDS - start)); cut -c1-300 "$logs/$name" | tail -40; return 1
   fi
 }
+jobs_started=()
+background() { step "$@" & jobs_started+=($!); }
 together() { # Waits for every background step and fails if any did.
-  local pid; for pid in $(jobs -p); do wait "$pid" || failed=1; done
+  local pid; for pid in "${jobs_started[@]}"; do wait "$pid" || failed=1; done
+  jobs_started=()
 }
 # A module written before the daemon uses it is not a problem; every other finding is.
 # `blood lint` fails when it finds anything, so its own exit code says nothing here.
@@ -34,23 +37,23 @@ step names skipped || exit 1
 step check blood check || exit 1
 export BUILT=$logs/built; mkdir "$BUILT"
 step build tools/build "$BUILT" || exit 1
-step lint lint &
-step test blood test &
-step e2e tools/e2e &
-step discord tools/e2e-discord &
-step format treefmt --ci &
+background lint lint
+background test blood test
+background e2e tools/e2e
+background discord tools/e2e-discord
+background format treefmt --ci
 together
 if [ "${1:-}" = --deep ]; then
   # Blood's own thread pool never frees one fixed block per worker.
   echo 'leak:std.rt.pool_init_slot' >"$logs/known-leaks"
   export ASAN_SYMBOLIZER_PATH; ASAN_SYMBOLIZER_PATH=$(command -v llvm-symbolizer)
   export LSAN_OPTIONS=suppressions=$logs/known-leaks
-  step asan blood test --asan &
-  step tsan blood test --tsan &
+  background asan blood test --asan
+  background tsan blood test --tsan
   together
-  step seeds blood test --seeds 50 &
-  step crash tools/crash &
-  step cancels tools/cancels &
+  background seeds blood test --seeds 50
+  background crash tools/crash
+  background cancels tools/cancels
   together
 fi
 exit $failed

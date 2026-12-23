@@ -151,8 +151,8 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
         parts.push(match entry {
             .Text { text } => text.clone()
             .Thought { text } => "*${text}*"
-            .Tool { title, status, .. } => "- $title ($status)"
-            .Plan { steps } => std.text.join(["- ${step.content} (${step.status})" for step in steps], "\n")
+            .Tool { title, status, .. } => "- $title (${status.as_str()})"
+            .Plan { steps } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
             .Discord { action, outcome, .. } => discord_text(action, outcome)
             .Told { bot, text } => "→ $bot: $text"
         })
@@ -193,7 +193,7 @@ priv fn discord_text(action: viz.connector.discord.Action, outcome: Option<viz.c
 fn question_text(question: viz.protocol.Question) -> str {
     let lines: Vec<str> = ["? ${question.id}: ${question.text}"]
     match question.kind {
-        .Choice { choices } => for choice in choices { lines.push("  ${choice.id}: ${choice.name}") }
+        .Choice { choices } => for choice in choices { lines.push("  ${choice.id.as_str()}: ${choice.name}") }
         .Form { schema } => lines.push("  $schema")
     }
     std.text.join(lines, "\n")
