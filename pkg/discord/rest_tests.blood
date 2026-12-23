@@ -1,12 +1,12 @@
 namespace discord
 
-test "create_message builds the path and body with mentions disabled" {
+test "create_message builds the path and body and pings only people it tags" {
     let req: Request = create_message(ChannelId.from_str("123")?, "hello")
     assert req.path == "/channels/123/messages"
-    assert req.body == r#"{"content":"hello","allowed_mentions":{"parse":[]}}"#
+    assert req.body == r#"{"content":"hello","allowed_mentions":{"parse":["users"],"replied_user":true}}"#
     let quoted: Request = create_message(ChannelId.from_str("123")?, "say \"hi\"")
     assert quoted.body.contains(r#"\"hi\""#)
-    assert quoted.body.contains(r#""allowed_mentions":{"parse":[]}"#)
+    assert quoted.body.contains(r#""allowed_mentions":{"parse":["users"]"#)
 }
 
 test "trigger_typing builds the typing path with no body" {
@@ -16,8 +16,8 @@ test "trigger_typing builds the typing path with no body" {
 }
 
 test "interpret classifies success, rate limits, server errors, and drops" {
-    assert interpret(200, .None, "") == Outcome.Done
-    assert interpret(204, .None, "") == Outcome.Done
+    assert interpret(200, .None, "") == .Done { body: "" }
+    assert interpret(204, .None, "") == .Done { body: "" }
     assert interpret(500, .None, "") == Outcome.Retryable
     assert interpret(503, .None, "") == Outcome.Retryable
     assert interpret(400, .None, "") == Outcome.Dropped { reason: "HTTP 400" }
@@ -58,4 +58,14 @@ test "network errors are retryable while local request errors are not" {
         kind: http.ResponseError.Status
     }
     assert !network_error(response)
+}
+
+test "a reply names its message, and history and reactions build their paths" {
+    let channel = ChannelId.from_str("1")?
+    let message = MessageId.from_str("2")?
+    assert create_message(channel, "hi", .Some(message)).body.contains(r#""message_reference":{"message_id":"2"}"#)
+    let react = add_reaction(channel, message, "👍")
+    assert react.path == "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me" && react.method == .Put
+    assert read_messages(channel, 500).path == "/channels/1/messages?limit=100"
+    assert read_messages(channel, 5, .Some(message)).path == "/channels/1/messages?limit=5&before=2"
 }

@@ -75,7 +75,7 @@ test "ready tracks the session and reconnect resumes it instead of identifying" 
     let s = session()
     assert Session.receive(mut s, hello_frame(1000), 0) == .None
     let _ = sent(mut s)
-    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready { me: UserId.from_str("9")? })
     assert Session.resume_url(s) == .Some("wss://resume.example/")
     assert Session.receive(mut s, resumed_frame(), 2) == .Some(Event.Resumed)
     assert Session.receive(mut s, r#"{"op":7,"d":null}"#, 3) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
@@ -94,7 +94,7 @@ test "invalid session resumes when true and starts fresh with a delay when false
     let s = session()
     assert Session.receive(mut s, hello_frame(1000), 0) == .None
     let _ = sent(mut s)
-    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready { me: UserId.from_str("9")? })
     assert Session.receive(mut s, r#"{"op":9,"d":true}"#, 2) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
     assert Session.resume_url(s) == .Some("wss://resume.example/")
     let fresh = Session.receive(mut s, r#"{"op":9,"d":false}"#, 3)
@@ -111,7 +111,7 @@ test "heartbeats fire on schedule with the last sequence and stop after an unack
     let s = session()
     assert Session.receive(mut s, hello_frame(1000), 0) == .None
     let _ = sent(mut s)
-    assert Session.receive(mut s, ready_frame(), 10) == .Some(Event.Ready)
+    assert Session.receive(mut s, ready_frame(), 10) == .Some(Event.Ready { me: UserId.from_str("9")? })
     // jitter 0.5 => first deadline 500ms.
     assert Session.next_deadline(s) == .Some(500_000_000)
     assert Session.tick(mut s, 499_999_999) == .None
@@ -146,7 +146,7 @@ test "a server heartbeat request sends one at once" {
     let s = session()
     assert Session.receive(mut s, hello_frame(1000), 0) == .None
     let _ = sent(mut s)
-    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready { me: UserId.from_str("9")? })
     assert Session.receive(mut s, r#"{"op":1,"d":null}"#, 2) == .None
     let frames = sent(mut s)
     assert frames.len() == 1
@@ -159,7 +159,7 @@ test "message create yields typed messages with no owner filter and ignores bad 
     let s = session()
     assert Session.receive(mut s, hello_frame(1000), 0) == .None
     let _ = sent(mut s)
-    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready { me: UserId.from_str("9")? })
     let got = Session.receive(mut s, message_frame("11", false, false, "hello"), 2)
     let .Some(Event.MessageCreate(msg)) = got else { assert false; return }
     assert msg.id == MessageId.from_str("11")?
@@ -207,7 +207,7 @@ test "invalid sequence and session timeout start fresh while other closes resume
         let s = session()
         assert Session.receive(mut s, hello_frame(1000), 0) == .None
         let _ = sent(mut s)
-        assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+        assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready { me: UserId.from_str("9")? })
         assert Session.closed(mut s, .Some(code)) == .Some(Event.Reconnect { fresh: true, after_ms: 0 })
         assert Session.resume_url(s) == .None
         assert Session.receive(mut s, hello_frame(1000), 2) == .None
@@ -217,7 +217,7 @@ test "invalid sequence and session timeout start fresh while other closes resume
     let s = session()
     assert Session.receive(mut s, hello_frame(1000), 0) == .None
     let _ = sent(mut s)
-    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready)
+    assert Session.receive(mut s, ready_frame(), 1) == .Some(Event.Ready { me: UserId.from_str("9")? })
     assert Session.closed(mut s, .Some(4008)) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })
     assert Session.resume_url(s) == .Some("wss://resume.example/")
     assert Session.closed(mut s, .None) == .Some(Event.Reconnect { fresh: false, after_ms: 0 })

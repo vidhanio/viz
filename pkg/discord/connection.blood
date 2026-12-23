@@ -145,7 +145,7 @@ priv fn pump_loop(
             .Some(event) => match event {
                 .Reconnect { after_ms, .. } => return Pump.Reconnect { after_ms },
                 .Fatal { reason } => return Pump.Fatal { reason },
-                .Ready | .Resumed | .MessageCreate(_) => (),
+                .Ready { .. } | .Resumed | .MessageCreate(_) => (),
             },
             .None => (),
         }
@@ -180,7 +180,7 @@ priv fn pump_loop(
                             match event {
                                 .Reconnect { after_ms, .. } => return Pump.Reconnect { after_ms },
                                 .Fatal { reason } => return Pump.Fatal { reason: reason.clone() },
-                                .Ready => {
+                                .Ready { .. } => {
                                     backoff.reset()
                                     on(event)
                                 },

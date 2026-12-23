@@ -54,3 +54,21 @@ test "malformed messages and invalid ids decode to none" {
     assert decode_message(r#"{"id":"1","channel_id":"2","author":{"id":"4"},"content":"x","guild_id":"bad"}"#) == .None
     assert decode_message(r#"{"id":"1","channel_id":"2","author":{"id":"4"},"content":"x","guild_id":5}"#) == .None
 }
+
+test "a message is for whoever it tags or replies to, ping or no ping" {
+    let .Some(m) = decode_message(r#"{"id":"1","channel_id":"2","guild_id":"3","author":{"id":"4","username":"v","global_name":"Vee"},
+        "content":"<@5> and <@!6> look","mentions":[{"id":"5","username":"ava"},{"id":"6","username":"john"}],
+        "referenced_message":{"id":"7","author":{"id":"8","username":"sam"},"content":"old"},
+        "attachments":[{"url":"https://cdn/x.png","size":3}]}"#) else { assert false; return }
+    for (user, expected) in [("5", true), ("6", true), ("8", true), ("4", false)] { assert m.is_for(UserId.from_str(user)?) == expected }
+    assert m.readable() == "@ava and @john look"
+    assert m.author.name == "Vee"
+    assert m.files == ["https://cdn/x.png"]
+    assert link(m.guild_id, m.channel_id, m.id) == "https://discord.com/channels/3/2/1"
+    assert link(.None, m.channel_id, m.id) == "https://discord.com/channels/@me/2/1"
+}
+
+test "history comes back oldest first" {
+    let messages = decode_messages(r#"[{"id":"2","channel_id":"1","author":{"id":"4"},"content":"new"},{"id":"1","channel_id":"1","author":{"id":"4"},"content":"old"}]"#)?
+    assert [m.content.clone() for m in messages] == ["old", "new"]
+}

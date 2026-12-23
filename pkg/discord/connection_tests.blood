@@ -177,7 +177,7 @@ priv fn fake_gateway(listener: std.os.Fd, port: u16) -> Vec<str> needs { std.sys
         ws_handshake(first)?
         ws_send(first, r#"{"op":10,"d":{"heartbeat_interval":45000}}"#)?
         log.push("identify:${ws_receive(first)?}")
-        let ready: str = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\",\"resume_gateway_url\":\"ws://127.0.0.1:${port}/gateway?v=10&encoding=json\"}}"
+        let ready: str = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"user\":{\"id\":\"9\"},\"session_id\":\"sess-1\",\"resume_gateway_url\":\"ws://127.0.0.1:${port}/gateway?v=10&encoding=json\"}}"
         ws_send(first, ready)?
         ws_send(first, r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"123","author":{"id":"42","bot":false},"content":"first"}}"#)?
     }
@@ -287,12 +287,12 @@ test "rest perform sends the bot header and waits for retry_after on 429" {
                 .Err(_) => (),
             }
         }
-        assert outcome == Outcome.Done
+        assert outcome is .Done { .. }
         assert elapsed >= 10_000_000u64
         assert log.len() == 4u64
         assert log[0] == "POST /api/v10/channels/123/messages HTTP/1.1"
         assert log[1] == "Bot ${TEST_TOKEN}"
-        assert log[2] == r#"{"content":"hello","allowed_mentions":{"parse":[]}}"#
+        assert log[2] == r#"{"content":"hello","allowed_mentions":{"parse":["users"],"replied_user":true}}"#
         assert log[3] == "POST /api/v10/channels/123/messages HTTP/1.1"
     }
 }
@@ -336,7 +336,7 @@ test "rest perform retries a 5xx up to three attempts and succeeds when it recov
                 .Err(_) => (),
             }
         }
-        assert outcome == Outcome.Done
+        assert outcome is .Done { .. }
         assert log.len() == 3u64
     }
 }
@@ -349,7 +349,7 @@ test "rest perform drops after three 5xx failures" {
         let base: str = "http://127.0.0.1:${port}"
         let channel: ChannelId = ChannelId.from_str("9")?
         let log: Vec<str> = []
-        let outcome: Outcome = Outcome.Done
+        let outcome: Outcome = Outcome.Retryable
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_rest_500(listener, .None)? }
             outcome = perform(base, test_token(), trigger_typing(channel))
@@ -389,7 +389,7 @@ test "rest perform reports and drops other 4xx without retrying" {
         let base: str = "http://127.0.0.1:${port}"
         let channel: ChannelId = ChannelId.from_str("9")?
         let log: Vec<str> = []
-        let outcome: Outcome = Outcome.Done
+        let outcome: Outcome = Outcome.Retryable
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_rest_400(listener)? }
             outcome = perform(base, test_token(), trigger_typing(channel))
@@ -426,7 +426,7 @@ test "rest perform retries a network error three times in all" {
         let base: str = "http://127.0.0.1:${port}"
         let channel: ChannelId = ChannelId.from_str("9")?
         let accepted: u64 = 0u64
-        let outcome: Outcome = Outcome.Done
+        let outcome: Outcome = Outcome.Retryable
         scope {
             let server: std.tasks.Task<u64, std.sys.IoError> = fork { fake_rest_drop(listener)? }
             outcome = perform(base, test_token(), trigger_typing(channel))

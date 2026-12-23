@@ -1,13 +1,17 @@
 /// The Discord Gateway v10 state machine: JSON frames in, typed events and queued frames out.
 namespace discord
 
-/// The gateway intent for direct messages.
-pub const DIRECT_MESSAGES: u64 = 1u64 << 12u64
+/// Gateway intents: which messages Discord sends.
+pub const GUILD_MESSAGES: u64 = 1 << 9
+pub const DIRECT_MESSAGES: u64 = 1 << 12
+/// Fills in the text of messages that don't tag the bot. Turned on per bot in Discord's developer portal.
+pub const MESSAGE_CONTENT: u64 = 1 << 15
 
 /// Something the gateway did.
 @derive(Eq, Show)
 pub enum Event {
-    Ready,
+    /// Connected, as this user.
+    Ready { me: UserId },
     Resumed,
     MessageCreate(Message),
     /// Reconnect to the gateway; `fresh` starts a new session and `after_ms` is the minimum wait.
@@ -125,6 +129,7 @@ priv struct HelloData { heartbeat_interval: u64 }
 
 @derive(std.Json)
 priv struct ReadyData {
+    user: WireUser = WireUser {}
     session_id: str = ""
     resume_gateway_url: str = ""
 }
@@ -211,9 +216,10 @@ priv fn dispatch(mut s: Session, f: Frame) -> Option<Event> {
 
 priv fn ready(mut s: Session, raw: str) -> Option<Event> {
     let data: ReadyData = try { std.json.decode<ReadyData>(raw)? } catch { std.json.Bad { .. } => return .None }
+    let me = UserId.from_str(data.user.id) catch { _ => return .None }
     s.session_id = .Some(data.session_id)
     s.resume_url = if data.resume_gateway_url.len > 0 { .Some(data.resume_gateway_url) } else { .None }
-    .Some(Event.Ready)
+    .Some(Event.Ready { me })
 }
 
 priv fn server_heartbeat(mut s: Session) -> Option<Event> {
@@ -258,7 +264,7 @@ priv fn fatal_reason(code: Option<u16>) -> Option<str> {
         .Some(4011) => .Some("Discord requires sharding"),
         .Some(4012) => .Some("Discord rejected the API version"),
         .Some(4013) => .Some("Discord rejected the gateway intents"),
-        .Some(4014) => .Some("Discord disallowed the gateway intents"),
+        .Some(4014) => .Some("turn on Message Content Intent for the bot in Discord's developer portal"),
         _ => .None,
     }
 }

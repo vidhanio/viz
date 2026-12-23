@@ -18,8 +18,8 @@ priv fn message(id: str, channel: str, author: str, guild: Option<str>, bot: boo
             .Some(g) => .Some(discord.GuildId.from_str(g)?),
             .None => .None,
         }
-        author: discord.User { id: discord.UserId.from_str(author)?, bot }
-        content: content.clone()
+        author: discord.User { id: discord.UserId.from_str(author)?, name: "v", bot }
+        content: content.clone(), mentions: [], reply_to: .None, files: [],
     }
 }
 
@@ -214,7 +214,7 @@ priv fn fake_connector_server(ws_listener: std.os.Fd, rest_listener: std.os.Fd, 
         ws_handshake(ws)?
         ws_send(ws, r#"{"op":10,"d":{"heartbeat_interval":45000}}"#)?
         log.push("identify:${ws_receive(ws)?}")
-        let ready: str = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\",\"resume_gateway_url\":\"ws://127.0.0.1:${port}/gateway?v=10&encoding=json\"}}"
+        let ready: str = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"user\":{\"id\":\"9\"},\"session_id\":\"sess-1\",\"resume_gateway_url\":\"ws://127.0.0.1:${port}/gateway?v=10&encoding=json\"}}"
         ws_send(ws, ready)?
         ws_send(ws, r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"123","author":{"id":"42","bot":false},"content":"hello"}}"#)?
         for i in 0..2 {
@@ -290,7 +290,7 @@ test "connector identifies, answers one DM, and resumes after a dropped socket" 
         assert log[0].contains(TEST_TOKEN)
         assert log[1] == "rest:POST /channels/123/typing HTTP/1.1|Bot ${TEST_TOKEN}|"
         assert log[2].starts_with("rest:POST /channels/123/messages HTTP/1.1|Bot ${TEST_TOKEN}|")
-        assert log[2].contains(r#"{"content":"reply text","allowed_mentions":{"parse":[]}}"#)
+        assert log[2].contains(r#"{"content":"reply text","allowed_mentions":{"parse":["users"],"replied_user":true}}"#)
         assert log[3].starts_with("resume:")
         assert log[3].contains("\"op\":6")
         assert log[3].contains("\"session_id\":\"sess-1\"")

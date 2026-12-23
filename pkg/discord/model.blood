@@ -58,28 +58,76 @@ pub fn GuildId.from_str(text: str) -> GuildId fails { InvalidId } {
     GuildId { raw: parse_snowflake(text)? }
 }
 
-/// A Discord user, with only the fields a bot filters on.
-@derive(Copy, Eq, Show)
+pub fn MessageId.to_str(id: MessageId) -> str { "${id.raw}" }
+
+pub fn UserId.to_str(id: UserId) -> str { "${id.raw}" }
+
+pub fn GuildId.to_str(id: GuildId) -> str { "${id.raw}" }
+
+@derive(Eq, Show)
 pub struct User {
-    pub id: UserId,
-    pub bot: bool,
+    pub id: UserId
+    /// What people see: the display name, or the username without one.
+    pub name: str
+    pub bot: bool
 }
 
-/// A Discord message as received from the gateway.
+/// The message another one replies to.
+@derive(Eq, Show)
+pub struct Replied { pub id: MessageId, pub author: User, pub content: str }
+
 @derive(Eq, Show)
 pub struct Message {
-    pub id: MessageId,
-    pub channel_id: ChannelId,
-    pub guild_id: Option<GuildId>,
-    pub author: User,
-    pub content: str,
+    pub id: MessageId
+    pub channel_id: ChannelId
+    /// Absent in a direct message, and in messages read over REST.
+    pub guild_id: Option<GuildId>
+    pub author: User
+    pub content: str
+    pub mentions: Vec<User>
+    pub reply_to: Option<Replied>
+    /// Links to attached files.
+    pub files: Vec<str>
+}
+
+/// Whether the message tags `user` or replies to them, even with the reply's ping turned off.
+pub fn Message.is_for(m: Message, user: UserId) -> bool {
+    for mentioned in m.mentions { if mentioned.id == user { return true } }
+    if m.reply_to is .Some(replied) { replied.author.id == user } else { false }
+}
+
+/// The text with `<@id>` written as `@name`.
+pub fn Message.readable(m: Message) -> str {
+    let text = m.content.clone()
+    for user in m.mentions {
+        for tag in ["<@${user.id.raw}>", "<@!${user.id.raw}>"] { text = text.replace(tag, "@${user.name}") }
+    }
+    text
+}
+
+/// A link that opens the message in Discord. A direct message has no guild.
+pub fn link(guild: Option<GuildId>, channel: ChannelId, message: MessageId) -> str {
+    let place = if guild is .Some(id) { id.to_str() } else { "@me" }
+    "https://discord.com/channels/$place/${channel.raw}/${message.raw}"
 }
 
 @derive(std.Json)
 priv struct WireUser {
     id: str = ""
+    username: str = ""
+    global_name: Option<str> = .None
     bot: bool = false
 }
+
+@derive(std.Json)
+priv struct WireReplied {
+    id: str = ""
+    author: WireUser = WireUser {}
+    content: str = ""
+}
+
+@derive(std.Json)
+priv struct WireFile { url: str = "" }
 
 @derive(std.Json)
 priv struct WireMessage {
@@ -88,30 +136,56 @@ priv struct WireMessage {
     guild_id: Option<str> = .None
     author: WireUser = WireUser {}
     content: str = ""
+    mentions: Vec<WireUser> = []
+    referenced_message: Option<WireReplied> = .None
+    attachments: Vec<WireFile> = []
 }
 
-/// Decodes a `MESSAGE_CREATE` body, ignoring unknown fields and rejecting bad ids.
+priv fn user_of(raw: WireUser) -> User fails { InvalidId } {
+    User { id: UserId.from_str(raw.id)?, name: raw.global_name.clone() ?? raw.username.clone(), bot: raw.bot }
+}
+
+priv fn message_of(raw: WireMessage) -> Message fails { InvalidId } {
+    let guild_id: Option<GuildId> = .None
+    if raw.guild_id is .Some(id) { guild_id = .Some(GuildId.from_str(id)?) }
+    let reply_to: Option<Replied> = .None
+    if raw.referenced_message is .Some(r) {
+        reply_to = .Some(Replied { id: MessageId.from_str(r.id)?, author: user_of(r.author)?, content: r.content.clone() })
+    }
+    let mentions: Vec<User> = []
+    for user in raw.mentions { mentions.push(user_of(user)?) }
+    Message {
+        id: MessageId.from_str(raw.id)?, channel_id: ChannelId.from_str(raw.channel_id)?, guild_id,
+        author: user_of(raw.author)?, content: raw.content.clone(), mentions, reply_to,
+        files: [file.url.clone() for file in raw.attachments],
+    }
+}
+
+/// A `MESSAGE_CREATE` body, or none if it is malformed.
 priv fn decode_message(json: str) -> Option<Message> {
-    let raw: WireMessage = try { std.json.decode<WireMessage>(json)? } catch {
-        std.json.Bad { .. } => return .None,
+    try { .Some(message_of(std.json.decode<WireMessage>(json)?)?) } catch {
+        std.json.Bad { .. } | InvalidId {} => .None
     }
-    let WireMessage { id: id_text, channel_id: channel_text, guild_id: guild_text, author: wire_author, content } = raw
-    let WireUser { id: user_text, bot } = wire_author
-    let id: MessageId = try { MessageId.from_str(id_text)? } catch { InvalidId {} => return .None }
-    let channel_id: ChannelId = try { ChannelId.from_str(channel_text)? } catch { InvalidId {} => return .None }
-    let author_id: UserId = try { UserId.from_str(user_text)? } catch { InvalidId {} => return .None }
-    let guild_id: Option<GuildId> = match guild_text {
-        .Some(text) => {
-            let g: GuildId = try { GuildId.from_str(text)? } catch { InvalidId {} => return .None }
-            .Some(g)
-        },
-        .None => .None,
-    }
-    .Some(Message {
-        id
-        channel_id
-        guild_id
-        author: User { id: author_id, bot }
-        content
-    })
+}
+
+/// The answer to `read_messages`, oldest first.
+pub fn decode_messages(json: str) -> Vec<Message> fails { std.json.Bad, InvalidId } {
+    let messages: Vec<Message> = []
+    for raw in std.json.decode<Vec<WireMessage>>(json)? { messages.push(message_of(raw)?) }
+    messages.reverse()
+    messages
+}
+
+/// The answer to `create_message`: the id of the new message.
+pub fn decode_message_id(json: str) -> MessageId fails { std.json.Bad, InvalidId } {
+    MessageId.from_str(std.json.decode<WireMessage>(json)?.id)?
+}
+
+@derive(std.Json)
+priv struct WireChannel { name: Option<str> = .None }
+
+/// The answer to `get_channel`: its name, which a direct message has none of.
+pub fn decode_channel_name(json: str) -> Option<str> {
+    let raw = std.json.decode<WireChannel>(json) catch { _ => return .None }
+    raw.name.clone()
 }

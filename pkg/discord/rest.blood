@@ -4,6 +4,7 @@ namespace discord
 /// A Discord REST call before the bot token is attached.
 @derive(Eq, Show)
 pub struct Request {
+    pub method: http.Method
     pub path: str
     pub body: str
 }
@@ -11,33 +12,56 @@ pub struct Request {
 /// How a REST response should be handled.
 @derive(Eq, Show)
 pub enum Outcome {
-    Done,
+    Done { body: str },
     RateLimited { after_ns: u64 },
     Retryable,
     Dropped { reason: str },
 }
 
 @derive(std.Json)
-priv struct AllowedMentions { parse: Vec<str> }
+priv struct AllowedMentions { parse: Vec<str>, replied_user: bool = true }
+
+@derive(std.Json)
+priv struct Reference { message_id: str }
 
 @derive(std.Json)
 priv struct MessageBody {
     content: str
     allowed_mentions: AllowedMentions
+    @std.Json(omit_empty)
+    message_reference: Option<Reference> = .None
 }
 
-/// Builds a `POST /channels/{id}/messages` request with mentions disabled.
-pub fn create_message(channel: ChannelId, content: str) -> Request {
-    let body: str = std.json.encode<MessageBody>(MessageBody {
-        content: content.clone()
-        allowed_mentions: AllowedMentions { parse: [] }
+/// Posts a message, as a reply if `reply_to` is given. It can ping people it tags, but never everyone or a role.
+pub fn create_message(channel: ChannelId, content: str, reply_to: Option<MessageId> = .None) -> Request {
+    let message_reference: Option<Reference> = .None
+    if reply_to is .Some(id) { message_reference = .Some(Reference { message_id: id.to_str() }) }
+    let body = std.json.encode(MessageBody {
+        content: content.clone(), allowed_mentions: AllowedMentions { parse: ["users"] }, message_reference,
     })
-    Request { path: "/channels/${ChannelId.to_str(channel)}/messages", body }
+    Request { method: .Post, path: "/channels/${ChannelId.to_str(channel)}/messages", body }
+}
+
+/// Reacts to a message with an emoji: a Unicode one, or `name:id` for a server's own.
+pub fn add_reaction(channel: ChannelId, message: MessageId, emoji: str) -> Request {
+    let name = ""
+    std.url.encode_component(mut name, emoji)
+    Request { method: .Put, path: "/channels/${channel.to_str()}/messages/${message.to_str()}/reactions/$name/@me", body: "" }
+}
+
+/// Asks for a channel's latest messages, or those before `before`. Discord gives at most 100.
+pub fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId> = .None) -> Request {
+    let older = if before is .Some(id) { "&before=${id.to_str()}" } else { "" }
+    Request { method: .Get, path: "/channels/${channel.to_str()}/messages?limit=${std.num.clamp(limit, 1, 100)}$older", body: "" }
+}
+
+pub fn get_channel(channel: ChannelId) -> Request {
+    Request { method: .Get, path: "/channels/${channel.to_str()}", body: "" }
 }
 
 /// Builds a `POST /channels/{id}/typing` request.
 pub fn trigger_typing(channel: ChannelId) -> Request {
-    Request { path: "/channels/${ChannelId.to_str(channel)}/typing", body: "" }
+    Request { method: .Post, path: "/channels/${ChannelId.to_str(channel)}/typing", body: "" }
 }
 
 @derive(Copy, std.Json)
@@ -45,7 +69,7 @@ priv struct RateLimitBody { retry_after: Option<f64> = .None }
 
 /// Interprets a REST response status and body, including Discord rate limits.
 pub fn interpret(status: u16, retry_after_header: Option<str>, body: str) -> Outcome {
-    if status >= 200 && status < 300 { return Outcome.Done }
+    if status >= 200 && status < 300 { return .Done { body: body.clone() } }
     if status == 429 {
         return Outcome.RateLimited { after_ns: retry_after_ns(retry_after_header, body) }
     }
@@ -74,15 +98,15 @@ pub fn perform(base: str, token: std.Redacted<str>, request: Request) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
     provide { http.ClientFetch(fetch_config(base)), http.DnsLookup } {
         let seed: u64 = random_word()
-        let result: std.Result<(), Attempt> = schedule.retry_with<(), Attempt>(
+        let result: std.Result<str, Attempt> = schedule.retry_with<str, Attempt>(
             schedule.spaced(0u64),
             seed,
-            |attempt: u64| -> std.Result<(), Attempt> { attempt_once(base, token, request, attempt) },
+            |attempt: u64| -> std.Result<str, Attempt> { attempt_once(base, token, request, attempt) },
             |err: Attempt| -> bool { should_retry(err) },
             |err: Attempt| -> Option<u64> { retry_hint(err) },
         )
         match result {
-            .Ok(_) => Outcome.Done,
+            .Ok(body) => .Done { body },
             .Err(err) => {
                 let reason: str = describe_attempt(err)
                 std.Log.warn("discord: REST request dropped: ${reason}")
@@ -146,7 +170,7 @@ priv fn network_error(err: http.ClientError) -> bool {
     }
 }
 
-priv fn attempt_once(base: str, token: std.Redacted<str>, request: Request, attempt: u64) -> std.Result<(), Attempt>
+priv fn attempt_once(base: str, token: std.Redacted<str>, request: Request, attempt: u64) -> std.Result<str, Attempt>
     needs { http.Client } {
     let req: http.ClientRequest = match build_http_request(base, token, request) {
         .Ok(r) => r,
@@ -160,7 +184,7 @@ priv fn attempt_once(base: str, token: std.Redacted<str>, request: Request, atte
             let header: Option<str> = resp.header("retry-after")
             let body: str = std.text.from_utf8_lossy(resp.body.view_of())
             match interpret(resp.status, header, body) {
-                .Done => .Ok(()),
+                .Done { body } => .Ok(body),
                 .RateLimited { after_ns } => .Err(Attempt.RateLimited { after_ns }),
                 .Retryable => .Err(Attempt.Retryable { attempt, reason: "HTTP ${resp.status}" }),
                 .Dropped { reason } => .Err(Attempt.Dropped { reason }),
@@ -181,7 +205,7 @@ priv fn build_http_request(base: str, token: std.Redacted<str>, request: Request
     auth.push(token.expose())
     let built: std.Result<http.ClientRequest, http.InvalidHeader> = try {
         std.Result<http.ClientRequest, http.InvalidHeader>.Ok(
-            http.ClientRequest.post(url).with_header("Authorization", auth)?
+            http.ClientRequest.new(request.method, url).with_header("Authorization", auth)?
         )
     } catch { err => std.Result<http.ClientRequest, http.InvalidHeader>.Err(err) }
     std.text.zeroize(mut auth)
