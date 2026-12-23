@@ -40,7 +40,8 @@ set `default_harness` at the top of your config if there is more than one.
 
 ## Terminal workspace
 
-Run `viz` or `viz tui` with the daemon running. Open agents from the tree or use the switcher.
+Run `viz` or `viz tui` with the daemon running. Open agents from the list, grouped by repository, or use the switcher.
+Agents in worktrees are listed under the repository they came from, and bots share a group.
 Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the agents running.
 
 | Action | Keys or command |

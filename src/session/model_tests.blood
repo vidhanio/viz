@@ -20,6 +20,25 @@ test "session tree orders siblings and promotes children of missing parents" {
     assert [row.depth for row in orphans] == [0, 0, 1]
 }
 
+test "session outline groups threads by repository and keeps bots together" {
+    let root = placed(thread(1), "/work/viz")
+    let worktree = placed(thread(2, .Some(root.id)), "/work/viz")
+    let elsewhere = placed(thread(3, .Some(root.id)), "/work/site")
+    let twin = placed(thread(4), "/fork/viz")
+    let bot = viz.store.Thread { bot: .Some(viz.types.BotName.new("ava")), ..placed(thread(5), "/bots/ava") }
+    let helper = placed(thread(6, .Some(bot.id)), "/bots/ava")
+    let shown: Vec<str> = []
+    for row in outline([elsewhere, bot, root, twin, helper, worktree]) {
+        shown.push(match row { .Repo(name) => name.clone(), .Thread(node) => "${node.depth}:${node.index}" })
+    }
+    assert shown == ["site", "0:0", "Bots", "0:1", "1:4", "work/viz", "0:2", "1:5", "fork/viz", "0:3"]
+}
+
+priv fn placed(move t: viz.store.Thread, repo: str) -> viz.store.Thread {
+    t.repo = repo.clone()
+    t
+}
+
 test "session tabs cycle in both directions and keep drafts even across a close" {
     let s = Model {}
     let a = thread(1)

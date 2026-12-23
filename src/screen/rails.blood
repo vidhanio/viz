@@ -1,13 +1,16 @@
 namespace viz.screen
 
 fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
-    let nodes = viz.session.tree(s.model.threads)
+    // `.None` is the gap above a repository.
+    let rows: Vec<Option<viz.session.Row>> = []
     let cursor = 0u64
-    for i in 0..nodes.len() {
-        if s.model.current() == .Some(nodes[i].index) { cursor = i; break }
+    for row in viz.session.outline(s.model.threads) {
+        if row is .Repo(_) && !rows.is_empty() { rows.push(.None) }
+        if row is .Thread(node) && s.model.current() == .Some(node.index) { cursor = rows.len() }
+        rows.push(.Some(row.clone()))
     }
-    let count = std.num.min(nodes.len(), height - 7)
-    let start = window(cursor, nodes.len(), count)
+    let count = std.num.min(rows.len(), height - 7)
+    let start = window(cursor, rows.len(), count)
     v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(1), background: v.theme.raised, clip: true) { v =>
         blank(mut v)
         v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(1)) { v =>
@@ -19,7 +22,11 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
         label(mut v, " Agents", .Quiet, true)
         blank(mut v)
         for i in start..start + count {
-            let node = nodes[i]
+            let node = match rows[i] {
+                .Some(.Thread(node)) => node
+                .Some(.Repo(name)) => { label(mut v, " $name", .Accent, true); continue }
+                .None => { blank(mut v); continue }
+            }
             let thread = s.model.threads[node.index]
             let selected = s.model.active == .Some(thread.id)
             let indent = std.num.min(node.depth, 5u64) * 2

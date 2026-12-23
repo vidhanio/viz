@@ -4,8 +4,53 @@ namespace viz.session
 @derive(Copy, Eq, Show)
 pub struct Node { pub index: u64, pub depth: u64 }
 
-/// Preserve sibling order. Hiding a parent promotes its children to roots.
-pub fn tree(threads: [viz.store.Thread]) -> Vec<Node> {
+/// A line of the thread list: a repository, or a thread in the one above it.
+@derive(Eq, Show)
+pub enum Row {
+    Repo(str)
+    Thread(Node)
+}
+
+/// Threads under their repository, the one with the latest activity first. Worktrees belong to the repository they came from.
+/// Bots and what they started at home share a group.
+pub fn outline(threads: [viz.store.Thread]) -> Vec<Row> {
+    let homes: Set<str> = Set.new()
+    for thread in threads { if thread.bot is .Some { homes.insert(thread.repo.clone()) } }
+    let repos: Vec<str> = []
+    let members: Map<str, Vec<Node>> = Map.new()
+    let repo = ""
+    for node in tree(threads) {
+        // A tree never leaves its repository, so only a root can start another.
+        if node.depth == 0 {
+            let root = threads[node.index].repo
+            repo = if homes.contains(root) { "" } else { root.clone() }
+            if !members.contains(repo) { repos.push(repo.clone()) }
+        }
+        members.push_entry(repo.clone(), node)
+    }
+    let rows: Vec<Row> = []
+    for path in repos {
+        rows.push(.Repo(if path.is_empty() { "Bots" } else { repo_name(path, repos) }))
+        if members.get_view(path) is .Some(group) {
+            for node in group.view_of() { rows.push(.Thread(node)) }
+        }
+    }
+    rows
+}
+
+/// The last part of its path, with the folder it is in when another repository has the same one.
+fn repo_name(path: str, all: Vec<str>) -> str {
+    let parts = [part.clone() for part in std.text.split(path, "/") if !part.is_empty()]
+    let n = parts.len()
+    if n == 0 { return path.clone() }
+    let name = parts[n - 1]
+    let twins = 0u64
+    for other in all { if other == path || other.ends_with("/$name") { twins += 1 } }
+    if twins > 1 && n > 1 { "${parts[n - 2]}/$name" } else { name.clone() }
+}
+
+/// Preserve sibling order. Hiding a parent, or working in another repository, makes a child a root.
+fn tree(threads: [viz.store.Thread]) -> Vec<Node> {
     let indices: Map<viz.types.ThreadId, u64> = Map.new()
     for i in 0..threads.len() { indices.insert(threads[i].id, i) }
     let children: Map<u64, Vec<u64>> = Map.new()
@@ -14,7 +59,7 @@ pub fn tree(threads: [viz.store.Thread]) -> Vec<Node> {
     let i = threads.len()
     while i > 0 {
         i -= 1
-        if threads[i].parent is .Some(parent) && indices.get_cloned(parent) is .Some(index) {
+        if threads[i].parent is .Some(parent) && indices.get_cloned(parent) is .Some(index) && threads[index].repo == threads[i].repo {
             children.push_entry(index, i)
         } else { stack.push(Node { index: i, depth: 0 }) }
     }

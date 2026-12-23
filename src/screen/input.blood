@@ -36,9 +36,17 @@ fn Screen.items(s: Screen) -> Vec<Item> {
             query = text[1..].clone()
             options = commands()
         }
-        .Threads => for node in viz.session.tree(s.model.threads) {
-            let t = s.model.threads[node.index]
-            options.push(Item { title: t.title.clone(), hint: "${t.harness}", index: node.index })
+        .Threads => {
+            let repo = ""
+            for row in viz.session.outline(s.model.threads) {
+                match row {
+                    .Repo(name) => repo = name.clone()
+                    .Thread(node) => {
+                        let t = s.model.threads[node.index]
+                        options.push(Item { title: t.title.clone(), hint: "$repo  ·  ${t.harness}", index: node.index })
+                    }
+                }
+            }
         }
         .Harnesses => for i in 0..s.names.len() { options.push(Item { title: "${s.names[i]}", index: i }) }
         .Results => for i in 0..s.hits.len() {
