@@ -45,6 +45,7 @@ fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { 
             for question in questions { out.push(question_text(question)) }
             out
         }
+        .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Refused { why } => fail Refused { why: why.clone() }
         .Harnesses { .. } | .Done | .Calling { .. } => []
     }
@@ -123,7 +124,7 @@ priv fn watch() needs { viz.client.Daemon, std.sys.Stdio } fails { viz.client.Er
 }
 
 fn turn_text(past: viz.protocol.PastTurn) -> str {
-    let parts: Vec<str> = ["> ${past.turn.prompt.replace("\n", "\n> ")}"]
+    let parts: Vec<str> = ["> ${past.turn.prompt.replace("\n", "\n> ")}", "*turn ${past.turn.id}*"]
     if past.turn.source is .Some(source) { parts.push("*${source_text(source)}*") }
     for entry in past.entries {
         parts.push(match entry {

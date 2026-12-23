@@ -32,7 +32,7 @@ priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
         SELECT t.id, t.title, t.repo, t.cwd, t.harness, t.parent, t.bot, t.archived, t.updated_at,
                COALESCE(s.shown, '[]') AS settings,
-               (SELECT u.status FROM turns u WHERE u.thread = t.id ORDER BY u.id DESC LIMIT 1) AS status
+               (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1) AS status
         FROM threads t LEFT JOIN seats s ON s.thread = t.id AND s.harness = t.harness ${rest}
     """
 }

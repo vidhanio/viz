@@ -140,6 +140,44 @@ test "a thread works as it was set, and takes its words to another harness" (see
     }
 }
 
+test "undone turns are forgotten until redone, with what they did to files" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"),
+    } {
+        let config = settings()?
+        provide { InMemory(config, seed) } {
+            let id = sh("new t")?
+            assert sh("undo $id")? == "viz: there is nothing to undo"
+            for prompt in ["'good morning'", "'run echo hi > made'", "'run rm made'"] {
+                let _ = sh("send $id $prompt")?
+                settle()
+            }
+            assert !std.sys.Fs.exists("/repo/made")?
+            assert sh("undo $id")? == "made  +1 −0" && std.sys.Fs.read_text("/repo/made")? == "hi\n"
+            assert sh("undo $id")? == "made  +0 −1" && !std.sys.Fs.exists("/repo/made")?
+            assert statuses(id)? == "completed" && sh("search made")? == ""
+            // Redo goes one undo at a time, and a session that heard an undone turn is good again after it.
+            assert sh("redo $id")? == "made  +1 −0" && statuses(id)? == "completed completed"
+            assert sh("redo $id")? == "made  +0 −1" && sh("redo $id")? == "viz: there is nothing to redo"
+            let _ = sh("send $id again")?
+            settle()
+            assert sh("show $id")?.contains("echo: again")
+            // The harness still remembers an undone turn, so the next one starts it afresh with what is left.
+            let _ = sh("undo $id")?
+            let _ = sh("send $id 'what now?'")?
+            assert sh("undo $id")? == "viz: stop the thread before undoing what it did"
+            settle()
+            let shown = sh("show $id")?
+            assert shown.contains("User: good morning") && !shown.contains("User: again")
+            assert sh("redo $id")? == "viz: there is nothing to redo"
+            assert sh("undo $id --from 1")? == "no files changed" && statuses(id)? == ""
+            assert sh("undo $id --from 1")? == "viz: the thread has no turn 1"
+        }
+    }
+}
+
 test "a search finds old turns by their words and ignores what isn't one" {
     let env = std.sys.EnvMap.from([])?
     provide {

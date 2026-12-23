@@ -206,7 +206,7 @@ pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit
     let upto = before ?? viz.types.TurnId.new(std.i64.MAX)
     let page = sql"""
         SELECT id, status, prompt, source, error, started_at, ended_at FROM turns
-        WHERE thread = $thread AND id < $upto ORDER BY id DESC LIMIT $limit
+        WHERE thread = $thread AND id < $upto AND undone IS NULL ORDER BY id DESC LIMIT $limit
     """.query_as<TurnRow>()?
     page.reverse()
     let out: Vec<Turn> = []

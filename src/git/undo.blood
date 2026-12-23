@@ -1,0 +1,74 @@
+/// Puts back what turns did to files, and nothing else.
+namespace viz.git
+
+/// What a pair of snapshots stands around: a turn, or the undo that began with a turn.
+@derive(Copy, Eq, Show)
+pub enum Stretch { Turn(viz.types.TurnId), Undo(viz.types.TurnId) }
+
+/// Files to put back as they were in `tree`.
+@derive(Eq, Hash, Show)
+pub struct Past { pub tree: Tree, pub paths: Vec<str> }
+
+/// What an undo or a redo did to files.
+@derive(Eq, Show, std.Json)
+pub struct Restored {
+    pub files: Vec<viz.change.File>
+    /// Turns without snapshots, whose files stay as they are.
+    pub unknown: u64 = 0
+}
+
+/// Takes `turns`, oldest first, out of the files around `dir`. Files they didn't touch stay as they are.
+pub fn undo(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId]) -> Restored needs { Git } fails { Error } {
+    let .Some(watch) = Git.follow(dir, thread)? else { return Restored { files: [], unknown: turns.len() } }
+    let unknown: u64 = 0
+    let touched: Vec<Past> = []
+    for turn in turns {
+        let .Some(start) = Git.kept(watch, .Turn(turn), .Start)? else { unknown += 1; continue }
+        let .Some(end) = Git.kept(watch, .Turn(turn), .End)? else { continue }
+        touched.push(Past { tree: start, paths: paths_of(Git.compare(watch, start, end)?) })
+    }
+    if turns.is_empty() { return Restored { files: [], unknown } }
+    let now = Git.snapshot(watch)?
+    // Kept before anything is written, so that nothing is lost if this is cut short.
+    Git.keep(watch, .Undo(turns[0]), .Start, now)?
+    let after = Git.restore(watch, now, first_touches(touched))?
+    Git.keep(watch, .Undo(turns[0]), .End, after)?
+    Restored { files: Git.compare(watch, now, after)?.files.clone(), unknown }
+}
+
+/// Takes back the undo that began with `turn`. Refused when that would lose an edit made since.
+pub fn redo(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Restored needs { Git } fails { Error } {
+    let .Some(watch) = Git.follow(dir, thread)? else { return Restored { files: [], unknown: 1 } }
+    let (.Some(start), .Some(end)) = (Git.kept(watch, .Undo(turn), .Start)?, Git.kept(watch, .Undo(turn), .End)?)
+        else { return Restored { files: [], unknown: 1 } }
+    let paths = paths_of(Git.compare(watch, start, end)?)
+    let now = Git.snapshot(watch)?
+    if in_both(paths, paths_of(Git.compare(watch, end, now)?)) is .Some(path) { fail Error.Edited { path } }
+    let after = Git.restore(watch, now, [Past { tree: start, paths }])?
+    Restored { files: Git.compare(watch, now, after)?.files.clone() }
+}
+
+/// One line for whoever asked.
+pub fn Restored.summary(r: Restored) -> str {
+    let files = if r.files.is_empty() { "no files changed" } else { viz.change.describe(r.files) }
+    if r.unknown == 0 { files } else { "$files. ${r.unknown} turns had no snapshots, so their files stay" }
+}
+
+priv fn paths_of(change: viz.change.Change) -> Vec<str> { [file.path.clone() for file in change.files] }
+
+fn in_both(a: Vec<str>, b: Vec<str>) -> Option<str> {
+    for path in a { if b.contains(path) { return .Some(path.clone()) } }
+    .None
+}
+
+/// Each file once, as it was before the first of `touched` that had it.
+fn first_touches(touched: Vec<Past>) -> Vec<Past> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<Past> = []
+    for past in touched {
+        let paths: Vec<str> = []
+        for path in past.paths { if seen.insert(path.clone()) { paths.push(path.clone()) } }
+        if !paths.is_empty() { out.push(Past { tree: past.tree.clone(), paths }) }
+    }
+    out
+}

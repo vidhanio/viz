@@ -44,6 +44,7 @@ priv fn Model.upsert(mut s: Model, thread: viz.store.Thread) {
 pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
     match change {
         .Deleted { .. } => return .Reload
+        .Rewound { thread } => return if s.active == .Some(thread) { .Reopen(thread) } else { .None }
         .Thread { thread } => {
             if thread.archived { return .Reload }
             s.upsert(thread)

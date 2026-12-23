@@ -3,7 +3,7 @@ namespace viz.screen
 
 @derive(Copy, Eq, Show)
 enum Command {
-    Close, New, Switch, Search, Rename, Stop, Interrupt, Details, Tools, Tree, Info, Harness, Model, Effort, Mode, Harder, Decline
+    Close, New, Switch, Search, Rename, Stop, Interrupt, Details, Tools, Tree, Info, Harness, Model, Effort, Mode, Harder, Decline, Undo, Redo
     Editor, Copy, Previous, Quit
 }
 
@@ -18,7 +18,7 @@ struct Bind {
     ctrl: u32 = 0
 }
 
-const BINDS: [Bind; 21] = [
+const BINDS: [Bind; 23] = [
     Bind { name: "new", hint: "New thread", command: .New, after: 'n', ctrl: 'n' },
     Bind { name: "switch", hint: "Agents", command: .Switch, after: 'l' },
     Bind { name: "model", hint: "Switch model", command: .Model, after: 'm' },
@@ -29,6 +29,8 @@ const BINDS: [Bind; 21] = [
     Bind { name: "editor", hint: "Write in your editor", command: .Editor, after: 'e' },
     Bind { name: "copy", hint: "Copy the last reply", command: .Copy, after: 'y' },
     Bind { name: "stop", hint: "Stop turn", command: .Stop, after: 'x' },
+    Bind { name: "undo", hint: "Undo last turn", command: .Undo, after: 'u' },
+    Bind { name: "redo", hint: "Redo", command: .Redo, after: 'z' },
     Bind { name: "interrupt", hint: "Stop and send", command: .Interrupt },
     Bind { name: "previous", hint: "Previous tab", command: .Previous, after: 'p' },
     Bind { name: "close", hint: "Close tab", command: .Close, after: 'w', ctrl: 'w' },

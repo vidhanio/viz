@@ -12,6 +12,10 @@ pub enum Request {
     /// With `interrupt`, stops the running turn and runs this once it has stopped.
     Send { thread: viz.types.ThreadId, prompt: str, interrupt: bool }
     Stop { thread: viz.types.ThreadId }
+    /// Takes back the thread's last turn, or `from` and all that followed it, with what they did to files.
+    Undo { thread: viz.types.ThreadId, from: Option<viz.types.TurnId> }
+    /// Takes back the latest undo, unless there was a turn since.
+    Redo { thread: viz.types.ThreadId }
     /// Moves a thread to another harness, or changes what its harness is set to, from its next turn on.
     Set { thread: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick> }
     /// What there is to choose in a thread, or in a new one on `harness`.
@@ -43,6 +47,9 @@ pub enum Reply {
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
     Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
+    /// `prompt` is what the first of the undone turns was asked.
+    Undone { prompt: str, restored: viz.git.Restored }
+    Redone { prompt: str, restored: viz.git.Restored }
     Timers { timers: Vec<viz.store.Timer> }
     Hits { hits: Vec<viz.store.Hit> }
     /// The call was passed on.
@@ -73,6 +80,8 @@ pub enum Update {
     Thread { thread: viz.store.Thread }
     Deleted { thread: viz.types.ThreadId }
     Turn { thread: viz.types.ThreadId, turn: viz.store.Turn }
+    /// Turns were undone or redone. Open the thread again to see which are left.
+    Rewound { thread: viz.types.ThreadId }
     /// The entry at `place` in the turn is now this.
     Entry { thread: viz.types.ThreadId, turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry }
     Questions { thread: viz.types.ThreadId, questions: Vec<Question> }

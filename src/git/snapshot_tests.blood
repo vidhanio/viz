@@ -50,6 +50,41 @@ test "a snapshot sees edits however they were made, and leaves the owner's index
     }
 }
 
+test "files go back with their modes and odd names, past staged work, and a folder makes way for the file it replaced" {
+    let env = fixture_map(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("viz-back")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = repo_in(std.r#test.TempDir.path(td))?
+        let path = std.sys.Env.var("PATH") ?? ""
+        put(root, "tool", "run\n")?
+        put(root, "-odd [a]*.txt", "odd\n")?
+        put(root, "staged.txt", "staged\n")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "+x", std.path.join(root, "tool")]))?
+        let _ = git_ok(root, path, [], ["add", "staged.txt"])?
+        let w = follow(root)?
+        let start = w.take()?
+        std.sys.Fs.remove(std.path.join(root, "tool"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "tool"))?
+        put(root, "tool/inner", "x\n")?
+        put(root, "-odd [a]*.txt", "even\n")?
+        put(root, "staged.txt", "changed\n")?
+        let now = w.take()?
+        let paths = [file.path.clone() for file in w.compare(start, now)?.files]
+        assert paths.len() == 4
+        put(root, "tool/mine", "owner\n")?
+        let refused = try { let _ = w.restore(w.take()?, [Past { tree: start.clone(), paths: paths.clone() }])?; "" } catch { Error.Edited { path } => path.clone(), _ => ? }
+        assert refused == "tool/mine" && std.sys.Fs.read_text(std.path.join(root, "staged.txt"))? == "changed\n"
+        std.sys.Fs.remove(std.path.join(root, "tool/mine"))?
+        assert w.restore(w.take()?, [Past { tree: start.clone(), paths }])? == start && w.take()? == start
+        assert std.sys.Fs.read_text(std.path.join(root, "tool"))? == "run\n"
+        let _ = std.sys.Process.run(std.sys.argv_command(["test", "-x", std.path.join(root, "tool")]))?
+        assert std.sys.Fs.read_text(std.path.join(root, "-odd [a]*.txt"))? == "odd\n"
+        assert git_ok(root, path, [], ["diff", "--cached", "--name-only"])? == "staged.txt\n"
+        assert git_ok(root, path, [], ["diff", "--name-only"])? == ""
+    }
+}
+
 test "a lock left by a killed git doesn't stop the snapshots" {
     let env = fixture_map(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
     provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
@@ -74,7 +109,7 @@ test "kept snapshots outlive git's cleaning and stay out of the log" {
         let w = follow(root)?
         put(root, "draft", "words\n")?
         let tree = w.take()?
-        w.keep(viz.types.TurnId.new(3), .Start, tree)?
+        w.keep(.Turn(viz.types.TurnId.new(3)), .Start, tree)?
         std.sys.Fs.remove(w.index)?
         std.sys.Fs.remove(std.path.join(root, "draft"))?
         let _ = git_ok(root, path, [], ["gc", "-q", "--prune=now"])?

@@ -1,0 +1,112 @@
+namespace viz.git
+
+/// Two files, each holding one digit, so that a snapshot's id is what they hold.
+@derive(Eq, Hash, Show)
+priv struct Desk {
+    files: str
+    /// Snapshots around each turn that wasn't undone, and what the files would be had only others written them since.
+    turns: Vec<(str, str)>
+    /// How the files were before the last undo.
+    before: Option<str>
+    wrong: Option<str>
+    acts: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Agent { at: u64 }, Owner { at: u64 }, Undo { count: u64 } }
+
+/// `latest` plants a bug: a file goes back to before the last turn that touched it, not the first.
+@derive(Copy)
+priv struct Undoing { latest: bool }
+
+priv const NAMES: [str; 2] = ["a", "b"]
+
+priv fn written(files: str, at: u64, digit: str) -> str { "${files[0..at]}$digit${files[at + 1..]}" }
+
+priv fn differing(from: str, to: str) -> Vec<str> { [NAMES[i].clone() for i in 0..2 if from.byte(i) != to.byte(i)] }
+
+impl verify.Model<Desk, Act> for Undoing {
+    fn init(_m: Undoing, mut out: Vec<Desk>) { out.push(Desk { files: "00", turns: [], before: .None, wrong: .None, acts: 0 }) }
+    fn actions(_m: Undoing, d: Desk, mut out: Vec<Act>) {
+        if d.acts == 5 { return }
+        for at in 0..2 { out.push(.Agent { at }); out.push(.Owner { at }) }
+        for count in 1..d.turns.len() + 1 { out.push(.Undo { count }) }
+    }
+    fn step(m: Undoing, d: Desk, a: Act) -> Option<Desk> {
+        let next = d.clone()
+        next.acts += 1
+        match a {
+            .Agent { at } => {
+                next.files = written(d.files, at, "${next.acts}")
+                next.turns.push((d.files.clone(), next.files.clone()))
+            }
+            .Owner { at } => next.files = written(d.files, at, "${next.acts}")
+            .Undo { count } => {
+                let kept = d.turns.len() - count
+                let touched = [Past { tree: Tree { id: start.clone() }, paths: differing(start, end) } for (start, end) in d.turns[kept..]]
+                if m.latest { touched.reverse() }
+                for past in first_touches(touched) {
+                    for at in 0..2 { if past.paths.contains(NAMES[at]) { next.files = written(next.files, at, past.tree.id[at..at + 1]) } }
+                }
+                for at in 0..2 {
+                    let first: Option<str> = .None
+                    for (start, end) in d.turns[kept..] {
+                        if first is .None && start.byte(at) != end.byte(at) { first = .Some(start[at..at + 1].clone()) }
+                    }
+                    let due = first ?? d.files[at..at + 1].clone()
+                    if next.files[at..at + 1] != due { next.wrong = .Some("${NAMES[at]} should hold $due") }
+                }
+                next.turns.truncate(kept)
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Undoing, d: Desk, mut broken: Vec<verify.FailureId>) {
+        if d.wrong is .Some { broken.push(verify.FailureId.invariant("state", .Custom("an undo puts back what its turns touched, and only that"))) }
+    }
+}
+
+impl verify.Named<Act> for Undoing {
+    fn action_name(_m: Undoing, a: Act) -> str { "$a" }
+}
+
+test "no order of edits and undos touches a file the undone turns didn't" {
+    verify.spec<Undoing, Desk, Act>(Undoing { latest: false }).try_explore(.{ name: "undo" }).verdict.assert_proved()
+}
+
+test "the check notices an undo that stops at the last touch" {
+    verify.spec<Undoing, Desk, Act>(Undoing { latest: true }).try_explore(.{ name: "undo" }).verdict.assert_violated()
+}
+
+priv fn read_all(paths: [str]) -> str needs { std.sys.Fs } {
+    std.text.join([(try std.sys.Fs.read_text("/repo/$path")).ok() ?? "-" for path in paths], "|")
+}
+
+test "undo keeps the owner's edits, and redo won't lose one" {
+    provide { std.sys.MemFs, Git.Memory("/state"), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let (one, two) = (viz.types.TurnId.new(1), viz.types.TurnId.new(2))
+        put("/repo", "a", "0")?
+        let first = Trail.begin("/repo", THREAD, one)
+        put("/repo", "a", "1")?
+        let _ = first.changed()
+        put("/repo", "mine", "owner")?
+        let second = Trail.begin("/repo", THREAD, two)
+        put("/repo", "a", "2")?
+        put("/repo", "b", "2")?
+        let _ = second.changed()
+        let names = ["a", "b", "mine"]
+        let done = undo("/repo", THREAD, [one, two])?
+        assert [file.path.clone() for file in done.files] == ["a", "b"] && done.unknown == 0
+        assert read_all(names) == "0|-|owner"
+        let _ = redo("/repo", THREAD, one)?
+        assert read_all(names) == "2|2|owner"
+        let _ = undo("/repo", THREAD, [two])?
+        put("/repo", "a", "mine now")?
+        let refused = try { let _ = redo("/repo", THREAD, two)?; "" } catch { e => e.message() }
+        assert refused == "a was edited since, and that edit would be lost"
+        assert read_all(names) == "mine now|-|owner"
+        std.sys.Fs.make_dir_all("/plain")?
+        assert undo("/plain", THREAD, [one, two])? == Restored { files: [], unknown: 2 }
+    }
+}

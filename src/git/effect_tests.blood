@@ -1,7 +1,7 @@
 namespace viz.git
 
 /// What viz counts on, whatever stands behind `Git`. `root` is a repository whose only file is `file.txt`, saying "base".
-priv fn assert_contract(root: str) needs { Git, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+priv fn assert_contract(root: str) needs { Git, std.sys.Fs, std.test.Asserts } fails { Error, std.Malformed, std.sys.IoError } {
     let outside = std.path.join(std.path.parent(root) ?? "/", "outside")
     std.sys.Fs.make_dir_all(outside)?
     assert Git.root(outside)? is .None && Git.follow(outside, THREAD)? is .None
@@ -36,7 +36,24 @@ priv fn assert_contract(root: str) needs { Git, std.sys.Fs, std.test.Asserts } f
     put(root, "file.txt", "base\n")?
     std.sys.Fs.remove(std.path.join(root, "src/new.txt"))?
     assert Git.snapshot(w)? == start
-    Git.keep(w, viz.types.TurnId.new(1), .End, edited)?
+
+    // Only the named files go back, each to its own past, and only from the state they were last seen in.
+    put(root, "file.txt", "agent\n")?
+    put(root, "src/new.txt", "one\n")?
+    put(root, "mine.txt", "owner\n")?
+    let messy = Git.snapshot(w)?
+    let past: Vec<Past> = [Past { tree: edited.clone(), paths: ["file.txt"] }, Past { tree: start.clone(), paths: ["src/new.txt"] }]
+    let clean = Git.restore(w, messy, past)?
+    assert std.sys.Fs.read_text(std.path.join(root, "file.txt"))? == "BASE\n" && !std.sys.Fs.exists(std.path.join(root, "src/new.txt"))?
+    assert std.sys.Fs.read_text(std.path.join(root, "mine.txt"))? == "owner\n" && Git.snapshot(w)? == clean
+    put(root, "file.txt", "too late\n")?
+    assert (try Git.restore(w, clean, [Past { tree: start, paths: ["file.txt"] }])) is .Err(_)
+    assert std.sys.Fs.read_text(std.path.join(root, "file.txt"))? == "too late\n"
+
+    let turn = viz.types.TurnId.new(1)
+    Git.keep(w, .Turn(turn), .End, edited)?
+    assert Git.kept(w, .Turn(turn), .End)? == .Some(edited) && Git.kept(w, .Undo(turn), .End)? is .None
+    assert Git.forget(root, THREAD) && Git.kept(w, .Turn(turn), .End)? is .None
 }
 
 /// Why a worktree on `branch` is refused.

@@ -124,10 +124,9 @@ threads by repository, model, effort, mode and harness switching with a handoff.
 
 1. **Keys and editor.** Done. Recent models moved to step 6.
 2. **Checkpoints and Git.** A hidden checkpoint around every turn and tool call, so any tool's edits show as an inline diff.
-   *Done.* Next: diffs by turn and thread, line comments to the agent, rewind, commit, merge, clean up. No GitHub yet. The
+   *Done.* Next: diffs by turn and thread, line comments to the agent, commit, merge, clean up. No GitHub yet. The
    handoff then lists commands and changed files.
-   Rewind puts back only the files the undone turns touched, each to how it was before the first of them, after taking a
-   snapshot to undo the rewind with. Everyone else's edits stay.
+   Undo and redo are *done*: only files the undone turns touched go back, after a snapshot to redo from.
 3. **Orchestration in the CLI.** Presets (`viz new --as flash`), a setup command for new worktrees, several children at once,
    `viz wait` for any or all, only the final answer, stopping a whole tree, limits on depth and number. Starting children
    from the TUI, moving between parent and child, what needs you, cost per tree. Parents wait; nothing notifies them.

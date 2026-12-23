@@ -170,6 +170,15 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
                 s.editor.clear()
             }
         }
+        .Undone { prompt, restored } => {
+            // The prompt comes back to be said better, unless something else is being written.
+            if s.mode == .Write && s.editor.text().is_empty() { s.editor.set_text(prompt.clone()) }
+            s.toast = .Some(.Good("Undone: ${restored.summary()}"))
+        }
+        .Redone { prompt, restored } => {
+            if s.mode == .Write && s.editor.text() == prompt { s.editor.clear() }
+            s.toast = .Some(.Good("Redone: ${restored.summary()}"))
+        }
         .Settings { harness, settings } => {
             s.offered = settings.clone()
             let (key, stepping) = match std.mem.replace(mut s.wanted, .None) {

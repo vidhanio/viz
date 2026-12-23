@@ -49,6 +49,17 @@ test "screen follows a conversation from the first prompt through an edit, a que
             say(mut s, "run echo hi > made")
             watch(mut s)
             assert_shows(mut s, ["Run a command", "made", "+1 −0", "+ hi"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'u')
+            assert !std.sys.Fs.exists("/repo/made")?
+            watch(mut s)
+            assert s.model.turns.is_empty() && s.editor.text() == "run echo hi > made"
+            assert_shows(mut s, ["Undone: made  +0 −1"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'z')
+            watch(mut s)
+            assert s.editor.text().is_empty()
+            assert_shows(mut s, ["Run a command", "+ hi"])
             say(mut s, "ask")
             watch(mut s)
             assert_shows(mut s, ["Which colour?"])

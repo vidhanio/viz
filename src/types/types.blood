@@ -137,6 +137,11 @@ impl cli.Value for ThreadId {
     fn choices() -> Vec<str> { [] }
 }
 
+impl cli.Value for TurnId {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { TurnId { raw: cli.Value.read(move texts)? } }
+    fn choices() -> Vec<str> { [] }
+}
 impl cli.Value for TimerId {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { TimerId { raw: cli.Value.read(move texts)? } }

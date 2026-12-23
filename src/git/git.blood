@@ -20,6 +20,8 @@ pub enum Removal {
 @derive(Eq, Show)
 pub enum Error {
     OutsideRepository, BranchCheckedOut, WorktreeExists, InvalidBranch,
+    /// Putting files back would lose an edit.
+    Edited { path: str },
     Git { stderr: str }, InvalidOutput { what: str }, Io { path: str, why: str },
 }
 
@@ -29,6 +31,7 @@ pub fn Error.message(e: Error) -> str {
         .BranchCheckedOut => "that branch is already checked out"
         .WorktreeExists => "that branch already has a worktree"
         .InvalidBranch => "that isn't a valid branch name"
+        .Edited { path } => "$path was edited since, and that edit would be lost"
         .Git { stderr } => stderr.clone()
         .InvalidOutput { what } => "$what printed something unexpected"
         .Io { path, why } => "$path: $why"

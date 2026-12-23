@@ -24,14 +24,14 @@ pub fn search(query: str, limit: u64) -> Vec<Hit> needs { sql.Db } fails { sql.E
             FROM prompt_fts
             JOIN turns t ON t.id = prompt_fts.rowid
             JOIN threads th ON th.id = t.thread
-            WHERE prompt_fts MATCH $pattern
+            WHERE prompt_fts MATCH $pattern AND t.undone IS NULL
             UNION ALL
             SELECT t.thread, th.title, t.id, t.started_at, entry_fts.words
             FROM entry_fts
             JOIN entries e ON e.id = entry_fts.rowid
             JOIN turns t ON t.id = e.turn
             JOIN threads th ON th.id = t.thread
-            WHERE entry_fts MATCH $pattern
+            WHERE entry_fts MATCH $pattern AND t.undone IS NULL
         )
         GROUP BY turn
         ORDER BY started_at DESC, turn DESC

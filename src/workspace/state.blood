@@ -66,6 +66,8 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
             .Done
         }
         .Answer { thread, question, answer } => w.answer(thread, question, answer)
+        .Undo { thread, from } => w.undo_turns(thread, from)?
+        .Redo { thread } => w.redo_turns(thread)?
         .Rename { thread, title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?
@@ -78,6 +80,8 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
         }
         .Delete { thread } => {
             if w.find(thread) is .Some { return refused("stop the thread before deleting it") }
+            // Snapshots left behind only take up room, so a folder that is gone doesn't keep its thread.
+            if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
             viz.store.delete_thread(thread)?
             w.updates.push(.Deleted { thread })
             .Done

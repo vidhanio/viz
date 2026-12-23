@@ -89,9 +89,11 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Info => s.show_info = .Some(!s.info_visible)
         .Tools => { s.fold_tools = !s.fold_tools; s.timeline.dirty = true }
         .Details => { s.details = !s.details; s.timeline.dirty = true }
-        .Stop | .Rename | .Interrupt | .Decline => {
+        .Stop | .Rename | .Interrupt | .Decline | .Undo | .Redo => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             if cmd == .Stop { return .Ask(.Stop { thread }) }
+            if cmd == .Undo { return .Ask(.Undo { thread, from: .None }) }
+            if cmd == .Redo { return .Ask(.Redo { thread }) }
             if cmd == .Rename { return .Ask(.Rename { thread, title: argument.clone() }) }
             if cmd == .Interrupt { return .Ask(.Send { thread, prompt: argument.clone(), interrupt: true }) }
             if !s.model.questions.is_empty() { return .Ask(.Answer { thread, question: s.model.questions[0].id, answer: .None }) }

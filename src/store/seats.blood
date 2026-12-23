@@ -1,6 +1,6 @@
 namespace viz.store
 
-/// A harness's place in a thread. A thread can move between harnesses, and each keeps its own session there.
+/// A harness's place in a thread. A session that heard an undone turn doesn't count until the turn is redone. A thread can move between harnesses, and each keeps its own session there.
 pub struct Seat {
     pub session: Option<acp.SessionId> = .None
     /// The last turn its session took part in.
@@ -19,7 +19,10 @@ priv fn read<T: std.Json>(text: str) -> T fails { sql.Error } {
 }
 
 pub fn seat(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> Option<Seat> needs { sql.Db } fails { sql.Error } {
-    let found = sql"SELECT session, seen, settings, picks FROM seats WHERE thread = $thread AND harness = $harness".query_opt<SeatRow>()?
+    let found = sql"""
+        SELECT CASE WHEN u.undone IS NULL THEN s.session END AS session, CASE WHEN u.undone IS NULL THEN s.seen END AS seen, s.settings, s.picks
+        FROM seats s LEFT JOIN turns u ON u.id = s.seen WHERE s.thread = $thread AND s.harness = $harness
+    """.query_opt<SeatRow>()?
     let .Some(row) = found else { return .None }
     let session: Option<acp.SessionId> = if row.session is .Some(raw) { .Some(acp.SessionId.new(raw)) } else { .None }
     .Some(Seat {

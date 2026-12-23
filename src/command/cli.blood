@@ -40,6 +40,18 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
+    @cli.Command(help: "Take back a thread's last turn, and what it did to files")
+    Undo {
+        @cli.Command(value_name: "TURN", help: "Take back this turn and all after it. viz show has the numbers")
+        from: Option<viz.types.TurnId>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Take back an undo, unless there was a turn since")
+    Redo {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
     @cli.Command(help: "Change what a thread works with, from its next turn on. Another harness is told what was said so far")
     Set {
         @cli.Command(value_name: "NAME", help: "The harness to move to")
@@ -186,6 +198,8 @@ fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refus
         }
         .Settings { harness, thread } => .Settings { thread, harness: harness.clone() }
         .Stop { thread } => .Stop { thread }
+        .Undo { thread, from } => .Undo { thread, from }
+        .Redo { thread } => .Redo { thread }
         .Answer { thread, question, answer } => .Answer { thread, question, answer: answer.clone() }
         .Show { thread } => .Open { thread }
         .Remind { thread, when, prompt } => .Remind {

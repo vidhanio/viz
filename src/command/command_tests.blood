@@ -10,5 +10,5 @@ test "a turn reads as the prompt, what was done, and how it ended" {
             .Tool { id: acp.ToolCallId.new("1"), title: "Read a.txt", status: acp.ToolStatus.Completed },
         ],
     })
-    assert text == "> fix it\n> please\n\nOn it.\n\n- Read a.txt (completed)\n\n**Failed:** it crashed\n"
+    assert text == "> fix it\n> please\n\n*turn 1*\n\nOn it.\n\n- Read a.txt (completed)\n\n**Failed:** it crashed\n"
 }

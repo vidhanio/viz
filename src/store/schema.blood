@@ -86,11 +86,15 @@ CREATE TABLE usual (
 ) STRICT;
 "#
 
+/// An undone turn names the turn its undo began with.
+priv const UNDONE: str = "ALTER TABLE turns ADD COLUMN undone INTEGER;"
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate([
         sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() },
         sql.Migration { version: 2, name: "inbox", up: INBOX.clone() },
         sql.Migration { version: 3, name: "seats", up: SEATS.clone() },
+        sql.Migration { version: 4, name: "undone", up: UNDONE.clone() },
     ])?
 }

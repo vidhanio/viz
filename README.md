@@ -58,6 +58,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Send, insert a newline | Enter, Shift+Enter or Alt+Enter |
 | Steer a working agent | Enter |
 | Move by visible row, recall earlier prompts | ↑ ↓ |
+| Undo the last turn and its edits, redo | Ctrl+X U, Ctrl+X Z |
 | Stop, interrupt with a new prompt | Esc twice, `/interrupt prompt` |
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
 | Rename, search saved conversations | `/rename title`, `/search words` |
@@ -79,6 +80,14 @@ Snapshots are trees in the repository's own object store, kept from Git's cleani
 `end`. Your index, stash, branches and log are never touched, and clones and ordinary pushes leave them out. Ignored files,
 new files over 2 MB and repositories inside the repository aren't included. Agents that share a folder see each other's edits
 in their diffs; give each its own branch with `viz new --branch` to keep them apart.
+
+## Undo
+
+`viz undo "$id"` takes back a thread's last turn, and `--from TURN` everything since that turn. Only files those turns changed
+go back, each to how it was before the first of them. If you edited one of these files too, that edit goes with it, and
+`viz redo "$id"` brings everything back until the thread's next turn. Redo is refused if it would lose an edit made after the
+undo. The next prompt starts a fresh session that is told what is left of the conversation. What a turn did outside the
+repository's files, or to files Git ignores, isn't undone.
 
 ## Models and harnesses
 

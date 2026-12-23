@@ -12,8 +12,8 @@ priv struct Kept { trees: Vec<Listing>, refs: Map<str, str> }
 /// Git without Git, for tests: a repository is any directory with a `.git` in `Fs`, and a snapshot is a copy of its files.
 /// Knows no commits and no ignored files. New worktrees go under `dir`.
 pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
-    let kept: std.sync.Mutex<Kept> = nothing_kept()
-    defer forget(move kept)
+    let held: std.sync.Mutex<Kept> = nothing_kept()
+    defer forget(move held)
     fn root(from: str) -> Option<str> fails { Error } {
         try {
             if !std.sys.Fs.exists(from)? { fail std.sys.io(.NotFound, from) }
@@ -39,17 +39,32 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
     }
     fn snapshot(w: Watch) -> Tree fails { Error } {
         let now = try { listing(w.top)? } catch { e => fail unreadable(e) }
-        kept.with { mut k =>
-            for i in 0..k.trees.len() { if k.trees[i] == now { return Tree { id: "$i" } } }
-            k.trees.push(now.clone())
-            Tree { id: "${k.trees.len() - 1}" }
+        held.with { mut k =>
+            k.hold(now)
         }
     }
     fn compare(_w: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error } {
-        kept.with_try { mut k => changes(k.find(from)?, k.find(to)?) }
+        held.with_try { mut k => changes(k.find(from)?, k.find(to)?) }
     }
-    fn keep(w: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree) fails { Error } {
-        kept.with { mut k => k.refs.insert(ref_name(w.thread, turn, edge), tree.id.clone()) }
+    fn keep(w: Watch, stretch: Stretch, edge: Edge, tree: Tree) fails { Error } {
+        held.with { mut k => k.refs.insert(ref_name(w.thread, stretch, edge), tree.id.clone()) }
+    }
+    fn kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> fails { Error } {
+        held.with { mut k => k.named(ref_name(w.thread, stretch, edge)) }
+    }
+    fn restore(w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
+        let files = held.with_try { mut k => k.goal(now, past)? }
+        try {
+            let (old, new) = files
+            if listing(w.top)? != old { fail Error.Git { stderr: "files changed meanwhile" } }
+            for file in old.files { if new.text(file.path) is .None { std.sys.Fs.remove(std.path.join(w.top, file.path))? } }
+            for file in new.files { if old.text(file.path) != .Some(file.text.clone()) { write_in(w.top, file)? } }
+        } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        held.with { mut k => k.hold(files.1) }
+    }
+    fn forget(_from: str, thread: viz.types.ThreadId) -> bool {
+        held.with { mut k => k.refs.retain { name, _id => !name.starts_with("refs/viz/$thread/") } }
+        true
     }
 }
 
@@ -58,6 +73,29 @@ priv fn nothing_kept() -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { trees
 priv fn forget(move kept: std.sync.Mutex<Kept>) { let _ = std.sync.Mutex.into_inner(move kept) }
 
 priv fn unreadable(e: std.sys.IoError) -> Error { .Io { path: e.path.clone(), why: e.kind.message() } }
+
+priv fn Kept.hold(mut k: Kept, files: Listing) -> Tree {
+    for i in 0..k.trees.len() { if k.trees[i] == files { return Tree { id: "$i" } } }
+    k.trees.push(files.clone())
+    Tree { id: "${k.trees.len() - 1}" }
+}
+
+priv fn Kept.named(k: Kept, name: str) -> Option<Tree> {
+    if (try k.refs.get(name)) is .Ok(id) { .Some(Tree { id: id.clone() }) } else { .None }
+}
+
+/// The files of `now`, and the same with `past` put back.
+priv fn Kept.goal(k: Kept, now: Tree, past: Vec<Past>) -> (Listing, Listing) fails { Error } {
+    let old = k.find(now)?
+    let new = old.clone()
+    for p in past {
+        let then = k.find(p.tree)?
+        new.files.retain { file => !p.paths.contains(file.path) }
+        for file in then.files { if p.paths.contains(file.path) { new.files.push(file.clone()) } }
+    }
+    new.files.sort_by_key { f => f.path.clone() }
+    (old, new)
+}
 
 priv fn Kept.find(k: Kept, tree: Tree) -> Listing fails { Error } {
     let at = try { std.num.parse_u64(tree.id)? } catch { _ => fail Error.InvalidOutput { what: "a snapshot's id" } }
