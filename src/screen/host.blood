@@ -12,17 +12,16 @@ enum Msg {
     Choose(u64)
 }
 
-/// `theme` is a theme.toml. One that can't be read is reported on screen, over the standard colours.
-pub fn open(dir: str, theme: str) -> u8
-    needs { viz.herdr.Herdr, Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, viz.client.Daemon }
+/// Opens the terminal workspace with `palette`. The screen never touches the filesystem.
+pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None) -> u8
+    needs { viz.herdr.Herdr, Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.tasks.Tasks, viz.client.Daemon }
     fails { viz.client.Error }
 {
     let s = begin(dir)?
-    let palette = viz.theme.load(theme) catch {
-        viz.theme.Error { message } => { s.toast = .Some(.Bad("$theme: $message")); viz.theme.Palette.standard() }
-    }
+    if theme_note is .Some(message) { s.toast = .Some(.Bad(message.clone())) }
     let cfg = tui.RunConfig { title: "viz" }
     let caps = terminal.caps_from_env()
+    s.osc8 = caps.osc8
     let messages = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move messages)
     let changes = std.sync.Channel.unbounded<viz.session.Attention>()
@@ -39,16 +38,7 @@ pub fn open(dir: str, theme: str) -> u8
             loop {
                 let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, cfg)
                 rt.set_theme(painted(palette, caps.color))
-                result = tui.run(mut rt, mut s, cfg, wake, messages,
-                    { mut s, mut v => draw(mut s, mut v) },
-                    { mut s, move msg => let action = s.receive(msg)
-                        let next = dispatch(mut s, action)
-                        let _ = changes.send(s.model.attention())
-                        next },
-                    { mut s, ev, rx => let action = s.key(ev, rx, std.sys.Clock.now())
-                        let next = dispatch(mut s, action)
-                        let _ = changes.send(s.model.attention())
-                        next })
+                result = run_screen(mut rt, mut s, cfg, wake, messages, changes)
                 if !std.mem.replace(mut s.editing, false) { break }
                 write_outside(mut s)
             }
@@ -59,6 +49,130 @@ pub fn open(dir: str, theme: str) -> u8
         }
         if result == 0 { 0u8 } else { 1u8 }
     }
+}
+
+priv const MAX_RX_BATCH: u64 = 64
+priv const SETTLE_RETRY_NS: u64 = 16_000_000
+
+/// Runs one terminal session until quit or `$EDITOR` handoff, using `render_with_canvas` so OSC 8 links
+/// (and later Kitty graphics / clipboard replies) stay first-class on the real host.
+priv fn run_screen(
+    mut rt: tui.Runtime<Msg>, mut s: Screen, cfg: tui.RunConfig,
+    wake: terminal.WakeChannel, messages: std.sync.Channel<Msg>, changes: std.sync.Channel<viz.session.Attention>,
+) -> i32 needs { Tty, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, viz.client.Daemon } {
+    let h = tui.open_host(cfg)
+    if !h.is_tty() { return terminal.Host.close(move h) }
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let quit = false
+    let status = 0i32
+    while !quit && h.is_tty() {
+        let (rx_quit, rx_dirty, more_rx) = drain_messages(messages, mut s, changes)
+        if rx_dirty { rt.mark_dirty() }
+        if rx_quit { break }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }
+        if s.osc8 != rt.caps.osc8 { s.osc8 = rt.caps.osc8; s.timeline.dirty = true; rt.mark_dirty() }
+        let retry_dl = 0u64
+        if rt.is_dirty() {
+            let now = h.now()
+            present_frame(mut rt, mut s, now)
+            if !rt.flush(mut h) { status = 1; break }
+            if rt.is_dirty() { retry_dl = h.now() + SETTLE_RETRY_NS }
+        }
+        let deadline = rt.keys.wait_deadline(retry_dl)
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wake, if more_rx { 1u64 } else { deadline }, mut scratch)
+        if ready < 0 { status = 1; break }
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+        let ev_now = h.now()
+        let dl_due = !input_ready && rt.keys.deadline != 0 && (ready == 0 || ev_now >= rt.keys.deadline)
+        if input_ready || dl_due {
+            events.clear()
+            rt.step_host_bytes([], false, ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+            for ev in events {
+                if rt.layout_dirty {
+                    rt.paint_with_canvas(ev_now, { mut v => draw(mut s, mut v) }, { _d, _l, mut _g => {} })
+                    rt.mark_dirty()
+                }
+                let routed = rt.route_event(ev)
+                let act: tui.Action = match routed {
+                    .Some(ix) => if rt.msg_at(ix) is .Some(msg) { apply_msg(mut s, move msg, changes) } else { .None }
+                    .None => apply_key(mut s, ev, rt.rx.view_of(), changes)
+                }
+                match act {
+                    .Quit => { quit = true; break }
+                    .Redraw => rt.mark_dirty()
+                    .None => if routed is .None && is_ctrl_c(ev) { quit = true; break }
+                }
+            }
+        }
+    }
+    let hc = terminal.Host.close(move h)
+    if hc != 0 { hc } else { status }
+}
+
+/// Lays out, paints, stamps OSC 8 hyperlinks onto the grid, and encodes the frame delta.
+fn present_frame(mut rt: tui.Runtime<Msg>, mut s: Screen, now: u64) {
+    rt.paint_with_canvas(now, { mut v => draw(mut s, mut v) }, { _d, _l, mut _g => {} })
+    stamp_links(s, mut rt.grid)
+    let _ = rt.commit()
+}
+
+priv fn drain_messages(
+    messages: std.sync.Channel<Msg>, mut s: Screen, changes: std.sync.Channel<viz.session.Attention>,
+) -> (bool, bool, bool) needs { Tty, viz.client.Daemon } {
+    let dirty = false
+    let count = 0u64
+    while count < MAX_RX_BATCH {
+        match messages.try_recv() {
+            .Ok(msg) => {
+                match apply_msg(mut s, move msg, changes) {
+                    .Quit => return (true, dirty, false)
+                    .Redraw => dirty = true
+                    .None => {}
+                }
+                count += 1
+            }
+            .Err(_) => break
+        }
+    }
+    (false, dirty, count == MAX_RX_BATCH)
+}
+
+priv fn apply_msg(mut s: Screen, move msg: Msg, changes: std.sync.Channel<viz.session.Attention>) -> tui.Action
+    needs { Tty, viz.client.Daemon }
+{
+    let next = dispatch(mut s, s.receive(msg))
+    let _ = changes.send(s.model.attention())
+    next
+}
+
+priv fn apply_key(mut s: Screen, ev: terminal.Event, rx: [u8], changes: std.sync.Channel<viz.session.Attention>) -> tui.Action
+    needs { Tty, std.sys.Clock, viz.client.Daemon }
+{
+    let next = dispatch(mut s, s.key(ev, rx, std.sys.Clock.now()))
+    let _ = changes.send(s.model.attention())
+    next
+}
+
+priv fn is_ctrl_c(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let m = mods & tui.engine.KEY_MOD_MASK
+        if m == terminal.MOD_CTRL {
+            if code == 99 || code == 67 || code == 3 { return true }
+            if key != 0 && (key == 99 || key == 67) { return true }
+            if (key > 127 || (key == 0 && code > 127)) && (us_key is .Some(99) || us_key is .Some(67)) { return true }
+        }
+        return code == 3 && m == 0
+    }
+    false
 }
 
 /// Hands the prompt to the owner's editor and takes back what they made of it.

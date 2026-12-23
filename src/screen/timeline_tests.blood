@@ -120,3 +120,93 @@ test "screen markdown leaves unstyled lines on the plain text path" {
     let _ = app.draw() { v => draw(mut s, mut v) }
     assert app.contains("just plain words here")
 }
+
+priv fn draw_with_links(mut app: tui.TestApp<Msg>, mut s: Screen) -> str {
+    present_frame(mut app.rt, mut s, 0u64)
+    app.ansi_str()
+}
+
+priv fn link_at(g: terminal.Grid, needle: str) -> (u64, u64, u64) {
+    for row in 0..g.rows {
+        let line = ""
+        for col in 0..g.cols {
+            let t = terminal.cell_text(g, col, row)
+            if !t.is_empty() { line.push(t) }
+        }
+        if (try std.text.find(line, needle)) is .Ok(byte_at) {
+            let col0 = ui.tokens.str_width_with(line[0..byte_at], .Unicode)
+            let w = ui.tokens.str_width_with(needle, .Unicode)
+            return (row, col0, col0 + w)
+        }
+    }
+    (0, 0, 0)
+}
+
+test "screen emits OSC 8 hyperlinks for markdown, tables, wide labels, file links and autolinks" {
+    let md_text = "See [Blood](https://blood.dev), [日本語](https://jp.test/path), <https://auto.test>, [main.blood](file:///repo/src/main.blood#L10) and [bad](javascript:alert(1)).\n\n| Name | Link |\n|---|---|\n| docs | [Read the very long guide](https://docs.test/guide) |\n"
+    let s = mark_screen(md_text, 70u64)
+    s.osc8 = true
+    s.timeline.dirty = true
+    let app = tui.TestApp.new<Msg>(100u16, 36u16)
+    let out = draw_with_links(mut app, mut s)
+    // OSC 8 hides the raw URL clutter on [Blood](https://blood.dev) and file links unless details are on.
+    assert app.contains("See Blood, 日本語, https://auto.test, main.blood")
+    assert !app.contains("https://blood.dev") && !app.contains("file:///repo/src/main.blood")
+    assert out.contains("\x1b]8;;https://blood.dev\x1b\\Blood") && out.contains("\x1b]8;;\x1b\\")
+    assert out.contains("\x1b]8;;https://jp.test/path\x1b\\日本語")
+    assert out.contains("\x1b]8;;https://auto.test\x1b\\https://auto.test")
+    assert out.contains("\x1b]8;;file:///repo/src/main.blood#L10\x1b\\main.blood")
+    assert out.contains("\x1b]8;;https://docs.test/guide\x1b\\")
+    // Exact cell boundaries: only the label cells carry the link slot, never the neighbours.
+    let (row, c0, c1) = link_at(app.rt.grid, "Blood")
+    assert c1 > c0
+    assert terminal.cell_link(terminal.cell(app.rt.grid, c0 - 1, row).a) == 0
+    for col in c0..c1 { assert terminal.cell_link(terminal.cell(app.rt.grid, col, row).a) != 0 }
+    assert terminal.cell_link(terminal.cell(app.rt.grid, c1, row).a) == 0
+    // Unsafe schemes never become OSC 8 hyperlinks.
+    assert !out.contains("javascript:")
+
+    // Pressing Ctrl+T (details) shows the raw URL alongside the clickable label.
+    s.details = true
+    s.timeline.dirty = true
+    let details_out = draw_with_links(mut app, mut s)
+    assert app.contains("Blood https://blood.dev")
+    assert details_out.contains("\x1b]8;;https://blood.dev\x1b\\")
+
+    // Terminals without OSC 8 never receive OSC 8 escapes, and keep the raw URL visible.
+    let s2 = mark_screen("See [Blood](https://blood.dev)", 60u64)
+    let mono = tui.TestApp.new_mono<Msg>(100u16, 24u16)
+    let mono_out = draw_with_links(mut mono, mut s2)
+    assert mono.contains("Blood https://blood.dev")
+    assert !mono_out.contains("\x1b]8;;")
+}
+
+test "screen stamps OSC 8 links on Discord sources and replies" {
+    let s = Screen { dir: "/r", osc8: true }
+    let post = viz.connector.discord.Post {
+        channel: discord.ChannelId.new(1),
+        channel_name: .Some("general"),
+        message: discord.MessageId.new(2),
+        author: "ava",
+        author_id: discord.UserId.new(3),
+        by_bot: false,
+        why: .Tagged,
+        quote: .None,
+        files: [],
+        link: "https://discord.com/channels/7/1/2",
+    }
+    let turn = viz.store.Turn {
+        id: viz.types.TurnId.new(1), prompt: "hello", source: .Some(.Discord { post }),
+        started_at: viz.types.Moment { ms: 0 }, ending: .Some(viz.store.Ending { how: .Completed, at: viz.types.Moment { ms: 1 } }),
+    }
+    let reply = viz.transcript.Entry.Discord {
+        call: viz.types.CallId.new(1),
+        action: .Send { channel: discord.ChannelId.new(1), text: "hi back" },
+        outcome: .Some(viz.connector.Outcome { ok: true, text: "sent", link: .Some("https://discord.com/channels/7/1/9") }),
+    }
+    s.model.turns.push(viz.protocol.PastTurn { turn, entries: [reply] })
+    let app = tui.TestApp.new<Msg>(100u16, 30u16)
+    let out = draw_with_links(mut app, mut s)
+    assert out.contains("\x1b]8;;https://discord.com/channels/7/1/2\x1b\\via Discord")
+    assert out.contains("\x1b]8;;https://discord.com/channels/7/1/9\x1b\\via Discord")
+}

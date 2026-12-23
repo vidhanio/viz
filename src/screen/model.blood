@@ -77,6 +77,8 @@ struct Screen {
     info_only: bool = false
     /// Shows thoughts, long titles, plans, links and long changes in full.
     details: bool = false
+    /// Whether the terminal renders OSC 8 hyperlinks.
+    osc8: bool = false
     toast: Option<Toast> = .None
     offline: bool = false
     scroll: u64 = 0

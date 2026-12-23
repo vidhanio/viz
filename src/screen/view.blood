@@ -185,6 +185,39 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
 /// How strongly changed lines take the colour of what happened to them, out of 255.
 priv const PATCH_TINT: u8 = 45
 
+/// Bitmask of the OSC 8 link slot packed into a terminal cell's upper lane.
+priv const LINK_MASK: u64 = (1u64 << (64u64 - ui.tokens.CELL_FLAGS_SHIFT)) - 1u64
+
+/// Stamps OSC 8 hyperlink slots onto the rendered cells of every visible link in the conversation.
+fn stamp_links(s: Screen, mut g: terminal.Grid) {
+    if s.chat_pane.height == 0 { return }
+    let keep: u64 = ~(LINK_MASK << ui.tokens.CELL_FLAGS_SHIFT)
+    let right = std.num.min(s.chat_pane.x + s.chat_pane.width, g.cols)
+    let end = std.num.min(s.chat_pane.top + s.chat_pane.height, s.timeline.lines.len())
+    for i in s.chat_pane.top..end {
+        let sy = s.chat_pane.y + (i - s.chat_pane.top)
+        if sy >= g.rows { break }
+        let line = s.timeline.lines[i]
+        if line.links.is_empty() { continue }
+        for link in line.links {
+            let c0 = s.chat_pane.x + ui.tokens.str_width_with(line.text[0..link.start], s.width_method)
+            let c1 = std.num.min(s.chat_pane.x + ui.tokens.str_width_with(line.text[0..link.end], s.width_method), right)
+            if c0 >= c1 { continue }
+            let slot = terminal.link_slot(mut g, link.url)
+            if slot == 0 { continue }
+            let bits = (slot & LINK_MASK) << ui.tokens.CELL_FLAGS_SHIFT
+            let a: Vec<u64> = []
+            let b: Vec<u64> = []
+            for col in c0..c1 {
+                let cell = terminal.cell(g, col, sy)
+                a.push((cell.a & keep) | bits)
+                b.push(cell.b)
+            }
+            let _ = terminal.put_lanes(mut g, sy, c0, a.view_of(), b.view_of())
+        }
+    }
+}
+
 /// Draws a row. The bytes in `from..to` are selected.
 priv fn paint_line(mut v: tui.View<Msg>, line: Line, from: u64, to: u64, current: bool) {
     let meaning: ui.tokens.Ink = match line.ink {

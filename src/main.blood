@@ -17,14 +17,20 @@ pub fn main() -> u8 {
                     let program = own_path()
                     provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, dir, socket)? }
                 }
-                .Tui => provide {
-                    viz.client.Daemon.Socket(socket), viz.screen.Tty.Device,
-                    terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
-                } {
+                .Tui => {
                     let theme = std.path.join(std.path.parent(config_path(dir)) ?? dir, "theme.toml")
+                    let theme_note: Option<str> = .None
+                    let palette = viz.theme.load(theme) catch {
+                        viz.theme.Error { message } => { theme_note = .Some("$theme: $message"); viz.theme.Palette.standard() }
+                    }
                     let dir = std.path.resolve(".")?
-                    if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(dir, theme)? } }
-                    provide { viz.herdr.Herdr.None } { return viz.screen.open(dir, theme)? }
+                    provide {
+                        viz.client.Daemon.Socket(socket), viz.screen.Tty.Device,
+                        terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+                    } {
+                        if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(dir, palette, theme_note)? } }
+                        provide { viz.herdr.Herdr.None } { return viz.screen.open(dir, palette, theme_note)? }
+                    }
                 }
                 _ => provide { viz.client.Daemon.Socket(socket) } {
                     viz.command.run(args, viz.command.Here { dir: std.path.resolve(".")?, thread: own_thread() })?

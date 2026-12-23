@@ -4,22 +4,22 @@ namespace viz.screen
 /// The first row is the header.
 struct Table { rows: Vec<Vec<Line>>, aligns: Vec<md.Align> }
 
-fn read_table(mut inlines: md.Inlines, text: [u8], columns: [md.TableColumn], body: u64) -> Table {
-    let head = [read_cell(mut inlines, c.cell.slice(text), Face { bold: true }) for c in columns]
+fn read_table(mut inlines: md.Inlines, text: [u8], columns: [md.TableColumn], body: u64, links: LinkView = .Inline) -> Table {
+    let head = [read_cell(mut inlines, c.cell.slice(text), Face { bold: true }, links) for c in columns]
     let rows: Vec<Vec<Line>> = [head]
     let cells: Vec<md.Span> = []
     for row in std.text.split(std.text.trim_end(std.text.from_utf8_lossy(text[body..])), "\n") {
         if row.is_empty() { continue }
         md.split_table_row(row, mut cells)
         let read: Vec<Line> = []
-        for c in 0..columns.len() { read.push(if c < cells.len() { read_cell(mut inlines, cells[c].slice(row), Face {}) } else { Line {} }) }
+        for c in 0..columns.len() { read.push(if c < cells.len() { read_cell(mut inlines, cells[c].slice(row), Face {}, links) } else { Line {} }) }
         rows.push(read)
     }
     Table { rows, aligns: [c.align for c in columns] }
 }
 
-priv fn read_cell(mut inlines: md.Inlines, text: [u8], face: Face) -> Line {
-    let cell = said(mut inlines, text, face, true)
+priv fn read_cell(mut inlines: md.Inlines, text: [u8], face: Face, links: LinkView) -> Line {
+    let cell = said(mut inlines, text, face, true, links)
     // A newline here can only come from an entity. Both are one byte, so the spans still hold.
     Line { text: cell.text.replace("\n", " "), ..cell }
 }

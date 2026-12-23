@@ -17,6 +17,14 @@ struct Face {
 @derive(Copy, Eq, Show)
 struct Span { start: u64, end: u64, face: Face }
 
+/// Whether a link prints its raw URL beside its label, or relies on OSC 8 hyperlinks alone.
+@derive(Copy, Eq, Show)
+enum LinkView { Inline, Osc8 }
+
+/// A clickable web or mailto link over `start..end` in `Line.text`.
+@derive(Eq, Show)
+struct Link { start: u64, end: u64, url: str }
+
 /// A line of a file. One that is gone counts in the file as it was before.
 @derive(Eq, Show)
 struct Place { path: str, line: u64, gone: bool }
@@ -26,12 +34,19 @@ struct Line {
     ink: Ink = .Body
     /// Only what has a face, in order.
     spans: Vec<Span> = []
+    /// Only what carries an OSC 8 target, in order.
+    links: Vec<Link> = []
     /// Bytes at the start that are only drawn, such as a line number or the bar of a quote. They are never copied.
     lead: u64 = 0
     /// What wrapping dropped between the row above and this one. `None` starts a new line.
     gap: Option<str> = .None
     /// What this shows of a file.
     place: Option<Place> = .None
+}
+
+/// Whether `url` may be placed in an OSC 8 hyperlink: web, mailto and file links, never script schemes.
+fn safe_link(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") || url.starts_with("file://")
 }
 
 /// A stretch of a row that looks the same all through.
@@ -47,15 +62,24 @@ fn Line.add(mut l: Line, text: str, face: Face = Face {}) {
     else { l.spans.push(Span { start, end: l.text.len(), face }) }
 }
 
+fn Line.add_link(mut l: Line, text: str, url: str, face: Face = Face {}) {
+    let start = l.text.len()
+    l.add(text, face)
+    let end = l.text.len()
+    if end > start && safe_link(url) { l.links.push(Link { start, end, url: url.clone() }) }
+}
+
 fn Line.append(mut l: Line, other: Line) {
     let start = l.text.len()
     l.text.push(other.text)
     for s in other.spans { l.spans.push(Span { start: start + s.start, end: start + s.end, face: s.face }) }
+    for link in other.links { l.links.push(Link { start: start + link.start, end: start + link.end, url: link.url.clone() }) }
 }
 
 fn Line.cut(l: Line, from: u64, to: u64) -> Line {
     let spans = [Span { start: std.num.max(s.start, from) - from, end: std.num.min(s.end, to) - from, face: s.face } for s in l.spans if s.end > from && s.start < to]
-    Line { text: l.text[from..to].clone(), ink: l.ink, spans }
+    let links = [Link { start: std.num.max(link.start, from) - from, end: std.num.min(link.end, to) - from, url: link.url.clone() } for link in l.links if link.end > from && link.start < to]
+    Line { text: l.text[from..to].clone(), ink: l.ink, spans, links }
 }
 
 /// The row cut where its look changes. What lies in `from..to` is picked.

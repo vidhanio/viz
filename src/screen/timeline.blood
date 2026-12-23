@@ -72,9 +72,18 @@ priv fn Timeline.write_row(mut t: Timeline, text: str, ink: Ink) {
     t.lines.push(Line { text: ui.tokens.fit(std.text.replace(terminal.sanitize(text), "\n", " "), t.room(), .Right), ink })
 }
 
-priv fn Timeline.markdown(mut t: Timeline, text: str) {
+priv fn Timeline.write_link(mut t: Timeline, text: str, url: str, ink: Ink) {
+    let line = Line { ink }
+    let clean = terminal.sanitize(text)
+    let dest = terminal.sanitize(url)
+    line.add_link(clean, dest, Face { underline: safe_link(dest) })
+    let rows = flow(line, t.room())
+    t.lines.append_move(move rows)
+}
+
+priv fn Timeline.markdown(mut t: Timeline, text: str, links: LinkView) {
     // Agent text is untrusted: strip its controls before Markdown ever parses it.
-    let rows = markdown(terminal.sanitize(text), std.num.max(10u64, t.room()))
+    let rows = markdown(terminal.sanitize(text), std.num.max(10u64, t.room()), links)
     t.lines.append_move(move rows)
 }
 
@@ -82,8 +91,14 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
     match source {
         .Discord { post } => {
             let where = if post.channel_name is .Some(name) { "#$name" } else { "DM" }
-            t.write("${post.author}  ·  via Discord  ·  $where", .From)
-            if details { t.write(post.link, .From) }
+            let line = Line { ink: .From }
+            let dest = terminal.sanitize(post.link)
+            line.add(terminal.sanitize("${post.author}  ·  "))
+            line.add_link("via Discord", dest, Face { underline: safe_link(dest) })
+            line.add(terminal.sanitize("  ·  $where"))
+            let rows = flow(line, t.room())
+            t.lines.append_move(move rows)
+            if details { t.write_link(post.link, post.link, .From) }
         }
         .Bot { name, .. } => t.write("From $name", .From)
         .Timer { name } => t.write(name ?? "Reminder", .From)
@@ -93,9 +108,9 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
 
 /// Writes one thing the agent said or did. Unless `details` are asked for, what it thought and what it is done with take a row
 /// each. Changes to files always show.
-fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
+fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, links: LinkView = .Inline) {
     match entry {
-        .Text { text } => t.markdown(text)
+        .Text { text } => t.markdown(text, links)
         .Thought { text } => if details { t.write(text, .Aside) } else { t.write_row("› ${headline(text)}", .Aside) }
         .Changed { change } => t.change(change, details)
         .Tool { act, status, changes, .. } => {
@@ -121,9 +136,17 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
                 .React { emoji, .. } => "React $emoji"
             }
             if outcome is .Some(done) {
-                if done.ok { t.write("$label  ·  via Discord", .Good) }
-                else { t.write("Discord  ·  ${done.text}", .Bad) }
-                if details && done.link is .Some(link) { t.write(link, .Aside) }
+                if done.ok {
+                    if done.link is .Some(link) {
+                        let line = Line { ink: .Good }
+                        let dest = terminal.sanitize(link)
+                        line.add("$label  ·  ")
+                        line.add_link("via Discord", dest, Face { underline: safe_link(dest) })
+                        let rows = flow(line, t.room())
+                        t.lines.append_move(move rows)
+                    } else { t.write("$label  ·  via Discord", .Good) }
+                } else { t.write("Discord  ·  ${done.text}", .Bad) }
+                if details && done.link is .Some(link) { t.write_link(link, link, .Aside) }
             } else { t.write("$label  ·  Discord…", .Aside) }
         }
     }
@@ -162,7 +185,8 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
         if past.turn.source is .Some(source) { t.source(source, s.details) }
         t.write("", .Prompt)
         t.write("", .Body)
-        for entry in past.entries { t.entry(entry, s.details) }
+        let links: LinkView = if s.osc8 && !s.details { .Osc8 } else { .Inline }
+        for entry in past.entries { t.entry(entry, s.details, links) }
         match past.turn.ending {
             .None | .Some(viz.store.Ending { how: .Completed, .. }) => {}
             .Some(viz.store.Ending { how: .Failed { error }, .. }) => t.write(error, .Bad)

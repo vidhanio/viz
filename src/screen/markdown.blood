@@ -5,6 +5,8 @@ namespace viz.screen
 struct Page {
     lines: Vec<Line> = []
     width: u64
+    /// Whether raw link URLs stay hidden behind OSC 8 hyperlinks.
+    links: LinkView = .Inline
     /// In front of the next row, when that one differs: it has the bullet.
     lead: Option<str> = .None
     /// In front of every other row.
@@ -21,8 +23,8 @@ struct Nest { under: str, in_list: bool }
 /// The longest rule drawn between two paragraphs.
 priv const RULE: u64 = 60
 
-fn markdown(text: str, width: u64) -> Vec<Line> {
-    let page = Page { width }
+fn markdown(text: str, width: u64, links: LinkView = .Inline) -> Vec<Line> {
+    let page = Page { width, links }
     md.parse_events(text, .Document) { batch, mut inlines => page.batch(batch, mut inlines) }
     if page.lines.is_empty() { page.lines.push(Line {}) }
     page.lines.clone()
@@ -40,13 +42,13 @@ priv fn Page.batch(mut p: Page, batch: md.Batch, mut inlines: md.Inlines) {
             }
             .EndQuote { count } | .EndList { count, .. } => for _ in 0..count { p.leave() }
             .EndItem => p.leave()
-            .Heading { level, text } => { p.space(); p.put(said(mut inlines, text.slice(batch.text), Face { bold: true, underline: level <= 2 })) }
-            .Para { text, .. } => { p.space(); p.put(said(mut inlines, text.slice(batch.text))) }
+            .Heading { level, text } => { p.space(); p.put(said(mut inlines, text.slice(batch.text), Face { bold: true, underline: level <= 2 }, false, p.links)) }
+            .Para { text, .. } => { p.space(); p.put(said(mut inlines, text.slice(batch.text), Face {}, false, p.links)) }
             .Rule => { p.space(); let rule = Line {}; rule.add("─".repeat(std.num.min(p.room(), RULE)), Face { dim: true }); p.put(rule) }
             .Code { text, .. } | .Raw { text } => { p.space(); p.code(std.text.from_utf8_lossy(text.slice(batch.text))) }
             .Table { text, layout } => {
                 p.space()
-                p.table(read_table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body))
+                p.table(read_table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, p.links))
             }
         }
     }
@@ -107,14 +109,15 @@ priv struct Reading {
     line: Line = Line {}
     faces: Vec<Face> = []
     face: Face
-    link: Option<Link> = .None
+    links: LinkView = .Inline
+    link: Option<OpenLink> = .None
 }
 
-priv struct Link { start: u64, to: str }
+priv struct OpenLink { start: u64, to: str }
 
 /// What a paragraph, a heading or a cell says.
-fn said(mut inlines: md.Inlines, text: [u8], face: Face = Face {}, cell: bool = false) -> Line {
-    let r = Reading { face }
+fn said(mut inlines: md.Inlines, text: [u8], face: Face = Face {}, cell: bool = false, links: LinkView = .Inline) -> Line {
+    let r = Reading { face, links }
     if cell { inlines.parse_cell(text) { one => r.take(one) } } else { inlines.parse(text) { one => r.take(one) } }
     r.line.clone()
 }
@@ -136,20 +139,32 @@ priv fn Reading.take(mut r: Reading, one: md.Inline) {
     match one {
         .Text { text } | .Html { text } => r.say(text, face)
         .Code { text } => r.say(text, Face { code: true, ..face })
-        .Autolink { text, .. } => r.say(text, Face { underline: true, ..face })
+        .Autolink { kind, text, safe } => {
+            let shown = terminal.sanitize(std.text.from_utf8_lossy(text))
+            let style = Face { underline: true, ..face }
+            let url = match kind { .Email => "mailto:$shown", .Www => "http://$shown", .Uri | .Address => shown.clone() }
+            if safe || safe_link(url) { r.line.add_link(shown, url, style) } else { r.line.add(shown, style) }
+        }
         .Break { .. } => r.line.add("\n", face)
         .Open { tag } => r.enter(match tag { .Em => Face { italic: true, ..face }, .Strong => Face { bold: true, ..face }, .Del => Face { strike: true, ..face } })
         .Close { .. } => r.leave()
         .Link { dest, safe, .. } => {
-            r.enter(Face { underline: face.underline || safe, ..face })
-            if safe { r.link = .Some(Link { start: r.line.text.len(), to: std.text.from_utf8_lossy(dest) }) }
+            let to = terminal.sanitize(std.text.from_utf8_lossy(dest))
+            let ok = safe || safe_link(to)
+            r.enter(Face { underline: face.underline || ok, ..face })
+            if ok { r.link = .Some(OpenLink { start: r.line.text.len(), to }) }
         }
         .EndLink => {
             r.leave()
             let .Some(link) = std.mem.replace(mut r.link, .None) else { return }
-            if link.to.is_empty() || link.to.starts_with("#") || r.line.text[link.start..] == link.to { return }
+            let end = r.line.text.len()
+            if safe_link(link.to) && end > link.start {
+                r.line.links.push(Link { start: link.start, end, url: link.to.clone() })
+            }
+            if r.links == .Osc8 && safe_link(link.to) { return }
+            if link.to.is_empty() || link.to.starts_with("#") || r.line.text[link.start..end] == link.to { return }
             r.line.add(" ", r.face)
-            r.say(link.to, Face { dim: true, ..r.face })
+            r.line.add_link(link.to, link.to, Face { dim: true, ..r.face })
         }
         .Image { .. } => { r.enter(Face { dim: true, ..face }); r.line.add("[image: ", r.face) }
         .EndImage => { r.line.add("]", r.face); r.leave() }
