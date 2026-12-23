@@ -5,8 +5,8 @@ namespace viz.protocol
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
     Threads
-    /// Works in `dir`, or in a new worktree of its repository on `branch`.
-    Create { dir: str, branch: Option<str>, harness: Option<str>, title: str }
+    /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
+    Create { dir: str, branch: Option<str>, harness: Option<str>, title: str, parent: Option<i64> }
     Open { thread: i64 }
     /// With `interrupt`, stops the running turn and runs this once it has stopped.
     Send { thread: i64, prompt: str, interrupt: bool }

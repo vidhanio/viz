@@ -83,7 +83,16 @@ once  "search ignores punctuation-only input"    "" sh -c "'$viz' search -- '***
 once  "a refusal reaches the shell"              "viz: the thread is busy" sh -c "'$viz' send $c more 2>&1"
 "$viz" send --interrupt "$c" "and then"; "$viz" stop "$c"
 check "watching prints every change"             has '"changed":"entry"' cat "$dir/watched"
-once  "watching misses nothing"                  0 grep -c '"behind"' "$dir/watched"
+once  "watching misses nothing"                  1 grep -c '"behind"' "$dir/watched"
+
+d=$(cd "$dir" && VIZ_THREAD=$c "$viz" new helper)
+check "an agent's thread is its child"           is "$c" sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"open\",\"thread\":$d}' http://viz/ask | jq .thread.parent"
+"$viz" send "$d" ask; "$viz" wait "$d" >"$dir/asked"
+check "waiting ends at a question"               has "^? 1: " cat "$dir/asked"
+once  "a form refuses what isn't JSON"           "viz: a form's answer is a JSON object" sh -c "'$viz' answer $d 1 teal 2>&1"
+"$viz" answer "$d" 1 '{"color":"teal"}'; "$viz" wait "$d" >"$dir/answered"
+check "or when the turn ends"                    has "^> ask$" cat "$dir/answered"
+once  "an answered turn completes"               completed statuses "$d"
 
 k=$("$viz" threads | awk -F'\t' '$4 == "keeper" {print $1}')
 check "a bot has a thread and a home"            has "$viz remind" cat "$dir/bots/keeper/AGENTS.md"

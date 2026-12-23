@@ -83,7 +83,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: i6
 {
     match request {
         .Threads => .Threads { threads: viz.store.threads()? }
-        .Create { dir, branch, harness, title } => w.create(dir, branch, harness, title, now)?
+        .Create { dir, branch, harness, title, parent } => w.create(dir, branch, harness, title, parent, now)?
         .Open { thread } => w.open(thread)?
         .Send { thread, prompt, interrupt } => w.send(thread, prompt, interrupt, now)?
         .Stop { thread } => {
@@ -258,16 +258,19 @@ priv fn Workspace.find_turn(w: Workspace, turn: i64) -> Option<u64> {
     .None
 }
 
-priv fn Workspace.create(mut w: Workspace, dir: str, branch: Option<str>, wanted: Option<str>, title: str, now: i64) -> viz.protocol.Reply
+priv fn Workspace.create(
+    mut w: Workspace, dir: str, branch: Option<str>, wanted: Option<str>, title: str, parent: Option<i64>, now: i64,
+) -> viz.protocol.Reply
     needs { sql.Db, Places } fails { sql.Error }
 {
     let .Some(harness) = if wanted is .Some { wanted.clone() } else { w.default_harness.clone() } else {
         return refused("say which harness to use, or set default_harness")
     }
     if !w.harnesses.contains_str(harness) { return refused("no harness is called $harness") }
+    if parent is .Some(id) && viz.store.thread(id)? is .None { return refused("there is no thread $id to work for") }
     let place = Places.find(dir, branch) catch { NoPlace { why } => return refused(why) }
     let id = viz.store.create_thread(viz.store.NewThread {
-        title: title.clone(), repo: place.repo.clone(), cwd: place.cwd.clone(), harness,
+        title: title.clone(), repo: place.repo.clone(), cwd: place.cwd.clone(), harness, parent,
     }, now)?
     w.thread_changed(id)?
     .Created { thread: id }
@@ -353,16 +356,30 @@ priv fn Workspace.answer(mut w: Workspace, thread: i64, question: u64, answer: O
     let .Some(i) = w.find(thread) else { return refused("the thread has no open questions") }
     for n in 0..w.live[i].questions.len() {
         if w.live[i].questions[n].question.id != question { continue }
-        let asked = w.live[i].questions.remove(n) ?? { return .Done }
-        let command: viz.run.Command = match asked.question.kind {
-            .Choice { .. } => .Choose { id: asked.rpc.clone(), choice: answer.clone() }
-            .Form { .. } => .Submit { id: asked.rpc.clone(), content: answer.clone() }
+        let command: viz.run.Command = match w.live[i].questions[n].question.kind {
+            .Choice { .. } => .Choose { id: w.live[i].questions[n].rpc.clone(), choice: answer.clone() }
+            .Form { .. } => {
+                let content = try { form_content(answer)? } catch { NotAnObject {} => return refused("a form's answer is a JSON object") }
+                .Submit { id: w.live[i].questions[n].rpc.clone(), content }
+            }
         }
+        let _ = w.live[i].questions.remove(n) ?? { return .Done }
         w.live[i].commands.push(command)
         w.updates.push(.Questions { thread, questions: w.live[i].open_questions() })
         return .Done
     }
     refused("that question was already answered")
+}
+
+@derive(Copy, Show)
+priv struct NotAnObject {}
+
+/// The answer to a form, on one line, as harnesses are sent a message a line.
+priv fn form_content(answer: Option<str>) -> Option<str> fails { NotAnObject } {
+    let .Some(text) = answer else { return .None }
+    let doc = std.json.Doc.parse(text) catch { _ => fail NotAnObject {} }
+    if !doc.root().is_object() { fail NotAnObject {} }
+    .Some(std.json.encode(doc.to_value()))
 }
 
 priv fn Workspace.thread_changed(mut w: Workspace, id: i64) needs { sql.Db } fails { sql.Error } {

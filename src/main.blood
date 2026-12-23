@@ -11,7 +11,7 @@ pub enum Cli {
     Serve
     @cli.Command(help: "List threads: id, status, harness and title")
     Threads
-    @cli.Command(help: "Start a thread in the current directory, and print its id")
+    @cli.Command(help: "Start a thread in the current directory, and print its id. An agent's threads are its children")
     New {
         @cli.Command(value_name: "NAME", help: "The harness to use, instead of the default")
         harness: Option<str>
@@ -33,6 +33,20 @@ pub enum Cli {
     Stop {
         @cli.Command(positional: true, help: "The thread's id")
         thread: i64
+    }
+    @cli.Command(help: "Wait until a thread's turn ends or it asks a question, then print that turn")
+    Wait {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: i64
+    }
+    @cli.Command(help: "Answer a thread's question. No answer declines it")
+    Answer {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: i64
+        @cli.Command(positional: true, help: "The question's number")
+        question: u64
+        @cli.Command(positional: true, help: "The id of a choice, or JSON for a form")
+        answer: Option<str>
     }
     @cli.Command(help: "Print a thread")
     Show {
@@ -78,10 +92,13 @@ pub fn main() -> u8 {
                     provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, dir, socket)? }
                 }
                 .Threads => viz.command.threads(socket)?
-                .New { harness, branch, title } => viz.command.create(socket, std.path.resolve(".")?, branch, harness, title)?
+                .New { harness, branch, title } => viz.command.create(socket, std.path.resolve(".")?, branch, harness, title, own_thread())?
                 .Send { interrupt, thread, prompt } =>
                     viz.command.tell(socket, .Send { thread, prompt: prompt.clone(), interrupt })?
                 .Stop { thread } => viz.command.tell(socket, .Stop { thread })?
+                .Wait { thread } => viz.command.wait(socket, thread)?
+                .Answer { thread, question, answer } =>
+                    viz.command.tell(socket, .Answer { thread, question, answer: answer.clone() })?
                 .Show { thread } => viz.command.show(socket, thread)?
                 .Remind { thread, when, prompt } => {
                     let .Some(thread) = if thread is .Some { thread } else { own_thread() } else { return report("say which thread with --thread") }

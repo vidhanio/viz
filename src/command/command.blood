@@ -14,11 +14,11 @@ pub fn threads(socket: str)
     }
 }
 
-pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<str>, title: str)
+pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<str>, title: str, parent: Option<i64>)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
     fails { viz.client.Error, std.sys.IoError, Refused }
 {
-    let reply = viz.client.ask(socket, .Create { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone() })?
+    let reply = viz.client.ask(socket, .Create { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent })?
     match reply {
         .Created { thread } => print("$thread")?
         _ => accepted(reply)?
@@ -54,7 +54,37 @@ pub fn show(socket: str, thread: i64)
     let reply = viz.client.ask(socket, .Open { thread })?
     let .Opened { turns, questions, .. } = reply else { return accepted(reply)? }
     for past in turns { print(turn_text(past))? }
-    for question in questions { print("\n? ${question.id}: ${question.text}")? }
+    for question in questions { print(question_text(question))? }
+}
+
+/// Waits until the thread needs something: its turn has ended, or it asked a question. Prints that turn.
+pub fn wait(socket: str, thread: i64)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError, Refused }
+{
+    let seen: std.Result<viz.protocol.Reply, viz.client.Error> = .Err(.Down)
+    viz.client.listen(socket) { news =>
+        if !concerns(news, thread) { return true }
+        seen = try viz.client.ask(socket, .Open { thread })
+        match seen {
+            .Ok(.Opened { turns, questions, .. }) =>
+                questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.status == "running"
+            _ => false
+        }
+    }?
+    let reply = seen?
+    let .Opened { turns, questions, .. } = reply else { return accepted(reply)? }
+    if !turns.is_empty() { print(turn_text(turns[turns.len() - 1]))? }
+    for question in questions { print(question_text(question))? }
+}
+
+/// Whether the thread may have stopped working because of `news`.
+priv fn concerns(news: viz.client.News, id: i64) -> bool {
+    match news {
+        .Behind => true
+        .Changed(.Turn { thread, .. }) | .Changed(.Questions { thread, .. }) | .Changed(.Deleted { thread }) => thread == id
+        _ => false
+    }
 }
 
 pub fn timers(socket: str)
@@ -96,6 +126,15 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
     if past.turn.error is .Some(error) { parts.push("**Failed:** $error") }
     else if past.turn.status != "completed" { parts.push("*${past.turn.status}*") }
     "${std.text.join(parts, "\n\n")}\n"
+}
+
+fn question_text(question: viz.protocol.Question) -> str {
+    let lines: Vec<str> = ["? ${question.id}: ${question.text}"]
+    match question.kind {
+        .Choice { choices } => for choice in choices { lines.push("  ${choice.id}: ${choice.name}") }
+        .Form { schema } => lines.push("  $schema")
+    }
+    std.text.join(lines, "\n")
 }
 
 priv fn accepted(reply: viz.protocol.Reply) fails { Refused } {

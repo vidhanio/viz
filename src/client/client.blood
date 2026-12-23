@@ -13,7 +13,7 @@ pub enum Error {
 /// What a listener hears.
 pub enum News {
     Changed(viz.protocol.Update)
-    /// Updates were missed: open the thread again.
+    /// Updates may have been missed, as before the first one: ask again for whatever matters.
     Behind
 }
 
@@ -35,6 +35,7 @@ pub fn listen(socket: str, on: |News| -> bool)
     defer http.HttpStream.close(move stream)
     let parser = http.SseParser.new()
     let last: Option<u64> = .None
+    if !on(.Behind) { return }
     loop {
         let next = stream.next_sse(mut parser) catch { e => fail Error.Confused { why: "$e" } }
         let .Some(event) = next else { fail Error.Down }
