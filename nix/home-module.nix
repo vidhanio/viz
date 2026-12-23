@@ -8,33 +8,10 @@
 let
   cfg = config.programs.viz;
   format = pkgs.formats.toml { };
-  # The previous module took a command and its arguments separately.
-  legacyHarness =
-    _: harness:
-    builtins.removeAttrs harness [
-      "args"
-      "name"
-      "idle_timeout_secs"
-    ]
-    // {
-      command = [ harness.command ] ++ (harness.args or [ ]);
-    };
-  server = cfg.settings.server or { };
-  settings =
-    if cfg.settings ? server then
-      builtins.removeAttrs server [
-        "idle_timeout_secs"
-        "harnesses"
-      ]
-      // {
-        harnesses = lib.mapAttrs legacyHarness (server.harnesses or { });
-      }
-    else
-      cfg.settings;
-  generated = format.generate "viz-config.toml" settings;
+  generated = format.generate "viz-config.toml" cfg.settings;
   env = {
     VIZ_DIR = cfg.stateDirectory;
-    VIZ_CONFIG = "${config.xdg.configHome}/viz-blood/config.toml";
+    VIZ_CONFIG = "${config.xdg.configHome}/viz/config.toml";
   };
 in
 {
@@ -48,8 +25,8 @@ in
     };
     stateDirectory = lib.mkOption {
       type = lib.types.str;
-      default = "${config.xdg.stateHome}/viz-blood";
-      defaultText = lib.literalExpression "config.xdg.stateHome + \"/viz-blood\"";
+      default = "${config.xdg.stateHome}/viz/workspace";
+      defaultText = lib.literalExpression "config.xdg.stateHome + \"/viz/workspace\"";
       description = "Absolute path for the database, socket, worktrees and bot homes.";
     };
     settings = lib.mkOption {
@@ -63,7 +40,6 @@ in
       '';
       description = ''
         TOML settings for viz. Use file or environment references for secrets.
-        The previous settings.server harness format is also accepted.
       '';
     };
     environmentFile = lib.mkOption {
@@ -81,8 +57,11 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
     home.sessionVariables = env;
-    xdg.configFile."viz-blood/config.toml".source = generated;
-    systemd.user.services.viz-blood = lib.mkIf cfg.server.enable {
+    home.activation.vizWorkspace = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      run ${pkgs.coreutils}/bin/mkdir -m 700 -p -- ${lib.escapeShellArg cfg.stateDirectory}
+    '';
+    xdg.configFile."viz/config.toml".source = generated;
+    systemd.user.services.viz = lib.mkIf cfg.server.enable {
       Unit = {
         Description = "viz workspace";
         After = [ "network.target" ];

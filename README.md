@@ -88,14 +88,12 @@ programs.viz = {
 };
 ```
 
-This installs the CLI, sets `VIZ_DIR` and `VIZ_CONFIG`, and runs `viz-blood.service` at login.
+This installs the CLI, sets `VIZ_DIR` and `VIZ_CONFIG`, and runs `viz.service` at login.
 Set `programs.viz.server.enable = false` to start the daemon yourself. The defaults use
-`$XDG_STATE_HOME/viz-blood` and `$XDG_CONFIG_HOME/viz-blood/config.toml`. On systems with ephemeral homes,
+`$XDG_STATE_HOME/viz/workspace` and `$XDG_CONFIG_HOME/viz/config.toml`. On systems with ephemeral homes,
 persist the new state directory. Reference secrets by file or environment variable.
 
-The module accepts the previous `settings.server.harnesses` format and combines each command and its arguments.
-Display names and idle timeouts are dropped. Activating it replaces the old CLI and service. It does not migrate
-the Rust database or start a TUI.
+Use top-level `settings.harnesses` with an argument list for each command. Start with a fresh database.
 
 ## Tests
 
