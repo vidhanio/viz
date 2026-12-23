@@ -132,7 +132,7 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
     if std.text.trim(prompt).is_empty() { return .None }
     if prompt.starts_with("/") && !prompt.starts_with("//") {
         let space = std.text.find(prompt, " ") ?? prompt.len()
-        for bind in BINDS {
+        for bind in Command.binds() {
             if bind.name == prompt[1..space] {
                 let cmd = bind.command
                 let arg = std.text.trim(prompt[space..])
@@ -191,7 +191,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
     if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { s.armed = .Some(.Lead); return .Draw }
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
     if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
-    for bind in BINDS {
+    for bind in Command.binds() {
         if bind.ctrl != 0 && tui.matches_chord(tui.chord(bind.ctrl, terminal.MOD_CTRL), ev) { return s.run_command(bind.command, "") }
     }
     if s.mode == .Write && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {

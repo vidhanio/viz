@@ -178,6 +178,29 @@ test "undone turns are forgotten until redone, with what they did to files" (see
     }
 }
 
+test "git failing now and then costs no turn, and an undo always ends" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.fault.Fate.Seeded(seed),
+    } {
+        let config = settings()?
+        provide { viz.git.Git.Faulty } {
+            provide { InMemory(config, seed) } {
+                let id = ""
+                while id.is_empty() || id.starts_with("viz: ") { id = sh("new t")? }
+                for prompt in ["'run echo hi > made'", "'good morning'"] {
+                    let _ = sh("send $id $prompt")?
+                    settle()
+                }
+                assert statuses(id)? == "completed completed"
+                for _ in 0..200 { if statuses(id)?.is_empty() { break }; let _ = sh("undo $id")? }
+                assert statuses(id)? == ""
+            }
+        }
+    }
+}
+
 test "a search finds old turns by their words and ignores what isn't one" {
     let env = std.sys.EnvMap.from([])?
     provide {

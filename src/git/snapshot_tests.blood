@@ -73,10 +73,13 @@ test "files go back with their modes and odd names, past staged work, and a fold
         let paths = [file.path.clone() for file in w.compare(start, now)?.files]
         assert paths.len() == 4
         put(root, "tool/mine", "owner\n")?
-        let refused = try { let _ = w.restore(w.take()?, [Past { tree: start.clone(), paths: paths.clone() }])?; "" } catch { Error.Edited { path } => path.clone(), _ => ? }
+        let refused = try { let _ = w.plan(w.take()?, [Past { tree: start.clone(), paths: paths.clone() }])?; "" } catch { Error.Edited { path } => path.clone(), _ => ? }
         assert refused == "tool/mine" && std.sys.Fs.read_text(std.path.join(root, "staged.txt"))? == "changed\n"
         std.sys.Fs.remove(std.path.join(root, "tool/mine"))?
-        assert w.restore(w.take()?, [Past { tree: start.clone(), paths }])? == start && w.take()? == start
+        let last = w.take()?
+        let goal = w.plan(last, [Past { tree: start.clone(), paths }])?
+        w.go(last, goal)?
+        assert goal == start && w.take()? == start
         assert std.sys.Fs.read_text(std.path.join(root, "tool"))? == "run\n"
         let _ = std.sys.Process.run(std.sys.argv_command(["test", "-x", std.path.join(root, "tool")]))?
         assert std.sys.Fs.read_text(std.path.join(root, "-odd [a]*.txt"))? == "odd\n"

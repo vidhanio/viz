@@ -1,0 +1,42 @@
+namespace viz.screen
+
+@budget(max_steps: 500000)
+fn derive_bound(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { bound(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn bound(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let bind = std.meta.declared_use(s, "viz.screen.Bind")?
+    let key_of = std.meta.declared_use(s, "viz.screen.key_of")?
+    let b = std.meta.builder(s)
+    let all: Vec<std.meta.Expr> = []
+    // The screen handles these itself, before any command.
+    let taken: Vec<str> = ["ctrl x", "ctrl c", "ctrl p"]
+    for v in s.variants() {
+        if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "a command takes no fields" } }
+        let hint = std.meta.attr_str(v.attrs, "hint", "")?
+        if hint.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "a command needs `@Bound(hint: ..)`" } }
+        let keys: Vec<std.meta.Expr> = []
+        for way in ["after", "ctrl"] {
+            let key = std.meta.attr_str(v.attrs, way, "")?
+            if key.len() > 1 { fail std.meta.Refused { field: v.name.clone(), reason: "`$way` is one letter" } }
+            if !key.is_empty() {
+                if taken.contains("$way $key") { fail std.meta.Refused { field: v.name.clone(), reason: "`$way: $key` is taken" } }
+                taken.push("$way $key")
+            }
+            let text = std.meta.str_lit(mut b, key)
+            keys.push(quote { $key_of($text) })
+        }
+        let name = std.meta.str_lit(mut b, std.text.lower(v.name))
+        let fields: Vec<std.meta.FieldInit> = [
+            std.meta.FieldInit { name: "name", value: quote { $name.clone() } },
+            std.meta.FieldInit { name: "hint", value: std.meta.str_lit(mut b, hint) },
+            std.meta.FieldInit { name: "command", value: std.meta.enum_unit(mut b, s.target, v.name) },
+            std.meta.FieldInit { name: "after", value: keys[0] },
+            std.meta.FieldInit { name: "ctrl", value: keys[1] },
+        ]
+        all.push(std.meta.quote_record(mut b, bind, fields))
+    }
+    let body = quote { [..$all] }
+    std.meta.emit_one(b, "binds", .Default, body)
+}

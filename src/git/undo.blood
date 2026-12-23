@@ -29,10 +29,14 @@ pub fn undo(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId]) -> 
     }
     if turns.is_empty() { return Restored { files: [], unknown } }
     let now = Git.snapshot(watch)?
-    // Kept before anything is written, so that nothing is lost if this is cut short.
-    Git.keep(watch, .Undo(turns[0]), .Start, now)?
-    let after = Git.restore(watch, now, first_touches(touched))?
-    Git.keep(watch, .Undo(turns[0]), .End, after)?
+    let after = Git.plan(watch, now, first_touches(touched))?
+    // Both ends are kept before any file is written, so an undo cut short anywhere can be done again and redone. One that
+    // finds its files back already was cut short after that, and mustn't take this for how they were.
+    if after != now || Git.kept(watch, .Undo(turns[0]), .End)? is .None {
+        Git.keep(watch, .Undo(turns[0]), .Start, now)?
+        Git.keep(watch, .Undo(turns[0]), .End, after)?
+    }
+    Git.go(watch, now, after)?
     Restored { files: Git.compare(watch, now, after)?.files.clone(), unknown }
 }
 
@@ -43,8 +47,10 @@ pub fn redo(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Res
         else { return Restored { files: [], unknown: 1 } }
     let paths = paths_of(Git.compare(watch, start, end)?)
     let now = Git.snapshot(watch)?
-    if in_both(paths, paths_of(Git.compare(watch, end, now)?)) is .Some(path) { fail Error.Edited { path } }
-    let after = Git.restore(watch, now, [Past { tree: start, paths }])?
+    let edited = in_both(paths_of(Git.compare(watch, start, now)?), paths_of(Git.compare(watch, end, now)?))
+    for path in edited { if paths.contains(path) { fail Error.Edited { path: path.clone() } } }
+    let after = Git.plan(watch, now, [Past { tree: start, paths }])?
+    Git.go(watch, now, after)?
     Restored { files: Git.compare(watch, now, after)?.files.clone() }
 }
 
@@ -56,10 +62,7 @@ pub fn Restored.summary(r: Restored) -> str {
 
 priv fn paths_of(change: viz.change.Change) -> Vec<str> { [file.path.clone() for file in change.files] }
 
-fn in_both(a: Vec<str>, b: Vec<str>) -> Option<str> {
-    for path in a { if b.contains(path) { return .Some(path.clone()) } }
-    .None
-}
+priv fn in_both(a: Vec<str>, b: Vec<str>) -> Vec<str> { [path.clone() for path in a if b.contains(path)] }
 
 /// Each file once, as it was before the first of `touched` that had it.
 fn first_touches(touched: Vec<Past>) -> Vec<Past> {

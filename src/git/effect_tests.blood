@@ -43,11 +43,13 @@ priv fn assert_contract(root: str) needs { Git, std.sys.Fs, std.test.Asserts } f
     put(root, "mine.txt", "owner\n")?
     let messy = Git.snapshot(w)?
     let past: Vec<Past> = [Past { tree: edited.clone(), paths: ["file.txt"] }, Past { tree: start.clone(), paths: ["src/new.txt"] }]
-    let clean = Git.restore(w, messy, past)?
+    let clean = Git.plan(w, messy, past)?
+    assert Git.snapshot(w)? == messy
+    Git.go(w, messy, clean)?
     assert std.sys.Fs.read_text(std.path.join(root, "file.txt"))? == "BASE\n" && !std.sys.Fs.exists(std.path.join(root, "src/new.txt"))?
     assert std.sys.Fs.read_text(std.path.join(root, "mine.txt"))? == "owner\n" && Git.snapshot(w)? == clean
     put(root, "file.txt", "too late\n")?
-    assert (try Git.restore(w, clean, [Past { tree: start, paths: ["file.txt"] }])) is .Err(_)
+    assert (try Git.go(w, clean, start)) is .Err(_)
     assert std.sys.Fs.read_text(std.path.join(root, "file.txt"))? == "too late\n"
 
     let turn = viz.types.TurnId.new(1)

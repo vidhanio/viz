@@ -25,6 +25,10 @@ pub enum Error {
     Git { stderr: str }, InvalidOutput { what: str }, Io { path: str, why: str },
 }
 
+impl viz.fault.Broken for Error {
+    fn broken(call: str) -> Self { .Git { stderr: "$call was made to fail" } }
+}
+
 pub fn Error.message(e: Error) -> str {
     match e {
         .OutsideRepository => "that is not in a Git repository"

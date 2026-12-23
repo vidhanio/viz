@@ -111,3 +111,43 @@ test "undo keeps the owner's edits, and redo won't lose one" {
         assert Restored { files: [], unknown: 1 }.summary() == "no files changed. One turn had no snapshots to go back to"
     }
 }
+
+/// Undoes and redoes a turn, with one failure at the `n`th chance, and each tried once more after it. Returns whether there
+/// was a failure at all. Nothing may be lost or half done, wherever it was.
+priv fn survives(n: u64) -> bool needs { Git, std.Log, std.sys.Fs, std.sys.Stdio, std.test.Asserts, viz.fault.Fate } fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let turn = viz.types.TurnId.new(1)
+        put("/repo", "a", "0")?
+        let trail = Trail.begin("/repo", THREAD, turn)
+        put("/repo", "a", "1")?
+        put("/repo", "b", "1")?
+        let _ = trail.changed()
+        put("/repo", "mine", "owner")?
+        let names = ["a", "b", "mine"]
+        provide { Git.Faulty } {
+            for (done, goal) in [(true, "0|-|owner"), (false, "1|1|owner")] {
+                let start = read_all(names)
+                for _ in 0..2 {
+                    let went = if done { try undo("/repo", THREAD, [turn]) } else { try redo("/repo", THREAD, turn) }
+                    let now = read_all(names)
+                    if went is .Ok(_) && now != goal || now != start && now != goal {
+                        std.sys.Stdio.eprintln("failure $n, undo $done: $now instead of $goal")
+                        assert false
+                    }
+                    if went is .Ok(_) { break }
+                }
+                assert read_all(names) == goal
+            }
+        }
+        viz.fault.Fate.struck()
+}
+
+test "an undo and a redo that fail anywhere can be tried again, and lose nothing" {
+    let n: u64 = 0
+    loop {
+        let failed = provide { std.sys.MemFs, Git.Memory("/state"), std.Log.Null, std.sys.SystemStdio, viz.fault.Fate.Nth(n) } { survives(n)? }
+        if !failed { break }
+        n += 1
+    }
+    assert n > 20
+}

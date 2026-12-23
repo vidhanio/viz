@@ -1,0 +1,62 @@
+/// Makes services fail on purpose. `@derive(viz.fault.Faulty)` on a service gives it a layer, `Git.Faulty`, that goes
+/// around any other layer of it and fails where `Fate` says. A test can then try every place a thing can go wrong.
+namespace viz.fault
+
+/// Whether the call about to be made should fail, or the one just made should seem to have.
+pub service Fate {
+    fn before(call: str) -> bool
+    fn after(call: str) -> bool
+    /// Whether anything has failed yet.
+    fn struck() -> bool
+}
+
+@derive(Copy)
+priv struct Count { left: u64, struck: bool }
+
+priv fn counting(n: u64) -> std.sync.Mutex<Count> { std.sync.Mutex.new(Count { left: n, struck: false }) }
+
+priv fn forget(move count: std.sync.Mutex<Count>) { let _ = std.sync.Mutex.into_inner(move count) }
+
+priv fn Count.down(mut c: Count) -> bool {
+    if c.struck { return false }
+    if c.left > 0 { c.left -= 1; return false }
+    c.struck = true
+    true
+}
+
+/// Fails once, at the `n`th chance. Each call has two: it never happens, or it does and its answer is lost.
+pub layer Fate.Nth(n: u64): Fate {
+    let count: std.sync.Mutex<Count> = counting(n)
+    defer forget(move count)
+    fn before(_call: str) -> bool { count.with { mut c => c.down() } }
+    fn after(_call: str) -> bool { count.with { mut c => c.down() } }
+    fn struck() -> bool { count.with { mut c => c.struck } }
+}
+
+priv struct Dice { rng: std.rand.Rng, struck: bool }
+
+priv fn dice(seed: u64) -> std.sync.Mutex<Dice> { std.sync.Mutex.new(Dice { rng: std.rand.seeded(seed), struck: false }) }
+
+priv fn put_away(move dice: std.sync.Mutex<Dice>) { let _ = std.sync.Mutex.into_inner(move dice) }
+
+priv fn Dice.roll(mut d: Dice) -> bool {
+    let bad = d.rng.below(6) == 0
+    d.struck = d.struck || bad
+    bad
+}
+
+/// Fails now and then, always the same way for one seed.
+pub layer Fate.Seeded(seed: u64): Fate {
+    let rolls: std.sync.Mutex<Dice> = dice(seed)
+    defer put_away(move rolls)
+    fn before(_call: str) -> bool { rolls.with { mut d => d.roll() } }
+    fn after(_call: str) -> bool { rolls.with { mut d => d.roll() } }
+    fn struck() -> bool { rolls.with { mut d => d.struck } }
+}
+
+/// The error a service fails with when it is made to.
+pub trait Broken { fn broken(call: str) -> Self }
+
+/// Calls that can't fail are passed on as they are.
+@deriver(viz.fault.derive_faulty, outputs: ["layer {T}.Faulty"], uses: [viz.fault.Fate, viz.fault.Broken])
+pub trait Faulty {}

@@ -1,0 +1,74 @@
+/// Compile-time halves of `Id` and `Name`: each function of each trait becomes one call to its namesake in `viz.types.wire`.
+namespace viz.types
+
+@budget(max_steps: 500000)
+pub fn derive_id(s: std.meta.Schema) -> std.meta.DerivePlan { wrapper(s, "id", "number") }
+
+@budget(max_steps: 500000)
+pub fn derive_name(s: std.meta.Schema) -> std.meta.DerivePlan { wrapper(s, "name", "text") }
+
+priv fn wrapper(s: std.meta.Schema, kind: str, inner: str) -> std.meta.DerivePlan {
+    try { wrap(s, kind, inner)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn wrap(s: std.meta.Schema, kind: str, inner: str) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let fields = s.fields()
+    let named = kind == "name"
+    if fields.len() != 1 { fail std.meta.Refused { field: "", reason: "expects a struct around one value" } }
+    let field = fields[0].clone()
+    let is_text = std.meta.is_str(s, field.ty)
+    if is_text != named { fail std.meta.Refused { field: field.name, reason: if named { "expects a `str`" } else { "expects an `i64`" } } }
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let value = std.meta.param(mut b, 0)
+    let held = if named { quote { $value.clone() } } else { value }
+    let of = std.meta.quote_record(mut b, s.target, [std.meta.FieldInit { name: field.name.clone(), value: held }])
+    let whole = std.meta.param(mut b, 0)
+    let read: std.meta.Expr = quote { $whole.$(field.name) }
+    let out = if named { quote { $read.clone() } } else { read }
+    let name = std.meta.def_info(s, s.target).name
+    let given = std.meta.ParamSig { name: inner.clone(), ty: field.ty, convention: .Read, attrs: [], refined: .None }
+    let items: Vec<std.meta.Item> = [
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [method("of", of), method(inner, out)] },
+        .Fn { name: "$name.new", params: [given.clone()], return_type: me, needs: [], overflow: .Default, body: call(mut b, s, me, "${kind}_new", [.Read])? },
+        .Impl { trait_def: std.meta.declared_use(s, "std.Show")?, self_type: me, fns: [method("show", call(mut b, s, me, "${kind}_show", [.Read, .Inout])?)] },
+        .Impl { trait_def: std.meta.declared_use(s, "std.Json")?, self_type: me, fns: [
+            method("to_json", call(mut b, s, me, "${kind}_to_json", [.Read, .Inout, .Inout])?),
+            method("from_json", tried(mut b, s, me, "${kind}_from_json", [.Read, .Inout])?),
+            method("from_json_at", tried(mut b, s, me, "${kind}_from_json_at", [.Read, .Inout, .Read])?),
+            method("absent", tried(mut b, s, me, "${kind}_absent", [])?),
+        ] },
+        .Impl { trait_def: std.meta.declared_use(s, "cli.Value")?, self_type: me, fns: [
+            method("kind", plain(mut b, s, "one")?),
+            method("read", tried(mut b, s, me, "${kind}_read", [.Move])?),
+            method("choices", plain(mut b, s, "no_choices")?),
+        ] },
+        .Impl { trait_def: std.meta.declared_use(s, "sql.ToVal")?, self_type: me, fns: [method("to_val", call(mut b, s, me, "${kind}_to_val", [.Read])?)] },
+        .Impl { trait_def: std.meta.declared_use(s, "sql.Param")?, self_type: me, fns: [method("write_sql", call(mut b, s, me, "${kind}_write_sql", [.Read, .Inout])?)] },
+        .Impl { trait_def: std.meta.declared_use(s, "sql.FromVal")?, self_type: me, fns: [method("from_val", tried(mut b, s, me, "${kind}_from_val", [.Read])?)] },
+    ]
+    if named {
+        items.push(.Fn { name: "$name.parse", params: [given], return_type: me, needs: [], overflow: .Default, body: tried(mut b, s, me, "name_parse", [.Read])? })
+    }
+    std.meta.items(b, items)
+}
+
+priv fn method(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+/// `viz.types.wire.<name><me>(…)` with the derived function's own parameters.
+priv fn call(mut b: std.meta.Builder, s: std.meta.Schema, me: std.meta.Ty, name: str, passing: Vec<std.meta.Convention>) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(s, "viz.types.wire.$name")?
+    let args: Vec<std.meta.CallArg> = []
+    for i in 0..passing.len() { args.push(std.meta.CallArg { convention: passing[i], value: std.meta.param(mut b, i.to_u32()) }) }
+    std.meta.push_expr(mut b, .Call { callee, type_args: [me], has_member: false, member: "", args })
+}
+
+priv fn tried(mut b: std.meta.Builder, s: std.meta.Schema, me: std.meta.Ty, name: str, passing: Vec<std.meta.Convention>) -> std.meta.Expr fails { std.meta.Refused } {
+    let value = call(mut b, s, me, name, passing)?
+    std.meta.push_expr(mut b, .Propagate { value })
+}
+
+priv fn plain(mut b: std.meta.Builder, s: std.meta.Schema, name: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(s, "viz.types.wire.$name")?
+    std.meta.push_expr(mut b, .Call { callee, type_args: [], has_member: false, member: "", args: [] })
+}

@@ -1,6 +1,7 @@
 /// Everything viz asks of Git, by what it wants and not by command, so that tests can keep a repository in memory.
 namespace viz.git
 
+@derive(viz.fault.Faulty)
 pub service Git {
     /// Root of the main repository around `dir`, even from one of its worktrees. `None` outside Git.
     fn root(dir: str) -> Option<str> fails { Error }
@@ -13,9 +14,10 @@ pub service Git {
     /// Keeps a snapshot as the start or end of a stretch, replacing the one there.
     fn keep(watch: Watch, stretch: Stretch, edge: Edge, tree: Tree) fails { Error }
     fn kept(watch: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> fails { Error }
-    /// Puts files back, and returns how all of them are then. Changes nothing if they aren't as in `now` any more.
-    /// No path is in `past` twice.
-    fn restore(watch: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error }
+    /// How the files of `now` would be with `past` put back. Writes none of them. No path is in `past` twice.
+    fn plan(watch: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error }
+    /// Makes the files as in `goal`. Changes nothing if they aren't as in `now` any more.
+    fn go(watch: Watch, now: Tree, goal: Tree) fails { Error }
     /// Lets go of every snapshot of a thread. False when Git couldn't.
     fn forget(dir: str, thread: viz.types.ThreadId) -> bool
 }
@@ -43,8 +45,11 @@ pub layer Git.Program(dir: str): Git needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     fn kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> fails { Error } {
         try { w.kept(stretch, edge)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
     }
-    fn restore(w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
-        try { w.restore(now, past)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    fn plan(w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
+        try { w.plan(now, past)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+    fn go(w: Watch, now: Tree, goal: Tree) fails { Error } {
+        try { w.go(now, goal)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
     }
     fn forget(from: str, thread: viz.types.ThreadId) -> bool {
         try { if watch(from, thread)? is .Some(w) { w.forget()? }; true } catch { std.sys.IoError { .. } | Error.Git { .. } | Error.OutsideRepository | Error.InvalidOutput { .. } | Error.Io { .. } => false, Error.BranchCheckedOut | Error.WorktreeExists | Error.InvalidBranch | Error.Edited { .. } => false }

@@ -61,6 +61,19 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 
 A failing seed prints a `blood test --replay` line that repeats it exactly.
 
+## Derives
+
+A derive must save a mistake or four copies, and only connects a type to ordinary functions that do the work.
+
+| Derive | On | Gives |
+|---|---|---|
+| `viz.types.Id`, `viz.types.Name` | A struct around one `i64`, or one checked `str` | `new` (and `parse`), printing, JSON, SQL and the command line |
+| `viz.fault.Faulty` | A service | `Git.Faulty`, a layer that goes around another one and fails where `viz.fault.Fate` says |
+| `viz.screen.Bound` | `Command` | The palette and keys. A command without a hint, or with a taken key, doesn't compile |
+
+Anything done in steps gets the sweep in `src/git/undo_tests.blood`: fail at the first call, then the second, until nothing
+fails, and check each time that trying again works and loses nothing.
+
 ## Prove it
 
 - Rules with states and orders go in a pure type, explored exhaustively with `verify`. `src/workspace/lane_tests.blood` is the
@@ -113,9 +126,11 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
   have to move into a named `fn`.
 - `[T]` and fixed arrays have no `contains` or `push`; take a `Vec<T>`. A `Vec` can't change while it is iterated.
 - A local named like a package (`discord`) hides the package.
-- Implement `std.Show` by hand for an id or name, so that `"$id"` prints `3`. The derived one prints `ThreadId { raw: 3 }`,
-  and nothing warns you when that ends up in a message.
-- `sql"..$x.."` needs `sql.Param` as well as `sql.ToVal` for a type of our own. `src/types` has the three lines.
+- Ids and names derive `Id` or `Name`, never `Show`: that one prints `ThreadId { raw: 3 }`, and nothing warns you when it ends
+  up in a message.
+- `sql"..$x.."` needs `sql.Param` as well as `sql.ToVal` for a type of our own.
+- A deriver only names what its `@deriver(uses: ..)` lists, and `outputs` lists what it writes besides its own trait. A layer it
+  writes can't keep state; take that from another service, as `Faulty` does from `Fate`.
 - A constructor for values known to be good uses `requires` (traps); `parse` is for text from outside (fails).
 
 **Tasks**

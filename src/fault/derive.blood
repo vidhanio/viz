@@ -1,0 +1,47 @@
+namespace viz.fault
+
+@budget(max_steps: 500000)
+pub fn derive_faulty(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { faulty(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn faulty(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "expects a service" } }
+    let fate = std.meta.declared_use(s, "viz.fault.Fate")?
+    let broken = std.meta.declared_use(s, "viz.fault.Broken")?
+    let b = std.meta.builder(s)
+    let bodies: Vec<std.meta.ImplFn> = []
+    for op in ops {
+        let args: Vec<std.meta.CallArg> = []
+        for p in op.sig.params { args.push(std.meta.CallArg { convention: p.convention, value: std.meta.local(mut b, p.name) }) }
+        let real = std.meta.push_expr(mut b, .Call { callee: s.target, type_args: [], has_member: true, member: op.sig.name.clone(), args })
+        let body = real
+        if op.sig.fails.len() > 1 { fail std.meta.Refused { field: op.sig.name.clone(), reason: "expects one error type at most" } }
+        if op.sig.fails.len() == 1 {
+            let name = "${info.name}.${op.sig.name}"
+            let error = std.meta.push_ty(mut b, .Named { def: op.sig.fails[0], args: [] })
+            let first = strike(mut b, fate, "before", broken, error, name)
+            let last = strike(mut b, fate, "after", broken, error, name)
+            let answer = std.meta.push_expr(mut b, .Propagate { value: real })
+            let given = std.meta.local(mut b, "answer")
+            let rest = std.meta.push_expr(mut b, .Block { stmts: [last], has_tail: true, tail: given })
+            let done = std.meta.push_expr(mut b, .Let { ty: op.sig.return_type, value: answer, name: "answer", body: rest })
+            body = std.meta.push_expr(mut b, .Block { stmts: [first], has_tail: true, tail: done })
+        }
+        bodies.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body })
+    }
+    let needs: Vec<std.meta.Ty> = [std.meta.named_ty(mut b, s.target), std.meta.named_ty(mut b, fate)]
+    std.meta.items(b, [.Layer { name: "${info.name}.Faulty", params: [], needs, ops: bodies }])
+}
+
+/// `if Fate.<when>(name) { fail Broken.broken<Error>(name) }`
+priv fn strike(mut b: std.meta.Builder, fate: std.meta.Def, when: str, broken: std.meta.Def, error: std.meta.Ty, name: str) -> std.meta.Expr {
+    let asked = std.meta.CallArg { convention: .Read, value: std.meta.str_lit(mut b, name) }
+    let cond = std.meta.push_expr(mut b, .Call { callee: fate, type_args: [], has_member: true, member: when.clone(), args: [asked] })
+    let told = std.meta.CallArg { convention: .Read, value: std.meta.str_lit(mut b, name) }
+    let value = std.meta.trait_call_typed(mut b, broken, "broken", [error], [told])
+    let then_branch = std.meta.push_expr(mut b, .Fail { value })
+    let else_branch = std.meta.unit(mut b)
+    std.meta.push_expr(mut b, .If { cond, then_branch, else_branch })
+}

@@ -113,9 +113,8 @@ fn Watch.kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> needs { st
     if id.is_empty() { .None } else { .Some(Tree { id }) }
 }
 
-/// Lays out the wanted files in an index of their own first. Then Git moves the checkout there in one step, which it
-/// refuses to begin if a file it would write has changed since `now`.
-fn Watch.restore(w: Watch, now: Tree, past: Vec<Past>) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+/// Lays out the wanted files in an index of their own.
+fn Watch.plan(w: Watch, now: Tree, past: Vec<Past>) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let plan = Watch { top: w.top.clone(), index: "${w.index}.plan", thread: w.thread }
     let _ = plan.git(["read-tree", now.id.clone()])?
     let wanted: Vec<Past> = []
@@ -133,8 +132,12 @@ fn Watch.restore(w: Watch, now: Tree, past: Vec<Past>) -> Tree needs { std.sys.E
     let asked: Set<str> = Set.new()
     for p in past { for path in p.paths { let _ = asked.insert(path.clone()) } }
     for path in w.names(goal, now)? { if !asked.contains(path) { fail Error.Edited { path: path.clone() } } }
-    if goal != now { let _ = w.git(["read-tree", "-m", "-u", now.id.clone(), goal.id.clone()])? }
     goal
+}
+
+/// One step for Git, which it refuses to begin if a file it would write has changed since `now`.
+fn Watch.go(w: Watch, now: Tree, goal: Tree) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    if goal != now { let _ = w.git(["read-tree", "-m", "-u", now.id.clone(), goal.id.clone()])? }
 }
 
 /// Paths that are in `to`, and not the same in `from`.

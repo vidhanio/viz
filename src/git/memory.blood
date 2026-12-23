@@ -52,15 +52,16 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
     fn kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> fails { Error } {
         held.with { mut k => k.named(ref_name(w.thread, stretch, edge)) }
     }
-    fn restore(w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
-        let files = held.with_try { mut k => k.goal(now, past)? }
+    fn plan(_w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
+        held.with_try { mut k => let files = k.goal(now, past)?; k.hold(files) }
+    }
+    fn go(w: Watch, now: Tree, goal: Tree) fails { Error } {
+        let (old, new) = held.with_try { mut k => (k.find(now)?, k.find(goal)?) }
         try {
-            let (old, new) = files
             if listing(w.top)? != old { fail Error.Git { stderr: "files changed meanwhile" } }
             for file in old.files { if new.text(file.path) is .None { std.sys.Fs.remove(std.path.join(w.top, file.path))? } }
             for file in new.files { if old.text(file.path) != .Some(file.text.clone()) { write_in(w.top, file)? } }
         } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
-        held.with { mut k => k.hold(files.1) }
     }
     fn forget(_from: str, thread: viz.types.ThreadId) -> bool {
         held.with { mut k => k.refs.retain { name, _id => !name.starts_with("refs/viz/$thread/") } }
@@ -84,17 +85,16 @@ priv fn Kept.named(k: Kept, name: str) -> Option<Tree> {
     if (try k.refs.get(name)) is .Ok(id) { .Some(Tree { id: id.clone() }) } else { .None }
 }
 
-/// The files of `now`, and the same with `past` put back.
-priv fn Kept.goal(k: Kept, now: Tree, past: Vec<Past>) -> (Listing, Listing) fails { Error } {
-    let old = k.find(now)?
-    let new = old.clone()
+/// The files of `now` with `past` put back.
+priv fn Kept.goal(k: Kept, now: Tree, past: Vec<Past>) -> Listing fails { Error } {
+    let new = k.find(now)?
     for p in past {
         let then = k.find(p.tree)?
         new.files.retain { file => !p.paths.contains(file.path) }
         for file in then.files { if p.paths.contains(file.path) { new.files.push(file.clone()) } }
     }
     new.files.sort_by_key { f => f.path.clone() }
-    (old, new)
+    new
 }
 
 priv fn Kept.find(k: Kept, tree: Tree) -> Listing fails { Error } {

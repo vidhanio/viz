@@ -1,0 +1,100 @@
+/// `@derive(viz.types.Id)` on a struct around one number, and `@derive(viz.types.Name)` on one around a checked text,
+/// make it a value of its own everywhere viz keeps, sends, reads or prints one. The derives only connect a type to the
+/// functions here, which do the work.
+namespace viz.types
+
+@deriver(
+    viz.types.derive_id,
+    outputs: [
+        "default", "fn {T}.new", "impl std.Show for {T}", "impl std.Json for {T}", "impl cli.Value for {T}",
+        "impl sql.ToVal for {T}", "impl sql.Param for {T}", "impl sql.FromVal for {T}",
+    ],
+    uses: [
+        std.Show, std.Json, cli.Value, sql.ToVal, sql.Param, sql.FromVal, viz.types.wire.id_new, viz.types.wire.id_show,
+        viz.types.wire.id_to_json, viz.types.wire.id_from_json, viz.types.wire.id_from_json_at, viz.types.wire.id_absent,
+        viz.types.wire.id_read, viz.types.wire.one, viz.types.wire.no_choices, viz.types.wire.id_to_val,
+        viz.types.wire.id_from_val, viz.types.wire.id_write_sql,
+    ],
+)
+pub trait Id {
+    fn of(number: i64) -> Self
+    fn number(id: Self) -> i64
+}
+
+@deriver(
+    viz.types.derive_name,
+    outputs: [
+        "default", "fn {T}.new", "fn {T}.parse", "impl std.Show for {T}", "impl std.Json for {T}", "impl cli.Value for {T}",
+        "impl sql.ToVal for {T}", "impl sql.Param for {T}", "impl sql.FromVal for {T}",
+    ],
+    uses: [
+        std.Show, std.Json, cli.Value, sql.ToVal, sql.Param, sql.FromVal, viz.types.wire.name_new, viz.types.wire.name_parse,
+        viz.types.wire.name_show, viz.types.wire.name_to_json, viz.types.wire.name_from_json, viz.types.wire.name_from_json_at,
+        viz.types.wire.name_absent, viz.types.wire.name_read, viz.types.wire.one, viz.types.wire.no_choices,
+        viz.types.wire.name_to_val, viz.types.wire.name_from_val, viz.types.wire.name_write_sql,
+    ],
+)
+pub trait Name {
+    /// Only for text that `is_name` allows.
+    fn of(text: str) -> Self
+    fn text(name: Self) -> str
+}
+
+/// A name that can't be a bot's or a harness's.
+@derive(Copy, Eq, Show)
+pub struct BadName {}
+
+/// Names end up in paths, commands and tags, so they keep to letters, digits, `-` and `_`.
+pub fn is_name(text: str) -> bool {
+    if text.len == 0 || text.len > 64 { return false }
+    for i in 0..text.len { if !is_name_byte(text.byte(i)) { return false } }
+    true
+}
+
+pub fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+
+pub fn viz.types.wire.id_new<T: Id>(number: i64) -> T { Id.of<T>(number) }
+pub fn viz.types.wire.id_show<T: Id>(id: T, mut s: str) { Id.number<T>(id).show(mut s) }
+pub fn viz.types.wire.id_to_json<T: Id>(id: T, mut out: [u8], mut at: u64) { Id.number<T>(id).to_json(mut out, mut at) }
+pub fn viz.types.wire.id_from_json<T: Id>(bytes: [u8], mut at: u64) -> T fails { std.json.Bad } { viz.types.wire.id_from_json_at<T>(bytes, mut at, 0)? }
+pub fn viz.types.wire.id_from_json_at<T: Id>(bytes: [u8], mut at: u64, depth: u64) -> T fails { std.json.Bad } {
+    let number: i64 = std.Json.from_json_at(bytes, mut at, depth)?
+    Id.of<T>(number)
+}
+pub fn viz.types.wire.id_absent<T: Id>() -> T fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a number", found: .Missing } }
+pub fn viz.types.wire.id_read<T: Id>(move texts: Vec<str>) -> T fails { cli.ValueError } {
+    let number: i64 = cli.Value.read(move texts)?
+    Id.of<T>(number)
+}
+pub fn viz.types.wire.id_to_val<T: Id>(id: T) -> sql.Val { .Int(Id.number<T>(id)) }
+pub fn viz.types.wire.id_from_val<T: Id>(v: sql.Val) -> T fails { sql.Error } { Id.of<T>(v.as_i64() ?? { fail sql.Error.Decode }) }
+pub fn viz.types.wire.id_write_sql<T: Id>(id: T, mut b: sql.QueryBuilder) { b.push_to_val(Id.number<T>(id)) }
+
+/// For a name already known to be good. `parse` is for text from outside.
+pub fn viz.types.wire.name_new<T: Name>(text: str) -> T requires is_name(text) { Name.of<T>(text) }
+pub fn viz.types.wire.name_parse<T: Name>(text: str) -> T fails { BadName } {
+    if !is_name(text) { fail BadName {} }
+    Name.of<T>(text)
+}
+pub fn viz.types.wire.name_show<T: Name>(name: T, mut s: str) { s.push(Name.text<T>(name)) }
+pub fn viz.types.wire.name_to_json<T: Name>(name: T, mut out: [u8], mut at: u64) { Name.text<T>(name).to_json(mut out, mut at) }
+pub fn viz.types.wire.name_from_json<T: Name>(bytes: [u8], mut at: u64) -> T fails { std.json.Bad } { viz.types.wire.name_from_json_at<T>(bytes, mut at, 0)? }
+pub fn viz.types.wire.name_from_json_at<T: Name>(bytes: [u8], mut at: u64, depth: u64) -> T fails { std.json.Bad } {
+    let start = at
+    let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+    viz.types.wire.name_parse<T>(text) catch { BadName {} => fail std.json.Bad { at: start, field: .None, expected: "a name", found: .Str } }
+}
+pub fn viz.types.wire.name_absent<T: Name>() -> T fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a name", found: .Missing } }
+pub fn viz.types.wire.name_read<T: Name>(move texts: Vec<str>) -> T fails { cli.ValueError } {
+    let text: str = cli.Value.read(move texts)?
+    viz.types.wire.name_parse<T>(text) catch { BadName {} => fail cli.ValueError { text, expected: "a name made of letters, digits, - and _" } }
+}
+pub fn viz.types.wire.name_to_val<T: Name>(name: T) -> sql.Val { .Text(Name.text<T>(name)) }
+pub fn viz.types.wire.name_from_val<T: Name>(v: sql.Val) -> T fails { sql.Error } {
+    let text: str = sql.FromVal.from_val(v)?
+    viz.types.wire.name_parse<T>(text) catch { BadName {} => fail sql.Error.Decode }
+}
+pub fn viz.types.wire.name_write_sql<T: Name>(name: T, mut b: sql.QueryBuilder) { b.push_to_val(Name.text<T>(name)) }
+
+pub fn viz.types.wire.one() -> cli.Kind { .One }
+pub fn viz.types.wire.no_choices() -> Vec<str> { [] }

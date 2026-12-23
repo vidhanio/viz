@@ -1,10 +1,55 @@
-/// Every command, with its keys. The palette, the hints and the keys themselves all come from this one table.
+/// Commands and the keys that run them.
 namespace viz.screen
 
-@derive(Copy, Eq, Show)
+/// Every command. The palette, the hints and the keys themselves all come from here, in this order.
+@derive(Copy, Eq, Show, Bound)
 enum Command {
-    Close, New, Switch, Search, Rename, Stop, Interrupt, Details, Tools, Tree, Info, Harness, Model, Effort, Mode, Harder, Decline, Undo, Redo
-    Editor, Copy, Previous, Quit
+    @Bound(hint: "New thread", after: "n", ctrl: "n")
+    New
+    @Bound(hint: "Agents", after: "l")
+    Switch
+    @Bound(hint: "Switch model", after: "m")
+    Model
+    @Bound(hint: "How hard it thinks", after: "t")
+    Effort
+    @Bound(hint: "Next effort", ctrl: "t")
+    Harder
+    @Bound(hint: "Switch mode", after: "a")
+    Mode
+    @Bound(hint: "Switch harness", after: "h")
+    Harness
+    @Bound(hint: "Write in your editor", after: "e")
+    Editor
+    @Bound(hint: "Copy the last reply", after: "y")
+    Copy
+    @Bound(hint: "Stop turn", after: "x")
+    Stop
+    @Bound(hint: "Undo last turn", after: "u")
+    Undo
+    @Bound(hint: "Redo", after: "z")
+    Redo
+    @Bound(hint: "Stop and send")
+    Interrupt
+    @Bound(hint: "Previous tab", after: "p")
+    Previous
+    @Bound(hint: "Close tab", after: "w", ctrl: "w")
+    Close
+    @Bound(hint: "Search history", after: "f")
+    Search
+    @Bound(hint: "Rename thread", after: "r")
+    Rename
+    @Bound(hint: "Fold tool calls", after: "o", ctrl: "o")
+    Tools
+    @Bound(hint: "Thinking and links", after: "d")
+    Details
+    @Bound(hint: "Agents pane", after: "b", ctrl: "b")
+    Tree
+    @Bound(hint: "Session pane", after: "i", ctrl: "r")
+    Info
+    @Bound(hint: "Decline question")
+    Decline
+    @Bound(hint: "Close viz", after: "q", ctrl: "q")
+    Quit
 }
 
 struct Item { title: str, hint: str = "", command: Option<Command> = .None, index: u64 = 0 }
@@ -18,31 +63,19 @@ struct Bind {
     ctrl: u32 = 0
 }
 
-const BINDS: [Bind; 23] = [
-    Bind { name: "new", hint: "New thread", command: .New, after: 'n', ctrl: 'n' },
-    Bind { name: "switch", hint: "Agents", command: .Switch, after: 'l' },
-    Bind { name: "model", hint: "Switch model", command: .Model, after: 'm' },
-    Bind { name: "effort", hint: "How hard it thinks", command: .Effort, after: 't' },
-    Bind { name: "harder", hint: "Next effort", command: .Harder, ctrl: 't' },
-    Bind { name: "mode", hint: "Switch mode", command: .Mode, after: 'a' },
-    Bind { name: "harness", hint: "Switch harness", command: .Harness, after: 'h' },
-    Bind { name: "editor", hint: "Write in your editor", command: .Editor, after: 'e' },
-    Bind { name: "copy", hint: "Copy the last reply", command: .Copy, after: 'y' },
-    Bind { name: "stop", hint: "Stop turn", command: .Stop, after: 'x' },
-    Bind { name: "undo", hint: "Undo last turn", command: .Undo, after: 'u' },
-    Bind { name: "redo", hint: "Redo", command: .Redo, after: 'z' },
-    Bind { name: "interrupt", hint: "Stop and send", command: .Interrupt },
-    Bind { name: "previous", hint: "Previous tab", command: .Previous, after: 'p' },
-    Bind { name: "close", hint: "Close tab", command: .Close, after: 'w', ctrl: 'w' },
-    Bind { name: "search", hint: "Search history", command: .Search, after: 'f' },
-    Bind { name: "rename", hint: "Rename thread", command: .Rename, after: 'r' },
-    Bind { name: "tools", hint: "Fold tool calls", command: .Tools, after: 'o', ctrl: 'o' },
-    Bind { name: "details", hint: "Thinking and links", command: .Details, after: 'd' },
-    Bind { name: "tree", hint: "Agents pane", command: .Tree, after: 'b', ctrl: 'b' },
-    Bind { name: "info", hint: "Session pane", command: .Info, after: 'i', ctrl: 'r' },
-    Bind { name: "decline", hint: "Decline question", command: .Decline },
-    Bind { name: "quit", hint: "Close viz", command: .Quit, after: 'q', ctrl: 'q' },
-]
+struct BoundAttrs {
+    hint: str = ""
+    after: str = ""
+    ctrl: str = ""
+}
+
+/// `@derive(Bound)` lists the commands of an enum, each named after its variant. One without a hint, or with a key that is
+/// taken, doesn't compile.
+@deriver(viz.screen.derive_bound, attrs: viz.screen.BoundAttrs, uses: [viz.screen.Bind, viz.screen.key_of, std.Vec])
+trait Bound { fn binds() -> Vec<Bind> }
+
+/// The key called `name`, or 0 for none.
+fn key_of(name: str) -> u32 { if name.is_empty() { 0 } else { name.byte(0).to_u32() } }
 
 fn Bind.keys(b: Bind) -> str {
     if b.ctrl != 0 { "ctrl+${letter(b.ctrl)}" } else if b.after != 0 { "ctrl+x ${letter(b.after)}" } else { "" }
@@ -55,12 +88,12 @@ fn letter(key: u32) -> str {
 }
 
 fn palette() -> Vec<Item> {
-    [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", command: .Some(b.command) } for b in BINDS]
+    [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", command: .Some(b.command) } for b in Command.binds()]
 }
 
 /// The key after Ctrl+X. One that means nothing is dropped.
 fn Screen.lead(mut s: Screen, ev: terminal.Event) -> Effect {
-    for bind in BINDS {
+    for bind in Command.binds() {
         if bind.after != 0 && (tui.matches_chord(tui.chord(bind.after, 0), ev) || tui.matches_chord(tui.chord(bind.after, terminal.MOD_CTRL), ev)) {
             return s.run_command(bind.command, "")
         }
@@ -92,13 +125,13 @@ fn Screen.last_reply(s: Screen) -> Option<str> {
 fn lead_shape(width: u64) -> (u64, u64) {
     let columns = std.num.max(1u64, width / 26)
     let count = 0u64
-    for bind in BINDS { if bind.after != 0 { count += 1 } }
+    for bind in Command.binds() { if bind.after != 0 { count += 1 } }
     (columns, (count + columns - 1) / columns)
 }
 
 fn lead_menu(mut v: tui.View<Msg>, width: u64) {
     let (columns, rows) = lead_shape(width)
-    let keys = [b.clone() for b in BINDS if b.after != 0]
+    let keys = [b.clone() for b in Command.binds() if b.after != 0]
     for r in 0..rows {
         v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2), background: v.theme.raised) { v =>
             for c in 0..columns {

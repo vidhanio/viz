@@ -26,3 +26,8 @@ test "ids, moments and names go through the database" {
         assert kept.thread == ThreadId.new(7) && kept.at == Moment { ms: 9 } && kept.bot == bot
     }
 }
+
+test "ids and names are read from the command line, and bad ones refused there" {
+    assert cli.Value.read<TurnId>(["3"])? == TurnId.new(3) && cli.Value.read<BotName>(["ava-2"])? == BotName.parse("ava-2")?
+    assert (try cli.Value.read<TurnId>(["three"])) is .Err(_) && (try cli.Value.read<BotName>(["../x"])) is .Err(_)
+}
