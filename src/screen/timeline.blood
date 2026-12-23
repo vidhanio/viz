@@ -77,6 +77,45 @@ priv fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bo
     }
 }
 
+/// Tool calls in a row, told as one.
+struct Fold { calls: u64 = 0, failed: u64 = 0, running: Option<str> = .None }
+
+priv fn Fold.add(mut f: Fold, title: str, status: acp.ToolStatus) {
+    f.calls += 1
+    match status {
+        .Failed => f.failed += 1
+        .Completed => {}
+        _ => f.running = .Some(title.clone())
+    }
+}
+
+priv fn Fold.text(f: Fold) -> str {
+    let text = if f.calls == 1 { "▸  1 tool call" } else { "▸  ${f.calls} tool calls" }
+    if f.failed > 0 { text.push("  ·  ${f.failed} failed") }
+    if f.running is .Some(title) { text.push("  ·  $title") }
+    text
+}
+
+/// Writes entries with each run of tool calls on one line. Thinking between calls folds with them unless details are shown.
+priv fn Timeline.folded(mut t: Timeline, entries: [viz.transcript.Entry], details: bool) {
+    let fold = Fold {}
+    for entry in entries {
+        match entry {
+            .Tool { title, status, .. } => { fold.add(title, status); continue }
+            .Usage { .. } => continue
+            .Thought { .. } | .Plan { .. } if !details && fold.calls > 0 => continue
+            _ => {}
+        }
+        t.close(std.mem.replace(mut fold, Fold {}))
+        t.entry(entry, details)
+    }
+    t.close(fold)
+}
+
+priv fn Timeline.close(mut t: Timeline, fold: Fold) {
+    if fold.calls > 0 { t.write(fold.text(), if fold.failed > 0 { .Bad } else { .Aside }) }
+}
+
 fn Screen.measure(mut s: Screen, width: u64) {
     if !s.timeline.dirty && s.timeline.width == width { return }
     let t = Timeline { width, dirty: false, summary: s.model.summary() }
@@ -87,7 +126,7 @@ fn Screen.measure(mut s: Screen, width: u64) {
         if past.turn.source is .Some(source) { t.source(source, s.details) }
         t.write("", .Prompt)
         t.write("", .Body)
-        for entry in past.entries { t.entry(entry, s.details) }
+        if s.fold_tools { t.folded(past.entries, s.details) } else { for entry in past.entries { t.entry(entry, s.details) } }
         if past.turn.error is .Some(reason) { t.write(reason, .Bad) }
         else if past.turn.status != .Completed && past.turn.status != .Running { t.write("${past.turn.status}", .Aside) }
     }

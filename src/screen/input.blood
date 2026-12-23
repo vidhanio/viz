@@ -1,7 +1,7 @@
 namespace viz.screen
 
 @derive(Copy, Eq, Show)
-enum Command { Close, New, Switch, Search, Rename, Stop, Interrupt, Details, Tree, Info, Harness, Decline, Quit }
+enum Command { Close, New, Switch, Search, Rename, Stop, Interrupt, Details, Tools, Tree, Info, Harness, Decline, Quit }
 
 struct Item { title: str, hint: str = "", command: Option<Command> = .None, index: u64 = 0 }
 
@@ -15,6 +15,7 @@ priv fn commands() -> Vec<Item> {
         Item { title: "/stop", hint: "Stop turn   ctrl+x", command: .Some(.Stop) },
         Item { title: "/interrupt", hint: "Stop and send", command: .Some(.Interrupt) },
         Item { title: "/details", hint: "Thinking and links", command: .Some(.Details) },
+        Item { title: "/tools", hint: "Fold tool calls   ctrl+o", command: .Some(.Tools) },
         Item { title: "/tree", hint: "Agents pane   ctrl+b", command: .Some(.Tree) },
         Item { title: "/info", hint: "Session pane   ctrl+r", command: .Some(.Info) },
         Item { title: "/harness", hint: "Start with another harness", command: .Some(.Harness) },
@@ -84,6 +85,7 @@ priv fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect
         .Search => return .Ask(.Search { query: argument.clone() })
         .Tree => s.left = !s.left
         .Info => s.show_info = .Some(!s.info_visible)
+        .Tools => { s.fold_tools = !s.fold_tools; s.timeline.dirty = true }
         .Details => { s.details = !s.details; s.timeline.dirty = true }
         .Stop | .Rename | .Interrupt | .Decline => {
             let .Some(thread) = s.model.active else { s.notice = "Open a thread first"; return .Draw }
@@ -181,6 +183,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
     if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
     if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { return s.run_command(.Stop, "") }
+    if tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), ev) { return s.run_command(.Tools, "") }
     if tui.matches_chord(tui.chord('b', terminal.MOD_CTRL), ev) { return s.run_command(.Tree, "") }
     if tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) { return s.run_command(.Info, "") }
     if s.mode == .Write && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {

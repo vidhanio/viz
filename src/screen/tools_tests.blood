@@ -1,0 +1,28 @@
+namespace viz.screen
+
+priv fn call(title: str, move status: acp.ToolStatus) -> viz.transcript.Entry {
+    .Tool { id: acp.ToolCallId.new(title), title: title.clone(), status }
+}
+
+test "screen tool calls fold into a line for each run and unfold again" {
+    let s = Screen { dir: "/sample" }
+    s.model.turns.push(viz.protocol.PastTurn {
+        turn: viz.store.Turn {
+            id: viz.types.TurnId.new(1), status: .Running, prompt: "go", source: .None, error: .None,
+            started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+        }
+        entries: [
+            call("Read a file", .Completed), .Thought { text: "hm" }, call("Run tests", .Failed), .Text { text: "Fixing it" },
+            call("Edit a file", .InProgress),
+        ]
+    })
+    let app = tui.TestApp.new<Msg>(80, 24)
+    for folded in [false, true, false] {
+        let _ = app.draw() { v => draw(mut s, mut v) }
+        assert app.contains("Fixing it")
+        assert app.contains("Read a file") != folded && app.contains("Thinking") != folded
+        assert app.contains("2 tool calls  ·  1 failed") == folded
+        assert app.contains("1 tool call  ·  Edit a file") == folded
+        let _ = s.key(.Key { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+    }
+}

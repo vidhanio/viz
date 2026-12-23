@@ -31,6 +31,8 @@ struct Screen {
     info_visible: bool = false
     info_only: bool = false
     details: bool = false
+    /// Folds each run of tool calls into one line.
+    fold_tools: bool = false
     notice: str = ""
     offline: bool = false
     scroll: u64 = 0

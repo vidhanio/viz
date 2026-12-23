@@ -57,6 +57,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
 | Rename, search saved conversations | `/rename title`, `/search words` |
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc |
+| Fold or unfold tool calls | Ctrl+O, `/tools` |
 | Toggle agents, session, thinking and links | Ctrl+B, Ctrl+R, `/details` |
 | Quit | Ctrl+Q or `/quit` |
 
