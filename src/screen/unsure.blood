@@ -1,0 +1,47 @@
+/// A request whose answer never came may still have been done. The screen looks before the owner sends anything twice.
+namespace viz.screen
+
+/// What to look for.
+@derive(Eq, Show)
+enum Unsure {
+    /// A turn of the open thread, later than `after`.
+    Prompt { text: str, after: Option<viz.types.TurnId> }
+    /// A thread that wasn't among `known`.
+    Thread { title: str, known: Vec<viz.types.ThreadId> }
+}
+
+/// Asks how things are now. What comes back settles it, now or whenever it does come.
+fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
+    s.toast = .Some(.Bad("viz didn't answer. That may have worked"))
+    match request {
+        .Send { prompt, .. } => {
+            let count = s.model.turns.len()
+            let after: Option<viz.types.TurnId> = if count == 0 { .None } else { .Some(s.model.turns[count - 1].turn.id) }
+            s.unsure = .Some(.Prompt { text: prompt.clone(), after })
+        }
+        .Create { title, .. } => s.unsure = .Some(.Thread { title: title.clone(), known: [t.id for t in s.model.threads] })
+        // Asking for these again does no harm.
+        .Threads | .Open { .. } | .Harnesses | .Timers | .Settings { .. } | .Search { .. } => return .Draw
+        _ => {}
+    }
+    .Ask(.Threads)
+}
+
+/// Takes the prompt out of the box once its turn is there.
+fn Screen.find_prompt(mut s: Screen) {
+    let .Some(.Prompt { text, after }) = s.unsure else { return }
+    for past in s.model.turns {
+        if past.turn.source is .Some || past.turn.prompt != text || after is .Some(id) && past.turn.id <= id { continue }
+        if s.editor.text() == text { s.editor.clear() }
+        s.unsure = .None
+        s.toast = .None
+        return
+    }
+}
+
+/// The thread that was made after all.
+fn Screen.find_thread(mut s: Screen) -> Option<viz.types.ThreadId> {
+    let .Some(.Thread { title, known }) = std.mem.replace(mut s.unsure, .None) else { return .None }
+    for t in s.model.threads { if t.title == title && !known.contains(t.id) { return .Some(t.id) } }
+    .None
+}

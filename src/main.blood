@@ -34,6 +34,7 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { kind, path } => report("$path: ${kind.message()}")
             viz.client.Error.Down => report("nothing is serving there; start it with viz serve")
+            viz.client.Error.Lost => report("viz never answered. It may have been done, so look before trying again")
             viz.client.Error.Confused { why } => report("the daemon's answer made no sense: $why")
             viz.command.Refused { why } => report(why)
             viz.config.Error { message } => report("config: $message")

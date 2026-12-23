@@ -1,17 +1,12 @@
 namespace viz.screen
 
-/// A terminal that can neither edit nor copy.
-priv layer Unused: Tty {
-    fn edit(_text: str) -> Option<str> { .None }
-    fn copy(_text: str) -> bool { false }
-    fn paste() -> Option<str> { .None }
-}
-
 /// Types `text`, key by key, and presses Enter.
 priv fn say(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } {
-    for i in 0..text.len { act(mut s, text.byte(i).to_u32()) }
+    write(mut s, text)
     act(mut s, terminal.KEY_ENTER)
 }
+
+priv fn write(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } { for i in 0..text.len { act(mut s, text.byte(i).to_u32()) } }
 
 priv fn act(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daemon } {
     let action = s.key(.Key { code, mods, kind: terminal.KEY_PRESS }, [])
@@ -21,8 +16,7 @@ priv fn act(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daem
 /// Shows whatever happens, until nothing more will.
 priv fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
     let _ = try viz.client.Daemon.listen() { news =>
-        let message: Msg = match news { .Behind => .Refresh, .Changed(update) => .Update(update.clone()) }
-        let action = s.receive(message)
+        let action = s.receive(news_for_screen(news))
         let _ = dispatch(mut s, action)
         true
     }
@@ -39,7 +33,7 @@ test "screen follows a conversation from the first prompt through an edit, a que
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), Unused, std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), Tty.Memory(""), std.sys.SystemStdio,
     } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
@@ -74,4 +68,89 @@ test "screen follows a conversation from the first prompt through an edit, a que
             assert_shows(mut s, ["echo: go left instead"])
         }
     }
+}
+
+test "screen cuts, copies and pastes between the prompt, the conversation and the clipboard, and lends the prompt to an editor" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), Tty.Memory(", edited"), std.sys.SystemStdio,
+    } {
+        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/")?
+            watch(mut s)
+            write(mut s, "one two")
+            act(mut s, terminal.KEY_LEFT, terminal.MOD_SHIFT | terminal.MOD_CTRL)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert s.editor.text() == "one " && Tty.paste() == .Some("two") && s.armed is .None
+            act(mut s, 'v', terminal.MOD_CTRL)
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert s.editor.text() == "one twotwo"
+            // With nothing selected Ctrl+X still waits for a key.
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert s.armed == .Some(.Lead)
+            act(mut s, 'e')
+            assert s.editing
+            write_outside(mut s)
+            assert s.editor.text() == "one twotwo, edited"
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'y')
+            assert Tty.paste() == .Some("echo: one twotwo, edited") && s.toast == .Some(.Good("Copied"))
+        }
+    }
+}
+
+/// Asks until there is an answer, as only one call ever fails.
+priv fn insist(request: viz.protocol.Request) -> viz.protocol.Reply needs { viz.client.Daemon } fails { viz.client.Error } {
+    viz.client.Daemon.ask(request) catch { _ => viz.client.Daemon.ask(request)? }
+}
+
+/// Starts a thread and steers it, pressing Enter again whenever the prompt is still in the box. The `n`th chance to fail does.
+/// Returns whether there was one.
+priv fn arrives_once(n: u64) -> bool needs { Tty, viz.client.Daemon, viz.fault.Fate, std.sys.Stdio, std.test.Asserts } fails { viz.client.Error } {
+    let s = begin("/repo") catch { _ => begin("/repo")? }
+    for _ in 0..2 { watch(mut s) }
+    for prompt in ["wait-cancel", "go left", "go left"] {
+        write(mut s, prompt)
+        for _ in 0..3 {
+            if s.editor.is_empty() { break }
+            act(mut s, terminal.KEY_ENTER)
+            for _ in 0..2 { watch(mut s) }
+        }
+    }
+    let struck = viz.fault.Fate.struck()
+    let said = ""
+    if insist(.Threads)? is .Threads { threads } {
+        for t in threads {
+            said.push("[")
+            if insist(.Open { thread: t.id })? is .Opened { turns, .. } { said.push(std.text.join([past.turn.prompt.clone() for past in turns], ", ")) }
+            said.push("]")
+        }
+    }
+    if said != "[wait-cancel, go left, go left]" || !s.editor.is_empty() { std.sys.Stdio.eprintln("failure $n: $said, and \"${s.editor.text()}\" is left in the box") }
+    assert said == "[wait-cancel, go left, go left]" && s.editor.is_empty()
+    struck
+}
+
+test "screen sends every prompt exactly once, whichever call to the daemon fails" {
+    let n: u64 = 0
+    loop {
+        let env = std.sys.EnvMap.from([])?
+        let struck = provide {
+            std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+            viz.git.Git.Memory("/state"), Tty.Memory(""), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
+        } {
+            std.sys.Fs.make_dir_all("/repo/.git")?
+            std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+            let config = viz.config.load("/config.toml", "/")?
+            provide { viz.daemon.InMemory(config, n) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
+        }
+        if !struck { break }
+        n += 1
+    }
+    assert n > 20
 }

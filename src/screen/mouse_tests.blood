@@ -155,3 +155,23 @@ test "screen mouse works in the field of a question" {
     assert s.asking is .Some(open) && open.editor.text() == "zcd" && open.form.fields[0].text == "zcd"
     assert s.editor.text() == "my draft"
 }
+
+test "screen drag past the edge of the conversation scrolls it, and goes on selecting what comes into view" {
+    let s = mark_screen(std.text.join(["line$n" for n in 100..160], "\n\n"), 80)
+    let app = shown_at(mut s, 100, 24)
+    let from = seen(app, "line159")
+    let _ = button(mut s, terminal.MOUSE_PRESS, from)
+    for _ in 0..30 {
+        let _ = button(mut s, terminal.MOUSE_DRAG, Cell { col: from.col, row: std.u64.saturating_sub(s.chat_pane.y, 1) })
+        let _ = app.draw() { v => draw(mut s, mut v) }
+    }
+    assert s.scroll == 30
+    let up = s.timeline.selected()
+    assert up.contains("line140") && up.contains("line158") && !up.contains("line110")
+    let below = Cell { col: from.col, row: s.chat_pane.y + s.chat_pane.height }
+    for _ in 0..40 {
+        let _ = button(mut s, terminal.MOUSE_DRAG, below)
+        let _ = app.draw() { v => draw(mut s, mut v) }
+    }
+    assert s.scroll == 0
+}

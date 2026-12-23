@@ -107,11 +107,33 @@ priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.store.
     defer viz.run.Process.stop(move harness)
     loop {
         if std.tasks.scope_cancelled() { turn.hung_up() }
-        for command in Desk.commands(start.turn) { turn.order(command, std.sys.Clock.now()) }
-        if turn.end(std.sys.Clock.now()) is .Some(end) { return end }
-        harness.exchange(mut turn)?
-        for step in turn.take_steps() {
-            Desk.follow(start.turn, step, if step is .Wrote(_) { trail.changed() } else { .None })?
-        }
+        let end = beat(mut turn, mut trail, Desk.commands(start.turn), { mut t => harness.exchange(mut t)? },
+            { step, change => Desk.follow(start.turn, step, change)? })
+        if end is .Some(how) { return how }
     }
+}
+
+/// Moves a turn along by one `exchange` with its harness, unless it is over. Every step it took goes to `follow`, with what
+/// it did to files. The daemon and `InMemory` both play turns with this.
+@inline
+fn beat(
+    mut turn: viz.run.Turn, mut trail: viz.git.Trail, commands: Vec<viz.run.Command>, exchange: |mut viz.run.Turn| -> (),
+    follow: |viz.run.Step, Option<viz.change.Change>| -> (),
+) -> Option<viz.store.End> needs { viz.git.Git, std.Log, std.sys.Clock } {
+    for command in commands { turn.order(command, std.sys.Clock.now()) }
+    if turn.end(std.sys.Clock.now()) is .Some(end) { return .Some(end) }
+    exchange(mut turn)
+    for step in turn.take_steps() {
+        let change: Option<viz.change.Change> = if step is .Wrote(_) { trail.changed() } else { .None }
+        follow(step, change)
+    }
+    .None
+}
+
+/// Records how a turn went, and what happened to files after its last step.
+fn wrap_up(mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    if change is .Some(done) { w.changed(turn, .None, done)? }
+    w.ended(turn, end, now())?
 }

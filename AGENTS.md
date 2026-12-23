@@ -52,6 +52,7 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 |---|---|
 | `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD` |
 | `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
+| `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
 | `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first |
 | `tools/fake-agent` | The same script as a process, for `tools/e2e` |
@@ -68,8 +69,12 @@ A derive must save a mistake or four copies, and only connects a type to ordinar
 | Derive | On | Gives |
 |---|---|---|
 | `viz.types.Id`, `viz.types.Name` | A struct around one `i64`, or one checked `str` | `new` (and `parse`), printing, JSON, SQL and the command line |
-| `viz.fault.Faulty` | A service | `Git.Faulty`, a layer that goes around another one and fails where `viz.fault.Fate` says |
+| `viz.fault.Faulty` | A service | `Git.Faulty` and `Daemon.Faulty`, layers that go around another one and fail where `viz.fault.Fate` says: before the call (`Broken.broken`), or after it with the answer lost (`Broken.lost`) |
 | `viz.screen.Bound` | `Command` | The palette and keys. A command without a hint, or with a taken key, doesn't compile |
+
+A caller that sees `viz.client.Error.Lost` must look before it asks again: viz may have done it. `src/screen/unsure.blood` is the pattern.
+
+The real daemon and the in-memory one share `beat` and `wrap_up` in `src/daemon/daemon.blood`. What a turn does goes there, not in either loop.
 
 Anything done in steps gets the sweep in `src/git/undo_tests.blood`: fail at the first call, then the second, until nothing
 fails, and check each time that trying again works and loses nothing.

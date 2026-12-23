@@ -94,8 +94,7 @@ layer OpenDesk(
     }
     fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s =>
-            if change is .Some(done) { s.workspace.changed(turn, .None, done)? }
-            s.workspace.ended(turn, end, now())?
+            wrap_up(mut s.workspace, turn, end, change)?
             s.pass_on(config, mail, starts, server)
         }
     }

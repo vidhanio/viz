@@ -1,0 +1,37 @@
+namespace viz.screen
+
+priv fn past(id: i64, prompt: str) -> viz.protocol.PastTurn {
+    viz.protocol.PastTurn { entries: [], turn: viz.store.Turn {
+        id: viz.types.TurnId.new(id), prompt: prompt.clone(), source: .None, started_at: viz.types.Moment { ms: 0 },
+        ending: .Some(viz.store.Ending { how: .Completed, at: viz.types.Moment { ms: 1 } }),
+    } }
+}
+
+test "screen keeps a prompt that never arrived, even when an earlier one said the same" {
+    let s = Screen { dir: "/r", initial: false }
+    let t = viz.session.thread_for_tests(3)
+    s.model.threads.push(t.clone())
+    let _ = s.pick(t.id)
+    s.model.turns.push(past(1, "go on"))
+    s.editor.set_text("go on")
+    let request: viz.protocol.Request = .Send { thread: t.id, prompt: "go on", interrupt: false }
+    assert s.lost(request) is .Ask(.Threads)
+    let _ = s.accept(.Open { thread: t.id }, .Opened { thread: t.clone(), turns: [past(1, "go on")], questions: [] })
+    assert s.editor.text() == "go on" && s.toast is .Some(.Bad(_))
+    // It was only late.
+    let _ = s.receive(.Update(.Turn { thread: t.id, turn: past(2, "go on").turn }))
+    assert s.editor.is_empty() && s.toast is .None
+    // And what is written since is left alone.
+    s.editor.set_text("go on")
+    let _ = s.lost(request)
+    s.editor.set_text("something else")
+    let _ = s.receive(.Update(.Turn { thread: t.id, turn: past(3, "go on").turn }))
+    assert s.editor.text() == "something else"
+}
+
+test "screen comes back online with the daemon" {
+    let s = Screen { dir: "/r" }
+    let _ = s.receive(.Offline)
+    assert s.offline
+    assert s.receive(.Refresh) is .Ask(.Threads) && !s.offline
+}

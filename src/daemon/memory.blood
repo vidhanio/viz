@@ -70,9 +70,14 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
     }
     if !w.playing.is_empty() {
         let first = w.rng.below(w.playing.len())
-        for i in 0..w.playing.len() { w.play((first + i) % w.playing.len())? }
-        let time = std.sys.Clock.now()
-        w.playing.retain { p => p.turn.end(time) is .None }
+        let all = std.mem.take(mut w.playing)
+        let over: Vec<viz.types.TurnId> = []
+        for i in 0..all.len() {
+            let at = (first + i) % all.len()
+            if w.play(mut all[at])? { over.push(all[at].start.turn) }
+        }
+        all.retain { p => !over.contains(p.start.turn) }
+        w.playing = all
     }
     let updates = w.workspace.take_updates()
     if updates.is_empty() && w.playing.is_empty() {
@@ -84,24 +89,17 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
     .Some(updates)
 }
 
-/// Moves one turn along, as `play` in daemon.blood does with a real harness.
-priv fn World.play(mut w: World, i: u64) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error } {
-    let id = w.playing[i].start.turn
-    let time = std.sys.Clock.now()
-    for command in w.workspace.take_commands(id) { w.playing[i].turn.order(command, time) }
-    if w.playing[i].turn.end(time) is .None {
-        if w.playing[i].agent.exchange(mut w.playing[i].turn) is .Some(command) {
-            w.playing[i].agent.ran(shell(w.playing[i].start.spec.cwd, command))
-        }
-        for step in w.playing[i].turn.take_steps() {
-            let change: Option<viz.change.Change> = if step is .Wrote(_) { w.playing[i].trail.changed() } else { .None }
-            w.workspace.follow(id, step, change)?
-        }
-    }
-    if w.playing[i].turn.end(time) is .Some(end) {
-        if w.playing[i].trail.changed() is .Some(change) { w.workspace.changed(id, .None, change)? }
-        w.workspace.ended(id, end, now())?
-    }
+/// Moves one turn along. True once it is over.
+priv fn World.play(mut w: World, mut p: Playing) -> bool
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
+{
+    let id = p.start.turn
+    let end = beat(mut p.turn, mut p.trail, w.workspace.take_commands(id),
+        { mut t => if p.agent.exchange(mut t) is .Some(command) { p.agent.ran(shell(p.start.spec.cwd, command)) } },
+        { step, change => w.workspace.follow(id, step, change)? })
+    let .Some(how) = end else { return false }
+    wrap_up(mut w.workspace, id, how, p.trail.changed())?
+    true
 }
 
 /// Just enough of a shell for an agent to change files.

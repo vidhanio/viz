@@ -54,8 +54,11 @@ pub layer Fate.Seeded(seed: u64): Fate {
     fn struck() -> bool { rolls.with { mut d => d.struck } }
 }
 
-/// The error a service fails with when it is made to.
-pub trait Broken { fn broken(call: str) -> Self }
+/// The errors a service fails with when it is made to: before the call was made, and after, with only its answer lost.
+pub trait Broken {
+    fn broken(call: str) -> Self
+    fn lost(call: str) -> Self
+}
 
 /// Calls that can't fail are passed on as they are.
 @deriver(viz.fault.derive_faulty, outputs: ["layer {T}.Faulty"], uses: [viz.fault.Fate, viz.fault.Broken])

@@ -21,8 +21,8 @@ priv fn faulty(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refus
         if op.sig.fails.len() == 1 {
             let name = "${info.name}.${op.sig.name}"
             let error = std.meta.push_ty(mut b, .Named { def: op.sig.fails[0], args: [] })
-            let first = strike(mut b, fate, "before", broken, error, name)
-            let last = strike(mut b, fate, "after", broken, error, name)
+            let first = strike(mut b, fate, "before", broken, "broken", error, name)
+            let last = strike(mut b, fate, "after", broken, "lost", error, name)
             let answer = std.meta.push_expr(mut b, .Propagate { value: real })
             let given = std.meta.local(mut b, "answer")
             let rest = std.meta.push_expr(mut b, .Block { stmts: [last], has_tail: true, tail: given })
@@ -35,12 +35,12 @@ priv fn faulty(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refus
     std.meta.items(b, [.Layer { name: "${info.name}.Faulty", params: [], needs, ops: bodies }])
 }
 
-/// `if Fate.<when>(name) { fail Broken.broken<Error>(name) }`
-priv fn strike(mut b: std.meta.Builder, fate: std.meta.Def, when: str, broken: std.meta.Def, error: std.meta.Ty, name: str) -> std.meta.Expr {
+/// `if Fate.<when>(name) { fail Broken.<how><Error>(name) }`
+priv fn strike(mut b: std.meta.Builder, fate: std.meta.Def, when: str, broken: std.meta.Def, how: str, error: std.meta.Ty, name: str) -> std.meta.Expr {
     let asked = std.meta.CallArg { convention: .Read, value: std.meta.str_lit(mut b, name) }
     let cond = std.meta.push_expr(mut b, .Call { callee: fate, type_args: [], has_member: true, member: when.clone(), args: [asked] })
     let told = std.meta.CallArg { convention: .Read, value: std.meta.str_lit(mut b, name) }
-    let value = std.meta.trait_call_typed(mut b, broken, "broken", [error], [told])
+    let value = std.meta.trait_call_typed(mut b, broken, how, [error], [told])
     let then_branch = std.meta.push_expr(mut b, .Fail { value })
     let else_branch = std.meta.unit(mut b)
     std.meta.push_expr(mut b, .If { cond, then_branch, else_branch })

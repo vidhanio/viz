@@ -50,7 +50,7 @@ pub fn open(dir: str, theme: str) -> u8
                         let _ = changes.send(s.model.attention())
                         next })
                 if !std.mem.replace(mut s.editing, false) { break }
-                if Tty.edit(s.editor.text()) is .Some(text) { s.editor.set_text(text) } else { s.toast = .Some(.Bad(r#"The editor failed. Check $EDITOR"#)) }
+                write_outside(mut s)
             }
             messages.close()
             changes.close()
@@ -59,6 +59,11 @@ pub fn open(dir: str, theme: str) -> u8
         }
         if result == 0 { 0u8 } else { 1u8 }
     }
+}
+
+/// Hands the prompt to the owner's editor and takes back what they made of it.
+fn write_outside(mut s: Screen) needs { Tty } {
+    if Tty.edit(s.editor.text()) is .Some(text) { s.editor.set_text(text) } else { s.toast = .Some(.Bad(r#"The editor failed. Check $EDITOR"#)) }
 }
 
 /// A screen that knows which harnesses there are.
@@ -71,22 +76,33 @@ fn begin(dir: str) -> Screen needs { viz.client.Daemon } fails { viz.client.Erro
     s
 }
 
+/// Passes on news for as long as the screen is open. A daemon that went away may come back.
 priv fn follow(messages: std.sync.Channel<Msg>, waker: terminal.Waker)
-    needs { terminal.TermWakeSys, viz.client.Daemon }
+    needs { terminal.TermWakeSys, std.sys.Clock, viz.client.Daemon }
 {
-    viz.client.Daemon.listen() { news =>
-        let next: Msg = match news {
-            .Behind => .Refresh
-            .Changed(update) => .Update(update.clone())
+    while !std.tasks.scope_cancelled() {
+        try {
+            viz.client.Daemon.listen() { news =>
+                let _ = messages.send(news_for_screen(news))
+                let _ = waker.wake()
+                true
+            }?
+        } catch {
+            viz.client.Error.Down | viz.client.Error.Lost | viz.client.Error.Confused => {
+                let _ = messages.send(.Offline)
+                let _ = waker.wake()
+            }
         }
-        let _ = messages.send(next)
-        let _ = waker.wake()
-        true
-    } catch {
-        viz.client.Error.Down | viz.client.Error.Confused { .. } => {
-            let _ = messages.send(.Offline)
-            let _ = waker.wake()
-        }
+        std.sys.Clock.sleep(RECONNECT)
+    }
+}
+
+priv const RECONNECT: std.time.Duration = std.time.seconds(1)
+
+fn news_for_screen(news: viz.client.News) -> Msg {
+    match news {
+        .Behind => .Refresh
+        .Changed(update) => .Update(update.clone())
     }
 }
 
@@ -109,11 +125,13 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
                 return .Redraw
             }
             .Ask(request) => {
-                let reply = viz.client.Daemon.ask(request) catch {
-                    viz.client.Error.Down => .Refused { why: "Daemon offline" }
-                    viz.client.Error.Confused { why } => .Refused { why: why.clone() }
+                let reply = try viz.client.Daemon.ask(request)
+                next = match reply {
+                    .Ok(answer) => s.accept(request, answer)
+                    .Err(.Lost) => s.lost(request)
+                    .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" })
+                    .Err(.Confused { why }) => s.accept(request, .Refused { why: why.clone() })
                 }
-                next = s.accept(request, reply)
             }
         }
     }

@@ -27,6 +27,7 @@ pub enum Error {
 
 impl viz.fault.Broken for Error {
     fn broken(call: str) -> Self { .Git { stderr: "$call was made to fail" } }
+    fn lost(call: str) -> Self { .Git { stderr: "$call was made to fail" } }
 }
 
 pub fn Error.message(e: Error) -> str {

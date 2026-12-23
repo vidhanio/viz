@@ -46,6 +46,7 @@ struct Screen {
     /// What can be chosen, as last asked.
     offered: Vec<viz.settings.Setting> = []
     wanted: Option<Wanted> = .None
+    unsure: Option<Unsure> = .None
     armed: Option<Armed> = .None
     /// Set while the owner writes in their editor and the terminal isn't ours.
     editing: bool = false
@@ -87,11 +88,11 @@ struct Screen {
 fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
     match msg {
         .Offline => { s.offline = true; .Draw }
-        .Refresh => .Ask(.Threads)
+        .Refresh => { s.offline = false; .Ask(.Threads) }
         .Update(update) => match s.model.update(update) {
             .None => .None
             .Threads => .Draw
-            .Conversation => { s.timeline.dirty = true; s.sync_question(); .Draw }
+            .Conversation => { s.timeline.dirty = true; s.sync_question(); s.find_prompt(); .Draw }
             .Reload => .Ask(.Threads)
             .Reopen(id) => .Ask(.Open { thread: id })
         }
@@ -115,6 +116,7 @@ fn Screen.reset_view(mut s: Screen) {
     s.recalled = .None
     s.asking = .None
     s.held = .None
+    s.unsure = .None
     s.toast = .None
     s.timeline = Timeline {}
 }
@@ -135,6 +137,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Refused { why } => { s.toast = .Some(.Bad(why.clone())); return .Draw }
         .Threads { threads } => {
             s.model.replace_threads(threads)
+            if s.unsure is .Some(.Thread { .. }) && s.find_thread() is .Some(thread) { return s.accept(request, .Created { thread }) }
             if s.initial || s.model.active is .Some && s.model.current() is .None {
                 s.initial = false
                 if s.model.threads.is_empty() { return s.new_chat() }
@@ -146,6 +149,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Opened { thread, turns, questions } => {
             s.model.opened(thread, turns, questions)
             s.sync_question()
+            s.find_prompt()
             s.timeline = Timeline {}
         }
         .Created { thread } => {

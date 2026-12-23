@@ -49,3 +49,14 @@ priv fn edited(text: str) -> str needs { std.sys.Process } fails { std.sys.IoErr
     // Editors end the last line, which isn't part of the prompt.
     if after.ends_with("\n") && !text.ends_with("\n") { after[0..after.len() - 1].clone() } else { after }
 }
+
+/// A clipboard in memory, for tests. The editor adds `pen` to what it is given, and fails with nothing to add.
+pub layer Tty.Memory(pen: str): Tty {
+    let board: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    defer wipe(move board)
+    fn edit(text: str) -> Option<str> { if pen.is_empty() { .None } else { .Some("$text$pen") } }
+    fn copy(text: str) -> bool { board.with { mut b => b = text.clone() }; true }
+    fn paste() -> Option<str> { board.with { mut b => .Some(b.clone()) } }
+}
+
+priv fn wipe(move board: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move board) }

@@ -28,6 +28,7 @@ priv fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
         try { viz.command.run(typed, viz.command.Here { dir: "/repo", thread })? } catch {
             viz.command.Refused { why } => return "viz: $why"
             viz.client.Error.Down => return "viz: down"
+            viz.client.Error.Lost => return "viz: lost"
             viz.client.Error.Confused { why } => return "viz: $why"
             std.sys.IoError { path, .. } => return "viz: $path"
         }
@@ -283,6 +284,30 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
             settle()
             assert statuses(ids[0])? == "interrupted completed"
             assert sh("show ${ids[12]}")?.contains("from keeper") && sh("search quartz")?.contains("quartz delivery")
+        }
+    }
+}
+
+test "what happens to files after a turn's last word is still its doing" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"),
+    } {
+        let config = settings()?
+        provide { InMemory(config, seed) } {
+            let id = sh("new t")?
+            let _ = sh("send $id hang")?
+            settle()
+            std.sys.write_text("/repo/late", "hi\n")?
+            let _ = sh("stop $id")?
+            settle()
+            let recorded: Vec<str> = []
+            if viz.client.Daemon.ask(.Open { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?) })? is .Opened { turns, .. } {
+                for entry in turns[0].entries { if entry is .Changed { change } { for file in change.files { recorded.push(file.path.clone()) } } }
+            }
+            assert recorded == ["late"]
+            assert sh("undo $id")?.contains("late") && !std.sys.Fs.exists("/repo/late")?
         }
     }
 }
