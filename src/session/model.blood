@@ -75,6 +75,12 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
             }
             return .Reopen(thread)
         }
+        .Grew { thread, turn, place, from, more } if s.active == .Some(thread) => {
+            for past in mut s.turns {
+                if past.turn.id == turn { return if place < past.entries.len() && past.entries[place].grow(from, more) { .Conversation } else { .Reopen(thread) } }
+            }
+            return .Reopen(thread)
+        }
         _ => return .None
     }
     .Conversation

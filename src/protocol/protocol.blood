@@ -84,6 +84,8 @@ pub enum Update {
     Rewound { thread: viz.types.ThreadId }
     /// The entry at `place` in the turn is now this.
     Entry { thread: viz.types.ThreadId, turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry }
+    /// The words at `place` go on with `more`, which begins `from` bytes in.
+    Grew { thread: viz.types.ThreadId, turn: viz.types.TurnId, place: u64, from: u64, more: str }
     Questions { thread: viz.types.ThreadId, questions: Vec<Question> }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
 }

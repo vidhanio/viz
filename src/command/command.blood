@@ -10,7 +10,11 @@ pub fn run(typed: Cli, here: Here)
     needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
     match typed {
-        .Wait { thread } => wait(thread)?
+        .Wait { brief, thread } => {
+            let reply = wait(thread)?
+            for line in if brief { brief_lines(reply)? } else { lines(reply)? } { print(line)? }
+        }
+        .Show { brief: true, thread } => for line in brief_lines(viz.client.Daemon.ask(.Open { thread })?)? { print(line)? }
         .Watch => watch()?
         _ => {
             let .Some(request) = typed.request(here)? else { return }
@@ -24,7 +28,7 @@ pub fn run(typed: Cli, here: Here)
 pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
     match reply {
         .Threads { threads } =>
-            ["${t.id}\t${if t.status is .Some(status) { "$status" } else { "new" }}\t${t.harness}\t${t.title}" for t in threads]
+            ["${t.id}\t${if t.status is .Some(status) { "$status" } else { "new" }}\t${t.harness}\t${t.title}\t${if t.parent is .Some(id) { "$id" } else { "-" }}\t${std.text.join([s.name.clone() for s in t.settings.all], " · ")}" for t in threads]
         .Created { thread } => ["$thread"]
         .Settings { harness, settings } => {
             if settings.is_empty() { fail Refused { why: "$harness hasn't said what it offers; it does when it first runs" } }
@@ -51,9 +55,9 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
     }
 }
 
-/// Waits until the thread needs something: its turn has ended, or it asked a question. Prints that turn.
-priv fn wait(thread: viz.types.ThreadId)
-    needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
+/// Waits until the thread needs something: its turn has ended, or it asked a question. Returns that turn.
+priv fn wait(thread: viz.types.ThreadId) -> viz.protocol.Reply
+    needs { viz.client.Daemon } fails { viz.client.Error }
 {
     let seen: std.Result<viz.protocol.Reply, viz.client.Error> = .Err(.Down)
     viz.client.Daemon.listen() { news =>
@@ -71,7 +75,41 @@ priv fn wait(thread: viz.types.ThreadId)
         if last.len() > 1 { last = [last[last.len() - 1].clone()] }
         reply = .Opened { thread: t.clone(), turns: last, questions: questions.clone() }
     }
-    for line in lines(reply)? { print(line)? }
+    reply
+}
+
+/// What someone checking on a thread wants: how its last turn is doing, what it said last, and what it asks.
+fn brief_lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { Refused } {
+    match reply {
+        .Refused { why } => fail Refused { why: why.clone() }
+        .Opened { turns, questions, .. } => {
+            let out: Vec<str> = if turns.is_empty() { ["nothing yet"] } else { [brief(turns[turns.len() - 1], viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })] }
+            for question in questions { out.push(question_text(question)) }
+            out
+        }
+        _ => []
+    }
+}
+
+/// A turn as how it is doing, then its last words.
+fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
+    let calls = 0u64
+    let doing = ""
+    let words = ""
+    for entry in past.entries {
+        match entry {
+            .Tool { title, status, .. } => { calls += 1; doing = if status is .Completed | .Failed { "" } else { viz.transcript.short_title(title) } }
+            .Text { text } => { words = std.text.trim(text); doing = "" }
+            _ => {}
+        }
+    }
+    let until = if past.turn.ending is .Some(ending) { ending.at } else { now }
+    let seconds = std.num.max(0i64, until.ms - past.turn.started_at.ms) / 1000
+    let took = if seconds < 60 { "${seconds}s" } else { "${seconds / 60}m ${seconds % 60}s" }
+    let why = if past.turn.ending is .Some(viz.store.Ending { how: .Failed { error }, .. }) { ": $error" } else { "" }
+    let now_doing = if doing.is_empty() { "" } else { " · $doing" }
+    let head = "*${past.turn.status()}$why · $took · $calls ${if calls == 1 { "tool" } else { "tools" }}$now_doing*"
+    if words.is_empty() { head } else { "$head\n\n$words" }
 }
 
 /// Whether the thread may have stopped working because of `news`.
@@ -130,9 +168,14 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
         parts.push(match entry {
             .Usage { .. } => continue
             .Text { text } => text.clone()
-            .Thought { text } => "*${text}*"
+            .Thought { text } => {
+                let shown = ["*${std.text.trim(line)}*" for line in std.text.split(text, "\n") if !std.text.trim(line).is_empty()]
+                if shown.is_empty() { continue }
+                std.text.join(shown, "\n")
+            }
             .Tool { title, status, changes, .. } => {
                 let files = viz.change.files_of(changes)
+                let title = viz.transcript.short_title(title)
                 if files.is_empty() { "- $title (${status.as_str()})" } else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
             }
             .Changed { change } => "- ${viz.change.describe(change.files)}"

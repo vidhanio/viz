@@ -98,7 +98,7 @@ test "everything said is stored once the turn ends, however it ended" {
     }
 }
 
-test "clients hear a streamed entry once per round, whole" {
+test "clients hear a streamed entry once per round, and then only what it added" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
@@ -106,6 +106,10 @@ test "clients hear a streamed entry once per round, whole" {
         for part in ["a", "b", "c"] { w.heard(turn, .Text(part.clone()))? }
         assert w.take_updates() == [.Entry { thread, turn, place: 0, entry: .Text { text: "abc" } }]
         assert w.take_updates().is_empty()
+        for part in ["d", "é"] { w.heard(turn, .Text(part.clone()))? }
+        assert w.take_updates() == [.Grew { thread, turn, place: 0, from: 3, more: "dé" }]
+        w.heard(turn, .Thought("hm"))?
+        assert w.take_updates() == [.Entry { thread, turn, place: 1, entry: .Thought { text: "hm" } }]
     }
 }
 

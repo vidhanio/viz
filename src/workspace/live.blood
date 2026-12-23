@@ -16,6 +16,8 @@ struct Live {
     unsaved: Option<u64>
     /// Entries changed since clients last heard.
     touched: Vec<u64>
+    /// The entry whose words clients have so far, and how many bytes of them.
+    told: (u64, u64)
     questions: Vec<Asked>
     /// Not yet passed to the harness.
     commands: Vec<viz.run.Command>

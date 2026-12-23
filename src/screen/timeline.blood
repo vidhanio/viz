@@ -93,7 +93,7 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
         .Changed { change } => t.change(change, details)
         .Tool { title, status, changes, .. } => {
             let mark = match status { .Completed => "✓", .Failed => "×", _ => "•" }
-            t.write("$mark  $title", if status is .Failed { .Bad } else { .Aside })
+            t.write("$mark  ${viz.transcript.short_title(title)}", if status is .Failed { .Bad } else { .Aside })
             for change in changes { t.change(change, details) }
         }
         .Plan { steps } => {
@@ -126,7 +126,7 @@ priv fn Fold.add(mut f: Fold, title: str, status: acp.ToolStatus, changes: Vec<v
     match status {
         .Failed => f.failed += 1
         .Completed => {}
-        _ => f.running = .Some(title.clone())
+        _ => f.running = .Some(viz.transcript.short_title(title))
     }
 }
 

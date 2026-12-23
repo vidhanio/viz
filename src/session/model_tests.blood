@@ -81,6 +81,12 @@ test "session ignores another thread's updates and late snapshots, reopens after
         assert s.update(.Entry { thread: a.id, turn: id, place: 0, entry: entry.clone() }) == .Conversation
     }
     assert s.turns[0].entries == [entry]
+    // A snapshot can be ahead of what is still on its way.
+    for (from, more, whole) in [(6u64, " is", "answer is"), (6, " is", "answer is"), (0, "answer", "answer is"), (7, "is 4", "answer is 4")] {
+        assert s.update(.Grew { thread: a.id, turn: id, place: 0, from, more: more.clone() }) == .Conversation
+        assert s.turns[0].entries == [viz.transcript.Entry.Text { text: whole.clone() }]
+    }
+    assert s.update(.Grew { thread: a.id, turn: id, place: 0, from: 99, more: "lost" }) == .Reopen(a.id)
     let usage = acp.Usage { size: 2000, used: 100, cost: .None }
     let _ = s.update(.Entry { thread: a.id, turn: id, place: 1, entry: .Usage { context: usage.clone() } })
     assert s.summary().usage == .Some(usage)

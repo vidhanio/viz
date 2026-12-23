@@ -12,3 +12,32 @@ test "a turn reads as the prompt, what was done, and how it ended" {
     })
     assert text == "> fix it\n> please\n\n*turn 1*\n\nOn it.\n\n- Read a.txt (completed)\n\n**Failed:** it crashed\n"
 }
+
+test "a glance at a turn says how it is doing and its last words" {
+    let turn = viz.store.Turn { id: viz.types.TurnId.new(1), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 1000 }, ending: .None }
+    let past = viz.protocol.PastTurn {
+        turn, entries: [
+            .Text { text: "Looking.\n" }, .Tool { id: acp.ToolCallId.new("1"), title: "File ../../../../a.txt", status: .Completed },
+            .Tool { id: acp.ToolCallId.new("2"), title: "cat <<E\n  one\nE", status: .InProgress },
+        ],
+    }
+    let now = viz.types.Moment { ms: 76_000 }
+    assert brief(past, now) == "*running · 1m 15s · 2 tools · cat <<E one E*\n\nLooking."
+    past.turn.ending = .Some(viz.store.Ending { how: .Completed, at: viz.types.Moment { ms: 5000 } })
+    past.entries.push(.Text { text: "Done." })
+    assert brief(past, now) == "*completed · 4s · 2 tools*\n\nDone."
+}
+
+test "a thought's blank lines don't turn into stray asterisks" {
+    let turn = viz.store.Turn { id: viz.types.TurnId.new(1), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 1 }, ending: .None }
+    let text = turn_text(viz.protocol.PastTurn { turn, entries: [.Thought { text: "\n" }, .Thought { text: "\none\n\ntwo\n" }] })
+    assert text == "> go\n\n*turn 1*\n\n*one*\n*two*\n\n*running*\n"
+}
+
+test "settings are listed for a thread by number or a harness by name" {
+    let here = Here { dir: "/r", thread: .None }
+    let of_agy = cli.parse<Cli>(["settings", "agy"])?.request(here)?
+    assert of_agy == .Some(.Settings { thread: .None, harness: .Some(viz.types.HarnessName.new("agy")) })
+    let of_five = cli.parse<Cli>(["settings", "5"])?.request(here)?
+    assert of_five == .Some(.Settings { thread: .Some(viz.types.ThreadId.new(5)), harness: .None })
+}

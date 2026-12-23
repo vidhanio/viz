@@ -1,15 +1,14 @@
 /// What can be typed after `viz`.
 namespace viz.command
 
-/// Keep coding agents running, and talk to them. VIZ_DIR is where viz keeps its database, socket,
-/// worktrees and config.toml. VIZ_CONFIG names another config file.
+/// Keep coding agents running, and talk to them.
 @derive(cli.Command)
 pub enum Cli {
     @cli.Command(help: "Open the terminal workspace")
     Tui
-    @cli.Command(help: "Serve clients until told to stop")
+    @cli.Command(help: "Serve clients until told to stop. VIZ_DIR holds the database, socket, worktrees and config.toml; VIZ_CONFIG names another config")
     Serve
-    @cli.Command(help: "List threads: id, status, harness and title")
+    @cli.Command(help: "List threads: id, status, harness, title, whose child it is and what its harness is set to")
     Threads
     @cli.Command(help: "Start a thread in the current directory, and print its id. An agent's threads are its children")
     New {
@@ -71,11 +70,13 @@ pub enum Cli {
     Settings {
         @cli.Command(value_name: "NAME", help: "The harness, instead of the thread's or the default")
         harness: Option<viz.types.HarnessName>
-        @cli.Command(positional: true, help: "The thread's id")
-        thread: Option<viz.types.ThreadId>
+        @cli.Command(positional: true, help: "A thread's id, or a harness")
+        of: Option<Whose>
     }
     @cli.Command(help: "Wait until a thread's turn ends or it asks a question, then print that turn")
     Wait {
+        @cli.Command(help: "Print only its last words, and how much it did")
+        brief: bool
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
@@ -90,6 +91,8 @@ pub enum Cli {
     }
     @cli.Command(help: "Print a thread")
     Show {
+        @cli.Command(help: "Print only its last turn's last words, and how much it did so far")
+        brief: bool
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
@@ -125,6 +128,18 @@ pub enum Cli {
     Discord { cmd: DiscordCommand }
     @cli.Command(help: "Print every change as it happens, as JSON")
     Watch
+}
+
+/// Whose settings to list. A harness can't be called a number.
+pub enum Whose { Thread(viz.types.ThreadId), Harness(viz.types.HarnessName) }
+
+impl cli.Value for Whose {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        if texts.len() == 1 && !texts[0].is_empty() && std.text.is_ascii_digit(texts[0].byte(0)) { return .Thread(cli.Value.read(move texts)?) }
+        .Harness(cli.Value.read(move texts)?)
+    }
+    fn choices() -> Vec<str> { [] }
 }
 
 @derive(cli.Command)
@@ -196,12 +211,19 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
             }
             .Set { thread, harness: harness.clone(), picks: chosen }
         }
-        .Settings { harness, thread } => .Settings { thread, harness: harness.clone() }
+        .Settings { harness, of } => match of {
+            .Some(.Thread(id)) => .Settings { thread: .Some(id), harness: harness.clone() }
+            .Some(.Harness(name)) => {
+                if harness is .Some { fail Refused { why: "name one harness, not two" } }
+                .Settings { thread: .None, harness: .Some(name.clone()) }
+            }
+            .None => .Settings { thread: .None, harness: harness.clone() }
+        }
         .Stop { thread } => .Stop { thread }
         .Undo { thread, from } => .Undo { thread, from }
         .Redo { thread } => .Redo { thread }
         .Answer { thread, question, answer } => .Answer { thread, question, answer: answer.clone() }
-        .Show { thread } => .Open { thread }
+        .Show { thread, .. } => .Open { thread }
         .Remind { thread, when, prompt } => .Remind {
             thread: thread ?? here.thread ?? fail Refused { why: "say which thread with --thread" }, when: when.clone(), prompt: prompt.clone(),
         }

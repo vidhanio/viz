@@ -57,3 +57,11 @@ test "an entry survives being stored as JSON" {
     assert encoded.contains("\"id\":\"1\"") && encoded.contains("\"status\":\"completed\"")
     assert std.json.decode<Entry>(encoded)? == entry
 }
+
+test "a tool's title fits on a line, without the climb out of its directory" {
+    assert short_title("File ../../../../../a/b.txt") == "File …/a/b.txt"
+    assert short_title("File ../a.txt") == "File ../a.txt"
+    assert short_title("cat <<E\n  x\nE") == "cat <<E x E"
+    let long = short_title(std.text.repeat("é", 200))
+    assert std.text.char_count(long) <= 161 && long.ends_with("…")
+}

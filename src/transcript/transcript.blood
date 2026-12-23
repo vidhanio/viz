@@ -18,6 +18,25 @@ pub enum Entry {
     Told { bot: viz.types.BotName, text: str }
 }
 
+/// A tool's title on one line. Harnesses put whole scripts in it, and paths that climb out of the directory step by step.
+pub fn short_title(title: str) -> str {
+    let line = std.text.join(std.text.split_whitespace(title), " ")
+    let out = ""
+    let from = 0u64
+    while from < line.len() {
+        let end = from
+        while line[end..].starts_with("../") { end += 3 }
+        if end - from > 3 { out.push("…/"); from = end; continue }
+        let next = std.text.find_from(line, "../", end) ?? line.len()
+        out.push(line[from..next])
+        from = next
+    }
+    if std.text.char_count(out) <= TITLE { return out }
+    "${out[0..std.text.floor_char_boundary(out, TITLE)]}…"
+}
+
+priv const TITLE: u64 = 160
+
 /// The words of an entry that search should find.
 pub fn Entry.words(entry: Entry) -> str {
     match entry {
@@ -94,19 +113,33 @@ priv fn Transcript.push(mut t: Transcript, move entry: Entry) -> u64 {
 
 /// Extends the last entry when it is the same kind of speech, otherwise starts a new one.
 priv fn Transcript.say(mut t: Transcript, move next: Entry) -> u64 {
-    if t.entries.len() > 0 {
-        let last = t.entries.len() - 1
-        let joined: Option<Entry> = match (t.entries[last], next) {
-            (.Text { text }, .Text { text: more }) => .Some(.Text { text: "$text$more" })
-            (.Thought { text }, .Thought { text: more }) => .Some(.Thought { text: "$text$more" })
-            _ => .None
-        }
-        if joined is .Some(entry) {
-            t.entries[last] = entry.clone()
-            return last
-        }
+    if t.entries.is_empty() { return t.push(next) }
+    let last = t.entries.len() - 1
+    let added = match next {
+        .Text { text } if t.entries[last] is .Text { .. } => text.clone()
+        .Thought { text } if t.entries[last] is .Thought { .. } => text.clone()
+        _ => return t.push(next)
     }
-    t.push(next)
+    let end = match t.entries[last] { .Text { text } | .Thought { text } => text.len(), _ => 0 }
+    let _ = t.entries[last].grow(end, added)
+    last
+}
+
+/// What an entry says, if it is speech and so can grow.
+pub fn Entry.spoken(e: Entry) -> str {
+    match e { .Text { text } | .Thought { text } => text.clone(), _ => "" }
+}
+
+/// Adds `more`, which begins `from` bytes into the entry's speech. What is there already isn't added twice. False if some of
+/// it is missing in between, or the entry isn't speech.
+pub fn Entry.grow(mut e: Entry, from: u64, more: str) -> bool {
+    let thinking = e is .Thought { .. }
+    if !thinking && !(e is .Text { .. }) { return false }
+    let text = match std.mem.replace(mut e, .Text { text: "" }) { .Text { text } | .Thought { text } => text, _ => "" }
+    let known = text.len()
+    if from <= known && from + more.len() > known { text.push(more[known - from..]) }
+    e = if thinking { .Thought { text } } else { .Text { text } }
+    from <= known
 }
 
 priv fn Transcript.update_tool(mut t: Transcript, id: acp.ToolCallId, title: str, status: acp.ToolStatus) -> u64 {
