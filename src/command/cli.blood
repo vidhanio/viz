@@ -180,7 +180,7 @@ pub struct Here {
 }
 
 /// What a command asks of the daemon. `None` for those that do more than ask once.
-fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
+pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
     .Some(match c {
         .Threads => .Threads
         .New { harness, model, effort, mode, branch, title } => .Create {

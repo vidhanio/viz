@@ -35,6 +35,9 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
   Omit the keys for the initial frame. Set `ANSI=1` to inspect colours and `THEME=FILE` to try a theme.toml. Run `tools/tui` to explore by hand.
   Standalone previews cache viz and the harness in `.blood/preview` by source and toolchain.
   `tools/tui --check` in the gate uses the fresh `BUILT=DIR` binaries instead.
+- `tools/gate --deep` also asks the real Discord if `~/.config/viz-test` holds `ava.token`, `ben.token` and `channel` (or
+  `DISCORD_TEST_DIR` names another place). It posts a few messages there. Otherwise it says `skip`.
+- A new test goes in Blood. Shell is only for what needs real processes, and then as short as it can be.
 - `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.
 - `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
@@ -56,8 +59,9 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 | `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first |
 | `tools/fake-agent` | The same script as a process, for `tools/e2e` |
+| `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots. `src/daemon/discord_tests.blood` shows how. `pkg/discord/contract_tests.blood` holds it and the real one to the same promises; extend that first |
 | `discord.Client.Memory` | REST calls against `http.StubRoute` values without a network, token or clock |
-| `tools/fake-discord` | A Discord on localhost for any number of bots; `curl` speaks as a person. `tools/e2e-discord` shows how |
+| `tools/fake-discord` | A Discord on localhost, only for `tools/e2e-discord`: logging in and reconnecting over real sockets |
 | `std.sim`, `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, `sql.sqlite.Memory`, `std.sys.Dns.Memory`, `*.Test`, `*.Fixed` | Clock, scheduler, files, database, names, processes, environment |
 
 A failing seed prints a `blood test --replay` line that repeats it exactly.

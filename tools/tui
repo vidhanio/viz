@@ -112,31 +112,11 @@ expect 'work in progress'
 # The editor gets the terminal, and the prompt comes back changed.
 keys C-u 'draft' C-x e
 expect 'draft, edited'
-# Shift+Tab moves to the next mode, Ctrl+T to the next effort.
-# A model is picked from what the harness offers, and shows under the prompt.
-keys C-u '/model' Enter
-expect 'Choose model'
-keys Down Enter
-expect 'Large · Low · script'
-keys C-t
-expect 'Large · High · script'
-keys BTab
-expect 'Plan  Large'
-keys BTab
-expect 'Build  Large'
-# A permission is granted without asking. A form is walked with the keyboard.
-keys C-u 'choose' Enter
-expect 'selected'
-keys 'survey' Enter
-expect '1 of 4'
-keys Down Enter
-expect '2 of 4'
-keys Space Enter
-expect '3 of 4'
-keys 'notes' Enter
-expect '4 of 4'
-keys Enter
-expect 'postgres'
+# A question, which Herdr hears of too.
+keys C-u 'ask' Enter
+expect 'Which colour?'
+keys 'teal' Enter
+expect '"color":"teal"'
 keys C-w
 expect "#$root"
 ./viz send "$root" 'update from elsewhere'
@@ -151,13 +131,6 @@ if frame | grep -q 'Session'; then echo "sidebars still visible"; exit 1; fi
 keys C-r
 expect 'Session'
 keys C-r
-keys C-n 'first prompt' Enter
-expect 'echo: first prompt'
-keys 'keep this draft' C-p 'rename' Enter
-expect 'New title'
-keys 'Fresh tab' Enter
-expect 'Fresh tab'
-expect 'keep this draft'
 # What a script did to files shows under the tool that ran it.
 keys C-u C-x l 'Review' Enter
 expect '1 + port = 8080'

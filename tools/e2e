@@ -57,16 +57,14 @@ check "a turn completes"                         is completed statuses "$a"
 check "its harness is gone"                      is 0 harnesses
 send "$a" "wait-cancel" >/dev/null
 check "a second turn runs"                       is "completed running" statuses "$a"
-send "$a" "after" true >/dev/null
-check "interrupting cancels, then runs"          is "completed cancelled completed" statuses "$a"
+"$viz" stop "$a"
+check "stopping ends it"                         is "completed cancelled" statuses "$a"
 git init -q "$dir/repo"; p=$(cd "$dir/repo" && "$viz" new files)
 changes() { open "$1" | jq -c '[.turns[].entries[].changes[]?.files[] | [.path, .added, .removed]]'; }
 send "$p" "run printf '1\n2\n' > made" >/dev/null
 check "a script's edits are seen"                is '[["made",2,0]]' changes "$p"
 send "$p" "run $viz new helper" >/dev/null
 check "an agent's command starts its child"      is "$p" sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"threads\"}' http://viz/ask | jq '.threads[] | select(.title == \"helper\").parent'"
-b=$(create); send "$b" crash >/dev/null
-check "a crashed harness fails its turn"         is failed statuses "$b"
 check "a bad request is refused, not fatal"      is 422 curl -s -o /dev/null -w '%{http_code}' --unix-socket "$dir/viz.sock" -d '{"do":"dance"}' http://viz/ask
 check "a second daemon won't start"              is 1 sh -c "'$viz' serve >/dev/null 2>&1; echo \$?"
 check "watching prints every change"             has '"changed":"entry"' cat "$dir/watched"

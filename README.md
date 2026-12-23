@@ -192,5 +192,5 @@ or set `ANSI=1` for colour. `tools/tui --check` exercises the real terminal in a
 
 Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers, more seeds, crash tests and
 cancellation stress. `tools/e2e-discord` starts a local Discord, a real daemon and two scripted agents.
-It needs no credentials. The [Discord library](pkg/discord/README.md) also provides an in-memory client.
+It needs no credentials. `tools/gate --deep` also asks the real Discord if you give it two test bots; see `AGENTS.md`. The [Discord library](pkg/discord/README.md) also provides an in-memory client.
 `tools/deepseek /absolute/path/to/viz` uses two paid DeepSeek turns to check session resume across a daemon restart.

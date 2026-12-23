@@ -7,6 +7,7 @@ pub struct Scripted {
     priv unread: std.bytes.Bytes
     priv arriving: std.bytes.Bytes
     priv gone: bool
+    priv wanted: Option<str> = .None
     priv rng: std.rand.Rng
 }
 
@@ -16,18 +17,20 @@ pub fn Scripted.new(seed: u64) -> Scripted {
     }
 }
 
-/// What `Process.exchange` does with a real harness. Returns a command the agent wants run, for `ran` to answer.
-pub fn Scripted.exchange(mut a: Scripted, mut turn: Turn) -> Option<str> {
-    let wanted = a.take(turn.take_output())
+/// What `Process.exchange` does with a real harness.
+pub fn Scripted.exchange(mut a: Scripted, mut turn: Turn) {
+    a.take(turn.take_output())
     if a.arriving.len() == 0 {
         if a.gone { turn.hung_up() }
-        return wanted
+        return
     }
     let size = a.rng.below(a.arriving.len() + 1)
     turn.receive(a.arriving.view_range(0, size))
     a.arriving.consume(size)
-    wanted
 }
+
+/// The command the agent wants run, once. `ran` answers it.
+pub fn Scripted.take_command(mut a: Scripted) -> Option<str> { std.mem.replace(mut a.wanted, .None) }
 
 /// Tells the agent what its command printed.
 pub fn Scripted.ran(mut a: Scripted, printed: str) {
@@ -35,19 +38,17 @@ pub fn Scripted.ran(mut a: Scripted, printed: str) {
     a.arriving.push_bytes(a.script.take_output().view_of())
 }
 
-priv fn Scripted.take(mut a: Scripted, bytes: std.bytes.Bytes) -> Option<str> {
+priv fn Scripted.take(mut a: Scripted, bytes: std.bytes.Bytes) {
     a.unread.push_bytes(bytes.view_of())
-    let wanted: Option<str> = .None
     let at: u64 = 0
     while !a.gone && line_end(a.unread, at) is .Some(end) {
         match a.script.receive(a.unread.view_range(at, end)) {
             .Exit => a.gone = true
-            .Run { command } => wanted = .Some(command.clone())
+            .Run { command } => a.wanted = .Some(command.clone())
             .Nothing => {}
         }
         at = end + 1
     }
     a.unread.consume(at)
     a.arriving.push_bytes(a.script.take_output().view_of())
-    wanted
 }

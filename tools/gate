@@ -55,6 +55,10 @@ if [ "${1:-}" = --deep ]; then
   background seeds blood test --seeds 50
   background crash tools/crash
   background cancels tools/cancels
+  # Two test bots and a channel, if the owner set them up. See `pkg/discord/contract_tests.blood`.
+  real=${DISCORD_TEST_DIR:-$HOME/.config/viz-test}
+  if [ -f "$real/channel" ]; then DISCORD_TEST_DIR=$real background live blood test -k "the real Discord keeps"
+  else echo "skip  live     no test bots in $real, so the real Discord wasn't asked"; fi
   together
 fi
 exit $failed

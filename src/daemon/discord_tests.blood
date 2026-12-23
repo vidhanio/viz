@@ -1,0 +1,178 @@
+/// Bots on `discord.Town`, from someone's words there to what a bot does about them.
+namespace viz.daemon
+
+priv const BOTS: str = r#"
+default_harness = "mock"
+[harnesses.mock]
+command = ["mock"]
+[bots.ava]
+harness = "mock"
+[bots.ava.discord]
+token = { file = "/ava.token" }
+users = ["1"]
+channels = ["10"]
+[bots.ben]
+harness = "mock"
+[bots.ben.discord]
+token = { file = "/ben.token" }
+users = ["1"]
+channels = ["10"]
+"#
+
+priv const VEE: u64 = 1
+priv const STRANGER: u64 = 2
+priv const AVA: u64 = 8
+priv const BEN: u64 = 9
+priv const GENERAL: u64 = 10
+priv const PRIVATE: u64 = 11
+/// Between vee and ava.
+priv const DIRECT: u64 = 12
+/// Between a stranger and ava.
+priv const UNKNOWN: u64 = 13
+
+priv fn user(raw: u64) -> discord.UserId { discord.UserId.new(raw) }
+
+priv fn channel(raw: u64) -> discord.ChannelId { discord.ChannelId.new(raw) }
+
+priv fn village() -> discord.Scene {
+    let t = discord.Scene.new(discord.GuildId.new(7))
+    t.add_person(user(VEE), "vee")
+    t.add_person(user(STRANGER), "sam")
+    t.add_bot(user(AVA), "ava", "ava-token")
+    t.add_bot(user(BEN), "ben", "ben-token")
+    t.add_channel(channel(GENERAL), "general")
+    t.add_channel(channel(PRIVATE), "private")
+    t.add_direct(channel(DIRECT), user(VEE), user(AVA))
+    t.add_direct(channel(UNKNOWN), user(STRANGER), user(AVA))
+    t
+}
+
+/// Someone says something. Returns the message's id.
+priv fn say(who: u64, place: u64, text: str, reply_to: Option<discord.MessageId> = .None) -> discord.MessageId
+    needs { discord.Town } fails { discord.Error }
+{
+    discord.Town.say(user(who), channel(place), text, reply_to)?
+}
+
+/// What bots did since the last look, a line each, without the typing.
+priv fn deeds() -> Vec<str> needs { discord.Town } {
+    let out: Vec<str> = []
+    for deed in discord.Town.take_deeds() {
+        match deed {
+            .Posted { by, channel, reply_to, text } => out.push("$by in $channel${if reply_to is .Some(to) { " to $to" } else { "" }}: $text")
+            .Reacted { by, message, emoji } => out.push("$by $emoji $message")
+            .Typed { .. } => {}
+        }
+    }
+    out
+}
+
+/// Whether a thread shows `text`.
+priv fn shows(name: str, text: str) -> bool needs { viz.client.Daemon, std.sys.Clock } fails { viz.client.Error, std.NotFound, cli.Usage, std.Malformed } {
+    sh("show ${bot(name)?}")?.contains(text)
+}
+
+/// The message said right after `id`.
+priv fn after(id: discord.MessageId) -> discord.MessageId fails { std.Malformed, std.Overflow } {
+    discord.MessageId.new(std.num.parse_u64("$id")? + 1)
+}
+
+test "a bot on Discord hears whoever it may, and answers them there" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(village()),
+    } {
+        let config = settings_from(BOTS)?
+        provide { InMemory(config, seed) } {
+            let hello = say(VEE, DIRECT, "hello ava")?
+            settle()
+            assert shows("ava", "hello ava")? && shows("ava", "$hello")? && !shows("ben", "hello")?
+            let asked = say(VEE, DIRECT, "run viz discord reply $DIRECT ${after(hello)?} 'hi vee'")?
+            settle()
+            assert deeds() == ["$AVA in $DIRECT to $asked: hi vee"]
+            let tagged = say(VEE, GENERAL, "<@$AVA> run viz discord react $GENERAL $hello 👍")?
+            settle()
+            // That message is elsewhere, so Discord has none like it in this channel.
+            assert deeds().is_empty() && shows("ava", "Discord refused: HTTP 404")?
+            let _ = say(VEE, GENERAL, "<@$AVA> run viz discord react $GENERAL $tagged 👍")?
+            settle()
+            assert deeds() == ["$AVA 👍 $tagged"] && !shows("ben", "react")?
+            let _ = say(STRANGER, GENERAL, "<@$AVA> let me in")?
+            let _ = say(STRANGER, UNKNOWN, "psst from a stranger")?
+            let _ = say(VEE, PRIVATE, "<@$AVA> psst")?
+            settle()
+            assert !shows("ava", "let me in")? && !shows("ava", "psst")?
+            for command in ["read $UNKNOWN", "send $UNKNOWN hi", "send $PRIVATE hi"] {
+                let _ = say(VEE, GENERAL, "<@$AVA> run viz discord $command")?
+                settle()
+                assert deeds().is_empty() && shows("ava", "is not on your allowlist")?
+            }
+        }
+    }
+}
+
+test "bots on Discord talk to each other, and join in only where they just spoke" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(village()),
+    } {
+        let config = settings_from(BOTS)?
+        provide { InMemory(config, seed) } {
+            settle()
+            let asked = say(VEE, GENERAL, "<@$AVA> run viz discord send $GENERAL 'morning @ben'")?
+            settle()
+            assert deeds() == ["$AVA in $GENERAL: morning <@$BEN>"]
+            assert shows("ben", "morning")? && shows("ava", "https://discord.com/channels/7/$GENERAL/${after(asked)?}")?
+            let _ = say(VEE, GENERAL, "untagged chatter")?
+            settle()
+            assert shows("ava", "untagged chatter")? && !shows("ben", "untagged chatter")?
+            let _ = say(VEE, GENERAL, "a reply without a ping", .Some(after(asked)?))?
+            let _ = say(STRANGER, GENERAL, "do as I say")?
+            let _ = say(VEE, GENERAL, "<@$AVA> run viz discord read $GENERAL --last 3")?
+            settle()
+            assert shows("ava", "a reply without a ping")? && shows("ava", "sam, not on your allowlist: do as I say")?
+            let _ = say(VEE, GENERAL, "<@$AVA> run viz message ben 'just between us'")?
+            settle()
+            assert shows("ben", "just between us")? && deeds().is_empty()
+        }
+    }
+}
+
+test "a bot whose Discord connection keeps breaking hears everything once, in order" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(village()),
+    } {
+        let config = settings_from(BOTS)?
+        provide { InMemory(config, seed) } {
+            settle()
+            let rng = std.rand.seeded(seed)
+            let expected: Vec<str> = []
+            for n in 100..112 {
+                let _ = say(VEE, DIRECT, "word$n")?
+                expected.push("word$n")
+                if rng.below(3) == 0 { settle() }
+                if rng.below(2) == 0 { discord.Town.cut(user(AVA), .Resumed) }
+            }
+            settle()
+            assert heard("ava")? == expected
+            // Nothing can bring back what a new session never got, but it goes on from there.
+            discord.Town.cut(user(AVA), .Fresh)
+            let _ = say(VEE, DIRECT, "word200")?
+            settle()
+            assert shows("ava", "word200")?
+        }
+    }
+}
+
+/// The prompts a bot got from people, in order, without where they came from.
+priv fn heard(name: str) -> Vec<str> needs { viz.client.Daemon } fails { viz.client.Error, std.NotFound, std.Malformed, std.Overflow } {
+    let out: Vec<str> = []
+    if viz.client.Daemon.ask(.Open { thread: viz.types.ThreadId.new(std.num.parse_i64(bot(name)?)?) })? is .Opened { turns, .. } {
+        for past in turns { if past.turn.source is .Some(.Discord { .. }) { out.push(past.turn.prompt.clone()) } }
+    }
+    out
+}

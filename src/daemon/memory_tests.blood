@@ -13,14 +13,17 @@ schedule = [{ name = "tidy", cron = "0 3 * * *", prompt = "tidy up" }]
 harness = "mock"
 "#
 
-priv fn settings() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+priv fn settings() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } { settings_from(CONFIG)? }
+
+fn settings_from(text: str) -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
     std.sys.Fs.make_dir_all("/repo/.git")?
-    std.sys.write_text("/config.toml", CONFIG)?
+    std.sys.write_text("/config.toml", text)?
+    for name in ["ava", "ben"] { std.sys.write_text("/$name.token", "$name-token")? }
     viz.config.load("/config.toml", "/")?
 }
 
 /// Types `viz` and `line` in `/repo`, and returns what it printed, or its complaint.
-priv fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
+fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
     needs { viz.client.Daemon, std.sys.Clock } fails { cli.Usage, std.Malformed }
 {
     let typed = cli.parse<viz.command.Cli>(words(line))?
@@ -36,17 +39,6 @@ priv fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
     }
 }
 
-/// Splits a command line at its spaces, but not inside single quotes.
-priv fn words(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let quoted = false
-    for part in std.text.split(line, "'") {
-        if quoted { out.push(part.clone()) } else { for word in std.text.split(part, " ") { if !word.is_empty() { out.push(word.clone()) } } }
-        quoted = !quoted
-    }
-    out
-}
-
 /// How each of a thread's turns went.
 priv fn statuses(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
     match viz.client.Daemon.ask(.Open { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?) })? {
@@ -56,7 +48,7 @@ priv fn statuses(id: str) -> str needs { viz.client.Daemon } fails { viz.client.
 }
 
 /// The thread of the bot called `name`.
-priv fn bot(name: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.NotFound } {
+fn bot(name: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.NotFound } {
     if viz.client.Daemon.ask(.Threads)? is .Threads { threads } {
         for thread in threads { if thread.title == name { return "${thread.id}" } }
     }
@@ -64,13 +56,13 @@ priv fn bot(name: str) -> str needs { viz.client.Daemon } fails { viz.client.Err
 }
 
 /// Lets everything happen that is going to.
-priv fn settle() needs { viz.client.Daemon } { let _ = try viz.client.Daemon.listen() { _news => true } }
+fn settle() needs { viz.client.Daemon } { let _ = try viz.client.Daemon.listen() { _news => true } }
 
 test "a parent starts children in their own worktrees and waits for each" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, seed) } {
@@ -97,7 +89,7 @@ test "a busy thread refuses a prompt unless told to stop first" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, seed) } {
@@ -119,7 +111,7 @@ test "a thread works as it was set, and takes its words to another harness" (see
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, seed) } {
@@ -145,7 +137,7 @@ test "undone turns are forgotten until redone, with what they did to files" (see
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, seed) } {
@@ -183,7 +175,7 @@ test "git failing now and then costs no turn, and an undo always ends" (seed: u6
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.fault.Fate.Seeded(seed),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Seeded(seed),
     } {
         let config = settings()?
         provide { viz.git.Git.Faulty } {
@@ -206,7 +198,7 @@ test "a search finds old turns by their words and ignores what isn't one" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, 1) } {
@@ -223,7 +215,7 @@ test "a permission is granted without asking" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, seed) } {
@@ -238,7 +230,7 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, 1) } {
@@ -265,7 +257,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         let ids: Vec<str> = []
@@ -292,7 +284,7 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"),
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { InMemory(config, seed) } {

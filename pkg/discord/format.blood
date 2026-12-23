@@ -16,6 +16,8 @@ pub fn Content.from_str(text: str) -> Content fails { TooLong } {
     Content { text: text.clone() }
 }
 
+fn Content.text(c: Content) -> str { c.text.clone() }
+
 /// Whether `text` is blank or the literal `NO_REPLY` once trimmed.
 pub fn is_silent(text: str) -> bool {
     let trimmed: str = text.trim()

@@ -21,7 +21,7 @@ pub fn run(typed: Cli, here: Here)
 }
 
 /// A reply as what a shell prints. What is only done prints nothing.
-fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
+pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
     match reply {
         .Threads { threads } =>
             ["${t.id}\t${if t.status is .Some(status) { "$status" } else { "new" }}\t${t.harness}\t${t.title}" for t in threads]

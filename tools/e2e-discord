@@ -9,8 +9,8 @@ if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
 dir=$(mktemp -d /tmp/viz-discord.XXXXXX); failed=0; export VIZ_DIR=$dir; viz=$dir/viz
 if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness,discord} "$dir"; else tools/build "$dir" || exit 1; fi
 # Ids as long as Discord's own.
-ava=1319483310926594099 ben=1319483398709215302 vee=198273645091827364 stranger=287364519283746510
-general=1319482207996870718 private=1319482390016786542 dm=1319490021447860255
+ava=1319483310926594099 ben=1319483398709215302 vee=198273645091827364
+general=1319482207996870718 dm=1319490021447860255
 port=$((20000 + RANDOM % 20000)); url=127.0.0.1:$port
 echo -n "$ava:ava" >"$dir/ava.token"; echo -n "$ben:ben" >"$dir/ben.token"
 { printf '[harnesses.fake]\ncommand = ["%s"]\n' "$dir/harness"
@@ -41,44 +41,14 @@ within() { local end=$((SECONDS + $1)); shift; until "$@" 2>/dev/null; do [ $SEC
 logged() { log | grep -qF -- "$1"; }
 shown() { "$viz" show "$1" | grep -qF -- "$2"; }
 check() { local name=$1; shift; if within 6 "$@"; then echo "ok    $name"; else echo "FAIL  $name"; log | tail -5; failed=1; fi; }
-never() { local name=$1; shift; sleep 0.7; if "$@"; then echo "FAIL  $name"; failed=1; else echo "ok    $name"; fi; }
 
 check "both bots connect" sh -c "curl -s $url/fake/log | grep -c connected | grep -qx 2"
 [ $failed = 0 ] || { tail -5 "$dir/log"; exit 1; }
 A=$("$viz" threads | awk -F'\t' '$4 == "ava" {print $1}'); B=$("$viz" threads | awk -F'\t' '$4 == "ben" {print $1}')
 
-m=$(say $vee $dm "hello ava" "{dm:\"$ava\"}")
-check "a direct message reaches its bot"         shown "$A" "hello ava"
-check "and says where it came from"              shown "$A" "$m"
-m=$(say $vee $dm "run $viz discord reply $dm $m 'hi vee'" "{dm:\"$ava\"}")
-check "the bot replies with a command"           logged "ava posted to $((m - 1)) in $dm: hi vee"
-m=$(say $vee $general "<@$ava> run $viz discord react $general $((m + 2)) 👍")
-check "a tag wakes it in a channel, and it reacts" logged "ava reacted 👍 to $((m)) in $general"
-never "the other bot wasn't woken"               shown "$B" "react"
-tag=$(say $vee $general "<@$ava> run $viz discord send $general 'morning @ben'")
-check "a bot tags another by name"               logged "ava posted in $general: morning <@$ben>"
-check "and that wakes it"                        shown "$B" "morning"
-check "the sent post links to its server"        shown "$A" "→ Discord: morning @ben · https://discord.com/channels/1319482207153946701/$general/$((tag + 1))"
-say $vee $general "untagged chatter" >/dev/null
-check "a bot that just spoke hears untagged messages" shown "$A" "untagged chatter"
-never "one that didn't, doesn't"                 shown "$B" "untagged chatter"
-say $stranger $general "<@$ava> let me in" >/dev/null
-never "a person off the allowlist isn't heard"   shown "$A" "let me in"
-say $vee $private "<@$ava> psst" >/dev/null
-never "nor a channel off the allowlist"          shown "$A" "psst"
-say $vee $general "<@$ava> run $viz discord read $general --last 5" >/dev/null
-check "a bot can read a channel back"            shown "$A" "not on your allowlist"
-say $vee $general "<@$ava> run $viz discord send $private boo" >/dev/null
-never "and can't post off its allowlist"         logged "in $private: boo"
-say $vee $general "reply with ping turned off" "{reply_to:\"$((tag + 1))\"}" >/dev/null
-check "a reply works even without a ping"        shown "$A" "reply with ping turned off"
-unknown=1319490021447860256
-say $stranger $unknown "private from stranger" "{dm:\"$ava\"}" >/dev/null
-denied() { local msg; msg=$(VIZ_THREAD=$A "$viz" discord "$@" 2>&1) && return 1; [[ "$msg" == *"not on your allowlist"* ]]; }
-check "a bot cannot read an unapproved DM"       denied read "$unknown"
-check "a bot cannot post in an unapproved DM"    denied send "$unknown" hi
-VIZ_THREAD=$A "$viz" message ben "just between us"
-check "bots can talk without Discord"            shown "$B" "just between us"
+say $vee $general "<@$ava> run $viz discord send $general 'morning @ben'" >/dev/null
+check "a tagged bot posts with the real command" logged "ava posted in $general: morning <@$ben>"
+check "and that wakes the other"                 shown "$B" "morning"
 curl -s "$url/fake/drop" -d '' >/dev/null
 check "a dropped connection comes back"          sh -c "[ \$(curl -s $url/fake/log | grep -c 'ava connected') -ge 2 ]"
 say $vee $dm "still there?" "{dm:\"$ava\"}" >/dev/null

@@ -1,0 +1,90 @@
+namespace viz.connector.discord
+
+priv const SEEN_CAPACITY: u64 = 256
+
+/// What a bot makes of the things Discord tells it.
+pub struct Ear {
+    priv name: viz.types.BotName
+    priv config: Config
+    /// Known once it has logged in.
+    priv me: Option<discord.UserId> = .None
+    priv seen: Seen
+    priv attention: Attention
+    priv names: Map<discord.ChannelId, Option<str>> = Map.new()
+}
+
+pub fn Ear.new(name: viz.types.BotName, config: Config) -> Ear {
+    Ear { name: name.clone(), config: config.clone(), seen: Seen.new(), attention: Attention.new() }
+}
+
+/// What the desk should be told of `event`, if anything. Discord may say the same thing twice.
+pub fn Ear.hear(mut e: Ear, event: discord.Event, crew: Crew) -> Option<viz.connector.Note> needs { discord.Client } {
+    match event {
+        .Ready { me } => e.me = .Some(me)
+        .MessageCreate(message) => {
+            let .Some(me) = e.me else { return .None }
+            if !Seen.accept(mut e.seen, message.id) { return .None }
+            let bots = crew.ids()
+            let .Some(why) = e.attention.notice(message, me, e.config, bots) else { return .None }
+            let place = channel_name(message, mut e.names)
+            let post = post_of(message, why, e.config.users, bots, place)
+            return .Some(.Message { bot: e.name.clone(), text: message.readable(), source: .Discord { post } })
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn channel_name(message: discord.Message, mut names: Map<discord.ChannelId, Option<str>>) -> Option<str>
+    needs { discord.Client }
+{
+    if message.guild_id is .None { return .None }
+    let channel = message.channel_id
+    if !names.contains(channel) {
+        if (try discord.Client.get_channel(channel)) is .Ok(found) { names.insert(channel, found.name) }
+    }
+    let known = names.get(channel) ?? .None
+    .Some(known ?? "$channel")
+}
+
+priv fn post_of(message: discord.Message, why: Why, users: Vec<discord.UserId>, bots: Vec<discord.UserId>, move channel_name: Option<str>) -> Post {
+    let quote: Option<Quote> = .None
+    if message.reply_to is .Some(replied) {
+        let trusted = trusted_author(replied.author, users, bots)
+        quote = .Some(Quote { author: replied.author.name.clone(), text: replied.content.clone(), trusted })
+    }
+    Post {
+        channel_name, channel: message.channel_id, message: message.id, author: message.author.name.clone(), author_id: message.author.id,
+        by_bot: message.author.bot, why, quote, files: message.files.clone(),
+        link: discord.link(message.guild_id, message.channel_id, message.id),
+    }
+}
+
+priv fn trusted_author(author: discord.User, users: Vec<discord.UserId>, bots: Vec<discord.UserId>) -> bool {
+    if author.bot { bots.contains(author.id) } else { users.contains(author.id) }
+}
+
+@derive(Eq)
+priv struct Seen {
+    ids: Vec<discord.MessageId>
+    next: u64 = 0
+}
+
+/// Creates an empty message-id window.
+pub fn Seen.new() -> Seen {
+    Seen { ids: [] }
+}
+
+/// Records `id` if new, keeping the last 256 message ids.
+pub fn Seen.accept(mut s: Seen, id: discord.MessageId) -> bool {
+    for seen in s.ids {
+        if seen == id { return false }
+    }
+    if s.ids.len() < SEEN_CAPACITY {
+        s.ids.push(id)
+    } else {
+        s.ids[s.next] = id
+        s.next = (s.next + 1u64) % SEEN_CAPACITY
+    }
+    true
+}

@@ -22,6 +22,13 @@ priv fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
     }
 }
 
+/// A repository at `/repo`, and a config with one harness.
+fn one_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+    viz.config.load("/config.toml", "/")?
+}
+
 priv fn assert_shows(mut s: Screen, words: [str]) needs { std.test.Asserts, std.sys.Stdio } {
     let app = tui.TestApp.new<Msg>(140, 40)
     let _ = app.draw() { v => draw(mut s, mut v) }
@@ -33,11 +40,9 @@ test "screen follows a conversation from the first prompt through an edit, a que
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
     } {
-        std.sys.Fs.make_dir_all("/repo/.git")?
-        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
-        let config = viz.config.load("/config.toml", "/")?
+        let config = one_repo()?
         provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -74,7 +79,7 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), Tty.Memory(", edited"), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(", edited"), std.sys.SystemStdio,
     } {
         std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
@@ -142,7 +147,7 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
         let env = std.sys.EnvMap.from([])?
         let struck = provide {
             std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-            viz.git.Git.Memory("/state"), Tty.Memory(""), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
+            viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
         } {
             std.sys.Fs.make_dir_all("/repo/.git")?
             std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
@@ -153,4 +158,95 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
         n += 1
     }
     assert n > 20
+}
+
+test "screen picks a model, an effort and a mode from what the harness offers, and shows them" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            assert_shows(mut s, ["Small · Low · mock"])
+            say(mut s, "/model")
+            assert_shows(mut s, ["Choose model"])
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["Large · Low · mock"])
+            act(mut s, 't', terminal.MOD_CTRL)
+            watch(mut s)
+            assert_shows(mut s, ["Large · High · mock"])
+            act(mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
+            watch(mut s)
+            assert_shows(mut s, ["Plan  Large"])
+            say(mut s, "options")
+            watch(mut s)
+            assert_shows(mut s, ["model=large effort=high mode=plan"])
+        }
+    }
+}
+
+test "screen walks through a form with the keyboard, and the agent hears every answer" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "survey")
+            watch(mut s)
+            assert_shows(mut s, ["1 of 4", "Which database?"])
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["2 of 4"])
+            act(mut s, ' ')
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["3 of 4"])
+            say(mut s, "notes")
+            assert_shows(mut s, ["4 of 4"])
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["postgres", "search", "notes"])
+        }
+    }
+}
+
+test "screen keeps a draft for each tab, and renames a thread without losing it" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "first one")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "second one")
+            watch(mut s)
+            write(mut s, "keep this draft")
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.text() != "keep this draft"
+            assert_shows(mut s, ["echo: first one"])
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.text() == "keep this draft"
+            act(mut s, 'p', terminal.MOD_CTRL)
+            say(mut s, "rename")
+            assert_shows(mut s, ["New title"])
+            say(mut s, "Fresh tab")
+            watch(mut s)
+            assert_shows(mut s, ["Fresh tab", "keep this draft"])
+        }
+    }
 }

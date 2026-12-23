@@ -20,7 +20,8 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: 
         if cancel_at is .Some(at) && now >= at { turn.order(.Cancel, now); cancel_at = .None }
         if turn.end(now) is .Some(end) { return Went { end, said: std.text.join(said, "|"), took_ns: now } }
         now += TICK_NS
-        if agent.exchange(mut turn) is .Some(command) { agent.ran("ran $command") }
+        agent.exchange(mut turn)
+        if agent.take_command() is .Some(command) { agent.ran("ran $command") }
         for step in turn.take_steps() {
             match step {
                 .Heard(.Text(text)) => said.push(text.clone())

@@ -10,15 +10,38 @@ priv const PATIENCE_STEPS: u64 = 600
 priv const HORIZON_MS: i64 = 3_600_000
 
 /// A turn being played, and the scripted agent it is with.
-priv struct Playing { start: viz.workspace.Start, turn: viz.run.Turn, trail: viz.git.Trail, agent: viz.run.Scripted }
+priv struct Playing {
+    start: viz.workspace.Start
+    turn: viz.run.Turn
+    trail: viz.git.Trail
+    agent: viz.run.Scripted
+    /// What the agent's command waits for.
+    calling: Option<viz.types.CallId> = .None
+}
 
-priv struct World { workspace: viz.workspace.Workspace, playing: Vec<Playing>, rng: std.rand.Rng }
+/// A bot that is on Discord, and what it was told to do there but hasn't yet.
+priv struct Member {
+    bot: viz.types.BotName
+    id: discord.UserId
+    ear: viz.connector.discord.Ear
+    hand: viz.connector.discord.Hand
+    mail: Vec<viz.connector.Outgoing> = []
+}
+
+priv struct World {
+    workspace: viz.workspace.Workspace
+    playing: Vec<Playing> = []
+    members: Vec<Member>
+    crew: viz.connector.discord.Crew = viz.connector.discord.Crew {}
+    rng: std.rand.Rng
+}
 
 /// A whole daemon in memory, for tests: the real workspace, with `acp.Script` behind every harness. Time only passes
 /// while someone listens, and `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
-/// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH` and `rm PATH`.
+/// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH`, `rm PATH` and use viz.
+/// Bots are on `discord.Town`, by the token in their config.
 pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
-    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
+    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
 
@@ -40,7 +63,7 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
 }
 
 priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
-    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs }
+    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs }
 {
     let zone = time.TimeZone.utc()
     try {
@@ -51,13 +74,31 @@ priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.
         std.sys.IoError { kind, path } => std.Log.error("$path: ${kind.message()}")
         e => std.Log.error("the world has no database: $e")
     }
-    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone)
-    std.sync.Shared.new_mutex(World { workspace, playing: [], rng: std.rand.seeded(seed) })
+    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config))
+    std.sync.Shared.new_mutex(World { workspace, members: members_of(config), rng: std.rand.seeded(seed) })
+}
+
+/// Logs in every bot that is on Discord.
+priv fn members_of(config: viz.config.Config) -> Vec<Member> needs { discord.Town, std.Log } {
+    let out: Vec<Member> = []
+    for bot in config.bots {
+        for connector in bot.connectors {
+            match connector {
+                .Discord(on) => {
+                    let .Some(id) = discord.Town.log_in(on.token) else { std.Log.error("Discord doesn't know the bot ${bot.name}"); continue }
+                    out.push(Member {
+                        bot: bot.name.clone(), id, ear: viz.connector.discord.Ear.new(bot.name, on), hand: viz.connector.discord.Hand.new(on),
+                    })
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Lets a moment pass, and returns what clients hear of it. `None` once nothing can happen before `until`.
 priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.protocol.Update>>
-    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
+    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
 {
     std.sys.Clock.sleep(std.time.nanos(STEP_NS))
     let due = w.workspace.fire_timers(now())?
@@ -79,8 +120,9 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
         all.retain { p => !over.contains(p.start.turn) }
         w.playing = all
     }
+    let chatting = w.visit()?
     let updates = w.workspace.take_updates()
-    if updates.is_empty() && w.playing.is_empty() {
+    if updates.is_empty() && !chatting && w.playing.is_empty() {
         let .Some(at) = due else { return .None }
         if at.ms > until.ms { return .None }
         // Nobody has anything to do before the next timer.
@@ -94,12 +136,89 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
     needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
 {
     let id = p.start.turn
-    let end = beat(mut p.turn, mut p.trail, w.workspace.take_commands(id),
-        { mut t => if p.agent.exchange(mut t) is .Some(command) { p.agent.ran(shell(p.start.spec.cwd, command)) } },
+    let end = beat(mut p.turn, mut p.trail, w.workspace.take_commands(id), { mut t => p.agent.exchange(mut t) },
         { step, change => w.workspace.follow(id, step, change)? })
+    if p.agent.take_command() is .Some(command) {
+        if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.agent.ran(shell(p.start.spec.cwd, command)) }
+    }
     let .Some(how) = end else { return false }
     wrap_up(mut w.workspace, id, how, p.trail.changed())?
     true
+}
+
+/// Does what an agent asks of viz. What it asks of Discord takes a while.
+priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
+    needs { sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error }
+{
+    let here = viz.command.Here { dir: p.start.spec.cwd.clone(), thread: .Some(p.start.spec.thread) }
+    let printed = try {
+        let typed = cli.parse<viz.command.Cli>(words(command["viz ".len..].clone()))?
+        let .Some(request) = typed.request(here)? else { p.agent.ran("viz: not in this shell"); return }
+        let reply = w.workspace.handle(request, now())?
+        if reply is .Calling { call } { p.calling = .Some(call); return }
+        std.text.join(viz.command.lines(reply)?, "\n")
+    } catch {
+        viz.command.Refused { why } => "viz: $why"
+        cli.Usage { .. } => "viz: usage"
+        std.sys.IoError { path, .. } => "viz: $path"
+        _ => ?
+    }
+    p.agent.ran(printed)
+}
+
+/// Lets each bot do or hear one thing on Discord, or dawdle. False once nothing is left to do or hear.
+priv fn World.visit(mut w: World) -> bool needs { discord.Town, sql.Db, std.sys.Clock } fails { sql.Error } {
+    for post in w.workspace.take_posts() {
+        for i in 0..w.members.len() { if w.members[i].bot == post.bot { w.members[i].mail.push(post.message.clone()) } }
+    }
+    let busy = false
+    for i in 0..w.members.len() {
+        if w.rng.below(2) == 0 { busy = true; continue }
+        let notes: Vec<viz.connector.Note> = []
+        if w.members[i].act(mut notes, w.crew) { busy = true }
+        if w.members[i].listen(mut notes, mut w.crew) { busy = true }
+        for note in notes {
+            if note is .Did { call, outcome } { for p in mut w.playing { p.hear_back(call, outcome) } }
+            heed(mut w.workspace, note)?
+        }
+    }
+    busy
+}
+
+/// Gives the agent's command the answer it waited for.
+priv fn Playing.hear_back(mut p: Playing, call: viz.types.CallId, outcome: viz.connector.Outcome) {
+    if p.calling != .Some(call) { return }
+    p.calling = .None
+    p.agent.ran(outcome.text)
+}
+
+/// Does the next thing the bot was told to do. False if there is none.
+priv fn Member.act(mut m: Member, mut notes: Vec<viz.connector.Note>, crew: viz.connector.discord.Crew) -> bool needs { discord.Town, std.sys.Clock } {
+    provide { discord.Client.InTown(m.id) } {
+        let _ = m.hand.keep_typing()
+        let order = m.mail.remove(0) ?? return false
+        if m.hand.take(order, crew) is .Some(note) { notes.push(note.clone()) }
+        true
+    }
+}
+
+/// Hears the next thing Discord says. False if it says nothing.
+priv fn Member.listen(mut m: Member, mut notes: Vec<viz.connector.Note>, mut crew: viz.connector.discord.Crew) -> bool needs { discord.Town } {
+    let .Some(event) = discord.Town.next(m.id) else { return false }
+    if event is .Ready { me } { crew.join(m.bot, me) }
+    provide { discord.Client.InTown(m.id) } { if m.ear.hear(event, crew) is .Some(note) { notes.push(note.clone()) } }
+    true
+}
+
+/// Splits a command line at its spaces, but not inside single quotes.
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quoted = false
+    for part in std.text.split(line, "'") {
+        if quoted { out.push(part.clone()) } else { for word in std.text.split(part, " ") { if !word.is_empty() { out.push(word.clone()) } } }
+        quoted = !quoted
+    }
+    out
 }
 
 /// Just enough of a shell for an agent to change files.

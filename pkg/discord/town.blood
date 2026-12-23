@@ -1,0 +1,226 @@
+namespace discord
+
+/// The first message's id. Real ones are this long, too long for a JSON number to hold exactly.
+priv const FIRST_MESSAGE: u64 = 1_320_114_862_509_527_040
+
+/// How a bot's connection comes back after it was cut.
+@derive(Copy, Eq, Show)
+pub enum Return {
+    /// Discord sends what the bot missed, and may repeat what it had already sent.
+    Resumed
+    /// A new session. What wasn't read is lost.
+    Fresh
+}
+
+/// Something a bot did.
+@derive(Eq, Show)
+pub enum Deed {
+    Posted { by: UserId, channel: ChannelId, reply_to: Option<MessageId>, text: str }
+    Reacted { by: UserId, message: MessageId, emoji: Emoji }
+    Typed { by: UserId, channel: ChannelId }
+}
+
+/// What a connected bot hasn't read yet, and the last thing it did read.
+priv struct Line { bot: UserId, unread: Vec<Event>, last: Option<Message> = .None }
+
+priv struct Account { token: str, id: UserId }
+
+/// A server, its channels, who is in them and what they said.
+pub struct Scene {
+    priv guild: GuildId
+    priv users: Vec<User> = []
+    priv accounts: Vec<Account> = []
+    priv channels: Map<ChannelId, Channel> = Map.new()
+    priv messages: Vec<Message> = []
+    priv lines: Vec<Line> = []
+    priv deeds: Vec<Deed> = []
+}
+
+pub fn Scene.new(guild: GuildId) -> Scene { Scene { guild } }
+
+pub fn Scene.add_person(mut t: Scene, id: UserId, name: str) { t.users.push(User { id, name: name.clone(), bot: false }) }
+
+pub fn Scene.add_bot(mut t: Scene, id: UserId, name: str, token: str) {
+    t.users.push(User { id, name: name.clone(), bot: true })
+    t.accounts.push(Account { token: token.clone(), id })
+}
+
+pub fn Scene.add_channel(mut t: Scene, id: ChannelId, name: str) {
+    t.channels.insert(id, Channel { kind: .Other(0), name: .Some(name.clone()), guild_id: .Some(t.guild) })
+}
+
+/// A place where only `person` and `bot` talk.
+pub fn Scene.add_direct(mut t: Scene, id: ChannelId, person: UserId, bot: UserId) {
+    t.channels.insert(id, Channel { kind: .Direct, name: .None, recipients: [person, bot] })
+}
+
+/// Connects the bot that owns `token`. `None` if nobody does.
+priv fn Scene.log_in(mut t: Scene, token: std.Redacted<str>) -> Option<UserId> {
+    for account in t.accounts {
+        if account.token != token.expose() { continue }
+        let id = account.id
+        t.lines.retain { line => line.bot != id }
+        t.lines.push(Line { bot: id, unread: [.Ready { me: id }] })
+        return .Some(id)
+    }
+    .None
+}
+
+/// Cuts a bot's connection, which comes back.
+priv fn Scene.cut(mut t: Scene, bot: UserId, back: Return) {
+    for i in 0..t.lines.len() {
+        if t.lines[i].bot != bot { continue }
+        match back {
+            .Fresh => t.lines[i].unread = [.Ready { me: bot }]
+            .Resumed => {
+                let missed = std.mem.take(mut t.lines[i].unread)
+                if t.lines[i].last is .Some(again) { t.lines[i].unread.push(.MessageCreate(again.clone())) }
+                t.lines[i].unread.push(.Resumed)
+                for event in missed { t.lines[i].unread.push(event.clone()) }
+            }
+        }
+    }
+}
+
+/// The next thing Discord tells `bot`.
+priv fn Scene.next(mut t: Scene, bot: UserId) -> Option<Event> {
+    let mine = [i for i in 0..t.lines.len() if t.lines[i].bot == bot]
+    if mine.is_empty() || t.lines[mine[0]].unread.is_empty() { return .None }
+    let event = t.lines[mine[0]].unread.remove(0) ?? return .None
+    if event is .MessageCreate(message) { t.lines[mine[0]].last = .Some(message.clone()) }
+    .Some(event)
+}
+
+/// Someone writes in a channel. Whoever is there hears it, the author too.
+priv fn Scene.say(mut t: Scene, by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+    let place = t.channel(channel)?
+    let replied: Option<Replied> = .None
+    if reply_to is .Some(id) {
+        let to = t.message(channel, id)?
+        replied = .Some(Replied { id, author: to.author.clone(), content: to.content.clone() })
+    }
+    let id = MessageId.new(FIRST_MESSAGE + t.messages.len())
+    let message = Message {
+        id, channel_id: channel, guild_id: place.guild_id, author: t.user(by), content: text.clone(), reply_to: replied,
+        mentions: [user.clone() for user in t.users if text.contains("<@${user.id}>")], files: [],
+    }
+    t.messages.push(message.clone())
+    for i in 0..t.lines.len() {
+        if place.kind is .Direct && !place.recipients.contains(t.lines[i].bot) { continue }
+        t.lines[i].unread.push(.MessageCreate(message.clone()))
+    }
+    id
+}
+
+/// What bots did since this was last asked.
+priv fn Scene.take_deeds(mut t: Scene) -> Vec<Deed> { std.mem.take(mut t.deeds) }
+
+priv fn Scene.user(t: Scene, id: UserId) -> User {
+    for user in t.users { if user.id == id { return user.clone() } }
+    User { id, name: "someone", bot: false }
+}
+
+priv fn Scene.channel(t: Scene, id: ChannelId) -> Channel fails { Error } {
+    t.channels.get(id) ?? fail .Refused { status: 404, code: .Some(10003), message: .Some("Unknown Channel") }
+}
+
+priv fn Scene.message(t: Scene, channel: ChannelId, id: MessageId) -> Message fails { Error } {
+    for message in t.messages { if message.id == id && message.channel_id == channel { return message.clone() } }
+    fail .Refused { status: 404, code: .Some(10008), message: .Some("Unknown Message") }
+}
+
+/// The channel as Discord describes it to `me`, who isn't among the recipients.
+priv fn Scene.describe(t: Scene, id: ChannelId, me: UserId) -> Channel fails { Error } {
+    let found = t.channel(id)?
+    found.recipients = [one for one in found.recipients if one != me]
+    found
+}
+
+priv fn Scene.post(mut t: Scene, by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+    let id = t.say(by, channel, text, reply_to)?
+    t.deeds.push(.Posted { by, channel, reply_to, text: text.clone() })
+    id
+}
+
+priv fn Scene.react(mut t: Scene, by: UserId, channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } {
+    let _ = t.message(channel, message)?
+    t.deeds.push(.Reacted { by, message, emoji: emoji.clone() })
+}
+
+/// Messages read back don't say which server they are from.
+priv fn Scene.history(t: Scene, channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error } {
+    let _ = t.channel(channel)?
+    let found: Vec<Message> = []
+    for message in t.messages {
+        if before is .Some(end) && message.id == end { break }
+        if message.channel_id == channel { found.push(Message { guild_id: .None, ..message.clone() }) }
+    }
+    let skip = std.u64.saturating_sub(found.len(), std.num.min(limit, 100))
+    [found[i].clone() for i in skip..found.len()]
+}
+
+priv fn Scene.typing(mut t: Scene, by: UserId, channel: ChannelId) fails { Error } {
+    let _ = t.channel(channel)?
+    t.deeds.push(.Typed { by, channel })
+}
+
+/// Discord in memory, for tests. People `say` things; bots act through `Client.InTown` and hear with `next`.
+/// `contract_tests.blood` holds it and the real Discord to the same promises.
+pub shareable service Town {
+    /// Connects the bot that owns `token`. `None` if nobody does.
+    fn log_in(token: std.Redacted<str>) -> Option<UserId>
+    /// Cuts a bot's connection, which comes back.
+    fn cut(bot: UserId, back: Return)
+    /// The next thing Discord tells `bot`.
+    fn next(bot: UserId) -> Option<Event>
+    /// Someone writes in a channel. Whoever is there hears it, the author too.
+    fn say(by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error }
+    /// What bots did since this was last asked.
+    fn take_deeds() -> Vec<Deed>
+    fn channel(id: ChannelId, me: UserId) -> Channel fails { Error }
+    fn post(by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error }
+    fn react(by: UserId, channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error }
+    fn history(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error }
+    fn typing(by: UserId, channel: ChannelId) fails { Error }
+}
+
+priv fn open_town(scene: Scene) -> std.sync.Shared<std.sync.Mutex<Scene>> { std.sync.Shared.new_mutex(scene.clone()) }
+
+priv fn close_town(move town: std.sync.Shared<std.sync.Mutex<Scene>>) { std.sync.Shared.release_mutex(move town) }
+
+pub layer Town.Memory(scene: Scene): Town {
+    let town: std.sync.Shared<std.sync.Mutex<Scene>> = open_town(scene)
+    defer close_town(move town)
+
+    fn log_in(token: std.Redacted<str>) -> Option<UserId> { town.with_mutex { mut t => t.log_in(token) } }
+    fn cut(bot: UserId, back: Return) { town.with_mutex { mut t => t.cut(bot, back) } }
+    fn next(bot: UserId) -> Option<Event> { town.with_mutex { mut t => t.next(bot) } }
+    fn say(by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+        town.with_mutex { mut t => t.say(by, channel, text, reply_to)? }
+    }
+    fn take_deeds() -> Vec<Deed> { town.with_mutex { mut t => t.take_deeds() } }
+    fn channel(id: ChannelId, me: UserId) -> Channel fails { Error } { town.with_mutex { mut t => t.describe(id, me)? } }
+    fn post(by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+        town.with_mutex { mut t => t.post(by, channel, text, reply_to)? }
+    }
+    fn react(by: UserId, channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } {
+        town.with_mutex { mut t => t.react(by, channel, message, emoji)? }
+    }
+    fn history(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error } {
+        town.with_mutex { mut t => t.history(channel, limit, before)? }
+    }
+    fn typing(by: UserId, channel: ChannelId) fails { Error } { town.with_mutex { mut t => t.typing(by, channel)? } }
+}
+
+/// What the bot `me` can do in town.
+pub layer Client.InTown(me: UserId): Client needs { Town } {
+    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+        Town.post(me, channel, content.text(), reply_to)?
+    }
+    fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } { Town.react(me, channel, message, emoji)? }
+    fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error } {
+        Town.history(channel, limit, before)?
+    }
+    fn get_channel(channel: ChannelId) -> Channel fails { Error } { Town.channel(channel, me)? }
+    fn trigger_typing(channel: ChannelId) fails { Error } { Town.typing(me, channel)? }
+}

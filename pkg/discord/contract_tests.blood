@@ -1,0 +1,113 @@
+/// What `Town` and the real Discord both promise. The real one is asked when `DISCORD_TEST_DIR` names a directory with
+/// `ava.token`, `ben.token` and `channel`: two bots with the Message Content intent, and a channel both can use.
+namespace discord
+
+/// Ava, whose client this is, and ben, who hears her, are in `channel`. `heard` waits until ben hears a message.
+priv fn keeps_its_promises(channel: ChannelId, ben: UserId, heard: |MessageId| -> Option<Message>)
+    needs { Client, std.test.Asserts } fails { Error, TooLong, InvalidEmoji }
+{
+    let place = Client.get_channel(channel)?
+    assert place.kind == .Other(0) && place.guild_id is .Some && place.name is .Some && place.recipients.is_empty()
+
+    let hello = Client.create_message(channel, Content.from_str("<@$ben> hello 👋 from a test")?, .None)?
+    let first = heard(hello)
+    assert first is .Some(_)
+    if first is .Some(m) {
+        assert m.id == hello && m.channel_id == channel && m.guild_id == place.guild_id && m.author.bot
+        assert m.content == "<@$ben> hello 👋 from a test" && m.mentions.len() == 1 && m.is_for(ben) && m.reply_to is .None
+    }
+
+    let answer = Client.create_message(channel, Content.from_str("and a reply")?, .Some(hello))?
+    let second = heard(answer)
+    assert second is .Some(_)
+    if second is .Some(m) {
+        assert m.reply_to is .Some(_) && !m.is_for(ben)
+        if m.reply_to is .Some(to) { assert to.id == hello && to.content == "<@$ben> hello 👋 from a test" && to.author == m.author }
+    }
+
+    Client.add_reaction(channel, hello, Emoji.parse("👍")?)?
+    Client.trigger_typing(channel)?
+    let back = Client.read_messages(channel, 2, .None)?
+    assert [m.id for m in back] == [hello, answer] && back[0].guild_id is .None
+    assert [m.id for m in Client.read_messages(channel, 1, .Some(answer))?] == [hello]
+
+    // No message is this old.
+    let nowhere = try Client.add_reaction(channel, MessageId.new(1), Emoji.parse("👍")?)
+    assert nowhere is .Err(.Refused { status: 404, .. })
+}
+
+test "a town keeps Discord's promises" {
+    let (ava, ben, channel) = (UserId.new(8), UserId.new(9), ChannelId.new(10))
+    let scene = Scene.new(GuildId.new(7))
+    scene.add_bot(ava, "ava", "a")
+    scene.add_bot(ben, "ben", "b")
+    scene.add_channel(channel, "general")
+    provide { Town.Memory(scene) } {
+        assert Town.log_in(std.Redacted.new("nobody's")) is .None
+        assert Town.log_in(std.Redacted.new("b")) == .Some(ben)
+        assert Town.next(ben) is .Some(.Ready { .. })
+        provide { Client.InTown(ava) } {
+            keeps_its_promises(channel, ben) { id =>
+                while Town.next(ben) is .Some(event) { if event is .MessageCreate(m) && m.id == id { return .Some(m.clone()) } }
+                .None
+            }?
+        }
+    }
+}
+
+priv const PATIENCE_NS: u64 = 15_000_000_000
+
+priv fn secret(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } { std.sys.Fs.read_text("$dir/$name")?.trim() }
+
+/// Ben listens in a task of his own, so `events` is all that is shared with him.
+priv fn asks_the_real_one(dir: str)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { Error, InvalidEmoji, InvalidId, TooLong, std.Malformed, std.sys.IoError }
+{
+    let ava = std.Redacted.new(secret(dir, "ava.token")?)
+    let ben = std.Redacted.new(secret(dir, "ben.token")?)
+    let channel = ChannelId.from_str(secret(dir, "channel")?)?
+    let events = std.sync.Channel.unbounded<Event>()
+    defer std.sync.Channel.release(move events)
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let listener = fork {
+            let _ = run(ben, Intents { guild_messages: true, direct_messages: true, message_content: true }, stop) { event => let _ = events.send(event.clone()) }
+        }
+        defer {
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join(move listener)
+        }
+        let me: Option<UserId> = .None
+        while me is .None {
+            match events.recv_timeout(PATIENCE_NS) {
+                .Ok(.Ready { me: id }) => me = .Some(id)
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+        assert me is .Some(_)
+        let .Some(id) = me else { return }
+        provide { Client.Live(ava, API) } {
+            keeps_its_promises(channel, id) { wanted =>
+                loop {
+                    match events.recv_timeout(PATIENCE_NS) {
+                        .Ok(.MessageCreate(m)) => if m.id == wanted { return .Some(m.clone()) }
+                        .Ok(_) => {}
+                        .Err(_) => return .None
+                    }
+                }
+            }?
+        }
+    }
+}
+
+test "the real Discord keeps the promises a town makes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.sys.Env.var_strict("DISCORD_TEST_DIR")?
+        // There is no way to skip a test. `tools/gate --deep` says when it couldn't ask.
+        if dir is .Some(given) { asks_the_real_one(given)? }
+    }
+}

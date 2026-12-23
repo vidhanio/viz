@@ -27,7 +27,7 @@ pub fn serve(program: str, path: str, dir: str, config: viz.config.Config)
     }
     let notes = std.sync.Channel.unbounded<viz.connector.Note>()
     defer std.sync.Channel.release(move notes)
-    let crew = std.sync.Shared.new_mutex(viz.connector.discord.Crew { bots: [] })
+    let crew = std.sync.Shared.new_mutex(viz.connector.discord.Crew {})
     defer std.sync.Shared.release_mutex(move crew)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
@@ -137,3 +137,16 @@ fn wrap_up(mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.stor
     if change is .Some(done) { w.changed(turn, .None, done)? }
     w.ended(turn, end, now())?
 }
+
+/// Tells the workspace what a connector had to say.
+fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match note {
+        .Message { bot, text, source } => w.deliver_to(bot, text, source, now())?
+        .Did { call, outcome } => w.did(call, outcome)?
+        // Whoever asked looks at the timers next anyway.
+        .TimersChanged => {}
+    }
+}
+
+/// The bots people can reach outside viz.
+fn connected(config: viz.config.Config) -> Vec<viz.types.BotName> { [bot.name.clone() for bot in config.bots if !bot.connectors.is_empty()] }

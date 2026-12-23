@@ -132,7 +132,7 @@ threads by repository, model, effort, mode and harness switching with a handoff.
    from the TUI, moving between parent and child, what needs you, cost per tree. Parents wait; nothing notifies them.
 4. **Usage.** 5-hour and weekly limits of each subscription, bottom left. One service, a layer per provider, a fake for tests.
 5. **One test world.** *Done.* The connection, a turn and Git are effects, so the real screen, commands and workspace run with
-   scripted agents in memory. `tools/e2e` keeps the socket, signals and `kill -9`. Discord's scenarios are still in bash.
+   scripted agents in memory. `tools/e2e` keeps the socket, signals and `kill -9`. Discord's run in memory too, on `discord.Town`.
 6. **Comfort.** Expandable tool output, `@` files, the harness's own slash commands, image paste, centred pickers, elapsed time, recent models.
 7. **Live in it.** Claude and Codex, a bot on the real Discord with stricter permissions per bot, one Blood upgrade.
    *Stop on* any memory corruption or miscompile in safe code.
