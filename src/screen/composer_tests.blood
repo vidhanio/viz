@@ -77,7 +77,7 @@ test "screen composer grows with a long line and shows both ends of it" {
     assert app.contains("start of a prompt") && app.contains("the end")
 }
 
-test "screen enter steers a running turn and starts one otherwise" {
+test "screen enter waits for the running tool, ctrl+enter does not, and up brings back what waits" {
     let s = Screen { dir: "/sample" }
     let id = viz.types.ThreadId.new(3)
     s.model.threads.push(viz.store.Thread {
@@ -85,10 +85,19 @@ test "screen enter steers a running turn and starts one otherwise" {
         bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
     })
     let _ = s.pick(id)
-    for running in [true, false] {
-        s.model.threads[0].status = .Some(if running { .Running } else { .Completed })
+    for mods in [0u8, terminal.MOD_CTRL] {
         s.editor.set_text("look left")
-        let effect = s.key(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, [])
-        assert effect is .Ask(.Send { interrupt, prompt, .. }) && interrupt == running && prompt == "look left"
+        let effect = s.key(.Key { code: terminal.KEY_ENTER, mods, kind: terminal.KEY_PRESS }, [])
+        assert effect is .Ask(.Send { hurry, prompt, .. }) && hurry == (mods != 0) && prompt == "look left"
     }
+    s.editor.clear()
+    // With nothing written there is nothing to send, unless something waits.
+    assert s.key(.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, []) is .None
+    let _ = s.receive(.Update(.Followup { thread: id, prompt: .Some("look left") }))
+    assert s.key(.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, []) is .Ask(.Hurry { .. })
+    s.editor.set_text("and up")
+    s.editor.go(0, false)
+    assert s.key(.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }, []) is .Ask(.Unsend { .. })
+    let _ = s.accept(.Unsend { thread: id }, .Unsent { prompt: "look left" })
+    assert s.editor.text() == "look left\n\nand up"
 }

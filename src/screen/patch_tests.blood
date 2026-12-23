@@ -26,9 +26,3 @@ test "screen a long change is cut short until details are asked for" {
     assert short.len() == 44 && short[42] == "   … 10 more lines  ·  /details"
     assert lines_of(by_jq(patch), true).len() == 53
 }
-
-test "screen folded tool calls add up their changes" {
-    let t = Timeline { width: 60 }
-    t.folded([by_jq(PATCH), by_jq(PATCH)], false)
-    assert t.lines[0].text == "▸  2 tool calls  ·  2 files  +2 −4"
-}

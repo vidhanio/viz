@@ -12,6 +12,7 @@
 ///   hang           runs forever, ignoring a cancel
 ///   crash          exits in the middle of the turn
 ///   run COMMAND    runs a shell command and says what it printed
+///   work COMMAND   the same, then goes on until it is cancelled
 /// Anything else is repeated back.
 namespace acp
 
@@ -30,6 +31,8 @@ pub struct Script {
     priv session: str
     /// The prompt being answered.
     priv turn: Option<jsonrpc.Id>
+    /// Goes on after the command it runs.
+    priv tireless: bool
     priv deaf: bool
     priv model: str
     priv effort: str
@@ -66,6 +69,7 @@ pub fn Script.new() -> Script {
         output: std.bytes.Bytes.new()
         session: "scripted"
         turn: .None
+        tireless: false
         deaf: false
         model: "small"
         effort: "low"
@@ -96,11 +100,11 @@ pub fn Script.receive(mut s: Script, line: [u8]) -> Effect {
     .Nothing
 }
 
-/// Finishes the tool that ran a command, says what it printed, and ends the turn.
+/// Finishes the tool that ran a command, says what it printed, and ends the turn unless it was told to go on.
 pub fn Script.ran(mut s: Script, printed: str) {
     s.update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"run","status":"completed"}"#)
     s.say(printed)
-    s.end("end_turn")
+    if !s.tireless { s.end("end_turn") }
 }
 
 priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
@@ -142,9 +146,10 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
         let at = std.text.find(order, " ") ?? 0
         if at > 0 { order = order[at + 1..].clone() }
     }
-    if order.starts_with("run ") {
+    s.tireless = order.starts_with("work ")
+    if s.tireless || order.starts_with("run ") {
         s.update(r#"{"sessionUpdate":"tool_call","toolCallId":"run","title":"Run a command","kind":"execute","status":"in_progress"}"#)
-        return .Run { command: order[4..].clone() }
+        return .Run { command: std.text.trim(order[4..]) }
     }
     match order {
         "preview" => {

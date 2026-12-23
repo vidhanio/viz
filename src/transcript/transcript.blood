@@ -55,6 +55,9 @@ pub fn Transcript.new() -> Transcript { Transcript { entries: [] } }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
+/// Whether no tool is running.
+pub fn Transcript.at_rest(t: Transcript) -> bool { !t.entries.any({ e => e is .Tool { status, .. } && !(status is .Completed | .Failed) }) }
+
 /// Adds something the bot did through viz, and returns its place.
 pub fn Transcript.note(mut t: Transcript, entry: Entry) -> u64 { t.push(entry.clone()) }
 

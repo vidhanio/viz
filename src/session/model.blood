@@ -8,6 +8,8 @@ pub struct Model {
     pub tabs: Vec<viz.types.ThreadId> = []
     pub turns: Vec<viz.protocol.PastTurn> = []
     pub questions: Vec<viz.protocol.Question> = []
+    /// What waits for the running turn.
+    pub followup: Option<str> = .None
     /// Threads known to have an open question.
     pub waiting: Vec<viz.types.ThreadId> = []
     drafts: Vec<Draft> = []
@@ -23,11 +25,12 @@ pub fn Model.index(s: Model, id: viz.types.ThreadId) -> Option<u64> {
 
 pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
 
-pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol.PastTurn], questions: [viz.protocol.Question]) {
+pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol.PastTurn], questions: [viz.protocol.Question], followup: Option<str>) {
     if s.active != .Some(thread.id) { return }
     s.upsert(thread)
     s.turns = turns.to_vec()
     s.questions = questions.to_vec()
+    s.followup = followup.clone()
     s.note_questions(thread.id, !questions.is_empty())
 }
 
@@ -55,6 +58,7 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
             if s.active != .Some(thread) { return .Threads }
             s.questions = questions.clone()
         }
+        .Followup { thread, prompt } if s.active == .Some(thread) => s.followup = prompt.clone()
         .Turn { thread, turn } if s.active == .Some(thread) => {
             for i in 0..s.turns.len() {
                 if s.turns[i].turn.id == turn.id {

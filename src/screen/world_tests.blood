@@ -68,9 +68,20 @@ test "screen follows a conversation from the first prompt through an edit, a que
             assert_shows(mut s, ["answered:", "teal"])
             say(mut s, "wait-cancel")
             watch(mut s)
-            say(mut s, "go left instead")
+            say(mut s, "go left")
+            say(mut s, "or right")
             watch(mut s)
-            assert_shows(mut s, ["echo: go left instead"])
+            assert_shows(mut s, ["Next  go left", "or right", "↑ edit"])
+            act(mut s, terminal.KEY_UP)
+            watch(mut s)
+            assert s.editor.text() == "go left\n\nor right" && s.model.followup is .None
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert s.model.followup is .Some && s.editor.is_empty()
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_CTRL)
+            watch(mut s)
+            assert_shows(mut s, ["echo: ", "or right"])
+            assert s.model.followup is .None
         }
     }
 }
@@ -123,7 +134,7 @@ priv fn arrives_once(n: u64) -> bool needs { Tty, viz.client.Daemon, viz.fault.F
         write(mut s, prompt)
         for _ in 0..3 {
             if s.editor.is_empty() { break }
-            act(mut s, terminal.KEY_ENTER)
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_CTRL)
             for _ in 0..2 { watch(mut s) }
         }
     }

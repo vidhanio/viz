@@ -32,7 +32,7 @@ ready() { [ "$(ask '{"do":"threads"}' | jq -r .is)" = threads ]; }
 ask() { curl -s -m 5 --unix-socket "$dir/viz.sock" -d "$1" http://viz/ask; }
 listen() { curl -sN --unix-socket "$dir/viz.sock" http://viz/updates >"$dir/updates" & listener=$!; sleep 0.1; }
 create() { ask '{"do":"create","dir":"/tmp","title":"t"}' | jq .thread; }
-send() { ask "$(jq -cn --argjson t "$1" --arg p "$2" --argjson i "${3:-false}" '{do:"send",thread:$t,prompt:$p,interrupt:$i}')" | jq -r .is; }
+send() { ask "$(jq -cn --argjson t "$1" --arg p "$2" --argjson i "${3:-false}" '{do:"send",thread:$t,prompt:$p,hurry:$i}')" | jq -r .is; }
 open() { ask "{\"do\":\"open\",\"thread\":$1}"; }
 statuses() { open "$1" | jq -r '[.turns[].turn | .ending.how.is // "running"] | join(" ")'; }
 harnesses() { pgrep -fc "^$dir/harness"; }

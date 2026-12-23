@@ -53,7 +53,7 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 
 | Stand-in | Use it for |
 |---|---|
-| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD` |
+| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD`, `work CMD` |
 | `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
 | `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
 | `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
@@ -89,6 +89,7 @@ fails, and check each time that trying again works and loses nothing.
   pattern: the model's `step` calls the real functions, `check` pushes `verify.FailureId.invariant("state", .Custom(rule))`,
   and the test ends in `.try_explore(..).verdict.assert_proved()`.
 - Plant a bug and assert the check catches it (`assert_violated()`). A check that has never failed proves nothing.
+- What must happen in the end is a `verify.Temporal` property: `lane_tests.blood` proves that whatever waits is sent or taken back.
 - Linear types for anything that must be released, `requires`/`ensures` for contracts, property tests for parsers,
   `Tasks.Deterministic` with `SimClock` for time and races.
 
@@ -120,6 +121,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `"$name"` interpolates in every ordinary string. Use `r#"..."#` for JSON and shell. There is no `+` on strings.
 - `BorrowedWrite` from `blood test`, not from `check`: a payload bound in the same condition as a later `is .Some(x)` was used.
   Move the second half into a function.
+- `totality_violation` at an `ensures`: what it calls builds a string, and `"$x"` may not run there. Compare slices instead.
 - `catch` arms name the whole error, `Error.Busy`, not `.Busy`. With several error types, name the others before a final `e =>`.
 - Match arms on one line are separated by commas.
 - A `priv` method stays in its file, and a `priv` type's methods can't be called from sibling files. Leave both bare to share

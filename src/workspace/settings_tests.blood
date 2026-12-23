@@ -23,7 +23,7 @@ priv fn chosen(id: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.
 priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session: str, answer: str) -> viz.run.Spec
     needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound }
 {
-    let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt: false }, at(2))?
+    let _ = w.handle(.Send { thread, prompt: prompt.clone(), hurry: false }, at(2))?
     let starts = w.take_starts()
     let start = starts.remove(0) ?? { fail std.NotFound {} }
     w.heard(start.turn, .Ready { session: acp.SessionId.new(session), modes: .None, options: [] })?

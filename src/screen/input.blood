@@ -65,7 +65,7 @@ fn Screen.dismiss(mut s: Screen) {
 }
 
 fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
-    if argument.is_empty() && (cmd == .Rename || cmd == .Search || cmd == .Interrupt) {
+    if argument.is_empty() && (cmd == .Rename || cmd == .Search) {
         return s.menu(.Argument(cmd))
     }
     match cmd {
@@ -87,15 +87,16 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Search => return .Ask(.Search { query: argument.clone() })
         .Tree => s.left = !s.left
         .Info => s.show_info = .Some(!s.info_visible)
-        .Tools => { s.fold_tools = !s.fold_tools; s.timeline.dirty = true }
         .Details => { s.details = !s.details; s.timeline.dirty = true }
-        .Stop | .Rename | .Interrupt | .Decline | .Undo | .Redo => {
+        .Now if argument.is_empty() => return s.submit(true)
+        .Stop | .Rename | .Now | .Unsend | .Decline | .Undo | .Redo => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             if cmd == .Stop { return .Ask(.Stop { thread }) }
             if cmd == .Undo { return .Ask(.Undo { thread, from: .None }) }
             if cmd == .Redo { return .Ask(.Redo { thread }) }
             if cmd == .Rename { return .Ask(.Rename { thread, title: argument.clone() }) }
-            if cmd == .Interrupt { return .Ask(.Send { thread, prompt: argument.clone(), interrupt: true }) }
+            if cmd == .Now { return .Ask(.Send { thread, prompt: argument.clone(), hurry: true }) }
+            if cmd == .Unsend { return .Ask(.Unsend { thread }) }
             if !s.model.questions.is_empty() { return .Ask(.Answer { thread, question: s.model.questions[0].id, answer: .None }) }
             s.toast = .Some(.Bad("No pending question"))
         }
@@ -103,7 +104,8 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
     .Draw
 }
 
-fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
+/// Enter. With `hurry` a working agent is cut off instead of getting the prompt after the tool it is running.
+fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
     let prompt = s.editor.text()
     if s.mode is .Argument(cmd) {
         let arg = std.text.trim(prompt)
@@ -129,14 +131,17 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
         let id = if mode == .Threads { s.model.threads[item.index].id } else { s.hits[item.index].thread }
         return s.pick(id)
     }
-    if std.text.trim(prompt).is_empty() { return .None }
+    if std.text.trim(prompt).is_empty() {
+        if hurry && s.model.followup is .Some && s.model.active is .Some(thread) { return .Ask(.Hurry { thread }) }
+        return .None
+    }
     if prompt.starts_with("/") && !prompt.starts_with("//") {
         let space = std.text.find(prompt, " ") ?? prompt.len()
         for bind in Command.binds() {
             if bind.name == prompt[1..space] {
                 let cmd = bind.command
                 let arg = std.text.trim(prompt[space..])
-                if arg.is_empty() || cmd != .Rename && cmd != .Interrupt { s.editor.clear() }
+                if arg.is_empty() || cmd != .Rename && cmd != .Now { s.editor.clear() }
                 return s.run_command(cmd, arg)
             }
         }
@@ -149,8 +154,7 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
             let q = s.model.questions[0]
             return .Ask(.Answer { thread, question: q.id, answer: .Some(s.editor.text()) })
         }
-        // ACP can't add to a running turn, so steering stops it and carries on in the same session.
-        return .Ask(.Send { thread, prompt: s.editor.text(), interrupt: interrupt || s.busy() })
+        return .Ask(.Send { thread, prompt: s.editor.text(), hurry })
     }
     if s.preferred is .None { return s.menu(.Harnesses) }
     let title = ui.tokens.fit(std.text.trim(s.editor.text().replace("\n", " ")), 52, .Right)
@@ -240,7 +244,10 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         let way: Way = if code == terminal.KEY_UP { .Up } else { .Down }
         let extend = (mods & terminal.MOD_SHIFT) != 0
-        if !s.move_row(way, extend) && !extend && s.mode == .Write { s.recall(way == .Up) }
+        if s.move_row(way, extend) || extend || s.mode != .Write { return .Draw }
+        // What is waiting is the newest thing said.
+        if way == .Up && s.recalled is .None && s.model.followup is .Some { return s.run_command(.Unsend, "") }
+        s.recall(way == .Up)
         return .Draw
     }
     if s.editor.press(code, mods) { s.cursor = 0; s.recalled = .None }

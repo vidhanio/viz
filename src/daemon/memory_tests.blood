@@ -85,7 +85,7 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
     }
 }
 
-test "a busy thread refuses a prompt unless told to stop first" (seed: u64) {
+test "a busy thread keeps a prompt until its tool is done, or cuts itself off for it" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
@@ -96,13 +96,28 @@ test "a busy thread refuses a prompt unless told to stop first" (seed: u64) {
             let id = sh("new t")?
             assert sh("send $id 'hello there'")? == "" && sh("wait $id")?.contains("echo: hello there")
             assert sh("send $id wait-cancel")? == ""
-            assert sh("send $id 'me too'")? == "viz: the thread is busy"
-            assert sh("send --interrupt $id after")? == ""
+            assert sh("send $id 'me too'")? == "" && sh("send $id 'and me'")? == ""
+            settle()
+            assert sh("show $id")?.contains("*waiting:* me too\n\nand me")
+            assert sh("unsend $id")? == "me too\n\nand me"
+            assert sh("unsend $id")? == "viz: nothing is waiting"
+            assert sh("send --now $id after")? == ""
             settle()
             assert statuses(id)? == "completed cancelled completed"
+            let _ = sh("send $id 'work echo hi > made'")?
+            let _ = sh("send $id 'then this'")?
+            settle()
+            let shown = sh("show $id")?
+            assert statuses(id)? == "completed cancelled completed cancelled completed"
+            assert shown.contains("- Run a command (completed, made  +1 −0)") && shown.contains("echo: then this")
+            let _ = sh("send $id wait-cancel")?
+            let _ = sh("send $id never")?
+            assert sh("stop $id")? == "never"
+            settle()
+            assert !sh("show $id")?.contains("echo: never")
             // The harness resumes its session and replays it, which nobody needs to see again.
             assert !sh("show $id")?.contains("replayed history")
-            assert sh("threads")?.contains("$id\tcompleted\tmock\tt")
+            assert sh("threads")?.contains("$id\tcancelled\tmock\tt")
         }
     }
 }

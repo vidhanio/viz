@@ -71,7 +71,7 @@ test "session ignores another thread's updates and late snapshots, reopens after
     }
     let _ = s.select(.Some(a.id), "")
     assert s.update(.Turn { thread: b.id, turn: turn.clone() }) == .None
-    s.opened(b, [viz.protocol.PastTurn { turn: turn.clone(), entries: [] }], [])
+    s.opened(b, [viz.protocol.PastTurn { turn: turn.clone(), entries: [] }], [], .None)
     assert s.turns.is_empty()
     assert s.update(.Turn { thread: a.id, turn: turn.clone() }) == .Conversation
     let entry = viz.transcript.Entry.Text { text: "answer" }

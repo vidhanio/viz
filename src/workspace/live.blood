@@ -26,9 +26,27 @@ struct Live {
 
 struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
 
-/// Stops a running turn, and runs `next` after it.
-fn Workspace.replace(mut w: Workspace, i: u64, next: Option<str>) {
-    if w.live[i].lane.replace(next) { w.live[i].commands.push(.Cancel) }
+/// Says something more to a working agent.
+fn Workspace.add(mut w: Workspace, i: u64, prompt: str, hurry: bool) {
+    w.live[i].lane.add(prompt)
+    w.updates.push(.Followup { thread: w.live[i].thread, prompt: w.live[i].lane.followup.clone() })
+    if hurry { w.hurry(i) }
+}
+
+/// Cuts the turn off for what is waiting, if anything is.
+fn Workspace.hurry(mut w: Workspace, i: u64) {
+    if w.live[i].lane.hurry() { w.live[i].commands.push(.Cancel) }
+}
+
+fn Workspace.take_back(mut w: Workspace, i: u64) -> Option<str> {
+    let waiting = w.live[i].lane.take_back()
+    if waiting is .Some { w.updates.push(.Followup { thread: w.live[i].thread, prompt: .None }) }
+    waiting
+}
+
+fn Workspace.stop(mut w: Workspace, i: u64) -> viz.protocol.Reply {
+    if w.live[i].lane.stop() { w.live[i].commands.push(.Cancel) }
+    if w.take_back(i) is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { .Done }
 }
 
 fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sql.Error } {

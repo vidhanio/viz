@@ -7,75 +7,90 @@ priv struct World {
     /// Turns running at once. Anything above one is the bug this guards against.
     alive: u64
     told_to_stop: bool
-    /// The last prompt accepted and not yet started or withdrawn.
-    owed: Option<str>
+    /// Everything said and not yet started or taken back.
+    owed: Vec<str>
     wrong: Option<str>
 }
 
 @derive(Eq, Hash, Show)
 priv enum Act {
     Send { prompt: str }
+    TakeBack
+    Hurry
     Stop
+    /// A tool finished, and no other is running.
+    Rest
     End
 }
 
-/// `forgetful` plants a bug: the prompt waiting behind an interrupted turn is dropped.
+@derive(Copy, Eq)
+priv enum Bug {
+    None
+    /// What waits is dropped when the turn ends.
+    Forgets
+    /// What waits is replaced by what is said after it.
+    Replaces
+}
+
 @derive(Copy)
-priv struct Lanes { forgetful: bool }
+priv struct Lanes { bug: Bug }
 
 priv fn World.start(mut w: World, prompt: str) {
-    if w.owed != .Some(prompt.clone()) { w.wrong = .Some("started a prompt nobody is owed") }
-    w.owed = .None
-    w.lane = .Some(.Running)
+    if prompt != std.text.join(w.owed, "\n\n") { w.wrong = .Some("started something other than what was said") }
+    w.owed = []
+    w.lane = .Some(Lane {})
     w.alive += 1
     w.told_to_stop = false
 }
 
 impl verify.Model<World, Act> for Lanes {
     fn init(_m: Lanes, mut out: Vec<World>) {
-        out.push(World { lane: .None, alive: 0, told_to_stop: false, owed: .None, wrong: .None })
+        out.push(World { lane: .None, alive: 0, told_to_stop: false, owed: [], wrong: .None })
     }
     fn actions(_m: Lanes, w: World, mut out: Vec<Act>) {
-        for prompt in ["a", "b"] { out.push(.Send { prompt: prompt.clone() }) }
-        out.push(.Stop)
-        if w.alive > 0 { out.push(.End) }
+        if w.owed.len() < 2 { for prompt in ["a", "b"] { out.push(.Send { prompt: prompt.clone() }) } }
+        if w.alive == 0 { return }
+        for act in [Act.TakeBack, .Hurry, .Stop, .Rest, .End] { out.push(act.clone()) }
     }
     fn step(m: Lanes, w: World, a: Act) -> Option<World> {
         let next = w.clone()
-        match a {
+        if a is .Send { prompt } { next.owed.push(prompt.clone()) }
+        let .Some(running) = w.lane else {
+            if a is .Send { prompt } { next.start(prompt) }
+            return .Some(next)
+        }
+        let lane = running.clone()
+        let tell = match a {
             .Send { prompt } => {
-                next.owed = .Some(prompt.clone())
-                if next.lane is .Some(running) {
-                    let lane = running.clone()
-                    if lane.replace(.Some(prompt.clone())) { next.told_to_stop = true }
-                    next.lane = .Some(lane)
-                } else { next.start(prompt) }
+                if m.bug == .Replaces { let _ = lane.take_back() }
+                lane.add(prompt)
+                false
             }
-            .Stop => {
-                next.owed = .None
-                if next.lane is .Some(running) {
-                    let lane = running.clone()
-                    if lane.replace(.None) { next.told_to_stop = true }
-                    next.lane = .Some(lane)
-                }
+            .Hurry | .Rest => lane.hurry()
+            .TakeBack | .Stop => {
+                let _ = lane.take_back()
+                next.owed = []
+                a == .Stop && lane.stop()
             }
             .End => {
                 next.alive -= 1
                 next.told_to_stop = false
-                let waiting: Option<str> = if next.lane is .Some(lane) && !m.forgetful { lane.clone().ended() } else { .None }
                 next.lane = .None
-                if waiting is .Some(prompt) { next.start(prompt) }
+                if lane.take_back() is .Some(prompt) && m.bug != .Forgets { next.start(prompt) }
+                return .Some(next)
             }
         }
+        if tell { next.told_to_stop = true }
+        next.lane = .Some(lane)
         .Some(next)
     }
     fn check(_m: Lanes, w: World, mut broken: Vec<verify.FailureId>) {
         let rules: Vec<(str, bool)> = [
             ("one turn at a time", w.alive <= 1),
             ("a lane is there exactly while a turn runs", (w.lane is .None) == (w.alive == 0)),
-            ("a stopping turn was told to stop", (w.lane is .Some(.Stopping { .. })) == w.told_to_stop),
-            ("an accepted prompt runs or waits behind a stopping turn", w.owed is .None || w.told_to_stop),
-            ("only accepted prompts start", w.wrong is .None),
+            ("a stopping turn was told to stop", (w.lane is .Some(lane) && lane.stopping) == w.told_to_stop),
+            ("whatever is owed waits behind a turn", w.owed.is_empty() || w.lane is .Some(lane) && lane.followup is .Some),
+            ("only what was said starts", w.wrong is .None),
         ]
         for (rule, holds) in rules {
             if !holds { broken.push(verify.FailureId.invariant("state", .Custom(rule.clone()))) }
@@ -87,11 +102,29 @@ impl verify.Named<Act> for Lanes {
     fn action_name(_m: Lanes, a: Act) -> str { "$a" }
 }
 
-test "no order of sends, stops and endings overlaps turns or loses a prompt" {
-    verify.spec<Lanes, World, Act>(Lanes { forgetful: false }).try_explore(.{ name: "lane", deadlock: true }).verdict.assert_proved()
+@derive(Copy, Eq, Show)
+priv enum Fact { Owed, Settled }
+
+@derive(Copy, Eq, Show)
+priv enum Law { TurnsEnd }
+
+impl verify.Temporal<World, Act, Fact, Law> for Lanes {
+    fn holds(_m: Lanes, p: Fact, w: World) -> bool { (p == .Owed) != w.owed.is_empty() }
+    fn law(_m: Lanes, a: Act) -> Option<Law> { if a == .End { .Some(.TurnsEnd) } else { .None } }
+    fn properties(_m: Lanes, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.LeadsTo { trigger: .Owed, response: .Settled })
+        fair.push(.Weak { law: .TurnsEnd })
+    }
 }
 
-test "the check notices a lane that forgets a waiting prompt" {
-    let proof = verify.spec<Lanes, World, Act>(Lanes { forgetful: true }).try_explore(.{ name: "lane" }).verdict
-    proof.assert_violated()
+test "no order of sends, stops and endings overlaps turns, and whatever is said runs or is taken back" {
+    let lanes = verify.spec<Lanes, World, Act>(Lanes { bug: .None })
+    let space = lanes.explore(.{ name: "lane", deadlock: true })
+    lanes.liveness(space, .{ name: "lane" })
+}
+
+test "the check notices a lane that forgets what waits, or replaces it" {
+    for bug in [Bug.Forgets, .Replaces] {
+        verify.spec<Lanes, World, Act>(Lanes { bug }).try_explore(.{ name: "lane" }).verdict.assert_violated()
+    }
 }

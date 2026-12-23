@@ -56,19 +56,22 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Write in `$VISUAL` or `$EDITOR`, copy the last reply | Ctrl+X E, Ctrl+X Y |
 | Commands | Ctrl+P or `/`, then ↑ ↓ and Enter |
 | Send, insert a newline | Enter, Shift+Enter or Alt+Enter |
-| Steer a working agent | Enter |
+| Tell a working agent something, once its tool is done | Enter |
+| Cut it off for that instead | Ctrl+Enter or Ctrl+X S |
+| Edit what is waiting | ↑ at the top of the prompt |
 | Move by visible row, recall earlier prompts | ↑ ↓ |
 | Undo the last turn and its edits, redo | Ctrl+X U, Ctrl+X Z |
-| Stop, interrupt with a new prompt | Esc twice, `/interrupt prompt` |
+| Stop | Esc twice |
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
 | Rename, search saved conversations | `/rename title`, `/search words` |
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc |
-| Fold or unfold tool calls | Ctrl+O, `/tools` |
-| Toggle agents, session, thinking and links | Ctrl+B, Ctrl+R, `/details` |
+| Show thoughts, commands and long changes in full, or a row each | Ctrl+O, `/details` |
+| Toggle agents, session | Ctrl+B, Ctrl+R |
 | Empty the prompt, quit | Ctrl+C, then Ctrl+C or Ctrl+Q |
 
-Enter while an agent works stops its current step and continues the same session with your message. Use `//` to start a message
-with a literal slash. The session pane shows context and cost when the agent reports them.
+What you send while an agent works waits until no tool is running, so nothing is cut off halfway. More messages join the one that
+waits. ACP can't add to a running turn, so viz then stops it and carries on in the same session with your message. Stopping the
+agent yourself puts what was waiting back in the prompt. Use `//` to start a message with a literal slash. The session pane shows context and cost when the agent reports them.
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
 
 ## What changed

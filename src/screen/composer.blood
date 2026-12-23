@@ -63,6 +63,37 @@ fn Screen.recall(mut s: Screen, older: bool) {
     }
 }
 
+/// Puts `prompt` back in the box to be changed, before anything written since.
+fn Screen.bring_back(mut s: Screen, prompt: str) {
+    let draft = if s.mode == .Write { s.editor.text() } else { s.saved.clone() }
+    let all = if std.text.trim(draft).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
+    if s.mode == .Write { s.editor.set_text(all) } else { s.saved = all }
+    s.recalled = .None
+}
+
+/// How many rows of what is waiting to show.
+priv const WAITING: u64 = 3
+
+/// The rows that show what waits for the running turn.
+fn Screen.waiting(s: Screen, width: u64) -> Vec<str> {
+    let .Some(prompt) = s.model.followup else { return [] }
+    let all = [r for r in wrap(prompt, 0, width, s.width_method).rows if r.start < r.end]
+    let rows = [prompt[r.start..r.end].clone() for r in all[0..std.num.min(all.len(), WAITING)]]
+    if all.len() > WAITING { rows[WAITING - 1] = ui.tokens.fit("${rows[WAITING - 1]} …", width, .Right) }
+    rows
+}
+
+/// Draws what waits for the running turn, just above the box it can come back to.
+fn waiting_box(mut v: tui.View<Msg>, rows: [str], width: u64) {
+    for i in 0..rows.len() {
+        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2)) { v =>
+            v.text(if i == 0 { "Next  " } else { "      " }, foreground: ink(v, .Warn))
+            label(mut v, rows[i], .Quiet)
+            if i == 0 && width >= 60 { v.text("↑ edit   ctrl+enter now", foreground: ink(v, .Faint)) }
+        }
+    }
+}
+
 /// Draws editable text over `height` rows, keeping the caret in view. `top` is the first row shown.
 fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, height: u64, mut top: u64, hint: str) {
     let text = editor.text()

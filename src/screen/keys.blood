@@ -28,8 +28,10 @@ enum Command {
     Undo
     @Bound(hint: "Redo", after: "z")
     Redo
-    @Bound(hint: "Stop and send")
-    Interrupt
+    @Bound(hint: "Send now, without waiting", after: "s")
+    Now
+    @Bound(hint: "Edit what is waiting", after: "k")
+    Unsend
     @Bound(hint: "Previous tab", after: "p")
     Previous
     @Bound(hint: "Close tab", after: "w", ctrl: "w")
@@ -38,9 +40,7 @@ enum Command {
     Search
     @Bound(hint: "Rename thread", after: "r")
     Rename
-    @Bound(hint: "Fold tool calls", after: "o", ctrl: "o")
-    Tools
-    @Bound(hint: "Thinking and links", after: "d")
+    @Bound(hint: "Everything in full, or a row each", after: "d", ctrl: "o")
     Details
     @Bound(hint: "Agents pane", after: "b", ctrl: "b")
     Tree

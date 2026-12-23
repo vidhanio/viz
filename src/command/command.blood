@@ -44,9 +44,11 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             for t in timers { out.push("${t.id}\t${t.thread}\t${local_time(t.due_at)?}\t${if t.repeat is .Some(repeat) { repeat.name.clone() } else { "-" }}\t${t.prompt}") }
             out
         }
-        .Opened { turns, questions, .. } => {
+        .Unsent { prompt } => [prompt.clone()]
+        .Opened { turns, questions, followup, .. } => {
             let out = [turn_text(past) for past in turns]
             for question in questions { out.push(question_text(question)) }
+            if followup is .Some(prompt) { out.push("*waiting:* $prompt") }
             out
         }
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
@@ -70,10 +72,10 @@ priv fn wait(thread: viz.types.ThreadId) -> viz.protocol.Reply
         }
     }?
     let reply = seen?
-    if reply is .Opened { thread: t, turns, questions } {
+    if reply is .Opened { thread: t, turns, questions, followup } {
         let last = turns.clone()
         if last.len() > 1 { last = [last[last.len() - 1].clone()] }
-        reply = .Opened { thread: t.clone(), turns: last, questions: questions.clone() }
+        reply = .Opened { thread: t.clone(), turns: last, questions: questions.clone(), followup: followup.clone() }
     }
     reply
 }

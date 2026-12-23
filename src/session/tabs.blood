@@ -19,6 +19,7 @@ pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, text: str) -
     if !text.is_empty() { s.drafts.push(Draft { thread: s.active, text: text.clone() }) }
     s.turns.clear()
     s.questions.clear()
+    s.followup = .None
     s.active = next
     if next is .Some(id) { s.created(id) }
     for i in 0..s.drafts.len() {

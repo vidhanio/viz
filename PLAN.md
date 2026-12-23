@@ -22,7 +22,7 @@ Conversations outlive processes and stay readable when execution fails. Everythi
 | Custom framed RPC | HTTP over a Unix socket, updates as server-sent events | Blood's `http` already does it, and `curl` can drive it. |
 | Actor per thread | A **run** per active turn | A thread is data. Only a run needs a process, a scope and memory. |
 | Harness catalog, startup probes | Delete | Ask the harness when it is selected; validate against the live session. |
-| Send while busy steers | Keep in the TUI; `viz send` still needs `--interrupt` | Owner, 2026-12-23. Waiting takes too long. ACP can't add to a running turn, so viz stops it and resumes the session. |
+| Send while busy | It waits for the running tool, then steers; `--now` and Ctrl+Enter don't wait | Owner, 2026-12-23, after T3 Code. ACP can't add to a running turn, so viz stops it between tools and resumes the session, the same for every harness. |
 | Forced full access | viz grants every permission request | Owner, 2026-12-23. Questions with several ways to say yes, and forms, still reach a person. |
 | Worktrees | Keep, creation only | Git owns them. |
 | Subagents | Keep, local only | A thread with a parent. No separate table until spawn retries need one. |
@@ -119,7 +119,7 @@ a blocking compiler bug waits on upstream.
 Codex, a real Discord and a week of real work are untried. Rust viz stays the daily driver until then, and the port uses its
 own state directory.
 
-Done: wrapped prompt, steering, automatic permissions, question forms, folded tool calls, Markdown, selecting and copying with the mouse, Herdr, Base16 and Stylix,
+Done: wrapped prompt, steering, automatic permissions, question forms, a row for each tool call, Markdown, selecting and copying with the mouse, Herdr, Base16 and Stylix,
 threads by repository, model, effort, mode and harness switching with a handoff.
 
 1. **Keys and editor.** Done. Recent models moved to step 6.
@@ -142,8 +142,8 @@ threads by repository, model, effort, mode and harness switching with a handoff.
 2026-12-22: port to Blood, all of it. No federation. viz runs its own timers, without systemd. Connectors stay inside viz,
 one namespace per service, configured per bot; Discord is required.
 
-2026-12-23: permissions are always granted. Busy threads are steered, not queued. The CLI does everything, without MCP. Parents
-run `viz wait`; children never notify them. Tool calls fold, they don't hide. Herdr is told by the TUI, not the daemon. No
+2026-12-23: permissions are always granted. What is said to a busy thread waits for the running tool as one message, which can be edited, hurried or taken back; no harness is a special case. The CLI does everything, without MCP. Parents
+run `viz wait`; children never notify them. A finished tool call is one row, with its diff under it; they are never counted together. Herdr is told by the TUI, not the daemon. No
 desktop notifications. Snapshots learn from T3 Code, opencode, Cline and Zed. Threads and bots move between harnesses. Colours are Base16 throughout. GitHub waits; Git doesn't.
 
 ## Toolchain

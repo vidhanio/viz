@@ -75,9 +75,8 @@ struct Screen {
     show_info: Option<bool> = .None
     info_visible: bool = false
     info_only: bool = false
+    /// Shows thoughts, long titles, plans, links and long changes in full.
     details: bool = false
-    /// Folds each run of tool calls into one line.
-    fold_tools: bool = false
     toast: Option<Toast> = .None
     offline: bool = false
     scroll: u64 = 0
@@ -146,26 +145,28 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             }
             if s.model.active is .Some(thread) { return .Ask(.Open { thread }) }
         }
-        .Opened { thread, turns, questions } => {
-            s.model.opened(thread, turns, questions)
+        .Opened { thread, turns, questions, followup } => {
+            s.model.opened(thread, turns, questions, followup)
             s.sync_question()
             s.find_prompt()
+            s.find_followup()
             s.timeline = Timeline {}
         }
         .Created { thread } => {
             // Keep the first prompt visible if sending it fails.
             s.model.created(thread)
             s.fresh = []
-            return .Ask(.Send { thread, prompt: s.editor.text(), interrupt: false })
+            return .Ask(.Send { thread, prompt: s.editor.text(), hurry: false })
         }
         .Hits { hits } => {
             if hits.is_empty() { s.toast = .Some(.Bad("No matches")); return .Draw }
             s.hits = hits.clone()
             return s.menu(.Results)
         }
+        .Unsent { prompt } => s.bring_back(prompt)
         .Done => {
             s.toast = .None
-            if s.mode is .Argument && (request is .Send || request is .Rename) {
+            if s.mode is .Argument && request is .Rename {
                 s.dismiss()
                 return .Draw
             }

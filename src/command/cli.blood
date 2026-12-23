@@ -25,16 +25,26 @@ pub enum Cli {
         @cli.Command(positional: true, help: "What to call it")
         title: str
     }
-    @cli.Command(help: "Give a thread a prompt")
+    @cli.Command(help: "Give a thread a prompt. A working agent gets it after the tool it is running, with whatever else waits")
     Send {
-        @cli.Command(help: "Stop what it is doing first")
-        interrupt: bool
+        @cli.Command(help: "Cut off what it is doing instead of waiting")
+        now: bool
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
         @cli.Command(positional: true, help: "What to ask")
         prompt: str
     }
-    @cli.Command(help: "Stop a thread's running turn")
+    @cli.Command(help: "Take back what is waiting for a working agent, and print it")
+    Unsend {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Cut off what an agent is doing for what is waiting")
+    Hurry {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Stop a thread's running turn, and print what was waiting for it")
     Stop {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
@@ -201,7 +211,9 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .New { harness, model, effort, mode, branch, title } => .Create {
             dir: here.dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent: here.thread, picks: picks(model, effort, mode),
         }
-        .Send { interrupt, thread, prompt } => .Send { thread, prompt: prompt.clone(), interrupt }
+        .Send { now, thread, prompt } => .Send { thread, prompt: prompt.clone(), hurry: now }
+        .Unsend { thread } => .Unsend { thread }
+        .Hurry { thread } => .Hurry { thread }
         .Set { harness, model, effort, mode, option, thread } => {
             let chosen = picks(model, effort, mode)
             if option is .Some(text) {

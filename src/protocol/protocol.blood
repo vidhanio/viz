@@ -9,8 +9,13 @@ pub enum Request {
     /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
     Create { dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>, @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [] }
     Open { thread: viz.types.ThreadId }
-    /// With `interrupt`, stops the running turn and runs this once it has stopped.
-    Send { thread: viz.types.ThreadId, prompt: str, interrupt: bool }
+    /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
+    Send { thread: viz.types.ThreadId, prompt: str, hurry: bool }
+    /// Cuts the running turn off for what is waiting.
+    Hurry { thread: viz.types.ThreadId }
+    /// Takes back what is waiting.
+    Unsend { thread: viz.types.ThreadId }
+    /// Stops the running turn, and takes back what is waiting.
     Stop { thread: viz.types.ThreadId }
     /// Takes back the thread's last turn, or `from` and all that followed it, with what they did to files.
     Undo { thread: viz.types.ThreadId, from: Option<viz.types.TurnId> }
@@ -46,7 +51,10 @@ pub enum Reply {
     /// Empty when the harness never ran, as only it knows.
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
-    Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
+    /// `followup` is what waits for the running turn.
+    Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<str> }
+    /// This was waiting, and won't run now.
+    Unsent { prompt: str }
     /// `prompt` is what the first of the undone turns was asked.
     Undone { prompt: str, restored: viz.git.Restored }
     Redone { prompt: str, restored: viz.git.Restored }
@@ -55,6 +63,16 @@ pub enum Reply {
     /// The call was passed on.
     Calling { call: viz.types.CallId }
     Refused { why: str }
+}
+
+/// What is waiting, with `more` said after it: one prompt, a paragraph each.
+pub fn joined(waiting: Option<str>, more: str) -> str ensures { r => includes(r, more) } {
+    if waiting is .Some(first) { "$first\n\n$more" } else { more.clone() }
+}
+
+/// Whether `said` is the last of what `prompt` was joined from.
+pub fn includes(prompt: str, said: str) -> bool {
+    prompt == said || prompt.ends_with(said) && prompt[..prompt.len() - said.len()].ends_with("\n\n")
 }
 
 @derive(Eq, Show, std.Json)
@@ -87,5 +105,7 @@ pub enum Update {
     /// The words at `place` go on with `more`, which begins `from` bytes in.
     Grew { thread: viz.types.ThreadId, turn: viz.types.TurnId, place: u64, from: u64, more: str }
     Questions { thread: viz.types.ThreadId, questions: Vec<Question> }
+    /// What waits for the running turn is now this.
+    Followup { thread: viz.types.ThreadId, prompt: Option<str> }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
 }

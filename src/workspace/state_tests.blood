@@ -27,8 +27,8 @@ priv fn harnesses() -> Map<viz.types.HarnessName, viz.config.Harness> {
 }
 
 /// Sends a prompt and returns the turn it started, or 0 if it started none.
-priv fn send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, interrupt: bool) -> viz.types.TurnId needs { sql.Db, viz.git.Git } fails { sql.Error } {
-    let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt }, at(2))?
+priv fn send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, hurry: bool) -> viz.types.TurnId needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let _ = w.handle(.Send { thread, prompt: prompt.clone(), hurry }, at(2))?
     started(w.take_starts())
 }
 
@@ -41,11 +41,11 @@ priv fn read_file(move status: acp.ToolStatus) -> acp.Event {
     })
 }
 
-test "an interrupting prompt starts only once the running turn has ended" {
+test "a hurried prompt starts only once the running turn has ended" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let first = send(mut w, thread, "one", false)?
-        let _ = w.handle(.Send { thread, prompt: "two", interrupt: true }, at(3))?
+        let _ = w.handle(.Send { thread, prompt: "two", hurry: true }, at(3))?
         assert w.take_commands(first) == [.Cancel]
         assert w.take_starts().is_empty()
         w.ended(first, .Cancelled, at(4))?
@@ -57,12 +57,53 @@ test "an interrupting prompt starts only once the running turn has ended" {
     }
 }
 
-test "a busy thread refuses a prompt and stores nothing" {
+priv fn tool(id: str, move status: acp.ToolStatus) -> acp.Event {
+    .Tool(acp.ToolCall {
+        id: acp.ToolCallId.new(id), title: id.clone(), name: .None, kind: .Execute, status, content: [], locations: [],
+        raw_input: .None, raw_output: .None,
+    })
+}
+
+test "what is said meanwhile waits as one prompt until no tool is running" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
-        let _ = send(mut w, thread, "one", false)?
-        assert w.handle(.Send { thread, prompt: "two", interrupt: false }, at(3))? is .Refused { .. }
-        assert viz.store.turns(thread, .None, 10)?.len() == 1
+        let turn = send(mut w, thread, "one", false)?
+        w.heard(turn, tool("a", .InProgress))?
+        w.heard(turn, tool("b", .Pending))?
+        let _ = w.take_updates()
+        assert send(mut w, thread, "two", false)? == viz.types.TurnId.new(0)
+        assert send(mut w, thread, "three", false)? == viz.types.TurnId.new(0)
+        assert w.take_updates() == [.Followup { thread, prompt: .Some("two") }, .Followup { thread, prompt: .Some("two\n\nthree") }]
+        assert w.handle(.Open { thread }, at(3))? is .Opened { followup: .Some(waiting), .. } && waiting == "two\n\nthree"
+        w.heard(turn, .Text("hm"))?
+        w.heard(turn, tool("a", .Completed))?
+        assert w.take_commands(turn).is_empty()
+        w.heard(turn, tool("b", .Failed))?
+        assert w.take_commands(turn) == [.Cancel]
+        w.ended(turn, .Cancelled, at(4))?
+        let next = started(w.take_starts())
+        assert next != viz.types.TurnId.new(0) && viz.store.turns(thread, .None, 1)?[0].prompt == "two\n\nthree"
+        // Nothing waits now, so tools come and go.
+        w.heard(next, tool("c", .Completed))?
+        assert w.take_commands(next).is_empty()
+    }
+}
+
+test "what waits can be taken back, and comes back when the turn is stopped" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "one", false)?
+        assert w.handle(.Unsend { thread }, at(3))? is .Refused { .. }
+        let _ = send(mut w, thread, "two", false)?
+        assert w.handle(.Unsend { thread }, at(3))? == .Unsent { prompt: "two" }
+        w.heard(turn, tool("a", .Completed))?
+        assert w.take_commands(turn).is_empty()
+        let _ = send(mut w, thread, "three", false)?
+        assert w.handle(.Stop { thread }, at(3))? == .Unsent { prompt: "three" }
+        assert w.handle(.Stop { thread }, at(3))? == .Done
+        assert w.take_commands(turn) == [.Cancel]
+        w.ended(turn, .Cancelled, at(4))?
+        assert w.take_starts().is_empty()
     }
 }
 
@@ -133,7 +174,7 @@ test "the next turn resumes the harness's session" {
         let turn = send(mut w, thread, "one", false)?
         w.heard(turn, .Ready { session: acp.SessionId.new("abc"), modes: .None, options: [] })?
         w.ended(turn, .Completed, at(3))?
-        let _ = w.handle(.Send { thread, prompt: "two", interrupt: false }, at(4))?
+        let _ = w.handle(.Send { thread, prompt: "two", hurry: false }, at(4))?
         let starts = w.take_starts()
         assert starts.len() == 1
         assert starts[0].spec.origin == .Resume(acp.SessionId.new("abc"))

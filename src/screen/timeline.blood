@@ -67,6 +67,11 @@ fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
     t.lines.append_move(move rows)
 }
 
+/// Writes as much as fits on one row.
+priv fn Timeline.write_row(mut t: Timeline, text: str, ink: Ink) {
+    t.lines.push(Line { text: ui.tokens.fit(std.text.replace(terminal.sanitize(text), "\n", " "), t.room(), .Right), ink })
+}
+
 priv fn Timeline.markdown(mut t: Timeline, text: str) {
     // Agent text is untrusted: strip its controls before Markdown ever parses it.
     let rows = markdown(terminal.sanitize(text), std.num.max(10u64, t.room()))
@@ -86,14 +91,19 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
     }
 }
 
+/// Writes one thing the agent said or did. Unless `details` are asked for, what it thought and what it is done with take a row
+/// each. Changes to files always show.
 fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
     match entry {
         .Text { text } => t.markdown(text)
-        .Thought { text } => if details { t.write(text, .Aside) } else { t.write("› Thinking", .Aside) }
+        .Thought { text } => if details { t.write(text, .Aside) } else { t.write_row("› ${headline(text)}", .Aside) }
         .Changed { change } => t.change(change, details)
         .Tool { title, status, changes, .. } => {
             let mark = match status { .Completed => "✓", .Failed => "×", _ => "•" }
-            t.write("$mark  ${viz.transcript.short_title(title)}", if status is .Failed { .Bad } else { .Aside })
+            let ink: Ink = if status is .Failed { .Bad } else { .Aside }
+            if details { t.write("$mark  $title", ink) }
+            else if status is .Completed | .Failed { t.write_row("$mark  ${viz.transcript.short_title(title)}", ink) }
+            else { t.write("$mark  ${viz.transcript.short_title(title)}", ink) }
             for change in changes { t.change(change, details) }
         }
         .Plan { steps } => {
@@ -117,45 +127,13 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
     }
 }
 
-/// Tool calls in a row, told as one.
-struct Fold { calls: u64 = 0, failed: u64 = 0, running: Option<str> = .None, changes: Vec<viz.change.Change> = [] }
-
-priv fn Fold.add(mut f: Fold, title: str, status: acp.ToolStatus, changes: Vec<viz.change.Change>) {
-    for change in changes { f.changes.push(change.clone()) }
-    f.calls += 1
-    match status {
-        .Failed => f.failed += 1
-        .Completed => {}
-        _ => f.running = .Some(viz.transcript.short_title(title))
+/// What a thought is about: its first line, without its markup.
+priv fn headline(thought: str) -> str {
+    for line in std.text.split(thought, "\n") {
+        let words = std.text.trim(line.replace("*", "").replace("#", "").replace("`", ""))
+        if !words.is_empty() { return words }
     }
-}
-
-priv fn Fold.text(f: Fold) -> str {
-    let text = if f.calls == 1 { "▸  1 tool call" } else { "▸  ${f.calls} tool calls" }
-    if !f.changes.is_empty() { text.push("  ·  ${viz.change.describe(viz.change.files_of(f.changes))}") }
-    if f.failed > 0 { text.push("  ·  ${f.failed} failed") }
-    if f.running is .Some(title) { text.push("  ·  $title") }
-    text
-}
-
-/// Writes entries with each run of tool calls on one line. Thinking between calls folds with them unless details are shown.
-fn Timeline.folded(mut t: Timeline, entries: [viz.transcript.Entry], details: bool) {
-    let fold = Fold {}
-    for entry in entries {
-        match entry {
-            .Tool { title, status, changes, .. } => { fold.add(title, status, changes); continue }
-            .Usage { .. } => continue
-            .Thought { .. } | .Plan { .. } if !details && fold.calls > 0 => continue
-            _ => {}
-        }
-        t.close(std.mem.replace(mut fold, Fold {}))
-        t.entry(entry, details)
-    }
-    t.close(fold)
-}
-
-priv fn Timeline.close(mut t: Timeline, fold: Fold) {
-    if fold.calls > 0 { t.write(fold.text(), if fold.failed > 0 { .Bad } else { .Aside }) }
+    "Thinking"
 }
 
 fn Screen.measure(mut s: Screen, width: u64) {
@@ -168,7 +146,7 @@ fn Screen.measure(mut s: Screen, width: u64) {
         if past.turn.source is .Some(source) { t.source(source, s.details) }
         t.write("", .Prompt)
         t.write("", .Body)
-        if s.fold_tools { t.folded(past.entries, s.details) } else { for entry in past.entries { t.entry(entry, s.details) } }
+        for entry in past.entries { t.entry(entry, s.details) }
         match past.turn.ending {
             .None | .Some(viz.store.Ending { how: .Completed, .. }) => {}
             .Some(viz.store.Ending { how: .Failed { error }, .. }) => t.write(error, .Bad)

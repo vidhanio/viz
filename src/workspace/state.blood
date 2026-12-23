@@ -65,11 +65,20 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
         .Set { thread, harness, picks } => w.set(thread, harness, picks)?
         .Settings { thread, harness } => w.settings(thread, harness)?
         .Open { thread } => w.open(thread)?
-        .Send { thread, prompt, interrupt } => w.send(thread, prompt, interrupt, now)?
-        .Stop { thread } => {
-            if w.find(thread) is .Some(i) { w.replace(i, .None) }
+        .Send { thread, prompt, hurry } => {
+            let .Some(i) = w.find(thread) else { return w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
+            w.add(i, prompt, hurry)
             .Done
         }
+        .Hurry { thread } => {
+            if w.find(thread) is .Some(i) { w.hurry(i) }
+            .Done
+        }
+        .Unsend { thread } => {
+            if w.find(thread) is .Some(i) && w.take_back(i) is .Some(prompt) { return .Unsent { prompt: prompt.clone() } }
+            refused("nothing is waiting")
+        }
+        .Stop { thread } => if w.find(thread) is .Some(i) { w.stop(i) } else { .Done }
         .Answer { thread, question, answer } => w.answer(thread, question, answer)
         .Undo { thread, from } => w.undo_turns(thread, from)?
         .Redo { thread } => w.redo_turns(thread)?
@@ -100,7 +109,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
     }
 }
 
-/// Gives a thread a prompt that can wait its turn, unlike one from a client, which is refused when the thread is busy.
+/// Gives a thread a prompt that waits for the whole turn, unlike one from a client, which goes in between tools.
 pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment)
     needs { sql.Db } fails { sql.Error }
 {
@@ -169,6 +178,8 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Even
         entry => viz.store.save_entry(turn, place, entry)?
     }
     if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
+    // ACP can't add to a running turn. Between tools, stopping it loses the least.
+    if event is .Tool(_) && w.live[i].transcript.at_rest() { w.hurry(i) }
 }
 
 /// The harness running `turn` is ready for its prompt, or changed what it offers since.
@@ -204,7 +215,7 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     let nudge = end is .Completed && w.live[i].left_hanging()
     if end is .Failed { error } { w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "Something went wrong: $error") }
     if !w.live[i].questions.is_empty() { w.updates.push(.Questions { thread, questions: [] }) }
-    let next = w.live[i].lane.clone().ended()
+    let next = w.take_back(i)
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
     if nudge { viz.store.enqueue(thread, NUDGE, .Some(.Nudge), now)? }
@@ -285,20 +296,11 @@ priv fn Workspace.open(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Rep
         }
         turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries })
     }
-    let questions = match w.find(id) {
-        .Some(i) => w.live[i].open_questions()
-        .None => []
+    let (questions, followup): (Vec<viz.protocol.Question>, Option<str>) = match w.find(id) {
+        .Some(i) => (w.live[i].open_questions(), w.live[i].lane.followup.clone())
+        .None => ([], .None)
     }
-    .Opened { thread, turns, questions }
-}
-
-priv fn Workspace.send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, interrupt: bool, now: viz.types.Moment) -> viz.protocol.Reply
-    needs { sql.Db } fails { sql.Error }
-{
-    let .Some(i) = w.find(thread) else { return w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
-    if !interrupt { return refused("the thread is busy") }
-    w.replace(i, .Some(prompt.clone()))
-    .Done
+    .Opened { thread, turns, questions, followup }
 }
 
 priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply
@@ -319,7 +321,7 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
     }
     let missed = catch_up(id, missed_turns(id, seat.seen, turn)?)
     w.live.push(Live {
-        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane: .Running, transcript: viz.transcript.Transcript.new(),
+        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane: Lane {}, transcript: viz.transcript.Transcript.new(),
         unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
