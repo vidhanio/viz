@@ -6,9 +6,14 @@ priv const UPDATES: str = "updates"
 /// Clients see a streaming entry change at most this often.
 priv const STREAM_EVERY_NS: u64 = 33_000_000
 
+/// The wall clock is read at least this often, so that a laptop's sleep can't strand a timer.
+priv const TIMER_CHECK_MS: i64 = 60_000
+
 /// The one workspace, shared by the clients asking things of it and the turns running for it.
 service Desk {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error }
+    /// Starts whatever is due, then waits for a note, the next timer or a minute. False once the daemon is closing.
+    fn tend() -> bool fails { sql.Error }
     /// Waits for a turn to run. `None` once the daemon is closing.
     fn next_turn() -> Option<viz.workspace.Start>
     fn commands(turn: i64) -> Vec<viz.run.Command>
@@ -25,28 +30,50 @@ priv struct State {
     told_at: u64
 }
 
-priv fn State.shared(config: viz.config.Config) -> std.sync.Shared<std.sync.Mutex<State>> {
-    std.sync.Shared.new_mutex(State { workspace: viz.workspace.Workspace.new(config.harnesses, config.default_harness), sent: 0, told_at: 0 })
+priv fn State.shared(config: viz.config.Config, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State { workspace: viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone), sent: 0, told_at: 0 })
 }
 
 priv fn new_starts() -> std.sync.Channel<viz.workspace.Start> { std.sync.Channel.unbounded<viz.workspace.Start>() }
 
 priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.sync.Channel.release(move starts) }
 
-/// Clients hear through `server`.
-layer OpenDesk(config: viz.config.Config, server: http.ServerHandle): Desk
+/// `bots` are the threads of the config's bots, in its order, and `mail` is what each has to
+/// say. Clients hear through `server`.
+layer OpenDesk(
+    config: viz.config.Config, bots: Vec<i64>, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
+    notes: std.sync.Channel<Note>, zone: time.TimeZone, server: http.ServerHandle,
+): Desk
     needs { sql.Db, std.sys.Clock, http.SseHub, viz.workspace.Places }
 {
-    let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config)
+    let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config, zone)
     let starts: std.sync.Channel<viz.workspace.Start> = new_starts()
     defer end_starts(move starts)
 
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error } {
         state.with_mutex { mut s =>
             let reply = s.workspace.handle(request, now())?
-            s.pass_on(starts, server)
+            s.pass_on(config, mail, starts, server)
+            if request is .Remind { .. } { let _ = notes.send(.TimersChanged) }
             reply
         }
+    }
+    fn tend() -> bool fails { sql.Error } {
+        let due = state.with_mutex { mut s =>
+            let next = s.workspace.fire_timers(now())?
+            s.pass_on(config, mail, starts, server)
+            next
+        }
+        let wait = std.num.min(TIMER_CHECK_MS, std.num.max(0, (due ?? std.i64.MAX) - now()))
+        match notes.recv_timeout(wait.to_u64() * 1_000_000) {
+            .Ok(.Message { bot, message }) => state.with_mutex { mut s =>
+                s.workspace.deliver(bots[bot], message.text, .Some(message.reply_to.clone()), now())?
+                s.pass_on(config, mail, starts, server)
+            }
+            .Err(.Closed) => return false
+            _ => {}
+        }
+        true
     }
     fn next_turn() -> Option<viz.workspace.Start> { (try starts.recv()).ok() }
     fn commands(turn: i64) -> Vec<viz.run.Command> {
@@ -61,15 +88,24 @@ layer OpenDesk(config: viz.config.Config, server: http.ServerHandle): Desk
     fn ended(turn: i64, end: viz.store.End) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.ended(turn, end, now())?
-            s.pass_on(starts, server)
+            s.pass_on(config, mail, starts, server)
         }
     }
-    fn close() { starts.close() }
+    fn close() {
+        starts.close()
+        notes.close()
+    }
 }
 
-priv fn State.pass_on(mut s: State, starts: std.sync.Channel<viz.workspace.Start>, server: http.ServerHandle)
-    needs { std.sys.Clock, http.SseHub }
-{
+priv fn State.pass_on(
+    mut s: State, config: viz.config.Config, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
+    starts: std.sync.Channel<viz.workspace.Start>, server: http.ServerHandle,
+) needs { std.sys.Clock, http.SseHub } {
+    for post in s.workspace.take_posts() {
+        for i in 0..config.bots.len() {
+            if config.bots[i].name == post.bot { let _ = mail[i].send(post.message.clone()) }
+        }
+    }
     for start in s.workspace.take_starts() { let _ = starts.send(start.clone()) }
     s.tell_clients(server)
 }

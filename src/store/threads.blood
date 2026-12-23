@@ -61,6 +61,17 @@ pub fn set_session(id: i64, session: Option<str>) needs { sql.Db } fails { sql.E
     let _ = sql"UPDATE threads SET session = $session WHERE id = $id".exec()?
 }
 
+/// Moves a thread to another harness, whose sessions are its own.
+pub fn change_harness(id: i64, harness: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET harness = $harness, session = NULL WHERE id = $id AND harness <> $harness".exec()?
+}
+
+/// Where the thread's owner last wrote from, if it was from a connector.
+pub fn last_reply_to(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let found = sql.column<str>(sql"SELECT reply_to FROM turns WHERE thread = $id AND reply_to IS NOT NULL ORDER BY id DESC LIMIT 1")?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
 pub fn rename_thread(id: i64, title: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE threads SET title = $title WHERE id = $id".exec()?
 }

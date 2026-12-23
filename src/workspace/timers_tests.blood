@@ -1,0 +1,107 @@
+namespace viz.workspace
+
+/// A bot's thread, in a workspace whose clock is UTC.
+priv fn with_bot() -> (Workspace, i64) needs { sql.Db } fails { sql.Error } {
+    viz.store.migrate()?
+    let thread = viz.store.create_thread(viz.store.NewThread {
+        title: "keeper", repo: "/k", cwd: "/k", harness: "claude", bot: .Some("keeper"),
+    }, 1)?
+    (Workspace.new(harnesses(), .None, time.TimeZone.utc()), thread)
+}
+
+priv fn reply(to: str, text: str) -> Post {
+    Post { bot: "keeper", message: .Reply { reply_to: to.clone(), text: text.clone() } }
+}
+
+test "messages to a busy bot wait in order, and each answer goes back where its message came from" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = with_bot()?
+        w.deliver(thread, "one", .Some("a"), 2)?
+        w.deliver(thread, "two", .Some("b"), 3)?
+        w.deliver(thread, "three", .Some("c"), 4)?
+        for (to, prompt) in [("a", "one"), ("b", "two"), ("c", "three")] {
+            let starts = w.take_starts()
+            assert [s.spec.prompt.clone() for s in starts] == [prompt.clone()]
+            assert w.take_posts() == [Post { bot: "keeper", message: .Working { reply_to: to.clone() } }]
+            w.heard(starts[0].turn, .Text("re $prompt"))?
+            w.ended(starts[0].turn, .Completed, 5)?
+            // The next message's "working" follows this answer.
+            let posts = w.take_posts()
+            assert posts[0] == reply(to, "re $prompt")
+            for post in posts[1..] { w.posts.push(post.clone()) }
+        }
+        assert w.take_starts().is_empty()
+    }
+}
+
+test "a reminder fires once, however late, and answers where it was asked for" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = with_bot()?
+        w.deliver(thread, "remind me", .Some("dm"), 0)?
+        assert w.handle(.Remind { thread, when: "1h", prompt: "stretch" }, 0)? == .Done
+        w.ended(started(w.take_starts()), .Completed, 1)?
+        let _ = w.take_posts()
+        assert w.fire_timers(3_599_999)? == .Some(3_600_000)
+        assert w.take_starts().is_empty()
+        assert w.fire_timers(90_000_000)? == .None
+        assert [s.spec.prompt.clone() for s in w.take_starts()] == ["stretch"]
+        assert w.take_posts() == [Post { bot: "keeper", message: .Working { reply_to: "dm" } }]
+        assert w.fire_timers(90_000_001)? == .None
+        assert w.take_starts().is_empty()
+    }
+}
+
+test "a schedule repeats, but not to catch up on what was missed" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = with_bot()?
+        viz.store.set_schedule(thread, "tidy", "0 * * * *", 3_600_000, "tidy up")?
+        assert w.fire_timers(3_600_000)? == .Some(7_200_000)
+        assert w.take_starts().len() == 1
+        // Asleep until half past four.
+        assert w.fire_timers(16_200_000)? == .Some(18_000_000)
+        assert w.take_starts().is_empty()
+        assert w.waiting.is_empty()
+    }
+}
+
+test "a schedule keeps its due time until its cron line changes" {
+    provide { sql.sqlite.Memory } {
+        let (_, thread) = with_bot()?
+        viz.store.set_schedule(thread, "tidy", "0 * * * *", 10, "tidy")?
+        viz.store.set_schedule(thread, "tidy", "0 * * * *", 20, "tidy well")?
+        assert [(t.due_at, t.prompt.clone()) for t in viz.store.timers()?] == [(10, "tidy well")]
+        viz.store.set_schedule(thread, "tidy", "5 * * * *", 20, "tidy well")?
+        assert [t.due_at for t in viz.store.timers()?] == [20]
+    }
+}
+
+test "a prompt that can't start says so and lets the next one through" {
+    provide { sql.sqlite.Memory } {
+        let (w, thread) = with_bot()?
+        viz.store.change_harness(thread, "gone")?
+        w.deliver(thread, "hello", .Some("dm"), 2)?
+        assert w.take_posts() == [reply("dm", "I couldn't start: no harness is called gone")]
+        assert [t.status.clone() for t in viz.store.turns(thread, .None, 9)?] == ["failed"]
+    }
+}
+
+test "a thread that isn't a bot's posts nothing" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        w.heard(turn, .Text("hi"))?
+        w.ended(turn, .Completed, 3)?
+        assert w.take_posts().is_empty()
+    }
+}
+
+test "a bot on another harness starts a new session" {
+    provide { sql.sqlite.Memory } {
+        let (_, thread) = with_bot()?
+        viz.store.set_session(thread, .Some("abc"))?
+        viz.store.change_harness(thread, "claude")?
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).session == .Some("abc")
+        viz.store.change_harness(thread, "codex")?
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).session is .None
+    }
+}

@@ -26,6 +26,13 @@ pub fn Transcript.new() -> Transcript { Transcript { entries: [] } }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
+/// The last thing the harness said, which is its answer.
+pub fn Transcript.last_words(t: Transcript) -> str {
+    let last = ""
+    for entry in t.entries { if entry is .Text { text } { last = text.clone() } }
+    last
+}
+
 /// Folds in one event and returns the index of the entry it added or changed.
 pub fn Transcript.apply(mut t: Transcript, event: acp.Event) -> Option<u64> {
     match event {

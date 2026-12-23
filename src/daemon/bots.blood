@@ -1,0 +1,104 @@
+namespace viz.daemon
+
+/// What every bot is told, above its own instructions.
+priv const ABOUT_BOTS: str = r#"
+Each message is from your owner. The last thing you say in a turn is sent to them as the answer; what you say before
+that isn't. Answer exactly NO_REPLY to send nothing.
+
+This directory is yours to keep notes in. `viz remind 1h30m "what to do"` gives you a prompt later;
+`viz timers` lists what is planned and `viz forget ID` cancels it.
+"#
+
+/// Gives every bot in the config its directory, thread and timers. Returns their threads, in the config's order.
+priv fn settle_bots(dir: str, config: viz.config.Config, zone: time.TimeZone) -> Vec<i64>
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError }
+{
+    let threads: Vec<i64> = []
+    for bot in config.bots {
+        if bot.problem is .Some(problem) { std.Log.error("bot ${bot.name}: $problem") }
+        let home = "$dir/bots/${bot.name}"
+        std.sys.Fs.make_dir_all(home)?
+        // Harnesses disagree on the name of this file.
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            std.sys.write_text("$home/$name", "# ${bot.name}\n$ABOUT_BOTS\n${bot.instructions ?? ""}\n")?
+        }
+        let thread = settle_thread(bot, home)?
+        plan(bot, thread, zone)?
+        threads.push(thread)
+    }
+    drop_old_schedules(config, threads)?
+    threads
+}
+
+priv fn settle_thread(bot: viz.config.Bot, home: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if viz.store.bot_thread(bot.name)? is .Some(found) {
+        viz.store.change_harness(found.id, bot.harness)?
+        return found.id
+    }
+    viz.store.create_thread(viz.store.NewThread {
+        title: bot.name.clone(), repo: home.clone(), cwd: home.clone(), harness: bot.harness.clone(), bot: .Some(bot.name.clone()),
+    }, now())?
+}
+
+/// Gives the bot's thread its repeating timers.
+priv fn plan(bot: viz.config.Bot, thread: i64, zone: time.TimeZone)
+    needs { sql.Db, std.Log, std.sys.Clock } fails { sql.Error }
+{
+    for entry in bot.schedule {
+        let cron = viz.timer.Cron.parse(entry.cron) catch {
+            e => { std.Log.error("bot ${bot.name}, schedule ${entry.name}: ${e.message()}"); continue }
+        }
+        let .Some(due_at) = cron.next(zone, now()) else { continue }
+        viz.store.set_schedule(thread, entry.name, entry.cron, due_at, entry.prompt)?
+    }
+}
+
+/// Deletes repeating timers that are no longer in the config, or whose bot isn't.
+priv fn drop_old_schedules(config: viz.config.Config, threads: [i64]) needs { sql.Db } fails { sql.Error } {
+    for timer in viz.store.timers()? {
+        let .Some(name) = timer.name else { continue }
+        let kept = false
+        for i in 0..threads.len() {
+            if threads[i] != timer.thread { continue }
+            for entry in config.bots[i].schedule { if entry.name == name && timer.cron == .Some(entry.cron.clone()) { kept = true } }
+        }
+        if !kept { let _ = viz.store.delete_timer(timer.id)? }
+    }
+}
+
+/// What the desk is told between turns.
+enum Note {
+    /// The owner of bot number `bot` said something.
+    Message { bot: u64, message: viz.connector.Incoming }
+    /// The next timer may be due sooner than before.
+    TimersChanged
+}
+
+/// Carries the conversation of the next bot in `numbers` until its mail closes or its service turns it away for good.
+priv fn connect_next_bot(
+    numbers: std.sync.Channel<u64>, config: viz.config.Config, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
+    notes: std.sync.Channel<Note>,
+)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+    }
+{
+    let .Ok(bot) = numbers.try_recv() else { return }
+    for connector in config.bots[bot].connectors {
+        match connector {
+            .Discord(discord) => {
+                let stopped = viz.connector.discord.run(discord, mail[bot]) { message =>
+                    let _ = notes.send(.Message { bot, message: message.clone() })
+                }
+                if stopped is .Fatal { reason } { std.Log.error("bot ${config.bots[bot].name}: Discord: $reason") }
+            }
+        }
+    }
+}
+
+/// This computer's time zone, or UTC if it can't be read.
+priv fn local_zone() -> time.TimeZone needs { std.Log, std.sys.Fs } {
+    try { time.TimeZone.parse(std.sys.Fs.read(std.sys.Fs.resolve("/etc/localtime")?)?)? } catch {
+        _ => { std.Log.warn("this computer's time zone can't be read; using UTC"); time.TimeZone.utc() }
+    }
+}

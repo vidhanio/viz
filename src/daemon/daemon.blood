@@ -8,25 +8,43 @@ priv const RUNNERS: u64 = 32
 /// worktrees go.
 pub fn serve(path: str, dir: str, config: viz.config.Config)
     needs {
-        sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
-        std.sys.Random, std.sys.Signals, std.sys.Unix, std.tasks.Tasks,
+        sql.Db, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     }
     fails { sql.Error, std.sys.IoError }
 {
     let _ = viz.store.interrupt_turns(now())?
+    let zone = local_zone()
+    let bots = settle_bots(dir, config, zone)?
+    // A task can't be handed its bot's number, so each takes the next one from here.
+    let numbers = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move numbers)
+    let mail: Vec<std.sync.Channel<viz.connector.Outgoing>> = []
+    defer mail.drain_with { move queue => std.sync.Channel.release(move queue) }
+    for i in 0..bots.len() {
+        let _ = numbers.send(i)
+        mail.push(std.sync.Channel.unbounded<viz.connector.Outgoing>())
+    }
+    let notes = std.sync.Channel.unbounded<Note>()
+    defer std.sync.Channel.release(move notes)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
     provide { http.SseHub.Memory(.{}), GitPlaces(dir) } {
         let (server, handle) = http.BoundServer.bind_unix(path, http.ServerConfig { drain_ms: 200 })?
         defer handle.release()
-        provide { OpenDesk(config, handle) } {
+        provide { OpenDesk(config, bots, mail, notes, zone, handle) } {
             scope {
-                let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 defer {
                     Desk.close()
-                    runners.drain_with { move runner => std.tasks.Task.cancel(move runner) }
+                    for i in 0..mail.len() { mail[i].close() }
+                    tasks.drain_with { move task => std.tasks.Task.cancel(move task) }
                 }
-                for _ in 0..RUNNERS { runners.push(fork { run_turns() }) }
+                for _ in 0..RUNNERS { tasks.push(fork { run_turns() }) }
+                tasks.push(fork { tend() })
+                for _ in bots {
+                    tasks.push(fork { connect_next_bot(numbers, config, mail, notes) })
+                }
                 provide { Api, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
                     listen(server, signals)?
                 }
@@ -47,6 +65,19 @@ priv fn listen(move server: http.BoundServer, signals: std.sys.SignalWatcher)
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
         // The routes never change, so a conflict is a mistake in `Api`.
         _ => assert false
+    }
+}
+
+priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
+    loop {
+        let open = Desk.tend() catch {
+            e => {
+                std.Log.error("a timer or a message to a bot was lost: $e")
+                std.sys.Clock.sleep(std.time.seconds(5))
+                !std.tasks.scope_cancelled()
+            }
+        }
+        if !open { return }
     }
 }
 

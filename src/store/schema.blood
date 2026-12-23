@@ -39,13 +39,13 @@ CREATE TABLE entries (
 
 CREATE TABLE timers (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    bot      TEXT NOT NULL,
+    thread   INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     due_at   INTEGER NOT NULL,
     name     TEXT,
     cron     TEXT,
     prompt   TEXT NOT NULL,
     reply_to TEXT,
-    UNIQUE (bot, name)
+    UNIQUE (thread, name)
 ) STRICT;
 CREATE INDEX timers_due ON timers(due_at);
 "#

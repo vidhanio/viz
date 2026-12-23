@@ -14,7 +14,7 @@ priv layer NoGit: Places {
 /// A workspace with one thread, and that thread's id.
 priv fn begin() -> (Workspace, i64) needs { sql.Db, Places, std.test.Asserts } fails { sql.Error } {
     viz.store.migrate()?
-    let w = Workspace.new(harnesses(), .Some("claude"))
+    let w = Workspace.new(harnesses(), .Some("claude"), time.TimeZone.utc())
     let made = w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t" }, 1)?
     assert made is .Created { .. }
     let id: i64 = match made { .Created { thread } => thread, _ => 0 }

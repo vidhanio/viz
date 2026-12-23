@@ -74,6 +74,10 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - Tasks can't read the live environment (`worker_violation` about an `extern service`). Provide `std.sys.Env.Fixed` with a
   `snapshot()` around them.
 - A `fork` body may raise at most one error type.
+- `reading from an uninitialized or already-moved slot` at a `fork`, from `blood build` only (`check` passes): one scope had
+  three other `fork` sites and this one captured something. Fork from fewer places; which value it captures doesn't matter.
+- A function that only `needs` a service can't fork a task that calls it, unless the service is `shareable`, and then all its
+  layer needs must be too. Fork where the layer is provided.
 - `wait_any` polls every millisecond when a descriptor is in the list. `Poller.waker` wakes a poller with no polling.
 - `IoChild` lends no descriptor, so a run reads its harness in 20 ms slices.
 

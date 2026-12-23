@@ -16,6 +16,10 @@ pub enum Request {
     Rename { thread: i64, title: str }
     Archive { thread: i64, archived: bool }
     Delete { thread: i64 }
+    /// Gives the thread a prompt later: `when` is `1h30m` or `2027-01-05 09:00`.
+    Remind { thread: i64, when: str, prompt: str }
+    Timers
+    Forget { timer: i64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -25,6 +29,7 @@ pub enum Reply {
     Threads { threads: Vec<viz.store.Thread> }
     Created { thread: i64 }
     Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
+    Timers { timers: Vec<viz.store.Timer> }
     Refused { why: str }
 }
 

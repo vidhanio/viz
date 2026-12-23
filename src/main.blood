@@ -39,6 +39,22 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The thread's id")
         thread: i64
     }
+    @cli.Command(help: "Give a thread a prompt later")
+    Remind {
+        @cli.Command(value_name: "ID", help: "The thread, instead of the one this runs in")
+        thread: Option<i64>
+        @cli.Command(positional: true, help: "1h30m, or 2027-01-05 09:00")
+        when: str
+        @cli.Command(positional: true, help: "What to ask it then")
+        prompt: str
+    }
+    @cli.Command(help: "List planned prompts: id, thread, time, name and prompt")
+    Timers
+    @cli.Command(help: "Cancel a planned prompt")
+    Forget {
+        @cli.Command(positional: true, help: "The timer's id")
+        timer: i64
+    }
     @cli.Command(help: "Print every change as it happens, as JSON")
     Watch
 }
@@ -61,6 +77,12 @@ pub fn main() -> u8 {
                     viz.command.tell(socket, .Send { thread, prompt: prompt.clone(), interrupt })?
                 .Stop { thread } => viz.command.tell(socket, .Stop { thread })?
                 .Show { thread } => viz.command.show(socket, thread)?
+                .Remind { thread, when, prompt } => {
+                    let .Some(thread) = if thread is .Some { thread } else { own_thread() } else { return report("say which thread with --thread") }
+                    viz.command.tell(socket, .Remind { thread, when, prompt })?
+                }
+                .Timers => viz.command.timers(socket)?
+                .Forget { timer } => viz.command.tell(socket, .Forget { timer })?
                 .Watch => viz.command.watch(socket)?
             }
             0
@@ -76,13 +98,19 @@ pub fn main() -> u8 {
     }
 }
 
+/// The thread whose harness ran this program.
+priv fn own_thread() -> Option<i64> needs { std.sys.Env } {
+    let .Some(id) = std.sys.Env.var_non_empty("VIZ_THREAD") else { return .None }
+    (try std.num.parse_i64(id)).ok()
+}
+
 @derive(Copy, Show)
 priv struct AlreadyServing {}
 
 priv fn serve(dir: str, socket: str)
     needs {
-        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
-        std.sys.Signals, std.sys.Unix, std.tasks.Tasks,
+        std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+        std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     }
     fails { sql.Error, std.sys.IoError, viz.config.Error, AlreadyServing }
 {

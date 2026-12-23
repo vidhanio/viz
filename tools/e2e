@@ -14,6 +14,9 @@ cat >"$dir/config.toml" <<TOML
 [harnesses.mock]
 command = ["$dir/harness"]
 env.VIZ_MOCK_ACP_RESUME = { file = "$dir/resume" }
+[bots.keeper]
+harness = "mock"
+schedule = [{ name = "tidy", cron = "0 3 * * *", prompt = "tidy up" }]
 TOML
 echo load >"$dir/resume"
 # A name of our own, so that leftover harnesses can be told from anyone else's.
@@ -78,6 +81,16 @@ once  "a refusal reaches the shell"              "viz: the thread is busy" sh -c
 "$viz" send --interrupt "$c" "and then"; "$viz" stop "$c"
 check "watching prints every change"             has '"changed":"entry"' cat "$dir/watched"
 once  "watching misses nothing"                  0 grep -c '"behind"' "$dir/watched"
+
+k=$("$viz" threads | awk -F'\t' '$4 == "keeper" {print $1}')
+check "a bot has a thread and a home"            has "viz remind" cat "$dir/bots/keeper/AGENTS.md"
+check "its schedule is planned"                  has "	$k	.* 03:00.*	tidy	tidy up$" "$viz" timers
+"$viz" remind --thread "$k" 1h "not yet"; VIZ_THREAD=$k "$viz" remind 1s "stretch"
+check "a reminder is planned"                    has "	-	stretch$" "$viz" timers
+check "it fires"                                 has "^> stretch$" "$viz" show "$k"
+check "and is gone"                              is 0 sh -c "'$viz' timers | grep -c stretch"
+"$viz" forget "$("$viz" timers | awk -F'\t' '$5 == "not yet" {print $1}')"
+check "a reminder can be forgotten"              is 1 sh -c "'$viz' timers | wc -l"
 
 many=(); for _ in $(seq 12); do many+=("$(create)"); done
 for t in "${many[@]}"; do send "$t" wait-cancel >/dev/null & done; sleep 0.05

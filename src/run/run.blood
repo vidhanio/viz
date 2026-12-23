@@ -12,6 +12,7 @@ pub enum Command {
 /// What to run, and where.
 pub struct Spec {
     pub harness: viz.config.Harness
+    pub thread: i64
     pub cwd: str
     pub origin: acp.Origin
     pub prompt: str
@@ -38,7 +39,7 @@ pub fn run(spec: Spec) -> acp.StopReason
 {
     let command = std.sys.argv_command(spec.harness.command)
     std.sys.in_dir(mut command, spec.cwd)
-    command.env = .Some(environment(spec.harness))
+    command.env = .Some(environment(spec))
     let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(command, options)?
     defer std.sys.IoChild.abort(move child)
@@ -63,13 +64,13 @@ pub fn run(spec: Spec) -> acp.StopReason
     }
 }
 
-/// The daemon's own environment with the harness's settings over it.
-priv fn environment(harness: viz.config.Harness) -> Vec<str> needs { std.sys.Env } {
-    let all: Vec<str> = []
+/// The daemon's own environment with the harness's settings over it. `VIZ_THREAD` lets an agent name its own thread.
+priv fn environment(spec: Spec) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = ["VIZ_THREAD=${spec.thread}"]
     for (name, value) in std.sys.Env.vars() {
-        if !harness.env.contains_str(name) { all.push("$name=$value") }
+        if name != "VIZ_THREAD" && !spec.harness.env.contains_str(name) { all.push("$name=$value") }
     }
-    for (name, value) in harness.env.entries() { all.push("$name=${value.expose()}") }
+    for (name, value) in spec.harness.env.entries() { all.push("$name=${value.expose()}") }
     all
 }
 

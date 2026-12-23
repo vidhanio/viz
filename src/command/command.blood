@@ -44,6 +44,18 @@ pub fn show(socket: str, thread: i64)
     for question in questions { print("\n? ${question.id}: ${question.text}")? }
 }
 
+pub fn timers(socket: str)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError }
+{
+    if viz.client.ask(socket, .Timers)? is .Timers { timers } {
+        for timer in timers {
+            let due = std.time.local(std.time.Timestamp { ns: timer.due_at * 1_000_000 })?
+            print("${timer.id}\t${timer.thread}\t${std.time.format_date(due.date)} ${std.time.format_time(due.time)}\t${timer.name ?? "-"}\t${timer.prompt}")?
+        }
+    }
+}
+
 /// Prints every change as one line of JSON until the daemon stops.
 pub fn watch(socket: str)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }

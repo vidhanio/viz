@@ -14,7 +14,7 @@ priv fn harness(script: str) -> Spec {
     let env: Map<str, std.Redacted<str>> = Map.new()
     env.insert("VIZ_TEST_SECRET", std.Redacted.new("hush"))
     let harness = viz.config.Harness { command: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], env }
-    Spec { harness, cwd: "/", origin: .New, prompt: "go" }
+    Spec { harness, thread: 7, cwd: "/", origin: .New, prompt: "go" }
 }
 
 priv struct Heard { said: Vec<str>, cancelling: bool }
@@ -64,8 +64,8 @@ test "a turn delivers its events in order and returns why it ended" {
 
 test "a harness gets its settings on top of the daemon's environment" {
     provide { std.sys.Host } {
-        let (_, said) = play(r#"say "$VIZ_TEST_SECRET ${PATH:+path}"; end end_turn"#, "")?
-        assert said == ["hush path"]
+        let (_, said) = play(r#"say "$VIZ_TEST_SECRET $VIZ_THREAD ${PATH:+path}"; end end_turn"#, "")?
+        assert said == ["hush 7 path"]
     }
 }
 
