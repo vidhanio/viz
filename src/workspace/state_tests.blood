@@ -189,3 +189,16 @@ test "a form takes a JSON object, and stays open for one" {
         assert w.take_commands(turn) == [.Submit { id: .Int(7), content: .Some("{\"color\":\"teal\"}") }]
     }
 }
+
+test "usage updates replace one another and survive the end of a turn" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "show usage", false)?
+        let usage = acp.Usage { used: 20, size: 100, cost: .None }
+        w.heard(turn, .Usage(usage.clone()))?
+        usage.used = 41
+        w.heard(turn, .Usage(usage.clone()))?
+        w.ended(turn, .Completed, at(3))?
+        assert viz.store.entries(turn)? == [.Usage { context: usage }]
+    }
+}

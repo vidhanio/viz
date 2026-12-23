@@ -432,14 +432,14 @@ pub struct Modes {
 }
 
 /// Money or credits spent in a session.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Cost {
     pub amount: f64,
     pub currency: str,
 }
 
 /// How full the context window is and what the session has cost.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Usage {
     pub used: u64,
     pub size: u64,

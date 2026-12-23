@@ -2,6 +2,7 @@
 /// script can sit in a process or in memory.
 ///
 /// The last line of a prompt, without a leading `@name`, picks what happens:
+///   preview        emits a sample plan, tool call, Markdown and context report
 ///   ask            asks which colour, in a form, and repeats the answer
 ///   choose         asks for permission, and repeats the choice
 ///   wait-cancel    runs until it is cancelled
@@ -100,6 +101,13 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
     }
     if order.starts_with("run ") { return .Run { command: order[4..].clone() } }
     match order {
+        "preview" => {
+            s.update(r#"{"sessionUpdate":"plan","entries":[{"content":"Trace the request","priority":"medium","status":"completed"},{"content":"Verify the fix","priority":"medium","status":"in_progress"}]}"#)
+            s.update(r#"{"sessionUpdate":"tool_call","toolCallId":"read","title":"Read src/client.blood","kind":"read","status":"completed"}"#)
+            s.say("The client now reconnects after a dropped stream. **All checks passed.**")
+            s.update(r#"{"sessionUpdate":"usage_update","used":12800,"size":64000,"cost":{"amount":0.08,"currency":"USD"}}"#)
+            s.end("end_turn")
+        }
         "ask" => s.request("elicitation/create", r#""mode":"form","message":"Which colour?","requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#)
         "choose" => s.request("session/request_permission", r#""toolCall":{"toolCallId":"t1","title":"Paint"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#)
         "wait-cancel" => {}
@@ -117,8 +125,12 @@ priv fn Script.request(mut s: Script, method: str, params: str) {
     s.line("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(s.session)},$params}}")
 }
 
+priv fn Script.update(mut s: Script, body: str) {
+    s.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(s.session)},\"update\":$body}}")
+}
+
 priv fn Script.say(mut s: Script, text: str) {
-    s.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(s.session)},\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}}}")
+    s.update("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}")
 }
 
 priv fn Script.end(mut s: Script, reason: str) {

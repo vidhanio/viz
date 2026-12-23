@@ -51,6 +51,12 @@ check() { # NAME COMMAND...
 
 serve || { echo "FAIL  the daemon never answered"; cat "$dir/log"; failed=1; exit 1; }
 listen
+catalog() { ask '{"do":"harnesses"}' | jq -e '.names == ["mock"] and .preferred == "mock"' >/dev/null; }
+context() { open "$1" | jq -e '[.turns[].entries[] | select(.kind=="usage").context.used] == [12800]' >/dev/null; }
+check "only harness names and default" catalog
+sample=$(create)
+send "$sample" preview >/dev/null
+check "saved context report" context "$sample"
 a=$(create)
 send "$a" "hello there" >/dev/null
 check "a turn completes"                         is completed statuses "$a"

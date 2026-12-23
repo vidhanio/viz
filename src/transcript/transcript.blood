@@ -4,6 +4,7 @@ namespace viz.transcript
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "kind", rename_all: "snake_case")
 pub enum Entry {
+    Usage { context: acp.Usage }
     Text { text: str }
     Thought { text: str }
     Tool { id: acp.ToolCallId, title: str, status: acp.ToolStatus }
@@ -21,7 +22,7 @@ pub fn Entry.words(entry: Entry) -> str {
         .Tool { title, .. } => title.clone()
         .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
-        .Discord { .. } => ""
+        .Discord { .. } | .Usage { .. } => ""
     }
 }
 
@@ -55,7 +56,16 @@ pub fn Transcript.apply(mut t: Transcript, event: acp.Event) -> Option<u64> {
             .Some(t.update_tool(call.id, call.title, call.status))
         }
         .Plan(steps) => .Some(t.replace_plan(steps.clone()))
-        .Ready { .. } | .Config(_) | .Modes(_) | .Usage(_) | .Commands(_) | .Title(_) | .Form { .. } | .Permission { .. } | .Ended { .. } => .None
+        .Usage(context) => {
+            for i in 0..t.entries.len() {
+                if t.entries[i] is .Usage { .. } {
+                    t.entries[i] = .Usage { context: context.clone() }
+                    return .Some(i)
+                }
+            }
+            .Some(t.push(.Usage { context: context.clone() }))
+        }
+        .Ready { .. } | .Config(_) | .Modes(_) | .Commands(_) | .Title(_) | .Form { .. } | .Permission { .. } | .Ended { .. } => .None
     }
 }
 

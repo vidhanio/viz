@@ -4,6 +4,7 @@ namespace viz.protocol
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
+    Harnesses
     Threads
     /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
     Create { dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId> }
@@ -31,6 +32,7 @@ pub enum Request {
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Reply {
+    Harnesses { names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName> }
     Done
     Threads { threads: Vec<viz.store.Thread> }
     Created { thread: viz.types.ThreadId }

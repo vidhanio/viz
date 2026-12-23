@@ -149,6 +149,7 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
     if past.turn.source is .Some(source) { parts.push("*${source_text(source)}*") }
     for entry in past.entries {
         parts.push(match entry {
+            .Usage { .. } => continue
             .Text { text } => text.clone()
             .Thought { text } => "*${text}*"
             .Tool { title, status, .. } => "- $title (${status.as_str()})"

@@ -85,6 +85,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
     needs { sql.Db, Places } fails { sql.Error }
 {
     match request {
+        .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone() }
         .Threads => .Threads { threads: viz.store.threads()? }
         .Create { dir, branch, harness, title, parent } => w.create(dir, branch, harness, title, parent, now)?
         .Open { thread } => w.open(thread)?
