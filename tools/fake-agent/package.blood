@@ -1,0 +1,7 @@
+/// A harness that does what its prompt says, for `tools/e2e` and trying things by hand.
+Package {
+    name: "fake_agent"
+    entry: "fake_agent.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "acp", source: .Path { path: "../../pkg/acp" }, caps: [] }]
+}

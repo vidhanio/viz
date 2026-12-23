@@ -1,0 +1,28 @@
+/// `acp.Script` as a process. The script's own documentation lists what a prompt can ask for.
+namespace fake_agent
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        serve() catch { _ => return 1 }
+    }
+}
+
+priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let script = acp.Script.new()
+    let input = std.io.StdinLineReader.new(std.io.Options.default())
+    while input.next_line()? is .Some(line) {
+        match script.receive(std.bytes.of_str(line).view_of()) {
+            .Nothing => {}
+            .Exit => return 3
+            .Run { command } => script.ran(output_of(command))
+        }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(script.take_output().view_of())?
+    }
+    0
+}
+
+/// What a command printed, errors included.
+priv fn output_of(command: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let done = std.sys.Process.run_status(std.sys.shell_command(command)) catch { std.sys.IoError { kind, .. } => return kind.message() }
+    std.text.trim("${done.stdout}${done.stderr}")
+}

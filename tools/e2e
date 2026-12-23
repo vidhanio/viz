@@ -1,26 +1,22 @@
 #!/usr/bin/env bash
 # Drives the real `viz serve` over its socket with curl, against a scripted harness.
 #   tools/e2e            build, then run every scenario; prints one line per check
-#   VIZ_MOCK=path        the mock harness (default: the Rust fixture in ../viz/target/debug)
+#   BUILT=DIR            use what `tools/build DIR` built
 #   KEEP=1               keep the scratch directory, with the daemon's log and every update
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
-mock=$(realpath "${VIZ_MOCK:-../viz/target/debug/viz-mock-acp}") || exit 1
 dir=$(mktemp -d /tmp/viz-e2e.XXXXXX); failed=0
-blood build viz.main -o "$dir/viz" >/dev/null || { echo "FAIL  build"; exit 1; }
+# Harnesses run from this directory, so that leftover ones can be told from anyone else's.
+if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build "$dir" || exit 1; fi
 export VIZ_DIR=$dir; viz=$dir/viz
 cat >"$dir/config.toml" <<TOML
 [harnesses.mock]
 command = ["$dir/harness"]
-env.VIZ_MOCK_ACP_RESUME = { file = "$dir/resume" }
 [bots.keeper]
 harness = "mock"
 schedule = [{ name = "tidy", cron = "0 3 * * *", prompt = "tidy up" }]
 TOML
-echo load >"$dir/resume"
-# A name of our own, so that leftover harnesses can be told from anyone else's.
-ln -s "$mock" "$dir/harness"
 finish() {
   kill "$daemon" "$listener" 2>/dev/null; wait 2>/dev/null; pkill -f "^$dir/harness"
   if [ -n "${KEEP:-}" ] || [ $failed = 1 ]; then echo "kept  $dir"; else rm -rf "$dir"; fi

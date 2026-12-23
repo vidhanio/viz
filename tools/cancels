@@ -5,15 +5,13 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
 each=${1:-125}
-mock=$(realpath "${VIZ_MOCK:-../viz/target/debug/viz-mock-acp}") || exit 1
 dir=$(mktemp -d /tmp/viz-cancels.XXXXXX); export VIZ_DIR=$dir; viz=$dir/viz
 blood build viz.main -o "$viz" >"$dir/build" 2>&1 || { cat "$dir/build"; exit 1; }
-ln -s "$mock" "$dir/harness"; echo load >"$dir/resume"
+blood build fake_agent.main -o "$dir/harness" >"$dir/build" 2>&1 || { cat "$dir/build"; exit 1; }
 cat >"$dir/config.toml" <<TOML
 default_harness = "mock"
 [harnesses.mock]
 command = ["$dir/harness"]
-env.VIZ_MOCK_ACP_RESUME = { file = "$dir/resume" }
 TOML
 "$viz" serve >"$dir/log" 2>&1 & daemon=$!
 trap 'kill $daemon 2>/dev/null; wait; rm -rf "$dir"' EXIT

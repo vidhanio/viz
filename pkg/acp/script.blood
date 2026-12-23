@@ -1,0 +1,137 @@
+/// The agent's side of the protocol, for tests: an agent that does what its prompt says. It does no I/O, so the same
+/// script can sit in a process or in memory.
+///
+/// The last line of a prompt, without a leading `@name`, picks what happens:
+///   ask            asks which colour, in a form, and repeats the answer
+///   choose         asks for permission, and repeats the choice
+///   wait-cancel    runs until it is cancelled
+///   hang           runs forever, ignoring a cancel
+///   crash          exits in the middle of the turn
+///   run COMMAND    runs a shell command and says what it printed
+/// Anything else is repeated back.
+namespace acp
+
+/// What the script can't do itself.
+@derive(Eq, Show)
+pub enum Effect {
+    Nothing
+    /// Exit without another word.
+    Exit
+    /// Run this, then call `Script.ran` with what it printed.
+    Run { command: str }
+}
+
+pub struct Script {
+    priv output: std.bytes.Bytes
+    priv session: str
+    /// The prompt being answered.
+    priv turn: Option<jsonrpc.Id>
+    priv deaf: bool
+}
+
+@derive(std.Json)
+priv struct ScriptPrompt { sessionId: str = "", prompt: Vec<ScriptBlock> = [] }
+
+@derive(std.Json)
+priv struct ScriptBlock { text: str = "" }
+
+pub fn Script.new() -> Script {
+    Script { output: std.bytes.Bytes.new(), session: "scripted", turn: .None, deaf: false }
+}
+
+/// Everything to send, one message to a line.
+pub fn Script.take_output(mut s: Script) -> std.bytes.Bytes { std.mem.replace(mut s.output, std.bytes.Bytes.new()) }
+
+/// Takes one line from the client.
+pub fn Script.receive(mut s: Script, line: [u8]) -> Effect {
+    let message = jsonrpc.parse_message_bytes(line) catch { _ => return .Nothing }
+    match message {
+        .Request { request } => return s.asked(request)
+        .Notification { notification } => {
+            if notification.method == "session/cancel" && !s.deaf { s.end("cancelled") }
+        }
+        .Response { response } => {
+            let said = match response.outcome {
+                .Result { raw } => raw.clone()
+                .Error { error } => error.message.clone()
+            }
+            s.say("answered: $said")
+            s.end("end_turn")
+        }
+    }
+    .Nothing
+}
+
+/// Says what a command printed, and ends the turn.
+pub fn Script.ran(mut s: Script, printed: str) {
+    s.say(printed)
+    s.end("end_turn")
+}
+
+priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
+    let params = std.json.decode<ScriptPrompt>(request.params ?? "{}") catch { std.json.Bad { .. } => ScriptPrompt {} }
+    match request.method {
+        "initialize" => s.reply(request.id, r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}"#)
+        "session/new" => s.reply(request.id, r#"{"sessionId":"scripted"}"#)
+        "session/load" => {
+            s.session = params.sessionId.clone()
+            s.say("replayed history")
+            s.reply(request.id, "{}")
+        }
+        "session/prompt" => {
+            s.turn = .Some(request.id.clone())
+            let text = std.text.join([b.text.clone() for b in params.prompt], "\n")
+            return s.act(text)
+        }
+        _ => {
+            jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code: -32601, message: "not in the script" }, mut s.output)
+            s.output.push_byte('\n')
+        }
+    }
+    .Nothing
+}
+
+priv fn Script.act(mut s: Script, text: str) -> Effect {
+    let lines = std.text.split(text, "\n")
+    let order: str = std.text.trim(lines[lines.len() - 1])
+    if order.starts_with("@") {
+        let at = std.text.find(order, " ") ?? 0
+        if at > 0 { order = order[at + 1..].clone() }
+    }
+    if order.starts_with("run ") { return .Run { command: order[4..].clone() } }
+    match order {
+        "ask" => s.request("elicitation/create", r#""mode":"form","message":"Which colour?","requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#)
+        "choose" => s.request("session/request_permission", r#""toolCall":{"toolCallId":"t1","title":"Paint"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#)
+        "wait-cancel" => {}
+        "hang" => s.deaf = true
+        "crash" => return .Exit
+        _ => {
+            s.say("echo: $text")
+            s.end("end_turn")
+        }
+    }
+    .Nothing
+}
+
+priv fn Script.request(mut s: Script, method: str, params: str) {
+    s.line("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(s.session)},$params}}")
+}
+
+priv fn Script.say(mut s: Script, text: str) {
+    s.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(s.session)},\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}}}")
+}
+
+priv fn Script.end(mut s: Script, reason: str) {
+    let id = std.mem.take(mut s.turn) ?? { return }
+    s.reply(id, "{\"stopReason\":\"$reason\"}")
+}
+
+priv fn Script.reply(mut s: Script, id: jsonrpc.Id, result: str) {
+    jsonrpc.encode_result_raw_into(id, result, mut s.output) catch { _ => {} }
+    s.output.push_byte('\n')
+}
+
+priv fn Script.line(mut s: Script, text: str) {
+    s.output.push_str(text)
+    s.output.push_byte('\n')
+}

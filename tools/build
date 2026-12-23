@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Builds viz and its fakes into a directory, one after another: Blood refuses two builds of a workspace at once.
+# Usage: tools/build DIR
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
+for pair in viz.main:viz fake_agent.main:harness fake_discord.main:discord; do
+  blood build "${pair%:*}" -o "$1/${pair#*:}" >"$1/build" 2>&1 || { echo "FAIL  build"; cat "$1/build"; exit 1; }
+done
+rm "$1/build"

@@ -1,0 +1,260 @@
+/// A stand-in for Discord. Bots connect to it as they would to the real one, with tokens like
+/// `1319483310926594099:ava`: an id and a name. Ids are as long as real ones.
+///
+///     fake-discord PORT
+///     curl localhost:PORT/fake/say -d '{"author":"198273645091827364","name":"vee","channel":"1319482207996870718","content":"<@1319483310926594099> hi"}'
+///     curl localhost:PORT/fake/say -d '{"author":"198273645091827364","name":"vee","channel":"1319490021447860255","dm":"1319483310926594099","content":"hi"}'
+///     curl localhost:PORT/fake/drop -d ''      # cuts every bot's connection
+///     curl localhost:PORT/fake/log             # what bots have done, one line each
+namespace fake_discord
+
+priv const GUILD: str = "1319482207153946701"
+
+/// The first message's id. Real ones are this long, too long for a JSON number to hold exactly.
+priv const FIRST_MESSAGE: u64 = 1_320_114_862_509_527_040
+
+@derive(std.Json)
+priv struct User { id: str, username: str, bot: bool }
+
+@derive(std.Json)
+priv struct Replied { id: str, author: User, content: str }
+
+@derive(std.Json)
+priv struct Message {
+    id: str
+    channel_id: str
+    guild_id: Option<str>
+    author: User
+    content: str
+    mentions: Vec<User>
+    referenced_message: Option<Replied>
+}
+
+@derive(std.Json)
+priv struct Event { op: u64, s: u64, t: str, d: Message }
+
+@derive(std.Json)
+priv struct Said { author: str, name: str, channel: str, content: str, dm: Option<str> = .None, reply_to: Option<str> = .None }
+
+@derive(std.Json)
+priv struct Reference { message_id: str }
+
+@derive(std.Json)
+priv struct Posted { content: str, message_reference: Option<Reference> = .None }
+
+@derive(std.Json)
+priv struct Identify { d: Credentials }
+
+@derive(std.Json)
+priv struct Credentials { token: str = "" }
+
+priv struct World {
+    users: Vec<User>
+    messages: Vec<Message>
+    /// Direct message channels, and the bot at the other end.
+    directs: Map<str, str>
+    log: Vec<str>
+    sent: u64
+    /// Messages bots haven't been sent yet.
+    fresh: Vec<Message>
+}
+
+priv fn World.meet(mut w: World, id: str, name: str, bot: bool) -> User {
+    for user in w.users { if user.id == id { return user.clone() } }
+    let user = User { id: id.clone(), username: name.clone(), bot }
+    w.users.push(user.clone())
+    user
+}
+
+priv fn World.post(mut w: World, move author: User, channel: str, content: str, reply_to: Option<str>) -> Message {
+    let referenced: Option<Replied> = .None
+    if reply_to is .Some(id) {
+        for m in w.messages {
+            if m.id == id { referenced = .Some(Replied { id: m.id.clone(), author: m.author.clone(), content: m.content.clone() }) }
+        }
+    }
+    let message = Message {
+        id: "${FIRST_MESSAGE + w.messages.len()}", channel_id: channel.clone(),
+        guild_id: if w.directs.contains_str(channel) { .None } else { .Some(GUILD.clone()) }, author, content: content.clone(),
+        mentions: [user.clone() for user in w.users if content.contains("<@${user.id}>")], referenced_message: referenced,
+    }
+    w.messages.push(message.clone())
+    w.fresh.push(message.clone())
+    message
+}
+
+/// Who a request or a connection is from.
+priv fn World.bot(mut w: World, token: str) -> User {
+    let bare = token.replace("Bot ", "")
+    let parts = std.text.split(bare, ":")
+    w.meet(parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "bot" }, true)
+}
+
+/// Answers one REST request with a status and a body.
+priv fn World.answer(mut w: World, method: str, path: str, token: str, body: str) -> (u16, str) fails { std.json.Bad } {
+    match path {
+        "/fake/log" => return (200, std.text.join(["$line\n" for line in w.log], ""))
+        "/fake/say" => {
+            let said = std.json.decode<Said>(body)?
+            if said.dm is .Some(bot) { w.directs.insert(said.channel.clone(), bot.clone()) }
+            let author = w.meet(said.author, said.name, false)
+            return (200, w.post(move author, said.channel, said.content, said.reply_to).id.clone())
+        }
+        _ => {}
+    }
+    let me = w.bot(token)
+    let bare = std.text.split(path, "?")
+    let parts = std.text.split(bare[0], "/")
+    // "", "channels", CHANNEL, "messages", MESSAGE, "reactions", EMOJI, "@me"
+    if parts.len() < 3 || parts[1] != "channels" { return (404, "{}") }
+    let channel = parts[2].clone()
+    if parts.len() == 3 {
+        let kind: u8 = if w.directs.contains_str(channel) { 1 } else { 0 }
+        return (200, "{\"type\":$kind,\"name\":\"general\"}")
+    }
+    if parts[3] == "typing" {
+        w.log.push("${me.username} typing in $channel")
+        return (204, "")
+    }
+    if parts.len() == 7 || parts.len() == 8 {
+        let emoji = ""
+        std.url.decode_component(parts[6], mut emoji) catch { _ => { emoji = parts[6].clone() } }
+        w.log.push("${me.username} reacted $emoji to ${parts[4]} in $channel")
+        return (204, "")
+    }
+    if method == "GET" {
+        let found = [m.clone() for m in w.messages if m.channel_id == channel]
+        found.reverse()
+        return (200, std.json.encode(found))
+    }
+    let posted = std.json.decode<Posted>(body)?
+    let reply_to: Option<str> = if posted.message_reference is .Some(r) { .Some(r.message_id.clone()) } else { .None }
+    let to = if reply_to is .Some(id) { " to $id" } else { "" }
+    w.log.push("${me.username} posted$to in $channel: ${posted.content}")
+    (200, std.json.encode(w.post(move me, channel, posted.content, reply_to)))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = std.num.parse_u64(if args.is_empty() { "" } else { args[0].clone() }) catch { _ => {
+            std.sys.Stdio.eprintln("usage: fake-discord PORT")
+            return 1
+        } }
+        serve(port.to_u16()) catch { std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("fake-discord: ${kind.message()}")
+            return 1
+        } }
+        0
+    }
+}
+
+priv fn serve(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 64 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let world = World { users: [], messages: [], directs: Map.new(), log: [], sent: 1, fresh: [] }
+    let sockets: Vec<std.os.Fd> = []
+    defer sockets.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    let owners: Vec<str> = []
+    while true {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            _ => ?
+        }
+        match move accepted {
+            .Some(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, false)
+                let request = read_request(fd)
+                if request.starts_with("GET /?") {
+                    // A bot's gateway connection: greet it, learn who it is, and keep it.
+                    let owner = greet(fd, request, mut world) catch { std.sys.IoError { .. } => "" }
+                    sockets.push(fd)
+                    owners.push(owner)
+                } else {
+                    let first = std.text.split(std.text.split(request, "\r\n")[0], " ")
+                    let path = if first.len() > 1 { first[1].clone() } else { "/" }
+                    if path == "/fake/drop" {
+                        while !sockets.is_empty() {
+                            let old = sockets.pop() catch { std.NotFound { .. } => break }
+                            std.sys.Net.close_quiet(move old)
+                        }
+                        owners.clear()
+                    }
+                    let answered: (u16, str) = world.answer(first[0], path, header(request, "authorization"), body_of(request)) catch {
+                        std.json.Bad { .. } => (400, "{}")
+                    }
+                    // An answer without content may not state a length.
+                    let length = if answered.0 == 204 { "" } else { "Content-Length: ${answered.1.len}\r\n" }
+                    let _ = try send(fd, "HTTP/1.1 ${answered.0} Fake\r\n${length}Connection: close\r\n\r\n${answered.1}")
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2))
+        }
+        for message in std.mem.take(mut world.fresh) {
+            world.sent += 1
+            let event = std.json.encode(Event { op: 0, s: world.sent, t: "MESSAGE_CREATE", d: message.clone() })
+            let only = world.directs.get_str(message.channel_id) catch { std.NotFound {} => "" }
+            for i in 0..sockets.len() {
+                if only == "" || only == owners[i] { let _ = try send_frame(sockets[i], event) }
+            }
+        }
+    }
+}
+
+/// Completes the WebSocket handshake and the bot's login. Returns its id.
+priv fn greet(fd: std.os.Fd, request: str, mut world: World) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let accept = http.websocket_accept_key(header(request, "sec-websocket-key"))
+    send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+    // Longer than any test: heartbeats are never read.
+    send_frame(fd, r#"{"op":10,"d":{"heartbeat_interval":3600000}}"#)?
+    let hello = read_frame(fd)?
+    let login = std.json.decode<Identify>(hello) catch { std.json.Bad { .. } => Identify { d: Credentials {} } }
+    let me = world.bot(login.d.token)
+    world.log.push("${me.username} connected")
+    send_frame(fd, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"s\",\"user\":{\"id\":\"${me.id}\"}}}")?
+    me.id.clone()
+}
+
+priv fn send(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rest: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Net.send(fd, rest.view_of())?
+}
+
+priv fn send_frame(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), .None).view_of())?
+}
+
+priv fn read_frame(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        if http.ws_decode_frame(input.view_of(), 1_048_576) is .Frame { frame, .. } { return std.text.from_utf8_lossy(frame.payload.view_of()) }
+        if std.sys.Net.recv(fd, mut input)? == 0 { return "" }
+    }
+}
+
+/// Everything up to the end of the body, or as much as came.
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        let more = std.sys.Net.recv(fd, mut input) catch { std.sys.IoError { .. } => 0 }
+        let text = std.text.from_utf8_lossy(input.view_of())
+        let length = std.num.parse_u64(header(text, "content-length")) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        if more == 0 || (text.contains("\r\n\r\n") && body_of(text).len >= length) { return text }
+    }
+}
+
+priv fn header(request: str, name: str) -> str {
+    for line in std.text.split(request, "\r\n") {
+        if std.text.lower(line).starts_with("$name: ") { return line[name.len + 2..].clone() }
+        if line == "" { break }
+    }
+    ""
+}
+
+priv fn body_of(request: str) -> str {
+    let at = std.text.find(request, "\r\n\r\n") ?? { return "" }
+    request[at + 4..].clone()
+}
