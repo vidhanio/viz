@@ -11,3 +11,8 @@ result-*
 .env
 *.sqlite
 *.sqlite-*
+
+# left from the Rust viz: target/ still holds the mock harness tools/e2e drives
+/target/
+/docs/
+/.claude/

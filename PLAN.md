@@ -107,6 +107,9 @@ a blocking compiler bug waits on upstream.
 
 ## Plan
 
+**Where it is (2026-12-22):** 1 and 2 are done. 3 works with DeepSeek; Claude and Codex are untried. 4 is written and tested
+against a scripted Discord, not a real one. 5 has the socket and every command; the TUI comes next.
+
 Rust viz stays the daily driver until step 6, and the port uses its own state directory. A *stop* means pausing to ask the owner.
 
 1. **Run loop.** One scope owning a child, a command channel and a cancel, eight at once, with noisy stderr, partial

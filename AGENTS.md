@@ -108,6 +108,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 
 ### Tests
 
+- `/tmp` tools and real harness runs get a `VIZ_DIR` of their own; `viz` on the `PATH` may be the installed Rust one.
 - A test that takes `(seed: u64)` is a seeded test, the only kind `blood test --seeds N` runs; it runs once per seed.
 - Under `--asan`, any test with real `PoolTasks` reports one 73,728-byte leak per worker. That is Blood's pool, which
   `tools/gate --deep` suppresses by name; it needs `llvm-symbolizer`.

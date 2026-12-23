@@ -16,6 +16,8 @@ printf '[harnesses.claude]\ncommand = ["claude-agent-acp"]\n' > "$VIZ_DIR/config
 ./viz new "First thread"                    # in this directory; prints the thread's id
 ./viz new --branch fix "Second thread"      # in a new worktree
 ./viz send 1 "What is in this directory?"
-./viz show 1
+./viz wait 1                                # until it finishes or asks something
+./viz search directory
+./viz remind --thread 1 1h30m "Check again"
 ./viz watch                                 # every change, as JSON
 ```
