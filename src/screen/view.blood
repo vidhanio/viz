@@ -179,6 +179,21 @@ priv fn paint_line(mut v: tui.View<Msg>, line: Line) {
     }
     let bg = if line.ink == .Prompt || line.ink == .From { FIELD } else { BASE }
     v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2), background: color(bg)) { v =>
-        label(mut v, line.text, ink, line.ink == .Question)
+        if line.spans.is_empty() {
+            label(mut v, line.text, ink, line.ink == .Question)
+        } else {
+            v.rich(width: .Fill, height: cells(1), foreground: color(ink), bold: line.ink == .Question) { v =>
+                for sp in line.spans {
+                    let face = sp.face
+                    v.span(line.text[sp.start..sp.end],
+                        foreground: color(if face.code { BLUE } else { ink }),
+                        bold: face.bold,
+                        dim: face.dim,
+                        italic: face.italic,
+                        underline: face.underline,
+                        strike: face.strike)
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,121 @@
+namespace viz.screen
+
+priv fn mark_screen(text: str, width: u64) -> Screen {
+    let s = Screen { dir: "/r" }
+    let turn = viz.store.Turn {
+        id: viz.types.TurnId.new(1), status: .Completed, prompt: "", source: .None,
+        error: .None, started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+    }
+    s.model.turns.push(viz.protocol.PastTurn {
+        turn,
+        entries: [viz.transcript.Entry.Text { text: text.clone() }],
+    })
+    s.measure(width)
+    s
+}
+
+priv fn mark_span(s: Screen, needle: str) -> Option<Span> {
+    for line in s.timeline.lines {
+        if line.text.contains(needle) {
+            let at = std.text.find(line.text, needle) ?? 0u64
+            for sp in line.spans {
+                if at >= sp.start && at < sp.end { return .Some(sp) }
+            }
+        }
+    }
+    .None
+}
+
+test "screen markdown keeps bold, italic, code, headings, links and code blocks styled" {
+    let s = mark_screen("# Head\n\n**bold** *italic* `code` [link](https://e.test) ~~gone~~\n\n```\nfn main() {}\n```\n", 80u64)
+    let missing = Span { start: 0u64, end: 0u64, face: Face {} }
+    let head = mark_span(s, "Head") ?? missing
+    assert head.face.bold && head.face.underline && !head.face.italic
+    let bold = mark_span(s, "bold") ?? missing
+    assert bold.face.bold && !bold.face.italic && !bold.face.code
+    let italic = mark_span(s, "italic") ?? missing
+    assert italic.face.italic && !italic.face.bold
+    let code = mark_span(s, "code") ?? missing
+    assert code.face.code && !code.face.bold
+    let link = mark_span(s, "link") ?? missing
+    assert link.face.underline && !link.face.code
+    let url = mark_span(s, "https://e.test") ?? missing
+    assert url.face.dim && !url.face.code
+    let gone = mark_span(s, "gone") ?? missing
+    assert gone.face.strike
+    let block = mark_span(s, "fn main()") ?? missing
+    assert block.face.dim
+
+    let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    let out = app.ansi_str()
+    assert out.contains("Head") && out.contains("bold") && out.contains("fn main()")
+    // Inline code uses the palette's blue rather than md's raw cyan SGR.
+    assert out.contains("38;2;146;186;250mcode")
+}
+
+test "screen markdown sanitizes agent escapes before formatting" {
+    let evil = "safe \x1b[31mred\x1b[0m \x1b]0;owned\x07tail \x1b[2Jgone \u{009b}31m\u{009b}0m `\x1b[32mcode\x1b[0m`"
+    let s = mark_screen(evil, 80u64)
+    let joined = ""
+    for line in s.timeline.lines {
+        assert !line.text.contains("\x1b")
+        assert !line.text.contains("\x07")
+        assert !line.text.contains("\u{009b}")
+        joined.push(line.text)
+    }
+    assert joined.contains("safe red tail") && joined.contains("gone")
+    assert joined.contains("code")
+
+    let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    let out = app.ansi_str()
+    assert !out.contains("\x1b[31m") && !out.contains("\x1b[2J")
+    assert !out.contains("]0;") && !out.contains("\x07") && !out.contains("owned")
+    assert out.contains("safe red tail") && out.contains("code")
+}
+
+test "screen markdown wraps CJK, emoji and long words and carries styles across lines" {
+    let plain = "日本語の文章が長いので折り返します 🚀✨ supercalifragilisticexpialidocious"
+    let s = mark_screen(plain, 20u64)
+    let joined = ""
+    for line in s.timeline.lines {
+        assert ui.tokens.str_width_with(line.text, ui.tokens.WidthMethod.Unicode) <= 16u64
+        assert line.spans.is_empty()
+        joined.push(line.text)
+    }
+    assert std.text.replace(joined, " ", "") == std.text.replace(plain, " ", "")
+
+    let styled = "**aaaaaaaaaaaaaaaaaaaaaaaa**"
+    let wrapped = mark_screen(styled, 20u64)
+    let letters = 0u64
+    let bold = false
+    for line in wrapped.timeline.lines {
+        let at = std.text.find(line.text, "a") ?? line.text.len
+        if at < line.text.len {
+            letters += line.text.len
+            for sp in line.spans {
+                if at >= sp.start && at < sp.end { bold = bold || sp.face.bold }
+            }
+        }
+    }
+    assert letters == 24u64 && bold
+}
+
+test "screen markdown leaves unstyled lines on the plain text path" {
+    let s = mark_screen("just plain words here\n\n\n", 80u64)
+    let found = false
+    let markdown_lines = 0u64
+    for line in s.timeline.lines {
+        if line.text.contains("just plain words here") {
+            found = true
+            assert line.text == "just plain words here"
+            assert line.spans.is_empty()
+        }
+        if !line.text.is_empty() { markdown_lines += 1u64 }
+    }
+    assert found && markdown_lines == 1u64
+    let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("just plain words here")
+}

@@ -4,7 +4,20 @@ namespace viz.screen
 @derive(Copy, Eq, Show)
 enum Ink { Body, Prompt, From, Aside, Bad, Good, Question }
 
-struct Line { text: str, ink: Ink }
+@derive(Copy, Eq, Show)
+struct Face {
+    bold: bool = false
+    dim: bool = false
+    italic: bool = false
+    underline: bool = false
+    strike: bool = false
+    code: bool = false
+}
+
+@derive(Copy, Eq, Show)
+struct Span { start: u64, end: u64, face: Face }
+
+struct Line { text: str, ink: Ink, spans: Vec<Span> = [] }
 
 struct Timeline {
     lines: Vec<Line> = []
@@ -27,12 +40,184 @@ priv fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
 }
 
 priv fn Timeline.markdown(mut t: Timeline, text: str) {
-    // md owns Markdown, the cell renderer owns styling. Never feed agent escapes to the host.
-    let formatted = md.to_ansi(text, std.num.max(10u64, std.u64.saturating_sub(t.width, 4)))
-    let plain = std.bytes.Bytes.new()
-    let pending: ansi.Pending = .None
-    ansi.strip_into(formatted, mut pending, .All, mut plain)
-    t.write(std.text.trim_end(plain.into_str_lossy()), .Body)
+    // Agent text is untrusted: strip its controls before Markdown ever parses it.
+    let clean = terminal.sanitize(text)
+    let formatted = md.to_ansi(clean, std.num.max(10u64, std.u64.saturating_sub(t.width, 4)))
+    for line in parse_markdown(formatted) { t.write_mark(line) }
+}
+
+priv fn Face.plain(f: Face) -> bool {
+    !f.bold && !f.dim && !f.italic && !f.underline && !f.strike && !f.code
+}
+
+priv fn mark_face_code(face: Face, code: u64) -> Face {
+    let next = face
+    match code {
+        0 => next = Face {},
+        1 => next.bold = true,
+        2 => next.dim = true,
+        3 => next.italic = true,
+        4 => next.underline = true,
+        9 => next.strike = true,
+        22 => { next.bold = false; next.dim = false },
+        23 => next.italic = false,
+        24 => next.underline = false,
+        29 => next.strike = false,
+        36 => next.code = true,
+        39 => next.code = false,
+        _ => (),
+    }
+    next
+}
+
+priv fn mark_face_sgr(face: Face, seq: [u8]) -> Face {
+    let n = seq.len()
+    if n < 3 { return face }
+    let start = if seq[0] == 0x1Bu8 && seq[1] == '[' { 2u64 }
+        else if seq[0] == 0xC2u8 && seq[1] == 0x9Bu8 { 2u64 }
+        else { return face }
+    if seq[n - 1] != 'm' { return face }
+    let next = face
+    let code = 0u64
+    let digits = false
+    let i = start
+    while i < n {
+        let b = seq[i]
+        if b >= '0' && b <= '9' {
+            code = code * 10u64 + (b - '0').to_u64()
+            digits = true
+            i += 1u64
+            continue
+        }
+        if b == ';' || b == 'm' {
+            next = mark_face_code(next, if digits { code } else { 0u64 })
+            code = 0u64
+            digits = false
+            i += 1u64
+            if b == 'm' { break }
+            continue
+        }
+        return face
+    }
+    next
+}
+
+priv fn mark_append(mut bytes: std.bytes.Bytes, mut spans: Vec<Span>, chunk: [u8], face: Face) {
+    if chunk.len() == 0 { return }
+    let start = bytes.len()
+    bytes.push_bytes(chunk)
+    let end = bytes.len()
+    if spans.len() > 0 {
+        let last = spans.len() - 1
+        let prior = spans[last]
+        if prior.face == face && prior.end == start {
+            spans[last] = Span { start: prior.start, end, face }
+            return
+        }
+    }
+    spans.push(Span { start, end, face })
+}
+
+priv fn parse_markdown(formatted: str) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let bytes: [u8] = formatted
+    let at = 0u64
+    let line = std.bytes.Bytes.new()
+    let spans: Vec<Span> = []
+    let face = Face {}
+    while at < bytes.len {
+        let esc = ansi.find_control(bytes, at, bytes.len)
+        let i = at
+        while i < esc {
+            let nl = std.bytes.find_byte(bytes, i, esc, '\n')
+            let end = if nl < esc { nl } else { esc }
+            if end > i { mark_append(mut line, mut spans, bytes[i..end], face) }
+            if nl < esc {
+                let text = std.text.from_utf8_lossy(line.view_of())
+                lines.push(Line { text, ink: .Body, spans: spans.clone() })
+                line.clear()
+                spans = Vec.new()
+                i = nl + 1u64
+            } else { i = esc }
+        }
+        at = esc
+        if at < bytes.len {
+            let end = ansi.sequence_end(bytes, at)
+            let next = if end > at { end } else { at + 1u64 }
+            face = mark_face_sgr(face, bytes[at..next])
+            at = next
+        }
+    }
+    if lines.len() == 0 || line.len() > 0 {
+        let text = std.text.from_utf8_lossy(line.view_of())
+        lines.push(Line { text, ink: .Body, spans })
+    }
+    while lines.len() > 0 {
+        let last = lines.len() - 1
+        let trimmed = std.text.trim_end(lines[last].text.clone())
+        if trimmed.len() == 0 && last > 0 {
+            lines.truncate(last)
+            continue
+        }
+        if trimmed.len() == lines[last].text.len() { break }
+        if trimmed.len() == 0 {
+            lines[0] = Line { text: "", ink: .Body }
+            break
+        }
+        let spans = trim_mark_spans(lines[last].spans.clone(), trimmed.len())
+        lines[last] = Line { text: trimmed, ink: .Body, spans }
+        break
+    }
+    if lines.is_empty() { lines.push(Line { text: "", ink: .Body }) }
+    lines
+}
+
+priv fn trim_mark_spans(spans: Vec<Span>, keep: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for sp in spans {
+        if sp.start >= keep { break }
+        let end = std.num.min(sp.end, keep)
+        if end > sp.start { out.push(Span { start: sp.start, end, face: sp.face }) }
+    }
+    out
+}
+
+priv fn slice_mark_spans(spans: [Span], from: u64, to: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for sp in spans {
+        if sp.end <= from { continue }
+        if sp.start >= to { break }
+        let start = std.num.max(sp.start, from)
+        let end = std.num.min(sp.end, to)
+        if end > start {
+            out.push(Span { start: start - from, end: end - from, face: sp.face })
+        }
+    }
+    out
+}
+
+priv fn mark_styled_spans(spans: Vec<Span>) -> Vec<Span> {
+    let styled = false
+    for sp in spans {
+        if !sp.face.plain() { styled = true }
+    }
+    if styled { spans } else { Vec.new() }
+}
+
+priv fn Timeline.write_mark(mut t: Timeline, line: Line) {
+    let width = std.num.max(1u64, std.u64.saturating_sub(t.width, 4))
+    if line.text.len() == 0 {
+        t.lines.push(Line { text: "", ink: .Body })
+        return
+    }
+    let pos = 0u64
+    while pos < line.text.len() {
+        let part = ui.tokens.wrap_break(line.text, pos, line.text.len(), width)
+        let end = part.end
+        let spans = mark_styled_spans(slice_mark_spans(line.spans.view_of(), pos, end))
+        t.lines.push(Line { text: line.text[pos..end].clone(), ink: .Body, spans })
+        pos = part.next
+    }
 }
 
 priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: bool) {
