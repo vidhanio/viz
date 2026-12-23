@@ -3,22 +3,22 @@ namespace viz.store
 /// A prompt to give a thread later. A repeating one has a `name` and a `cron` line; a reminder has neither.
 @derive(Eq, Show, sql.Row, std.Json)
 pub struct Timer {
-    pub id: i64
-    pub thread: i64
-    pub due_at: i64
+    pub id: viz.types.TimerId
+    pub thread: viz.types.ThreadId
+    pub due_at: viz.types.Moment
     pub name: Option<str>
     pub cron: Option<str>
     pub prompt: str
 }
 
-pub fn add_reminder(thread: i64, due_at: i64, prompt: str) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn add_reminder(thread: viz.types.ThreadId, due_at: viz.types.Moment, prompt: str) -> viz.types.TimerId needs { sql.Db } fails { sql.Error } {
     sql"""
         INSERT INTO timers (thread, due_at, prompt) VALUES ($thread, $due_at, $prompt) RETURNING id
-    """.returning_one<Id>()?.id
+    """.scalar<viz.types.TimerId>()?
 }
 
 /// Sets the repeating timer `name` of a thread. One whose cron line is unchanged keeps its due time.
-pub fn set_schedule(thread: i64, name: str, cron: str, due_at: i64, prompt: str) needs { sql.Db } fails { sql.Error } {
+pub fn set_schedule(thread: viz.types.ThreadId, name: str, cron: str, due_at: viz.types.Moment, prompt: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"""
         INSERT INTO timers (thread, name, cron, due_at, prompt) VALUES ($thread, $name, $cron, $due_at, $prompt)
         ON CONFLICT (thread, name) DO UPDATE SET
@@ -32,11 +32,11 @@ pub fn timers() -> Vec<Timer> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, thread, due_at, name, cron, prompt FROM timers ORDER BY due_at, id".query_as<Timer>()?
 }
 
-pub fn move_timer(id: i64, due_at: i64) needs { sql.Db } fails { sql.Error } {
+pub fn move_timer(id: viz.types.TimerId, due_at: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE timers SET due_at = $due_at WHERE id = $id".exec()?
 }
 
 /// False if there was no such timer.
-pub fn delete_timer(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn delete_timer(id: viz.types.TimerId) -> bool needs { sql.Db } fails { sql.Error } {
     sql"DELETE FROM timers WHERE id = $id".exec()? > 0
 }

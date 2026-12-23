@@ -12,7 +12,7 @@ pub enum Command {
 /// What to run, and where.
 pub struct Spec {
     pub harness: viz.config.Harness
-    pub thread: i64
+    pub thread: viz.types.ThreadId
     pub cwd: str
     pub origin: acp.Origin
     pub prompt: str

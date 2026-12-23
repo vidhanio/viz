@@ -3,11 +3,11 @@ namespace viz.store
 /// A turn found by its words.
 @derive(Eq, Show, sql.Row, std.Json)
 pub struct Hit {
-    pub thread: i64
+    pub thread: viz.types.ThreadId
     pub title: str
-    pub turn: i64
+    pub turn: viz.types.TurnId
     pub snippet: str
-    pub started_at: i64
+    pub started_at: viz.types.Moment
 }
 
 priv const SNIPPET_CHARS: u64 = 120

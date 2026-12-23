@@ -1,7 +1,9 @@
 namespace viz.store
 
-priv fn add_thread(title: str, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    create_thread(NewThread { title: title.clone(), repo: "/r", cwd: "/r", harness: "claude" }, now)?
+priv fn at(ms: i64) -> viz.types.Moment { viz.types.Moment { ms } }
+
+priv fn add_thread(title: str, now: i64) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+    create_thread(NewThread { title: title.clone(), repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(now))?
 }
 
 test "a thread runs one turn at a time" {
@@ -9,12 +11,12 @@ test "a thread runs one turn at a time" {
         migrate()?
         let a = add_thread("a", 1)?
         let b = add_thread("b", 1)?
-        let first = start_turn(a, "one", .None, 2)?
-        let refused = try { let _ = start_turn(a, "two", .None, 3)?; false } catch { Busy {} => true, _ => ? }
+        let first = start_turn(a, "one", .None, at(2))?
+        let refused = try { let _ = start_turn(a, "two", .None, at(3))?; false } catch { Busy {} => true, _ => ? }
         assert refused
-        let _ = start_turn(b, "other", .None, 3)?
-        end_turn(first, .Completed, 4)?
-        let _ = start_turn(a, "two", .None, 5)?
+        let _ = start_turn(b, "other", .None, at(3))?
+        end_turn(first, .Completed, at(4))?
+        let _ = start_turn(a, "two", .None, at(5))?
         assert [t.prompt.clone() for t in turns(a, .None, 10)?] == ["one", "two"]
     }
 }
@@ -23,11 +25,11 @@ test "a refused turn leaves the thread as it was" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
-        let _ = start_turn(a, "one", .None, 2)?
-        let _ = (try start_turn(a, "two", .None, 9)).ok()
+        let _ = start_turn(a, "one", .None, at(2))?
+        let _ = (try start_turn(a, "two", .None, at(9))).ok()
         let .Some(seen) = thread(a)? else { assert false; return }
-        assert seen.updated_at == 2
-        assert seen.status == .Some("running")
+        assert seen.updated_at == at(2)
+        assert seen.status == .Some(.Running)
     }
 }
 
@@ -35,13 +37,13 @@ test "a turn keeps its first ending" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
-        let turn = start_turn(a, "one", .None, 2)?
-        end_turn(turn, .Failed { error: "boom" }, 3)?
-        end_turn(turn, .Completed, 4)?
+        let turn = start_turn(a, "one", .None, at(2))?
+        end_turn(turn, .Failed { error: "boom" }, at(3))?
+        end_turn(turn, .Completed, at(4))?
         let all = turns(a, .None, 10)?
-        assert all[0].status == "failed"
+        assert all[0].status == .Failed
         assert all[0].error == .Some("boom")
-        assert all[0].ended_at == .Some(3)
+        assert all[0].ended_at == .Some(at(3))
     }
 }
 
@@ -49,18 +51,18 @@ test "restarting interrupts only what was running" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
-        end_turn(start_turn(a, "done", .None, 2)?, .Completed, 3)?
-        let _ = start_turn(a, "cut off", .None, 4)?
-        assert interrupt_turns(5)? == 1
-        assert [t.status.clone() for t in turns(a, .None, 10)?] == ["completed", "interrupted"]
-        let _ = start_turn(a, "again", .None, 6)?
+        end_turn(start_turn(a, "done", .None, at(2))?, .Completed, at(3))?
+        let _ = start_turn(a, "cut off", .None, at(4))?
+        assert interrupt_turns(at(5))? == 1
+        assert [t.status for t in turns(a, .None, 10)?] == [Status.Completed, .Interrupted]
+        let _ = start_turn(a, "again", .None, at(6))?
     }
 }
 
 test "saving an entry twice keeps the second and its place" {
     provide { sql.sqlite.Memory } {
         migrate()?
-        let turn = start_turn(add_thread("a", 1)?, "go", .None, 2)?
+        let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
         save_entry(turn, 1, .Text { text: "after" })?
         save_entry(turn, 0, .Tool { id: "1", title: "Read", status: "pending" })?
         save_entry(turn, 0, .Tool { id: "1", title: "Read", status: "completed" })?
@@ -72,7 +74,7 @@ test "older turns page backwards" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
-        for prompt in ["1", "2", "3"] { end_turn(start_turn(a, prompt, .None, 2)?, .Completed, 3)? }
+        for prompt in ["1", "2", "3"] { end_turn(start_turn(a, prompt, .None, at(2))?, .Completed, at(3))? }
         let latest = turns(a, .None, 2)?
         assert [t.prompt.clone() for t in latest] == ["2", "3"]
         assert [t.prompt.clone() for t in turns(a, .Some(latest[0].id), 2)?] == ["1"]
@@ -83,8 +85,8 @@ test "deleting a thread removes its words and frees its children" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
-        let child = create_thread(NewThread { title: "c", repo: "/r", cwd: "/r", harness: "claude", parent: .Some(a) }, 1)?
-        save_entry(start_turn(a, "go", .None, 2)?, 0, .Text { text: "x" })?
+        let child = create_thread(NewThread { title: "c", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude"), parent: .Some(a) }, at(1))?
+        save_entry(start_turn(a, "go", .None, at(2))?, 0, .Text { text: "x" })?
         delete_thread(a)?
         assert sql"SELECT count(*) FROM entries".scalar<i64>()? == 0
         let .Some(orphan) = thread(child)? else { assert false; return }
@@ -99,7 +101,7 @@ test "archived threads leave the list and come back with a new turn" {
         let b = add_thread("b", 2)?
         archive_thread(a, true)?
         assert [t.id for t in threads()?] == [b]
-        let _ = start_turn(a, "back", .None, 3)?
+        let _ = start_turn(a, "back", .None, at(3))?
         assert [t.id for t in threads()?] == [a, b]
     }
 }
@@ -107,7 +109,7 @@ test "archived threads leave the list and come back with a new turn" {
 test "replacing an entry replaces its words in the index" {
     provide { sql.sqlite.Memory } {
         migrate()?
-        let turn = start_turn(add_thread("a", 1)?, "go", .None, 2)?
+        let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
         save_entry(turn, 0, .Text { text: "old words" })?
         save_entry(turn, 0, .Text { text: "new words" })?
         assert search("old", 10)?.is_empty()
@@ -123,9 +125,9 @@ test "deleting a thread removes its prompts and entries from search" {
         migrate()?
         let keep = add_thread("keep", 1)?
         let gone = add_thread("gone", 1)?
-        let kept = start_turn(keep, "keep me", .None, 2)?
+        let kept = start_turn(keep, "keep me", .None, at(2))?
         save_entry(kept, 0, .Text { text: "shared alpha" })?
-        let deleted = start_turn(gone, "gone alpha", .None, 3)?
+        let deleted = start_turn(gone, "gone alpha", .None, at(3))?
         save_entry(deleted, 0, .Text { text: "shared alpha" })?
         delete_thread(gone)?
         let hits = search("alpha", 10)?
@@ -138,7 +140,7 @@ test "deleting a thread removes its prompts and entries from search" {
 test "punctuation and unicode are words, never FTS syntax" {
     provide { sql.sqlite.Memory } {
         migrate()?
-        let turn = start_turn(add_thread("a", 1)?, "or café 東京", .None, 2)?
+        let turn = start_turn(add_thread("a", 1)?, "or café 東京", .None, at(2))?
         save_entry(turn, 0, .Text { text: "café 東京 and \"quoted\" - dash * star" })?
         for query in ["\"", "\"unclosed", "-", "*", "-*\"'", "OR", "\" - * OR \"", "café", "CAFÉ", "東京"] {
             let _ = search(query, 10)?
@@ -157,7 +159,7 @@ test "punctuation and unicode are words, never FTS syntax" {
 test "the last word matches as a prefix" {
     provide { sql.sqlite.Memory } {
         migrate()?
-        let turn = start_turn(add_thread("a", 1)?, "remember the milk", .None, 2)?
+        let turn = start_turn(add_thread("a", 1)?, "remember the milk", .None, at(2))?
         save_entry(turn, 0, .Text { text: "milkshake" })?
         assert search("rememb", 10)?.len() == 1
         assert search("remember mil", 10)?.len() == 1
@@ -172,16 +174,16 @@ test "search returns the newest turns first" {
         migrate()?
         let a = add_thread("a", 1)?
         let b = add_thread("b", 1)?
-        let first = start_turn(a, "alpha one", .None, 10)?
-        end_turn(first, .Completed, 11)?
-        let second = start_turn(a, "alpha two", .None, 20)?
-        end_turn(second, .Completed, 21)?
-        let third = start_turn(b, "alpha three", .None, 15)?
+        let first = start_turn(a, "alpha one", .None, at(10))?
+        end_turn(first, .Completed, at(11))?
+        let second = start_turn(a, "alpha two", .None, at(20))?
+        end_turn(second, .Completed, at(21))?
+        let third = start_turn(b, "alpha three", .None, at(15))?
         save_entry(third, 0, .Text { text: "milkshake" })?
         let hits = search("alpha", 10)?
-        assert [h.started_at for h in hits] == [20, 15, 10]
+        assert [h.started_at for h in hits] == [at(20), at(15), at(10)]
         assert search("alpha", 2)?.len() == 2
-        assert search("alpha", 2)?[0].started_at == 20
+        assert search("alpha", 2)?[0].started_at == at(20)
     }
 }
 
@@ -189,7 +191,7 @@ test "a turn appears once with a one-line snippet around its match" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let thread = add_thread("a", 1)?
-        let turn = start_turn(thread, "apple prompt", .None, 2)?
+        let turn = start_turn(thread, "apple prompt", .None, at(2))?
         save_entry(turn, 0, .Text { text: "apple one" })?
         save_entry(turn, 1, .Text { text: "first line\n${std.text.repeat("filler ", 40)}needle${std.text.repeat(" tail", 40)}\nlast" })?
         save_entry(turn, 2, .Text { text: "apple two" })?
@@ -197,7 +199,7 @@ test "a turn appears once with a one-line snippet around its match" {
         let hits = search("needle", 10)?
         assert hits.len() == 1
         let hit = hits[0]
-        assert hit.thread == thread && hit.title == "a" && hit.turn == turn && hit.started_at == 2
+        assert hit.thread == thread && hit.title == "a" && hit.turn == turn && hit.started_at == at(2)
         assert hit.snippet.contains("needle")
         assert !hit.snippet.contains("\n")
         assert hit.snippet.starts_with("…") && hit.snippet.ends_with("…")
@@ -207,7 +209,7 @@ test "a turn appears once with a one-line snippet around its match" {
 test "no query text makes search fail" (seed: u64) {
     provide { sql.sqlite.Memory } {
         migrate()?
-        let turn = start_turn(add_thread("a", 1)?, "ordinary words", .None, 2)?
+        let turn = start_turn(add_thread("a", 1)?, "ordinary words", .None, at(2))?
         save_entry(turn, 0, .Text { text: "more words \" - * OR café 東京" })?
         verify.property(name: "search_tolerates_any_query", seed: seed, trials: 40) { mut t =>
             let ascii = t.ascii(48u64)

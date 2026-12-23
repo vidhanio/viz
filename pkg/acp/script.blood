@@ -44,7 +44,7 @@ pub fn Script.take_output(mut s: Script) -> std.bytes.Bytes { std.mem.replace(mu
 
 /// Takes one line from the client.
 pub fn Script.receive(mut s: Script, line: [u8]) -> Effect {
-    let message = jsonrpc.parse_message_bytes(line) catch { _ => return .Nothing }
+    let message = jsonrpc.parse_message_bytes(line) catch { jsonrpc.Error { .. } => return .Nothing }
     match message {
         .Request { request } => return s.asked(request)
         .Notification { notification } => {
@@ -127,11 +127,16 @@ priv fn Script.end(mut s: Script, reason: str) {
 }
 
 priv fn Script.reply(mut s: Script, id: jsonrpc.Id, result: str) {
-    jsonrpc.encode_result_raw_into(id, result, mut s.output) catch { _ => {} }
-    s.output.push_byte('\n')
+    s.line("{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id(id)},\"result\":$result}")
 }
 
 priv fn Script.line(mut s: Script, text: str) {
     s.output.push_str(text)
     s.output.push_byte('\n')
+}
+
+priv fn jsonrpc_id(id: jsonrpc.Id) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(id, mut out)
+    std.text.from_utf8_lossy(out.view_of())
 }

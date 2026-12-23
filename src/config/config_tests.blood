@@ -363,8 +363,8 @@ prompt = "Summarise my inbox"
         put("/home/me/discord-token", "discord-secret\n\n")?
         std.sys.Env.Test.set("API_TOKEN", "env-secret\n")
         let config = load("/cfg/viz.toml", "/home/me")?
-        assert config.default_harness == .Some("claude")
-        let harness = config.harnesses.get_str("claude")?
+        assert config.default_harness == .Some(viz.types.HarnessName.new("claude"))
+        let harness = config.harnesses.get(viz.types.HarnessName.new("claude"))?
         assert harness.command == ["claude-agent-acp", "--flag"]
         let api = harness.env.get_str("API")?
         let file = harness.env.get_str("FILE")?
@@ -374,8 +374,8 @@ prompt = "Summarise my inbox"
         assert abs.expose() == "abs-secret"
         assert config.bots.len() == 1
         let bot = config.bots.get(0)?
-        assert bot.name == "keeper"
-        assert bot.harness == "claude"
+        assert bot.name == viz.types.BotName.new("keeper")
+        assert bot.harness == viz.types.HarnessName.new("claude")
         assert bot.instructions == .Some("Be kind.\n")
         assert bot.problem is .None
         assert discord_token(bot) == .Some("discord-secret\n")
@@ -456,10 +456,10 @@ channels = ["7"]
         put("/home/me/good-token", "good-token\n")?
         let config = load("/cfg/viz.toml", "/home/me")?
         assert config.bots.len() == 4u64
-        assert config.bots[0].name == "good"
-        assert config.bots[1].name == "bad_token"
-        assert config.bots[2].name == "bad_instructions"
-        assert config.bots[3].name == "both"
+        assert config.bots[0].name == viz.types.BotName.new("good")
+        assert config.bots[1].name == viz.types.BotName.new("bad_token")
+        assert config.bots[2].name == viz.types.BotName.new("bad_instructions")
+        assert config.bots[3].name == viz.types.BotName.new("both")
         let good = config.bots.get(0)?
         assert good.problem is .None
         assert good.instructions == .Some("good instructions")
@@ -533,7 +533,7 @@ channels = ["7"]
         assert !shown.contains("SHOW_FILE_SECRET")
         assert !shown.contains("SHOW_TOKEN_SECRET")
         assert shown.contains("<REDACTED>")
-        let harness = config.harnesses.get_str("a")?
+        let harness = config.harnesses.get(viz.types.HarnessName.new("a"))?
         let harness_shown = std.text.show(harness)
         assert !harness_shown.contains("SHOW_ENV_SECRET_VALUE")
         assert !harness_shown.contains("SHOW_FILE_SECRET")

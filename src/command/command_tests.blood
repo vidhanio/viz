@@ -2,7 +2,7 @@ namespace viz.command
 
 test "a turn reads as the prompt, what was done, and how it ended" {
     let turn = viz.store.Turn {
-        id: 1, status: "failed", prompt: "fix it\nplease", source: .None, error: .Some("it crashed"), started_at: 1, ended_at: .Some(2),
+        id: viz.types.TurnId.new(1), status: .Failed, prompt: "fix it\nplease", source: .None, error: .Some("it crashed"), started_at: viz.types.Moment { ms: 1 }, ended_at: .Some(viz.types.Moment { ms: 2 }),
     }
     let text = turn_text(viz.protocol.PastTurn {
         turn, entries: [.Text { text: "On it." }, .Tool { id: "1", title: "Read a.txt", status: "completed" }],

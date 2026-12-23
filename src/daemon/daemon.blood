@@ -94,7 +94,7 @@ priv fn run_turns() needs { Desk, std.Log, std.sys.Clock, std.sys.Env, std.sys.P
     }
 }
 
-priv layer ForDesk(turn: i64): viz.run.Owner needs { Desk } {
+priv layer ForDesk(turn: viz.types.TurnId): viz.run.Owner needs { Desk } {
     fn commands() -> Vec<viz.run.Command> { Desk.commands(turn) }
     fn heard(event: acp.Event) fails { sql.Error } { Desk.heard(turn, event)? }
 }

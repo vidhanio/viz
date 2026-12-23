@@ -22,10 +22,10 @@ This directory is yours. Keep notes here on people and things worth remembering;
 }
 
 /// Gives every bot in the config its directory, thread and timers. Returns their threads, in the config's order.
-priv fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.TimeZone) -> Vec<i64>
+priv fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.TimeZone) -> Vec<viz.types.ThreadId>
     needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError }
 {
-    let threads: Vec<i64> = []
+    let threads: Vec<viz.types.ThreadId> = []
     for bot in config.bots {
         if bot.problem is .Some(problem) { std.Log.error("bot ${bot.name}: $problem") }
         let home = "$dir/bots/${bot.name}"
@@ -42,18 +42,18 @@ priv fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: tim
     threads
 }
 
-priv fn settle_thread(bot: viz.config.Bot, home: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn settle_thread(bot: viz.config.Bot, home: str) -> viz.types.ThreadId needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if viz.store.bot_thread(bot.name)? is .Some(found) {
         viz.store.change_harness(found.id, bot.harness)?
         return found.id
     }
     viz.store.create_thread(viz.store.NewThread {
-        title: bot.name.clone(), repo: home.clone(), cwd: home.clone(), harness: bot.harness.clone(), bot: .Some(bot.name.clone()),
+        title: "${bot.name}", repo: home.clone(), cwd: home.clone(), harness: bot.harness.clone(), bot: .Some(bot.name.clone()),
     }, now())?
 }
 
 /// Gives the bot's thread its repeating timers.
-priv fn plan(bot: viz.config.Bot, thread: i64, zone: time.TimeZone)
+priv fn plan(bot: viz.config.Bot, thread: viz.types.ThreadId, zone: time.TimeZone)
     needs { sql.Db, std.Log, std.sys.Clock } fails { sql.Error }
 {
     for entry in bot.schedule {
@@ -66,7 +66,7 @@ priv fn plan(bot: viz.config.Bot, thread: i64, zone: time.TimeZone)
 }
 
 /// Deletes repeating timers that are no longer in the config, or whose bot isn't.
-priv fn drop_old_schedules(config: viz.config.Config, threads: [i64]) needs { sql.Db } fails { sql.Error } {
+priv fn drop_old_schedules(config: viz.config.Config, threads: [viz.types.ThreadId]) needs { sql.Db } fails { sql.Error } {
     for timer in viz.store.timers()? {
         let .Some(name) = timer.name else { continue }
         let kept = false
@@ -88,10 +88,10 @@ priv fn connect_next_bot(
     }
 {
     let .Ok(bot) = numbers.try_recv() else { return }
+    let name = config.bots[bot].name.clone()
     for connector in config.bots[bot].connectors {
         match connector {
             .Discord(discord) => {
-                let name = config.bots[bot].name.clone()
                 let stopped = viz.connector.discord.run(name, discord, crew, mail[bot], notes)
                 if stopped is .Fatal { reason } { std.Log.error("bot $name: Discord: $reason") }
             }

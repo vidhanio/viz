@@ -16,9 +16,9 @@ service Desk {
     fn tend() -> bool fails { sql.Error }
     /// Waits for a turn to run. `None` once the daemon is closing.
     fn next_turn() -> Option<viz.workspace.Start>
-    fn commands(turn: i64) -> Vec<viz.run.Command>
-    fn heard(turn: i64, event: acp.Event) fails { sql.Error }
-    fn ended(turn: i64, end: viz.store.End) fails { sql.Error }
+    fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command>
+    fn heard(turn: viz.types.TurnId, event: acp.Event) fails { sql.Error }
+    fn ended(turn: viz.types.TurnId, end: viz.store.End) fails { sql.Error }
     fn close()
 }
 
@@ -43,7 +43,7 @@ priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.syn
 /// `bots` are the threads of the config's bots, in its order, and `mail` is what each has to
 /// say. Clients hear through `server`.
 layer OpenDesk(
-    config: viz.config.Config, bots: Vec<i64>, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
+    config: viz.config.Config, bots: Vec<viz.types.ThreadId>, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
     notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
     needs { sql.Db, std.sys.Clock, http.SseHub, viz.workspace.Places }
@@ -66,7 +66,7 @@ layer OpenDesk(
             s.pass_on(config, mail, starts, server)
             next
         }
-        let wait = std.num.min(TIMER_CHECK_MS, std.num.max(0, (due ?? std.i64.MAX) - now()))
+        let wait = std.num.min(TIMER_CHECK_MS, std.num.max(0, if due is .Some(at) { at.ms - now().ms } else { TIMER_CHECK_MS }))
         match notes.recv_timeout(wait.to_u64() * 1_000_000) {
             .Ok(.Message { bot, text, source }) => state.with_mutex { mut s =>
                 for i in 0..bots.len() {
@@ -84,16 +84,16 @@ layer OpenDesk(
         true
     }
     fn next_turn() -> Option<viz.workspace.Start> { (try starts.recv()).ok() }
-    fn commands(turn: i64) -> Vec<viz.run.Command> {
+    fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command> {
         state.with_mutex { mut s =>
             if std.sys.Clock.now() - s.told_at >= STREAM_EVERY_NS { s.tell_clients(server) }
             s.workspace.take_commands(turn)
         }
     }
-    fn heard(turn: i64, event: acp.Event) fails { sql.Error } {
+    fn heard(turn: viz.types.TurnId, event: acp.Event) fails { sql.Error } {
         state.with_mutex { mut s => s.workspace.heard(turn, event)? }
     }
-    fn ended(turn: i64, end: viz.store.End) fails { sql.Error } {
+    fn ended(turn: viz.types.TurnId, end: viz.store.End) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.ended(turn, end, now())?
             s.pass_on(config, mail, starts, server)
@@ -129,5 +129,4 @@ priv fn State.tell_clients(mut s: State, server: http.ServerHandle) needs { std.
     server.wake()
 }
 
-/// Milliseconds since 1970.
-fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+fn now() -> viz.types.Moment needs { std.sys.Clock } { viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 } }

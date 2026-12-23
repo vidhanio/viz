@@ -26,12 +26,16 @@ pub fn load(path: str, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fa
 priv fn resolve_file(move file: File, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let File { default_harness, harnesses, bots } = move file
     let harnesses = resolve_harnesses(move harnesses, home)?
-    let bots = resolve_bots(move bots, home)
+    let bots = resolve_bots(move bots, home)?
+    let default_harness: Option<viz.types.HarnessName> = match default_harness {
+        .Some(name) => .Some(harness_name(name, "default_harness")?)
+        .None => .None
+    }
     Config { default_harness, harnesses, bots }
 }
 
-priv fn resolve_harnesses(move specs: Map<str, HarnessSpec>, home: str) -> Map<str, Harness> needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let out: Map<str, Harness> = Map.new<str, Harness>()
+priv fn resolve_harnesses(move specs: Map<str, HarnessSpec>, home: str) -> Map<viz.types.HarnessName, Harness> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let out: Map<viz.types.HarnessName, Harness> = Map.new()
     for (name, spec) in move specs.into_entries() {
         let HarnessSpec { command, env } = move spec
         let resolved_env: Map<str, std.Redacted<str>> = Map.new<str, std.Redacted<str>>()
@@ -40,12 +44,12 @@ priv fn resolve_harnesses(move specs: Map<str, HarnessSpec>, home: str) -> Map<s
             let value = resolve_secret(move secret, home, location)?
             resolved_env.insert(key, value)
         }
-        out.insert(name, Harness { command, env: resolved_env })
+        out.insert(harness_name(name, "harnesses.$name")?, Harness { command, env: resolved_env })
     }
     out
 }
 
-priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { std.sys.Fs, std.sys.Env } {
+priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let out: Vec<Bot> = Vec.with_capacity(specs.len())
     for spec in move specs {
         let BotSpec { name, harness, instructions, discord: on_discord, schedule } = move spec
@@ -91,9 +95,17 @@ priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { st
         } else {
             .Some(std.text.join(problems, "; "))
         }
-        out.push(Bot { name, harness, instructions, connectors, schedule, problem })
+        let harness = harness_name(harness, "bots.$name.harness")?
+        let bot = viz.types.BotName.parse(name) catch { viz.types.BadName {} => fail Error { message: "bots.$name: $NAME_RULE" } }
+        out.push(Bot { name: bot, harness, instructions, connectors, schedule, problem })
     }
     out
+}
+
+priv const NAME_RULE: str = "a name is made of letters, digits, - and _"
+
+priv fn harness_name(text: str, path: str) -> viz.types.HarnessName fails { Error } {
+    viz.types.HarnessName.parse(text) catch { viz.types.BadName {} => fail Error { message: "$path: $NAME_RULE" } }
 }
 
 priv fn resolve_instructions(move instructions: Instructions, home: str, location: str) -> str needs { std.sys.Fs } fails { Error } {

@@ -213,17 +213,17 @@ test "a tagged message reaches the bot with its place, and its reply goes back" 
         defer std.sync.Channel.release(move outgoing)
         let notes = std.sync.Channel.unbounded<viz.connector.Note>()
         defer std.sync.Channel.release(move notes)
-        let crew = std.sync.Shared.new_mutex(Crew { bots: [("john", discord.UserId.from_str("8")?)] })
+        let crew = std.sync.Shared.new_mutex(Crew { bots: [(viz.types.BotName.new("john"), discord.UserId.from_str("8")?)] })
         defer std.sync.Shared.release_mutex(move crew)
         let log: Vec<str> = []
         let heard: Vec<viz.connector.Note> = []
         scope {
             let server: std.tasks.Task<Vec<str>, std.sys.IoError> = fork { fake_discord(ws_listener, rest_listener)? }
-            let bot = fork { let _ = run("ava", config, crew, outgoing, notes) }
+            let bot = fork { let _ = run(viz.types.BotName.new("ava"), config, crew, outgoing, notes) }
             if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) }
             let reply = Action.Reply { channel: "123", message: "1", text: "on it, @john" }
-            let _ = outgoing.send(.Do(viz.connector.Call { id: 1, action: reply }))
-            let _ = outgoing.send(.Do(viz.connector.Call { id: 2, action: .Send { channel: "666", text: "psst" } }))
+            let _ = outgoing.send(.Do(viz.connector.Call { id: viz.types.CallId.new(1), action: reply }))
+            let _ = outgoing.send(.Do(viz.connector.Call { id: viz.types.CallId.new(2), action: .Send { channel: "666", text: "psst" } }))
             for _ in 0..2 { if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) } }
             outgoing.close()
             let _ = std.tasks.Task.join(move bot)
@@ -234,12 +234,12 @@ test "a tagged message reaches the bot with its place, and its reply goes back" 
         assert log[2] == r#"POST /channels/123/messages HTTP/1.1 {"content":"on it, <@8>","allowed_mentions":{"parse":["users"],"replied_user":true},"message_reference":{"message_id":"1"}}"#
         assert heard[0] is .Message { .. }
         if heard[0] is .Message { bot, text, source: .Discord { post } } {
-            assert bot == "ava" && text == "@ava look"
+            assert bot == viz.types.BotName.new("ava") && text == "@ava look"
             assert post.channel_name == .Some("general") && post.author == "vee" && post.why == .Tagged
             assert post.link == "https://discord.com/channels/7/123/1"
         }
-        assert heard[1] is .Did { call: 1, .. }
-        if heard[1] is .Did { outcome, .. } { assert outcome.ok && outcome.text == "sent as message 55" }
+        assert heard[1] is .Did { .. }
+        if heard[1] is .Did { call, outcome } { assert call == viz.types.CallId.new(1) && outcome.ok && outcome.text == "sent as message 55" }
         if heard[2] is .Did { outcome, .. } { assert outcome.text == "channel 666 is not on your allowlist" }
     }
 }

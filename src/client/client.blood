@@ -40,7 +40,8 @@ pub fn listen(socket: str, on: |News| -> bool)
         let next = stream.next_sse(mut parser) catch { e => fail Error.Confused { why: "$e" } }
         let .Some(event) = next else { fail Error.Down }
         let number = std.num.parse_u64(event.id) catch { _ => fail Error.Confused { why: "an update has no number" } }
-        if last is .Some(before) && number != before + 1 && !on(.Behind) { return }
+        let missed = if last is .Some(before) { number != before + 1 } else { false }
+        if missed && !on(.Behind) { return }
         last = .Some(number)
         let update = std.json.decode<viz.protocol.Update>(event.data) catch { e => fail Error.Confused { why: "$e" } }
         if !on(.Changed(update)) { return }

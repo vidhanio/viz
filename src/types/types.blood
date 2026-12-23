@@ -2,33 +2,33 @@
 /// database or the daemon, or read back from text that named one; a name is checked when it is made.
 namespace viz.types
 
-@derive(Copy, Eq, Hash, Show, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 @std.Json(transparent)
 pub struct ThreadId { priv raw: i64 }
 
 pub fn ThreadId.new(raw: i64) -> ThreadId { ThreadId { raw } }
 
-@derive(Copy, Eq, Hash, Show, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 @std.Json(transparent)
 pub struct TurnId { priv raw: i64 }
 
 pub fn TurnId.new(raw: i64) -> TurnId { TurnId { raw } }
 
-@derive(Copy, Eq, Hash, Show, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 @std.Json(transparent)
 pub struct TimerId { priv raw: i64 }
 
 pub fn TimerId.new(raw: i64) -> TimerId { TimerId { raw } }
 
 /// A question a harness asked, unique within its thread's running turn.
-@derive(Copy, Eq, Hash, Show, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 @std.Json(transparent)
 pub struct QuestionId { priv raw: u64 }
 
 pub fn QuestionId.new(raw: u64) -> QuestionId { QuestionId { raw } }
 
 /// Something a bot asked a service to do, unique while the daemon runs.
-@derive(Copy, Eq, Hash, Show, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 @std.Json(transparent)
 pub struct CallId { priv raw: u64 }
 
@@ -42,22 +42,18 @@ pub struct Moment { pub ms: i64 }
 /// How many messages bots have passed between themselves since a person last spoke.
 pub type Hops = u64 where self <= 20
 
-/// Text that isn't a number, where an id belongs.
-@derive(Copy, Eq, Show)
-pub struct BadId {}
-
 /// A name that can't be a bot's or a harness's.
 @derive(Copy, Eq, Show)
 pub struct BadName {}
 
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash)
 pub struct BotName { priv text: str }
 
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash)
 pub struct HarnessName { priv text: str }
 
 /// Names end up in paths, commands and tags, so they keep to letters, digits, `-` and `_`.
-priv fn is_name(text: str) -> bool {
+pub fn is_name(text: str) -> bool {
     for i in 0..text.len {
         let b = text.byte(i)
         let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
@@ -66,19 +62,21 @@ priv fn is_name(text: str) -> bool {
     text.len > 0
 }
 
+/// A name already known to be good. `parse` is for text from outside.
+pub fn BotName.new(text: str) -> BotName requires is_name(text) { BotName { text: text.clone() } }
+
 pub fn BotName.parse(text: str) -> BotName fails { BadName } {
     if !is_name(text) { fail BadName {} }
     BotName { text: text.clone() }
 }
 
-pub fn BotName.as_str(n: BotName) -> str { n.text.clone() }
+/// A name already known to be good. `parse` is for text from outside.
+pub fn HarnessName.new(text: str) -> HarnessName requires is_name(text) { HarnessName { text: text.clone() } }
 
 pub fn HarnessName.parse(text: str) -> HarnessName fails { BadName } {
     if !is_name(text) { fail BadName {} }
     HarnessName { text: text.clone() }
 }
-
-pub fn HarnessName.as_str(n: HarnessName) -> str { n.text.clone() }
 
 impl sql.ToVal for ThreadId { fn to_val(v: Self) -> sql.Val fails { sql.Error } { .Int(v.raw) } }
 impl sql.Param for ThreadId { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
@@ -146,12 +144,39 @@ impl cli.Value for TimerId {
     fn choices() -> Vec<str> { [] }
 }
 
-pub fn ThreadId.to_str(id: ThreadId) -> str { "${id.raw}" }
+// Ids and names print as they are, so that they can go straight into messages, paths and commands.
+impl std.Show for ThreadId { fn show(x: Self, mut s: str) { x.raw.show(mut s) } }
+impl std.Show for TurnId { fn show(x: Self, mut s: str) { x.raw.show(mut s) } }
+impl std.Show for TimerId { fn show(x: Self, mut s: str) { x.raw.show(mut s) } }
+impl std.Show for QuestionId { fn show(x: Self, mut s: str) { x.raw.show(mut s) } }
+impl std.Show for CallId { fn show(x: Self, mut s: str) { x.raw.show(mut s) } }
+impl std.Show for BotName { fn show(x: Self, mut s: str) { s.push(x.text) } }
+impl std.Show for HarnessName { fn show(x: Self, mut s: str) { s.push(x.text) } }
 
-pub fn TurnId.to_str(id: TurnId) -> str { "${id.raw}" }
+impl cli.Value for BotName {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text: str = cli.Value.read(move texts)?
+        BotName.parse(text) catch { BadName {} => fail cli.ValueError { text, expected: "a name made of letters, digits, - and _" } }
+    }
+    fn choices() -> Vec<str> { [] }
+}
 
-pub fn TimerId.to_str(id: TimerId) -> str { "${id.raw}" }
+impl cli.Value for HarnessName {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text: str = cli.Value.read(move texts)?
+        HarnessName.parse(text) catch { BadName {} => fail cli.ValueError { text, expected: "a name made of letters, digits, - and _" } }
+    }
+    fn choices() -> Vec<str> { [] }
+}
 
-pub fn QuestionId.to_str(id: QuestionId) -> str { "${id.raw}" }
+impl cli.Value for QuestionId {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { QuestionId { raw: cli.Value.read(move texts)? } }
+    fn choices() -> Vec<str> { [] }
+}
 
-pub fn CallId.to_str(id: CallId) -> str { "${id.raw}" }
+pub fn QuestionId.next(id: QuestionId) -> QuestionId { QuestionId { raw: id.raw + 1 } }
+
+pub fn CallId.next(id: CallId) -> CallId { CallId { raw: id.raw + 1 } }

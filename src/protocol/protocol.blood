@@ -6,24 +6,24 @@ namespace viz.protocol
 pub enum Request {
     Threads
     /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
-    Create { dir: str, branch: Option<str>, harness: Option<str>, title: str, parent: Option<i64> }
-    Open { thread: i64 }
+    Create { dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId> }
+    Open { thread: viz.types.ThreadId }
     /// With `interrupt`, stops the running turn and runs this once it has stopped.
-    Send { thread: i64, prompt: str, interrupt: bool }
-    Stop { thread: i64 }
+    Send { thread: viz.types.ThreadId, prompt: str, interrupt: bool }
+    Stop { thread: viz.types.ThreadId }
     /// Answers a question. No `answer` declines it.
-    Answer { thread: i64, question: u64, answer: Option<str> }
-    Rename { thread: i64, title: str }
-    Archive { thread: i64, archived: bool }
-    Delete { thread: i64 }
+    Answer { thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str> }
+    Rename { thread: viz.types.ThreadId, title: str }
+    Archive { thread: viz.types.ThreadId, archived: bool }
+    Delete { thread: viz.types.ThreadId }
     /// Gives the thread a prompt later: `when` is `1h30m` or `2027-01-05 09:00`.
-    Remind { thread: i64, when: str, prompt: str }
+    Remind { thread: viz.types.ThreadId, when: str, prompt: str }
     Timers
-    Forget { timer: i64 }
+    Forget { timer: viz.types.TimerId }
     /// Gives another bot a message from the bot whose thread this is.
-    Message { thread: i64, bot: str, text: str }
+    Message { thread: viz.types.ThreadId, bot: viz.types.BotName, text: str }
     /// Has the thread's bot do something on Discord. How it went follows as a `Did` update.
-    Discord { thread: i64, action: viz.connector.discord.Action }
+    Discord { thread: viz.types.ThreadId, action: viz.connector.discord.Action }
     /// Finds old turns by their words.
     Search { query: str }
 }
@@ -33,12 +33,12 @@ pub enum Request {
 pub enum Reply {
     Done
     Threads { threads: Vec<viz.store.Thread> }
-    Created { thread: i64 }
+    Created { thread: viz.types.ThreadId }
     Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
     Timers { timers: Vec<viz.store.Timer> }
     Hits { hits: Vec<viz.store.Hit> }
     /// The call was passed on.
-    Calling { call: u64 }
+    Calling { call: viz.types.CallId }
     Refused { why: str }
 }
 
@@ -47,7 +47,7 @@ pub struct PastTurn { pub turn: viz.store.Turn, pub entries: Vec<viz.transcript.
 
 /// Something a harness asked its owner. `id` is unique within the thread's running turn.
 @derive(Eq, Show, std.Json)
-pub struct Question { pub id: u64, pub text: str, pub kind: QuestionKind }
+pub struct Question { pub id: viz.types.QuestionId, pub text: str, pub kind: QuestionKind }
 
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "is", rename_all: "snake_case")
@@ -63,12 +63,12 @@ pub enum QuestionKind {
 @std.Json(tag: "changed", rename_all: "snake_case")
 pub enum Update {
     Thread { thread: viz.store.Thread }
-    Deleted { thread: i64 }
-    Turn { thread: i64, turn: viz.store.Turn }
+    Deleted { thread: viz.types.ThreadId }
+    Turn { thread: viz.types.ThreadId, turn: viz.store.Turn }
     /// The entry at `place` in the turn is now this.
-    Entry { thread: i64, turn: i64, place: u64, entry: viz.transcript.Entry }
-    Questions { thread: i64, questions: Vec<Question> }
-    Did { call: u64, outcome: viz.connector.Outcome }
+    Entry { thread: viz.types.ThreadId, turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry }
+    Questions { thread: viz.types.ThreadId, questions: Vec<Question> }
+    Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
 }
 
 @derive(Eq, Show, std.Json)

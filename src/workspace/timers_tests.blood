@@ -1,12 +1,12 @@
 namespace viz.workspace
 
 /// A bot's thread, in a workspace whose clock is UTC.
-priv fn with_bot() -> (Workspace, i64) needs { sql.Db } fails { sql.Error } {
+priv fn with_bot() -> (Workspace, viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
     viz.store.migrate()?
     let thread = viz.store.create_thread(viz.store.NewThread {
-        title: "keeper", repo: "/k", cwd: "/k", harness: "claude", bot: .Some("keeper"),
-    }, 1)?
-    (Workspace.new(harnesses(), .None, time.TimeZone.utc(), ["keeper"]), thread)
+        title: "keeper", repo: "/k", cwd: "/k", harness: viz.types.HarnessName.new("claude"), bot: .Some(viz.types.BotName.new("keeper")),
+    }, at(1))?
+    (Workspace.new(harnesses(), .None, time.TimeZone.utc(), [viz.types.BotName.new("keeper")]), thread)
 }
 
 /// A message from a person on Discord, in the channel `to`.
@@ -17,26 +17,26 @@ priv fn from_discord(to: str, why: viz.connector.discord.Why = .Direct) -> Optio
     } })
 }
 
-priv fn typing(to: str) -> Post { Post { bot: "keeper", message: .Typing { channel: to.clone() } } }
+priv fn typing(to: str) -> Post { Post { bot: viz.types.BotName.new("keeper"), message: .Typing { channel: to.clone() } } }
 
-priv fn idle(to: str) -> Post { Post { bot: "keeper", message: .Idle { channel: to.clone() } } }
+priv fn idle(to: str) -> Post { Post { bot: viz.types.BotName.new("keeper"), message: .Idle { channel: to.clone() } } }
 
 priv fn says(to: str, text: str) -> Post {
     let action = viz.connector.discord.Action.Reply { channel: to.clone(), message: "m", text: text.clone() }
-    Post { bot: "keeper", message: .Do(viz.connector.Call { id: 0, action }) }
+    Post { bot: viz.types.BotName.new("keeper"), message: .Do(viz.connector.Call { id: viz.types.CallId.new(0), action }) }
 }
 
 /// Has the bot react, so that nobody is left hanging.
-priv fn react(mut w: Workspace, thread: i64) -> u64 needs { sql.Db, Places, std.test.Asserts } fails { sql.Error } {
-    let reply = w.handle(.Discord { thread, action: .React { channel: "a", message: "m", emoji: "👍" } }, 5)?
+priv fn react(mut w: Workspace, thread: viz.types.ThreadId) -> viz.types.CallId needs { sql.Db, Places, std.test.Asserts } fails { sql.Error } {
+    let reply = w.handle(.Discord { thread, action: .React { channel: "a", message: "m", emoji: "👍" } }, at(5))?
     assert reply is .Calling { .. }
-    match reply { .Calling { call } => call, _ => 0 }
+    match reply { .Calling { call } => call, _ => viz.types.CallId.new(0) }
 }
 
 test "messages to a busy bot wait in order, and it types where each came from" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = with_bot()?
-        for to in ["a", "b", "c"] { w.deliver(thread, to, from_discord(to), 2)? }
+        for to in ["a", "b", "c"] { w.deliver(thread, to, from_discord(to), at(2))? }
         for to in ["a", "b", "c"] {
             let starts = w.take_starts()
             assert starts.len() == 1
@@ -45,7 +45,7 @@ test "messages to a busy bot wait in order, and it types where each came from" {
             assert w.take_posts() == [typing(to)]
             let _ = react(mut w, thread)?
             let _ = w.take_posts()
-            w.ended(starts[0].turn, .Completed, 5)?
+            w.ended(starts[0].turn, .Completed, at(5))?
             assert w.posts[0] == idle(to)
             let _ = w.posts.remove(0)?
         }
@@ -56,16 +56,16 @@ test "messages to a busy bot wait in order, and it types where each came from" {
 test "a bot that leaves a person hanging is nudged once" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = with_bot()?
-        w.deliver(thread, "hello?", from_discord("a"), 2)?
-        w.ended(started(w.take_starts()), .Completed, 3)?
+        w.deliver(thread, "hello?", from_discord("a"), at(2))?
+        w.ended(started(w.take_starts()), .Completed, at(3))?
         let nudged = w.take_starts()
         assert nudged.len() == 1 && nudged[0].spec.prompt.starts_with("[viz] ")
-        w.ended(nudged[0].turn, .Completed, 4)?
+        w.ended(nudged[0].turn, .Completed, at(4))?
         assert w.take_starts().is_empty()
         let _ = w.take_posts()
-        w.deliver(thread, "chatting", from_discord("a", .Nearby), 5)?
+        w.deliver(thread, "chatting", from_discord("a", .Nearby), at(5))?
         assert w.take_posts().is_empty()
-        w.ended(started(w.take_starts()), .Completed, 6)?
+        w.ended(started(w.take_starts()), .Completed, at(6))?
         assert w.take_starts().is_empty()
     }
 }
@@ -73,10 +73,10 @@ test "a bot that leaves a person hanging is nudged once" {
 test "a call to Discord is kept with its turn, but not what it read" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = with_bot()?
-        w.deliver(thread, "look", from_discord("a"), 2)?
+        w.deliver(thread, "look", from_discord("a"), at(2))?
         let turn = started(w.take_starts())
         let action = viz.connector.discord.Action.Read { channel: "a", last: 5 }
-        let .Calling { call } = w.handle(.Discord { thread, action: action.clone() }, 3)? else { assert false; return }
+        let .Calling { call } = w.handle(.Discord { thread, action: action.clone() }, at(3))? else { assert false; return }
         w.did(call, viz.connector.Outcome { ok: true, text: "secrets", link: .None })?
         let kept = viz.connector.Outcome { ok: true, text: "", link: .None }
         assert viz.store.entries(turn)? == [.Discord { call, action, outcome: .Some(kept) }]
@@ -87,34 +87,34 @@ test "bots write to each other, but not forever" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, keeper) = with_bot()?
         let ava = viz.store.create_thread(viz.store.NewThread {
-            title: "ava", repo: "/a", cwd: "/a", harness: "claude", bot: .Some("ava"),
-        }, 1)?
-        w.deliver(keeper, "say hi to ava", .None, 2)?
+            title: "ava", repo: "/a", cwd: "/a", harness: viz.types.HarnessName.new("claude"), bot: .Some(viz.types.BotName.new("ava")),
+        }, at(1))?
+        w.deliver(keeper, "say hi to ava", .None, at(2))?
         let turn = started(w.take_starts())
         let sent: u64 = 0
         loop {
-            let (from, to) = if sent % 2 == 0 { (keeper, "ava") } else { (ava, "keeper") }
-            if w.handle(.Message { thread: from, bot: to, text: "hi" }, 3)? is .Refused { .. } { break }
+            let (from, to) = if sent % 2 == 0 { (keeper, viz.types.BotName.new("ava")) } else { (ava, viz.types.BotName.new("keeper")) }
+            if w.handle(.Message { thread: from, bot: to, text: "hi" }, at(3))? is .Refused { .. } { break }
             sent += 1
-            w.ended(turn, .Completed, 4)?
+            w.ended(turn, .Completed, at(4))?
             let next = w.take_starts()
             assert next.len() == 1 && next[0].spec.prompt.contains("in viz. Reply with: viz message")
             turn = next[0].turn
         }
         assert sent == 20
-        assert w.handle(.Message { thread: keeper, bot: "nobody", text: "hi" }, 3)? is .Refused { .. }
+        assert w.handle(.Message { thread: keeper, bot: viz.types.BotName.new("nobody"), text: "hi" }, at(3))? is .Refused { .. }
     }
 }
 
 test "a reminder fires once, however late" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = with_bot()?
-        assert w.handle(.Remind { thread, when: "1h", prompt: "stretch" }, 0)? == .Done
-        assert w.fire_timers(3_599_999)? == .Some(3_600_000)
+        assert w.handle(.Remind { thread, when: "1h", prompt: "stretch" }, at(0))? == .Done
+        assert w.fire_timers(at(3_599_999))? == .Some(at(3_600_000))
         assert w.take_starts().is_empty()
-        assert w.fire_timers(90_000_000)? == .None
+        assert w.fire_timers(at(90_000_000))? == .None
         assert [s.spec.prompt.clone() for s in w.take_starts()] == ["[Your reminder]\nstretch"]
-        assert w.fire_timers(90_000_001)? == .None
+        assert w.fire_timers(at(90_000_001))? == .None
         assert w.take_starts().is_empty()
     }
 }
@@ -122,11 +122,11 @@ test "a reminder fires once, however late" {
 test "a schedule repeats, but not to catch up on what was missed" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = with_bot()?
-        viz.store.set_schedule(thread, "tidy", "0 * * * *", 3_600_000, "tidy up")?
-        assert w.fire_timers(3_600_000)? == .Some(7_200_000)
+        viz.store.set_schedule(thread, "tidy", "0 * * * *", at(3_600_000), "tidy up")?
+        assert w.fire_timers(at(3_600_000))? == .Some(at(7_200_000))
         assert w.take_starts().len() == 1
         // Asleep until half past four.
-        assert w.fire_timers(16_200_000)? == .Some(18_000_000)
+        assert w.fire_timers(at(16_200_000))? == .Some(at(18_000_000))
         assert w.take_starts().is_empty()
         assert w.waiting.is_empty()
     }
@@ -135,21 +135,21 @@ test "a schedule repeats, but not to catch up on what was missed" {
 test "a schedule keeps its due time until its cron line changes" {
     provide { sql.sqlite.Memory } {
         let (_, thread) = with_bot()?
-        viz.store.set_schedule(thread, "tidy", "0 * * * *", 10, "tidy")?
-        viz.store.set_schedule(thread, "tidy", "0 * * * *", 20, "tidy well")?
-        assert [(t.due_at, t.prompt.clone()) for t in viz.store.timers()?] == [(10, "tidy well")]
-        viz.store.set_schedule(thread, "tidy", "5 * * * *", 20, "tidy well")?
-        assert [t.due_at for t in viz.store.timers()?] == [20]
+        viz.store.set_schedule(thread, "tidy", "0 * * * *", at(10), "tidy")?
+        viz.store.set_schedule(thread, "tidy", "0 * * * *", at(20), "tidy well")?
+        assert [(t.due_at, t.prompt.clone()) for t in viz.store.timers()?] == [(at(10), "tidy well")]
+        viz.store.set_schedule(thread, "tidy", "5 * * * *", at(20), "tidy well")?
+        assert [t.due_at for t in viz.store.timers()?] == [at(20)]
     }
 }
 
 test "a prompt that can't start says so and lets the next one through" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = with_bot()?
-        viz.store.change_harness(thread, "gone")?
-        w.deliver(thread, "hello", from_discord("dm"), 2)?
+        viz.store.change_harness(thread, viz.types.HarnessName.new("gone"))?
+        w.deliver(thread, "hello", from_discord("dm"), at(2))?
         assert w.take_posts() == [says("dm", "I couldn't start: no harness is called gone")]
-        assert [t.status.clone() for t in viz.store.turns(thread, .None, 9)?] == ["failed"]
+        assert [t.status for t in viz.store.turns(thread, .None, 9)?] == [viz.store.Status.Failed]
     }
 }
 
@@ -158,7 +158,7 @@ test "a thread that isn't a bot's posts nothing" {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Text("hi"))?
-        w.ended(turn, .Completed, 3)?
+        w.ended(turn, .Completed, at(3))?
         assert w.take_posts().is_empty()
     }
 }
@@ -167,9 +167,9 @@ test "a bot on another harness starts a new session" {
     provide { sql.sqlite.Memory } {
         let (_, thread) = with_bot()?
         viz.store.set_session(thread, .Some("abc"))?
-        viz.store.change_harness(thread, "claude")?
+        viz.store.change_harness(thread, viz.types.HarnessName.new("claude"))?
         assert (viz.store.thread(thread)? ?? fail std.NotFound {}).session == .Some("abc")
-        viz.store.change_harness(thread, "codex")?
+        viz.store.change_harness(thread, viz.types.HarnessName.new("codex"))?
         assert (viz.store.thread(thread)? ?? fail std.NotFound {}).session is .None
     }
 }
@@ -186,24 +186,24 @@ test "in any order of events, each message to a bot starts one turn, in order" (
             let now = step.to_i64() * 1000
             match rng.below(7) {
                 0 | 1 => {
-                    w.deliver(thread, "p$step", from_discord("c"), now)?
+                    w.deliver(thread, "p$step", from_discord("c"), at(now))?
                     said.push("p$step")
                 }
-                2 => { let _ = w.handle(.Stop { thread }, now)? }
-                3 => { let _ = w.handle(.Remind { thread, when: "${1 + rng.below(9)}s", prompt: "later" }, now)? }
-                4 => { let _ = w.fire_timers(now)? }
+                2 => { let _ = w.handle(.Stop { thread }, at(now))? }
+                3 => { let _ = w.handle(.Remind { thread, when: "${1 + rng.below(9)}s", prompt: "later" }, at(now))? }
+                4 => { let _ = w.fire_timers(at(now))? }
                 5 => { let _ = react(mut w, thread)? }
                 _ => if (try running.pop()) is .Ok(start) {
-                    w.ended(start.turn, if rng.below(2) == 0 { .Cancelled } else { .Completed }, now)?
+                    w.ended(start.turn, if rng.below(2) == 0 { .Cancelled } else { .Completed }, at(now))?
                 }
             }
             running.append_move(note_starts(mut w, mut started))
             assert running.len() <= 1
         }
-        let _ = w.fire_timers(1_000_000)?
+        let _ = w.fire_timers(at(1_000_000))?
         running.append_move(note_starts(mut w, mut started))
         while (try running.pop()) is .Ok(start) {
-            w.ended(start.turn, .Completed, 1_000_001)?
+            w.ended(start.turn, .Completed, at(1_000_001))?
             running.append_move(note_starts(mut w, mut started))
         }
         assert viz.store.timers()?.is_empty()

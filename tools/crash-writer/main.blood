@@ -13,12 +13,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
 priv fn write_turns() needs { sql.Db, std.sys.Stdio } fails { sql.Error, viz.store.Busy } {
     viz.store.migrate()?
-    let _ = viz.store.interrupt_turns(1)?
-    let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: "h" }, 1)?
+    let at = viz.types.Moment { ms: 1 }
+    let _ = viz.store.interrupt_turns(at)?
+    let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at)?
     for _ in 0..1_000_000_000 {
-        let turn = viz.store.start_turn(thread, "prompt", .None, 2)?
+        let turn = viz.store.start_turn(thread, "prompt", .None, at)?
         viz.store.save_entry(turn, 0, .Text { text: "some words that take a little room in the page, turn $turn" })?
-        viz.store.end_turn(turn, .Completed, 3)?
+        viz.store.end_turn(turn, .Completed, at)?
         let _ = std.sys.Stdio.write_out("done $turn\n") ?? ()
     }
 }

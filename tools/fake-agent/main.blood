@@ -3,8 +3,16 @@ namespace fake_agent
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        serve() catch { _ => return 1 }
+        serve() catch {
+            std.sys.IoError { kind, .. } => report(kind.message())
+            std.Malformed { .. } | std.io.TooLong { .. } => report("a line of input made no sense")
+        }
     }
+}
+
+priv fn report(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fake-agent: $problem")
+    1
 }
 
 priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {

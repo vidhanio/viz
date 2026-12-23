@@ -7,9 +7,9 @@ priv const TYPING_INTERVAL_NS: u64 = 8_000_000_000
 priv const WAIT_SLICE_NS: u64 = 500_000_000
 
 /// viz's bots on Discord: each one's name and id, once it has logged in.
-pub struct Crew { pub bots: Vec<(str, discord.UserId)> }
+pub struct Crew { pub bots: Vec<(viz.types.BotName, discord.UserId)> }
 
-priv fn join(crew: std.sync.Shared<std.sync.Mutex<Crew>>, name: str, id: discord.UserId) {
+priv fn join(crew: std.sync.Shared<std.sync.Mutex<Crew>>, name: viz.types.BotName, id: discord.UserId) {
     crew.with_mutex { mut c =>
         for bot in c.bots { if bot.1 == id { return } }
         c.bots.push((name.clone(), id))
@@ -22,7 +22,7 @@ priv fn ids(crew: std.sync.Shared<std.sync.Mutex<Crew>>) -> Vec<discord.UserId> 
 
 /// Runs the bot called `name` until `outgoing` closes or Discord closes the gateway fatally.
 pub fn run(
-    name: str, config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
+    name: viz.types.BotName, config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
     notes: std.sync.Channel<viz.connector.Note>,
 ) -> discord.Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
@@ -278,7 +278,7 @@ priv fn say(
 }
 
 /// Turns `@ava` into a real tag for each of viz's bots.
-priv fn tag_bots(text: str, bots: [(str, discord.UserId)]) -> str {
+priv fn tag_bots(text: str, bots: [(viz.types.BotName, discord.UserId)]) -> str {
     let out = text.clone()
     for (name, id) in bots { out = out.replace("@$name", "<@${id.to_str()}>") }
     out

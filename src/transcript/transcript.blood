@@ -9,9 +9,9 @@ pub enum Entry {
     Tool { id: str, title: str, status: str }
     Plan { steps: Vec<acp.PlanStep> }
     /// Something done on Discord. No outcome yet means it is on its way.
-    Discord { call: u64, action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome> }
+    Discord { call: viz.types.CallId, action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome> }
     /// A message to another bot.
-    Told { bot: str, text: str }
+    Told { bot: viz.types.BotName, text: str }
 }
 
 /// The words of an entry that search should find.
@@ -36,7 +36,7 @@ pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 pub fn Transcript.note(mut t: Transcript, entry: Entry) -> u64 { t.push(entry.clone()) }
 
 /// Records how a call went, and returns its place.
-pub fn Transcript.settle(mut t: Transcript, id: u64, how: viz.connector.Outcome) -> Option<u64> {
+pub fn Transcript.settle(mut t: Transcript, id: viz.types.CallId, how: viz.connector.Outcome) -> Option<u64> {
     for i in 0..t.entries.len() {
         if t.entries[i] is .Discord { call, action, .. } && call == id {
             t.entries[i] = .Discord { call: id, action: action.clone(), outcome: .Some(how.clone()) }

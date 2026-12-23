@@ -58,16 +58,16 @@ pub fn Cron.parse(expr: str) -> Cron fails { Error } {
     Cron { rule }
 }
 
-/// The first occurrence strictly after `after_ms`, in local time of `zone`.
+/// The first occurrence strictly after `after`, in local time of `zone`.
 ///
 /// A skipped spring-forward local time fires once at the first instant after the gap; a repeated
 /// fall-back local time fires once at the first of its two instants.
-pub fn Cron.next(cron: Cron, zone: time.TimeZone, after_ms: i64) -> Option<i64> {
+pub fn Cron.next(cron: Cron, zone: time.TimeZone, after: viz.types.Moment) -> Option<viz.types.Moment> {
     let .Some(rule) = cron.rule else { return .None }
     let after_ns: Option<i64> = try {
-        .Some(after_ms.checked_mul(1_000_000)?)
+        .Some(after.ms.checked_mul(1_000_000)?)
     } catch {
-        std.Overflow { .. } => if after_ms < 0 { .Some(std.i64.MIN) } else { .None },
+        std.Overflow { .. } => if after.ms < 0 { .Some(std.i64.MIN) } else { .None },
     }
     let .Some(after_ns) = after_ns else { return .None }
     let next_ns: Option<i64> = rule.next_after_with_offset(
@@ -80,17 +80,17 @@ pub fn Cron.next(cron: Cron, zone: time.TimeZone, after_ms: i64) -> Option<i64> 
         schedule.FoldPolicy.First,
     )
     match next_ns {
-        .Some(ns) => .Some(std.i64.div_floor(ns, 1_000_000)),
+        .Some(ns) => .Some(viz.types.Moment { ms: std.i64.div_floor(ns, 1_000_000) }),
         .None => .None,
     }
 }
 
 /// When a one-shot reminder is due.
 ///
-/// `text` is either a positive duration from `now_ms` (`90s`, `10m`, `2h`, `3d`, `1h30m`) or a
+/// `text` is either a positive duration from `now` (`90s`, `10m`, `2h`, `3d`, `1h30m`) or a
 /// local date-time in `zone` (`2027-01-05 09:00`, also with `T`). A skipped local time is an error;
 /// a repeated local time resolves to its first instant.
-pub fn parse_when(text: str, zone: time.TimeZone, now_ms: i64) -> i64 fails { Error } {
+pub fn parse_when(text: str, zone: time.TimeZone, now: viz.types.Moment) -> viz.types.Moment fails { Error } {
     if text.len() == 0 { fail .Malformed }
     if text.starts_with("-") { fail .Negative }
     if text.contains(":") || text.contains("-") {
@@ -102,42 +102,42 @@ pub fn parse_when(text: str, zone: time.TimeZone, now_ms: i64) -> i64 fails { Er
         }
         let utc_secs: i64 = sub_i64(local_secs, offset_secs)?
         let due_ms: i64 = mul_i64(utc_secs, 1_000)?
-        if due_ms < now_ms { fail .Past }
-        if due_ms == now_ms { fail .Zero }
-        due_ms
+        if due_ms < now.ms { fail .Past }
+        if due_ms == now.ms { fail .Zero }
+        viz.types.Moment { ms: due_ms }
     } else {
         let delta_ms: i64 = parse_duration_ms(text)?
-        add_i64(now_ms, delta_ms)?
+        viz.types.Moment { ms: add_i64(now.ms, delta_ms)? }
     }
 }
 
-/// A timer whose due time is `due_ms`.
+/// A timer, and when it is due.
 @derive(Copy, Eq)
 pub enum Timer {
-    OneShot { due_ms: i64 }
-    Recurring { due_ms: i64, cron: Cron }
+    OneShot { due_at: viz.types.Moment }
+    Recurring { due_at: viz.types.Moment, cron: Cron }
 }
 
 /// What to do with a due timer, and its next due time if it has one.
 @derive(Copy, Eq, Show)
 pub enum Outcome {
-    Fire { next: Option<i64> }
-    Skip { next: Option<i64> }
+    Fire { next: Option<viz.types.Moment> }
+    Skip { next: Option<viz.types.Moment> }
 }
 
 /// How late a recurring timer may be and still fire.
 priv const LATE_LIMIT_MS: i64 = 60_000
 
-/// What to do with `timer`, which is due at or before `now_ms`.
+/// What to do with `timer`, which is due at or before `now`.
 ///
 /// A one-shot fires once however late it is. A recurring timer fires if it is less than 60 seconds
-/// late, otherwise it is skipped; either way its next due time is strictly after `now_ms`.
-pub fn after_wake(timer: Timer, zone: time.TimeZone, now_ms: i64) -> Outcome {
+/// late, otherwise it is skipped; either way its next due time is strictly after `now`.
+pub fn after_wake(timer: Timer, zone: time.TimeZone, now: viz.types.Moment) -> Outcome {
     match timer {
         .OneShot { .. } => .Fire { next: .None },
-        .Recurring { due_ms, cron } => {
-            let late: i64 = std.i64.saturating_sub(now_ms, due_ms)
-            let next: Option<i64> = Cron.next(cron, zone, now_ms)
+        .Recurring { due_at, cron } => {
+            let late: i64 = std.i64.saturating_sub(now.ms, due_at.ms)
+            let next = Cron.next(cron, zone, now)
             if late < LATE_LIMIT_MS {
                 .Fire { next }
             } else {

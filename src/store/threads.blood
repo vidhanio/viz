@@ -3,28 +3,28 @@ namespace viz.store
 /// A conversation, with where its latest turn stands.
 @derive(Eq, Show, sql.Row, std.Json)
 pub struct Thread {
-    pub id: i64
+    pub id: viz.types.ThreadId
     pub title: str
     pub repo: str
     pub cwd: str
-    pub harness: str
+    pub harness: viz.types.HarnessName
     /// The harness's own name for the conversation, once it has one.
     pub session: Option<str>
-    pub parent: Option<i64>
-    pub bot: Option<str>
+    pub parent: Option<viz.types.ThreadId>
+    pub bot: Option<viz.types.BotName>
     pub archived: bool
-    pub updated_at: i64
+    pub updated_at: viz.types.Moment
     /// Status of the latest turn; `.None` before the first.
-    pub status: Option<str>
+    pub status: Option<Status>
 }
 
 pub struct NewThread {
     pub title: str
     pub repo: str
     pub cwd: str
-    pub harness: str
-    pub parent: Option<i64> = .None
-    pub bot: Option<str> = .None
+    pub harness: viz.types.HarnessName
+    pub parent: Option<viz.types.ThreadId> = .None
+    pub bot: Option<viz.types.BotName> = .None
 }
 
 /// Blood's SQLite refuses a correlated subquery unless its own table has an alias.
@@ -36,12 +36,12 @@ priv fn select_threads(rest: sql.Query) -> sql.Query {
     """
 }
 
-pub fn create_thread(new: NewThread, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
     sql"""
         INSERT INTO threads (title, repo, cwd, harness, parent, bot, updated_at)
         VALUES (${new.title}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, $now)
         RETURNING id
-    """.returning_one<Id>()?.id
+    """.scalar<viz.types.ThreadId>()?
 }
 
 /// Threads outside the archive, latest activity first.
@@ -49,33 +49,33 @@ pub fn threads() -> Vec<Thread> needs { sql.Db } fails { sql.Error } {
     select_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC").query_as<Thread>()?
 }
 
-pub fn thread(id: i64) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
+pub fn thread(id: viz.types.ThreadId) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
     select_threads(sql"WHERE t.id = $id").query_opt<Thread>()?
 }
 
-pub fn bot_thread(bot: str) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
+pub fn bot_thread(bot: viz.types.BotName) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
     select_threads(sql"WHERE t.bot = $bot").query_opt<Thread>()?
 }
 
-pub fn set_session(id: i64, session: Option<str>) needs { sql.Db } fails { sql.Error } {
+pub fn set_session(id: viz.types.ThreadId, session: Option<str>) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE threads SET session = $session WHERE id = $id".exec()?
 }
 
 /// Moves a thread to another harness, whose sessions are its own.
-pub fn change_harness(id: i64, harness: str) needs { sql.Db } fails { sql.Error } {
+pub fn change_harness(id: viz.types.ThreadId, harness: viz.types.HarnessName) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE threads SET harness = $harness, session = NULL WHERE id = $id AND harness <> $harness".exec()?
 }
 
-pub fn rename_thread(id: i64, title: str) needs { sql.Db } fails { sql.Error } {
+pub fn rename_thread(id: viz.types.ThreadId, title: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE threads SET title = $title WHERE id = $id".exec()?
 }
 
-pub fn archive_thread(id: i64, archived: bool) needs { sql.Db } fails { sql.Error } {
+pub fn archive_thread(id: viz.types.ThreadId, archived: bool) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE threads SET archived = $archived WHERE id = $id".exec()?
 }
 
 /// Deletes a thread and everything said in it. Its children stay, without a parent.
-pub fn delete_thread(id: i64) needs { sql.Db } fails { sql.Error } {
+pub fn delete_thread(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
         let _ = tx.exec(sql"""
             DELETE FROM entry_fts WHERE rowid IN (
@@ -88,6 +88,3 @@ pub fn delete_thread(id: i64) needs { sql.Db } fails { sql.Error } {
         let _ = tx.exec(sql"DELETE FROM threads WHERE id = $id")?
     }?
 }
-
-@derive(Copy, sql.Row)
-priv struct Id { id: i64 }

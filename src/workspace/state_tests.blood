@@ -1,5 +1,7 @@
 namespace viz.workspace
 
+priv fn at(ms: i64) -> viz.types.Moment { viz.types.Moment { ms } }
+
 /// Every directory is its own repository, and only `/r` has branches.
 priv layer NoGit: Places {
     fn find(dir: str, branch: Option<str>) -> Place fails { NoPlace } {
@@ -12,29 +14,29 @@ priv layer NoGit: Places {
 }
 
 /// A workspace with one thread, and that thread's id.
-priv fn begin() -> (Workspace, i64) needs { sql.Db, Places, std.test.Asserts } fails { sql.Error } {
+priv fn begin() -> (Workspace, viz.types.ThreadId) needs { sql.Db, Places, std.test.Asserts } fails { sql.Error } {
     viz.store.migrate()?
-    let w = Workspace.new(harnesses(), .Some("claude"), time.TimeZone.utc())
-    let made = w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent: .None }, 1)?
+    let w = Workspace.new(harnesses(), .Some(viz.types.HarnessName.new("claude")), time.TimeZone.utc())
+    let made = w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent: .None }, at(1))?
     assert made is .Created { .. }
-    let id: i64 = match made { .Created { thread } => thread, _ => 0 }
+    let id = match made { .Created { thread } => thread, _ => viz.types.ThreadId.new(0) }
     let _ = w.take_updates()
     (w, id)
 }
 
-priv fn harnesses() -> Map<str, viz.config.Harness> {
-    let all: Map<str, viz.config.Harness> = Map.new()
-    all.insert("claude", viz.config.Harness { command: ["claude-acp"], env: Map.new() })
+priv fn harnesses() -> Map<viz.types.HarnessName, viz.config.Harness> {
+    let all: Map<viz.types.HarnessName, viz.config.Harness> = Map.new()
+    all.insert(viz.types.HarnessName.new("claude"), viz.config.Harness { command: ["claude-acp"], env: Map.new() })
     all
 }
 
 /// Sends a prompt and returns the turn it started, or 0 if it started none.
-priv fn send(mut w: Workspace, thread: i64, prompt: str, interrupt: bool) -> i64 needs { sql.Db, Places } fails { sql.Error } {
-    let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt }, 2)?
+priv fn send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, interrupt: bool) -> viz.types.TurnId needs { sql.Db, Places } fails { sql.Error } {
+    let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt }, at(2))?
     started(w.take_starts())
 }
 
-priv fn started(starts: [Start]) -> i64 { if starts.is_empty() { 0 } else { starts[0].turn } }
+priv fn started(starts: [Start]) -> viz.types.TurnId { if starts.is_empty() { viz.types.TurnId.new(0) } else { starts[0].turn } }
 
 priv fn read_file(move status: acp.ToolStatus) -> acp.Event {
     .Tool(acp.ToolCall {
@@ -47,14 +49,14 @@ test "an interrupting prompt starts only once the running turn has ended" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = begin()?
         let first = send(mut w, thread, "one", false)?
-        let _ = w.handle(.Send { thread, prompt: "two", interrupt: true }, 3)?
+        let _ = w.handle(.Send { thread, prompt: "two", interrupt: true }, at(3))?
         assert w.take_commands(first) == [.Cancel]
         assert w.take_starts().is_empty()
-        w.ended(first, .Cancelled, 4)?
+        w.ended(first, .Cancelled, at(4))?
         let second = started(w.take_starts())
-        assert second > first
+        assert second != first
         let turns = viz.store.turns(thread, .None, 10)?
-        assert [t.status.clone() for t in turns] == ["cancelled", "running"]
+        assert [t.status for t in turns] == [viz.store.Status.Cancelled, .Running]
         assert turns[1].prompt == "two"
     }
 }
@@ -63,7 +65,7 @@ test "a busy thread refuses a prompt and stores nothing" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = begin()?
         let _ = send(mut w, thread, "one", false)?
-        assert w.handle(.Send { thread, prompt: "two", interrupt: false }, 3)? is .Refused { .. }
+        assert w.handle(.Send { thread, prompt: "two", interrupt: false }, at(3))? is .Refused { .. }
         assert viz.store.turns(thread, .None, 10)?.len() == 1
     }
 }
@@ -75,7 +77,7 @@ test "opening a running thread shows words that aren't stored yet" {
         w.heard(turn, .Text("hel"))?
         w.heard(turn, .Text("lo"))?
         assert viz.store.entries(turn)?.is_empty()
-        let opened = w.handle(.Open { thread }, 3)?
+        let opened = w.handle(.Open { thread }, at(3))?
         let shown: Vec<viz.transcript.Entry> = match opened {
             .Opened { turns, .. } => turns[0].entries.clone()
             _ => []
@@ -92,7 +94,7 @@ test "everything said is stored once the turn ends, however it ended" {
         w.heard(turn, read_file(.Pending))?
         w.heard(turn, .Text("b"))?
         w.heard(turn, read_file(.Completed))?
-        w.ended(turn, .Failed { error: "harness exited" }, 3)?
+        w.ended(turn, .Failed { error: "harness exited" }, at(3))?
         assert viz.store.entries(turn)? == [
             .Text { text: "a" }, .Tool { id: "1", title: "Read", status: "completed" }, .Text { text: "b" },
         ]
@@ -115,11 +117,11 @@ test "an answer reaches the harness once" {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Permission { id: .Int(7), title: "Run ls?", choices: [] })?
-        let answer = viz.protocol.Request.Answer { thread, question: 1, answer: .Some("allow") }
-        assert w.handle(answer, 3)? == .Done
+        let answer = viz.protocol.Request.Answer { thread, question: viz.types.QuestionId.new(1), answer: .Some("allow") }
+        assert w.handle(answer, at(3))? == .Done
         assert w.take_commands(turn) == [.Choose { id: .Int(7), choice: .Some("allow") }]
         assert w.take_commands(turn).is_empty()
-        assert w.handle(answer, 3)? is .Refused { .. }
+        assert w.handle(answer, at(3))? is .Refused { .. }
     }
 }
 
@@ -128,8 +130,8 @@ test "the next turn resumes the harness's session" {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         w.heard(turn, .Ready { session: "abc", modes: .None, options: [] })?
-        w.ended(turn, .Completed, 3)?
-        let _ = w.handle(.Send { thread, prompt: "two", interrupt: false }, 4)?
+        w.ended(turn, .Completed, at(3))?
+        let _ = w.handle(.Send { thread, prompt: "two", interrupt: false }, at(4))?
         let starts = w.take_starts()
         assert starts.len() == 1
         assert starts[0].spec.origin == .Resume("abc")
@@ -140,9 +142,9 @@ test "a running thread can't be deleted" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
-        assert w.handle(.Delete { thread }, 3)? is .Refused { .. }
-        w.ended(turn, .Completed, 3)?
-        assert w.handle(.Delete { thread }, 4)? == .Done
+        assert w.handle(.Delete { thread }, at(3))? is .Refused { .. }
+        w.ended(turn, .Completed, at(3))?
+        assert w.handle(.Delete { thread }, at(4))? == .Done
         assert viz.store.thread(thread)? is .None
     }
 }
@@ -150,13 +152,13 @@ test "a running thread can't be deleted" {
 test "a thread can ask for a branch of its own" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, _) = begin()?
-        let made = w.handle(.Create { dir: "/r", branch: .Some("fix"), harness: .None, title: "t", parent: .None }, 2)?
-        let id: i64 = match made { .Created { thread } => thread, _ => 0 }
+        let made = w.handle(.Create { dir: "/r", branch: .Some("fix"), harness: .None, title: "t", parent: .None }, at(2))?
+        let id = match made { .Created { thread } => thread, _ => viz.types.ThreadId.new(0) }
         let thread = viz.store.thread(id)? ?? fail std.NotFound {}
         assert thread.repo == "/r" && thread.cwd == "/worktrees/fix"
-        let lost = w.handle(.Create { dir: "/tmp", branch: .Some("fix"), harness: .None, title: "t", parent: .None }, 2)?
+        let lost = w.handle(.Create { dir: "/tmp", branch: .Some("fix"), harness: .None, title: "t", parent: .None }, at(2))?
         assert lost == .Refused { why: "not a repository" }
-        let unknown = w.handle(.Create { dir: "/r", branch: .None, harness: .Some("gpt"), title: "t", parent: .None }, 2)?
+        let unknown = w.handle(.Create { dir: "/r", branch: .None, harness: .Some(viz.types.HarnessName.new("gpt")), title: "t", parent: .None }, at(2))?
         assert unknown == .Refused { why: "no harness is called gpt" }
     }
 }
@@ -164,13 +166,13 @@ test "a thread can ask for a branch of its own" {
 test "a thread can only work for one that exists" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, parent) = begin()?
-        let .Created { thread } = w.handle(child_of(parent), 2)? else { assert false; return }
+        let .Created { thread } = w.handle(child_of(parent), at(2))? else { assert false; return }
         assert (viz.store.thread(thread)? ?? fail std.NotFound {}).parent == .Some(parent)
-        assert w.handle(child_of(99), 2)? is .Refused { .. }
+        assert w.handle(child_of(viz.types.ThreadId.new(99)), at(2))? is .Refused { .. }
     }
 }
 
-priv fn child_of(parent: i64) -> viz.protocol.Request {
+priv fn child_of(parent: viz.types.ThreadId) -> viz.protocol.Request {
     .Create { dir: "/r", branch: .None, harness: .None, title: "c", parent: .Some(parent) }
 }
 
@@ -180,9 +182,9 @@ test "a form takes a JSON object, and stays open for one" {
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Form { id: .Int(7), message: "Which?", schema: "{}" })?
         for bad in ["", "teal", "[1]", "{"] {
-            assert w.handle(.Answer { thread, question: 1, answer: .Some(bad.clone()) }, 3)? is .Refused { .. }
+            assert w.handle(.Answer { thread, question: viz.types.QuestionId.new(1), answer: .Some(bad.clone()) }, at(3))? is .Refused { .. }
         }
-        assert w.handle(.Answer { thread, question: 1, answer: .Some("{\n  \"color\": \"teal\"\n}") }, 3)? == .Done
+        assert w.handle(.Answer { thread, question: viz.types.QuestionId.new(1), answer: .Some("{\n  \"color\": \"teal\"\n}") }, at(3))? == .Done
         assert w.take_commands(turn) == [.Submit { id: .Int(7), content: .Some("{\"color\":\"teal\"}") }]
     }
 }

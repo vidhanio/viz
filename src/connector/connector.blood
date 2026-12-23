@@ -7,7 +7,7 @@ namespace viz.connector
 pub enum Source {
     Discord { post: viz.connector.discord.Post }
     /// Another bot. `hops` counts the messages bots have sent each other since a person last spoke.
-    Bot { name: str, hops: u64 }
+    Bot { name: viz.types.BotName, hops: viz.types.Hops }
     Timer { name: Option<str> }
     /// viz itself, when a person seems to have been left without an answer.
     Nudge
@@ -26,7 +26,7 @@ pub fn Source.introduce(source: Source, prompt: str) -> str {
 
 /// Something a bot asked a service to do. `id` is unique while the daemon runs; nobody waits for 0.
 @derive(Eq, Show)
-pub struct Call { pub id: u64, pub action: viz.connector.discord.Action }
+pub struct Call { pub id: viz.types.CallId, pub action: viz.connector.discord.Action }
 
 /// How a call went. `text` is what the bot reads.
 @derive(Eq, Show, std.Json)
@@ -44,8 +44,8 @@ pub enum Outgoing {
 /// What the desk is told between turns.
 pub enum Note {
     /// Someone said something to the bot.
-    Message { bot: str, text: str, source: Source }
-    Did { call: u64, outcome: Outcome }
+    Message { bot: viz.types.BotName, text: str, source: Source }
+    Did { call: viz.types.CallId, outcome: Outcome }
     /// The next timer may be due sooner than before.
     TimersChanged
 }

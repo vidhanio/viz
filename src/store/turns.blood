@@ -1,5 +1,38 @@
 namespace viz.store
 
+/// Where a turn stands. An interrupted one was cut off by the daemon stopping.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Status { Running, Completed, Cancelled, Failed, Interrupted }
+
+impl std.Show for Status {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Running => "running"
+            .Completed => "completed"
+            .Cancelled => "cancelled"
+            .Failed => "failed"
+            .Interrupted => "interrupted"
+        })
+    }
+}
+
+impl sql.ToVal for Status { fn to_val(v: Self) -> sql.Val fails { sql.Error } { "$v".to_val()? } }
+impl sql.Param for Status { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for Status {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let text: str = sql.FromVal.from_val(v)?
+        match text {
+            "running" => .Running
+            "completed" => .Completed
+            "cancelled" => .Cancelled
+            "failed" => .Failed
+            "interrupted" => .Interrupted
+            _ => fail sql.Error.Decode
+        }
+    }
+}
+
 /// How a turn finished. A turn that is still going has no `End`.
 @derive(Eq, Show)
 pub enum End {
@@ -10,25 +43,25 @@ pub enum End {
 
 @derive(Eq, Show, std.Json)
 pub struct Turn {
-    pub id: i64
-    pub status: str
+    pub id: viz.types.TurnId
+    pub status: Status
     pub prompt: str
     /// Where the prompt came from, unless it was typed in viz.
     pub source: Option<viz.connector.Source>
     pub error: Option<str>
-    pub started_at: i64
-    pub ended_at: Option<i64>
+    pub started_at: viz.types.Moment
+    pub ended_at: Option<viz.types.Moment>
 }
 
 @derive(sql.Row)
 priv struct TurnRow {
-    id: i64
-    status: str
+    id: viz.types.TurnId
+    status: Status
     prompt: str
     source: Option<str>
     error: Option<str>
-    started_at: i64
-    ended_at: Option<i64>
+    started_at: viz.types.Moment
+    ended_at: Option<viz.types.Moment>
 }
 
 priv fn turn_of(row: TurnRow) -> Turn fails { sql.Error } {
@@ -37,7 +70,7 @@ priv fn turn_of(row: TurnRow) -> Turn fails { sql.Error } {
         source = .Some(try { std.json.decode<viz.connector.Source>(json)? } catch { std.json.Bad { .. } => fail sql.Error.Decode })
     }
     Turn {
-        id: row.id, status: row.status.clone(), prompt: row.prompt.clone(), source, error: row.error.clone(),
+        id: row.id, status: row.status, prompt: row.prompt.clone(), source, error: row.error.clone(),
         started_at: row.started_at, ended_at: row.ended_at,
     }
 }
@@ -47,17 +80,17 @@ priv fn turn_of(row: TurnRow) -> Turn fails { sql.Error } {
 pub struct Busy {}
 
 /// Records a prompt as running, before anything acts on it.
-pub fn start_turn(thread: i64, prompt: str, source: Option<viz.connector.Source>, now: i64) -> i64
+pub fn start_turn(thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment) -> viz.types.TurnId
     needs { sql.Db } fails { sql.Error, Busy }
 {
     let origin: Option<str> = if source is .Some(s) { .Some(std.json.encode(s)) } else { .None }
     try {
         sql.tx_write { tx =>
             let _ = tx.exec(sql"UPDATE threads SET updated_at = $now, archived = 0 WHERE id = $thread")?
-            let turn = tx.returning_one<Id>(sql"""
+            let turn = tx.scalar<viz.types.TurnId>(sql"""
                 INSERT INTO turns (thread, status, prompt, source, started_at)
                 VALUES ($thread, 'running', $prompt, $origin, $now) RETURNING id
-            """)?.id
+            """)?
             let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, $prompt)")?
             turn
         }?
@@ -68,23 +101,23 @@ pub fn start_turn(thread: i64, prompt: str, source: Option<viz.connector.Source>
 }
 
 /// Ends a running turn. A turn that already ended keeps its first ending.
-pub fn end_turn(turn: i64, end: End, now: i64) needs { sql.Db } fails { sql.Error } {
-    let (status, error): (str, Option<str>) = match end {
-        .Completed => ("completed", .None)
-        .Cancelled => ("cancelled", .None)
-        .Failed { error } => ("failed", .Some(error.clone()))
+pub fn end_turn(turn: viz.types.TurnId, end: End, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    let (status, error): (Status, Option<str>) = match end {
+        .Completed => (.Completed, .None)
+        .Cancelled => (.Cancelled, .None)
+        .Failed { error } => (.Failed, .Some(error.clone()))
     }
     let _ = sql"UPDATE turns SET status = $status, error = $error, ended_at = $now WHERE id = $turn AND status = 'running'".exec()?
 }
 
 /// Marks every turn a dead daemon left running. Call once, before starting any.
-pub fn interrupt_turns(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn interrupt_turns(now: viz.types.Moment) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"UPDATE turns SET status = 'interrupted', ended_at = $now WHERE status = 'running'".exec()?
 }
 
 /// The thread's latest `limit` turns before turn `before`, oldest first.
-pub fn turns(thread: i64, before: Option<i64>, limit: u64) -> Vec<Turn> needs { sql.Db } fails { sql.Error } {
-    let upto = before ?? std.i64.MAX
+pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit: u64) -> Vec<Turn> needs { sql.Db } fails { sql.Error } {
+    let upto = before ?? viz.types.TurnId.new(std.i64.MAX)
     let page = sql"""
         SELECT id, status, prompt, source, error, started_at, ended_at FROM turns
         WHERE thread = $thread AND id < $upto ORDER BY id DESC LIMIT $limit
@@ -96,21 +129,21 @@ pub fn turns(thread: i64, before: Option<i64>, limit: u64) -> Vec<Turn> needs { 
 }
 
 /// Stores the entry at `place` in a turn, replacing what was there.
-pub fn save_entry(turn: i64, place: u64, entry: viz.transcript.Entry) needs { sql.Db } fails { sql.Error } {
+pub fn save_entry(turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry) needs { sql.Db } fails { sql.Error } {
     let body = std.json.encode(entry)
     let words = viz.transcript.Entry.words(entry)
     sql.tx_write { tx =>
-        let id = tx.returning_one<Id>(sql"""
+        let id = tx.scalar<i64>(sql"""
             INSERT INTO entries (turn, place, body) VALUES ($turn, $place, $body)
             ON CONFLICT (turn, place) DO UPDATE SET body = excluded.body
             RETURNING id
-        """)?.id
+        """)?
         let _ = tx.exec(sql"DELETE FROM entry_fts WHERE rowid = $id")?
         let _ = tx.exec(sql"INSERT INTO entry_fts (rowid, words) VALUES ($id, $words)")?
     }?
 }
 
-pub fn entries(turn: i64) -> Vec<viz.transcript.Entry> needs { sql.Db } fails { sql.Error } {
+pub fn entries(turn: viz.types.TurnId) -> Vec<viz.transcript.Entry> needs { sql.Db } fails { sql.Error } {
     let bodies = sql.column<str>(sql"SELECT body FROM entries WHERE turn = $turn ORDER BY place")?
     let out: Vec<viz.transcript.Entry> = []
     for body in bodies {

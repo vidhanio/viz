@@ -10,11 +10,11 @@ pub fn threads(socket: str)
     fails { viz.client.Error, std.sys.IoError }
 {
     if viz.client.ask(socket, .Threads)? is .Threads { threads } {
-        for thread in threads { print("${thread.id}\t${thread.status ?? "new"}\t${thread.harness}\t${thread.title}")? }
+        for thread in threads { print("${thread.id}\t${if thread.status is .Some(status) { "$status" } else { "new" }}\t${thread.harness}\t${thread.title}")? }
     }
 }
 
-pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<str>, title: str, parent: Option<i64>)
+pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
     fails { viz.client.Error, std.sys.IoError, Refused }
 {
@@ -47,7 +47,7 @@ pub fn search(socket: str, words: Vec<str>)
 }
 
 /// Prints a thread's turns as Markdown.
-pub fn show(socket: str, thread: i64)
+pub fn show(socket: str, thread: viz.types.ThreadId)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
     fails { viz.client.Error, std.sys.IoError, Refused }
 {
@@ -58,7 +58,7 @@ pub fn show(socket: str, thread: i64)
 }
 
 /// Waits until the thread needs something: its turn has ended, or it asked a question. Prints that turn.
-pub fn wait(socket: str, thread: i64)
+pub fn wait(socket: str, thread: viz.types.ThreadId)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
     fails { viz.client.Error, std.sys.IoError, Refused }
 {
@@ -68,7 +68,7 @@ pub fn wait(socket: str, thread: i64)
         seen = try viz.client.ask(socket, .Open { thread })
         match seen {
             .Ok(.Opened { turns, questions, .. }) =>
-                questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.status == "running"
+                questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.status == .Running
             _ => false
         }
     }?
@@ -79,7 +79,7 @@ pub fn wait(socket: str, thread: i64)
 }
 
 /// Whether the thread may have stopped working because of `news`.
-priv fn concerns(news: viz.client.News, id: i64) -> bool {
+priv fn concerns(news: viz.client.News, id: viz.types.ThreadId) -> bool {
     match news {
         .Behind => true
         .Changed(.Turn { thread, .. }) | .Changed(.Questions { thread, .. }) | .Changed(.Deleted { thread }) => thread == id
@@ -99,12 +99,12 @@ pub fn timers(socket: str)
 }
 
 /// Has a bot do something on Discord, waits for it, and prints how it went.
-pub fn discord(socket: str, thread: i64, action: viz.connector.discord.Action)
+pub fn discord(socket: str, thread: viz.types.ThreadId, action: viz.connector.discord.Action)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
     fails { viz.client.Error, std.sys.IoError, Refused }
 {
     let asked: Option<std.Result<viz.protocol.Reply, viz.client.Error>> = .None
-    let waiting_for: u64 = 0
+    let waiting_for: Option<viz.types.CallId> = .None
     let outcome: Option<viz.connector.Outcome> = .None
     // Listening starts first, so that a quick answer isn't missed.
     viz.client.listen(socket) { news =>
@@ -112,11 +112,11 @@ pub fn discord(socket: str, thread: i64, action: viz.connector.discord.Action)
             .Behind => {
                 if asked is .Some { return false }
                 let reply = try viz.client.ask(socket, .Discord { thread, action: action.clone() })
-                if reply is .Ok(.Calling { call }) { waiting_for = call }
+                if reply is .Ok(.Calling { call }) { waiting_for = .Some(call) }
                 asked = .Some(reply)
-                waiting_for != 0
+                waiting_for is .Some
             }
-            .Changed(.Did { call, outcome: how }) if call == waiting_for => {
+            .Changed(.Did { call, outcome: how }) if waiting_for == .Some(call) => {
                 outcome = .Some(how.clone())
                 false
             }
@@ -158,7 +158,7 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
         })
     }
     if past.turn.error is .Some(error) { parts.push("**Failed:** $error") }
-    else if past.turn.status != "completed" { parts.push("*${past.turn.status}*") }
+    else if past.turn.status != .Completed { parts.push("*${past.turn.status}*") }
     "${std.text.join(parts, "\n\n")}\n"
 }
 
@@ -203,9 +203,9 @@ priv fn accepted(reply: viz.protocol.Reply) fails { Refused } {
     if reply is .Refused { why } { fail Refused { why: why.clone() } }
 }
 
-priv fn local_time(ms: i64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
-    let at = std.time.local(std.time.Timestamp { ns: ms * 1_000_000 })?
-    "${std.time.format_date(at.date)} ${std.time.format_time(at.time)}"
+priv fn local_time(at: viz.types.Moment) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let local = std.time.local(std.time.Timestamp { ns: at.ms * 1_000_000 })?
+    "${std.time.format_date(local.date)} ${std.time.format_time(local.time)}"
 }
 
 priv fn print(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

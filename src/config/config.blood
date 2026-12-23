@@ -199,8 +199,8 @@ impl std.Show for Harness {
 
 /// A bot ready to run: secrets read, instructions loaded, connectors built.
 pub struct Bot {
-    pub name: str
-    pub harness: str
+    pub name: viz.types.BotName
+    pub harness: viz.types.HarnessName
     pub instructions: Option<str>
     pub connectors: Vec<viz.connector.Config>
     pub schedule: Vec<Schedule>
@@ -228,7 +228,7 @@ impl std.Show for Bot {
 /// The loaded config: everything resolved except what individual bots could not read.
 @derive(Show)
 pub struct Config {
-    pub default_harness: Option<str>
-    pub harnesses: Map<str, Harness>
+    pub default_harness: Option<viz.types.HarnessName>
+    pub harnesses: Map<viz.types.HarnessName, Harness>
     pub bots: Vec<Bot>
 }

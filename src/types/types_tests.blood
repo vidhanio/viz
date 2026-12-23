@@ -1,7 +1,7 @@
 namespace viz.types
 
 test "a name keeps to what paths, commands and tags allow" {
-    for good in ["keeper", "claude-acp", "bot_2"] { assert BotName.parse(good)?.as_str() == good }
+    for good in ["keeper", "claude-acp", "bot_2"] { assert "${BotName.parse(good)?}" == good }
     for bad in ["", "../up", "two words", "a/b", "@ava", "é"] {
         assert (try BotName.parse(bad)) is .Err
         assert (try HarnessName.parse(bad)) is .Err
