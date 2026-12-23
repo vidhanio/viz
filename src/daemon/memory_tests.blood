@@ -318,3 +318,48 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
         }
     }
 }
+
+test "redo brings back what was last undone, never a branch that was given up" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { InMemory(config, seed) } {
+            let id = sh("new t")?
+            for (order, said) in [("send $id one", ""), ("send $id two", ""), ("undo $id", "-"), ("send $id three", ""), ("undo $id", "-"), ("redo $id", "-")] {
+                let printed = sh(order)?
+                assert said == "-" && !printed.starts_with("viz:") || printed == said
+                settle()
+            }
+            let shown = sh("show $id")?
+            assert shown.contains("> three") && !shown.contains("> two")
+            assert sh("redo $id")? == "viz: there is nothing to redo"
+            // Giving up a branch holds however far back a later undo goes.
+            for order in ["undo", "undo", "redo", "redo"] { let _ = sh("$order $id")? }
+            assert !sh("show $id")?.contains("> two") && sh("show $id")?.contains("> three")
+        }
+    }
+}
+
+test "a thread whose harness lost the session carries on with what was said" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { InMemory(config, seed) } {
+            let id = sh("new t")?
+            let _ = sh("send $id 'good morning'")?
+            settle()
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            viz.store.save_session(thread, viz.types.HarnessName.new("mock"), acp.SessionId.new("cleaned up"), viz.store.turns(thread, .None, 1)?[0].id)?
+            for prompt in ["again", "options"] { let _ = sh("send $id $prompt")?; settle() }
+            assert statuses(id)? == "completed completed completed"
+            let shown = sh("show $id")?
+            assert shown.contains("echo: <earlier_conversation>") && shown.contains("User: good morning")
+        }
+    }
+}

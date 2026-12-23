@@ -27,8 +27,11 @@ struct Live {
 struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
 
 /// Says something more to a working agent.
-fn Workspace.add(mut w: Workspace, i: u64, prompt: str, hurry: bool) {
-    w.live[i].lane.add(prompt)
+fn Workspace.add(mut w: Workspace, i: u64, prompt: str, hurry: bool, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    let lane = w.live[i].lane.clone()
+    lane.add(prompt)
+    viz.store.save_followup(w.live[i].thread, lane.followup, now)?
+    w.live[i].lane = lane
     w.updates.push(.Followup { thread: w.live[i].thread, prompt: w.live[i].lane.followup.clone() })
     if hurry { w.hurry(i) }
 }
@@ -38,16 +41,20 @@ fn Workspace.hurry(mut w: Workspace, i: u64) {
     if w.live[i].lane.hurry() { w.live[i].commands.push(.Cancel) }
 }
 
-fn Workspace.take_back(mut w: Workspace, i: u64) -> Option<str> {
-    let waiting = w.live[i].lane.take_back()
-    if waiting is .Some { w.updates.push(.Followup { thread: w.live[i].thread, prompt: .None }) }
-    waiting
+fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if w.live[i].lane.followup is .None { return .None }
+    viz.store.save_followup(w.live[i].thread, .None, now)?
+    w.updates.push(.Followup { thread: w.live[i].thread, prompt: .None })
+    w.live[i].lane.take_back()
 }
 
-fn Workspace.stop(mut w: Workspace, i: u64) -> viz.protocol.Reply {
+fn Workspace.stop(mut w: Workspace, i: u64, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     if w.live[i].lane.stop() { w.live[i].commands.push(.Cancel) }
-    if w.take_back(i) is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { .Done }
+    if w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { .Done }
 }
+
+/// Stores every word heard so far. Nothing else is lost when viz closes.
+pub fn Workspace.save_all(mut w: Workspace) needs { sql.Db } fails { sql.Error } { for i in 0..w.live.len() { w.save_streamed(i)? } }
 
 fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sql.Error } {
     if w.live[i].unsaved is .Some(place) {

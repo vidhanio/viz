@@ -67,7 +67,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
         .Open { thread } => w.open(thread)?
         .Send { thread, prompt, hurry } => {
             let .Some(i) = w.find(thread) else { return w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
-            w.add(i, prompt, hurry)
+            w.add(i, prompt, hurry, now)?
             .Done
         }
         .Hurry { thread } => {
@@ -75,10 +75,10 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
             .Done
         }
         .Unsend { thread } => {
-            if w.find(thread) is .Some(i) && w.take_back(i) is .Some(prompt) { return .Unsent { prompt: prompt.clone() } }
+            if w.find(thread) is .Some(i) && w.take_back(i, now)? is .Some(prompt) { return .Unsent { prompt: prompt.clone() } }
             refused("nothing is waiting")
         }
-        .Stop { thread } => if w.find(thread) is .Some(i) { w.stop(i) } else { .Done }
+        .Stop { thread } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
         .Answer { thread, question, answer } => w.answer(thread, question, answer)
         .Undo { thread, from } => w.undo_turns(thread, from)?
         .Redo { thread } => w.redo_turns(thread)?
@@ -215,13 +215,11 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     let nudge = end is .Completed && w.live[i].left_hanging()
     if end is .Failed { error } { w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "Something went wrong: $error") }
     if !w.live[i].questions.is_empty() { w.updates.push(.Questions { thread, questions: [] }) }
-    let next = w.take_back(i)
+    // It is first in the inbox now.
+    if w.live[i].lane.take_back() is .Some { w.updates.push(.Followup { thread, prompt: .None }) }
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
     if nudge { viz.store.enqueue(thread, NUDGE, .Some(.Nudge), now)? }
-    if next is .Some(prompt) {
-        w.dispatch(thread, viz.store.Prompt.new(prompt, .None), now)?
-    }
     // One that can't start leaves the thread free for the one behind it.
     while w.find(thread) is .None {
         let .Some(next) = viz.store.waiting(thread)? else { return }
@@ -320,12 +318,14 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
         .None => .New
     }
     let missed = catch_up(id, missed_turns(id, seat.seen, turn)?)
+    // Harnesses clean up old sessions.
+    let whole = if seat.session is .None { "" } else { catch_up(id, missed_turns(id, .None, turn)?) }
     w.live.push(Live {
         thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane: Lane {}, transcript: viz.transcript.Transcript.new(),
         unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
-    w.starts.push(Start { turn, spec: viz.run.Spec { harness, thread: id, cwd: thread.cwd.clone(), origin, prompt: "$missed$told", picks: seat.picks.clone() } })
+    w.starts.push(Start { turn, spec: viz.run.Spec { harness, thread: id, cwd: thread.cwd.clone(), origin, prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone() } })
     if thread.bot is .Some(bot) && source is .Some(.Discord { post }) && post.why != .Nearby {
         w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel } })
     }

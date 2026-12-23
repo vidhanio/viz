@@ -99,19 +99,14 @@ test "a refused resume falls back to loading" {
         == .Some(.Ready { session: SessionId.new("old"), modes: .None, options: [] })
 }
 
-test "a refused load is reported instead of opening a new session" {
+test "a harness that lost a session gets a new one, and says so" {
     let c = Client.new("/work", .Resume(SessionId.new("old")))?
     let _ = feed(mut c, INITIALIZED)?
     let _ = sent(mut c)
-    let got = try {
-        let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"unsupported ACP method: session/load"}}"#)?
-        ""
-    } catch {
-        Error.Refused { method, message } => "$method: $message"
-        _ => ?
-    }
-    assert got == "session/load: unsupported ACP method: session/load"
-    assert sent(mut c) == ""
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"no such session"}}"#)? == .None
+    assert sent(mut c).contains("\"method\":\"session/new\"")
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#)?
+        == .Some(.Ready { session: SessionId.new("s2"), modes: .None, options: [] })
 }
 
 test "an agent without restore capabilities opens a new session for a resume" {

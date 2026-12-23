@@ -46,7 +46,7 @@ layer OpenDesk(
     config: viz.config.Config, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
     notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
-    needs { sql.Db, std.sys.Clock, http.SseHub, viz.git.Git }
+    needs { sql.Db, std.Log, std.sys.Clock, http.SseHub, viz.git.Git }
 {
     let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config, zone)
     let starts: std.sync.Channel<viz.workspace.Start> = new_starts()
@@ -94,6 +94,7 @@ layer OpenDesk(
         }
     }
     fn close() {
+        state.with_mutex { mut s => s.workspace.save_all() catch { e => std.Log.error("the last words of running turns weren't saved: $e") } }
         starts.close()
         notes.close()
     }

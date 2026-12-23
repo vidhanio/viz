@@ -29,6 +29,9 @@ test "only transient responses retry and the third attempt is final" {
 
 test "rate limits keep retrying and the body takes precedence over the header" {
     assert interpret(429, .Some("2"), r#"{"retry_after":0.5,"global":false}"#, 3) is .Err(Attempt { retry: true, after_ns: .Some(500_000_000), .. })
+    // However little Discord asks for, there is a pause, and it doesn't go on forever.
+    assert interpret(429, .None, r#"{"retry_after":0}"#, 0) is .Err(Attempt { retry: true, after_ns: .Some(250_000_000), .. })
+    assert interpret(429, .None, r#"{"retry_after":0}"#, 8) is .Err(Attempt { retry: false, .. })
     assert retry_after_ns(.Some("2"), r#"{"message":"slow down"}"#) == 2_000_000_000
     assert retry_after_ns(.None, "not json") == 1_000_000_000
     assert retry_after_ns(.Some("0.25"), "") == 250_000_000

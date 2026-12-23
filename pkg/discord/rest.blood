@@ -73,11 +73,17 @@ priv struct Attempt {
     after_ns: Option<u64> = .None
 }
 
+/// A bot that keeps being told to wait gives up on that request, so that the ones behind it get their turn.
+priv const RATE_LIMIT_TRIES: u64 = 8
+
+/// The least to wait, whatever Discord says.
+priv const RATE_LIMIT_PAUSE_NS: u64 = 250_000_000
+
 priv fn interpret(status: u16, header: Option<str>, body: str, attempt: u64) -> Result<str, Attempt> {
     if status >= 200 && status < 300 { return .Ok(body.clone()) }
     let error = refused(status, body)
     if status == 429 {
-        return .Err(Attempt { error, retry: true, after_ns: .Some(retry_after_ns(header, body)) })
+        return .Err(Attempt { error, retry: attempt < RATE_LIMIT_TRIES, after_ns: .Some(std.num.max(RATE_LIMIT_PAUSE_NS, retry_after_ns(header, body))) })
     }
     .Err(Attempt { error, retry: status >= 500 && status < 600 && attempt < 2 })
 }

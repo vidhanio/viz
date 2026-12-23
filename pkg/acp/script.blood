@@ -116,7 +116,10 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
             s.reply(request.id, "{\"sessionId\":\"scripted\",\"configOptions\":${s.config_options()}}")
         }
         "session/load" => {
-            s.session = params.sessionId.clone()
+            if params.sessionId != s.session {
+                s.refuse(request.id, -32002, "no such session")
+                return .Nothing
+            }
             s.say("replayed history")
             s.reply(request.id, "{\"configOptions\":${s.config_options()}}")
         }

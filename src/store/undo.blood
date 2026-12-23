@@ -1,4 +1,4 @@
-/// Undone turns stay in the database, out of sight, until they are redone. An undo can be redone while no turn came after it.
+/// Undone turns stay in the database, out of sight, until they are redone. An undo can be redone until a new turn takes its place.
 namespace viz.store
 
 /// A thread's turns from `from` on, or only its last, oldest first. Empty when it has no such turn.
@@ -16,13 +16,11 @@ pub fn mark_undone(thread: viz.types.ThreadId, first: viz.types.TurnId) needs { 
 
 /// The turn that the latest undo began with, if it can still be redone.
 pub fn redoable(thread: viz.types.ThreadId) -> Option<viz.types.TurnId> needs { sql.Db } fails { sql.Error } {
-    let live = turns(thread, .None, 1)?
-    let last = if live.is_empty() { viz.types.TurnId.new(0) } else { live[0].id }
-    let next = sql.column<viz.types.TurnId>(sql"SELECT id FROM turns WHERE thread = $thread AND id > $last ORDER BY id LIMIT 1")?
+    let next = sql.column<viz.types.TurnId>(sql"SELECT id FROM turns WHERE thread = $thread AND undone IS NOT NULL AND given_up = 0 ORDER BY id LIMIT 1")?
     if next.is_empty() { .None } else { .Some(next[0]) }
 }
 
 /// Shows the turns again that were undone from `first` on.
 pub fn mark_redone(thread: viz.types.ThreadId, first: viz.types.TurnId) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE turns SET undone = NULL WHERE thread = $thread AND undone = $first".exec()?
+    let _ = sql"UPDATE turns SET undone = NULL WHERE thread = $thread AND undone = $first AND given_up = 0".exec()?
 }

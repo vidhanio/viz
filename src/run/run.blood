@@ -17,6 +17,8 @@ pub struct Spec {
     pub cwd: str
     pub origin: acp.Origin
     pub prompt: str
+    /// What to ask instead when the harness no longer has the session in `origin`.
+    pub afresh: str = ""
     /// What to set the harness to first.
     pub picks: Vec<viz.settings.Pick> = []
 }
@@ -47,6 +49,8 @@ pub struct Turn {
     priv unread: std.bytes.Bytes
     priv tuner: viz.settings.Tuner
     priv prompt: str
+    /// The session to carry on, and what to ask without it.
+    priv resumed: Option<(acp.SessionId, str)>
     priv stage: Stage
     priv steps: Vec<Step>
 }
@@ -57,7 +61,7 @@ pub const PATIENCE_NS: u64 = 10_000_000_000
 pub fn Turn.new(spec: Spec) -> Turn fails { acp.Error } {
     Turn {
         client: acp.Client.new(spec.cwd, spec.origin.clone())?, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new(spec.picks),
-        prompt: spec.prompt.clone(), stage: .Opening, steps: [],
+        prompt: spec.prompt.clone(), resumed: if spec.origin is .Resume(id) { .Some((id.clone(), spec.afresh.clone())) } else { .None }, stage: .Opening, steps: [],
     }
 }
 
@@ -120,7 +124,10 @@ priv fn Turn.read(mut t: Turn, line: [u8]) fails { acp.Error, viz.settings.NotOf
         t.steps.push(.Heard(event.clone()))
         match event {
             .Tool(call) if call.may_have_written() => t.steps.push(.Wrote(call.id.clone()))
-            .Ready { .. } if t.stage is .Opening => t.stage = .Tuning
+            .Ready { session } if t.stage is .Opening => {
+                if t.resumed is .Some(before) && before.0 != session { t.prompt = before.1.clone() }
+                t.stage = .Tuning
+            }
             .Config(_) | .Modes(_) if t.stage is .Working | .Stopping { .. } => t.steps.push(.Settled(t.settings()))
             .Ended { reason } => t.finish(if reason is .Cancelled { .Cancelled } else { .Completed })
             _ => {}

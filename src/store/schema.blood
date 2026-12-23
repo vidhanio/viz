@@ -89,6 +89,9 @@ CREATE TABLE usual (
 /// An undone turn names the turn its undo began with.
 priv const UNDONE: str = "ALTER TABLE turns ADD COLUMN undone INTEGER;"
 
+/// An undone turn is given up once a new turn takes its place.
+priv const GIVEN_UP: str = "ALTER TABLE turns ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0;"
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate([
@@ -96,5 +99,6 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
         sql.Migration { version: 2, name: "inbox", up: INBOX.clone() },
         sql.Migration { version: 3, name: "seats", up: SEATS.clone() },
         sql.Migration { version: 4, name: "undone", up: UNDONE.clone() },
+        sql.Migration { version: 5, name: "given_up", up: GIVEN_UP.clone() },
     ])?
 }

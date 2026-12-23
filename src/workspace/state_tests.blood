@@ -89,6 +89,21 @@ test "what is said meanwhile waits as one prompt until no tool is running" {
     }
 }
 
+test "neither what waits nor what was heard is lost when viz closes or dies" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "one", false)?
+        for prompt in ["two", "three"] { let _ = send(mut w, thread, prompt, false)? }
+        w.heard(turn, .Text("half a sent"))?
+        w.save_all()?
+        // Another viz over the same database.
+        let _ = viz.store.interrupt_turns(at(5))?
+        let turns = viz.store.turns(thread, .None, 10)?
+        assert [t.prompt.clone() for t in turns] == ["one", "two\n\nthree"] && turns.all({ t => t.status() == .Interrupted })
+        assert viz.store.entries(turn)? == [.Text { text: "half a sent" }]
+    }
+}
+
 test "what waits can be taken back, and comes back when the turn is stopped" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
@@ -174,10 +189,12 @@ test "the next turn resumes the harness's session" {
         let turn = send(mut w, thread, "one", false)?
         w.heard(turn, .Ready { session: acp.SessionId.new("abc"), modes: .None, options: [] })?
         w.ended(turn, .Completed, at(3))?
+        viz.store.save_entry(turn, 0, .Text { text: "done" })?
         let _ = w.handle(.Send { thread, prompt: "two", hurry: false }, at(4))?
         let starts = w.take_starts()
         assert starts.len() == 1
         assert starts[0].spec.origin == .Resume(acp.SessionId.new("abc"))
+        assert starts[0].spec.prompt == "two" && starts[0].spec.afresh.contains("User: one") && starts[0].spec.afresh.ends_with("two")
     }
 }
 

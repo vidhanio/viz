@@ -125,12 +125,26 @@ priv struct Waiting {
     received_at: viz.types.Moment
 }
 
-/// A nudge belongs to the last turn, ahead of any new messages.
+/// Inbox priorities: what the owner said to a working agent, then a nudge, which belongs to the turn before, then the rest.
+priv const FOLLOWUP: i64 = 2
+priv const NUDGE: i64 = 1
+
+/// Keeps what waits for the thread's running turn, in place of what did.
+pub fn save_followup(thread: viz.types.ThreadId, prompt: Option<str>, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let _ = tx.exec(sql"DELETE FROM inbox WHERE thread = $thread AND priority = $FOLLOWUP")?
+        if prompt is .Some(text) {
+            let _ = tx.exec(sql"INSERT INTO inbox (thread, prompt, received_at, priority) VALUES ($thread, $text, $now, $FOLLOWUP)")?
+        }
+    }?
+}
+
+/// Keeps a prompt until its thread is free.
 pub fn enqueue(thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment)
     needs { sql.Db } fails { sql.Error }
 {
     let origin: Option<str> = if source is .Some(s) { .Some(std.json.encode(s)) } else { .None }
-    let priority = source is .Some(.Nudge)
+    let priority = if source is .Some(.Nudge) { NUDGE } else { 0 }
     let _ = sql"""
         INSERT INTO inbox (thread, prompt, source, received_at, priority) VALUES ($thread, $prompt, $origin, $now, $priority)
     """.exec()?
@@ -164,6 +178,7 @@ pub fn Prompt.start(p: Prompt, thread: viz.types.ThreadId, now: viz.types.Moment
                 if tx.exec(sql"DELETE FROM inbox WHERE id = $receipt AND thread = $thread")? != 1 { fail sql.Error.NotFound }
             }
             let _ = tx.exec(sql"UPDATE threads SET updated_at = $now, archived = 0 WHERE id = $thread")?
+            let _ = tx.exec(sql"UPDATE turns SET given_up = 1 WHERE thread = $thread AND undone IS NOT NULL")?
             let turn = tx.scalar<viz.types.TurnId>(sql"""
                 INSERT INTO turns (thread, status, prompt, source, started_at)
                 VALUES ($thread, 'running', $prompt, $origin, $now) RETURNING id
@@ -194,6 +209,7 @@ pub fn interrupt_turns(now: viz.types.Moment) -> i64 needs { sql.Db } fails { sq
                 INSERT INTO turns (thread, status, prompt, source, started_at, ended_at)
                 VALUES (${item.thread}, 'interrupted', ${item.prompt}, ${item.source}, ${item.received_at}, $now) RETURNING id
             """)?
+            let _ = tx.exec(sql"UPDATE turns SET given_up = 1 WHERE thread = ${item.thread} AND undone IS NOT NULL")?
             let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, ${item.prompt})")?
             let _ = tx.exec(sql"UPDATE threads SET updated_at = $now WHERE id = ${item.thread}")?
         }
