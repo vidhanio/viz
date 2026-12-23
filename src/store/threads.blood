@@ -82,7 +82,17 @@ pub fn archive_thread(id: i64, archived: bool) needs { sql.Db } fails { sql.Erro
 
 /// Deletes a thread and everything said in it. Its children stay, without a parent.
 pub fn delete_thread(id: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM threads WHERE id = $id".exec()?
+    sql.tx_write { tx =>
+        let _ = tx.exec(sql"""
+            DELETE FROM entry_fts WHERE rowid IN (
+                SELECT e.id FROM entries e JOIN turns t ON t.id = e.turn WHERE t.thread = $id
+            )
+        """)?
+        let _ = tx.exec(sql"""
+            DELETE FROM prompt_fts WHERE rowid IN (SELECT t.id FROM turns t WHERE t.thread = $id)
+        """)?
+        let _ = tx.exec(sql"DELETE FROM threads WHERE id = $id")?
+    }?
 }
 
 @derive(Copy, sql.Row)

@@ -20,6 +20,8 @@ pub enum Request {
     Remind { thread: i64, when: str, prompt: str }
     Timers
     Forget { timer: i64 }
+    /// Finds old turns by their words.
+    Search { query: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -30,6 +32,7 @@ pub enum Reply {
     Created { thread: i64 }
     Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
     Timers { timers: Vec<viz.store.Timer> }
+    Hits { hits: Vec<viz.store.Hit> }
     Refused { why: str }
 }
 

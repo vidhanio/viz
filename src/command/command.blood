@@ -33,6 +33,19 @@ pub fn tell(socket: str, request: viz.protocol.Request)
     accepted(viz.client.ask(socket, request)?)?
 }
 
+/// Prints a line for each matching turn, newest first.
+pub fn search(socket: str, words: Vec<str>)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError }
+{
+    let query = std.text.join(words, " ")
+    if viz.client.ask(socket, .Search { query })? is .Hits { hits } {
+        for hit in hits {
+            print("${hit.thread}\t${local_time(hit.started_at)?}\t${hit.title}\t${hit.snippet}")?
+        }
+    }
+}
+
 /// Prints a thread's turns as Markdown.
 pub fn show(socket: str, thread: i64)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
@@ -50,8 +63,7 @@ pub fn timers(socket: str)
 {
     if viz.client.ask(socket, .Timers)? is .Timers { timers } {
         for timer in timers {
-            let due = std.time.local(std.time.Timestamp { ns: timer.due_at * 1_000_000 })?
-            print("${timer.id}\t${timer.thread}\t${std.time.format_date(due.date)} ${std.time.format_time(due.time)}\t${timer.name ?? "-"}\t${timer.prompt}")?
+            print("${timer.id}\t${timer.thread}\t${local_time(timer.due_at)?}\t${timer.name ?? "-"}\t${timer.prompt}")?
         }
     }
 }
@@ -88,6 +100,11 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
 
 priv fn accepted(reply: viz.protocol.Reply) fails { Refused } {
     if reply is .Refused { why } { fail Refused { why: why.clone() } }
+}
+
+priv fn local_time(ms: i64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let at = std.time.local(std.time.Timestamp { ns: ms * 1_000_000 })?
+    "${std.time.format_date(at.date)} ${std.time.format_time(at.time)}"
 }
 
 priv fn print(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

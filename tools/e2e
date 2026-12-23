@@ -71,11 +71,14 @@ check "a second daemon won't start"              is 1 sh -c "'$dir/viz' serve >/
 git init -q "$dir/repo" && git -C "$dir/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
 w=$(cd "$dir/repo" && "$viz" new --branch topic "on a branch")
 check "a thread gets a worktree of its own"      is topic branch_of "$w"
-c=$("$viz" new --harness mock "from the shell")
+c=$(cd "$dir" && "$viz" new --harness mock "from the shell")
 check "a command starts a thread"                has "^$c	new	mock	from the shell$" "$viz" threads
 "$viz" send "$c" "remember the milk"
 check "a command shows what was said"            has "^> remember the milk$" "$viz" show "$c"
 check "its turn completes"                       is completed statuses "$c"
+check "a search finds an old turn"               has "^$c	.*	from the shell	" sh -c "'$viz' search milk"
+check "the last word matches as a prefix"        has "remember the milk" sh -c "'$viz' search rememb"
+once  "search ignores punctuation-only input"    "" sh -c "'$viz' search -- '*** - \"'"
 "$viz" send "$c" wait-cancel
 once  "a refusal reaches the shell"              "viz: the thread is busy" sh -c "'$viz' send $c more 2>&1"
 "$viz" send --interrupt "$c" "and then"; "$viz" stop "$c"

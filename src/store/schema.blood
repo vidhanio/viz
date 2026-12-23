@@ -48,6 +48,9 @@ CREATE TABLE timers (
     UNIQUE (thread, name)
 ) STRICT;
 CREATE INDEX timers_due ON timers(due_at);
+
+CREATE VIRTUAL TABLE prompt_fts USING fts5(words);
+CREATE VIRTUAL TABLE entry_fts USING fts5(words);
 "#
 
 /// Brings the database up to date.

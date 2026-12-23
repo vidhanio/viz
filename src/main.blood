@@ -55,6 +55,11 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The timer's id")
         timer: i64
     }
+    @cli.Command(help: "Find old turns by their words: thread, time, title and text")
+    Search {
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "Words to look for")
+        words: Vec<str>
+    }
     @cli.Command(help: "Print every change as it happens, as JSON")
     Watch
 }
@@ -83,6 +88,7 @@ pub fn main() -> u8 {
                 }
                 .Timers => viz.command.timers(socket)?
                 .Forget { timer } => viz.command.tell(socket, .Forget { timer })?
+                .Search { words } => viz.command.search(socket, words)?
                 .Watch => viz.command.watch(socket)?
             }
             0

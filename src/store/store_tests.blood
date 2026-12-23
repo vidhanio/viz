@@ -103,3 +103,118 @@ test "archived threads leave the list and come back with a new turn" {
         assert [t.id for t in threads()?] == [a, b]
     }
 }
+
+test "replacing an entry replaces its words in the index" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let turn = start_turn(add_thread("a", 1)?, "go", .None, 2)?
+        save_entry(turn, 0, .Text { text: "old words" })?
+        save_entry(turn, 0, .Text { text: "new words" })?
+        assert search("old", 10)?.is_empty()
+        let hits = search("new", 10)?
+        assert hits.len() == 1
+        assert hits[0].turn == turn
+        assert hits[0].snippet == "new words"
+    }
+}
+
+test "deleting a thread removes its prompts and entries from search" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let keep = add_thread("keep", 1)?
+        let gone = add_thread("gone", 1)?
+        let kept = start_turn(keep, "keep me", .None, 2)?
+        save_entry(kept, 0, .Text { text: "shared alpha" })?
+        let deleted = start_turn(gone, "gone alpha", .None, 3)?
+        save_entry(deleted, 0, .Text { text: "shared alpha" })?
+        delete_thread(gone)?
+        let hits = search("alpha", 10)?
+        assert [h.thread for h in hits] == [keep]
+        assert search("keep", 10)?.len() == 1
+        assert search("gone", 10)?.is_empty()
+    }
+}
+
+test "punctuation and unicode are words, never FTS syntax" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let turn = start_turn(add_thread("a", 1)?, "or café 東京", .None, 2)?
+        save_entry(turn, 0, .Text { text: "café 東京 and \"quoted\" - dash * star" })?
+        for query in ["\"", "\"unclosed", "-", "*", "-*\"'", "OR", "\" - * OR \"", "café", "CAFÉ", "東京"] {
+            let _ = search(query, 10)?
+        }
+        assert search("OR", 10)?.len() == 1
+        assert search("CAFÉ", 10)?.len() == 1
+        assert search("東京", 10)?.len() == 1
+        assert search("café 東京", 10)?.len() == 1
+        assert search("\" - * \"", 10)?.is_empty()
+        assert search("", 10)?.is_empty()
+        assert search("   ", 10)?.is_empty()
+        assert search("or", 0)?.is_empty()
+    }
+}
+
+test "the last word matches as a prefix" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let turn = start_turn(add_thread("a", 1)?, "remember the milk", .None, 2)?
+        save_entry(turn, 0, .Text { text: "milkshake" })?
+        assert search("rememb", 10)?.len() == 1
+        assert search("remember mil", 10)?.len() == 1
+        assert search("rem milk", 10)?.is_empty()
+        assert search("milksh", 10)?.len() == 1
+        assert search("shake", 10)?.is_empty()
+    }
+}
+
+test "search returns the newest turns first" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let a = add_thread("a", 1)?
+        let b = add_thread("b", 1)?
+        let first = start_turn(a, "alpha one", .None, 10)?
+        end_turn(first, .Completed, 11)?
+        let second = start_turn(a, "alpha two", .None, 20)?
+        end_turn(second, .Completed, 21)?
+        let third = start_turn(b, "alpha three", .None, 15)?
+        save_entry(third, 0, .Text { text: "milkshake" })?
+        let hits = search("alpha", 10)?
+        assert [h.started_at for h in hits] == [20, 15, 10]
+        assert search("alpha", 2)?.len() == 2
+        assert search("alpha", 2)?[0].started_at == 20
+    }
+}
+
+test "a turn appears once with a one-line snippet around its match" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let thread = add_thread("a", 1)?
+        let turn = start_turn(thread, "apple prompt", .None, 2)?
+        save_entry(turn, 0, .Text { text: "apple one" })?
+        save_entry(turn, 1, .Text { text: "first line\n${std.text.repeat("filler ", 40)}needle${std.text.repeat(" tail", 40)}\nlast" })?
+        save_entry(turn, 2, .Text { text: "apple two" })?
+        assert search("apple", 10)?.len() == 1
+        let hits = search("needle", 10)?
+        assert hits.len() == 1
+        let hit = hits[0]
+        assert hit.thread == thread && hit.title == "a" && hit.turn == turn && hit.started_at == 2
+        assert hit.snippet.contains("needle")
+        assert !hit.snippet.contains("\n")
+        assert hit.snippet.starts_with("…") && hit.snippet.ends_with("…")
+    }
+}
+
+test "no query text makes search fail" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let turn = start_turn(add_thread("a", 1)?, "ordinary words", .None, 2)?
+        save_entry(turn, 0, .Text { text: "more words \" - * OR café 東京" })?
+        verify.property(name: "search_tolerates_any_query", seed: 0x5ea7c4u64, trials: 120u64) { mut t =>
+            let ascii = t.ascii(48u64)
+            let unicode = t.utf8(32u64)
+            let plain: Result<Vec<Hit>, sql.Error> = try search(ascii, 10u64)
+            let wide: Result<Vec<Hit>, sql.Error> = try search(unicode, 10u64)
+            plain.is_ok() && wide.is_ok()
+        }
+    }
+}

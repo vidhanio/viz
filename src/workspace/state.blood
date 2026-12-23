@@ -113,6 +113,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: i6
         .Remind { thread, when, prompt } => w.remind(thread, when, prompt, now)?
         .Timers => .Timers { timers: viz.store.timers()? }
         .Forget { timer } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
+        .Search { query } => .Hits { hits: viz.store.search(query, 20u64)? }
     }
 }
 

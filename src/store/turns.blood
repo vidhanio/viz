@@ -28,10 +28,12 @@ pub fn start_turn(thread: i64, prompt: str, reply_to: Option<str>, now: i64) -> 
     try {
         sql.tx_write { tx =>
             let _ = tx.exec(sql"UPDATE threads SET updated_at = $now, archived = 0 WHERE id = $thread")?
-            tx.returning_one<Id>(sql"""
+            let turn = tx.returning_one<Id>(sql"""
                 INSERT INTO turns (thread, status, prompt, reply_to, started_at)
                 VALUES ($thread, 'running', $prompt, $reply_to, $now) RETURNING id
             """)?.id
+            let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, $prompt)")?
+            turn
         }?
     } catch {
         sql.Error.UniqueViolation => fail Busy {}
@@ -68,10 +70,16 @@ pub fn turns(thread: i64, before: Option<i64>, limit: u64) -> Vec<Turn> needs { 
 /// Stores the entry at `place` in a turn, replacing what was there.
 pub fn save_entry(turn: i64, place: u64, entry: viz.transcript.Entry) needs { sql.Db } fails { sql.Error } {
     let body = std.json.encode(entry)
-    let _ = sql"""
-        INSERT INTO entries (turn, place, body) VALUES ($turn, $place, $body)
-        ON CONFLICT (turn, place) DO UPDATE SET body = excluded.body
-    """.exec()?
+    let words = viz.transcript.Entry.words(entry)
+    sql.tx_write { tx =>
+        let id = tx.returning_one<Id>(sql"""
+            INSERT INTO entries (turn, place, body) VALUES ($turn, $place, $body)
+            ON CONFLICT (turn, place) DO UPDATE SET body = excluded.body
+            RETURNING id
+        """)?.id
+        let _ = tx.exec(sql"DELETE FROM entry_fts WHERE rowid = $id")?
+        let _ = tx.exec(sql"INSERT INTO entry_fts (rowid, words) VALUES ($id, $words)")?
+    }?
 }
 
 pub fn entries(turn: i64) -> Vec<viz.transcript.Entry> needs { sql.Db } fails { sql.Error } {

@@ -1,0 +1,100 @@
+namespace viz.store
+
+/// A turn found by its words.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Hit {
+    pub thread: i64
+    pub title: str
+    pub turn: i64
+    pub snippet: str
+    pub started_at: i64
+}
+
+priv const SNIPPET_CHARS: u64 = 120
+
+/// The newest turns whose prompt or entries contain every word of `query`.
+pub fn search(query: str, limit: u64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    let words = query_words(query)
+    if words.is_empty() || limit == 0 { return [] }
+    let pattern = match_text(words)
+    let hits = sql"""
+        SELECT thread, title, turn, started_at, words AS snippet FROM (
+            SELECT t.thread AS thread, th.title AS title, t.id AS turn, t.started_at AS started_at,
+                   prompt_fts.words AS words
+            FROM prompt_fts
+            JOIN turns t ON t.id = prompt_fts.rowid
+            JOIN threads th ON th.id = t.thread
+            WHERE prompt_fts MATCH $pattern
+            UNION ALL
+            SELECT t.thread, th.title, t.id, t.started_at, entry_fts.words
+            FROM entry_fts
+            JOIN entries e ON e.id = entry_fts.rowid
+            JOIN turns t ON t.id = e.turn
+            JOIN threads th ON th.id = t.thread
+            WHERE entry_fts MATCH $pattern
+        )
+        GROUP BY turn
+        ORDER BY started_at DESC, turn DESC
+        LIMIT $limit
+    """.query_as<Hit>()?
+    for hit in mut hits { hit.snippet = excerpt(hit.snippet, words) }
+    hits
+}
+
+/// Lowercase words split at anything that isn't a letter or digit, so FTS syntax is just text.
+fn query_words(query: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in query.chars() {
+        if std.text.is_alphanumeric(c) {
+            word.push_char(c)
+        } else if word.len > 0 {
+            words.push(std.text.lower(word))
+            word.clear()
+        }
+    }
+    if word.len > 0 { words.push(std.text.lower(word)) }
+    words
+}
+
+/// Each word is a quoted term; only the last one is a prefix.
+fn match_text(words: [str]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..words.len {
+        let star: str = if i + 1 == words.len { "*" } else { "" }
+        parts.push("\"${words[i]}\"$star")
+    }
+    std.text.join(parts, " ")
+}
+
+/// Flattens `text` to one line and keeps a window around the earliest matching word.
+fn excerpt(text: str, words: [str]) -> str {
+    let flat = std.text.join(std.text.split_whitespace(text), " ")
+    let total = std.text.char_count(flat)
+    if total <= SNIPPET_CHARS { return flat }
+    let hit = flat.len
+    for word in words {
+        let at = std.text.find_fold_from(flat, word, 0) ?? flat.len
+        if at < hit { hit = at }
+    }
+    let center = if hit < flat.len {
+        std.text.char_count(flat[0..std.text.floor_char_boundary(flat, hit)])
+    } else {
+        0
+    }
+    let half = SNIPPET_CHARS / 2
+    let begin = if center > half { center - half } else { 0 }
+    if begin + SNIPPET_CHARS > total { begin = total - SNIPPET_CHARS }
+    let end = begin + SNIPPET_CHARS
+    let from = 0
+    let to = flat.len
+    let index = 0
+    for (at, _c) in flat.char_indices() {
+        if index == begin { from = at }
+        if index == end { to = at; break }
+        index += 1
+    }
+    let before: str = if begin > 0 { "…" } else { "" }
+    let after: str = if end < total { "…" } else { "" }
+    "$before${flat[from..to]}$after"
+}
