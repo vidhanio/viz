@@ -6,6 +6,8 @@
 ///   ask            asks which colour, in a form, and repeats the answer
 ///   survey         asks for one, several, typed and yes-or-no answers in one form
 ///   choose         asks for permission, and repeats the choice
+///   options        says the current values: model, effort and mode
+///   replan         switches mode to plan and sends a config_option_update, then ends the turn
 ///   wait-cancel    runs until it is cancelled
 ///   hang           runs forever, ignoring a cancel
 ///   crash          exits in the middle of the turn
@@ -29,6 +31,9 @@ pub struct Script {
     /// The prompt being answered.
     priv turn: Option<jsonrpc.Id>
     priv deaf: bool
+    priv model: str
+    priv effort: str
+    priv mode: str
 }
 
 @derive(std.Json)
@@ -37,8 +42,35 @@ priv struct ScriptPrompt { sessionId: str = "", prompt: Vec<ScriptBlock> = [] }
 @derive(std.Json)
 priv struct ScriptBlock { text: str = "" }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ScriptConfigSet { config_id: str = "", value: str = "" }
+
+@derive(std.Json)
+priv struct ScriptChoice { value: str, name: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ScriptConfigOption {
+    id: str
+    name: str
+    category: str
+    @std.Json(rename: "type")
+    kind: str
+    current_value: str
+    options: Vec<ScriptChoice>
+}
+
 pub fn Script.new() -> Script {
-    Script { output: std.bytes.Bytes.new(), session: "scripted", turn: .None, deaf: false }
+    Script {
+        output: std.bytes.Bytes.new()
+        session: "scripted"
+        turn: .None
+        deaf: false
+        model: "small"
+        effort: "low"
+        mode: "build"
+    }
 }
 
 /// Everything to send, one message to a line.
@@ -74,21 +106,30 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
     let params = std.json.decode<ScriptPrompt>(request.params ?? "{}") catch { std.json.Bad { .. } => ScriptPrompt {} }
     match request.method {
         "initialize" => s.reply(request.id, r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}"#)
-        "session/new" => s.reply(request.id, r#"{"sessionId":"scripted"}"#)
+        "session/new" => {
+            s.reset_options()
+            s.reply(request.id, "{\"sessionId\":\"scripted\",\"configOptions\":${s.config_options()}}")
+        }
         "session/load" => {
             s.session = params.sessionId.clone()
             s.say("replayed history")
-            s.reply(request.id, "{}")
+            s.reply(request.id, "{\"configOptions\":${s.config_options()}}")
+        }
+        "session/set_config_option" => {
+            let change = std.json.decode<ScriptConfigSet>(request.params ?? "{}") catch {
+                std.json.Bad { .. } => ScriptConfigSet {}
+            }
+            match s.set_option(change.config_id, change.value) {
+                .Some(message) => s.refuse(request.id, -32602, message)
+                .None => s.reply(request.id, "{\"configOptions\":${s.config_options()}}")
+            }
         }
         "session/prompt" => {
             s.turn = .Some(request.id.clone())
             let text = std.text.join([b.text.clone() for b in params.prompt], "\n")
             return s.act(text)
         }
-        _ => {
-            jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code: -32601, message: "not in the script" }, mut s.output)
-            s.output.push_byte('\n')
-        }
+        _ => s.refuse(request.id, -32601, "not in the script")
     }
     .Nothing
 }
@@ -112,6 +153,15 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
         "ask" => s.request("elicitation/create", r#""mode":"form","message":"Which colour?","requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#)
         "survey" => s.request("elicitation/create", r#""mode":"form","message":"How should I set up the store?","requestedSchema":{"type":"object","properties":{"store":{"type":"string","title":"Which database?","oneOf":[{"const":"sqlite","title":"SQLite","description":"One file, no server to run"},{"const":"postgres","title":"Postgres","description":"Shared between machines"}]},"extras":{"type":"array","title":"What else should it have?","items":{"type":"string","enum":["search","backups","metrics"],"enumNames":["Full-text search","Nightly backups","Metrics"]}},"name":{"type":"string","title":"What should it be called?"},"seed":{"type":"boolean","title":"Fill it with sample data?"}},"required":["store","name"]}"#)
         "choose" => s.request("session/request_permission", r#""toolCall":{"toolCallId":"t1","title":"Paint"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#)
+        "options" => {
+            s.say("model=${s.model} effort=${s.effort} mode=${s.mode}")
+            s.end("end_turn")
+        }
+        "replan" => {
+            s.mode = "plan"
+            s.update("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${s.config_options()}}")
+            s.end("end_turn")
+        }
         "wait-cancel" => {}
         "hang" => s.deaf = true
         "crash" => return .Exit
@@ -121,6 +171,72 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
         }
     }
     .Nothing
+}
+
+priv fn Script.reset_options(mut s: Script) {
+    s.model = "small"
+    s.effort = "low"
+    s.mode = "build"
+}
+
+/// Applies a select option, returning why it was refused when it is unknown.
+priv fn Script.set_option(mut s: Script, config_id: str, value: str) -> Option<str> {
+    if config_id == "model" {
+        if value != "small" && value != "large" { return .Some("unknown value for model: $value") }
+        s.model = value.clone()
+        s.effort = "low"
+        return .None
+    }
+    if config_id == "effort" {
+        if value != "low" && value != "high" { return .Some("unknown value for effort: $value") }
+        s.effort = value.clone()
+        return .None
+    }
+    if config_id == "mode" {
+        if value != "build" && value != "plan" { return .Some("unknown value for mode: $value") }
+        s.mode = value.clone()
+        return .None
+    }
+    .Some("unknown config option: $config_id")
+}
+
+priv fn Script.config_options(s: Script) -> str {
+    let options: Vec<ScriptConfigOption> = [
+        ScriptConfigOption {
+            id: "model"
+            name: "Model"
+            category: "model"
+            kind: "select"
+            current_value: s.model.clone()
+            options: [
+                ScriptChoice { value: "small", name: "Small" },
+                ScriptChoice { value: "large", name: "Large" },
+            ]
+        },
+        ScriptConfigOption {
+            id: "effort"
+            name: "Effort"
+            category: "thought_level"
+            kind: "select"
+            current_value: s.effort.clone()
+            options: [
+                ScriptChoice { value: "low", name: "Low" },
+                ScriptChoice { value: "high", name: "High" },
+            ]
+        },
+        ScriptConfigOption {
+            id: "mode"
+            name: "Mode"
+            category: "mode"
+            kind: "select"
+            current_value: s.mode.clone()
+            options: [
+                ScriptChoice { value: "build", name: "Build" },
+                ScriptChoice { value: "plan", name: "Plan" },
+            ]
+        },
+    ]
+    std.json.encode(options)
 }
 
 priv fn Script.request(mut s: Script, method: str, params: str) {
@@ -142,6 +258,11 @@ priv fn Script.end(mut s: Script, reason: str) {
 
 priv fn Script.reply(mut s: Script, id: jsonrpc.Id, result: str) {
     s.line("{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id(id)},\"result\":$result}")
+}
+
+priv fn Script.refuse(mut s: Script, id: jsonrpc.Id, code: i32, message: str) {
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut s.output)
+    s.output.push_byte('\n')
 }
 
 priv fn Script.line(mut s: Script, text: str) {

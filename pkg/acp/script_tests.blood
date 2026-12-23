@@ -1,0 +1,208 @@
+namespace acp
+
+/// Moves every pending line between the client and the script until both are quiet.
+priv fn pump(mut c: Client, mut s: Script) -> Vec<Event> fails { Error } {
+    let events: Vec<Event> = []
+    let running = true
+    while running {
+        let moved = false
+        let to_script = c.take_output().to_str() ?? ""
+        let client_lines = std.text.split(to_script, "\n")
+        for line in client_lines {
+            if line.len() > 0u64 {
+                let _ = s.receive(std.bytes.of_str(line).view_of())
+                moved = true
+            }
+        }
+        let to_client = s.take_output().to_str() ?? ""
+        let script_lines = std.text.split(to_client, "\n")
+        for line in script_lines {
+            if line.len() > 0u64 {
+                match c.receive(std.bytes.of_str(line).view_of())? {
+                    .Some(event) => events.push(event)
+                    .None => ()
+                }
+                moved = true
+            }
+        }
+        if !moved { running = false }
+    }
+    events
+}
+
+priv fn open_with(move origin: Origin) -> (Client, Script, Vec<ConfigOption>) fails { Error } {
+    let c = Client.new("/work", move origin)?
+    let s = Script.new()
+    let events = pump(mut c, mut s)?
+    let options = ready_options(events)?
+    (c, s, options)
+}
+
+priv fn ready_options(move events: Vec<Event>) -> Vec<ConfigOption> fails { Error } {
+    for event in move events {
+        match event {
+            .Ready { options, .. } => return options,
+            _ => ()
+        }
+    }
+    fail Error.Protocol { message: "expected a ready session" }
+}
+
+priv fn config_of(move events: Vec<Event>) -> Vec<ConfigOption> fails { Error } {
+    for event in move events {
+        match event {
+            .Config(options) => return options,
+            _ => ()
+        }
+    }
+    fail Error.Protocol { message: "expected config options" }
+}
+
+priv fn texts_of(move events: Vec<Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in move events {
+        match event {
+            .Text(text) => out.push(text),
+            _ => ()
+        }
+    }
+    out
+}
+
+test "the scripted agent opens with model, effort and mode options" {
+    let (_c, _s, options) = open_with(.New)?
+    assert options.len() == 3
+    assert options[0].id == ConfigId.new("model")
+    assert options[0].name == "Model"
+    assert options[0].description is .None
+    assert options[0].category == .Some(.Model)
+    assert options[0].kind == ConfigKind.Select {
+        current: "small"
+        options: ConfigChoices.Ungrouped([
+            ConfigChoice { value: "small", name: "Small", description: .None },
+            ConfigChoice { value: "large", name: "Large", description: .None },
+        ])
+    }
+    assert options[1].id == ConfigId.new("effort")
+    assert options[1].name == "Effort"
+    assert options[1].category == .Some(.ThoughtLevel)
+    assert options[1].kind == ConfigKind.Select {
+        current: "low"
+        options: ConfigChoices.Ungrouped([
+            ConfigChoice { value: "low", name: "Low", description: .None },
+            ConfigChoice { value: "high", name: "High", description: .None },
+        ])
+    }
+    assert options[2].id == ConfigId.new("mode")
+    assert options[2].name == "Mode"
+    assert options[2].category == .Some(.Mode)
+    assert options[2].kind == ConfigKind.Select {
+        current: "build"
+        options: ConfigChoices.Ungrouped([
+            ConfigChoice { value: "build", name: "Build", description: .None },
+            ConfigChoice { value: "plan", name: "Plan", description: .None },
+        ])
+    }
+}
+
+test "a scripted session stores a changed option and reports it" {
+    let (c, s, _) = open_with(.New)?
+    c.set_config_option(ConfigId.new("effort"), .Value("high"))?
+    let options = config_of(pump(mut c, mut s)?)?
+    assert options.len() == 3
+    match options[1].kind.clone() {
+        .Select { current, .. } => assert current == "high"
+        .Boolean { .. } => assert false
+    }
+    c.prompt("options")?
+    assert texts_of(pump(mut c, mut s)?) == ["model=small effort=high mode=build"]
+}
+
+test "setting the model resets effort to low" {
+    let (c, s, _) = open_with(.New)?
+    c.set_config_option(ConfigId.new("effort"), .Value("high"))?
+    let _ = config_of(pump(mut c, mut s)?)?
+    c.set_config_option(ConfigId.new("model"), .Value("large"))?
+    let options = config_of(pump(mut c, mut s)?)?
+    assert options.len() == 3
+    match options[0].kind.clone() {
+        .Select { current, .. } => assert current == "large"
+        .Boolean { .. } => assert false
+    }
+    match options[1].kind.clone() {
+        .Select { current, .. } => assert current == "low"
+        .Boolean { .. } => assert false
+    }
+    c.prompt("options")?
+    assert texts_of(pump(mut c, mut s)?) == ["model=large effort=low mode=build"]
+}
+
+test "a refused config change leaves the client usable" {
+    let (c, s, _) = open_with(.New)?
+    let refused_option = try {
+        c.set_config_option(ConfigId.new("bogus"), .Value("x"))?
+        let _ = pump(mut c, mut s)?
+        false
+    } catch {
+        Error.Refused { method, message } => method == "session/set_config_option" && message.contains("bogus")
+        _ => ?
+    }
+    assert refused_option
+    let refused_value = try {
+        c.set_config_option(ConfigId.new("model"), .Value("huge"))?
+        let _ = pump(mut c, mut s)?
+        false
+    } catch {
+        Error.Refused { method, message } => method == "session/set_config_option" && message.contains("huge")
+        _ => ?
+    }
+    assert refused_value
+    c.prompt("options")?
+    assert texts_of(pump(mut c, mut s)?) == ["model=small effort=low mode=build"]
+    c.set_config_option(ConfigId.new("mode"), .Value("plan"))?
+    let options = config_of(pump(mut c, mut s)?)?
+    match options[2].kind.clone() {
+        .Select { current, .. } => assert current == "plan"
+        .Boolean { .. } => assert false
+    }
+}
+
+test "replan switches mode and announces the configuration update" {
+    let (c, s, _) = open_with(.New)?
+    c.prompt("replan")?
+    let events = pump(mut c, mut s)?
+    let saw_config = false
+    let saw_end = false
+    for event in move events {
+        match event {
+            .Config(options) => {
+                saw_config = true
+                assert options.len() == 3
+                match options[2].kind.clone() {
+                    .Select { current, .. } => assert current == "plan"
+                    .Boolean { .. } => assert false
+                }
+            }
+            .Ended { reason } => {
+                saw_end = true
+                assert reason == .EndTurn
+            }
+            _ => ()
+        }
+    }
+    assert saw_config && saw_end
+    c.prompt("options")?
+    assert texts_of(pump(mut c, mut s)?) == ["model=small effort=low mode=plan"]
+}
+
+test "loading the scripted session returns its options" {
+    let (c, s, options) = open_with(.Resume(SessionId.new("old")))?
+    assert options.len() == 3
+    assert options[0].id == ConfigId.new("model")
+    match options[0].kind.clone() {
+        .Select { current, .. } => assert current == "small"
+        .Boolean { .. } => assert false
+    }
+    c.prompt("options")?
+    assert texts_of(pump(mut c, mut s)?) == ["model=small effort=low mode=build"]
+}
