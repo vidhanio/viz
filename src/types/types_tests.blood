@@ -1,0 +1,28 @@
+namespace viz.types
+
+test "a name keeps to what paths, commands and tags allow" {
+    for good in ["keeper", "claude-acp", "bot_2"] { assert BotName.parse(good)?.as_str() == good }
+    for bad in ["", "../up", "two words", "a/b", "@ava", "é"] {
+        assert (try BotName.parse(bad)) is .Err
+        assert (try HarnessName.parse(bad)) is .Err
+    }
+}
+
+test "ids are bare numbers and names bare strings in JSON, checked on the way in" {
+    assert std.json.encode(ThreadId.new(7)) == "7"
+    assert std.json.decode<ThreadId>("7")? == ThreadId.new(7)
+    assert std.json.encode(BotName.parse("ava")?) == "\"ava\""
+    assert std.json.decode<BotName>("\"ava\"")? == BotName.parse("ava")?
+    assert (try std.json.decode<BotName>("\"../up\"")) is .Err
+}
+
+@derive(sql.Row)
+priv struct Kept { thread: ThreadId, at: Moment, bot: Option<BotName> }
+
+test "ids, moments and names go through the database" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let bot: Option<BotName> = .Some(BotName.parse("ava")?)
+        let kept = sql"SELECT ${ThreadId.new(7)} AS thread, ${Moment { ms: 9 }} AS at, $bot AS bot".returning_one<Kept>()?
+        assert kept.thread == ThreadId.new(7) && kept.at == Moment { ms: 9 } && kept.bot == bot
+    }
+}
