@@ -53,6 +53,10 @@ unset NO_COLOR
 mkdir bin
 printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$dir" >bin/herdr
 chmod +x bin/herdr
+printf '#!/bin/sh\nprintf ", edited\\n" >>"$1"\n' >bin/pen
+chmod +x bin/pen
+export EDITOR=$dir/bin/pen
+unset VISUAL
 export PATH=$dir/bin:$PATH HERDR_ENV=1 HERDR_PANE_ID=w1:p1
 mux new-session -d -x "${1:-140}" -y "${2:-34}" -s app "$BASH" -c 'export COLORTERM=truecolor; exec ./viz'
 frame() { mux capture-pane -pt app; }
@@ -78,17 +82,30 @@ expect "All checks passed"
 expect "20%"
 expect "↳ Check coverage"
 frame | grep -Eq "^  site " || { echo "no heading for the second repository"; exit 1; }
-keys C-t 'coverage' Enter
+keys C-x
+expect 'press a key'
+expect 'Agents pane'
+keys l 'coverage' Enter
 expect "#$child"
 keys 'work in progress' Tab
 expect "#$root"
-keys BTab
+keys C-x p
 expect 'work in progress'
+# The editor gets the terminal, and the prompt comes back changed.
+keys C-u 'draft' C-x e
+expect 'draft, edited'
+# Shift+Tab moves to the next mode, Ctrl+T to the next effort.
 # A model is picked from what the harness offers, and shows under the prompt.
 keys C-u '/model' Enter
 expect 'Choose model'
 keys Down Enter
 expect 'Large · Low · script'
+keys C-t
+expect 'Large · High · script'
+keys BTab
+expect 'Plan  Large'
+keys BTab
+expect 'Build  Large'
 # A permission is granted without asking. A form is walked with the keyboard.
 keys C-u 'choose' Enter
 expect 'selected'
@@ -107,7 +124,7 @@ expect "#$root"
 ./viz send "$root" 'update from elsewhere'
 expect 'echo: update from elsewhere'
 keys C-p
-expect '/rename'
+expect '/switch'
 keys Escape
 sleep .1
 mux resize-window -t app -x 54 -y 14

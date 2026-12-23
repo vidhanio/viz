@@ -1,43 +1,16 @@
 namespace viz.screen
 
-@derive(Copy, Eq, Show)
-enum Command { Close, New, Switch, Search, Rename, Stop, Interrupt, Details, Tools, Tree, Info, Harness, Model, Effort, Mode, Decline, Quit }
-
-struct Item { title: str, hint: str = "", command: Option<Command> = .None, index: u64 = 0 }
-
-priv fn commands() -> Vec<Item> {
-    [
-        Item { title: "/new", hint: "New thread   ctrl+n", command: .Some(.New) },
-        Item { title: "/switch", hint: "Agents   ctrl+t", command: .Some(.Switch) },
-        Item { title: "/close", hint: "Close tab   ctrl+w", command: .Some(.Close) },
-        Item { title: "/search", hint: "Search history", command: .Some(.Search) },
-        Item { title: "/rename", hint: "Rename thread", command: .Some(.Rename) },
-        Item { title: "/stop", hint: "Stop turn   ctrl+x", command: .Some(.Stop) },
-        Item { title: "/interrupt", hint: "Stop and send", command: .Some(.Interrupt) },
-        Item { title: "/details", hint: "Thinking and links", command: .Some(.Details) },
-        Item { title: "/tools", hint: "Fold tool calls   ctrl+o", command: .Some(.Tools) },
-        Item { title: "/tree", hint: "Agents pane   ctrl+b", command: .Some(.Tree) },
-        Item { title: "/info", hint: "Session pane   ctrl+r", command: .Some(.Info) },
-        Item { title: "/harness", hint: "Switch harness", command: .Some(.Harness) },
-        Item { title: "/model", hint: "Switch model", command: .Some(.Model) },
-        Item { title: "/effort", hint: "How hard it thinks", command: .Some(.Effort) },
-        Item { title: "/mode", hint: "Switch mode", command: .Some(.Mode) },
-        Item { title: "/decline", hint: "Decline question", command: .Some(.Decline) },
-        Item { title: "/quit", hint: "Close viz   ctrl+q", command: .Some(.Quit) },
-    ]
-}
-
 fn Screen.items(s: Screen) -> Vec<Item> {
     let text = s.editor.text()
     let query = text.clone()
     let options: Vec<Item> = []
     match s.mode {
         .Argument(_) => return []
-        .Commands => options = commands()
+        .Commands => options = palette()
         .Write => {
             if !text.starts_with("/") || text.starts_with("//") || text.contains(" ") || text.contains("\n") { return [] }
             query = text[1..].clone()
-            options = commands()
+            options = palette()
         }
         .Threads => {
             let repo = ""
@@ -92,12 +65,18 @@ fn Screen.dismiss(mut s: Screen) {
     s.cursor = 0
 }
 
-priv fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
+fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
     if argument.is_empty() && (cmd == .Rename || cmd == .Search || cmd == .Interrupt) {
         return s.menu(.Argument(cmd))
     }
     match cmd {
         .Quit => return .Quit
+        .Editor => return .Edit
+        .Copy => {
+            let .Some(text) = s.last_reply() else { s.notice = "Nothing to copy yet"; return .Draw }
+            return .Copy(text)
+        }
+        .Previous => return if s.model.neighbor(true) is .Some(id) { s.pick(id) } else { .Draw }
         .Close => return if s.model.close_tab() is .Some(id) { s.pick(id) } else { s.new_chat() }
         .New => return s.new_chat()
         .Switch => return s.menu(.Threads)
@@ -105,6 +84,7 @@ priv fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect
         .Model => return s.choose(viz.settings.MODEL)
         .Effort => return s.choose(viz.settings.EFFORT)
         .Mode => return s.choose(viz.settings.MODE)
+        .Harder => return s.step(viz.settings.EFFORT)
         .Search => return .Ask(.Search { query: argument.clone() })
         .Tree => s.left = !s.left
         .Info => s.show_info = .Some(!s.info_visible)
@@ -152,8 +132,9 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
     if std.text.trim(prompt).is_empty() { return .None }
     if prompt.starts_with("/") && !prompt.starts_with("//") {
         let space = std.text.find(prompt, " ") ?? prompt.len()
-        for item in commands() {
-            if item.title == prompt[0..space] && item.command is .Some(cmd) {
+        for bind in BINDS {
+            if bind.name == prompt[1..space] {
+                let cmd = bind.command
                 let arg = std.text.trim(prompt[space..])
                 if arg.is_empty() || cmd != .Rename && cmd != .Interrupt { s.editor.clear() }
                 return s.run_command(cmd, arg)
@@ -196,7 +177,10 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
     s.notice = ""
-    if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .Quit }
+    s.news = ""
+    let stopping = std.mem.replace(mut s.stopping, false)
+    if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return s.clear_or_quit() }
     if s.info_only {
         if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
             s.show_info = .Some(false)
@@ -204,21 +188,24 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
         }
         return .None
     }
-    if tui.matches_chord(tui.chord('w', terminal.MOD_CTRL), ev) { return s.run_command(.Close, "") }
-    if tui.matches_chord(tui.chord('t', terminal.MOD_CTRL), ev) { return s.menu(.Threads) }
+    if std.mem.replace(mut s.leading, false) { return s.lead(ev) }
+    if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { s.leading = true; return .Draw }
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
     if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
-    if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { return s.run_command(.Stop, "") }
-    if tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), ev) { return s.run_command(.Tools, "") }
-    if tui.matches_chord(tui.chord('b', terminal.MOD_CTRL), ev) { return s.run_command(.Tree, "") }
-    if tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) { return s.run_command(.Info, "") }
+    for bind in BINDS {
+        if bind.ctrl != 0 && tui.matches_chord(tui.chord(bind.ctrl, terminal.MOD_CTRL), ev) { return s.run_command(bind.command, "") }
+    }
     if s.mode == .Write && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
         return s.answer(.Press { code, mods, kind })
     }
     if code == terminal.KEY_ESCAPE {
         if s.mode != .Write { s.dismiss() }
         else if s.editor.text().starts_with("/") { s.editor.clear() }
-        else { s.scroll = 0 }
+        else if s.scroll > 0 { s.scroll = 0 }
+        else if s.busy() {
+            if stopping { return s.run_command(.Stop, "") }
+            s.stopping = true
+        }
         return .Draw
     }
     if code == terminal.KEY_PAGE_UP { s.scroll += s.page; return .Draw }
@@ -232,7 +219,8 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
             s.cursor = (s.cursor + if code == terminal.KEY_UP { n - 1 } else { 1 }) % n
             return .Draw
         }
-        if code == terminal.KEY_TAB { return if s.model.neighbor((mods & terminal.MOD_SHIFT) != 0) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
+        if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.step(viz.settings.MODE) }
+        if code == terminal.KEY_TAB { return if s.model.neighbor(false) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
     if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && mods == 0 {
         if !s.move_row(code == terminal.KEY_UP) && s.mode == .Write { s.recall(code == terminal.KEY_UP) }

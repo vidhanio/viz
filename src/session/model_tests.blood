@@ -1,5 +1,8 @@
 namespace viz.session
 
+/// For the screen's tests as well.
+pub fn thread_for_tests(number: i64) -> viz.store.Thread { thread(number) }
+
 priv fn thread(number: i64, parent: Option<viz.types.ThreadId> = .None) -> viz.store.Thread {
     viz.store.Thread {
         id: viz.types.ThreadId.new(number), title: "Thread $number", repo: "/r", cwd: "/r",

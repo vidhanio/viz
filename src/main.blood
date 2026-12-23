@@ -179,8 +179,8 @@ pub fn main() -> u8 {
                 .Tui => provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
                     let theme = std.path.join(std.path.parent(config_path(dir)) ?? dir, "theme.toml")
                     let dir = std.path.resolve(".")?
-                    if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(socket, dir, theme)? } }
-                    provide { viz.herdr.Herdr.None } { return viz.screen.open(socket, dir, theme)? }
+                    if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane), viz.screen.Tty.Device } { return viz.screen.open(socket, dir, theme)? } }
+                    provide { viz.herdr.Herdr.None, viz.screen.Tty.Device } { return viz.screen.open(socket, dir, theme)? }
                 }
                 .Threads => viz.command.threads(socket)?
                 .New { harness, model, effort, mode, branch, title } =>

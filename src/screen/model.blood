@@ -1,7 +1,7 @@
 /// A client is a pure value. Only the host sends its requests.
 namespace viz.screen
 
-enum Effect { Quit, None, Draw, Ask(viz.protocol.Request) }
+enum Effect { Quit, None, Draw, Ask(viz.protocol.Request), Edit, Copy(str) }
 
 @derive(Copy, Eq, Show)
 enum Mode { Write, Commands, Threads, Harnesses, Values, Results, Argument(Command) }
@@ -15,6 +15,14 @@ struct Screen {
     /// What can be chosen, as last asked, and which setting the picker is open for.
     offered: Vec<viz.settings.Setting> = []
     choosing: Option<str> = .None
+    /// Moves that setting to its next value instead of opening the picker.
+    stepping: bool = false
+    /// Ctrl+X was pressed, and the next key says what for.
+    leading: bool = false
+    /// Esc was pressed while the agent worked. Another one stops it.
+    stopping: bool = false
+    /// Set while the owner writes in their editor and the terminal isn't ours.
+    editing: bool = false
     /// Chosen for the thread that the next prompt creates.
     fresh: Vec<viz.settings.Pick> = []
     hits: Vec<viz.store.Hit> = []
@@ -39,6 +47,8 @@ struct Screen {
     /// Folds each run of tool calls into one line.
     fold_tools: bool = false
     notice: str = ""
+    /// Good news, in the same place.
+    news: str = ""
     offline: bool = false
     scroll: u64 = 0
     page: u64 = 10
@@ -138,11 +148,16 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         }
         .Settings { harness, settings } => {
             s.offered = settings.clone()
+            let stepping = std.mem.replace(mut s.stepping, false)
             let .Some(key) = s.choosing.clone() else { return .Draw }
             if viz.settings.find(s.offered, key) is .Some(i) {
                 let setting = s.offered[i]
                 let at = 0u64
                 for n in 0..setting.choices.len() { if setting.choices[n].value == setting.current { at = n } }
+                if stepping && !setting.choices.is_empty() {
+                    s.choosing = .None
+                    return s.choose_value(key, (at + 1) % setting.choices.len())
+                }
                 let _ = s.menu(.Values)
                 s.cursor = at
             } else {

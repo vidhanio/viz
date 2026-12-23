@@ -47,21 +47,24 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Action | Keys or command |
 |---|---|
 | New thread in the current directory | Ctrl+N or `/new` |
-| Choose the model, how hard it thinks, the mode | `/model`, `/effort`, `/mode` |
+| Choose the model, how hard it thinks, the mode | Ctrl+X M, T or A; `/model`, `/effort`, `/mode` |
+| Next effort, next mode | Ctrl+T, Shift+Tab |
 | Move to another harness, or start with one | `/harness` |
-| Switch agent | Ctrl+T, type a name, then Enter |
-| Next, previous, close tab | Tab, Shift+Tab, Ctrl+W |
+| Every key that follows Ctrl+X | Ctrl+X, then look |
+| Switch agent | Ctrl+X L, type a name, then Enter |
+| Next, previous, close tab | Tab, Ctrl+X P, Ctrl+W |
+| Write in `$VISUAL` or `$EDITOR`, copy the last reply | Ctrl+X E, Ctrl+X Y |
 | Commands | Ctrl+P or `/`, then ↑ ↓ and Enter |
 | Send, insert a newline | Enter, Shift+Enter or Alt+Enter |
 | Steer a working agent | Enter |
 | Move by visible row, recall earlier prompts | ↑ ↓ |
-| Stop, interrupt with a new prompt | Ctrl+X, `/interrupt prompt` |
+| Stop, interrupt with a new prompt | Esc twice, `/interrupt prompt` |
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
 | Rename, search saved conversations | `/rename title`, `/search words` |
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc |
 | Fold or unfold tool calls | Ctrl+O, `/tools` |
 | Toggle agents, session, thinking and links | Ctrl+B, Ctrl+R, `/details` |
-| Quit | Ctrl+Q or `/quit` |
+| Empty the prompt, quit | Ctrl+C, then Ctrl+C or Ctrl+Q |
 
 Enter while an agent works stops its current step and continues the same session with your message. Use `//` to start a message
 with a literal slash. The session pane shows context and cost when the agent reports them.

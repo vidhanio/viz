@@ -1,0 +1,37 @@
+namespace viz.screen
+
+/// What viz asks of the terminal besides drawing on it.
+pub service Tty {
+    /// Lets the owner change `text` in their editor. `None` when that failed or they gave up.
+    fn edit(text: str) -> Option<str>
+    /// Puts `text` on the clipboard of the terminal, which may be on another machine.
+    fn copy(text: str) -> bool
+}
+
+/// Works through `/dev/tty`, as the standard streams of what `Process` runs are captured.
+pub layer Tty.Device: Tty needs { std.sys.Env, std.sys.Process } {
+    fn edit(text: str) -> Option<str> {
+        let after: Option<str> = try edited(text)
+        after
+    }
+    fn copy(text: str) -> bool {
+        let sequence = terminal.clip_seq_for(text, terminal.caps_from_env().mux)
+        if sequence.is_empty() { return false }
+        let done: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["sh", "-c", r#"printf %s "$1" >/dev/tty"#, "sh", sequence]))
+        done is .Some
+    }
+}
+
+/// The editor gets a private file, which is gone again whatever happens to it.
+priv const EDIT: str = r#"
+d=$(mktemp -d) && trap 'rm -r "$d"' EXIT && f=$d/prompt.md && printf %s "$1" >"$f" &&
+${VISUAL:-${EDITOR:-vi}} "$f" </dev/tty >/dev/tty 2>/dev/tty && cat "$f"
+"#
+
+priv fn edited(text: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let editor = std.sys.argv_command(["sh", "-c", EDIT.clone(), "sh", text.clone()])
+    editor.stdout = .Capture
+    let after = std.sys.Process.run(editor)?.stdout.clone()
+    // Editors end the last line, which isn't part of the prompt.
+    if after.ends_with("\n") && !text.ends_with("\n") { after[0..after.len() - 1].clone() } else { after }
+}

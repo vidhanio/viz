@@ -14,7 +14,7 @@ enum Msg {
 
 /// `theme` is a theme.toml. One that can't be read is reported on screen, over the standard colours.
 pub fn open(socket: str, dir: str, theme: str) -> u8
-    needs { viz.herdr.Herdr, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+    needs { viz.herdr.Herdr, Tty, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
     fails { viz.client.Error }
 {
     let s = Screen { dir: dir.clone() }
@@ -27,8 +27,6 @@ pub fn open(socket: str, dir: str, theme: str) -> u8
     }
     let cfg = tui.RunConfig { title: "viz" }
     let caps = terminal.caps_from_env()
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, cfg)
-    rt.set_theme(painted(palette, caps.color))
     let messages = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move messages)
     let changes = std.sync.Channel.unbounded<viz.session.Attention>()
@@ -41,16 +39,23 @@ pub fn open(socket: str, dir: str, theme: str) -> u8
         scope {
             let listener = fork { follow(socket, messages, waker) }
             let reporter = fork { viz.herdr.follow(changes) }
-            result = tui.run(mut rt, mut s, cfg, wake, messages,
-                { mut s, mut v => draw(mut s, mut v) },
-                { mut s, move msg => let action = s.receive(msg)
-                    let next = dispatch(socket, mut s, action)
-                    let _ = changes.send(s.model.attention())
-                    next },
-                { mut s, ev, rx => let action = s.key(ev, rx)
-                    let next = dispatch(socket, mut s, action)
-                    let _ = changes.send(s.model.attention())
-                    next })
+            // The editor needs the terminal to itself, so the screen closes and opens again.
+            loop {
+                let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, cfg)
+                rt.set_theme(painted(palette, caps.color))
+                result = tui.run(mut rt, mut s, cfg, wake, messages,
+                    { mut s, mut v => draw(mut s, mut v) },
+                    { mut s, move msg => let action = s.receive(msg)
+                        let next = dispatch(socket, mut s, action)
+                        let _ = changes.send(s.model.attention())
+                        next },
+                    { mut s, ev, rx => let action = s.key(ev, rx)
+                        let next = dispatch(socket, mut s, action)
+                        let _ = changes.send(s.model.attention())
+                        next })
+                if !std.mem.replace(mut s.editing, false) { break }
+                if Tty.edit(s.editor.text()) is .Some(text) { s.editor.set_text(text) } else { s.notice = r#"The editor failed. Check $EDITOR"# }
+            }
             messages.close()
             changes.close()
             std.tasks.Task.cancel(move listener)
@@ -80,7 +85,7 @@ priv fn follow(socket: str, messages: std.sync.Channel<Msg>, waker: terminal.Wak
 }
 
 priv fn dispatch(socket: str, mut s: Screen, action: Effect) -> tui.Action
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+    needs { Tty, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
 {
     let next = action.clone()
     loop {
@@ -88,6 +93,11 @@ priv fn dispatch(socket: str, mut s: Screen, action: Effect) -> tui.Action
             .Quit => return .Quit
             .None => return .None
             .Draw => return .Redraw
+            .Edit => { s.editing = true; return .Quit }
+            .Copy(text) => {
+                if Tty.copy(text) { s.news = "Copied the last reply" } else { s.notice = "Couldn't reach the clipboard" }
+                return .Redraw
+            }
             .Ask(request) => {
                 let reply = viz.client.ask(socket, request) catch {
                     viz.client.Error.Down => .Refused { why: "Daemon offline" }

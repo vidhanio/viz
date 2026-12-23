@@ -122,7 +122,7 @@ own state directory.
 Done: wrapped prompt, steering, automatic permissions, question forms, folded tool calls, Markdown, Herdr, Base16 and Stylix,
 threads by repository, model, effort, mode and harness switching with a handoff.
 
-1. **Keys and editor.** Ctrl+X as leader with hints, Esc twice to stop, Ctrl+C clears then quits, recent models, `$EDITOR`.
+1. **Keys and editor.** Done. Recent models moved to step 6.
 2. **Checkpoints and Git.** A hidden checkpoint around every turn and tool call, so any tool's edits show as an inline diff.
    Diffs by turn and thread, line comments to the agent, rewind, commit, merge, clean up. No GitHub yet. The handoff then
    lists commands and changed files.
@@ -132,7 +132,7 @@ threads by repository, model, effort, mode and harness switching with a handoff.
 4. **Usage.** 5-hour and weekly limits of each subscription, bottom left. One service, a layer per provider, a fake for tests.
 5. **One test world.** The client connection as a service, so the real screen, commands, workspace and scripted agents run
    together in memory. Most of `tools/e2e*` moves there; a small smoke test keeps signals, `kill -9` and a real terminal.
-6. **Comfort.** Expandable tool output, `@` files, the harness's own slash commands, image paste, centred pickers, elapsed time.
+6. **Comfort.** Expandable tool output, `@` files, the harness's own slash commands, image paste, centred pickers, elapsed time, recent models.
 7. **Live in it.** Claude and Codex, a bot on the real Discord with stricter permissions per bot, one Blood upgrade.
    *Stop on* any memory corruption or miscompile in safe code.
 

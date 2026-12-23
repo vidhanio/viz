@@ -7,9 +7,15 @@ fn Screen.ask_settings(s: Screen) -> Effect {
 
 /// Opens the picker for a setting once its choices are here.
 fn Screen.choose(mut s: Screen, key: str) -> Effect {
-    if s.model.active is .None && s.preferred is .None { return s.menu(.Harnesses) }
+    if s.model.active is .None && s.preferred is .None { s.stepping = false; return s.menu(.Harnesses) }
     s.choosing = .Some(key.clone())
     s.ask_settings()
+}
+
+/// Moves a setting to its next value, around to the first after the last.
+fn Screen.step(mut s: Screen, key: str) -> Effect {
+    s.stepping = true
+    s.choose(key)
 }
 
 fn Screen.choose_value(mut s: Screen, key: str, at: u64) -> Effect {

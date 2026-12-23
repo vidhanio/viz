@@ -136,6 +136,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - A handler can't start a task that outlives it. Long-lived tasks take work from a `Channel` the layer owns.
 - `linear_not_consumed` for a value that has a `defer` means some path skips it, often a `catch` or `assert` deep inside.
   Move the failing call into its own function.
+- `std.sys.argv_command` drops stdout, which then reads as `""`. Set `.stdout = .Capture` to keep it.
 - `std.os.lock_file` needs the `.Ffi` capability. viz tries to connect to the socket instead.
 - `log.Stderr` wraps another `std.Log`; provide `std.Log.Null` around it.
 
