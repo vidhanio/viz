@@ -108,16 +108,6 @@ test "cron skips months without a thirty-first" {
     }
 }
 
-test "a cron that never matches gives none promptly" {
-    provide { std.sys.SystemFs } {
-        let toronto = test_zone("America/Toronto")?
-        let never = Cron.parse("0 0 30 2 *")?
-        assert Cron.next(never, toronto, at(1_799_157_600_000)) == .None
-        let april = Cron.parse("0 0 31 4 *")?
-        assert Cron.next(april, toronto, at(1_799_157_600_000)) == .None
-    }
-}
-
 test "parse_when adds a duration to now" {
     let now = at(1_700_000_000_000i64)
     assert parse_when("90s", time.TimeZone.utc(), now)? == at(now.ms + 90_000i64)
@@ -191,32 +181,29 @@ test "parse_when rejects zero, negative, past, malformed, and overflowing times"
     }
 }
 
-test "after_wake fires a one-shot however late it is" {
-    let zone = time.TimeZone.utc()
-    let timer = Timer.OneShot { due_at: at(1_000_000) }
-    assert after_wake(timer, zone, at(1_000_000)) == Outcome.Fire { next: .None }
-    assert after_wake(timer, zone, at(9_999_999_999_999)) == Outcome.Fire { next: .None }
-}
-
-test "after_wake fires a recent recurring timer and skips a late one" {
-    provide { std.sys.SystemFs } {
-        let kolkata = test_zone("Asia/Kolkata")?
-        let cron = Cron.parse("0 9 * * *")?
-        // 2027-01-05 09:00 IST = 1799119800s; the next day is 1799206200s.
-        let due = at(1_799_119_800_000i64)
-        let timer = Timer.Recurring { due_at: due, cron }
-        assert after_wake(timer, kolkata, due) == Outcome.Fire { next: .Some(at(1_799_206_200_000i64)) }
-        assert after_wake(timer, kolkata, at(due.ms + 59_999i64)) == Outcome.Fire { next: .Some(at(1_799_206_200_000i64)) }
-        assert after_wake(timer, kolkata, at(due.ms + 60_000i64)) == Outcome.Skip { next: .Some(at(1_799_206_200_000i64)) }
-        // 2027-01-08 21:00 IST has its next 09:00 on 2027-01-09 = 1799465400s.
-        assert after_wake(timer, kolkata, at(1_799_422_200_000)) == Outcome.Skip { next: .Some(at(1_799_465_400_000i64)) }
+test "a reminder goes off however late it is" {
+    for now in [1_000_000i64, 9_999_999_999_999] {
+        assert wake(at(1_000_000), .None, time.TimeZone.utc(), at(now)) == Wake { fire: true, next: .None }
     }
 }
 
-test "after_wake carries no next time for a never-matching cron" {
-    let cron = Cron.parse("0 0 30 2 *")?
-    let timer = Timer.Recurring { due_at: at(1_799_119_800_000), cron }
-    assert after_wake(timer, time.TimeZone.utc(), at(1_799_119_800_000)) == Outcome.Fire { next: .None }
+test "a repeating timer goes off when recent and is skipped when late" {
+    provide { std.sys.SystemFs } {
+        let kolkata = test_zone("Asia/Kolkata")?
+        let cron: Option<Cron> = .Some(Cron.parse("0 9 * * *")?)
+        // 2027-01-05 09:00 IST = 1799119800s; the next day is 1799206200s.
+        let due = at(1_799_119_800_000i64)
+        let tomorrow: Option<viz.types.Moment> = .Some(at(1_799_206_200_000i64))
+        for (late, fire) in [(0i64, true), (59_999, true), (60_000, false)] {
+            assert wake(due, cron, kolkata, at(due.ms + late)) == Wake { fire, next: tomorrow }
+        }
+        // 2027-01-08 21:00 IST has its next 09:00 on 2027-01-09 = 1799465400s.
+        assert wake(due, cron, kolkata, at(1_799_422_200_000)) == Wake { fire: false, next: .Some(at(1_799_465_400_000i64)) }
+    }
+}
+
+test "a cron line that no date matches is refused" {
+    for line in ["0 0 30 2 *", "0 0 31 4 *"] { assert (try Cron.parse(line)) is .Err }
 }
 
 /// A SimClock-backed clock that counts wall reads.

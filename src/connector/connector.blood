@@ -13,6 +13,14 @@ pub enum Source {
     Nudge
 }
 
+/// The message a person sent the bot and expects an answer to, if that is what this is.
+pub fn Source.from_person(source: Source) -> Option<viz.connector.discord.Post> {
+    match source {
+        .Discord { post } if !post.by_bot && post.why != .Nearby => .Some(post.clone())
+        _ => .None
+    }
+}
+
 /// The prompt as the bot sees it, saying where it came from.
 pub fn Source.introduce(source: Source, prompt: str) -> str {
     match source {
@@ -24,9 +32,9 @@ pub fn Source.introduce(source: Source, prompt: str) -> str {
     }
 }
 
-/// Something a bot asked a service to do. `id` is unique while the daemon runs; nobody waits for 0.
+/// Something a bot asked a service to do. `id` is there when someone waits to hear how it went.
 @derive(Eq, Show)
-pub struct Call { pub id: viz.types.CallId, pub action: viz.connector.discord.Action }
+pub struct Call { pub id: Option<viz.types.CallId>, pub action: viz.connector.discord.Action }
 
 /// How a call went. `text` is what the bot reads.
 @derive(Eq, Show, std.Json)

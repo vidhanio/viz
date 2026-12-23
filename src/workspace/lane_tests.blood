@@ -1,9 +1,9 @@
 namespace viz.workspace
 
-/// A lane together with the one process it controls, as the outside world would see them.
+/// A thread and its processes, as the outside world would see them.
 @derive(Eq, Hash, Show)
 priv struct World {
-    lane: Lane
+    lane: Option<Lane>
     /// Turns running at once. Anything above one is the bug this guards against.
     alive: u64
     told_to_stop: bool
@@ -14,7 +14,7 @@ priv struct World {
 
 @derive(Eq, Hash, Show)
 priv enum Act {
-    Send { prompt: str, interrupt: bool }
+    Send { prompt: str }
     Stop
     End
 }
@@ -23,51 +23,48 @@ priv enum Act {
 @derive(Copy)
 priv struct Lanes { forgetful: bool }
 
-priv fn World.obey(mut w: World, order: Option<Order>) {
-    match order {
-        .Some(.Start { prompt }) => {
-            if w.owed != .Some(prompt.clone()) { w.wrong = .Some("started a prompt nobody is owed") }
-            w.owed = .None
-            w.alive += 1
-            w.told_to_stop = false
-        }
-        .Some(.Stop) => w.told_to_stop = true
-        .None => {}
-    }
+priv fn World.start(mut w: World, prompt: str) {
+    if w.owed != .Some(prompt.clone()) { w.wrong = .Some("started a prompt nobody is owed") }
+    w.owed = .None
+    w.lane = .Some(.Running)
+    w.alive += 1
+    w.told_to_stop = false
 }
 
 impl verify.Model<World, Act> for Lanes {
     fn init(_m: Lanes, mut out: Vec<World>) {
-        out.push(World { lane: .Idle, alive: 0, told_to_stop: false, owed: .None, wrong: .None })
+        out.push(World { lane: .None, alive: 0, told_to_stop: false, owed: .None, wrong: .None })
     }
     fn actions(_m: Lanes, w: World, mut out: Vec<Act>) {
-        for prompt in ["a", "b"] {
-            for interrupt in [false, true] { out.push(.Send { prompt: prompt.clone(), interrupt }) }
-        }
+        for prompt in ["a", "b"] { out.push(.Send { prompt: prompt.clone() }) }
         out.push(.Stop)
         if w.alive > 0 { out.push(.End) }
     }
     fn step(m: Lanes, w: World, a: Act) -> Option<World> {
         let next = w.clone()
         match a {
-            .Send { prompt, interrupt } => {
-                let sent: Option<Option<Order>> = try { .Some(next.lane.send(prompt, interrupt)?) } catch { Occupied {} => .None }
-                if sent is .Some(order) {
-                    next.owed = .Some(prompt.clone())
-                    next.obey(order)
-                }
+            .Send { prompt } => {
+                next.owed = .Some(prompt.clone())
+                if next.lane is .Some(running) {
+                    let lane = running.clone()
+                    if lane.replace(.Some(prompt.clone())) { next.told_to_stop = true }
+                    next.lane = .Some(lane)
+                } else { next.start(prompt) }
             }
             .Stop => {
-                let order = next.lane.stop()
                 next.owed = .None
-                next.obey(order)
+                if next.lane is .Some(running) {
+                    let lane = running.clone()
+                    if lane.replace(.None) { next.told_to_stop = true }
+                    next.lane = .Some(lane)
+                }
             }
             .End => {
                 next.alive -= 1
                 next.told_to_stop = false
-                if m.forgetful { next.lane = .Running }
-                let order = next.lane.ended()
-                next.obey(order)
+                let waiting: Option<str> = if next.lane is .Some(lane) && !m.forgetful { lane.clone().ended() } else { .None }
+                next.lane = .None
+                if waiting is .Some(prompt) { next.start(prompt) }
             }
         }
         .Some(next)
@@ -75,8 +72,8 @@ impl verify.Model<World, Act> for Lanes {
     fn check(_m: Lanes, w: World, mut broken: Vec<verify.FailureId>) {
         let rules: Vec<(str, bool)> = [
             ("one turn at a time", w.alive <= 1),
-            ("the lane knows whether a turn is running", (w.lane is .Idle) == (w.alive == 0)),
-            ("a stopping turn was told to stop", !(w.lane is .Stopping { .. }) || w.told_to_stop),
+            ("a lane is there exactly while a turn runs", (w.lane is .None) == (w.alive == 0)),
+            ("a stopping turn was told to stop", (w.lane is .Some(.Stopping { .. })) == w.told_to_stop),
             ("an accepted prompt runs or waits behind a stopping turn", w.owed is .None || w.told_to_stop),
             ("only accepted prompts start", w.wrong is .None),
         ]
@@ -97,10 +94,4 @@ test "no order of sends, stops and endings overlaps turns or loses a prompt" {
 test "the check notices a lane that forgets a waiting prompt" {
     let proof = verify.spec<Lanes, World, Act>(Lanes { forgetful: true }).try_explore(.{ name: "lane" }).verdict
     proof.assert_violated()
-}
-
-test "a busy thread refuses a prompt that doesn't interrupt" {
-    let lane = Lane.Running
-    assert (try lane.send("b", false)).ok() is .None
-    assert lane == .Running
 }

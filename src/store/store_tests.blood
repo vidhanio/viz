@@ -59,9 +59,7 @@ test "a turn keeps its first ending" {
         end_turn(turn, .Failed { error: "boom" }, at(3))?
         end_turn(turn, .Completed, at(4))?
         let all = turns(a, .None, 10)?
-        assert all[0].status == .Failed
-        assert all[0].error == .Some("boom")
-        assert all[0].ended_at == .Some(at(3))
+        assert all[0].ending == .Some(Ending { how: .Failed { error: "boom" }, at: at(3) })
     }
 }
 
@@ -72,7 +70,7 @@ test "restarting interrupts only what was running" {
         end_turn(start_turn(a, "done", .None, at(2))?, .Completed, at(3))?
         let _ = start_turn(a, "cut off", .None, at(4))?
         assert interrupt_turns(at(5))? == 1
-        assert [t.status for t in turns(a, .None, 10)?] == [Status.Completed, .Interrupted]
+        assert [t.status() for t in turns(a, .None, 10)?] == [Status.Completed, .Interrupted]
         let _ = start_turn(a, "again", .None, at(6))?
     }
 }
@@ -271,7 +269,7 @@ test "a restart keeps every queued prompt, in order and searchable, without repl
         assert waiting(id)? is .None
         let past = turns(id, .None, 10)?
         assert [t.prompt.clone() for t in past] == ["running", "two", "three"]
-        for turn in past { assert turn.status == .Interrupted && turn.ended_at == .Some(at(4)) }
+        for turn in past { assert turn.ending == .Some(Ending { how: .Interrupted, at: at(4) }) }
         assert past[1].source == source && past[2].source == source
         assert search("three", 10)?[0].turn == past[2].id
     }

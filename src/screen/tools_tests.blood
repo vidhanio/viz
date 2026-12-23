@@ -8,8 +8,8 @@ test "screen tool calls fold into a line for each run and unfold again" {
     let s = Screen { dir: "/sample" }
     s.model.turns.push(viz.protocol.PastTurn {
         turn: viz.store.Turn {
-            id: viz.types.TurnId.new(1), status: .Running, prompt: "go", source: .None, error: .None,
-            started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+            id: viz.types.TurnId.new(1), prompt: "go", source: .None,
+            started_at: viz.types.Moment { ms: 0 }, ending: .None,
         }
         entries: [
             call("Read a file", .Completed), .Thought { text: "hm" }, call("Run tests", .Failed), .Text { text: "Fixing it" },

@@ -1,0 +1,78 @@
+/// What bots do beyond their own thread: writing to each other and to people on Discord.
+namespace viz.workspace
+
+/// Gives a bot a message from outside viz. One that is no longer set up hears nothing.
+pub fn Workspace.deliver_to(mut w: Workspace, bot: viz.types.BotName, prompt: str, source: viz.connector.Source, now: viz.types.Moment)
+    needs { sql.Db } fails { sql.Error }
+{
+    if viz.store.bot_thread(bot)? is .Some(thread) { w.deliver(thread.id, prompt, .Some(source.clone()), now)? }
+}
+
+fn Workspace.message(mut w: Workspace, from: viz.types.ThreadId, to: viz.types.BotName, text: str, now: viz.types.Moment) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let .Some(sender) = viz.store.thread(from)? else { return refused("there is no thread $from") }
+    let .Some(name) = sender.bot else { return refused("only bots can message bots") }
+    let .Some(receiver) = viz.store.bot_thread(to)? else { return refused("no bot is called $to") }
+    if receiver.id == from { return refused("that is you") }
+    let hops = match w.find(from) {
+        .Some(i) => if w.live[i].source is .Some(.Bot { hops, .. }) { hops + 1 } else { 1 }
+        .None => 1
+    }
+    let .Some(hops) = viz.types.Hops.check(hops) else { return refused("you have been writing to each other for a while; wait for a person") }
+    if w.find(from) is .Some(i) {
+        w.live[i].reached_out = true
+        let place = w.live[i].transcript.note(.Told { bot: to.clone(), text: text.clone() })
+        w.note(i, place)?
+    }
+    w.deliver(receiver.id, text, .Some(.Bot { name: name.clone(), hops }), now)?
+    .Done
+}
+
+fn Workspace.call(mut w: Workspace, thread: viz.types.ThreadId, action: viz.connector.discord.Action) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let .Some(found) = viz.store.thread(thread)? else { return refused("there is no thread $thread") }
+    let .Some(bot) = found.bot else { return refused("only bots can use Discord") }
+    if !w.on_discord.contains(bot) { return refused("$bot is not on Discord") }
+    w.last_call = w.last_call.next()
+    let call = w.last_call
+    if w.find(thread) is .Some(i) {
+        if !(action is .Read { .. }) { w.live[i].reached_out = true }
+        let place = w.live[i].transcript.note(.Discord { call, action: action.clone(), outcome: .None })
+        w.note(i, place)?
+    }
+    w.posts.push(Post { bot: bot.clone(), message: .Do(viz.connector.Call { id: .Some(call), action: action.clone() }) })
+    .Calling { call }
+}
+
+/// A call finished. What it read is for the bot alone, so only that it worked is stored.
+pub fn Workspace.did(mut w: Workspace, call: viz.types.CallId, outcome: viz.connector.Outcome) needs { sql.Db } fails { sql.Error } {
+    for i in 0..w.live.len() {
+        let kept = viz.connector.Outcome { text: if outcome.ok { "" } else { outcome.text.clone() }, ..outcome.clone() }
+        if w.live[i].transcript.settle(call, kept) is .Some(place) { w.note(i, place)? }
+    }
+    w.updates.push(.Did { call, outcome: outcome.clone() })
+}
+
+/// Stops showing the bot as typing.
+fn Workspace.rest(mut w: Workspace, i: u64) {
+    if w.live[i].bot is .Some(bot) && w.live[i].source is .Some(.Discord { post }) {
+        w.posts.push(Post { bot: bot.clone(), message: .Idle { channel: post.channel } })
+    }
+}
+
+const NUDGE: str = "Someone wrote to you on Discord and you sent nothing back there. If you meant to, do it now; if not, just say so."
+
+/// Whether a person spoke to the bot on Discord and heard nothing back.
+fn Live.left_hanging(live: Live) -> bool {
+    !live.reached_out && live.source is .Some(source) && source.from_person() is .Some
+}
+
+/// Lets a person on Discord know something the bot can't tell them itself.
+fn Workspace.tell_person(mut w: Workspace, from: Option<viz.types.BotName>, source: Option<viz.connector.Source>, text: str) {
+    if from is .Some(bot) && source is .Some(origin) && origin.from_person() is .Some(post) {
+        let action = viz.connector.discord.Action.Reply { channel: post.channel, message: post.message, text: text.clone() }
+        w.posts.push(Post { bot: bot.clone(), message: .Do(viz.connector.Call { id: .None, action }) })
+    }
+}

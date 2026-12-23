@@ -66,8 +66,8 @@ test "session ignores another thread's updates and late snapshots, reopens after
     let b = thread(2)
     let id = viz.types.TurnId.new(1)
     let turn = viz.store.Turn {
-        id, prompt: "hello", status: .Running, error: .None, source: .None,
-        started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+        id, prompt: "hello", source: .None,
+        started_at: viz.types.Moment { ms: 0 }, ending: .None,
     }
     let _ = s.select(.Some(a.id), "")
     assert s.update(.Turn { thread: b.id, turn: turn.clone() }) == .None

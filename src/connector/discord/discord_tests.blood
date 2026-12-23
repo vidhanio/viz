@@ -231,8 +231,8 @@ test "a tagged message reaches the bot with its place, and its reply goes back" 
             let bot = fork { let _ = run(viz.types.BotName.new("ava"), config, crew, outgoing, notes) }
             if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) }
             let reply = Action.Reply { channel, message, text: "on it, @john" }
-            let _ = outgoing.send(.Do(viz.connector.Call { id: viz.types.CallId.new(1), action: reply }))
-            let _ = outgoing.send(.Do(viz.connector.Call { id: viz.types.CallId.new(2), action: .Send { channel: forbidden, text: "psst" } }))
+            let _ = outgoing.send(.Do(viz.connector.Call { id: .Some(viz.types.CallId.new(1)), action: reply }))
+            let _ = outgoing.send(.Do(viz.connector.Call { id: .Some(viz.types.CallId.new(2)), action: .Send { channel: forbidden, text: "psst" } }))
             for _ in 0..2 { if notes.recv_timeout(5_000_000_000) is .Ok(note) { heard.push(note) } }
             outgoing.close()
             let _ = std.tasks.Task.join(move bot)

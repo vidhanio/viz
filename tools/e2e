@@ -34,7 +34,7 @@ listen() { curl -sN --unix-socket "$dir/viz.sock" http://viz/updates >"$dir/upda
 create() { ask '{"do":"create","dir":"/tmp","title":"t"}' | jq .thread; }
 send() { ask "$(jq -cn --argjson t "$1" --arg p "$2" --argjson i "${3:-false}" '{do:"send",thread:$t,prompt:$p,interrupt:$i}')" | jq -r .is; }
 open() { ask "{\"do\":\"open\",\"thread\":$1}"; }
-statuses() { open "$1" | jq -r '[.turns[].turn.status] | join(" ")'; }
+statuses() { open "$1" | jq -r '[.turns[].turn | .ending.how.is // "running"] | join(" ")'; }
 harnesses() { pgrep -fc "^$dir/harness"; }
 within() { # SECONDS COMMAND...: waits until the command succeeds
   local end=$((SECONDS + $1)); shift

@@ -37,7 +37,7 @@ fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { 
         }
         .Timers { timers } => {
             let out: Vec<str> = []
-            for t in timers { out.push("${t.id}\t${t.thread}\t${local_time(t.due_at)?}\t${t.name ?? "-"}\t${t.prompt}") }
+            for t in timers { out.push("${t.id}\t${t.thread}\t${local_time(t.due_at)?}\t${if t.repeat is .Some(repeat) { repeat.name.clone() } else { "-" }}\t${t.prompt}") }
             out
         }
         .Opened { turns, questions, .. } => {
@@ -60,7 +60,7 @@ priv fn wait(thread: viz.types.ThreadId)
         seen = try viz.client.Daemon.ask(.Open { thread })
         match seen {
             .Ok(.Opened { turns, questions, .. }) =>
-                questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.status == .Running
+                questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.ending is .None
             _ => false
         }
     }?
@@ -140,8 +140,11 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
             .Told { bot, text } => "→ $bot: $text"
         })
     }
-    if past.turn.error is .Some(error) { parts.push("**Failed:** $error") }
-    else if past.turn.status != .Completed { parts.push("*${past.turn.status}*") }
+    match past.turn.ending {
+        .Some(viz.store.Ending { how: .Completed, .. }) => {}
+        .Some(viz.store.Ending { how: .Failed { error }, .. }) => parts.push("**Failed:** $error")
+        _ => parts.push("*${past.turn.status()}*")
+    }
     "${std.text.join(parts, "\n\n")}\n"
 }
 

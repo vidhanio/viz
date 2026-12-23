@@ -19,7 +19,7 @@ pub fn open(dir: str, theme: str) -> u8
 {
     let s = begin(dir)?
     let palette = viz.theme.load(theme) catch {
-        viz.theme.Error { message } => { s.notice = "$theme: $message"; viz.theme.Palette.standard() }
+        viz.theme.Error { message } => { s.toast = .Some(.Bad("$theme: $message")); viz.theme.Palette.standard() }
     }
     let cfg = tui.RunConfig { title: "viz" }
     let caps = terminal.caps_from_env()
@@ -50,7 +50,7 @@ pub fn open(dir: str, theme: str) -> u8
                         let _ = changes.send(s.model.attention())
                         next })
                 if !std.mem.replace(mut s.editing, false) { break }
-                if Tty.edit(s.editor.text()) is .Some(text) { s.editor.set_text(text) } else { s.notice = r#"The editor failed. Check $EDITOR"# }
+                if Tty.edit(s.editor.text()) is .Some(text) { s.editor.set_text(text) } else { s.toast = .Some(.Bad(r#"The editor failed. Check $EDITOR"#)) }
             }
             messages.close()
             changes.close()
@@ -101,7 +101,7 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
             .Draw => return .Redraw
             .Edit => { s.editing = true; return .Quit }
             .Copy(text) => {
-                if Tty.copy(text) { s.news = "Copied the last reply" } else { s.notice = "Couldn't reach the clipboard" }
+                if Tty.copy(text) { s.toast = .Some(.Good("Copied the last reply")) } else { s.toast = .Some(.Bad("Couldn't reach the clipboard")) }
                 return .Redraw
             }
             .Ask(request) => {

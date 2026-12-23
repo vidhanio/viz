@@ -22,29 +22,6 @@ pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoin
 /// A turn to run.
 pub struct Start { pub turn: viz.types.TurnId, pub spec: viz.run.Spec }
 
-/// A thread with a turn in progress.
-priv struct Live {
-    thread: viz.types.ThreadId
-    harness: viz.types.HarnessName
-    bot: Option<viz.types.BotName>
-    source: Option<viz.connector.Source>
-    /// Whether the bot has done anything anywhere but in viz.
-    reached_out: bool
-    turn: viz.types.TurnId
-    lane: Lane
-    transcript: viz.transcript.Transcript
-    /// The entry still being streamed, not stored yet.
-    unsaved: Option<u64>
-    /// Entries changed since clients last heard.
-    touched: Vec<u64>
-    questions: Vec<Asked>
-    /// Not yet passed to the harness.
-    commands: Vec<viz.run.Command>
-    next_question: viz.types.QuestionId
-}
-
-priv struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
-
 pub fn Workspace.new(harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone, on_discord: Vec<viz.types.BotName> = []) -> Workspace {
     Workspace {
         harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], starts: [],
@@ -85,10 +62,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
         .Open { thread } => w.open(thread)?
         .Send { thread, prompt, interrupt } => w.send(thread, prompt, interrupt, now)?
         .Stop { thread } => {
-            if w.find(thread) is .Some(i) {
-                let order = w.live[i].lane.stop()
-                w.tell_stop(i, order)
-            }
+            if w.find(thread) is .Some(i) { w.replace(i, .None) }
             .Done
         }
         .Answer { thread, question, answer } => w.answer(thread, question, answer)
@@ -132,14 +106,10 @@ pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: s
 pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<viz.types.Moment> needs { sql.Db } fails { sql.Error } {
     for timer in viz.store.timers()? {
         if timer.due_at > now { return .Some(timer.due_at) }
-        let next: Option<viz.types.Moment> = match w.clock_of(timer) {
-            .Some(clock) => match viz.timer.after_wake(clock, w.zone, now) {
-                .Fire { next } => { w.fire(timer, now)?; next }
-                .Skip { next } => next
-            }
-            .None => .None
-        }
-        match next {
+        let cron: Option<viz.timer.Cron> = if timer.repeat is .Some(repeat) { .Some(repeat.cron.clone()) } else { .None }
+        let wake = viz.timer.wake(timer.due_at, cron, w.zone, now)
+        if wake.fire { w.fire(timer, now)? }
+        match wake.next {
             .Some(due_at) => viz.store.move_timer(timer.id, due_at)?
             .None => { let _ = viz.store.delete_timer(timer.id)? }
         }
@@ -148,14 +118,8 @@ pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<
     if left.is_empty() { .None } else { .Some(left[0].due_at) }
 }
 
-priv fn Workspace.clock_of(w: Workspace, timer: viz.store.Timer) -> Option<viz.timer.Timer> {
-    let .Some(line) = timer.cron else { return .Some(.OneShot { due_at: timer.due_at }) }
-    let .Some(cron) = (try viz.timer.Cron.parse(line)).ok() else { return .None }
-    .Some(.Recurring { due_at: timer.due_at, cron })
-}
-
 priv fn Workspace.fire(mut w: Workspace, timer: viz.store.Timer, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
-    w.deliver(timer.thread, timer.prompt, .Some(.Timer { name: timer.name.clone() }), now)?
+    w.deliver(timer.thread, timer.prompt, .Some(timer.source()), now)?
 }
 
 priv fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str, prompt: str, now: viz.types.Moment) -> viz.protocol.Reply
@@ -219,60 +183,6 @@ pub fn Workspace.changed(mut w: Workspace, turn: viz.types.TurnId, tool: Option<
     w.note(i, place)?
 }
 
-/// Stores something the bot did through viz among the things its turn said.
-priv fn Workspace.note(mut w: Workspace, i: u64, place: u64) needs { sql.Db } fails { sql.Error } {
-    w.save_streamed(i)?
-    viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?
-    if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
-}
-
-priv fn Workspace.message(mut w: Workspace, from: viz.types.ThreadId, to: viz.types.BotName, text: str, now: viz.types.Moment) -> viz.protocol.Reply
-    needs { sql.Db } fails { sql.Error }
-{
-    let .Some(sender) = viz.store.thread(from)? else { return refused("there is no thread $from") }
-    let .Some(name) = sender.bot else { return refused("only bots can message bots") }
-    let .Some(receiver) = viz.store.bot_thread(to)? else { return refused("no bot is called $to") }
-    if receiver.id == from { return refused("that is you") }
-    let hops = match w.find(from) {
-        .Some(i) => if w.live[i].source is .Some(.Bot { hops, .. }) { hops + 1 } else { 1 }
-        .None => 1
-    }
-    let .Some(hops) = viz.types.Hops.check(hops) else { return refused("you have been writing to each other for a while; wait for a person") }
-    if w.find(from) is .Some(i) {
-        w.live[i].reached_out = true
-        let place = w.live[i].transcript.note(.Told { bot: to.clone(), text: text.clone() })
-        w.note(i, place)?
-    }
-    w.deliver(receiver.id, text, .Some(.Bot { name: name.clone(), hops }), now)?
-    .Done
-}
-
-priv fn Workspace.call(mut w: Workspace, thread: viz.types.ThreadId, action: viz.connector.discord.Action) -> viz.protocol.Reply
-    needs { sql.Db } fails { sql.Error }
-{
-    let .Some(found) = viz.store.thread(thread)? else { return refused("there is no thread $thread") }
-    let .Some(bot) = found.bot else { return refused("only bots can use Discord") }
-    if !w.on_discord.contains(bot) { return refused("$bot is not on Discord") }
-    w.last_call = w.last_call.next()
-    let call = w.last_call
-    if w.find(thread) is .Some(i) {
-        if !(action is .Read { .. }) { w.live[i].reached_out = true }
-        let place = w.live[i].transcript.note(.Discord { call, action: action.clone(), outcome: .None })
-        w.note(i, place)?
-    }
-    w.posts.push(Post { bot: bot.clone(), message: .Do(viz.connector.Call { id: call, action: action.clone() }) })
-    .Calling { call }
-}
-
-/// A call finished. What it read is for the bot alone, so only that it worked is stored.
-pub fn Workspace.did(mut w: Workspace, call: viz.types.CallId, outcome: viz.connector.Outcome) needs { sql.Db } fails { sql.Error } {
-    for i in 0..w.live.len() {
-        let kept = viz.connector.Outcome { text: if outcome.ok { "" } else { outcome.text.clone() }, ..outcome.clone() }
-        if w.live[i].transcript.settle(call, kept) is .Some(place) { w.note(i, place)? }
-    }
-    w.updates.push(.Did { call, outcome: outcome.clone() })
-}
-
 /// The run of `turn` is over and its process is gone.
 pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.End, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
@@ -285,11 +195,11 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     let nudge = end is .Completed && w.live[i].left_hanging()
     if end is .Failed { error } { w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "Something went wrong: $error") }
     if !w.live[i].questions.is_empty() { w.updates.push(.Questions { thread, questions: [] }) }
-    let order = w.live[i].lane.ended()
+    let next = w.live[i].lane.clone().ended()
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
     if nudge { viz.store.enqueue(thread, NUDGE, .Some(.Nudge), now)? }
-    if order is .Some(.Start { prompt }) {
+    if next is .Some(prompt) {
         w.dispatch(thread, viz.store.Prompt.new(prompt, .None), now)?
     }
     // One that can't start leaves the thread free for the one behind it.
@@ -311,32 +221,9 @@ priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt:
     w.tell_person(bot, prompt.source, "I couldn't start: $why")
 }
 
-/// Stops showing the bot as typing.
-priv fn Workspace.rest(mut w: Workspace, i: u64) {
-    if w.live[i].bot is .Some(bot) && w.live[i].source is .Some(.Discord { post }) {
-        w.posts.push(Post { bot: bot.clone(), message: .Idle { channel: post.channel } })
-    }
-}
-
-priv const NUDGE: str = "Someone wrote to you on Discord and you sent nothing back there. If you meant to, do it now; if not, just say so."
-
-/// Whether a person spoke to the bot on Discord and heard nothing back.
-priv fn Live.left_hanging(live: Live) -> bool {
-    if live.reached_out { return false }
-    if live.source is .Some(.Discord { post }) { !post.by_bot && post.why != .Nearby } else { false }
-}
-
-/// Lets a person on Discord know something the bot can't tell them itself.
-priv fn Workspace.tell_person(mut w: Workspace, from: Option<viz.types.BotName>, source: Option<viz.connector.Source>, text: str) {
-    if from is .Some(bot) && source is .Some(.Discord { post }) && !post.by_bot && post.why != .Nearby {
-        let action = viz.connector.discord.Action.Reply { channel: post.channel, message: post.message, text: text.clone() }
-        w.posts.push(Post { bot: bot.clone(), message: .Do(viz.connector.Call { id: viz.types.CallId.new(0), action }) })
-    }
-}
-
 fn refused(why: str) -> viz.protocol.Reply { .Refused { why: why.clone() } }
 
-priv fn Workspace.find(w: Workspace, thread: viz.types.ThreadId) -> Option<u64> {
+fn Workspace.find(w: Workspace, thread: viz.types.ThreadId) -> Option<u64> {
     for i in 0..w.live.len() { if w.live[i].thread == thread { return .Some(i) } }
     .None
 }
@@ -347,12 +234,9 @@ priv fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64>
 }
 
 /// The repository and directory for a new thread, in a worktree if it asked for a branch of its own.
-priv fn place(dir: str, branch: Option<str>) -> (str, str) needs { viz.git.Git } fails { viz.git.Error } {
-    if branch is .Some(name) {
-        let made = viz.git.Git.add_worktree(dir, name)?
-        return (made.root.clone(), made.path.clone())
-    }
-    (viz.git.Git.root(dir)? ?? dir.clone(), dir.clone())
+priv fn place(dir: str, branch: Option<str>) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
+    if branch is .Some(name) { return viz.git.Git.add_worktree(dir, name)? }
+    viz.git.Worktree { root: viz.git.Git.root(dir)? ?? dir.clone(), path: dir.clone() }
 }
 
 priv fn Workspace.create(
@@ -372,9 +256,9 @@ priv fn Workspace.create(
         .None => viz.store.usual(harness)?
     }
     let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
-    let (repo, cwd) = place(dir, branch) catch { e => return refused("$dir: ${e.message()}") }
+    let at = place(dir, branch) catch { e => return refused("$dir: ${e.message()}") }
     let id = viz.store.create_thread(viz.store.NewThread {
-        title: title.clone(), repo, cwd, harness: harness.clone(), parent,
+        title: title.clone(), repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent,
     }, now)?
     viz.store.save_settings(id, harness, seat.settings, settled)?
     if parent is .None { viz.store.save_usual(harness, seat.settings, settled)? }
@@ -403,10 +287,8 @@ priv fn Workspace.send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str
     needs { sql.Db } fails { sql.Error }
 {
     let .Some(i) = w.find(thread) else { return w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
-    let order = try { w.live[i].lane.send(prompt, interrupt)? } catch {
-        Occupied {} => return refused("the thread is busy")
-    }
-    w.tell_stop(i, order)
+    if !interrupt { return refused("the thread is busy") }
+    w.replace(i, .Some(prompt.clone()))
     .Done
 }
 
@@ -427,10 +309,8 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
         .None => .New
     }
     let missed = catch_up(id, missed_turns(id, seat.seen, turn)?)
-    let lane = Lane.Idle
-    let _ = lane.send(prompt, false) ?? .None
     w.live.push(Live {
-        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane, transcript: viz.transcript.Transcript.new(),
+        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane: .Running, transcript: viz.transcript.Transcript.new(),
         unsaved: .None, touched: [], questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
@@ -440,60 +320,6 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
     }
     w.turn_changed(id)?
     .Done
-}
-
-priv fn Workspace.tell_stop(mut w: Workspace, i: u64, order: Option<Order>) {
-    if order is .Some(.Stop) { w.live[i].commands.push(.Cancel) }
-}
-
-priv fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sql.Error } {
-    if w.live[i].unsaved is .Some(place) {
-        viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?
-        w.live[i].unsaved = .None
-    }
-}
-
-priv fn Live.open_questions(live: Live) -> Vec<viz.protocol.Question> { [asked.question.clone() for asked in live.questions] }
-
-priv fn Workspace.ask(mut w: Workspace, i: u64, rpc: jsonrpc.Id, text: str, move kind: viz.protocol.QuestionKind) {
-    let id = w.live[i].next_question
-    w.live[i].next_question = id.next()
-    w.live[i].questions.push(Asked { rpc: rpc.clone(), question: viz.protocol.Question { id, text: text.clone(), kind } })
-    w.updates.push(.Questions { thread: w.live[i].thread, questions: w.live[i].open_questions() })
-    w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "I need an answer from you in viz: $text")
-}
-
-priv fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str>) -> viz.protocol.Reply {
-    let .Some(i) = w.find(thread) else { return refused("the thread has no open questions") }
-    for n in 0..w.live[i].questions.len() {
-        if w.live[i].questions[n].question.id != question { continue }
-        let command: viz.run.Command = match w.live[i].questions[n].question.kind {
-            .Choice { .. } => .Choose {
-                id: w.live[i].questions[n].rpc.clone()
-                choice: match answer { .Some(id) => .Some(acp.ChoiceId.new(id)), .None => .None }
-            }
-            .Form { .. } => {
-                let content = try { form_content(answer)? } catch { NotAnObject {} => return refused("a form's answer is a JSON object") }
-                .Submit { id: w.live[i].questions[n].rpc.clone(), content }
-            }
-        }
-        let _ = w.live[i].questions.remove(n) ?? { return .Done }
-        w.live[i].commands.push(command)
-        w.updates.push(.Questions { thread, questions: w.live[i].open_questions() })
-        return .Done
-    }
-    refused("that question was already answered")
-}
-
-@derive(Copy, Show)
-priv struct NotAnObject {}
-
-/// The answer to a form, on one line, as harnesses are sent a message a line.
-priv fn form_content(answer: Option<str>) -> Option<str> fails { NotAnObject } {
-    let .Some(text) = answer else { return .None }
-    let doc = std.json.Doc.parse(text) catch { _ => fail NotAnObject {} }
-    if !doc.root().is_object() { fail NotAnObject {} }
-    .Some(std.json.encode(doc.to_value()))
 }
 
 fn Workspace.thread_changed(mut w: Workspace, id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {

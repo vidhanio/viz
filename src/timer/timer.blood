@@ -39,23 +39,36 @@ pub fn Error.message(e: Error) -> str {
     std.text.show(e)
 }
 
-/// A parsed five-field cron expression. Expressions with no possible date never fire.
-@derive(Copy, Eq)
+/// A five-field cron line (`minute hour day month weekday`) that is known to parse and to match some date.
 pub struct Cron {
-    priv rule: Option<schedule.CronSchedule>
+    priv line: str
+    priv rule: schedule.CronSchedule
 }
 
-/// Parses a five-field cron expression (`minute hour day month weekday`).
-pub fn Cron.parse(expr: str) -> Cron fails { Error } {
-    let rule: Option<schedule.CronSchedule> = try {
-        .Some(schedule.CronSchedule.parse(expr)?)
-    } catch {
-        err => match err.kind {
-            .ImpossibleDate => .None,
-            _ => fail .Cron { message: cron_line(err) },
-        },
+pub fn Cron.parse(line: str) -> Cron fails { Error } {
+    let rule = schedule.CronSchedule.parse(line) catch { err => fail .Cron { message: cron_line(err) } }
+    Cron { line: line.clone(), rule }
+}
+
+impl std.Eq for Cron { fn eq(a: Self, b: Self) -> bool { a.line == b.line } }
+impl std.Show for Cron { fn show(x: Self, mut s: str) { s.push(x.line) } }
+impl sql.ToVal for Cron { fn to_val(v: Self) -> sql.Val fails { sql.Error } { v.line.to_val()? } }
+impl sql.Param for Cron { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for Cron {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let line: str = sql.FromVal.from_val(v)?
+        Cron.parse(line) catch { _ => fail sql.Error.Decode }
     }
-    Cron { rule }
+}
+impl std.Json for Cron {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.line.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Cron.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let line: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Cron.parse(line) catch { e => fail std.json.Bad { at: start, field: .None, expected: "a cron line (${e.message()})", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a cron line", found: .Missing } }
 }
 
 /// The first occurrence strictly after `after`, in local time of `zone`.
@@ -63,14 +76,13 @@ pub fn Cron.parse(expr: str) -> Cron fails { Error } {
 /// A skipped spring-forward local time fires once at the first instant after the gap; a repeated
 /// fall-back local time fires once at the first of its two instants.
 pub fn Cron.next(cron: Cron, zone: time.TimeZone, after: viz.types.Moment) -> Option<viz.types.Moment> {
-    let .Some(rule) = cron.rule else { return .None }
     let after_ns: Option<i64> = try {
         .Some(after.ms.checked_mul(1_000_000)?)
     } catch {
         std.Overflow { .. } => if after.ms < 0 { .Some(std.i64.MIN) } else { .None },
     }
     let .Some(after_ns) = after_ns else { return .None }
-    let next_ns: Option<i64> = rule.next_after_with_offset(
+    let next_ns: Option<i64> = cron.rule.next_after_with_offset(
         after_ns,
         |utc_ns: i64| -> i32 {
             let secs: i64 = std.i64.div_floor(utc_ns, 1_000_000_000)
@@ -111,40 +123,20 @@ pub fn parse_when(text: str, zone: time.TimeZone, now: viz.types.Moment) -> viz.
     }
 }
 
-/// A timer, and when it is due.
-@derive(Copy, Eq)
-pub enum Timer {
-    OneShot { due_at: viz.types.Moment }
-    Recurring { due_at: viz.types.Moment, cron: Cron }
-}
-
-/// What to do with a due timer, and its next due time if it has one.
+/// What to do with a due timer, and when it is due again, if ever.
 @derive(Copy, Eq, Show)
-pub enum Outcome {
-    Fire { next: Option<viz.types.Moment> }
-    Skip { next: Option<viz.types.Moment> }
-}
+pub struct Wake { pub fire: bool, pub next: Option<viz.types.Moment> }
 
 /// How late a recurring timer may be and still fire.
 priv const LATE_LIMIT_MS: i64 = 60_000
 
-/// What to do with `timer`, which is due at or before `now`.
+/// What to do with a timer that was due at `due_at`, which is not after `now`.
 ///
-/// A one-shot fires once however late it is. A recurring timer fires if it is less than 60 seconds
-/// late, otherwise it is skipped; either way its next due time is strictly after `now`.
-pub fn after_wake(timer: Timer, zone: time.TimeZone, now: viz.types.Moment) -> Outcome {
-    match timer {
-        .OneShot { .. } => .Fire { next: .None },
-        .Recurring { due_at, cron } => {
-            let late: i64 = std.i64.saturating_sub(now.ms, due_at.ms)
-            let next = Cron.next(cron, zone, now)
-            if late < LATE_LIMIT_MS {
-                .Fire { next }
-            } else {
-                .Skip { next }
-            }
-        },
-    }
+/// One without a `cron` fires once however late it is. A recurring one fires if it is less than 60 seconds late, and is
+/// skipped otherwise; either way it is next due strictly after `now`.
+pub fn wake(due_at: viz.types.Moment, cron: Option<Cron>, zone: time.TimeZone, now: viz.types.Moment) -> Wake {
+    let .Some(line) = cron else { return Wake { fire: true, next: .None } }
+    Wake { fire: std.i64.saturating_sub(now.ms, due_at.ms) < LATE_LIMIT_MS, next: line.next(zone, now) }
 }
 
 priv fn cron_field_label(field: schedule.CronField) -> str {

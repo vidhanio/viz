@@ -113,7 +113,7 @@ impl std.Json for Instructions {
 @derive(Eq, Show, std.Json)
 pub struct Schedule {
     pub name: str
-    pub cron: str
+    pub cron: viz.timer.Cron
     pub prompt: str
 }
 

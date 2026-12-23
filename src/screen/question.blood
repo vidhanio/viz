@@ -99,7 +99,7 @@ priv fn Asking.take(mut a: Asking, did: Answering) -> Effect fails { viz.session
 /// Passes what a person did to the open question, and shows what is still missing.
 fn Screen.answer(mut s: Screen, did: Answering) -> Effect {
     let .Some(open) = std.mem.take(mut s.asking) else { return .None }
-    let effect: Effect = open.take(did) catch { missing => { s.notice = missing.message(); .Draw } }
+    let effect: Effect = open.take(did) catch { missing => { s.toast = .Some(.Bad(missing.message())); .Draw } }
     s.asking = .Some(open)
     effect
 }

@@ -202,7 +202,7 @@ priv fn rest_worker(
                     discord.Error.Refused { status, .. } => failed("Discord refused: HTTP $status")
                     discord.Error.Unreachable(reason) | discord.Error.InvalidRequest(reason) => failed("Discord refused: $reason")
                 }
-                let _ = notes.send(.Did { call: call.id, outcome })
+                tell(notes, call, outcome)
             }
             .Err(.Timeout) => {}
             .Err(.Closed) => {
@@ -217,8 +217,13 @@ priv fn refuse_calls(
     outgoing: std.sync.Channel<viz.connector.Outgoing>, notes: std.sync.Channel<viz.connector.Note>, why: str,
 ) {
     while (try outgoing.recv()) is .Ok(next) {
-        if next is .Do(call) { let _ = notes.send(.Did { call: call.id, outcome: failed(why) }) }
+        if next is .Do(call) { tell(notes, call, failed(why)) }
     }
+}
+
+/// Reports how a call went, if anyone waits to hear.
+priv fn tell(notes: std.sync.Channel<viz.connector.Note>, call: viz.connector.Call, outcome: viz.connector.Outcome) {
+    if call.id is .Some(id) { let _ = notes.send(.Did { call: id, outcome: outcome.clone() }) }
 }
 
 priv fn failed(why: str) -> viz.connector.Outcome { viz.connector.Outcome { ok: false, text: why.clone(), link: .None } }

@@ -21,8 +21,8 @@ This directory is yours. Keep notes here on people and things worth remembering;
 "#.replace("VIZ", program)
 }
 
-/// Gives every bot in the config its directory, thread and timers. Returns their threads, in the config's order.
-fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.TimeZone) -> Vec<viz.types.ThreadId>
+/// Gives every bot in the config its directory, thread and timers.
+fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.TimeZone)
     needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError }
 {
     let threads: Vec<viz.types.ThreadId> = []
@@ -39,7 +39,6 @@ fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.Tim
         threads.push(thread)
     }
     drop_old_schedules(config, threads)?
-    threads
 }
 
 priv fn settle_thread(bot: viz.config.Bot, home: str, harnesses: Map<viz.types.HarnessName, viz.config.Harness>) -> viz.types.ThreadId needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -55,13 +54,10 @@ priv fn settle_thread(bot: viz.config.Bot, home: str, harnesses: Map<viz.types.H
 
 /// Gives the bot's thread its repeating timers.
 priv fn plan(bot: viz.config.Bot, thread: viz.types.ThreadId, zone: time.TimeZone)
-    needs { sql.Db, std.Log, std.sys.Clock } fails { sql.Error }
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
 {
     for entry in bot.schedule {
-        let cron = viz.timer.Cron.parse(entry.cron) catch {
-            e => { std.Log.error("bot ${bot.name}, schedule ${entry.name}: ${e.message()}"); continue }
-        }
-        let .Some(due_at) = cron.next(zone, now()) else { continue }
+        let .Some(due_at) = entry.cron.next(zone, now()) else { continue }
         viz.store.set_schedule(thread, entry.name, entry.cron, due_at, entry.prompt)?
     }
 }
@@ -69,11 +65,11 @@ priv fn plan(bot: viz.config.Bot, thread: viz.types.ThreadId, zone: time.TimeZon
 /// Deletes repeating timers that are no longer in the config, or whose bot isn't.
 priv fn drop_old_schedules(config: viz.config.Config, threads: [viz.types.ThreadId]) needs { sql.Db } fails { sql.Error } {
     for timer in viz.store.timers()? {
-        let .Some(name) = timer.name else { continue }
+        let .Some(repeat) = timer.repeat else { continue }
         let kept = false
         for i in 0..threads.len() {
             if threads[i] != timer.thread { continue }
-            for entry in config.bots[i].schedule { if entry.name == name && timer.cron == .Some(entry.cron.clone()) { kept = true } }
+            for entry in config.bots[i].schedule { if entry.name == repeat.name && entry.cron == repeat.cron { kept = true } }
         }
         if !kept { let _ = viz.store.delete_timer(timer.id)? }
     }

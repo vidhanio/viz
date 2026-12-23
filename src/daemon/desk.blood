@@ -42,10 +42,9 @@ priv fn new_starts() -> std.sync.Channel<viz.workspace.Start> { std.sync.Channel
 
 priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.sync.Channel.release(move starts) }
 
-/// `bots` are the threads of the config's bots, in its order, and `mail` is what each has to
-/// say. Clients hear through `server`.
+/// `mail` is what each of the config's bots has to say, in its order. Clients hear through `server`.
 layer OpenDesk(
-    config: viz.config.Config, bots: Vec<viz.types.ThreadId>, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
+    config: viz.config.Config, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
     notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
     needs { sql.Db, std.sys.Clock, http.SseHub, viz.git.Git }
@@ -71,9 +70,7 @@ layer OpenDesk(
         let wait = std.num.min(TIMER_CHECK_MS, std.num.max(0, if due is .Some(at) { at.ms - now().ms } else { TIMER_CHECK_MS }))
         match notes.recv_timeout(wait.to_u64() * 1_000_000) {
             .Ok(.Message { bot, text, source }) => state.with_mutex { mut s =>
-                for i in 0..bots.len() {
-                    if config.bots[i].name == bot { s.workspace.deliver(bots[i], text, .Some(source.clone()), now())? }
-                }
+                s.workspace.deliver_to(bot, text, source, now())?
                 s.pass_on(config, mail, starts, server)
             }
             .Ok(.Did { call, outcome }) => state.with_mutex { mut s =>

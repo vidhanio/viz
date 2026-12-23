@@ -39,12 +39,12 @@ test "screen every key after ctrl+x runs its own command, and none types" {
         }
         let s = Screen { dir: "/sample" }
         let _ = press(mut s, 'x', terminal.MOD_CTRL)
-        assert s.leading
+        assert s.armed == .Some(.Lead)
         if BINDS[i].after != 0 { let _ = press(mut s, BINDS[i].after) }
-        assert BINDS[i].after == 0 || !s.leading && s.editor.text().is_empty()
+        assert BINDS[i].after == 0 || s.armed is .None && s.editor.text().is_empty()
     }
     let s = Screen { dir: "/sample" }
-    s.leading = true
+    s.armed = .Some(.Lead)
     let app = tui.TestApp.new<Msg>(100, 30)
     let _ = app.draw() { v => draw(mut s, mut v) }
     assert app.contains("m  Switch model") && app.contains("e  Write in your editor")

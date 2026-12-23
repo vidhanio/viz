@@ -25,7 +25,7 @@ fn Screen.items(s: Screen) -> Vec<Item> {
             }
         }
         .Harnesses => for i in 0..s.names.len() { options.push(Item { title: "${s.names[i]}", index: i }) }
-        .Values => if viz.settings.find(s.offered, s.choosing ?? "") is .Some(at) {
+        .Values { key } => if viz.settings.find(s.offered, key) is .Some(at) {
             let setting = s.offered[at]
             for i in 0..setting.choices.len() {
                 let c = setting.choices[i]
@@ -48,7 +48,7 @@ fn Screen.items(s: Screen) -> Vec<Item> {
     [options[i].clone() for i in order]
 }
 
-fn Screen.menu(mut s: Screen, mode: Mode) -> Effect {
+fn Screen.menu(mut s: Screen, move mode: Mode) -> Effect {
     if s.mode == .Write { s.saved = s.editor.text() }
     s.editor = tui.TextInputState.single_line()
     s.mode = mode
@@ -57,7 +57,6 @@ fn Screen.menu(mut s: Screen, mode: Mode) -> Effect {
 }
 
 fn Screen.dismiss(mut s: Screen) {
-    s.choosing = .None
     if s.mode != .Write {
         s.editor = tui.TextInputState.multiline().with_text(std.mem.take(mut s.saved))
         s.mode = .Write
@@ -73,7 +72,7 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Quit => return .Quit
         .Editor => return .Edit
         .Copy => {
-            let .Some(text) = s.last_reply() else { s.notice = "Nothing to copy yet"; return .Draw }
+            let .Some(text) = s.last_reply() else { s.toast = .Some(.Bad("Nothing to copy yet")); return .Draw }
             return .Copy(text)
         }
         .Previous => return if s.model.neighbor(true) is .Some(id) { s.pick(id) } else { .Draw }
@@ -81,22 +80,22 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .New => return s.new_chat()
         .Switch => return s.menu(.Threads)
         .Harness => return s.menu(.Harnesses)
-        .Model => return s.choose(viz.settings.MODEL)
-        .Effort => return s.choose(viz.settings.EFFORT)
-        .Mode => return s.choose(viz.settings.MODE)
-        .Harder => return s.step(viz.settings.EFFORT)
+        .Model => return s.want(.Pick { key: viz.settings.MODEL.clone() })
+        .Effort => return s.want(.Pick { key: viz.settings.EFFORT.clone() })
+        .Mode => return s.want(.Pick { key: viz.settings.MODE.clone() })
+        .Harder => return s.want(.Step { key: viz.settings.EFFORT.clone() })
         .Search => return .Ask(.Search { query: argument.clone() })
         .Tree => s.left = !s.left
         .Info => s.show_info = .Some(!s.info_visible)
         .Tools => { s.fold_tools = !s.fold_tools; s.timeline.dirty = true }
         .Details => { s.details = !s.details; s.timeline.dirty = true }
         .Stop | .Rename | .Interrupt | .Decline => {
-            let .Some(thread) = s.model.active else { s.notice = "Open a thread first"; return .Draw }
+            let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             if cmd == .Stop { return .Ask(.Stop { thread }) }
             if cmd == .Rename { return .Ask(.Rename { thread, title: argument.clone() }) }
             if cmd == .Interrupt { return .Ask(.Send { thread, prompt: argument.clone(), interrupt: true }) }
             if !s.model.questions.is_empty() { return .Ask(.Answer { thread, question: s.model.questions[0].id, answer: .None }) }
-            s.notice = "No pending question"
+            s.toast = .Some(.Bad("No pending question"))
         }
     }
     .Draw
@@ -113,11 +112,10 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
     if s.mode != .Write || !items.is_empty() {
         if s.cursor >= items.len() { return .Draw }
         let item = items[s.cursor]
-        let mode = s.mode
+        let mode = s.mode.clone()
         if mode == .Write { s.editor.clear() }
-        let choosing = s.choosing.clone()
         s.dismiss()
-        if mode == .Values && choosing is .Some(key) { return s.choose_value(key, item.index) }
+        if mode is .Values { key } { return s.choose_value(key, item.index) }
         if item.command is .Some(cmd) { return s.run_command(cmd, "") }
         if mode == .Harnesses {
             let name = s.names[item.index].clone()
@@ -140,7 +138,7 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
                 return s.run_command(cmd, arg)
             }
         }
-        s.notice = "Unknown command   ctrl+p commands"
+        s.toast = .Some(.Bad("Unknown command   ctrl+p commands"))
         return .Draw
     }
     if prompt.starts_with("//") { s.editor.set_text(prompt[1..].clone()) }
@@ -176,9 +174,8 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
     }
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
-    s.notice = ""
-    s.news = ""
-    let stopping = std.mem.replace(mut s.stopping, false)
+    s.toast = .None
+    let armed = std.mem.replace(mut s.armed, .None)
     if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
     if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return s.clear_or_quit() }
     if s.info_only {
@@ -188,8 +185,8 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
         }
         return .None
     }
-    if std.mem.replace(mut s.leading, false) { return s.lead(ev) }
-    if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { s.leading = true; return .Draw }
+    if armed is .Some(.Lead) { return s.lead(ev) }
+    if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { s.armed = .Some(.Lead); return .Draw }
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
     if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
     for bind in BINDS {
@@ -203,8 +200,8 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
         else if s.editor.text().starts_with("/") { s.editor.clear() }
         else if s.scroll > 0 { s.scroll = 0 }
         else if s.busy() {
-            if stopping { return s.run_command(.Stop, "") }
-            s.stopping = true
+            if armed is .Some(.Stop) { return s.run_command(.Stop, "") }
+            s.armed = .Some(.Stop)
         }
         return .Draw
     }
@@ -219,7 +216,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
             s.cursor = (s.cursor + if code == terminal.KEY_UP { n - 1 } else { 1 }) % n
             return .Draw
         }
-        if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.step(viz.settings.MODE) }
+        if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.want(.Step { key: viz.settings.MODE.clone() }) }
         if code == terminal.KEY_TAB { return if s.model.neighbor(false) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
     if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && mods == 0 {

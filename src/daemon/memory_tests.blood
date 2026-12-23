@@ -49,7 +49,7 @@ priv fn words(line: str) -> Vec<str> {
 /// How each of a thread's turns went.
 priv fn statuses(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
     match viz.client.Daemon.ask(.Open { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?) })? {
-        .Opened { turns, .. } => std.text.join(["${past.turn.status}" for past in turns], " ")
+        .Opened { turns, .. } => std.text.join(["${past.turn.status()}" for past in turns], " ")
         _ => "not a thread"
     }
 }

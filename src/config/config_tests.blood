@@ -85,7 +85,7 @@ prompt = "Plan tomorrow"
     assert bot.instructions == .Some(Instructions.File("~/keeper.md"))
     assert bot.schedule.len() == 2u64
     assert bot.schedule[0].name == "morning"
-    assert bot.schedule[0].cron == "0 9 * * *"
+    assert bot.schedule[0].cron == viz.timer.Cron.parse("0 9 * * *")?
     assert bot.schedule[0].prompt == "Summarise my inbox"
     assert bot.schedule[1].name == "evening"
     let spec = bot.discord.get()?
@@ -265,7 +265,7 @@ test "Discord users and channels must be ids" {
     assert parse_error("${base}channels = [\"1\"]\n").contains("users")
 }
 
-test "schedules keep cron text and require unique non-empty names and prompts" {
+test "schedules need a cron line that works and unique non-empty names and prompts" {
     let file = parse(r#"
 default_harness = "a"
 [harnesses.a]
@@ -273,11 +273,11 @@ command = ["x"]
 [bots.keeper]
 [[bots.keeper.schedule]]
 name = "morning"
-cron = "not parsed here"
+cron = "0 9 * * *"
 prompt = "go"
 "#)?
     assert file.bots[0].schedule.len() == 1
-    assert file.bots[0].schedule[0].cron == "not parsed here"
+    assert file.bots[0].schedule[0].cron == viz.timer.Cron.parse("0 9 * * *")?
     let duplicate = parse_error(r#"
 default_harness = "a"
 [harnesses.a]
@@ -285,11 +285,11 @@ command = ["x"]
 [bots.keeper]
 [[bots.keeper.schedule]]
 name = "same"
-cron = "x"
+cron = "0 9 * * *"
 prompt = "one"
 [[bots.keeper.schedule]]
 name = "same"
-cron = "y"
+cron = "0 8 * * *"
 prompt = "two"
 "#)
     assert duplicate.contains("bots.keeper.schedule[1].name: duplicate schedule name \"same\"")
@@ -300,21 +300,23 @@ command = ["x"]
 [bots.one]
 [[bots.one.schedule]]
 name = "same"
-cron = "x"
+cron = "0 9 * * *"
 prompt = "one"
 [bots.two]
 [[bots.two.schedule]]
 name = "same"
-cron = "y"
+cron = "0 8 * * *"
 prompt = "two"
 "#)?
     assert across_bots.bots.len() == 2u64
-    let empty_name = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"\"\ncron = \"x\"\nprompt = \"p\"\n")
+    let empty_name = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"\"\ncron = \"0 9 * * *\"\nprompt = \"p\"\n")
     assert empty_name.contains("bots.keeper.schedule[0].name: must not be empty")
-    let empty_prompt = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"n\"\ncron = \"x\"\nprompt = \"\"\n")
+    let empty_prompt = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"n\"\ncron = \"0 9 * * *\"\nprompt = \"\"\n")
     assert empty_prompt.contains("bots.keeper.schedule[0].prompt: must not be empty")
     let missing_cron = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"n\"\nprompt = \"p\"\n")
-    assert missing_cron.contains("bots.keeper.schedule[0]: cron: expected str, found Missing")
+    assert missing_cron == "bots.keeper.schedule[0]: cron: expected Cron, found Missing"
+    let bad_cron = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[[bots.keeper.schedule]]\nname = \"n\"\ncron = \"0 25 * * *\"\nprompt = \"p\"\n")
+    assert bad_cron.contains("bots.keeper.schedule[0]") && bad_cron.contains("hour field: value is out of range")
     let not_table = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper]\nschedule = \"x\"\n")
     assert not_table.contains("bots.keeper.schedule: must be an array of tables")
 }
@@ -382,7 +384,7 @@ prompt = "Summarise my inbox"
         assert discord_users(bot) == .Some("123456789012345678")
         assert bot.schedule.len() == 1
         assert bot.schedule[0].name == "morning"
-        assert bot.schedule[0].cron == "0 9 * * *"
+        assert bot.schedule[0].cron == viz.timer.Cron.parse("0 9 * * *")?
         assert bot.schedule[0].prompt == "Summarise my inbox"
     }
 }

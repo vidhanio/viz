@@ -18,7 +18,7 @@ test "screen picks a model for a new thread and sends it along" {
     let s = Screen { dir: "/sample", preferred: .Some(viz.types.HarnessName.new("script")) }
     s.editor.set_text("/model")
     let _ = answer(mut s, press(mut s, terminal.KEY_ENTER))
-    assert s.mode == .Values && s.cursor == 0
+    assert s.mode == .Values { key: "model" } && s.cursor == 0
     let app = tui.TestApp.new<Msg>(100, 24)
     let _ = app.draw() { v => draw(mut s, mut v) }
     assert app.contains("Large") && app.contains("current")
@@ -37,7 +37,7 @@ test "screen moves an open thread to another model or harness" {
     let id = viz.types.ThreadId.new(3)
     let _ = s.pick(id)
     s.editor.set_text("my draft")
-    let asked = answer(mut s, s.choose("model"))
+    let asked = answer(mut s, s.want(.Pick { key: "model" }))
     assert asked == .Some(.Settings { thread: .Some(id), harness: .None })
     s.editor.set_text("larg")
     let set = answer(mut s, press(mut s, terminal.KEY_ENTER))
@@ -46,6 +46,6 @@ test "screen moves an open thread to another model or harness" {
     let moved = answer(mut s, press(mut s, terminal.KEY_ENTER))
     assert moved == .Some(.Set { thread: id, harness: .Some(other), picks: [] })
     assert s.editor.text() == "my draft"
-    let _ = answer(mut s, s.choose("effort"))
-    assert s.mode == .Write && s.notice.contains("no effort")
+    let _ = answer(mut s, s.want(.Pick { key: "effort" }))
+    assert s.mode == .Write && s.toast is .Some(.Bad(why)) && why.contains("no effort")
 }

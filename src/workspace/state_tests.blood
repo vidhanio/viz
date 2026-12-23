@@ -52,7 +52,7 @@ test "an interrupting prompt starts only once the running turn has ended" {
         let second = started(w.take_starts())
         assert second != first
         let turns = viz.store.turns(thread, .None, 10)?
-        assert [t.status for t in turns] == [viz.store.Status.Cancelled, .Running]
+        assert [t.status() for t in turns] == [viz.store.Status.Cancelled, .Running]
         assert turns[1].prompt == "two"
     }
 }
@@ -113,10 +113,11 @@ test "an answer reaches the harness once" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
-        w.heard(turn, .Permission { id: .Int(7), title: "Run ls?", choices: [] })?
-        let answer = viz.protocol.Request.Answer { thread, question: viz.types.QuestionId.new(1), answer: .Some("allow") }
+        w.heard(turn, .Permission { id: .Int(7), title: "Tea or coffee?", choices: [choice("tea", .AllowOnce), choice("coffee", .AllowOnce)] })?
+        assert w.handle(.Answer { thread, question: viz.types.QuestionId.new(1), answer: .Some("water") }, at(3))? == .Refused { why: "that isn't one of the choices: tea, coffee" }
+        let answer = viz.protocol.Request.Answer { thread, question: viz.types.QuestionId.new(1), answer: .Some("tea") }
         assert w.handle(answer, at(3))? == .Done
-        assert w.take_commands(turn) == [.Choose { id: .Int(7), choice: .Some(acp.ChoiceId.new("allow")) }]
+        assert w.take_commands(turn) == [.Choose { id: .Int(7), choice: .Some(acp.ChoiceId.new("tea")) }]
         assert w.take_commands(turn).is_empty()
         assert w.handle(answer, at(3))? is .Refused { .. }
     }

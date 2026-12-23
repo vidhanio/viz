@@ -78,13 +78,3 @@ pub enum Update {
     Questions { thread: viz.types.ThreadId, questions: Vec<Question> }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
 }
-
-@derive(Eq, Show, std.Json)
-pub struct Call { pub id: u64, pub request: Request }
-
-@derive(Eq, Show, std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
-pub enum Message {
-    Reply { id: u64, reply: Reply }
-    Update { update: Update }
-}

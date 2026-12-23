@@ -33,24 +33,40 @@ impl sql.FromVal for Status {
     }
 }
 
-/// How a turn finished. A turn that is still going has no `End`.
-@derive(Eq, Show)
+/// How a turn finished.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
 pub enum End {
     Completed
     Cancelled
+    /// The daemon stopped before the turn did.
+    Interrupted
     Failed { error: str }
 }
 
 @derive(Eq, Show, std.Json)
+pub struct Ending { pub how: End, pub at: viz.types.Moment }
+
+@derive(Eq, Show, std.Json)
 pub struct Turn {
     pub id: viz.types.TurnId
-    pub status: Status
     pub prompt: str
     /// Where the prompt came from, unless it was typed in viz.
     pub source: Option<viz.connector.Source>
-    pub error: Option<str>
     pub started_at: viz.types.Moment
-    pub ended_at: Option<viz.types.Moment>
+    /// `None` while it runs.
+    pub ending: Option<Ending>
+}
+
+pub fn Turn.status(t: Turn) -> Status { if t.ending is .Some(ending) { ending.how.status() } else { .Running } }
+
+pub fn End.status(e: End) -> Status {
+    match e {
+        .Completed => .Completed
+        .Cancelled => .Cancelled
+        .Interrupted => .Interrupted
+        .Failed { .. } => .Failed
+    }
 }
 
 @derive(sql.Row)
@@ -72,12 +88,17 @@ priv fn source_of(raw: Option<str>) -> Option<viz.connector.Source> fails { sql.
     source
 }
 
+/// Refuses a row whose columns contradict one another.
 priv fn turn_of(row: TurnRow) -> Turn fails { sql.Error } {
-    let source = source_of(row.source)?
-    Turn {
-        id: row.id, status: row.status, prompt: row.prompt.clone(), source, error: row.error.clone(),
-        started_at: row.started_at, ended_at: row.ended_at,
+    let ending: Option<Ending> = match (row.status, row.error, row.ended_at) {
+        (.Running, .None, .None) => .None
+        (.Completed, .None, .Some(at)) => .Some(Ending { how: .Completed, at })
+        (.Cancelled, .None, .Some(at)) => .Some(Ending { how: .Cancelled, at })
+        (.Interrupted, .None, .Some(at)) => .Some(Ending { how: .Interrupted, at })
+        (.Failed, .Some(error), .Some(at)) => .Some(Ending { how: .Failed { error: error.clone() }, at })
+        _ => fail sql.Error.Decode
     }
+    Turn { id: row.id, prompt: row.prompt.clone(), source: source_of(row.source)?, started_at: row.started_at, ending }
 }
 
 /// The thread already has a running turn.
@@ -158,11 +179,8 @@ pub fn Prompt.start(p: Prompt, thread: viz.types.ThreadId, now: viz.types.Moment
 
 /// Ends a running turn. A turn that already ended keeps its first ending.
 pub fn end_turn(turn: viz.types.TurnId, end: End, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
-    let (status, error): (Status, Option<str>) = match end {
-        .Completed => (.Completed, .None)
-        .Cancelled => (.Cancelled, .None)
-        .Failed { error } => (.Failed, .Some(error.clone()))
-    }
+    let status = end.status()
+    let error: Option<str> = if end is .Failed { error: why } { .Some(why.clone()) } else { .None }
     let _ = sql"UPDATE turns SET status = $status, error = $error, ended_at = $now WHERE id = $turn AND status = 'running'".exec()?
 }
 

@@ -54,8 +54,8 @@ test "screen composer arrows follow visible rows, then recall prompts and restor
     assert s.editor.caret() == 13
     for prompt in ["first", "second"] {
         s.model.turns.push(viz.protocol.PastTurn { entries: [], turn: viz.store.Turn {
-            id: viz.types.TurnId.new(1), status: .Completed, prompt: prompt.clone(), source: .None, error: .None,
-            started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+            id: viz.types.TurnId.new(1), prompt: prompt.clone(), source: .None,
+            started_at: viz.types.Moment { ms: 0 }, ending: .Some(viz.store.Ending { how: .Completed, at: viz.types.Moment { ms: 1 } }),
         } })
     }
     tap(mut s, terminal.KEY_UP)

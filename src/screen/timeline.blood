@@ -316,8 +316,11 @@ fn Screen.measure(mut s: Screen, width: u64) {
         t.write("", .Prompt)
         t.write("", .Body)
         if s.fold_tools { t.folded(past.entries, s.details) } else { for entry in past.entries { t.entry(entry, s.details) } }
-        if past.turn.error is .Some(reason) { t.write(reason, .Bad) }
-        else if past.turn.status != .Completed && past.turn.status != .Running { t.write("${past.turn.status}", .Aside) }
+        match past.turn.ending {
+            .None | .Some(viz.store.Ending { how: .Completed, .. }) => {}
+            .Some(viz.store.Ending { how: .Failed { error }, .. }) => t.write(error, .Bad)
+            .Some(ending) => t.write("${ending.how.status()}", .Aside)
+        }
     }
     for q in s.model.questions {
         t.write(q.text, .Question)

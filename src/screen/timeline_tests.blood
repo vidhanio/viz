@@ -3,8 +3,8 @@ namespace viz.screen
 priv fn mark_screen(text: str, width: u64) -> Screen {
     let s = Screen { dir: "/r" }
     let turn = viz.store.Turn {
-        id: viz.types.TurnId.new(1), status: .Completed, prompt: "", source: .None,
-        error: .None, started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+        id: viz.types.TurnId.new(1), prompt: "", source: .None,
+        started_at: viz.types.Moment { ms: 0 }, ending: .Some(viz.store.Ending { how: .Completed, at: viz.types.Moment { ms: 1 } }),
     }
     s.model.turns.push(viz.protocol.PastTurn {
         turn,

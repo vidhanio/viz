@@ -79,7 +79,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     let margin = if height >= 20 { 1u64 } else { 0u64 }
     let space = height - lines - 4 - margin * 2
     let (_, lead_rows) = lead_shape(width)
-    let n = if s.leading { std.num.min(lead_rows, space) } else { std.num.min(7u64, std.num.min(items.len(), space)) }
+    let n = if s.armed is .Some(.Lead) { std.num.min(lead_rows, space) } else { std.num.min(7u64, std.num.min(items.len(), space)) }
     let rows = space - n
     let count = s.timeline.lines.len()
     s.page = std.num.max(rows, 1u64)
@@ -103,7 +103,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
             }
         }
     }
-    if n > 0 && s.leading { v.col(width: .Fill, height: cells(n), clip: true) { v => lead_menu(mut v, width) } }
+    if n > 0 && s.armed is .Some(.Lead) { v.col(width: .Fill, height: cells(n), clip: true) { v => lead_menu(mut v, width) } }
     else if n > 0 {
         let start = window(s.cursor, items.len(), n)
         for i in start..start + n {
@@ -124,7 +124,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         .Commands => "Commands"
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
-        .Values => "Choose ${s.choosing ?? ""}"
+        .Values { key } => "Choose $key"
         .Results => "Search results"
         .Write => if !s.model.questions.is_empty() {
             if s.model.questions[0].kind is .Choice { .. } { "Choice ID   /decline" } else { "Answer as JSON   /decline" }
@@ -140,15 +140,15 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
             agent_line(s, mut v)
             let status = if s.offline { "Offline" } else if s.mode is .Argument { "enter confirm   esc back" }
                 else if s.mode != .Write && items.is_empty() { "No matches   esc back" }
-                else if s.leading { "press a key" } else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
-                else if s.asking is .Some(open) { open.keys() } else if !s.model.questions.is_empty() { "Needs answer" } else if busy { if s.stopping { "esc again to stop" } else { "● Working   esc esc stop" } }
+                else if s.armed is .Some(.Lead) { "press a key" } else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
+                else if s.asking is .Some(open) { open.keys() } else if !s.model.questions.is_empty() { "Needs answer" } else if busy { if s.armed is .Some(.Stop) { "esc again to stop" } else { "● Working   esc esc stop" } }
                 else if s.scroll > 0 { "↓ Latest   esc" } else { "enter send" }
             v.text(status, foreground: ink(v, if busy { .Warn } else { .Faint }))
         }
     }
     if margin > 0 { blank(mut v) }
-    if !s.notice.is_empty() { label(mut v, s.notice, .Danger) }
-    else if !s.news.is_empty() { label(mut v, s.news, .Ok) }
+    if s.toast is .Some(.Bad(text)) { label(mut v, text, .Danger) }
+    else if s.toast is .Some(.Good(text)) { label(mut v, text, .Ok) }
     else {
         v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(1)) { v =>
             if width >= 52 { label(mut v, "ctrl+x keys   tab next", .Faint) }

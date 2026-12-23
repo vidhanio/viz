@@ -46,7 +46,7 @@ priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.
     try {
         viz.store.migrate()?
         let _ = viz.store.interrupt_turns(now())?
-        let _ = settle_bots("viz", "/state", config, zone)?
+        settle_bots("viz", "/state", config, zone)?
     } catch {
         std.sys.IoError { kind, path } => std.Log.error("$path: ${kind.message()}")
         e => std.Log.error("the world has no database: $e")

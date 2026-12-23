@@ -16,6 +16,9 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
   that can fail, a number with limits is a refinement (`type Hops = u64 where self <= 20`), a status is an enum. Plain `str`
   is for text people or models wrote. Viz's own are in `src/types`. Text becomes a type once, where it enters. Never refine
   a `str`: a failed check can only trap.
+- Make nonsense unwritable. Fields that only make sense together are one type (`Turn.ending`, `Timer.repeat`), flags that exclude
+  each other are one enum (`Mode`, `Armed`), "nobody" is `None` and never 0 or `""`. Text is parsed where it enters: a bad cron
+  line fails the config, a choice nobody offered fails `viz answer`. A row whose columns disagree fails to decode.
 - A crash marks a running turn interrupted and the owner retries. Don't build recovery for anything rarer.
 - Never touch `~/.local/state/viz` or a running viz.
 

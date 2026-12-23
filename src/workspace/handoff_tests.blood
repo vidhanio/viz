@@ -3,8 +3,8 @@ namespace viz.workspace
 priv fn past(id: i64, prompt: str, answer: str) -> viz.protocol.PastTurn {
     viz.protocol.PastTurn {
         turn: viz.store.Turn {
-            id: viz.types.TurnId.new(id), status: .Completed, prompt: prompt.clone(), source: .None, error: .None,
-            started_at: at(id), ended_at: .None,
+            id: viz.types.TurnId.new(id), prompt: prompt.clone(), source: .None,
+            started_at: at(id), ending: .Some(viz.store.Ending { how: .Completed, at: at(id) }),
         }
         entries: [.Thought { text: "secret" }, .Text { text: answer.clone() }]
     }

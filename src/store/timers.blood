@@ -1,14 +1,42 @@
 namespace viz.store
 
-/// A prompt to give a thread later. A repeating one has a `name` and a `cron` line; a reminder has neither.
-@derive(Eq, Show, sql.Row, std.Json)
+/// A prompt to give a thread later.
+@derive(Eq, Show, std.Json)
 pub struct Timer {
     pub id: viz.types.TimerId
     pub thread: viz.types.ThreadId
     pub due_at: viz.types.Moment
-    pub name: Option<str>
-    pub cron: Option<str>
+    /// `None` for a reminder, which goes off once.
+    pub repeat: Option<Repeat>
     pub prompt: str
+}
+
+/// `name` is unique within the thread.
+@derive(Eq, Show, std.Json)
+pub struct Repeat { pub name: str, pub cron: viz.timer.Cron }
+
+/// What a prompt from this timer says about where it came from.
+pub fn Timer.source(t: Timer) -> viz.connector.Source {
+    .Timer { name: if t.repeat is .Some(repeat) { .Some(repeat.name.clone()) } else { .None } }
+}
+
+@derive(sql.Row)
+priv struct TimerRow {
+    id: viz.types.TimerId
+    thread: viz.types.ThreadId
+    due_at: viz.types.Moment
+    name: Option<str>
+    cron: Option<viz.timer.Cron>
+    prompt: str
+}
+
+priv fn timer_of(row: TimerRow) -> Timer fails { sql.Error } {
+    let repeat: Option<Repeat> = match (row.name, row.cron) {
+        (.Some(name), .Some(cron)) => .Some(Repeat { name: name.clone(), cron: cron.clone() })
+        (.None, .None) => .None
+        _ => fail sql.Error.Decode
+    }
+    Timer { id: row.id, thread: row.thread, due_at: row.due_at, repeat, prompt: row.prompt.clone() }
 }
 
 pub fn add_reminder(thread: viz.types.ThreadId, due_at: viz.types.Moment, prompt: str) -> viz.types.TimerId needs { sql.Db } fails { sql.Error } {
@@ -18,7 +46,7 @@ pub fn add_reminder(thread: viz.types.ThreadId, due_at: viz.types.Moment, prompt
 }
 
 /// Sets the repeating timer `name` of a thread. One whose cron line is unchanged keeps its due time.
-pub fn set_schedule(thread: viz.types.ThreadId, name: str, cron: str, due_at: viz.types.Moment, prompt: str) needs { sql.Db } fails { sql.Error } {
+pub fn set_schedule(thread: viz.types.ThreadId, name: str, cron: viz.timer.Cron, due_at: viz.types.Moment, prompt: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"""
         INSERT INTO timers (thread, name, cron, due_at, prompt) VALUES ($thread, $name, $cron, $due_at, $prompt)
         ON CONFLICT (thread, name) DO UPDATE SET
@@ -29,7 +57,9 @@ pub fn set_schedule(thread: viz.types.ThreadId, name: str, cron: str, due_at: vi
 
 /// Every timer, soonest first.
 pub fn timers() -> Vec<Timer> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, thread, due_at, name, cron, prompt FROM timers ORDER BY due_at, id".query_as<Timer>()?
+    let out: Vec<Timer> = []
+    for row in sql"SELECT id, thread, due_at, name, cron, prompt FROM timers ORDER BY due_at, id".query_as<TimerRow>()? { out.push(timer_of(row)?) }
+    out
 }
 
 pub fn move_timer(id: viz.types.TimerId, due_at: viz.types.Moment) needs { sql.Db } fails { sql.Error } {

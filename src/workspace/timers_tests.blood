@@ -23,7 +23,7 @@ priv fn idle(to: discord.ChannelId) -> Post { Post { bot: viz.types.BotName.new(
 
 priv fn says(to: discord.ChannelId, text: str) -> Post fails { discord.InvalidId } {
     let action = viz.connector.discord.Action.Reply { channel: to, message: discord.MessageId.from_str("1")?, text: text.clone() }
-    Post { bot: viz.types.BotName.new("keeper"), message: .Do(viz.connector.Call { id: viz.types.CallId.new(0), action }) }
+    Post { bot: viz.types.BotName.new("keeper"), message: .Do(viz.connector.Call { id: .None, action }) }
 }
 
 /// A harness opened its session, as one does before it can say anything.
@@ -127,7 +127,7 @@ test "a reminder fires once, however late" {
 test "a schedule repeats, but not to catch up on what was missed" {
     provide { sql.sqlite.Memory } {
         let (w, thread) = with_bot()?
-        viz.store.set_schedule(thread, "tidy", "0 * * * *", at(3_600_000), "tidy up")?
+        viz.store.set_schedule(thread, "tidy", viz.timer.Cron.parse("0 * * * *")?, at(3_600_000), "tidy up")?
         assert w.fire_timers(at(3_600_000))? == .Some(at(7_200_000))
         assert w.take_starts().len() == 1
         // Asleep until half past four.
@@ -140,10 +140,10 @@ test "a schedule repeats, but not to catch up on what was missed" {
 test "a schedule keeps its due time until its cron line changes" {
     provide { sql.sqlite.Memory } {
         let (_, thread) = with_bot()?
-        viz.store.set_schedule(thread, "tidy", "0 * * * *", at(10), "tidy")?
-        viz.store.set_schedule(thread, "tidy", "0 * * * *", at(20), "tidy well")?
+        viz.store.set_schedule(thread, "tidy", viz.timer.Cron.parse("0 * * * *")?, at(10), "tidy")?
+        viz.store.set_schedule(thread, "tidy", viz.timer.Cron.parse("0 * * * *")?, at(20), "tidy well")?
         assert [(t.due_at, t.prompt.clone()) for t in viz.store.timers()?] == [(at(10), "tidy well")]
-        viz.store.set_schedule(thread, "tidy", "5 * * * *", at(20), "tidy well")?
+        viz.store.set_schedule(thread, "tidy", viz.timer.Cron.parse("5 * * * *")?, at(20), "tidy well")?
         assert [t.due_at for t in viz.store.timers()?] == [at(20)]
     }
 }
@@ -154,7 +154,7 @@ test "a prompt that can't start says so and lets the next one through" {
         viz.store.change_harness(thread, viz.types.HarnessName.new("gone"))?
         w.deliver(thread, "hello", from_discord(discord.ChannelId.from_str("20")?)?, at(2))?
         assert w.take_posts() == [says(discord.ChannelId.from_str("20")?, "I couldn't start: no harness is called gone")?]
-        assert [t.status for t in viz.store.turns(thread, .None, 9)?] == [viz.store.Status.Failed]
+        assert [t.status() for t in viz.store.turns(thread, .None, 9)?] == [viz.store.Status.Failed]
     }
 }
 

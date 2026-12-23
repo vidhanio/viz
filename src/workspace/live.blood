@@ -1,0 +1,90 @@
+/// Turns in progress: what they said that isn't stored yet, what they asked, and what their harness should be told.
+namespace viz.workspace
+
+/// A thread with a turn in progress.
+struct Live {
+    thread: viz.types.ThreadId
+    harness: viz.types.HarnessName
+    bot: Option<viz.types.BotName>
+    source: Option<viz.connector.Source>
+    /// Whether the bot has done anything anywhere but in viz.
+    reached_out: bool
+    turn: viz.types.TurnId
+    lane: Lane
+    transcript: viz.transcript.Transcript
+    /// The entry still being streamed, not stored yet.
+    unsaved: Option<u64>
+    /// Entries changed since clients last heard.
+    touched: Vec<u64>
+    questions: Vec<Asked>
+    /// Not yet passed to the harness.
+    commands: Vec<viz.run.Command>
+    next_question: viz.types.QuestionId
+}
+
+struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
+
+/// Stops a running turn, and runs `next` after it.
+fn Workspace.replace(mut w: Workspace, i: u64, next: Option<str>) {
+    if w.live[i].lane.replace(next) { w.live[i].commands.push(.Cancel) }
+}
+
+fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sql.Error } {
+    if w.live[i].unsaved is .Some(place) {
+        viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?
+        w.live[i].unsaved = .None
+    }
+}
+
+/// Stores something the bot did through viz among the things its turn said.
+fn Workspace.note(mut w: Workspace, i: u64, place: u64) needs { sql.Db } fails { sql.Error } {
+    w.save_streamed(i)?
+    viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?
+    if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
+}
+
+fn Live.open_questions(live: Live) -> Vec<viz.protocol.Question> { [asked.question.clone() for asked in live.questions] }
+
+fn Workspace.ask(mut w: Workspace, i: u64, rpc: jsonrpc.Id, text: str, move kind: viz.protocol.QuestionKind) {
+    let id = w.live[i].next_question
+    w.live[i].next_question = id.next()
+    w.live[i].questions.push(Asked { rpc: rpc.clone(), question: viz.protocol.Question { id, text: text.clone(), kind } })
+    w.updates.push(.Questions { thread: w.live[i].thread, questions: w.live[i].open_questions() })
+    w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "I need an answer from you in viz: $text")
+}
+
+fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str>) -> viz.protocol.Reply {
+    let .Some(i) = w.find(thread) else { return refused("the thread has no open questions") }
+    for n in 0..w.live[i].questions.len() {
+        if w.live[i].questions[n].question.id != question { continue }
+        let command: viz.run.Command = match w.live[i].questions[n].question.kind {
+            .Choice { choices } => {
+                let picked: Option<acp.ChoiceId> = if answer is .Some(id) { .Some(acp.ChoiceId.new(id)) } else { .None }
+                if picked is .Some(id) && !choices.any({ c => c.id == id }) {
+                    return refused("that isn't one of the choices: ${std.text.join([c.id.as_str() for c in choices], ", ")}")
+                }
+                .Choose { id: w.live[i].questions[n].rpc.clone(), choice: picked }
+            }
+            .Form { .. } => {
+                let content = try { form_content(answer)? } catch { NotAnObject {} => return refused("a form's answer is a JSON object") }
+                .Submit { id: w.live[i].questions[n].rpc.clone(), content }
+            }
+        }
+        let _ = w.live[i].questions.remove(n) ?? { return .Done }
+        w.live[i].commands.push(command)
+        w.updates.push(.Questions { thread, questions: w.live[i].open_questions() })
+        return .Done
+    }
+    refused("that question was already answered")
+}
+
+@derive(Copy, Show)
+priv struct NotAnObject {}
+
+/// The answer to a form, on one line, as harnesses are sent a message a line.
+priv fn form_content(answer: Option<str>) -> Option<str> fails { NotAnObject } {
+    let .Some(text) = answer else { return .None }
+    let doc = std.json.Doc.parse(text) catch { _ => fail NotAnObject {} }
+    if !doc.root().is_object() { fail NotAnObject {} }
+    .Some(std.json.encode(doc.to_value()))
+}

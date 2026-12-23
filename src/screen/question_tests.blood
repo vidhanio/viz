@@ -27,7 +27,7 @@ test "screen question walks a form with the keyboard and keeps the draft" {
     let _ = app.draw() { v => draw(mut s, mut v) }
     assert app.contains("What name?") && app.contains("2 of 2")
     let _ = hit(mut s, terminal.KEY_ENTER)
-    assert s.notice == "This one needs an answer"
+    assert s.toast == .Some(.Bad("This one needs an answer"))
     let typed: Vec<u32> = ['a', '1', ' ', 'b']
     for c in typed { let _ = hit(mut s, c) }
     let sent = hit(mut s, terminal.KEY_ENTER)
