@@ -337,12 +337,58 @@ impl std.Json for PlanStatus {
     }
 }
 
+/// What picking a choice means for the request, and for ones like it.
+@derive(Copy, Eq, Show)
+pub enum ChoiceKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways, Other }
+
+/// The wire spelling of `kind`.
+pub fn ChoiceKind.as_str(kind: ChoiceKind) -> str {
+    match kind {
+        .AllowOnce => "allow_once"
+        .AllowAlways => "allow_always"
+        .RejectOnce => "reject_once"
+        .RejectAlways => "reject_always"
+        .Other => "other"
+    }
+}
+
+impl std.Json for ChoiceKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.as_str()) }
+    fn from_json(bytes: [u8], mut at: u64) -> ChoiceKind fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ChoiceKind fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        for kind in [ChoiceKind.AllowOnce, .AllowAlways, .RejectOnce, .RejectAlways] { if kind.as_str() == name { return kind } }
+        .Other
+    }
+    fn absent() -> ChoiceKind fails { std.json.Bad } { .Other }
+}
+
 /// One way to answer a permission request.
 @derive(std.Json, Eq, Show)
 pub struct Choice {
     @std.Json(rename: "optionId")
     pub id: ChoiceId,
     pub name: str,
+    pub kind: ChoiceKind = .Other,
+}
+
+/// Whether `id` names nothing, or a choice that allows the request.
+priv fn allows(choices: [Choice], id: Option<ChoiceId>) -> bool {
+    let .Some(wanted) = id else { return true }
+    for c in choices { if c.id == wanted && c.kind is .AllowOnce | .AllowAlways { return true } }
+    false
+}
+
+/// The choice that grants a request, if there is exactly one way to. Several of a kind are a question for a person.
+/// Granting once comes first, as a harness may write a standing grant into the project's own settings.
+pub fn grant(choices: [Choice]) -> Option<ChoiceId>
+    ensures { r => allows(choices, r) }
+{
+    for kind in [ChoiceKind.AllowOnce, .AllowAlways] {
+        let found = [c.id.clone() for c in choices if c.kind == kind]
+        if found.len() == 1 { return .Some(found[0].clone()) }
+    }
+    .None
 }
 
 /// One file a tool call touched.

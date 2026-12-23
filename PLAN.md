@@ -22,8 +22,8 @@ Conversations outlive processes and stay readable when execution fails. Everythi
 | Custom framed RPC | HTTP over a Unix socket, updates as server-sent events | Blood's `http` already does it, and `curl` can drive it. |
 | Actor per thread | A **run** per active turn | A thread is data. Only a run needs a process, a scope and memory. |
 | Harness catalog, startup probes | Delete | Ask the harness when it is selected; validate against the live session. |
-| Send while busy steers | Explicit "interrupt and send" | Submitting text should not silently cancel work. |
-| Forced full access | Harness config decides | Preference, not an invariant. |
+| Send while busy steers | Keep in the TUI; `viz send` still needs `--interrupt` | Owner, 2026-12-23. Waiting takes too long. ACP can't add to a running turn, so viz stops it and resumes the session. |
+| Forced full access | viz grants every permission request | Owner, 2026-12-23. Questions with several ways to say yes, and forms, still reach a person. |
 | Worktrees | Keep, creation only | Git owns them. |
 | Subagents | Keep, local only | A thread with a parent. No separate table until spawn retries need one. |
 | Search | Keep, newest first | Finding old work matters; ranking barely does. |

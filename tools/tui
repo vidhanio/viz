@@ -69,10 +69,19 @@ keys 'work in progress' Tab
 expect "#$root"
 keys BTab
 expect 'work in progress'
+# A permission is granted without asking. A form is walked with the keyboard.
 keys C-u 'choose' Enter
-expect 'Paint'
-keys 'yes' Enter
-expect 'answered'
+expect 'selected'
+keys 'survey' Enter
+expect '1 of 4'
+keys Down Enter
+expect '2 of 4'
+keys Space Enter
+expect '3 of 4'
+keys 'notes' Enter
+expect '4 of 4'
+keys Enter
+expect 'postgres'
 keys C-w
 expect "#$root"
 ./viz send "$root" 'update from elsewhere'

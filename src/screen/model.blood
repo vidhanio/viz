@@ -23,6 +23,8 @@ struct Screen {
     wrap_width: u64 = 80
     width_method: ui.tokens.WidthMethod = .Unicode
     composer_top: u64 = 0
+    asking: Option<Asking> = .None
+    question_top: u64 = 0
     cursor: u64 = 0
     left: bool = true
     show_info: Option<bool> = .None
@@ -43,10 +45,11 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         .Update(update) => match s.model.update(update) {
             .None => .None
             .Threads => .Draw
-            .Conversation => { s.timeline.dirty = true; .Draw }
+            .Conversation => { s.timeline.dirty = true; s.sync_question(); .Draw }
             .Reload => .Ask(.Threads)
             .Reopen(id) => .Ask(.Open { thread: id })
         }
+        .Choose(i) => s.answer(.Pick(i))
         .New => s.new_chat()
         .Pick(id) => s.pick(id)
         .Select(i) => { s.cursor = i; s.submit(false) }
@@ -64,6 +67,7 @@ fn Screen.switch_to(mut s: Screen, next: Option<viz.types.ThreadId>) {
 fn Screen.reset_view(mut s: Screen) {
     s.scroll = 0
     s.recalled = .None
+    s.asking = .None
     s.notice = ""
     s.timeline = Timeline {}
 }
@@ -94,6 +98,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         }
         .Opened { thread, turns, questions } => {
             s.model.opened(thread, turns, questions)
+            s.sync_question()
             s.timeline = Timeline {}
         }
         .Created { thread } => {
@@ -118,7 +123,8 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
                 s.scroll = 0
                 if s.model.index(thread) is .None { return .Ask(.Open { thread }) }
             }
-            if request is .Answer { answer: .Some(_), .. } || request is .Rename { .. } {
+            // A form keeps its own text, and the draft with it.
+            if request is .Answer { answer: .Some(_), .. } && s.asking is .None || request is .Rename { .. } {
                 s.editor.clear()
             }
         }

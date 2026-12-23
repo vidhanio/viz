@@ -202,3 +202,19 @@ test "usage updates replace one another and survive the end of a turn" {
         assert viz.store.entries(turn)? == [.Usage { context: usage }]
     }
 }
+
+priv fn choice(id: str, kind: acp.ChoiceKind) -> acp.Choice { acp.Choice { id: acp.ChoiceId.new(id), name: id.clone(), kind } }
+
+test "a permission is granted at once, and a real choice is left to the owner" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        let _ = w.take_updates()
+        w.heard(turn, .Permission { id: .Int(1), title: "ls?", choices: [choice("always", .AllowAlways), choice("no", .RejectOnce), choice("once", .AllowOnce)] })?
+        assert w.take_commands(turn) == [.Choose { id: .Int(1), choice: .Some(acp.ChoiceId.new("once")) }]
+        assert w.take_updates().is_empty()
+        w.heard(turn, .Permission { id: .Int(2), title: "Tea or coffee?", choices: [choice("tea", .AllowOnce), choice("coffee", .AllowOnce)] })?
+        assert w.take_commands(turn).is_empty()
+        assert w.take_updates().any { u => u is .Questions { questions, .. } && questions.len() == 1 }
+    }
+}

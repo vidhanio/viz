@@ -4,6 +4,7 @@
 /// The last line of a prompt, without a leading `@name`, picks what happens:
 ///   preview        emits a sample plan, tool call, Markdown and context report
 ///   ask            asks which colour, in a form, and repeats the answer
+///   survey         asks for one, several, typed and yes-or-no answers in one form
 ///   choose         asks for permission, and repeats the choice
 ///   wait-cancel    runs until it is cancelled
 ///   hang           runs forever, ignoring a cancel
@@ -109,6 +110,7 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
             s.end("end_turn")
         }
         "ask" => s.request("elicitation/create", r#""mode":"form","message":"Which colour?","requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#)
+        "survey" => s.request("elicitation/create", r#""mode":"form","message":"How should I set up the store?","requestedSchema":{"type":"object","properties":{"store":{"type":"string","title":"Which database?","oneOf":[{"const":"sqlite","title":"SQLite","description":"One file, no server to run"},{"const":"postgres","title":"Postgres","description":"Shared between machines"}]},"extras":{"type":"array","title":"What else should it have?","items":{"type":"string","enum":["search","backups","metrics"],"enumNames":["Full-text search","Nightly backups","Metrics"]}},"name":{"type":"string","title":"What should it be called?"},"seed":{"type":"boolean","title":"Fill it with sample data?"}},"required":["store","name"]}"#)
         "choose" => s.request("session/request_permission", r#""toolCall":{"toolCallId":"t1","title":"Paint"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#)
         "wait-cancel" => {}
         "hang" => s.deaf = true

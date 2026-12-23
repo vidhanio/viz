@@ -1,0 +1,20 @@
+namespace acp
+
+test "a grant never picks a refusal, and is found whenever there is one way to allow" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let kinds = [ChoiceKind.AllowOnce, .AllowAlways, .RejectOnce, .RejectAlways, .Other]
+        let choices: Vec<Choice> = []
+        for i in 0..t.uint_span(0, 6) { choices.push(Choice { id: ChoiceId.new("$i"), name: "", kind: kinds[t.pick(5)] }) }
+        let once = choices.filter { c => c.kind == .AllowOnce }
+        let always = choices.filter { c => c.kind == .AllowAlways }
+        match grant(choices) {
+            .Some(id) => once.len() == 1 && once[0].id == id || once.len() != 1 && always.len() == 1 && always[0].id == id
+            .None => once.len() != 1 && always.len() != 1
+        }
+    }
+}
+
+test "a choice reads its kind, known or not" {
+    let read = std.json.decode<Vec<Choice>>(r#"[{"optionId":"a","name":"A","kind":"allow_always"},{"optionId":"b","name":"B","kind":"new"},{"optionId":"c","name":"C"}]"#)?
+    assert [c.kind for c in read] == [ChoiceKind.AllowAlways, .Other, .Other]
+}

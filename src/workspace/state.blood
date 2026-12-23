@@ -178,7 +178,11 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Even
     let .Some(i) = w.find_turn(turn) else { return }
     match event {
         .Ready { session } => viz.store.set_session(w.live[i].thread, .Some(session.clone()))?
-        .Permission { id, title, choices } => w.ask(i, id, title, .Choice { choices: choices.clone() })
+        // The owner lets agents work unasked. Only a choice viz can't make for them becomes a question.
+        .Permission { id, title, choices } => match acp.grant(choices) {
+            .Some(choice) => w.live[i].commands.push(.Choose { id: id.clone(), choice: .Some(choice) })
+            .None => w.ask(i, id, title, .Choice { choices: choices.clone() })
+        }
         .Form { id, message, schema } => w.ask(i, id, message, .Form { schema: schema.clone() })
         _ => {}
     }

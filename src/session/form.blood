@@ -1,0 +1,192 @@
+/// A question being answered, one field at a time. A view draws it and passes on what the person did.
+namespace viz.session
+
+/// One thing to pick. `json` is what the harness is sent for it.
+@derive(Eq, Hash, Show)
+pub struct Pick { pub json: str, pub name: str, pub hint: str = "" }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FieldKind { Text, Number { whole: bool }, One, Many }
+
+@derive(Eq, Hash, Show)
+pub struct Field {
+    pub key: str
+    pub title: str
+    pub hint: str = ""
+    pub required: bool = false
+    pub kind: FieldKind
+    /// What `One` and `Many` offer.
+    pub picks: Vec<Pick> = []
+    /// What was typed.
+    pub text: str = ""
+    /// Which picks are chosen, in their own order. Never more than one for `One`.
+    pub chosen: Vec<u64> = []
+}
+
+@derive(Eq, Hash, Show)
+pub struct Form {
+    /// Never changes in number once open.
+    pub fields: Vec<Field>
+    /// The field being answered.
+    pub at: u64 = 0
+    /// The highlighted pick of that field.
+    pub cursor: u64 = 0
+}
+
+/// Why an answer isn't one yet.
+@derive(Copy, Eq, Hash, Show)
+pub enum Missing { Answer, Number, WholeNumber }
+
+pub fn Missing.message(m: Missing) -> str {
+    match m {
+        .Answer => "This one needs an answer"
+        .Number => "Enter a number"
+        .WholeNumber => "Enter a whole number"
+    }
+}
+
+/// Reads the flat schemas harnesses ask with. `None` for a shape a form can't show; such a question is answered as JSON.
+pub fn Form.parse(schema: str) -> Option<Form> {
+    let doc = std.json.Doc.parse(schema) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let required = if root.get("required") is .Some(names) { strings(names) } else { [] }
+    let fields: Vec<Field> = []
+    let .Some(properties) = root.get("properties") else { return .Some(Form { fields }) }
+    let each = properties.fields()
+    while each.next(properties) is .Some(property) {
+        let key = property.key_str()
+        let node = property.value
+        let (kind, picks) = field_kind(node)?
+        let field = Field { title: said(node, "title") ?? key.clone(), hint: said(node, "description") ?? "", required: required.contains(key), kind, picks, key }
+        if node.get("default") is .Some(value) { field.preset(value) }
+        fields.push(field)
+    }
+    let form = Form { fields }
+    form.go(0)
+    .Some(form)
+}
+
+/// A form with one field to pick from, for a question that is only that.
+pub fn Form.choose(title: str, move picks: Vec<Pick>) -> Form {
+    Form { fields: [Field { key: "", title: title.clone(), required: true, kind: .One, picks }] }
+}
+
+priv fn said(node: std.json.DocNode, key: str) -> Option<str> { node.get(key)?.as_str() }
+
+priv fn strings(list: std.json.DocNode) -> Vec<str> {
+    let all: Vec<str> = []
+    let each = list.elems()
+    while each.next(list) is .Some(item) { if item.as_str() is .Some(text) { all.push(text) } }
+    all
+}
+
+priv fn field_kind(node: std.json.DocNode) -> Option<(FieldKind, Vec<Pick>)> {
+    if picks_of(node) is .Some(picks) { return .Some((.One, picks.clone())) }
+    match said(node, "type") ?? "" {
+        "string" => .Some((.Text, []))
+        "number" => .Some((.Number { whole: false }, []))
+        "integer" => .Some((.Number { whole: true }, []))
+        "boolean" => .Some((.One, [Pick { json: "true", name: "Yes" }, Pick { json: "false", name: "No" }]))
+        "array" => .Some((.Many, picks_of(node.get("items")?)?))
+        _ => .None
+    }
+}
+
+/// `enum`, with `enumNames` beside it, or `oneOf` and `anyOf` lists of titled constants.
+priv fn picks_of(node: std.json.DocNode) -> Option<Vec<Pick>> {
+    let picks: Vec<Pick> = []
+    if node.get("enum") is .Some(values) {
+        let names = if node.get("enumNames") is .Some(list) { strings(list) } else { [] }
+        for value in strings(values) {
+            let name = if picks.len() < names.len() { names[picks.len()].clone() } else { value.clone() }
+            picks.push(Pick { json: std.json.encode(value), name })
+        }
+    } else {
+        let list = node.get("oneOf") ?? node.get("anyOf")?
+        let each = list.elems()
+        while each.next(list) is .Some(item) {
+            let value = said(item, "const")?
+            picks.push(Pick { json: std.json.encode(value), name: said(item, "title") ?? value, hint: said(item, "description") ?? "" })
+        }
+    }
+    if picks.is_empty() { .None } else { .Some(picks) }
+}
+
+priv fn Field.preset(mut f: Field, value: std.json.DocNode) {
+    let wanted: Vec<str> = if value.is_array() { [std.json.encode(text) for text in strings(value)] }
+        else if value.as_str() is .Some(text) { f.text = text.clone(); [std.json.encode(text)] }
+        else if value.as_bool() is .Some(yes) { [if yes { "true" } else { "false" }] }
+        else if value.as_i64() is .Some(n) { f.text = "$n"; [] }
+        else if value.as_f64() is .Some(n) { f.text = "$n"; [] }
+        else { [] }
+    let chosen: Vec<u64> = []
+    for i in 0..f.picks.len() { if wanted.contains(f.picks[i].json) { chosen.push(i) } }
+    f.chosen = chosen
+}
+
+/// The field's answer as JSON, or `None` when it was left out.
+priv fn Field.answer(f: Field) -> Option<str> fails { Missing } {
+    let typed = std.text.trim(f.text)
+    let given: Option<str> = match f.kind {
+        .One => if f.chosen.is_empty() { .None } else { .Some(f.picks[f.chosen[0]].json.clone()) }
+        .Many => if f.chosen.is_empty() { .None } else { .Some("[${std.text.join([f.picks[i].json.clone() for i in f.chosen], ",")}]") }
+        _ if typed.is_empty() => .None
+        .Text => .Some(std.json.encode(f.text))
+        .Number { whole } => {
+            let wrong = if whole { Missing.WholeNumber } else { Missing.Number }
+            let doc = std.json.Doc.parse(typed) catch { std.json.Bad { .. } => fail wrong }
+            if !doc.root().is_number() || whole && doc.root().as_i64() is .None { fail wrong }
+            .Some(typed)
+        }
+    }
+    if given is .None && f.required { fail .Answer }
+    given
+}
+
+/// Moves to a field and highlights what is chosen there.
+pub fn Form.go(mut f: Form, at: u64) {
+    if at >= f.fields.len() { return }
+    f.at = at
+    f.cursor = if f.fields[at].chosen.is_empty() { 0 } else { f.fields[at].chosen[0] }
+}
+
+/// Moves the highlight, around the ends.
+pub fn Form.move_cursor(mut f: Form, up: bool) {
+    if f.at >= f.fields.len() { return }
+    let n = f.fields[f.at].picks.len()
+    if n > 0 { f.cursor = (f.cursor + if up { n - 1 } else { 1 }) % n }
+}
+
+/// Chooses the highlighted pick, or takes it back where several can be chosen.
+pub fn Form.toggle(mut f: Form) {
+    if f.at >= f.fields.len() || f.cursor >= f.fields[f.at].picks.len() { return }
+    let cursor = f.cursor
+    if f.fields[f.at].kind is .Many {
+        let was = f.fields[f.at].chosen.contains(cursor)
+        let kept = [i for i in f.fields[f.at].chosen if i != cursor]
+        if !was { kept.push(cursor) }
+        kept.sort()
+        f.fields[f.at].chosen = kept
+    } else { f.fields[f.at].chosen = [cursor] }
+}
+
+/// Accepts the current field and moves on. The whole answer as JSON once the last field is done and nothing is missing.
+pub fn Form.next(mut f: Form) -> Option<str> fails { Missing } {
+    if f.at < f.fields.len() {
+        if f.fields[f.at].kind is .One { f.toggle() }
+        let _ = f.fields[f.at].answer()?
+        if f.at + 1 < f.fields.len() {
+            f.go(f.at + 1)
+            return .None
+        }
+    }
+    let parts: Vec<str> = []
+    for i in 0..f.fields.len() {
+        let given = f.fields[i].answer() catch { missing => {
+            f.go(i)
+            fail missing
+        } }
+        if given is .Some(json) { parts.push("${std.json.encode(f.fields[i].key)}:$json") }
+    }
+    .Some("{${std.text.join(parts, ",")}}")
+}

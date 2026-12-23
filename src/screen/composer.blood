@@ -81,17 +81,15 @@ fn Screen.recall(mut s: Screen, older: bool) {
     }
 }
 
-/// Draws the prompt over `height` rows of at most `width` cells, keeping the caret in view.
-fn composer(mut s: Screen, mut v: tui.View<Msg>, wrapped: Wrapped, height: u64, hint: str) {
-    let empty = s.editor.is_empty()
+/// Draws editable text over `height` rows, keeping the caret in view. `top` is the first row shown.
+fn text_box(mut v: tui.View<Msg>, key: str, text: str, wrapped: Wrapped, height: u64, mut top: u64, hint: str) {
     let highest = std.u64.saturating_sub(wrapped.rows.len(), height)
     let lowest = std.u64.saturating_sub(wrapped.row + 1, height)
-    s.composer_top = std.num.min(std.num.min(std.num.max(s.composer_top, lowest), wrapped.row), highest)
-    let text = s.editor.text()
+    top = std.num.min(std.num.min(std.num.max(top, lowest), wrapped.row), highest)
     let shown = std.text.join([text[r.start..r.end].clone() for r in wrapped.rows], "\n")
-    v.input_box("prompt", if empty { hint } else { shown }, tui.InputOptions {
+    v.input_box(key, if text.is_empty() { hint } else { shown }, tui.InputOptions {
         height: cells(height), foreground: color(TEXT), background: color(FIELD), placeholder_color: color(DIM),
-        cursor_col: wrapped.col.to_u32(), cursor_row: wrapped.row.to_u32(), scroll_y: s.composer_top.to_u32(),
-        multiline: true, is_placeholder: empty,
+        cursor_col: wrapped.col.to_u32(), cursor_row: wrapped.row.to_u32(), scroll_y: top.to_u32(),
+        multiline: true, is_placeholder: text.is_empty(),
     })
 }

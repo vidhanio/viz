@@ -8,6 +8,8 @@ enum Msg {
     Pick(viz.types.ThreadId)
     New
     Select(u64)
+    /// A click on something to pick in a question.
+    Choose(u64)
 }
 
 pub fn open(socket: str, dir: str) -> u8

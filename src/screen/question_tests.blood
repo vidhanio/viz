@@ -1,0 +1,60 @@
+namespace viz.screen
+
+priv const SCHEMA: str = r#"{"required":["store","name"],"properties":{
+  "store":{"type":"string","title":"Which database?","oneOf":[{"const":"lite","title":"SQLite","description":"One file"},{"const":"pg","title":"Postgres"}]},
+  "name":{"type":"string","title":"What name?"}}}"#
+
+priv fn hit(mut s: Screen, code: u32) -> Effect { s.key(.Key { code, mods: 0, kind: terminal.KEY_PRESS }, []) }
+
+/// A screen whose thread just asked something, with a draft already in the prompt.
+priv fn asked(kind: viz.protocol.QuestionKind) -> Screen {
+    let s = Screen { dir: "/sample" }
+    let thread = viz.types.ThreadId.new(3)
+    let _ = s.pick(thread)
+    s.editor.set_text("my draft")
+    let _ = s.receive(.Update(.Questions { thread, questions: [viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Setup?", kind: kind.clone() }] }))
+    s
+}
+
+priv fn answered(effect: Effect) -> Option<str> { if effect is .Ask(.Answer { answer, .. }) { answer.clone() } else { .None } }
+
+test "screen question walks a form with the keyboard and keeps the draft" {
+    let s = asked(.Form { schema: SCHEMA })
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("Which database?") && app.contains("1 of 2") && app.contains("Postgres") && app.contains("One file")
+    let _ = hit(mut s, '2')
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("What name?") && app.contains("2 of 2")
+    let _ = hit(mut s, terminal.KEY_ENTER)
+    assert s.notice == "This one needs an answer"
+    let typed: Vec<u32> = ['a', '1', ' ', 'b']
+    for c in typed { let _ = hit(mut s, c) }
+    let sent = hit(mut s, terminal.KEY_ENTER)
+    assert answered(sent) == .Some(r#"{"store":"pg","name":"a1 b"}"#)
+    if sent is .Ask(request) { let _ = s.accept(request, .Done) }
+    let _ = s.receive(.Update(.Questions { thread: viz.types.ThreadId.new(3), questions: [] }))
+    assert s.asking is .None && s.editor.text() == "my draft"
+}
+
+test "screen question answers a bare choice with its id, by key or click" {
+    let choices: Vec<acp.Choice> = [acp.Choice { id: acp.ChoiceId.new("t"), name: "Tea" }, acp.Choice { id: acp.ChoiceId.new("c"), name: "Coffee" }]
+    let s = asked(.Choice { choices })
+    let _ = hit(mut s, terminal.KEY_DOWN)
+    assert answered(hit(mut s, terminal.KEY_ENTER)) == .Some("c")
+    assert answered(s.receive(.Choose(0))) == .Some("t")
+    assert hit(mut s, terminal.KEY_ESCAPE) is .Ask(.Answer { answer: .None, .. })
+}
+
+test "screen question fits every size, and one it can't show is still answered as JSON" {
+    let s = asked(.Form { schema: SCHEMA })
+    let app = tui.TestApp.new<Msg>(80, 24)
+    for (w, h) in [(28u16, 8u16), (28, 40), (54, 9), (140, 12)] {
+        app.resize(w, h)
+        let _ = app.draw() { v => draw(mut s, mut v) }
+        assert app.contains("SQLite") || h < 12
+    }
+    let odd = asked(.Form { schema: r#"{"properties":{"x":{"type":"object"}}}"# })
+    odd.editor.set_text("{}")
+    assert odd.asking is .None && answered(hit(mut odd, terminal.KEY_ENTER)) == .Some("{}")
+}

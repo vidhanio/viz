@@ -1,0 +1,179 @@
+/// The question being answered. It takes the prompt's place, and the draft waits underneath.
+namespace viz.screen
+
+struct Asking {
+    thread: viz.types.ThreadId
+    question: viz.types.QuestionId
+    form: viz.session.Form
+    /// A bare choice is answered with its id, a form with JSON.
+    bare: bool
+    editor: tui.TextInputState
+}
+
+/// Opens the first question, unless it is open already. One no form can show is left to the prompt.
+fn Screen.sync_question(mut s: Screen) {
+    let .Some(thread) = s.model.active else { s.asking = .None; return }
+    if s.model.questions.is_empty() { s.asking = .None; return }
+    let q = s.model.questions[0]
+    if s.asking is .Some(open) && open.thread == thread && open.question == q.id { return }
+    let form: Option<viz.session.Form> = match q.kind {
+        .Choice { choices } if choices.is_empty() => .None
+        .Choice { choices } => .Some(viz.session.Form.choose("", [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices]))
+        .Form { schema } => viz.session.Form.parse(schema)
+    }
+    let bare = q.kind is .Choice { .. }
+    let question = q.id
+    s.asking = match form {
+        .Some(form) => .Some(Asking { thread, question, bare, editor: editor_for(form), form: form.clone() })
+        .None => .None
+    }
+}
+
+priv fn editor_for(form: viz.session.Form) -> tui.TextInputState {
+    tui.TextInputState.multiline().with_text(if form.at < form.fields.len() { form.fields[form.at].text.clone() } else { "" })
+}
+
+priv fn Asking.typing(a: Asking) -> bool {
+    a.form.at < a.form.fields.len() && a.form.fields[a.form.at].kind is .Text | .Number { .. }
+}
+
+priv fn Asking.go(mut a: Asking, at: u64) {
+    a.form.go(at)
+    a.editor = editor_for(a.form)
+}
+
+priv fn Asking.typed(mut a: Asking) { if a.typing() { a.form.fields[a.form.at].text = a.editor.text() } }
+
+/// Accepts the field, and sends the answer after the last one.
+priv fn Asking.accept(mut a: Asking) -> Effect fails { viz.session.Missing } {
+    let done = a.form.next() catch { missing => { a.editor = editor_for(a.form); fail missing } }
+    a.editor = editor_for(a.form)
+    let .Some(json) = done else { return .Draw }
+    let answer = if a.bare { a.form.fields[0].picks[a.form.fields[0].chosen[0]].json.clone() } else { json }
+    .Ask(.Answer { thread: a.thread, question: a.question, answer: .Some(answer) })
+}
+
+/// Picks by position, as a click or a digit does. A single choice needs no Enter after it.
+priv fn Asking.pick(mut a: Asking, at: u64) -> Effect fails { viz.session.Missing } {
+    if a.form.at >= a.form.fields.len() || at >= a.form.fields[a.form.at].picks.len() { return .None }
+    a.form.cursor = at
+    if a.form.fields[a.form.at].kind is .One { return a.accept()? }
+    a.form.toggle()
+    .Draw
+}
+
+priv fn Asking.press(mut a: Asking, code: u32, mods: u8, kind: u8) -> Effect fails { viz.session.Missing } {
+    let count = a.form.fields.len()
+    if code == terminal.KEY_ESCAPE { return .Ask(.Answer { thread: a.thread, question: a.question, answer: .None }) }
+    if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 { return a.accept()? }
+    if code == terminal.KEY_TAB && count > 0 {
+        a.go((a.form.at + if (mods & terminal.MOD_SHIFT) != 0 { count - 1 } else { 1 }) % count)
+        return .Draw
+    }
+    if a.typing() {
+        let _ = a.editor.handle_key(tui.KeyEvent { code, mods, kind })
+        a.typed()
+        return .Draw
+    }
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN { a.form.move_cursor(code == terminal.KEY_UP); return .Draw }
+    if code == ' ' && count > 0 && a.form.fields[a.form.at].kind is .Many { a.form.toggle(); return .Draw }
+    if code >= '1' && code <= '9' { return a.pick((code - '1').to_u64())? }
+    .None
+}
+
+/// What a person did to the open question.
+@derive(Eq, Show)
+enum Answering { Press { code: u32, mods: u8, kind: u8 }, Pick(u64), Paste(str) }
+
+priv fn Asking.take(mut a: Asking, did: Answering) -> Effect fails { viz.session.Missing } {
+    match did {
+        .Press { code, mods, kind } => a.press(code, mods, kind)?
+        .Pick(at) => a.pick(at)?
+        .Paste(text) => {
+            if a.typing() { let _ = a.editor.paste(text); a.typed() }
+            .Draw
+        }
+    }
+}
+
+/// Passes what a person did to the open question, and shows what is still missing.
+fn Screen.answer(mut s: Screen, did: Answering) -> Effect {
+    let .Some(open) = std.mem.take(mut s.asking) else { return .None }
+    let effect: Effect = open.take(did) catch { missing => { s.notice = missing.message(); .Draw } }
+    s.asking = .Some(open)
+    effect
+}
+
+/// How many rows the question wants above its footer.
+fn Asking.height(a: Asking, width: u64) -> u64 {
+    if a.form.at >= a.form.fields.len() { return 1 }
+    let field = a.form.fields[a.form.at]
+    let body = if a.typing() { wrap(field.text, 0, width).rows.len() } else { field.picks.len() + hint_rows(field, width) }
+    a.head() + body
+}
+
+/// Rows for the title, the hint and the blank under them.
+priv fn Asking.head(a: Asking) -> u64 {
+    let field = a.form.fields[a.form.at]
+    let rows = (if field.title.is_empty() { 0u64 } else { 1 }) + if field.hint.is_empty() { 0u64 } else { 1 }
+    if rows > 0 { rows + 1 } else { 0 }
+}
+
+/// Rows kept for the highlighted pick's hint, enough for the longest so that moving never shifts the prompt.
+priv fn hint_rows(field: viz.session.Field, width: u64) -> u64 {
+    let most = 0u64
+    for p in field.picks { if !p.hint.is_empty() { most = std.num.max(most, wrap(p.hint, 0, hint_width(width)).rows.len()) } }
+    std.num.min(most, 3)
+}
+
+priv fn hint_width(width: u64) -> u64 { std.u64.saturating_sub(width, 5) }
+
+/// What the keys do here.
+fn Asking.keys(a: Asking) -> str {
+    let last = a.form.at + 1 >= a.form.fields.len()
+    let enter = if last { "enter send" } else { "enter next" }
+    if a.form.fields.is_empty() || a.typing() { return "$enter   esc decline" }
+    if a.form.fields[a.form.at].kind is .Many { "space pick   $enter   esc decline" } else { "↑↓ $enter   esc decline" }
+}
+
+/// Draws the current field over `height` rows of `width` cells.
+fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u64) {
+    if a.form.at >= a.form.fields.len() { label(mut v, "Go ahead?"); return }
+    let head = a.head()
+    let field = a.form.fields[a.form.at]
+    if head > 0 {
+        if !field.title.is_empty() {
+            v.row(width: .Fill, height: cells(1)) { v =>
+                label(mut v, field.title, TEXT, true)
+                if a.form.fields.len() > 1 { v.text("${a.form.at + 1} of ${a.form.fields.len()}", foreground: color(DIM)) }
+            }
+        }
+        if !field.hint.is_empty() { label(mut v, field.hint, SOFT) }
+        blank(mut v)
+    }
+    let rows = std.num.max(1u64, std.u64.saturating_sub(height, head))
+    if a.typing() {
+        let wrapped = wrap(field.text, a.editor.caret(), width, v.width_method)
+        let hint = if field.kind is .Text { "Type an answer" } else { "Type a number" }
+        text_box(mut v, "answer", field.text, wrapped, rows, mut top, if field.required { hint } else { "$hint, or leave it empty" })
+        return
+    }
+    let extra = std.num.min(hint_rows(field, width), rows - 1)
+    let shown = std.num.min(field.picks.len(), rows - extra)
+    let start = window(a.form.cursor, field.picks.len(), shown)
+    for i in start..start + shown {
+        let here = i == a.form.cursor
+        let box = match field.kind { .Many => if field.chosen.contains(i) { "[✓] " } else { "[ ] " }, _ => "" }
+        v.row_keyed("pick-$i", width: .Fill, height: cells(1), background: color(if here { SELECTED } else { FIELD }), hover_background: color(SELECTED)) { v =>
+            v.text(if here { "› " } else { "  " }, foreground: color(ACCENT))
+            v.text("${i + 1}  $box", foreground: color(if field.chosen.contains(i) { GREEN } else { DIM }))
+            label(mut v, field.picks[i].name, if here { ACCENT } else { TEXT }, here)
+        }
+        v.on_click(.Choose(i))
+        if here && extra > 0 && !field.picks[i].hint.is_empty() {
+            v.col(width: .Fill, height: .Hug, max_height: extra.to_u16(), padding: tui.Insets { left: 5 }, clip: true) { v =>
+                v.text_untrusted(field.picks[i].hint, width: .Fill, wrap: true, foreground: color(SOFT))
+            }
+        }
+    }
+}

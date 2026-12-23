@@ -54,7 +54,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Steer a working agent | Enter |
 | Move by visible row, recall earlier prompts | ↑ ↓ |
 | Stop, interrupt with a new prompt | Ctrl+X, `/interrupt prompt` |
-| Answer a question | Send the choice ID or JSON, or use `/decline` |
+| Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
 | Rename, search saved conversations | `/rename title`, `/search words` |
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc |
 | Toggle agents, session, thinking and links | Ctrl+B, Ctrl+R, `/details` |

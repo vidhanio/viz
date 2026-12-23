@@ -93,6 +93,7 @@ fn Screen.measure(mut s: Screen, width: u64) {
     }
     for q in s.model.questions {
         t.write(q.text, .Question)
+        if s.asking is .Some { continue }
         match q.kind {
             .Choice { choices } => for c in choices { t.write("${c.id.as_str()}  ·  ${c.name}", .Body) }
             .Form { schema } => t.write(schema, .Aside)

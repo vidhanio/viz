@@ -159,7 +159,9 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
     }
     if !s.info_only && ev is .Paste { span } {
         let off = span.off.to_u64()
-        let _ = s.editor.paste(std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()]))
+        let text = std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()])
+        if s.mode == .Write && s.asking is .Some { return s.answer(.Paste(text)) }
+        let _ = s.editor.paste(text)
         s.cursor = 0
         return .Draw
     }
@@ -181,6 +183,9 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
     if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { return s.run_command(.Stop, "") }
     if tui.matches_chord(tui.chord('b', terminal.MOD_CTRL), ev) { return s.run_command(.Tree, "") }
     if tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) { return s.run_command(.Info, "") }
+    if s.mode == .Write && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
+        return s.answer(.Press { code, mods, kind })
+    }
     if code == terminal.KEY_ESCAPE {
         if s.mode != .Write { s.dismiss() }
         else if s.editor.text().starts_with("/") { s.editor.clear() }

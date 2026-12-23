@@ -86,7 +86,9 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     s.wrap_width = width - 5
     s.width_method = v.width_method
     let wrapped = wrap(s.editor.text(), s.editor.caret(), s.wrap_width, s.width_method)
-    let lines = std.num.min(wrapped.rows.len(), std.num.min(std.num.max(5u64, height / 3), height - 4))
+    let answering = s.mode == .Write && s.asking is .Some
+    let lines = if answering && s.asking is .Some(open) { std.num.min(open.height(s.wrap_width), std.num.min(std.num.max(5u64, height / 2), height - 4)) }
+        else { std.num.min(wrapped.rows.len(), std.num.min(std.num.max(5u64, height / 3), height - 4)) }
     let margin = if height >= 20 { 1u64 } else { 0u64 }
     let space = height - lines - 4 - margin * 2
     let n = std.num.min(7u64, std.num.min(items.len(), space))
@@ -142,14 +144,16 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
     let busy = s.busy()
     v.col(width: .Fill, height: cells(lines + 3 + margin), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: color(FIELD)) { v =>
-        composer(mut s, mut v, wrapped, lines, hint)
+        if answering && s.asking is .Some(open) {
+            v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top) }
+        } else { text_box(mut v, "prompt", s.editor.text(), wrapped, lines, mut s.composer_top, hint) }
         blank(mut v)
         v.row(width: .Fill, height: cells(1)) { v =>
             label(mut v, agent, ACCENT, true)
             let status = if s.offline { "Offline" } else if s.mode is .Argument { "enter confirm   esc back" }
                 else if s.mode != .Write && items.is_empty() { "No matches   esc back" }
                 else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
-                else if !s.model.questions.is_empty() { "Needs answer" } else if busy { "● Working   ctrl+x stop" }
+                else if s.asking is .Some(open) { open.keys() } else if !s.model.questions.is_empty() { "Needs answer" } else if busy { "● Working   ctrl+x stop" }
                 else if s.scroll > 0 { "↓ Latest   esc" } else { "enter send" }
             v.text(status, foreground: color(if busy { BLUE } else { DIM }))
         }

@@ -99,6 +99,9 @@ once  "a form refuses what isn't JSON"           "viz: a form's answer is a JSON
 check "or when the turn ends"                    has "^> ask$" cat "$dir/answered"
 once  "an answered turn completes"               completed statuses "$d"
 
+e=$(create); send "$e" choose >/dev/null
+once  "a permission is granted without asking"   completed statuses "$e"
+
 k=$("$viz" threads | awk -F'\t' '$4 == "keeper" {print $1}')
 check "a bot has a thread and a home"            has "$viz remind" cat "$dir/bots/keeper/AGENTS.md"
 check "its schedule is planned"                  has "	$k	.* 03:00.*	tidy	tidy up$" "$viz" timers

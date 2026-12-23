@@ -1,0 +1,108 @@
+namespace viz.session
+
+priv const SCHEMA: str = r#"{"type":"object","required":["db","n"],"properties":{
+  "db":{"type":"string","title":"Database","oneOf":[{"const":"pg","title":"Postgres","description":"Shared"},{"const":"lite","title":"SQLite"}]},
+  "with":{"type":"array","items":{"type":"string","enum":["a","b","c"],"enumNames":["A","B","C"]},"default":["c"]},
+  "n":{"type":"integer","description":"How many"},
+  "sure":{"type":"boolean","default":true},
+  "note":{"type":"string"}}}"#
+
+test "a form reads every kind of field and answers with JSON that fits" {
+    let form = Form.parse(SCHEMA) ?? Form { fields: [] }
+    assert [f.key.clone() for f in form.fields] == ["db", "with", "n", "sure", "note"]
+    assert form.fields[0].title == "Database" && form.fields[0].picks[0] == Pick { json: "\"pg\"", name: "Postgres", hint: "Shared" }
+    form.move_cursor(false)
+    assert form.next()? is .None
+    assert form.at == 1 && form.cursor == 2
+    form.move_cursor(false)
+    form.toggle()
+    assert form.next()? is .None
+    form.fields[2].text = "4.5"
+    assert (try form.next()).err() == .Some(.WholeNumber)
+    form.fields[2].text = " 4 "
+    assert form.next()? is .None
+    assert form.next()? is .None
+    assert form.next()? == .Some(r#"{"db":"lite","with":["a","c"],"n":4,"sure":true}"#)
+}
+
+test "a schema a form can't show is left to JSON" {
+    assert Form.parse(r#"{"properties":{"x":{"type":"object"}}}"#) is .None
+    assert Form.parse("nonsense") is .None
+    let empty = Form.parse(r#"{"type":"object"}"#) ?? Form { fields: [Field { key: "", title: "", kind: .Text }] }
+    assert empty.next()? == .Some("{}")
+}
+
+test "typed text survives as JSON" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let text = "x"
+        for _ in 0..t.uint_span(0, 12) { text.push(["\"", "\\", "\n", "é", "{", " "][t.pick(6)]) }
+        let form = Form { fields: [Field { key: "k\"", title: "", kind: .Text, text: text.clone() }] }
+        let sent = (try form.next()).ok() ?? .None
+        let doc = std.json.Doc.parse(sent ?? "") catch { std.json.Bad { .. } => return false }
+        if doc.root().get("k\"") is .Some(value) { value.as_str() == .Some(text) } else { false }
+    }
+}
+
+/// A person at a form: what they could do, and whether an answer went out.
+@derive(Eq, Hash, Show)
+priv struct Asked { form: Form, sent: Option<str> }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Did { Up, Down, Toggle, Back, Type, Next }
+
+/// `careless` plants a bug: the last field sends the form without looking at the others.
+@derive(Copy)
+priv struct Person { careless: bool }
+
+impl verify.Model<Asked, Did> for Person {
+    fn init(_m: Person, mut out: Vec<Asked>) {
+        let picks: Vec<Pick> = [Pick { json: "1", name: "" }, Pick { json: "2", name: "" }]
+        out.push(Asked { sent: .None, form: Form { fields: [
+            Field { key: "many", title: "", required: true, kind: .Many, picks: picks.clone() },
+            Field { key: "one", title: "", kind: .One, picks: picks.clone() },
+            Field { key: "text", title: "", required: true, kind: .Text },
+        ] } })
+    }
+    fn actions(_m: Person, s: Asked, mut out: Vec<Did>) {
+        if s.sent is .None { for did in [Did.Up, .Down, .Toggle, .Back, .Type, .Next] { out.push(did) } }
+    }
+    fn step(m: Person, s: Asked, did: Did) -> Option<Asked> {
+        let next = s.clone()
+        let at = next.form.at
+        match did {
+            .Up => next.form.move_cursor(true)
+            .Down => next.form.move_cursor(false)
+            .Toggle => next.form.toggle()
+            // Tab moves freely, past what isn't answered.
+            .Back => next.form.go((at + 1) % 3)
+            .Type => next.form.fields[at].text = "t"
+            .Next => {
+                if m.careless && at == 2 { next.sent = .Some("{}") }
+                else { next.sent = (try next.form.next()).ok() ?? .None }
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Person, s: Asked, mut broken: Vec<verify.FailureId>) {
+        let fields = s.form.fields
+        let rules: Vec<(str, bool)> = [
+            ("the form points at a field", s.form.at < fields.len()),
+            ("the highlight is on a pick", s.form.cursor < std.num.max(1u64, fields[s.form.at].picks.len())),
+            ("a single choice stays single", fields[1].chosen.len() <= 1),
+            ("nothing required is missing from what was sent", s.sent is .None || !fields[0].chosen.is_empty() && !fields[2].text.is_empty()),
+        ]
+        for (rule, holds) in rules {
+            if !holds { broken.push(verify.FailureId.invariant("state", .Custom(rule.clone()))) }
+        }
+    }
+}
+
+impl verify.Named<Did> for Person { fn action_name(_m: Person, did: Did) -> str { "$did" } }
+
+test "no way through a form sends an answer that isn't whole" {
+    verify.spec<Person, Asked, Did>(Person { careless: false }).try_explore(.{ name: "form" }).verdict.assert_proved()
+}
+
+test "the check notices a form sent with something missing" {
+    verify.spec<Person, Asked, Did>(Person { careless: true }).try_explore(.{ name: "form" }).verdict.assert_violated()
+}
