@@ -17,10 +17,10 @@ service Desk {
     /// Waits for a turn to run. `None` once the daemon is closing.
     fn next_turn() -> Option<viz.workspace.Start>
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command>
-    fn heard(turn: viz.types.TurnId, event: acp.Event) fails { sql.Error }
-    fn settled(turn: viz.types.TurnId, settings: Vec<viz.settings.Setting>) fails { sql.Error }
-    fn changed(turn: viz.types.TurnId, tool: Option<acp.ToolCallId>, change: viz.change.Change) fails { sql.Error }
-    fn ended(turn: viz.types.TurnId, end: viz.store.End) fails { sql.Error }
+    /// `change` is what the step did to files.
+    fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error }
+    /// `change` is what happened to files after the last step.
+    fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error }
     fn close()
 }
 
@@ -48,7 +48,7 @@ layer OpenDesk(
     config: viz.config.Config, bots: Vec<viz.types.ThreadId>, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
     notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
-    needs { sql.Db, std.sys.Clock, http.SseHub, viz.workspace.Places }
+    needs { sql.Db, std.sys.Clock, http.SseHub, viz.git.Git }
 {
     let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config, zone)
     let starts: std.sync.Channel<viz.workspace.Start> = new_starts()
@@ -92,17 +92,12 @@ layer OpenDesk(
             s.workspace.take_commands(turn)
         }
     }
-    fn heard(turn: viz.types.TurnId, event: acp.Event) fails { sql.Error } {
-        state.with_mutex { mut s => s.workspace.heard(turn, event)? }
+    fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error } {
+        state.with_mutex { mut s => s.workspace.follow(turn, step, change)? }
     }
-    fn settled(turn: viz.types.TurnId, settings: Vec<viz.settings.Setting>) fails { sql.Error } {
-        state.with_mutex { mut s => s.workspace.settled(turn, settings)? }
-    }
-    fn changed(turn: viz.types.TurnId, tool: Option<acp.ToolCallId>, change: viz.change.Change) fails { sql.Error } {
-        state.with_mutex { mut s => s.workspace.changed(turn, tool, change)? }
-    }
-    fn ended(turn: viz.types.TurnId, end: viz.store.End) fails { sql.Error } {
+    fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s =>
+            if change is .Some(done) { s.workspace.changed(turn, .None, done)? }
             s.workspace.ended(turn, end, now())?
             s.pass_on(config, mail, starts, server)
         }

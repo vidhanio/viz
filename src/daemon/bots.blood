@@ -22,7 +22,7 @@ This directory is yours. Keep notes here on people and things worth remembering;
 }
 
 /// Gives every bot in the config its directory, thread and timers. Returns their threads, in the config's order.
-priv fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.TimeZone) -> Vec<viz.types.ThreadId>
+fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.TimeZone) -> Vec<viz.types.ThreadId>
     needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError }
 {
     let threads: Vec<viz.types.ThreadId> = []

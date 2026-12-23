@@ -27,7 +27,7 @@ priv const PINNED: [str; 9] = [
 ]
 
 /// Starts following the checkout around `dir`. `None` outside Git, and for a home folder or `/`, which hold far more than work.
-pub fn watch(dir: str, thread: viz.types.ThreadId) -> Option<Watch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn watch(dir: str, thread: viz.types.ThreadId) -> Option<Watch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let output = try {
         run_git(dir, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "viz"])?
     } catch {
@@ -43,7 +43,7 @@ pub fn watch(dir: str, thread: viz.types.ThreadId) -> Option<Watch> needs { std.
 }
 
 /// Takes a snapshot. Git remembers which files it has read, so only what changed since the last one costs anything.
-pub fn Watch.take(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.take(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     try { w.capture()? } catch {
         // A killed Git leaves a lock or half an index behind. The index is only a cache, so start it again.
         Error.Git { .. } => {
@@ -85,7 +85,7 @@ priv fn Watch.seed(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
 }
 
 /// What changed from one snapshot to another.
-pub fn Watch.compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change
+fn Watch.compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change
     needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
 {
     if from == to { return viz.change.Change { files: [], patch: "" } }
@@ -108,7 +108,7 @@ priv fn Watch.diff(w: Watch, args: Vec<str>) -> str needs { std.sys.Env, std.sys
 }
 
 /// Keeps a snapshot as the start or end of a turn.
-pub fn Watch.keep(w: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree)
+fn Watch.keep(w: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree)
     needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
 {
     let _ = w.git(["update-ref", ref_name(w.thread, turn, edge), tree.id.clone()])?

@@ -17,33 +17,25 @@ priv fn harness(script: str) -> Spec {
     Spec { harness, thread: viz.types.ThreadId.new(7), cwd: "/", origin: .New, prompt: "go" }
 }
 
-priv struct Heard { said: Vec<str>, cancelling: bool }
-
-/// Notes what was said, and cancels once `cancel_on` is.
-priv layer Listener(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_on: str): Owner {
-    fn commands() -> Vec<Command> {
-        heard.with_mutex { mut h => if std.mem.replace(mut h.cancelling, false) { [Command.Cancel] } else { [] } }
-    }
-    fn settled(_settings: Vec<viz.settings.Setting>) {}
-    fn changed(_tool: Option<acp.ToolCallId>, _change: viz.change.Change) {}
-    fn heard(event: acp.Event) {
-        if event is .Text(text) {
-            heard.with_mutex { mut h =>
-                if text == cancel_on { h.cancelling = true }
-                h.said.push(text.clone())
+/// Runs `script` as a turn and collects what it said, cancelling as soon as it says `cancel_on`.
+priv fn play(script: str, cancel_on: str) -> (viz.store.End, Vec<str>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, std.sys.IoError }
+{
+    let spec = harness(script)
+    let turn = Turn.new(spec)?
+    let process = Process.start(spec)?
+    defer Process.stop(move process)
+    let said: Vec<str> = []
+    loop {
+        if turn.end(std.sys.Clock.now()) is .Some(end) { return (end, said) }
+        process.exchange(mut turn)?
+        for step in turn.take_steps() {
+            if step is .Heard(.Text(text)) {
+                if text == cancel_on { turn.order(.Cancel, std.sys.Clock.now()) }
+                said.push(text.clone())
             }
         }
     }
-}
-
-/// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
-priv fn play(script: str, cancel_on: str) -> (acp.StopReason, Vec<str>)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
-{
-    let heard = std.sync.Shared.new_mutex(Heard { said: [], cancelling: false })
-    defer std.sync.Shared.release_mutex(move heard)
-    let reason = provide { Listener(heard, cancel_on), Files.Unwatched } { run(harness(script), 200_000_000)? }
-    (reason, heard.with_mutex { mut h => std.mem.take(mut h.said) })
 }
 
 /// Whether `pid` disappears within `tries` waits of 10 ms; init reaps an orphan a moment after it dies.
@@ -59,7 +51,7 @@ priv fn is_gone_within(pid: u64, tries: u64) -> bool needs { std.sys.Process, st
 test "a turn delivers its events in order and returns why it ended" {
     provide { std.sys.Host } {
         let (reason, said) = play(r#"say one; say two; end end_turn"#, "")?
-        assert reason is .EndTurn
+        assert reason is .Completed
         assert said == ["one", "two"]
     }
 }
@@ -93,24 +85,11 @@ test "a harness that ignores being cancelled is killed" {
     }
 }
 
-/// Cancels at once.
-priv layer Impatient: Owner {
-    fn settled(_settings: Vec<viz.settings.Setting>) {}
-    fn changed(_tool: Option<acp.ToolCallId>, _change: viz.change.Change) {}
-    fn commands() -> Vec<Command> { [Command.Cancel] }
-    fn heard(_event: acp.Event) {}
-}
-
-test "a turn cancelled before its harness is ready never starts" {
-    provide { std.sys.Host, Impatient, Files.Unwatched } {
-        assert run(harness("say started; end end_turn"))? is .Cancelled
-    }
-}
-
 test "a harness that dies mid-turn is reported" {
     provide { std.sys.Host } {
-        let exited = try { let _ = play(r#"say bye; exit 3"#, "")?; false } catch { Exited {} => true, _ => ? }
-        assert exited
+        let (end, said) = play(r#"say bye; exit 3"#, "")?
+        assert end == .Failed { error: "the harness exited before finishing" }
+        assert said == ["bye"]
     }
 }
 

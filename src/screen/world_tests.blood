@@ -1,0 +1,65 @@
+namespace viz.screen
+
+/// A terminal that can neither edit nor copy.
+priv layer Unused: Tty {
+    fn edit(_text: str) -> Option<str> { .None }
+    fn copy(_text: str) -> bool { false }
+}
+
+/// Types `text`, key by key, and presses Enter.
+priv fn say(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } {
+    for i in 0..text.len { act(mut s, text.byte(i).to_u32()) }
+    act(mut s, terminal.KEY_ENTER)
+}
+
+priv fn act(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daemon } {
+    let action = s.key(.Key { code, mods, kind: terminal.KEY_PRESS }, [])
+    let _ = dispatch(mut s, action)
+}
+
+/// Shows whatever happens, until nothing more will.
+priv fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
+    let _ = try viz.client.Daemon.listen() { news =>
+        let message: Msg = match news { .Behind => .Refresh, .Changed(update) => .Update(update.clone()) }
+        let action = s.receive(message)
+        let _ = dispatch(mut s, action)
+        true
+    }
+}
+
+priv fn assert_shows(mut s: Screen, words: [str]) needs { std.test.Asserts, std.sys.Stdio } {
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    for word in words { if !app.contains(word) { std.sys.Stdio.eprintln(app.text()) }
+        assert app.contains(word) }
+}
+
+test "screen follows a conversation from the first prompt through an edit, a question and steering" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), Unused, std.sys.SystemStdio,
+    } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "run echo hi > made")
+            watch(mut s)
+            assert_shows(mut s, ["Run a command", "made", "+1 −0", "+ hi"])
+            say(mut s, "ask")
+            watch(mut s)
+            assert_shows(mut s, ["Which colour?"])
+            say(mut s, "teal")
+            watch(mut s)
+            assert_shows(mut s, ["answered:", "teal"])
+            say(mut s, "wait-cancel")
+            watch(mut s)
+            say(mut s, "go left instead")
+            watch(mut s)
+            assert_shows(mut s, ["echo: go left instead"])
+        }
+    }
+}

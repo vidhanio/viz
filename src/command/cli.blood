@@ -1,0 +1,211 @@
+/// What can be typed after `viz`.
+namespace viz.command
+
+/// Keep coding agents running, and talk to them. VIZ_DIR is where viz keeps its database, socket,
+/// worktrees and config.toml. VIZ_CONFIG names another config file.
+@derive(cli.Command)
+pub enum Cli {
+    @cli.Command(help: "Open the terminal workspace")
+    Tui
+    @cli.Command(help: "Serve clients until told to stop")
+    Serve
+    @cli.Command(help: "List threads: id, status, harness and title")
+    Threads
+    @cli.Command(help: "Start a thread in the current directory, and print its id. An agent's threads are its children")
+    New {
+        @cli.Command(value_name: "NAME", help: "The harness to use, instead of the default")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "TEXT", help: "Its name, or enough of it. See viz settings")
+        model: Option<str>
+        @cli.Command(value_name: "TEXT", help: "How hard to think")
+        effort: Option<str>
+        @cli.Command(value_name: "TEXT", help: "The mode to work in")
+        mode: Option<str>
+        @cli.Command(value_name: "BRANCH", help: "Work in a new worktree on BRANCH")
+        branch: Option<str>
+        @cli.Command(positional: true, help: "What to call it")
+        title: str
+    }
+    @cli.Command(help: "Give a thread a prompt")
+    Send {
+        @cli.Command(help: "Stop what it is doing first")
+        interrupt: bool
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, help: "What to ask")
+        prompt: str
+    }
+    @cli.Command(help: "Stop a thread's running turn")
+    Stop {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Change what a thread works with, from its next turn on. Another harness is told what was said so far")
+    Set {
+        @cli.Command(value_name: "NAME", help: "The harness to move to")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "TEXT", help: "Its name, or enough of it. See viz settings")
+        model: Option<str>
+        @cli.Command(value_name: "TEXT", help: "How hard to think")
+        effort: Option<str>
+        @cli.Command(value_name: "TEXT", help: "The mode to work in")
+        mode: Option<str>
+        @cli.Command(value_name: "KEY=VALUE", help: "Anything else viz settings lists")
+        option: Option<str>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "List what a thread, or a harness, lets you choose: setting, current value and choices")
+    Settings {
+        @cli.Command(value_name: "NAME", help: "The harness, instead of the thread's or the default")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: Option<viz.types.ThreadId>
+    }
+    @cli.Command(help: "Wait until a thread's turn ends or it asks a question, then print that turn")
+    Wait {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Answer a thread's question. No answer declines it")
+    Answer {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, help: "The question's number")
+        question: viz.types.QuestionId
+        @cli.Command(positional: true, help: "The id of a choice, or JSON for a form")
+        answer: Option<str>
+    }
+    @cli.Command(help: "Print a thread")
+    Show {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Give a thread a prompt later")
+    Remind {
+        @cli.Command(value_name: "ID", help: "The thread, instead of the one this runs in")
+        thread: Option<viz.types.ThreadId>
+        @cli.Command(positional: true, help: "1h30m, or 2027-01-05 09:00")
+        when: str
+        @cli.Command(positional: true, help: "What to ask it then")
+        prompt: str
+    }
+    @cli.Command(help: "List planned prompts: id, thread, time, name and prompt")
+    Timers
+    @cli.Command(help: "Cancel a planned prompt")
+    Forget {
+        @cli.Command(positional: true, help: "The timer's id")
+        timer: viz.types.TimerId
+    }
+    @cli.Command(help: "Find old turns by their words: thread, time, title and text")
+    Search {
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "Words to look for")
+        words: Vec<str>
+    }
+    @cli.Command(help: "For bots: write to another bot")
+    Message {
+        @cli.Command(positional: true, help: "The bot's name")
+        bot: viz.types.BotName
+        @cli.Command(positional: true, help: "What to say")
+        text: str
+    }
+    @cli.Command(help: "For bots: read, post and react on Discord")
+    Discord { cmd: DiscordCommand }
+    @cli.Command(help: "Print every change as it happens, as JSON")
+    Watch
+}
+
+@derive(cli.Command)
+pub enum DiscordCommand {
+    @cli.Command(help: "Reply to a message")
+    Reply {
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: discord.ChannelId
+        @cli.Command(positional: true, help: "The message's id")
+        message: discord.MessageId
+        @cli.Command(positional: true, help: "What to say")
+        text: str
+    }
+    @cli.Command(help: "Post in a channel")
+    Send {
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: discord.ChannelId
+        @cli.Command(positional: true, help: "What to say")
+        text: str
+    }
+    @cli.Command(help: "React to a message")
+    React {
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: discord.ChannelId
+        @cli.Command(positional: true, help: "The message's id")
+        message: discord.MessageId
+        @cli.Command(positional: true, help: "An emoji, or name:id for one of the server's")
+        emoji: discord.Emoji
+    }
+    @cli.Command(help: "Print a channel's latest messages, oldest first")
+    Read {
+        @cli.Command(value_name: "N", help: "How many, up to 100. 20 unless you say")
+        last: Option<u64>
+        @cli.Command(positional: true, help: "The channel's id")
+        channel: discord.ChannelId
+    }
+}
+
+fn DiscordCommand.action(c: DiscordCommand) -> viz.connector.discord.Action {
+    match c {
+        .Reply { channel, message, text } => .Reply { channel, message, text: text.clone() }
+        .Send { channel, text } => .Send { channel, text: text.clone() }
+        .React { channel, message, emoji } => .React { channel, message, emoji: emoji.clone() }
+        .Read { channel, last } => .Read { channel, last: last ?? 20 }
+    }
+}
+
+/// Where a command was typed.
+pub struct Here {
+    pub dir: str
+    /// The thread whose agent typed it.
+    pub thread: Option<viz.types.ThreadId>
+}
+
+/// What a command asks of the daemon. `None` for those that do more than ask once.
+fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
+    .Some(match c {
+        .Threads => .Threads
+        .New { harness, model, effort, mode, branch, title } => .Create {
+            dir: here.dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent: here.thread, picks: picks(model, effort, mode),
+        }
+        .Send { interrupt, thread, prompt } => .Send { thread, prompt: prompt.clone(), interrupt }
+        .Set { harness, model, effort, mode, option, thread } => {
+            let chosen = picks(model, effort, mode)
+            if option is .Some(text) {
+                let parts = std.text.splitn(text, "=", 2)
+                if parts.len() != 2 { fail Refused { why: "write --option as key=value" } }
+                chosen.push(viz.settings.Pick { key: parts[0].clone(), value: parts[1].clone() })
+            }
+            .Set { thread, harness: harness.clone(), picks: chosen }
+        }
+        .Settings { harness, thread } => .Settings { thread, harness: harness.clone() }
+        .Stop { thread } => .Stop { thread }
+        .Answer { thread, question, answer } => .Answer { thread, question, answer: answer.clone() }
+        .Show { thread } => .Open { thread }
+        .Remind { thread, when, prompt } => .Remind {
+            thread: thread ?? here.thread ?? fail Refused { why: "say which thread with --thread" }, when: when.clone(), prompt: prompt.clone(),
+        }
+        .Timers => .Timers
+        .Forget { timer } => .Forget { timer }
+        .Search { words } => .Search { query: std.text.join(words, " ") }
+        .Message { bot, text } => .Message { thread: here.bot()?, bot: bot.clone(), text: text.clone() }
+        .Discord { cmd } => .Discord { thread: here.bot()?, action: cmd.action() }
+        .Tui | .Serve | .Wait { .. } | .Watch => return .None
+    })
+}
+
+priv fn Here.bot(h: Here) -> viz.types.ThreadId fails { Refused } { h.thread ?? fail Refused { why: "only bots can do this" } }
+
+priv fn picks(model: Option<str>, effort: Option<str>, mode: Option<str>) -> Vec<viz.settings.Pick> {
+    let out: Vec<viz.settings.Pick> = []
+    for (key, value) in [(viz.settings.MODEL, model.clone()), (viz.settings.EFFORT, effort.clone()), (viz.settings.MODE, mode.clone())] {
+        if value is .Some(text) { out.push(viz.settings.Pick { key: key.clone(), value: text.clone() }) }
+    }
+    out
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Drives the real `viz serve` over its socket with curl, against a scripted harness.
+# What only real processes can show: the socket, signals, crashes, and what is left running. Everything else about viz is
+# tested in memory, in src/daemon/memory_tests.blood.
 #   tools/e2e            build, then run every scenario; prints one line per check
 #   BUILT=DIR            use what `tools/build DIR` built
 #   KEEP=1               keep the scratch directory, with the daemon's log and every update
@@ -15,11 +16,8 @@ cat >"$dir/config.toml" <<TOML
 default_harness = "mock"
 [harnesses.mock]
 command = ["$dir/harness"]
-[harnesses.spare]
-command = ["$dir/harness"]
 [bots.keeper]
 harness = "mock"
-schedule = [{ name = "tidy", cron = "0 3 * * *", prompt = "tidy up" }]
 [bots.relay]
 harness = "mock"
 TOML
@@ -37,9 +35,7 @@ create() { ask '{"do":"create","dir":"/tmp","title":"t"}' | jq .thread; }
 send() { ask "$(jq -cn --argjson t "$1" --arg p "$2" --argjson i "${3:-false}" '{do:"send",thread:$t,prompt:$p,interrupt:$i}')" | jq -r .is; }
 open() { ask "{\"do\":\"open\",\"thread\":$1}"; }
 statuses() { open "$1" | jq -r '[.turns[].turn.status] | join(" ")'; }
-text() { open "$1" | jq -r '[.turns[].entries[] | select(.text) | .text] | join("|")'; }
 harnesses() { pgrep -fc "^$dir/harness"; }
-branch_of() { git -C "$(open "$1" | jq -r .thread.cwd)" branch --show-current; }
 within() { # SECONDS COMMAND...: waits until the command succeeds
   local end=$((SECONDS + $1)); shift
   until "$@" 2>/dev/null; do [ $SECONDS -ge $end ] && return 1; sleep 0.05; done
@@ -54,83 +50,27 @@ check() { # NAME COMMAND...
 
 serve || { echo "FAIL  the daemon never answered"; cat "$dir/log"; failed=1; exit 1; }
 listen
-catalog() { ask '{"do":"harnesses"}' | jq -e '(.names | sort) == ["mock", "spare"] and .preferred == "mock"' >/dev/null; }
-context() { open "$1" | jq -e '[.turns[].entries[] | select(.kind=="usage").context.used] == [12800]' >/dev/null; }
-check "only harness names and default" catalog
-sample=$(create)
-send "$sample" preview >/dev/null
-check "saved context report" context "$sample"
+"$viz" watch >"$dir/watched" & sleep 0.1
 a=$(create)
 send "$a" "hello there" >/dev/null
 check "a turn completes"                         is completed statuses "$a"
 check "its harness is gone"                      is 0 harnesses
 send "$a" "wait-cancel" >/dev/null
 check "a second turn runs"                       is "completed running" statuses "$a"
-once  "a busy thread refuses a prompt"           refused send "$a" "me too"
 send "$a" "after" true >/dev/null
 check "interrupting cancels, then runs"          is "completed cancelled completed" statuses "$a"
-check "a resumed session's history isn't repeated" is 0 sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"open\",\"thread\":$a}' http://viz/ask | grep -c 'replayed history'"
-git init -q "$dir/repo"; p=$(ask "{\"do\":\"create\",\"dir\":\"$dir/repo\",\"title\":\"files\"}" | jq .thread)
+git init -q "$dir/repo"; p=$(cd "$dir/repo" && "$viz" new files)
 changes() { open "$1" | jq -c '[.turns[].entries[].changes[]?.files[] | [.path, .added, .removed]]'; }
 send "$p" "run printf '1\n2\n' > made" >/dev/null
 check "a script's edits are seen"                is '[["made",2,0]]' changes "$p"
-send "$p" "run rm made" >/dev/null
-check "and so is what it deletes"                is '[["made",2,0],["made",0,2]]' changes "$p"
-m=$("$viz" new "models")
-"$viz" send "$m" "good morning"
-check "a harness says what it offers"            has $'model\tsmall\tsmall large' "$viz" settings "$m"
-"$viz" set "$m" --effort high --model larg
-check "a model has to be one there is"           is 1 sh -c "'$viz' set '$m' --model huge >/dev/null 2>&1; echo \$?"
-check "the first turn ends"                      is completed statuses "$m"
-"$viz" send "$m" options
-check "the next turn runs as it was set"         has "model=large effort=high mode=build" text "$m"
-"$viz" set "$m" --harness spare
-"$viz" send "$m" options
-check "another harness takes over the thread"    has "good morning.*model=small effort=low" text "$m"
+send "$p" "run $viz new helper" >/dev/null
+check "an agent's command starts its child"      is "$p" sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"threads\"}' http://viz/ask | jq '.threads[] | select(.title == \"helper\").parent'"
 b=$(create); send "$b" crash >/dev/null
 check "a crashed harness fails its turn"         is failed statuses "$b"
 check "a bad request is refused, not fatal"      is 422 curl -s -o /dev/null -w '%{http_code}' --unix-socket "$dir/viz.sock" -d '{"do":"dance"}' http://viz/ask
-check "a second daemon won't start"              is 1 sh -c "'$dir/viz' serve >/dev/null 2>&1; echo \$?"
-
-"$viz" watch >"$dir/watched" & sleep 0.1
-git init -q "$dir/repo" && git -C "$dir/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
-w=$(cd "$dir/repo" && "$viz" new --branch topic "on a branch")
-check "a thread gets a worktree of its own"      is topic branch_of "$w"
-c=$(cd "$dir" && "$viz" new --harness mock "from the shell")
-check "a command starts a thread"                has "^$c	new	mock	from the shell$" "$viz" threads
-"$viz" send "$c" "remember the milk"
-check "a command shows what was said"            has "^> remember the milk$" "$viz" show "$c"
-check "its turn completes"                       is completed statuses "$c"
-check "a search finds an old turn"               has "^$c	.*	from the shell	" sh -c "'$viz' search milk"
-check "the last word matches as a prefix"        has "remember the milk" sh -c "'$viz' search rememb"
-once  "search ignores punctuation-only input"    "" sh -c "'$viz' search -- '*** - \"'"
-"$viz" send "$c" wait-cancel
-once  "a refusal reaches the shell"              "viz: the thread is busy" sh -c "'$viz' send $c more 2>&1"
-"$viz" send --interrupt "$c" "and then"; "$viz" stop "$c"
+check "a second daemon won't start"              is 1 sh -c "'$viz' serve >/dev/null 2>&1; echo \$?"
 check "watching prints every change"             has '"changed":"entry"' cat "$dir/watched"
 once  "watching misses nothing"                  1 grep -c '"behind"' "$dir/watched"
-
-d=$(cd "$dir" && VIZ_THREAD=$c "$viz" new helper)
-check "an agent's thread is its child"           is "$c" sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"open\",\"thread\":$d}' http://viz/ask | jq .thread.parent"
-"$viz" send "$d" ask; "$viz" wait "$d" >"$dir/asked"
-check "waiting ends at a question"               has "^? 1: " cat "$dir/asked"
-once  "a form refuses what isn't JSON"           "viz: a form's answer is a JSON object" sh -c "'$viz' answer $d 1 teal 2>&1"
-"$viz" answer "$d" 1 '{"color":"teal"}'; "$viz" wait "$d" >"$dir/answered"
-check "or when the turn ends"                    has "^> ask$" cat "$dir/answered"
-once  "an answered turn completes"               completed statuses "$d"
-
-e=$(create); send "$e" choose >/dev/null
-once  "a permission is granted without asking"   completed statuses "$e"
-
-k=$("$viz" threads | awk -F'\t' '$4 == "keeper" {print $1}')
-check "a bot has a thread and a home"            has "$viz remind" cat "$dir/bots/keeper/AGENTS.md"
-check "its schedule is planned"                  has "	$k	.* 03:00.*	tidy	tidy up$" "$viz" timers
-"$viz" remind --thread "$k" 1h "not yet"; VIZ_THREAD=$k "$viz" remind 1s "stretch"
-check "a reminder is planned"                    has "	-	stretch$" "$viz" timers
-check "it fires"                                 has "^> stretch$" "$viz" show "$k"
-check "and is gone"                              is 0 sh -c "'$viz' timers | grep -c stretch"
-"$viz" forget "$("$viz" timers | awk -F'\t' '$5 == "not yet" {print $1}')"
-check "a reminder can be forgotten"              is 1 sh -c "'$viz' timers | wc -l"
 
 many=(); for _ in $(seq 12); do many+=("$(create)"); done
 for t in "${many[@]}"; do send "$t" wait-cancel >/dev/null & done; sleep 0.05
@@ -152,6 +92,7 @@ before=$(ticks); sleep 2; echo "info  cpu when idle: $(( ($(ticks) - before) / 2
 helper=$("$viz" threads | awk -F'\t' '$4 == "relay" {print $1}')
 "$viz" send "$helper" wait-cancel
 check "a bot is busy"                            is running statuses "$helper"
+k=$("$viz" threads | awk -F'\t' '$4 == "keeper" {print $1}')
 VIZ_THREAD=$k "$viz" message relay "quartz delivery" || failed=1
 kill -KILL "$daemon"; wait "$daemon" 2>/dev/null
 serve

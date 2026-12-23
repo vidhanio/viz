@@ -1,82 +1,63 @@
-/// What a person or an agent types at a shell. Each command asks the daemon once and prints the answer.
+/// What a person or an agent types at a shell: a request made of the arguments, and the reply as lines.
 namespace viz.command
 
 /// The daemon understood and said no.
 @derive(Eq, Show)
 pub struct Refused { pub why: str }
 
-pub fn threads(socket: str)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError }
+/// Does what was typed, short of opening the terminal workspace or serving.
+pub fn run(typed: Cli, here: Here)
+    needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
-    if viz.client.ask(socket, .Threads)? is .Threads { threads } {
-        for thread in threads { print("${thread.id}\t${if thread.status is .Some(status) { "$status" } else { "new" }}\t${thread.harness}\t${thread.title}")? }
-    }
-}
-
-pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError, Refused }
-{
-    let reply = viz.client.ask(socket, .Create { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() })?
-    match reply {
-        .Created { thread } => print("$thread")?
-        _ => accepted(reply)?
-    }
-}
-
-/// Prints a line for each setting: its key, its current value and the values there are.
-pub fn settings(socket: str, thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError, Refused }
-{
-    let reply = viz.client.ask(socket, .Settings { thread, harness: harness.clone() })?
-    let .Settings { harness: asked, settings } = reply else { return accepted(reply)? }
-    if settings.is_empty() { fail Refused { why: "$asked hasn't said what it offers; it does when it first runs" } }
-    for s in settings { print("${s.key}\t${s.current}\t${std.text.join([c.value.clone() for c in s.choices], " ")}")? }
-}
-
-/// Asks for something whose only answer is yes or no.
-pub fn tell(socket: str, request: viz.protocol.Request)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
-    fails { viz.client.Error, Refused }
-{
-    accepted(viz.client.ask(socket, request)?)?
-}
-
-/// Prints a line for each matching turn, newest first.
-pub fn search(socket: str, words: Vec<str>)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError }
-{
-    let query = std.text.join(words, " ")
-    if viz.client.ask(socket, .Search { query })? is .Hits { hits } {
-        for hit in hits {
-            print("${hit.thread}\t${local_time(hit.started_at)?}\t${hit.title}\t${hit.snippet}")?
+    match typed {
+        .Wait { thread } => wait(thread)?
+        .Watch => watch()?
+        _ => {
+            let .Some(request) = typed.request(here)? else { return }
+            if request is .Discord { .. } { print(call(request)?)? }
+            else { for line in lines(viz.client.Daemon.ask(request)?)? { print(line)? } }
         }
     }
 }
 
-/// Prints a thread's turns as Markdown.
-pub fn show(socket: str, thread: viz.types.ThreadId)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError, Refused }
-{
-    let reply = viz.client.ask(socket, .Open { thread })?
-    let .Opened { turns, questions, .. } = reply else { return accepted(reply)? }
-    for past in turns { print(turn_text(past))? }
-    for question in questions { print(question_text(question))? }
+/// A reply as what a shell prints. What is only done prints nothing.
+fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
+    match reply {
+        .Threads { threads } =>
+            ["${t.id}\t${if t.status is .Some(status) { "$status" } else { "new" }}\t${t.harness}\t${t.title}" for t in threads]
+        .Created { thread } => ["$thread"]
+        .Settings { harness, settings } => {
+            if settings.is_empty() { fail Refused { why: "$harness hasn't said what it offers; it does when it first runs" } }
+            ["${s.key}\t${s.current}\t${std.text.join([c.value.clone() for c in s.choices], " ")}" for s in settings]
+        }
+        .Hits { hits } => {
+            let out: Vec<str> = []
+            for hit in hits { out.push("${hit.thread}\t${local_time(hit.started_at)?}\t${hit.title}\t${hit.snippet}") }
+            out
+        }
+        .Timers { timers } => {
+            let out: Vec<str> = []
+            for t in timers { out.push("${t.id}\t${t.thread}\t${local_time(t.due_at)?}\t${t.name ?? "-"}\t${t.prompt}") }
+            out
+        }
+        .Opened { turns, questions, .. } => {
+            let out = [turn_text(past) for past in turns]
+            for question in questions { out.push(question_text(question)) }
+            out
+        }
+        .Refused { why } => fail Refused { why: why.clone() }
+        .Harnesses { .. } | .Done | .Calling { .. } => []
+    }
 }
 
 /// Waits until the thread needs something: its turn has ended, or it asked a question. Prints that turn.
-pub fn wait(socket: str, thread: viz.types.ThreadId)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError, Refused }
+priv fn wait(thread: viz.types.ThreadId)
+    needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
     let seen: std.Result<viz.protocol.Reply, viz.client.Error> = .Err(.Down)
-    viz.client.listen(socket) { news =>
+    viz.client.Daemon.listen() { news =>
         if !concerns(news, thread) { return true }
-        seen = try viz.client.ask(socket, .Open { thread })
+        seen = try viz.client.Daemon.ask(.Open { thread })
         match seen {
             .Ok(.Opened { turns, questions, .. }) =>
                 questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.status == .Running
@@ -84,9 +65,12 @@ pub fn wait(socket: str, thread: viz.types.ThreadId)
         }
     }?
     let reply = seen?
-    let .Opened { turns, questions, .. } = reply else { return accepted(reply)? }
-    if !turns.is_empty() { print(turn_text(turns[turns.len() - 1]))? }
-    for question in questions { print(question_text(question))? }
+    if reply is .Opened { thread: t, turns, questions } {
+        let last = turns.clone()
+        if last.len() > 1 { last = [last[last.len() - 1].clone()] }
+        reply = .Opened { thread: t.clone(), turns: last, questions: questions.clone() }
+    }
+    for line in lines(reply)? { print(line)? }
 }
 
 /// Whether the thread may have stopped working because of `news`.
@@ -98,31 +82,17 @@ priv fn concerns(news: viz.client.News, id: viz.types.ThreadId) -> bool {
     }
 }
 
-pub fn timers(socket: str)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError }
-{
-    if viz.client.ask(socket, .Timers)? is .Timers { timers } {
-        for timer in timers {
-            print("${timer.id}\t${timer.thread}\t${local_time(timer.due_at)?}\t${timer.name ?? "-"}\t${timer.prompt}")?
-        }
-    }
-}
-
-/// Has a bot do something on Discord, waits for it, and prints how it went.
-pub fn discord(socket: str, thread: viz.types.ThreadId, action: viz.connector.discord.Action)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error, std.sys.IoError, Refused }
-{
+/// Has a bot do something on Discord, waits for it, and returns how it went.
+priv fn call(request: viz.protocol.Request) -> str needs { viz.client.Daemon } fails { viz.client.Error, Refused } {
     let asked: Option<std.Result<viz.protocol.Reply, viz.client.Error>> = .None
     let waiting_for: Option<viz.types.CallId> = .None
     let outcome: Option<viz.connector.Outcome> = .None
     // Listening starts first, so that a quick answer isn't missed.
-    viz.client.listen(socket) { news =>
+    viz.client.Daemon.listen() { news =>
         match news {
             .Behind => {
                 if asked is .Some { return false }
-                let reply = try viz.client.ask(socket, .Discord { thread, action: action.clone() })
+                let reply = try viz.client.Daemon.ask(request)
                 if reply is .Ok(.Calling { call }) { waiting_for = .Some(call) }
                 asked = .Some(reply)
                 waiting_for is .Some
@@ -134,18 +104,15 @@ pub fn discord(socket: str, thread: viz.types.ThreadId, action: viz.connector.di
             _ => true
         }
     }?
-    if asked is .Some(reply) { accepted(reply?)? }
+    if asked is .Some(reply) && reply? is .Refused { why } { fail Refused { why: why.clone() } }
     let .Some(done) = outcome else { fail Refused { why: "lost track of it; read the channel to see whether it worked" } }
     if !done.ok { fail Refused { why: done.text.clone() } }
-    print(done.text)?
+    done.text.clone()
 }
 
 /// Prints every change as one line of JSON until the daemon stops.
-pub fn watch(socket: str)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
-    fails { viz.client.Error }
-{
-    viz.client.listen(socket) { news =>
+priv fn watch() needs { viz.client.Daemon, std.sys.Stdio } fails { viz.client.Error } {
+    viz.client.Daemon.listen() { news =>
         let line = match news {
             .Changed(update) => std.json.encode(update)
             .Behind => r#"{"changed":"behind"}"#
@@ -213,10 +180,6 @@ fn question_text(question: viz.protocol.Question) -> str {
         .Form { schema } => lines.push("  $schema")
     }
     std.text.join(lines, "\n")
-}
-
-priv fn accepted(reply: viz.protocol.Reply) fails { Refused } {
-    if reply is .Refused { why } { fail Refused { why: why.clone() } }
 }
 
 priv fn local_time(at: viz.types.Moment) -> str needs { std.sys.Clock } fails { std.sys.IoError } {

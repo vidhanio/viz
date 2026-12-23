@@ -1,0 +1,69 @@
+/// Everything viz asks of Git, by what it wants and not by command, so that tests can keep a repository in memory.
+namespace viz.git
+
+pub service Git {
+    /// Root of the main repository around `dir`, even from one of its worktrees. `None` outside Git.
+    fn root(dir: str) -> Option<str> fails { Error }
+    /// A new worktree on `branch`, which is made if there is none.
+    fn add_worktree(dir: str, branch: str) -> Worktree fails { Error }
+    /// Starts following the files around `dir` for a thread. `None` where there is nothing to follow.
+    fn follow(dir: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error }
+    fn snapshot(watch: Watch) -> Tree fails { Error }
+    fn compare(watch: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error }
+    /// Keeps a snapshot as the start or end of a turn, replacing the one there.
+    fn keep(watch: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree) fails { Error }
+}
+
+/// The `git` program. New worktrees go under `dir`.
+pub layer Git.Program(dir: str): Git needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn root(from: str) -> Option<str> fails { Error } {
+        try { main_root(from)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+    fn add_worktree(from: str, branch: str) -> Worktree fails { Error } {
+        try { add_worktree(dir, from, branch)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+    fn follow(from: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error } {
+        try { watch(from, thread)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+    fn snapshot(w: Watch) -> Tree fails { Error } {
+        try { w.take()? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+    fn compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error } {
+        try { w.compare(from, to)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+    fn keep(w: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree) fails { Error } {
+        try { w.keep(turn, edge, tree)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+}
+
+/// What a turn does to files, followed from its start. A snapshot that fails is logged and never costs the turn.
+pub struct Trail { priv turn: viz.types.TurnId, priv watch: Option<Watch>, priv last: Option<Tree> }
+
+pub fn Trail.begin(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Trail needs { Git, std.Log } {
+    let trail = Trail { turn, watch: .None, last: .None }
+    trail.open(dir, thread) catch { e => { std.Log.warn("turn $turn has no snapshots: ${e.message()}"); trail.watch = .None } }
+    trail
+}
+
+priv fn Trail.open(mut t: Trail, dir: str, thread: viz.types.ThreadId) needs { Git } fails { Error } {
+    let .Some(watch) = Git.follow(dir, thread)? else { return }
+    let start = Git.snapshot(watch)?
+    Git.keep(watch, t.turn, .Start, start)?
+    t.watch = .Some(watch)
+    t.last = .Some(start)
+}
+
+/// What changed since this was last asked. `None` when nothing did, or when nobody can tell.
+pub fn Trail.changed(mut t: Trail) -> Option<viz.change.Change> needs { Git, std.Log } {
+    t.advance() catch { e => { std.Log.warn("a change in turn ${t.turn} wasn't recorded: ${e.message()}"); .None } }
+}
+
+priv fn Trail.advance(mut t: Trail) -> Option<viz.change.Change> needs { Git } fails { Error } {
+    let (.Some(watch), .Some(last)) = (t.watch.clone(), t.last.clone()) else { return .None }
+    let now = Git.snapshot(watch)?
+    if now == last { return .None }
+    Git.keep(watch, t.turn, .End, now)?
+    let change = Git.compare(watch, last, now)?
+    t.last = .Some(now)
+    .Some(change)
+}

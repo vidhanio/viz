@@ -17,7 +17,20 @@ pub enum News {
     Behind
 }
 
-pub fn ask(socket: str, request: viz.protocol.Request) -> viz.protocol.Reply
+/// A daemon to ask things of, wherever it runs.
+pub service Daemon {
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error }
+    /// Passes on every update until `on` returns false or the daemon goes away.
+    fn listen(on: |News| -> bool) fails { Error }
+}
+
+/// The one serving the Unix socket at `path`.
+pub layer Daemon.Socket(path: str): Daemon needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error } { ask_at(path, request)? }
+    fn listen(on: |News| -> bool) fails { Error } { listen_at(path, on)? }
+}
+
+priv fn ask_at(socket: str, request: viz.protocol.Request) -> viz.protocol.Reply
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
 {
     let stream = open(socket, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)))?
@@ -27,8 +40,7 @@ pub fn ask(socket: str, request: viz.protocol.Request) -> viz.protocol.Reply
     std.json.decode<viz.protocol.Reply>(body) catch { e => fail Error.Confused { why: "$e" } }
 }
 
-/// Passes on every update until `on` returns false or the daemon goes away.
-pub fn listen(socket: str, on: |News| -> bool)
+priv fn listen_at(socket: str, on: |News| -> bool)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
 {
     let stream = open(socket, http.ClientRequest.get("http://viz/updates").with_timeout(http.ClientTimeout.streaming()))?

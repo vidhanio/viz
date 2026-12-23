@@ -31,7 +31,7 @@ pub fn serve(program: str, path: str, dir: str, config: viz.config.Config)
     defer std.sync.Shared.release_mutex(move crew)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), GitPlaces(dir) } {
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(dir) } {
         let (server, handle) = http.BoundServer.bind_unix(path, http.ServerConfig { drain_ms: 200 })?
         defer handle.release()
         provide { OpenDesk(config, bots, mail, notes, zone, handle) } {
@@ -84,42 +84,34 @@ priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
 }
 
 /// Runs turns, one after another, until the desk closes.
-priv fn run_turns() needs { Desk, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn run_turns() needs { Desk, viz.git.Git, std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } {
     while Desk.next_turn() is .Some(start) {
-        let end = provide { ForDesk(start.turn), GitFiles(start.spec.cwd, start.spec.thread, start.turn) } { play(start.spec) }
+        let trail = viz.git.Trail.begin(start.spec.cwd, start.spec.thread, start.turn)
+        let end = play(start, mut trail) catch {
+            std.sys.IoError { kind, path } => .Failed { error: "$path: ${kind.message()}" }
+            e => .Failed { error: "could not save what the harness said: $e" }
+        }
         // A turn cut short by the daemon closing is marked interrupted with the others.
         if std.tasks.scope_cancelled() { return }
         // Restarting the daemon marks a turn whose ending wasn't saved as interrupted.
-        Desk.ended(start.turn, end) catch { e => std.Log.error("turn ${start.turn}'s ending wasn't saved: $e") }
+        Desk.ended(start.turn, end, trail.changed()) catch { e => std.Log.error("turn ${start.turn}'s ending wasn't saved: $e") }
     }
 }
 
-priv layer ForDesk(turn: viz.types.TurnId): viz.run.Owner needs { Desk } {
-    fn commands() -> Vec<viz.run.Command> { Desk.commands(turn) }
-    fn heard(event: acp.Event) fails { sql.Error } { Desk.heard(turn, event)? }
-    fn settled(settings: Vec<viz.settings.Setting>) fails { sql.Error } { Desk.settled(turn, settings)? }
-    fn changed(tool: Option<acp.ToolCallId>, change: viz.change.Change) fails { sql.Error } { Desk.changed(turn, tool, change)? }
-}
-
-priv fn play(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Files, viz.run.Owner, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    let end = run_to_end(spec)
-    try { viz.run.sweep()?; end } catch { e => .Failed { error: "could not save what changed: $e" } }
-}
-
-priv fn run_to_end(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Files, viz.run.Owner, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    try {
-        if viz.run.run(spec)? is .Cancelled { .Cancelled } else { .Completed }
-    } catch {
-        std.sys.IoError { kind, path } => .Failed { error: "$path: ${kind.message()}" }
-        viz.settings.NotOffered { key, value, offers } =>
-            .Failed { error: viz.settings.NotOffered { key: key.clone(), value: value.clone(), offers: offers.clone() }.message() }
-        acp.Error.Refused { method, message } => .Failed { error: "the harness refused $method: $message" }
-        acp.Error.Protocol { message } => .Failed { error: "the harness broke the protocol: $message" }
-        acp.Error.Busy => .Failed { error: "the harness was still busy" }
-        acp.Error.ImageUnsupported => .Failed { error: "the harness doesn't accept images" }
-        acp.Error.AuthRequired { methods } =>
-            .Failed { error: "the harness needs you to log in: ${std.text.join([m.name() for m in methods], ", ")}" }
-        viz.run.Exited {} => .Failed { error: "the harness exited before finishing" }
-        e => .Failed { error: "could not save what the harness said: $e" }
+/// Moves bytes between a turn and its harness until the turn ends. The process never outlives this.
+priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.store.End
+    needs { Desk, viz.git.Git, std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } fails { sql.Error, std.sys.IoError }
+{
+    let turn = viz.run.Turn.new(start.spec) catch { e => return viz.run.failure(e) }
+    let harness = viz.run.Process.start(start.spec)?
+    defer viz.run.Process.stop(move harness)
+    loop {
+        if std.tasks.scope_cancelled() { turn.hung_up() }
+        for command in Desk.commands(start.turn) { turn.order(command, std.sys.Clock.now()) }
+        if turn.end(std.sys.Clock.now()) is .Some(end) { return end }
+        harness.exchange(mut turn)?
+        for step in turn.take_steps() {
+            Desk.follow(start.turn, step, if step is .Wrote(_) { trail.changed() } else { .None })?
+        }
     }
 }

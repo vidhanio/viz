@@ -1,4 +1,5 @@
-/// One turn: a conversation with an agent, whether it is a harness process or a script in memory.
+/// One turn: a conversation with an agent, kept as a value. What arrives goes in, and what it means comes out as steps.
+/// Whoever holds it moves the bytes, whether from a harness process or a script in memory.
 namespace viz.run
 
 /// What the owner can do to a running turn.
@@ -20,92 +21,116 @@ pub struct Spec {
     pub picks: Vec<viz.settings.Pick> = []
 }
 
-/// The harness exited before the turn ended.
-@derive(Copy, Eq, Show)
-pub struct Exited {}
-
-/// Whoever the turn is run for.
-pub service Owner {
-    /// Commands given since the last call, oldest first.
-    fn commands() -> Vec<Command>
-    fn heard(event: acp.Event) fails { sql.Error }
+/// Something that happened in a turn, in order.
+pub enum Step {
+    Heard(acp.Event)
     /// What the harness offers and is set to, once it is ready for the prompt and whenever that changes later.
-    fn settled(settings: Vec<viz.settings.Setting>) fails { sql.Error }
-    /// `tool` changed files, or something did outside any tool.
-    fn changed(tool: Option<acp.ToolCallId>, change: viz.change.Change) fails { sql.Error }
+    Settled(Vec<viz.settings.Setting>)
+    /// This tool is done and may have written files.
+    Wrote(acp.ToolCallId)
 }
 
-/// The agent at the other end of a turn, already started. Dropping the layer ends it.
-pub service Agent {
-    fn send(bytes: std.bytes.Bytes) fails { std.sys.IoError }
-    /// What has arrived, after waiting a moment for something to. `None` once the agent has hung up.
-    fn hear() -> Option<std.bytes.Bytes> fails { std.sys.IoError }
+pub struct Turn {
+    priv client: acp.Client
+    priv unread: std.bytes.Bytes
+    priv tuner: viz.settings.Tuner
+    priv prompt: str
+    priv ready: bool
+    priv prompted: bool
+    /// When a harness told to stop has had long enough.
+    priv kill_at: Option<u64>
+    priv steps: Vec<Step>
+    priv end: Option<viz.store.End>
 }
-
-/// The files a turn works on, followed since before its agent started.
-pub service Files {
-    /// What changed since this was last asked. `None` when nothing did, or when nobody can tell.
-    fn changed() -> Option<viz.change.Change>
-}
-
-/// For a turn outside any repository.
-pub layer Files.Unwatched: Files { fn changed() -> Option<viz.change.Change> { .None } }
 
 /// How long a harness told to stop may take before it is killed.
-priv const PATIENCE_NS: u64 = 10_000_000_000
+pub const PATIENCE_NS: u64 = 10_000_000_000
 
-/// Runs one turn with a harness process and returns why it stopped. The process group never outlives the turn.
-pub fn run(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
-    needs { Files, Owner, std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
-{
-    provide { Process(spec) } { converse(spec, patience_ns)? }
+pub fn Turn.new(spec: Spec) -> Turn fails { acp.Error } {
+    Turn {
+        client: acp.Client.new(spec.cwd, spec.origin.clone())?, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new(spec.picks),
+        prompt: spec.prompt.clone(), ready: false, prompted: false, kill_at: .None, steps: [], end: .None,
+    }
 }
 
-/// Runs one turn with the agent that is there.
-pub fn converse(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
-    needs { Agent, Files, Owner, std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
-{
-    let client = acp.Client.new(spec.cwd, spec.origin.clone())?
-    let input = std.bytes.Bytes.new()
-    let tuner = viz.settings.Tuner.new(spec.picks)
-    let ready = false
-    let prompted = false
-    let kill_at: Option<u64> = .None
-    loop {
-        // The daemon is shutting down; the process must not outlive it.
-        if std.tasks.scope_cancelled() { fail Exited {} }
-        for next in Owner.commands() {
+/// Passes on what the owner wants, at the time `now`.
+pub fn Turn.order(mut t: Turn, command: Command, now: u64) {
+    match command {
+        .Cancel => {
             // Without a prompt there is nothing to ask the harness to stop.
-            if next is .Cancel && !prompted { return .Cancelled }
-            if next is .Cancel && kill_at is .None { kill_at = .Some(std.sys.Clock.now() + patience_ns) }
-            apply(mut client, next)?
+            if !t.prompted { t.finish(.Cancelled); return }
+            if t.kill_at is .None { t.kill_at = .Some(now + PATIENCE_NS) }
+            t.client.cancel() catch { e => t.finish(failure(e)) }
         }
-        if kill_at is .Some(at) && std.sys.Clock.now() >= at { return .Cancelled }
-        Agent.send(client.take_output())?
-        let .Some(more) = Agent.hear()? else { fail Exited {} }
-        input.push_bytes(more.view_of())
-        let at: u64 = 0
-        while line_end(input, at) is .Some(end) {
-            let event = client.receive(input.view_range(at, end))?
-            at = end + 1
-            if event is .Some(e) { Owner.heard(e)? }
-            if event is .Some(.Tool(call)) && call.may_have_written() { look(.Some(call.id.clone()))? }
-            if event is .Some(.Ready { .. }) { ready = true }
-            if prompted && event is .Some(.Config(_)) | .Some(.Modes(_)) { Owner.settled(settings_of(client))? }
-            if ready && !prompted && !client.is_setting() {
-                let now = settings_of(client)
-                match tuner.next(now)? {
-                    .Some(step) => tell(mut client, step)?
-                    .None => {
-                        Owner.settled(now)?
-                        client.prompt(spec.prompt)?
-                        prompted = true
-                    }
-                }
-            }
-            if event is .Some(.Ended { reason }) { return reason.clone() }
+        .Choose { id, choice } => t.client.choose(id, choice)
+        .Submit { id, content } => t.client.submit(id, content)
+    }
+}
+
+/// Everything to send the agent.
+pub fn Turn.take_output(mut t: Turn) -> std.bytes.Bytes { t.client.take_output() }
+
+/// Takes what the agent sent, however it was cut up.
+pub fn Turn.receive(mut t: Turn, bytes: [u8]) {
+    t.unread.push_bytes(bytes)
+    let at: u64 = 0
+    while t.end is .None && line_end(t.unread, at) is .Some(end) {
+        let line = t.unread.view_range(at, end).to_vec()
+        at = end + 1
+        t.read(line) catch {
+            viz.settings.NotOffered { key, value, offers } =>
+                t.finish(.Failed { error: viz.settings.NotOffered { key: key.clone(), value: value.clone(), offers: offers.clone() }.message() })
+            e => t.finish(failure(e))
         }
-        input.consume(at)
+    }
+    t.unread.consume(at)
+}
+
+/// The agent is gone. A turn that hadn't ended failed.
+pub fn Turn.hung_up(mut t: Turn) { t.finish(.Failed { error: "the harness exited before finishing" }) }
+
+/// What has happened since the last call, oldest first.
+pub fn Turn.take_steps(mut t: Turn) -> Vec<Step> { std.mem.take(mut t.steps) }
+
+/// How the turn ended, if it has by `now`. The agent isn't needed after that.
+pub fn Turn.end(t: Turn, now: u64) -> Option<viz.store.End> {
+    if t.end is .Some(end) { return .Some(end.clone()) }
+    if t.kill_at is .Some(at) && now >= at { .Some(.Cancelled) } else { .None }
+}
+
+/// The first ending counts.
+priv fn Turn.finish(mut t: Turn, move end: viz.store.End) { if t.end is .None { t.end = .Some(end) } }
+
+priv fn Turn.read(mut t: Turn, line: [u8]) fails { acp.Error, viz.settings.NotOffered } {
+    if t.client.receive(line)? is .Some(event) {
+        t.steps.push(.Heard(event.clone()))
+        match event {
+            .Tool(call) if call.may_have_written() => t.steps.push(.Wrote(call.id.clone()))
+            .Ready { .. } => t.ready = true
+            .Config(_) | .Modes(_) if t.prompted => t.steps.push(.Settled(t.settings()))
+            .Ended { reason } => t.finish(if reason is .Cancelled { .Cancelled } else { .Completed })
+            _ => {}
+        }
+    }
+    if !t.ready || t.prompted || t.client.is_setting() { return }
+    let now = t.settings()
+    match t.tuner.next(now)? {
+        .Some(step) => t.set(step)?
+        .None => {
+            t.steps.push(.Settled(now))
+            t.client.prompt(t.prompt)?
+            t.prompted = true
+        }
+    }
+}
+
+priv fn Turn.settings(t: Turn) -> Vec<viz.settings.Setting> { viz.settings.report(t.client.modes(), t.client.options()) }
+
+priv fn Turn.set(mut t: Turn, step: viz.settings.Step) fails { acp.Error } {
+    match step.control {
+        .Mode => t.client.set_mode(acp.ModeId.new(step.value))?
+        .Select => t.client.set_config_option(acp.ConfigId.new(step.id), .Value(step.value.clone()))?
+        .Switch => t.client.set_config_option(acp.ConfigId.new(step.id), .Boolean(step.value == "true"))?
     }
 }
 
@@ -114,35 +139,19 @@ priv fn acp.ToolCall.may_have_written(call: acp.ToolCall) -> bool {
     call.status is .Completed | .Failed && !(call.kind is .Read | .Search | .Think | .Fetch)
 }
 
-/// Tells the owner what changed after the last tool, once nothing of the turn runs any more.
-pub fn sweep() needs { Files, Owner } fails { sql.Error } { look(.None)? }
-
-/// Tells the owner what `tool` changed, if anything did.
-priv fn look(tool: Option<acp.ToolCallId>) needs { Files, Owner } fails { sql.Error } {
-    let .Some(change) = Files.changed() else { return }
-    Owner.changed(tool, change)?
-}
-
-priv fn settings_of(client: acp.Client) -> Vec<viz.settings.Setting> { viz.settings.report(client.modes(), client.options()) }
-
-priv fn tell(mut client: acp.Client, step: viz.settings.Step) fails { acp.Error } {
-    match step.control {
-        .Mode => client.set_mode(acp.ModeId.new(step.value))?
-        .Select => client.set_config_option(acp.ConfigId.new(step.id), .Value(step.value.clone()))?
-        .Switch => client.set_config_option(acp.ConfigId.new(step.id), .Boolean(step.value == "true"))?
-    }
-}
-
-priv fn apply(mut client: acp.Client, command: Command) fails { acp.Error } {
-    match command {
-        .Cancel => client.cancel()?
-        .Choose { id, choice } => client.choose(id, choice)
-        .Submit { id, content } => client.submit(id, content)
-    }
+/// Why a turn failed, for its owner.
+pub fn failure(e: acp.Error) -> viz.store.End {
+    .Failed { error: match e {
+        .Refused { method, message } => "the harness refused $method: $message"
+        .Protocol { message } => "the harness broke the protocol: $message"
+        .Busy => "the harness was still busy"
+        .ImageUnsupported => "the harness doesn't accept images"
+        .AuthRequired { methods } => "the harness needs you to log in: ${std.text.join([m.name() for m in methods], ", ")}"
+    } }
 }
 
 /// Where the line starting at `from` ends, once all of it has arrived.
-priv fn line_end(input: std.bytes.Bytes, from: u64) -> Option<u64> {
+fn line_end(input: std.bytes.Bytes, from: u64) -> Option<u64> {
     let all = input.view_of()
     for i in from..all.len() {
         if all[i] == '\n' { return .Some(i) }

@@ -1,28 +1,34 @@
-/// The agent as a harness process of its own.
 namespace viz.run
 
 /// How long one read waits before the turn asks for commands again. `IoChild` lends no descriptor, so output and
 /// commands cannot share one wait.
 priv const READ_SLICE_NS: u64 = 20_000_000
 
-layer Process(spec: Spec): Agent needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let child: std.sync.Mutex<std.sys.IoChild> = start(spec)?
-    defer stop(move child)
+/// A harness process of its own. Nothing it started outlives `stop`.
+pub linear struct Process { priv child: std.sys.IoChild }
 
-    fn send(bytes: std.bytes.Bytes) fails { std.sys.IoError } { child.with_try { mut c => c.write_all(bytes.view_of())? } }
-    fn hear() -> Option<std.bytes.Bytes> fails { std.sys.IoError } { child.with_try { mut c => read_some(mut c)? } }
-}
-
-priv fn start(spec: Spec) -> std.sync.Mutex<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+pub fn Process.start(spec: Spec) -> Process needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.argv_command(spec.harness.command)
     std.sys.in_dir(mut command, spec.cwd)
     command.env = .Some(environment(spec))
     let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
-    std.sync.Mutex.new(std.sys.spawn_io(command, options)?)
+    Process { child: std.sys.spawn_io(command, options)? }
 }
 
-priv fn stop(move child: std.sync.Mutex<std.sys.IoChild>) needs { std.sys.Process } {
-    std.sys.IoChild.abort(std.sync.Mutex.into_inner(move child))
+/// Sends what the turn has to say, then waits a moment for an answer and hands it over.
+pub fn Process.exchange(mut p: Process, mut turn: Turn) fails { std.sys.IoError } {
+    p.child.write_all(turn.take_output().view_of())?
+    let more = std.bytes.Bytes.new()
+    let got = p.child.read_stdout_within(mut more, READ_SLICE_NS) catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => return
+        _ => ?
+    }
+    if got > 0 { turn.receive(more.view_of()) } else { turn.hung_up() }
+}
+
+pub fn Process.stop(move p: Process) needs { std.sys.Process } {
+    let Process { child } = move p
+    std.sys.IoChild.abort(move child)
 }
 
 /// The daemon's own environment with the harness's settings over it. `VIZ_THREAD` lets an agent name its own thread.
@@ -33,13 +39,4 @@ priv fn environment(spec: Spec) -> Vec<str> needs { std.sys.Env } {
     }
     for (name, value) in spec.harness.env.entries() { all.push("$name=${value.expose()}") }
     all
-}
-
-priv fn read_some(mut child: std.sys.IoChild) -> Option<std.bytes.Bytes> fails { std.sys.IoError } {
-    let more = std.bytes.Bytes.new()
-    let got = child.read_stdout_within(mut more, READ_SLICE_NS) catch {
-        std.sys.IoError { kind, .. } if kind is .TimedOut => return .Some(more)
-        _ => ?
-    }
-    if got > 0 { .Some(more) } else { .None }
 }

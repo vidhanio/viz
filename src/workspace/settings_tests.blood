@@ -10,7 +10,7 @@ priv fn model(current: str) -> Vec<viz.settings.Setting> {
 }
 
 priv fn create(mut w: Workspace, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>) -> viz.protocol.Reply
-    needs { sql.Db, Places } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent, picks: picks.clone() }, at(5))?
 }
@@ -21,7 +21,7 @@ priv fn chosen(id: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.
 
 /// Runs a whole turn as a harness that offers two models, and returns what it was started with.
 priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session: str, answer: str) -> viz.run.Spec
-    needs { sql.Db, Places } fails { sql.Error, std.NotFound }
+    needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound }
 {
     let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt: false }, at(2))?
     let starts = w.take_starts()
@@ -34,7 +34,7 @@ priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session:
 }
 
 test "a thread takes its conversation to another harness, and back to the session it left" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let claude = viz.types.HarnessName.new("claude")
         let codex = viz.types.HarnessName.new("codex")
@@ -53,7 +53,7 @@ test "a thread takes its conversation to another harness, and back to the sessio
 }
 
 test "a pick is checked, kept for the next turn, and what new threads start with" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let _ = work(mut w, thread, "first", "c1", "one")?
         assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "huge")] }, at(4))? is .Refused { .. }
@@ -72,7 +72,7 @@ test "a pick is checked, kept for the next turn, and what new threads start with
 }
 
 test "a thread made before its harness ever ran can be set once another has" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let .Created { thread: peer } = create(mut w, .None, [])? else { assert false; return }
         let _ = work(mut w, peer, "first", "c1", "one")?

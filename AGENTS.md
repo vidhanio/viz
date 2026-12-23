@@ -5,6 +5,7 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - Write Blood, not Rust in Blood's syntax. Read `blood guide list`, then `language`, `style`, `naming`, `effects`, `testing`,
   `concurrency` and `traps` before your first line.
 - Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`. See [Already built](#already-built).
+- Make it an effect if it leaves the process, can fail or be slow, and a test wants a say in it. Otherwise it is a function.
 - Protocol and state logic does no I/O and is tested as plain values. Real processes, sockets and files sit in thin loops around it.
 - `pkg/` holds libraries that know nothing about viz (`acp`, `discord`). `src/` is viz.
 - Shared client behavior belongs in `src/session`. Keep it independent of terminal APIs, rendering, sockets and clocks.
@@ -23,8 +24,10 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `blood check`, then `blood test -k TEXT` for one test. `--show-output` prints what a passing test wrote to stderr.
 - `tools/gate` before every commit; every line must say `ok`. `--deep` adds sanitizers, more seeds and the crash test; run it
   before merging anything with tasks, processes or storage in it.
-- `tools/e2e` drives the real `viz serve` with `curl` and a scripted harness; the gate runs it. `KEEP=1` keeps its log, database
-  and every update. Add a scenario there for anything a client can see.
+- Anything a client can see gets a scenario in `src/daemon/memory_tests.blood` or `src/screen/world_tests.blood`: a whole viz in
+  memory, a few milliseconds each, with a seed for who acts first.
+- `tools/e2e` is for what only real processes show: the socket, signals, crashes, leftovers. `KEEP=1` keeps its log, database
+  and every update.
 - `tools/tui --capture 140 34 C-p` prints a real terminal frame after sending keys to a private tmux session.
   Omit the keys for the initial frame. Set `ANSI=1` to inspect colours and `THEME=FILE` to try a theme.toml. Run `tools/tui` to explore by hand.
   Standalone previews cache viz and the harness in `.blood/preview` by source and toolchain.
@@ -45,8 +48,9 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 | Stand-in | Use it for |
 |---|---|
 | `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD` |
-| `Scripted` in `src/run/script_tests.blood` | A whole turn in memory: random delivery, `SimClock`, one seed per case. Ten simulated seconds cost nothing |
-| `Files.Unwatched`, `Busy` in `src/run/script_tests.blood` | A turn's files, without Git |
+| `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
+| `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
+| `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first |
 | `tools/fake-agent` | The same script as a process, for `tools/e2e` |
 | `discord.Client.Memory` | REST calls against `http.StubRoute` values without a network, token or clock |
 | `tools/fake-discord` | A Discord on localhost for any number of bots; `curl` speaks as a person. `tools/e2e-discord` shows how |
@@ -67,7 +71,8 @@ A failing seed prints a `blood test --replay` line that repeats it exactly.
 
 | Need | Use |
 |---|---|
-| Reading a patch | `diff.patch_rows`; `viz.git.Watch` takes snapshots and compares them |
+| Reading a patch | `diff.patch_rows`; `viz.git.Trail` tells what a turn changed |
+| Anything from Git | The `viz.git.Git` service, named by what viz wants and not by Git's commands |
 | Splitting a stream of JSON values | `std.json.Framer` |
 | Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
 | Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |
@@ -126,7 +131,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 
 **Services, layers and `http`**
 - A layer keeps mutable state in a `std.sync.Mutex`, even a linear one: `with_try` for calls that can fail, and `into_inner`
-  in its `defer` (`src/run/process.blood`).
+  in its `defer` (`src/git/memory.blood`).
 - `cannot provide layer X in a non-entry function`: X needs a service provided in that same function. Provide that one from
   the test or `main` instead.
 - A `204` answer with a `Content-Length` is refused as malformed. The client is right.

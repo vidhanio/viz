@@ -1,0 +1,123 @@
+namespace viz.daemon
+
+/// How far time moves at once.
+priv const STEP_NS: u64 = 20_000_000
+
+/// After this many steps without an update, everyone left is waiting for something that won't come.
+priv const PATIENCE_STEPS: u64 = 600
+
+/// Listeners wait for timers at most this far ahead, as a bot's schedule never ends.
+priv const HORIZON_MS: i64 = 3_600_000
+
+/// A turn being played, and the scripted agent it is with.
+priv struct Playing { start: viz.workspace.Start, turn: viz.run.Turn, trail: viz.git.Trail, agent: viz.run.Scripted }
+
+priv struct World { workspace: viz.workspace.Workspace, playing: Vec<Playing>, rng: std.rand.Rng }
+
+/// A whole daemon in memory, for tests: the real workspace, with `acp.Script` behind every harness. Time only passes
+/// while someone listens, and `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
+/// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH` and `rm PATH`.
+pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
+{
+    let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
+
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
+        try { world.with_mutex { mut w => w.workspace.handle(request, now())? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
+    }
+    fn listen(on: |viz.client.News| -> bool) fails { viz.client.Error } {
+        if !on(.Behind) { return }
+        let quiet: u64 = 0
+        let until = viz.types.Moment { ms: now().ms + HORIZON_MS }
+        while quiet < PATIENCE_STEPS {
+            let updates = try { world.with_mutex { mut w => w.step(until)? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
+            let .Some(news) = updates else { break }
+            quiet = if news.is_empty() { quiet + 1 } else { 0 }
+            for update in news { if !on(.Changed(update.clone())) { return } }
+        }
+        fail viz.client.Error.Down
+    }
+}
+
+priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs }
+{
+    let zone = time.TimeZone.utc()
+    try {
+        viz.store.migrate()?
+        let _ = viz.store.interrupt_turns(now())?
+        let _ = settle_bots("viz", "/state", config, zone)?
+    } catch {
+        std.sys.IoError { kind, path } => std.Log.error("$path: ${kind.message()}")
+        e => std.Log.error("the world has no database: $e")
+    }
+    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone)
+    std.sync.Shared.new_mutex(World { workspace, playing: [], rng: std.rand.seeded(seed) })
+}
+
+/// Lets a moment pass, and returns what clients hear of it. `None` once nothing can happen before `until`.
+priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.protocol.Update>>
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
+{
+    std.sys.Clock.sleep(std.time.nanos(STEP_NS))
+    let due = w.workspace.fire_timers(now())?
+    for start in w.workspace.take_starts() {
+        let turn = viz.run.Turn.new(start.spec) catch { e => { w.workspace.ended(start.turn, viz.run.failure(e), now())?; continue } }
+        w.playing.push(Playing {
+            start: start.clone(), turn, agent: viz.run.Scripted.new(w.rng.below(std.u64.MAX))
+            trail: viz.git.Trail.begin(start.spec.cwd, start.spec.thread, start.turn)
+        })
+    }
+    if !w.playing.is_empty() {
+        let first = w.rng.below(w.playing.len())
+        for i in 0..w.playing.len() { w.play((first + i) % w.playing.len())? }
+        let time = std.sys.Clock.now()
+        w.playing.retain { p => p.turn.end(time) is .None }
+    }
+    let updates = w.workspace.take_updates()
+    if updates.is_empty() && w.playing.is_empty() {
+        let .Some(at) = due else { return .None }
+        if at.ms > until.ms { return .None }
+        // Nobody has anything to do before the next timer.
+        std.sys.Clock.sleep(std.time.millis(std.num.max(0i64, at.ms - now().ms)))
+    }
+    .Some(updates)
+}
+
+/// Moves one turn along, as `play` in daemon.blood does with a real harness.
+priv fn World.play(mut w: World, i: u64) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error } {
+    let id = w.playing[i].start.turn
+    let time = std.sys.Clock.now()
+    for command in w.workspace.take_commands(id) { w.playing[i].turn.order(command, time) }
+    if w.playing[i].turn.end(time) is .None {
+        if w.playing[i].agent.exchange(mut w.playing[i].turn) is .Some(command) {
+            w.playing[i].agent.ran(shell(w.playing[i].start.spec.cwd, command))
+        }
+        for step in w.playing[i].turn.take_steps() {
+            let change: Option<viz.change.Change> = if step is .Wrote(_) { w.playing[i].trail.changed() } else { .None }
+            w.workspace.follow(id, step, change)?
+        }
+    }
+    if w.playing[i].turn.end(time) is .Some(end) {
+        if w.playing[i].trail.changed() is .Some(change) { w.workspace.changed(id, .None, change)? }
+        w.workspace.ended(id, end, now())?
+    }
+}
+
+/// Just enough of a shell for an agent to change files.
+priv fn shell(cwd: str, command: str) -> str needs { std.sys.Fs } {
+    try { run_command(cwd, command)? } catch { std.sys.IoError { kind, path } => "$path: ${kind.message()}" }
+}
+
+priv fn run_command(cwd: str, command: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if command.starts_with("rm ") {
+        std.sys.Fs.remove(std.path.join(cwd, command["rm ".len..].clone()))?
+        return ""
+    }
+    let at = std.text.find(command, " > ") ?? 0
+    if command.starts_with("echo ") && at > 0 {
+        std.sys.write_text(std.path.join(cwd, command[at + 3..].clone()), "${command["echo ".len..at]}\n")?
+        return ""
+    }
+    "$command: not found"
+}

@@ -30,14 +30,14 @@ priv fn says(to: discord.ChannelId, text: str) -> Post fails { discord.InvalidId
 priv fn ready() -> acp.Event { .Ready { session: acp.SessionId.new("s"), modes: .None, options: [] } }
 
 /// Has the bot react, so that nobody is left hanging.
-priv fn react(mut w: Workspace, thread: viz.types.ThreadId) -> viz.types.CallId needs { sql.Db, Places, std.test.Asserts } fails { sql.Error, discord.InvalidId } {
+priv fn react(mut w: Workspace, thread: viz.types.ThreadId) -> viz.types.CallId needs { sql.Db, viz.git.Git, std.test.Asserts } fails { sql.Error, discord.InvalidId } {
     let reply = w.handle(.Discord { thread, action: .React { channel: discord.ChannelId.from_str("10")?, message: discord.MessageId.from_str("1")?, emoji: .Unicode("👍") } }, at(5))?
     assert reply is .Calling { .. }
     match reply { .Calling { call } => call, _ => viz.types.CallId.new(0) }
 }
 
 test "messages to a busy bot wait in order, and it types where each came from" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = with_bot()?
         let channels = [discord.ChannelId.from_str("10")?, discord.ChannelId.from_str("20")?, discord.ChannelId.from_str("30")?]
         for to in channels { w.deliver(thread, "$to", from_discord(to)?, at(2))? }
@@ -76,7 +76,7 @@ test "a bot that leaves a person hanging is nudged once" {
 }
 
 test "a call to Discord is kept with its turn, but not what it read" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = with_bot()?
         w.deliver(thread, "look", from_discord(discord.ChannelId.from_str("10")?)?, at(2))?
         let turn = started(w.take_starts())
@@ -89,7 +89,7 @@ test "a call to Discord is kept with its turn, but not what it read" {
 }
 
 test "bots write to each other, but not forever" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, keeper) = with_bot()?
         let ava = viz.store.create_thread(viz.store.NewThread {
             title: "ava", repo: "/a", cwd: "/a", harness: viz.types.HarnessName.new("claude"), bot: .Some(viz.types.BotName.new("ava")),
@@ -112,7 +112,7 @@ test "bots write to each other, but not forever" {
 }
 
 test "a reminder fires once, however late" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = with_bot()?
         assert w.handle(.Remind { thread, when: "1h", prompt: "stretch" }, at(0))? == .Done
         assert w.fire_timers(at(3_599_999))? == .Some(at(3_600_000))
@@ -159,7 +159,7 @@ test "a prompt that can't start says so and lets the next one through" {
 }
 
 test "a thread that isn't a bot's posts nothing" {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Text("hi"))?
@@ -170,7 +170,7 @@ test "a thread that isn't a bot's posts nothing" {
 
 /// Does random things to a bot's thread, then lets it finish.
 test "in any order of events, each message to a bot starts one turn, in order" (seed: u64) {
-    provide { sql.sqlite.Memory, NoGit } {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let rng = std.rand.seeded(seed)
         let (w, thread) = with_bot()?
         let said: Vec<str> = []

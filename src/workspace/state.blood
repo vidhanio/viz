@@ -19,15 +19,6 @@ pub struct Workspace {
 @derive(Eq, Show)
 pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoing }
 
-/// Where a thread works.
-pub struct Place { pub repo: str, pub cwd: str }
-
-/// Finds the place for a new thread, making a worktree if it asked for a branch of its own.
-pub service Places { fn find(dir: str, branch: Option<str>) -> Place fails { NoPlace } }
-
-@derive(Eq, Show)
-pub struct NoPlace { pub why: str }
-
 /// A turn to run.
 pub struct Start { pub turn: viz.types.TurnId, pub spec: viz.run.Spec }
 
@@ -83,7 +74,7 @@ pub fn Workspace.take_updates(mut w: Workspace) -> Vec<viz.protocol.Update> {
 }
 
 pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: viz.types.Moment) -> viz.protocol.Reply
-    needs { sql.Db, Places } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     match request {
         .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone() }
@@ -174,6 +165,15 @@ priv fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str
     let due_at = viz.timer.parse_when(when, w.zone, now) catch { e => return refused(e.message()) }
     let _ = viz.store.add_reminder(thread, due_at, prompt)?
     .Done
+}
+
+/// Something happened in `turn`. `change` is what it did to files, if anything.
+pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) needs { sql.Db } fails { sql.Error } {
+    match step {
+        .Heard(event) => w.heard(turn, event)?
+        .Settled(settings) => w.settled(turn, settings)?
+        .Wrote(tool) => if change is .Some(done) { w.changed(turn, .Some(tool.clone()), done)? }
+    }
 }
 
 /// The harness running `turn` did something.
@@ -346,11 +346,20 @@ priv fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64>
     .None
 }
 
+/// The repository and directory for a new thread, in a worktree if it asked for a branch of its own.
+priv fn place(dir: str, branch: Option<str>) -> (str, str) needs { viz.git.Git } fails { viz.git.Error } {
+    if branch is .Some(name) {
+        let made = viz.git.Git.add_worktree(dir, name)?
+        return (made.root.clone(), made.path.clone())
+    }
+    (viz.git.Git.root(dir)? ?? dir.clone(), dir.clone())
+}
+
 priv fn Workspace.create(
     mut w: Workspace, dir: str, branch: Option<str>, wanted: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>,
     picks: Vec<viz.settings.Pick>, now: viz.types.Moment,
 ) -> viz.protocol.Reply
-    needs { sql.Db, Places } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     let .Some(harness) = if wanted is .Some { wanted.clone() } else { w.default_harness.clone() } else {
         return refused("say which harness to use, or set default_harness")
@@ -363,9 +372,9 @@ priv fn Workspace.create(
         .None => viz.store.usual(harness)?
     }
     let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
-    let place = Places.find(dir, branch) catch { NoPlace { why } => return refused(why) }
+    let (repo, cwd) = place(dir, branch) catch { e => return refused("$dir: ${e.message()}") }
     let id = viz.store.create_thread(viz.store.NewThread {
-        title: title.clone(), repo: place.repo.clone(), cwd: place.cwd.clone(), harness: harness.clone(), parent,
+        title: title.clone(), repo, cwd, harness: harness.clone(), parent,
     }, now)?
     viz.store.save_settings(id, harness, seat.settings, settled)?
     if parent is .None { viz.store.save_usual(harness, seat.settings, settled)? }

@@ -20,7 +20,19 @@ pub enum Removal {
 @derive(Eq, Show)
 pub enum Error {
     OutsideRepository, BranchCheckedOut, WorktreeExists, InvalidBranch,
-    Git { stderr: str }, InvalidOutput { what: str },
+    Git { stderr: str }, InvalidOutput { what: str }, Io { path: str, why: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .OutsideRepository => "that is not in a Git repository"
+        .BranchCheckedOut => "that branch is already checked out"
+        .WorktreeExists => "that branch already has a worktree"
+        .InvalidBranch => "that isn't a valid branch name"
+        .Git { stderr } => stderr.clone()
+        .InvalidOutput { what } => "$what printed something unexpected"
+        .Io { path, why } => "$path: $why"
+    }
 }
 
 priv const SLUG_MAX: u64 = 40
@@ -29,7 +41,7 @@ priv const REPO_FALLBACK: str = "repo"
 priv const WORKTREE_FALLBACK: str = "worktree"
 
 /// Root of the main repository containing `dir`, even from one of its worktrees. `None` outside Git and in a bare one.
-pub fn main_root(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn main_root(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if !std.sys.Fs.exists(dir)? { fail std.sys.io(.NotFound, dir) }
     let output = try {
         run_git(dir, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])?
@@ -47,7 +59,7 @@ pub fn main_root(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.s
 }
 
 /// Local branches, most recently committed first, with whether each is checked out anywhere.
-pub fn branches(dir: str) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn branches(dir: str) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let output = run_git(dir, [
         "for-each-ref", "--sort=-committerdate",
         "--format=%(refname:lstrip=2)%00%(worktreepath)", "refs/heads",
@@ -56,7 +68,7 @@ pub fn branches(dir: str) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } 
 }
 
 /// Managed worktree path for `branch` under `state_dir`, keyed by the full root and branch name.
-pub fn worktree_path(state_dir: str, repo_root: str, branch: str) -> str {
+fn worktree_path(state_dir: str, repo_root: str, branch: str) -> str {
     let repo_name = match std.path.file_name_view(repo_root) {
         .Some(name) => name.to_owned(),
         .None => REPO_FALLBACK.clone(),
@@ -67,7 +79,7 @@ pub fn worktree_path(state_dir: str, repo_root: str, branch: str) -> str {
 }
 
 /// Adds a worktree for `branch`, checking out an existing free branch or creating it from HEAD.
-pub fn add_worktree(state_dir: str, dir: str, branch: str) -> Worktree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn add_worktree(state_dir: str, dir: str, branch: str) -> Worktree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let root = if main_root(dir)? is .Some(root) { root } else { fail Error.OutsideRepository }
     validate_branch(dir, branch)?
     let path = worktree_path(state_dir, root, branch)

@@ -37,15 +37,15 @@ Conversations outlive processes and stay readable when execution fails. Everythi
 
 ```text
 viz tui ──┐
-viz CLI ──┴─ Unix socket ─ Workspace ─┬─ Store       (threads, turns, entries, timers, search)
-                                      ├─ Git         (worktrees)
+viz CLI ──┴─ `Daemon` ─── Workspace ─┬─ Store       (threads, turns, entries, timers, search)
+                                      ├─ Git         (worktrees, snapshots)
                                       ├─ Timers      (one loop, next due time)
-                                      ├─ Run*        (a conversation with an `Agent`: a harness process, or a script in tests)
+                                      ├─ Turn*       (a conversation as a value; a harness process or a script moves its bytes)
                                       └─ Connector*  (one task per bot and service, e.g. Discord)
 ```
 
-- `sql.Db`, `Process`, `Fs` and `Clock` are Blood services. Live layers are wired in `main`; tests provide scripted ones
-  under `Tasks.Deterministic`, so cancel-versus-finish races replay from a seed. This is Blood's best argument.
+- `sql.Db`, `Process`, `Fs` and `Clock` are Blood services. So are `Git` and `Daemon`, the socket clients talk to.
+  Tests provide all of them in memory, so a whole viz with many agents replays from a seed. This is Blood's best argument.
 - Leaving a run's scope kills its process group. `IoChild` is linear, so forgetting to is a compile error (**ran**: the
   checker rejected exactly that bug in the first spike).
 - Subscribers get a snapshot, then deltas. A slow one is dropped and takes a new snapshot; a run never waits on a screen.
@@ -132,8 +132,8 @@ threads by repository, model, effort, mode and harness switching with a handoff.
    `viz wait` for any or all, only the final answer, stopping a whole tree, limits on depth and number. Starting children
    from the TUI, moving between parent and child, what needs you, cost per tree. Parents wait; nothing notifies them.
 4. **Usage.** 5-hour and weekly limits of each subscription, bottom left. One service, a layer per provider, a fake for tests.
-5. **One test world.** The client connection as a service, so the real screen, commands, workspace and scripted agents run
-   together in memory. Most of `tools/e2e*` moves there; a small smoke test keeps signals, `kill -9` and a real terminal.
+5. **One test world.** *Done.* The connection, a turn and Git are effects, so the real screen, commands and workspace run with
+   scripted agents in memory. `tools/e2e` keeps the socket, signals and `kill -9`. Discord's scenarios are still in bash.
 6. **Comfort.** Expandable tool output, `@` files, the harness's own slash commands, image paste, centred pickers, elapsed time, recent models.
 7. **Live in it.** Claude and Codex, a bot on the real Discord with stricter permissions per bot, one Blood upgrade.
    *Stop on* any memory corruption or miscompile in safe code.
