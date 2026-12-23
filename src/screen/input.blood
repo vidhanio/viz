@@ -89,10 +89,11 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Info => s.show_info = .Some(!s.info_visible)
         .Details => { s.details = !s.details; s.timeline.dirty = true }
         .Now if argument.is_empty() => return s.submit(true)
-        .Stop | .Rename | .Now | .Unsend | .Decline | .Undo | .Redo => {
+        .Stop | .Rename | .Now | .Unsend | .Decline | .Undo | .Redo | .Diff => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             if cmd == .Stop { return .Ask(.Stop { thread }) }
             if cmd == .Undo { return .Ask(.Undo { thread, from: .None }) }
+            if cmd == .Diff { return s.next_review(thread) }
             if cmd == .Redo { return .Ask(.Redo { thread }) }
             if cmd == .Rename { return .Ask(.Rename { thread, title: argument.clone() }) }
             if cmd == .Now { return .Ask(.Send { thread, prompt: argument.clone(), hurry: true }) }
@@ -181,6 +182,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     if kind == terminal.KEY_RELEASE || code >= MODIFIERS && code < MODIFIERS + 14 { return .None }
     s.toast = .None
     let marked = s.timeline.selected()
+    let selection = s.timeline.marked
     if code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN { s.timeline.marked = .None }
     let armed = std.mem.replace(mut s.armed, .None)
     if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
@@ -220,6 +222,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
         if !marked.is_empty() {}
         else if s.mode != .Write { s.dismiss() }
         else if s.editor.text().starts_with("/") { s.editor.clear() }
+        else if s.review is .Some { s.close_review() }
         else if s.scroll > 0 { s.scroll = 0 }
         else if s.busy() {
             if armed is .Some(.Stop) { return s.run_command(.Stop, "") }
@@ -239,6 +242,10 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
             return .Draw
         }
         if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(.Harder, "") }
+        if s.review is .Some && s.mode == .Write {
+            if code == terminal.KEY_TAB { s.quote(selection) } else { s.move_line(if code == terminal.KEY_UP { .Up } else { .Down }) }
+            return .Draw
+        }
         if code == terminal.KEY_TAB { return if s.model.neighbor(false) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {

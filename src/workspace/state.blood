@@ -82,6 +82,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
         .Answer { thread, question, answer } => w.answer(thread, question, answer)
         .Undo { thread, from } => w.undo_turns(thread, from)?
         .Redo { thread } => w.redo_turns(thread)?
+        .Changes { thread, turn } => w.changes(thread, turn)?
         .Rename { thread, title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?

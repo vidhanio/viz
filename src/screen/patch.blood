@@ -14,21 +14,23 @@ fn Timeline.change(mut t: Timeline, change: viz.change.Change, details: bool, na
     let bytes: [u8] = change.patch
     let rows = diff.patch_rows(bytes)
     let (file, drawn, hunks): (u64, u64, u64) = (0, 0, 0)
+    let path = ""
     while rows.next() is .Some(row) {
         match row {
             // Git lists files in one order everywhere, so the patch follows the list.
             .Meta { text, .. } if std.text.from_utf8_lossy(text.slice(bytes)).starts_with("diff --git ") => {
                 if file < shown.len() && named != .Some(shown[file].clone()) { t.file(change.files, shown[file]) }
+                path = if file < shown.len() { shown[file].clone() } else { "" }
                 file += 1
                 hunks = 0
             }
             .HunkHeader { .. } => {
-                if hunks > 0 && drawn < limit { t.row("", "⋮", "", .Kept) }
+                if hunks > 0 && drawn < limit { t.write("       ⋮", .Kept) }
                 hunks += 1
             }
-            .Context { new_line, text, .. } => { drawn += 1; if drawn <= limit { t.row("$new_line", " ", std.text.from_utf8_lossy(text.slice(bytes)), .Kept) } }
-            .Add { new_line, text, .. } => { drawn += 1; if drawn <= limit { t.row("$new_line", "+", std.text.from_utf8_lossy(text.slice(bytes)), .Added) } }
-            .Delete { old_line, text, .. } => { drawn += 1; if drawn <= limit { t.row("$old_line", "-", std.text.from_utf8_lossy(text.slice(bytes)), .Removed) } }
+            .Context { new_line, text, .. } => { drawn += 1; if drawn <= limit { t.row(Place { path: path.clone(), line: new_line, gone: false }, " ", std.text.from_utf8_lossy(text.slice(bytes)), .Kept) } }
+            .Add { new_line, text, .. } => { drawn += 1; if drawn <= limit { t.row(Place { path: path.clone(), line: new_line, gone: false }, "+", std.text.from_utf8_lossy(text.slice(bytes)), .Added) } }
+            .Delete { old_line, text, .. } => { drawn += 1; if drawn <= limit { t.row(Place { path: path.clone(), line: old_line, gone: true }, "-", std.text.from_utf8_lossy(text.slice(bytes)), .Removed) } }
             _ => {}
         }
     }
@@ -41,13 +43,14 @@ priv fn Timeline.file(mut t: Timeline, files: [viz.change.File], path: str) {
 }
 
 /// One line of a file, with what doesn't fit carried under it.
-priv fn Timeline.row(mut t: Timeline, number: str, sign: str, text: str, ink: Ink) {
+priv fn Timeline.row(mut t: Timeline, place: Place, sign: str, text: str, ink: Ink) {
     let width = std.num.max(8u64, std.u64.saturating_sub(t.width, 4 + GUTTER))
     let line = std.text.replace(terminal.sanitize(std.text.replace(text, "\t", "    ")), "\n", "")
+    let number = "${place.line}"
     let start = "${" ".repeat(std.u64.saturating_sub(GUTTER - 3, number.len()))}$number $sign "
     let under = " ".repeat(GUTTER)
     for part in flow(Line { text: line, ink }, width) {
         let gutter: view str = if part.gap is .None { start } else { under }
-        t.lines.push(Line { text: "$gutter${part.text}", lead: gutter.len(), ..part.clone() })
+        t.lines.push(Line { text: "$gutter${part.text}", lead: gutter.len(), place: .Some(place.clone()), ..part.clone() })
     }
 }

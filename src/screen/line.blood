@@ -17,6 +17,10 @@ struct Face {
 @derive(Copy, Eq, Show)
 struct Span { start: u64, end: u64, face: Face }
 
+/// A line of a file. One that is gone counts in the file as it was before.
+@derive(Eq, Show)
+struct Place { path: str, line: u64, gone: bool }
+
 struct Line {
     text: str = ""
     ink: Ink = .Body
@@ -26,6 +30,8 @@ struct Line {
     lead: u64 = 0
     /// What wrapping dropped between the row above and this one. `None` starts a new line.
     gap: Option<str> = .None
+    /// What this shows of a file.
+    place: Option<Place> = .None
 }
 
 /// A stretch of a row that looks the same all through.

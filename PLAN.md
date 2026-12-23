@@ -125,7 +125,7 @@ threads by repository, model, effort, mode and harness switching with a handoff.
 
 1. **Keys and editor.** Done. Recent models moved to step 6.
 2. **Checkpoints and Git.** A hidden checkpoint around every turn and tool call, so any tool's edits show as an inline diff.
-   *Done.* Next: diffs by turn and thread, line comments to the agent, commit, merge, clean up. No GitHub yet. The
+   *Done*, and so are diffs by turn and thread, whose lines can be quoted into the prompt. Next: commit, merge, clean up. No GitHub yet. The
    handoff then lists commands and changed files.
    Undo and redo are *done*: only files the undone turns touched go back, after a snapshot to redo from.
 3. **Orchestration in the CLI.** Presets (`viz new --as flash`), a setup command for new worktrees, several children at once,
@@ -143,7 +143,8 @@ threads by repository, model, effort, mode and harness switching with a handoff.
 Neon read the code with fresh eyes, as a viz thread. Its bugs that held up are fixed: redo after a branch was given up, a
 harness that lost its session, words lost when viz closes, endless Discord retries. Still to do, in this order:
 
-1. **Diffs by turn and thread**, line comments to the agent, then commit and clean up (step 2 above).
+1. **Commit and clean up** a thread's worktree (step 2 above). Diffs by turn and thread are *done*, with line comments: quoted
+   lines go into the prompt and are sent as an ordinary message, so there is no second kind of comment to keep.
 2. **`viz wait ID... --any`**, a mark in the agent tree for threads that need you, and a key that goes to the next one.
 3. **What a harness printed to stderr** goes with its failure. Now it says only "exited before finishing".
 4. **`Screen`'s popups as one value** instead of a mode, a saved draft and a cursor that must agree.

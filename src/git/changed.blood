@@ -1,0 +1,20 @@
+/// What changed over a whole turn, or since a thread began, from the snapshots around its turns.
+namespace viz.git
+
+/// What `turn` did to files. `None` when it has no snapshots.
+pub fn changed_in(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Option<viz.change.Change> needs { Git } fails { Error } {
+    let .Some(watch) = Git.follow(dir, thread)? else { return .None }
+    let .Some(start) = Git.kept(watch, .Turn(turn), .Start)? else { return .None }
+    // An end is only kept once something changed.
+    let end = Git.kept(watch, .Turn(turn), .End)? ?? start.clone()
+    .Some(Git.compare(watch, start, end)?)
+}
+
+/// How files differ now from when the first of `turns` that has a snapshot began, whoever changed them. `None` when none has.
+pub fn changed_since(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId]) -> Option<viz.change.Change> needs { Git } fails { Error } {
+    let .Some(watch) = Git.follow(dir, thread)? else { return .None }
+    for turn in turns {
+        if Git.kept(watch, .Turn(turn), .Start)? is .Some(start) { return .Some(Git.compare(watch, start, Git.snapshot(watch)?)?) }
+    }
+    .None
+}

@@ -22,13 +22,13 @@ fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
         }
         .Create { title, .. } => s.unsure = .Some(.Thread { title: title.clone(), known: [t.id for t in s.model.threads] })
         // Asking for these again does no harm.
-        .Threads | .Open { .. } | .Harnesses | .Timers | .Settings { .. } | .Search { .. } => return .Draw
+        .Threads | .Open { .. } | .Harnesses | .Timers | .Settings { .. } | .Search { .. } | .Changes { .. } => return .Draw
         _ => {}
     }
     .Ask(.Threads)
 }
 
-priv fn Screen.last_turn(s: Screen) -> Option<viz.types.TurnId> {
+fn Screen.last_turn(s: Screen) -> Option<viz.types.TurnId> {
     let count = s.model.turns.len()
     if count == 0 { .None } else { .Some(s.model.turns[count - 1].turn.id) }
 }

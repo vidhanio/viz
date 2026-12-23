@@ -112,9 +112,10 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                 s.chat_pane = Pane { x: x + 2, y: TABS + if end - first < rows { 1 } else { 0 }, width: width - 2, height: end - first, top: first }
                 let start = s.timeline.start_of(first)
                 let (from, to): (u64, u64) = if s.timeline.marked is .Some(marked) { ends(marked) } else { (0, 0) }
+                let at: Option<Place> = if s.review is .Some(open) { open.at.clone() } else { .None }
                 for i in first..end {
                     let line = s.timeline.lines[i]
-                    paint_line(mut v, line, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start))
+                    paint_line(mut v, line, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), at is .Some && line.place == at)
                     start += line.text.len() + 1
                 }
             }
@@ -146,7 +147,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         .Results => "Search results"
         .Write => if !s.model.questions.is_empty() {
             if s.model.questions[0].kind is .Choice { .. } { "Choice ID   /decline" } else { "Answer as JSON   /decline" }
-        } else { "Ask anything…   / commands" }
+        } else if s.review is .Some { "Quote lines with tab, and write under them" } else { "Ask anything…   / commands" }
     }
     let busy = s.busy()
     // One row of padding is above the text.
@@ -165,7 +166,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
             let status = if s.offline { "Offline" } else if s.mode is .Argument { "enter confirm   esc back" }
                 else if s.mode != .Write && items.is_empty() { "No matches   esc back" }
                 else if s.armed is .Some(.Lead) { "press a key" } else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
-                else if s.asking is .Some(open) { open.keys() } else if !s.model.questions.is_empty() { "Needs answer" } else if busy { if s.armed is .Some(.Stop) { "esc again to stop" } else { "● Working   esc esc stop" } }
+                else if s.asking is .Some(open) { open.keys() } else if !s.model.questions.is_empty() { "Needs answer" } else if s.review is .Some { "↑↓ line   tab quote   esc back" } else if busy { if s.armed is .Some(.Stop) { "esc again to stop" } else { "● Working   esc esc stop" } }
                 else if s.scroll > 0 { "↓ Latest   esc" } else { "enter send" }
             v.text(status, foreground: ink(v, if busy { .Warn } else { .Faint }))
         }
@@ -175,7 +176,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     else if s.toast is .Some(.Good(text)) { label(mut v, text, .Ok) }
     else {
         v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(1)) { v =>
-            if width >= 52 { label(mut v, "ctrl+x keys   tab next", .Faint) }
+            if width >= 52 { label(mut v, if s.review is .Some { "ctrl+x g  all or last turn" } else { "ctrl+x keys   tab next" }, .Faint) }
             v.text("ctrl+p commands", foreground: ink(v, .Quiet))
         }
     }
@@ -185,7 +186,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
 priv const PATCH_TINT: u8 = 45
 
 /// Draws a row. The bytes in `from..to` are selected.
-priv fn paint_line(mut v: tui.View<Msg>, line: Line, from: u64, to: u64) {
+priv fn paint_line(mut v: tui.View<Msg>, line: Line, from: u64, to: u64, current: bool) {
     let meaning: ui.tokens.Ink = match line.ink {
         .Body | .Prompt => .Text
         .From => .Link
@@ -196,12 +197,12 @@ priv fn paint_line(mut v: tui.View<Msg>, line: Line, from: u64, to: u64) {
         .Kept => .Quiet
         .Added | .Removed => .Text
     }
-    let background = match line.ink {
+    let background = if current { v.theme.selected } else { match line.ink {
         .Prompt | .From => v.theme.raised
         .Added => tui.Color.tint(v.theme.base, ink(v, .Ok), PATCH_TINT)
         .Removed => tui.Color.tint(v.theme.base, ink(v, .Danger), PATCH_TINT)
         _ => v.theme.base
-    }
+    } }
     v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2), background: background) { v =>
         if line.spans.is_empty() && from >= to {
             label(mut v, line.text, meaning, line.ink == .Question)

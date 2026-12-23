@@ -233,6 +233,53 @@ test "screen walks through a form with the keyboard, and the agent hears every a
     }
 }
 
+test "screen reviews what a thread changed, and sends the lines it quotes" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        std.sys.write_text("/repo/old", "one\ntwo\n")?
+        provide { viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "run echo a > made")
+            watch(mut s)
+            say(mut s, "run echo one > old")
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'g')
+            assert_shows(mut s, ["Since the thread began", "2 files  +1 −1", "+ a", "- two", "tab quote"])
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.text() == "made:1\n> + a\n"
+            write(mut s, "why?")
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.text() == "made:1\n> + a\nwhy?\n\nold:2 (removed)\n> - two\n"
+            // The last turn did nothing, so everything stays.
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'g')
+            assert s.toast == .Some(.Good("The last turn changed nothing")) && s.review is .Some
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert s.review is .None && s.editor.is_empty()
+            assert_shows(mut s, ["why?", "> - two"])
+            // While it is open, a turn that ends brings it up to date.
+            say(mut s, "/diff")
+            let id = s.model.active ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.Send { thread: id, prompt: "run rm made", hurry: false })?
+            watch(mut s)
+            assert s.review is .Some(Review { change: viz.change.Change { files, .. }, .. }) && files.len() == 1
+            act(mut s, terminal.KEY_ESCAPE)
+            assert s.review is .None && s.scroll == 0
+        }
+    }
+}
+
 test "screen keeps a draft for each tab, and renames a thread without losing it" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {

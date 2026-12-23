@@ -60,6 +60,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Cut it off for that instead | Ctrl+Enter or Ctrl+X S |
 | Edit what is waiting | ↑ at the top of the prompt |
 | Move by visible row, recall earlier prompts | ↑ ↓ |
+| Review what the thread changed, or again for only its last turn | Ctrl+X G, `/diff` |
 | Undo the last turn and its edits, redo | Ctrl+X U, Ctrl+X Z |
 | Stop | Esc twice |
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
@@ -83,6 +84,14 @@ Snapshots are trees in the repository's own object store, kept from Git's cleani
 `end`. Your index, stash, branches and log are never touched, and clones and ordinary pushes leave them out. Ignored files,
 new files over 2 MB and repositories inside the repository aren't included. Agents that share a folder see each other's edits
 in their diffs; give each its own branch with `viz new --branch` to keep them apart.
+
+## Review
+
+Ctrl+X G shows everything that changed since the thread began, in place of the conversation, and once more only what its last
+turn did. ↑ ↓ move from line to line, and a click marks one. Tab puts that line, or whatever is selected with the mouse, into the
+prompt with its file and number. Write what you think under it, quote as many as you like, and send it like any other message.
+Esc goes back. `viz diff "$id"` prints the same as a patch, and `--turn TURN` a single turn's. In a folder shared with others, a
+thread's changes include theirs; a turn's own do too while it ran.
 
 ## Undo
 

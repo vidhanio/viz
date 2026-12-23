@@ -28,6 +28,8 @@ enum Command {
     Undo
     @Bound(hint: "Redo", after: "z")
     Redo
+    @Bound(hint: "What changed: all of it, or the last turn", after: "g")
+    Diff
     @Bound(hint: "Send now, without waiting", after: "s")
     Now
     @Bound(hint: "Edit what is waiting", after: "k")

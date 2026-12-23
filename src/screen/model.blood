@@ -82,6 +82,8 @@ struct Screen {
     scroll: u64 = 0
     page: u64 = 10
     timeline: Timeline = Timeline {}
+    /// Set while changes are shown in place of the conversation.
+    review: Option<Review> = .None
 }
 
 fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
@@ -89,6 +91,7 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         .Offline => { s.offline = true; .Draw }
         .Refresh => { s.offline = false; .Ask(.Threads) }
         .Update(update) => match s.model.update(update) {
+            .Conversation if update is .Turn { turn, .. } && turn.ending is .Some && s.review is .Some => { s.timeline.dirty = true; s.review_again() }
             .None => .None
             .Threads => .Draw
             .Conversation => { s.timeline.dirty = true; s.sync_question(); s.find_prompt(); .Draw }
@@ -117,6 +120,7 @@ fn Screen.reset_view(mut s: Screen) {
     s.held = .None
     s.unsure = .None
     s.toast = .None
+    s.review = .None
     s.timeline = Timeline {}
 }
 
@@ -151,6 +155,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.find_prompt()
             s.find_followup()
             s.timeline = Timeline {}
+            return s.review_again()
         }
         .Created { thread } => {
             // Keep the first prompt visible if sending it fails.
@@ -173,6 +178,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             if request is .Send { thread, .. } {
                 s.editor.clear()
                 s.recalled = .None
+                s.close_review()
                 s.scroll = 0
                 if s.model.index(thread) is .None { return .Ask(.Open { thread }) }
             }
@@ -181,6 +187,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
                 s.editor.clear()
             }
         }
+        .Changes { change } => if request is .Changes { thread, turn } { s.show_review(thread, turn, change) }
         .Undone { prompt, restored } => {
             // The prompt comes back to be said better, unless something else is being written.
             if s.mode == .Write && s.editor.text().is_empty() { s.editor.set_text(prompt.clone()) }

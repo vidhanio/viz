@@ -15,7 +15,7 @@ priv fn lines_of(entry: viz.transcript.Entry, details: bool) -> Vec<str> {
 
 test "screen a tool's edits show under it, with line numbers and nothing the terminal would obey" {
     assert lines_of(by_jq(PATCH), false) == [
-        "✓  jq", "   a.txt  +1 −2", "     9   keep", "    10 - old", "    10 + new    one", "       ⋮ ", "    90 - gone", "   logo.png",
+        "✓  jq", "   a.txt  +1 −2", "     9   keep", "    10 - old", "    10 + new    one", "       ⋮", "    90 - gone", "   logo.png",
     ]
 }
 

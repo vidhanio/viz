@@ -21,6 +21,8 @@ pub enum Request {
     Undo { thread: viz.types.ThreadId, from: Option<viz.types.TurnId> }
     /// Takes back the latest undo, unless there was a turn since.
     Redo { thread: viz.types.ThreadId }
+    /// What `turn` did to files, or everything since the thread began.
+    Changes { thread: viz.types.ThreadId, turn: Option<viz.types.TurnId> }
     /// Moves a thread to another harness, or changes what its harness is set to, from its next turn on.
     Set { thread: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick> }
     /// What there is to choose in a thread, or in a new one on `harness`.
@@ -58,6 +60,7 @@ pub enum Reply {
     /// `prompt` is what the first of the undone turns was asked.
     Undone { prompt: str, restored: viz.git.Restored }
     Redone { prompt: str, restored: viz.git.Restored }
+    Changes { change: viz.change.Change }
     Timers { timers: Vec<viz.store.Timer> }
     Hits { hits: Vec<viz.store.Hit> }
     /// The call was passed on.

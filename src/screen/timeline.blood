@@ -141,6 +141,20 @@ priv fn headline(thought: str) -> str {
 fn Screen.measure(mut s: Screen, width: u64) {
     if !s.timeline.dirty && s.timeline.width == width { return }
     let t = Timeline { width, dirty: false, summary: s.model.summary() }
+    if s.review is .Some(open) { t.review(open) } else { s.write_turns(mut t) }
+    if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
+        s.scroll += t.lines.len() - s.timeline.lines.len()
+    }
+    // Rows only ever get added while an agent talks. Anything else drops the selection with the text it was on.
+    if s.timeline.marked is .Some(marked) {
+        t.marked = .Some(marked)
+        if t.selected() != s.timeline.selected() { t.marked = .None; s.held = .None }
+    }
+    s.timeline = t
+    if s.review is .Some(Review { at: .None, .. }) && s.timeline.line_from(0, s.timeline.lines.len()) is .Some(row) { s.point_at(row) }
+}
+
+priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
     for past in s.model.turns {
         if !t.lines.is_empty() { t.write("", .Body) }
         t.write("", .Prompt)
@@ -163,13 +177,4 @@ fn Screen.measure(mut s: Screen, width: u64) {
             .Form { schema } => t.write(schema, .Aside)
         }
     }
-    if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
-        s.scroll += t.lines.len() - s.timeline.lines.len()
-    }
-    // Rows only ever get added while an agent talks. Anything else drops the selection with the text it was on.
-    if s.timeline.marked is .Some(marked) {
-        t.marked = .Some(marked)
-        if t.selected() != s.timeline.selected() { t.marked = .None; s.held = .None }
-    }
-    s.timeline = t
 }

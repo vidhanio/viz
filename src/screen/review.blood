@@ -1,0 +1,168 @@
+/// What a thread changed, in place of its conversation. Lines can be quoted into the prompt, and what is written under them is
+/// sent like anything else, so a review is an ordinary message.
+namespace viz.screen
+
+struct Review {
+    thread: viz.types.ThreadId
+    /// Only what this turn did, instead of everything since the thread began.
+    turn: Option<viz.types.TurnId>
+    change: viz.change.Change
+    /// The line the arrow keys are on.
+    at: Option<Place> = .None
+}
+
+/// A scroll past the first row. Drawing brings it back to where that is.
+priv const TOP: u64 = 1_000_000_000
+
+/// Everything the thread changed, then only its last turn, then everything again.
+fn Screen.next_review(s: Screen, thread: viz.types.ThreadId) -> Effect {
+    let whole = s.review is .Some(open) && open.turn is .None
+    .Ask(.Changes { thread, turn: if whole { s.last_turn() } else { .None } })
+}
+
+/// Asks again for what is shown, as it may have changed.
+fn Screen.review_again(s: Screen) -> Effect {
+    if s.review is .Some(open) { .Ask(.Changes { thread: open.thread, turn: open.turn }) } else { .Draw }
+}
+
+fn Screen.show_review(mut s: Screen, thread: viz.types.ThreadId, turn: Option<viz.types.TurnId>, change: viz.change.Change) {
+    if s.model.active != .Some(thread) { return }
+    let known = if s.review is .Some(open) { open.turn == turn } else { false }
+    if change.files.is_empty() && !known {
+        s.toast = .Some(.Good(if turn is .Some { "The last turn changed nothing" } else { "Nothing changed since the thread began" }))
+        return
+    }
+    let at: Option<Place> = if known && s.review is .Some(open) { open.at.clone() } else { .None }
+    s.review = .Some(Review { thread, turn, change: change.clone(), at })
+    s.timeline.dirty = true
+    if !known { s.scroll = TOP }
+}
+
+fn Screen.close_review(mut s: Screen) {
+    if s.review is .None { return }
+    s.review = .None
+    s.scroll = 0
+    s.timeline.dirty = true
+}
+
+fn Timeline.review(mut t: Timeline, open: Review) {
+    let what = if open.turn is .Some(turn) { "Turn $turn" } else { "Since the thread began" }
+    t.write(if open.change.files.is_empty() { "$what  ·  nothing changed" } else { "$what  ·  ${viz.change.describe(open.change.files)}" }, .Question)
+    t.write("", .Body)
+    t.change(open.change, true)
+}
+
+/// Moves to the next line of a file that is in sight, and brings it into view.
+fn Screen.move_line(mut s: Screen, way: Way) {
+    let .Some(open) = s.review else { return }
+    let count = s.timeline.lines.len()
+    let end = std.u64.saturating_sub(count, s.scroll)
+    let top = std.u64.saturating_sub(end, s.page)
+    let now = s.timeline.row_of(open.at)
+    let next: Option<u64> = if now is .Some(row) && row >= top && row < end {
+        s.timeline.line_past(row, way)
+    } else if way is .Down { s.timeline.line_from(top, end) } else { s.timeline.line_past(end, .Up) }
+    let .Some(row) = next else { return }
+    s.point_at(row)
+    if row < top { s.scroll = count - std.num.min(count, row + s.page) }
+    if row >= end { s.scroll = count - row - 1 }
+}
+
+/// Marks the line of a file that is drawn on `row`, if one is.
+fn Screen.point_at(mut s: Screen, row: u64) {
+    if row >= s.timeline.lines.len() || s.timeline.lines[row].place is .None { return }
+    let place = s.timeline.lines[row].place.clone()
+    if std.mem.take(mut s.review) is .Some(open) { s.review = .Some(Review { at: place, ..open }) }
+}
+
+/// The first row showing `place`.
+priv fn Timeline.row_of(t: Timeline, place: Option<Place>) -> Option<u64> {
+    if place is .None { return .None }
+    for i in 0..t.lines.len() { if t.lines[i].place == place { return .Some(i) } }
+    .None
+}
+
+/// The first row in `from..to` that shows a line of a file.
+fn Timeline.line_from(t: Timeline, from: u64, to: u64) -> Option<u64> {
+    for i in from..to { if t.lines[i].place is .Some { return .Some(i) } }
+    .None
+}
+
+/// The first row of the nearest other line above or below `row`.
+priv fn Timeline.line_past(t: Timeline, row: u64, way: Way) -> Option<u64> {
+    let here: Option<Place> = if row < t.lines.len() { t.lines[row].place.clone() } else { .None }
+    if way is .Down {
+        for i in row + 1..t.lines.len() { if t.lines[i].place is .Some && t.lines[i].place != here { return .Some(i) } }
+        return .None
+    }
+    let i = std.num.min(row, t.lines.len())
+    while i > 0 {
+        i -= 1
+        if t.lines[i].place is .Some && t.lines[i].place != here { return t.row_of(t.lines[i].place) }
+    }
+    .None
+}
+
+/// Puts the selected lines, or else the marked one, at the end of the prompt with room to write under them.
+fn Screen.quote(mut s: Screen, selected: Option<ui.doc.Selection>) {
+    let .Some(open) = s.review else { return }
+    let text = if selected is .Some(marked) { let (from, to) = ends(marked)
+        s.timeline.quoted(from, to) } else { "" }
+    if text.is_empty() && s.timeline.row_of(open.at) is .Some(row) { let at = s.timeline.start_of(row)
+        text = s.timeline.quoted(at, at + 1) }
+    if text.is_empty() { return }
+    let _ = s.with_editor() { mut e =>
+        let draft = e.text()
+        let gap = if draft.is_empty() || draft.ends_with("\n\n") { "" } else if draft.ends_with("\n") { "\n" } else { "\n\n" }
+        e.go(draft.len(), false)
+        e.insert("$gap$text\n")
+    }
+}
+
+/// A line of a file as it is quoted.
+priv struct Quoted { place: Place, sign: str, text: str }
+
+/// The lines of files between two positions, whole, under where they are.
+fn Timeline.quoted(t: Timeline, from: u64, to: u64) -> str {
+    let lines: Vec<Quoted> = []
+    let start = 0u64
+    for i in 0..t.lines.len() {
+        let line = t.lines[i]
+        let end = start + line.text.len()
+        if start >= to { break }
+        if end >= from && line.place is .Some(place) && !lines.any({ q => q.place == place }) {
+            let sign = match line.ink { .Added => "+", .Removed => "-", _ => " " }
+            lines.push(Quoted { place: place.clone(), sign, text: t.whole(place) })
+        }
+        start = end + 1
+    }
+    let blocks: Vec<str> = []
+    let first = 0u64
+    for i in 0..lines.len() {
+        if i + 1 < lines.len() && lines[i + 1].place.path == lines[first].place.path { continue }
+        blocks.push(block(lines[first..i + 1]))
+        first = i + 1
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+/// All of a line, however many rows it takes.
+priv fn Timeline.whole(t: Timeline, place: Place) -> str {
+    let out = ""
+    for line in t.lines {
+        if line.place != .Some(place.clone()) { continue }
+        out.push(line.gap ?? "")
+        out.push(line.text[line.lead..])
+    }
+    out
+}
+
+/// Lines of one file. They are numbered as in the file now, unless they are all gone from it.
+priv fn block(lines: [Quoted]) -> str {
+    let kept = [q.place.line for q in lines if !q.place.gone]
+    let numbers = if kept.is_empty() { [q.place.line for q in lines] } else { kept.clone() }
+    let (first, last) = (numbers[0], numbers[numbers.len() - 1])
+    let where = if first == last { "$first" } else { "$first-$last" }
+    let said = std.text.join(["> ${q.sign} ${q.text}" for q in lines], "\n")
+    "${lines[0].place.path}:$where${if kept.is_empty() { " (removed)" } else { "" }}\n$said"
+}

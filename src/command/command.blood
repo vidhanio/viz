@@ -51,10 +51,20 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             if followup is .Some(prompt) { out.push("*waiting:* $prompt") }
             out
         }
+        .Changes { change } => patch_lines(change)
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Refused { why } => fail Refused { why: why.clone() }
         .Harnesses { .. } | .Done | .Calling { .. } => []
     }
+}
+
+/// The patch, after a line for each file that is too big or too binary to be in it. Tools that read patches skip those.
+priv fn patch_lines(change: viz.change.Change) -> Vec<str> {
+    let shown = if change.patch.is_empty() { [] } else { viz.change.worth_showing(change.files) }
+    let out = ["# ${viz.change.describe([file.clone()])}, not shown" for file in change.files if !shown.contains(file.path)]
+    // Printing ends it with a newline again.
+    if change.patch.ends_with("\n") { out.push(change.patch[..change.patch.len() - 1].clone()) }
+    out
 }
 
 /// Waits until the thread needs something: its turn has ended, or it asked a question. Returns that turn.

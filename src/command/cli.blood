@@ -61,6 +61,13 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
+    @cli.Command(help: "Print what a thread changed since it began, as a patch")
+    Diff {
+        @cli.Command(value_name: "TURN", help: "Only what this turn did. viz show has the numbers")
+        turn: Option<viz.types.TurnId>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
     @cli.Command(help: "Change what a thread works with, from its next turn on. Another harness is told what was said so far")
     Set {
         @cli.Command(value_name: "NAME", help: "The harness to move to")
@@ -234,6 +241,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Stop { thread } => .Stop { thread }
         .Undo { thread, from } => .Undo { thread, from }
         .Redo { thread } => .Redo { thread }
+        .Diff { thread, turn } => .Changes { thread, turn }
         .Answer { thread, question, answer } => .Answer { thread, question, answer: answer.clone() }
         .Show { thread, .. } => .Open { thread }
         .Remind { thread, when, prompt } => .Remind {

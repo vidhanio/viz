@@ -55,7 +55,7 @@ priv fn title_case(key: str) -> str { if key.is_empty() { "" } else { "${std.tex
 
 priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
     v.row(width: .Fill, height: cells(1)) { v =>
-        v.text(key, foreground: ink(v, .Faint))
+        v.text("$key ", foreground: ink(v, .Faint))
         v.text_untrusted(value, width: .Fill, align: .End, foreground: ink(v, .Text))
     }
 }
